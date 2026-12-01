@@ -2,7 +2,8 @@
 
 **Status: Proposed (owner-approved direction, 2026-11-21).** Becomes Accepted
 for the experimental scope only after implementation, isolated KVM evidence,
-and the Goal Architecture/Security review required by `AGENTS.md`. ADR-0004
+and the Goal Architecture/Security review required by the
+[security gate](../SECURITY.md#applyrollback-design-gate). ADR-0004
 and the amended ADR-0005 remain in force. This does not authorize production
 or development-host mutation. Implementation contract:
 [nftables-by-default spec](../specs/nftables-by-default.md).

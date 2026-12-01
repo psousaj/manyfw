@@ -3,7 +3,8 @@
 Status: ready for agent. The FORWARD extension below is a proposed experimental
 candidate, not an accepted or enabled execution scope; it remains gated on
 candidate-bound disposable-KVM evidence and a separate Goal Architecture/Security
-review under `AGENTS.md`. Governing decisions: [ADR-0006](../adr/0006-nftables-only-enforcement-backend.md)
+review under the [security gate](../SECURITY.md#applyrollback-design-gate).
+Governing decisions: [ADR-0006](../adr/0006-nftables-only-enforcement-backend.md)
 and the proposed amendment to [ADR-0005](../adr/0005-scoped-experimental-nftables-apply.md).
 Research basis: [PR #43 investigation](../research/pr-43-investigation.md).
 
@@ -143,5 +144,7 @@ evidence and review gates above pass.
 
 ## Further Notes
 
-- All enforcement stays opt-in, experimental, and restricted to verified disposable KVM guests per AGENTS.md and SECURITY.md. Architecture/security review follows the Goal-agent governance in AGENTS.md as a separate phase.
+- All enforcement stays opt-in, experimental, and restricted to verified
+  disposable KVM guests. Follow the [security gate](../SECURITY.md#applyrollback-design-gate)
+  for the separate architecture/security review.
 - Housekeeping on the same PR: remove the accidentally committed graph output directory and ignore it; re-run the full packet suite on the final candidate; align README/AGENTS version wording with the experimental v0.4.0 candidate.

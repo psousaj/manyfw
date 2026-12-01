@@ -1,8 +1,8 @@
 # Scoped experimental nftables Apply
 
 **Status: Accepted for the reviewed, explicitly isolated experimental
-implementation only.** Project-owner governance authorization is defined in
-`AGENTS.md`; the required Goal Architecture/Security Review was completed as a
+implementation only.** Project-owner governance authorization is defined in the
+[security gate](../SECURITY.md#applyrollback-design-gate); the required Goal Architecture/Security Review was completed as a
 separate phase after implementation and remediation on 2026-11-08. Evidence and
 disposition are recorded below. This is not independent review, production
 authorization, or authorization to mutate the development/WSL host. ADR-0004

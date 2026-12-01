@@ -70,21 +70,25 @@ timeout, and reboot recovery retain their existing supervisor requirements.
 Experimental architecture/security approval for implementations developed and
 verified exclusively in disposable isolated QEMU/KVM guests may be performed
 by the Goal agent through a dedicated review phase, as explicitly authorized
-by the project owner and documented in `AGENTS.md`. The phase must be separate
-from implementation, evidence-based, record findings/remediation, and repeat
-after material corrections. It is technical self-review, not independent
-review. The project owner is the project's architecture/experimental-scope
-approval authority; the owner authorization and the review evidence must both
-be recorded in the applicable ADR.
+by the project owner. The phase must be separate from implementation and cover
+ownership and trust boundaries, privileges, failure and recovery, concurrency,
+interoperability, unsupported cases, and real isolated testing appropriate to
+the change. Document evidence, findings, remediation, and a clean
+post-remediation review before marking an experimental ADR Accepted. It is
+technical self-review, not independent review. The project owner is the
+project's architecture and experimental-scope approval authority; record both
+the owner's authorization and the review evidence in the applicable ADR.
 
-This approval path does not permit mutation on the WSL/development host,
-production deployment, unrestricted operations, or bypassing mandatory
-security/integration tests. Production deployment or operation outside the
-explicitly authorized isolated scope requires separate project-owner
-operational authorization and independent architecture/security review.
+This approval path is limited to the explicitly approved experiment and its
+verified disposable test environments. It does not permit mutation on the
+WSL/development host, production deployment, unrestricted operations, or
+bypassing mandatory security/integration tests. Production deployment or
+operation outside the explicitly authorized isolated scope requires separate
+project-owner operational authorization and independent architecture/security review.
 Material changes to the reviewed operation subset, resource ownership,
 privileges, recovery supervisor, or environment invalidate the experimental
-approval and require reassessment. Test-only recovery is not production-code
+approval. Reassess material architecture changes and complete the new review
+before enabling changed behavior. Test-only recovery is not production-code
 recovery validation.
 
 No production mutation adapter is approved or enabled. ADR-0005 records
@@ -99,7 +103,11 @@ the supervisor or apply path accesses them. The generic core store is not an
 authorization mechanism and must not be pointed at an attacker-writable
 directory.
 
-Privileged implementation must only ship after network namespace/VM integration tests demonstrate:
+Privileged changes require explicit permission for isolated integration testing.
+Never run firewall mutation tests on the development host. Do not merge a
+privileged backend PR without reviewed isolated integration evidence.
+Privileged implementation must only ship after authorized network namespace/VM
+integration tests demonstrate:
 
 1. `validate` and deterministic `plan` with capability detection.
 2. Immutable checkpoint and durable rollback supervisor **outside the applying CLI process**; not merely an in-memory snapshot.

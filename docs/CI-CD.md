@@ -51,10 +51,10 @@ it does not validate a different host kernel. nftables, iptables, Docker
 networking, IPv4/IPv6, and Tailscale privileged behavior remain system/VM
 coverage and are not claimed by this workflow.
 
-Pull requests use a reduced fast path with x86_64 GNU and musl builds and
-smoke tests. The complete four-target architecture matrix and five-distribution
-smoke matrix run on `main`, schedule, or manual dispatch; the reduced PR path
-does not imply ARM64 coverage.
+Pull requests run the isolated namespace smoke checks, not the compatibility
+build or distro artifact matrix. The complete four-target architecture matrix
+and five-distribution smoke matrix run on `main`, schedule, or normal manual
+dispatch.
 
 Normal compatibility runs also execute `tests/host_namespace.sh` in a disposable
 Docker container with `--network none`, no Docker socket, no capabilities, and a
@@ -121,7 +121,55 @@ operator must review the candidate-bound packet and recovery evidence and
 complete the separate gates. A published experimental binary still does not
 authorize production or development-host operation.
 
-## Current local evidence
+## Local verification
+
+Run `bash scripts/verify.sh` with Bash, Python 3 and a preinstalled Rust
+toolchain (including rustfmt and Clippy) with the locked dependencies already
+cached. The script fails on the first failing check. It checks shell syntax,
+formatting and workflow contracts, runs the installer and recovery-validator
+fixtures, then runs Clippy, workspace tests (including doctests), a locked
+build, and CLI policy fixture checks. Cargo compilation is offline. The
+builds and fixtures write generated artifacts and temporary files, not source
+or the lockfile. No Docker, VM, live firewall, or credentials are needed.
+
+Run `bash scripts/verify.sh --static` when compilation or fixture writes are
+out of scope. It still needs Bash, Python 3, and Cargo with rustfmt. It checks
+the wrapper and `scripts/run-qemu-recovery.sh` syntax, workflow contracts, and
+workspace formatting; it does not satisfy the full local gate. The workflows
+remain the source of truth for hosted checks:
+
+- CI runs the Rust toolchain matrix, focused unit and fixture jobs, and the
+  dependency audit separately. The audit requires the advisory database and
+  is not part of the offline wrapper.
+- Compatibility and release run the applicable isolated namespace and
+  build/artifact matrices. For authorized local namespace or guest runs, use
+  the [integration commands](../tests/integration/README.md) and the
+  [recovery matrix](TEST-MATRIX.md), not the local wrapper. The recovery matrix
+  identifies separately invoked evidence validators and their inputs.
+- When changing the issue #24 acceptance harness, run
+  `python3 -B -m unittest scripts.integration.test_issue24_acceptance` for
+  offline evidence-contract coverage. This uses disposable fixtures and is not
+  guest evidence; see the [issue #24 contract](specs/issue-24-linux-enforcement.md).
+- Apply, recovery, and coexistence changes require the applicable
+  [security gates](SECURITY.md#applyrollback-design-gate) in addition to local
+  verification. Review dependency-direction and adapter boundaries against
+  the [architecture](ARCHITECTURE.md) explicitly; there is no dedicated
+  architecture linter.
+
+### KVM runner fallback
+
+The POS00191 development host may expose `/dev/kvm` but fail an open or ioctl
+with `ENODEV` and expose no `vmx`/`svm` CPU flags. This does not waive required
+guest evidence and is not grounds to use TCG. For an authorized guest run,
+verify the dedicated WSL runner via `ssh jose@psousaj`: check usable KVM, CPU
+flags, QEMU, and Docker. Sync the exact candidate to a separate directory such
+as `~/projects/manyfw-<task>-candidate` without using or overwriting the
+runner's primary ManyFW checkout. Follow the linked integration commands on
+that runner; recheck it after resuming a session or context compaction. Keep
+ordinary builds and tests local where possible. Firewall mutation tests never
+run against the development host.
+
+## Historical local and hosted evidence
 
 Validated locally:
 

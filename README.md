@@ -111,14 +111,14 @@ read-only CLI tools; they do not protect a host or modify firewall rules.
 Unsupported operating systems, architectures, and libc variants fail with an
 error rather than falling back to another binary.
 
-Run the same checks locally as CI:
+Run local verification:
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build --workspace
+bash scripts/verify.sh
 ```
+
+See the [verification guide](docs/CI-CD.md#local-verification) for offline
+prerequisites, static-only checks, and separate CI and guest gates.
 
 ## Safety and scope
 

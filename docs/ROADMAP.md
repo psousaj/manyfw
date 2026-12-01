@@ -8,6 +8,12 @@ was published on 2026-11-05 from commit `07cbf3e`, and the
 subsequently published and verified by its
 [release workflow](https://github.com/psousaj/manyfw/actions/runs/42154037087).
 
+The original issue title prefixes denote roadmap stages, not GitHub milestone
+objects: M0 foundations (#1 then #2); M1 discovery (#3 and #4 can proceed in
+parallel once interfaces settle, then #5 audit, then #6 Explain); M2 planning
+(#7); M3 guarded enforcement (#8, after a reviewed safety gate). Use the
+current release gates below rather than restarting the original queue.
+
 ## v0.1.0 — Read-only scaffold
 - [x] Cargo workspace with one CLI binary
 - [x] TOML parser, simple validation and unit tests
