@@ -404,6 +404,25 @@ fn run_apply(
         return Err("FORWARD Apply requires live Linux Docker revalidation".into());
     }
     let backend = nft_apply::NftBackend;
+    // Non-blocking: the live conflict analysis inside the transaction is the
+    // safety gate. This only tells the operator the reviewed diagnostics may
+    // be outdated because foreign rules changed after planning.
+    let mut warnings = Vec::new();
+    match backend.live_foreign_rules() {
+        Ok(live)
+            if nft_apply::foreign_rules_drift(&bundle.input.backend.observation.rules, &live) =>
+        {
+            warnings.push(
+                "foreign firewall rules changed since planning; Apply re-checked conflicts against the live state, but the reviewed plan diagnostics may be outdated: rediscover and re-plan to review them"
+                    .to_owned(),
+            );
+        }
+        Ok(_) => {}
+        Err(_) => warnings.push(
+            "could not compare foreign firewall rules with the reviewed plan; Apply still re-checks conflicts against the live state"
+                .to_owned(),
+        ),
+    }
     nft_apply::NftBackend::prepare_recovery_storage()?;
     let token_source = OsTokenSource;
     let transaction_id = token_source.token()?;
@@ -428,6 +447,7 @@ fn run_apply(
             "transaction_id": transaction_id,
             "confirmation_token": confirmation.expose_secret(),
             "deadline_seconds": timeout,
+            "warnings": warnings,
             "experimental": true,
             "environment": "disposable-kvm-guest",
             "composition": if bundle.plan.operations.iter().any(|operation| matches!(operation, manyfw_core::backend::PlanOperation::EnsureRule { path: manyfw_core::backend::PacketPath::Forward, .. })) {

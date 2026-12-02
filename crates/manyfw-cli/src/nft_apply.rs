@@ -188,6 +188,24 @@ impl NftBackend {
         Ok(())
     }
 
+    /// Current foreign nftables and readable iptables-legacy rules, in the
+    /// same normalized form the planner observes (ManyFW's table excluded).
+    pub(crate) fn live_foreign_rules(
+        &self,
+    ) -> TxResult<Vec<manyfw_core::backend::ObservedFirewallRule>> {
+        let ruleset = self.ruleset()?;
+        let serialized = serde_json::to_vec(&ruleset)
+            .map_err(|_| backend_error("cannot encode observed nftables state"))?;
+        let mut rules = manyfw_linux::parse_nft_rule_observations(&serialized)
+            .ok_or_else(|| backend_error("cannot analyze current nftables rule state"))?;
+        let legacy = manyfw_linux::observe_legacy_firewall();
+        if !legacy.limitations.is_empty() {
+            return Err(backend_error("legacy firewall state is unknown"));
+        }
+        rules.extend(legacy.rules);
+        Ok(rules)
+    }
+
     /// Full admission check for new mutations: structure, ownership, and
     /// foreign-conflict analysis (including iptables-legacy state).
     fn validate_plan(&self, plan: &TransactionPlan) -> TxResult<()> {
@@ -2675,6 +2693,30 @@ fn secure_directory_owned_by(path: &std::path::Path, expected_uid: u32) -> TxRes
         .map_err(|error| TransactionError::Store(error.to_string()))
 }
 
+/// Reports whether foreign firewall rules differ from those the reviewed plan
+/// observed. Kernel handles are ignored, so a reload of identical rules is not
+/// drift. This is informational: Apply re-runs conflict analysis against the
+/// live state at preflight and again under the transaction lock, and that
+/// analysis is what refuses unsafe allows.
+pub(crate) fn foreign_rules_drift(
+    planned: &[manyfw_core::backend::ObservedFirewallRule],
+    live: &[manyfw_core::backend::ObservedFirewallRule],
+) -> bool {
+    let normalize = |rules: &[manyfw_core::backend::ObservedFirewallRule]| {
+        let mut values = rules
+            .iter()
+            .map(|rule| {
+                let mut rule = rule.clone();
+                rule.handle = None;
+                serde_json::to_string(&rule).unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
+        values.sort();
+        values
+    };
+    normalize(planned) != normalize(live)
+}
+
 /// TODO(#51): re-enable FORWARD Apply by removing this gate (and the
 /// `experimental-forward` feature) only after candidate-bound disposable-KVM
 /// evidence for both Docker firewall modes and a clean Goal
@@ -3251,6 +3293,37 @@ mod tests {
         );
         assert!(error.to_string().contains("iptables-legacy/filter"));
         assert!(error.to_string().contains("resolve the foreign rule"));
+    }
+
+    #[test]
+    fn foreign_rule_drift_ignores_handles_and_order_but_not_new_rules() {
+        let rule = |handle, port| manyfw_core::backend::ObservedFirewallRule {
+            family: AddressFamily::Ipv4,
+            table: "filter".into(),
+            chain: "INPUT".into(),
+            hook: manyfw_core::backend::Hook::Input,
+            priority: Some(0),
+            handle: Some(handle),
+            owner: manyfw_core::backend::Ownership::Unknown,
+            verdict: manyfw_core::backend::ObservedRuleVerdict::Drop,
+            source_subnets: vec!["198.51.100.0/24".parse().unwrap()],
+            destination_subnets: Vec::new(),
+            protocol: Some(Protocol::Tcp),
+            destination_ports: vec![manyfw_core::PortRange {
+                start: port,
+                end: port,
+            }],
+            input_interfaces: Vec::new(),
+            address_family: Some(AddressFamily::Ipv4),
+            analyzable: true,
+        };
+        let planned = vec![rule(1, 22), rule(2, 80)];
+        assert!(!foreign_rules_drift(&planned, &[rule(9, 80), rule(8, 22)]));
+        assert!(foreign_rules_drift(&planned, &[rule(1, 22)]));
+        assert!(foreign_rules_drift(
+            &planned,
+            &[rule(1, 22), rule(2, 80), rule(3, 443)]
+        ));
     }
 
     #[test]

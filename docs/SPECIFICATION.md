@@ -335,7 +335,12 @@ Implemented commands:
   composition fails closed. Only the narrowly reviewed ManyFW-owned `inet`
   input table is changed. Default actions are translated
   with explicit family-scoped nftables fallback rules, never as an unscoped
-  `inet` chain policy. Unsupported or stale plans fail before mutation. Apply
+  `inet` chain policy. Unsupported or stale plans fail before mutation.
+  Foreign-rule conflicts are re-analyzed against the live state before
+  mutation and again under the transaction lock. If foreign rules (kernel
+  handles ignored) differ from those the bundle observed, Apply proceeds only
+  when that live analysis passes and adds a `warnings` entry saying the
+  reviewed diagnostics may be outdated. Apply
   returns a one-time confirmation token and automatically rolls back
   unconfirmed changes at the bounded deadline. After reboot, if the ManyFW
   table is already absent and the recorded checkpoint expected no ManyFW table,
