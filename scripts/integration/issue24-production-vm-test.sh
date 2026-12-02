@@ -1536,8 +1536,10 @@ while True:
     issue51_snapshot_iptables "$name-refresh" before
     vm_ssh sudo nft --json list ruleset \
         >"$evidence/$name-ruleset-before-refresh.json"
-    python3 - "/tmp/issue51-plan-$name-before.json" \
-        "/tmp/issue51-plan-$name-after.json" "$docker_ip_a" "$docker_ip_b" <<'PY'
+    # Plans are copied to the guest's /tmp; this host-side check must read the
+    # host evidence copies written by issue51_plan_from_live_docker.
+    python3 - "$evidence/$name-before-plan.json" \
+        "$evidence/$name-after-plan.json" "$docker_ip_a" "$docker_ip_b" <<'PY'
 import json, sys
 before, after = [json.load(open(path, encoding="utf-8")) for path in sys.argv[1:3]]
 old, new = sys.argv[3:5]
