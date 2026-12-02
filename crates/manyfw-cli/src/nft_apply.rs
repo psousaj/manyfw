@@ -12,6 +12,9 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod forward_check;
+pub(crate) use forward_check::forward_check;
+
 const TABLE: &str = "manyfw";
 const TABLE_MARKER: &str = "manyfw-owner-v1";
 const CHAIN_PRIORITY: i32 = -300;
@@ -871,16 +874,16 @@ fn plan_has_forward_rules(plan: &TransactionPlan) -> bool {
         })
 }
 
-fn validate_live_forward_targets(plan: &TransactionPlan) -> TxResult<()> {
-    if !plan_has_forward_rules(plan) {
-        return Ok(());
-    }
-    let docker = manyfw_core::docker::DockerDiscovery::new(
+fn discover_live_docker() -> manyfw_core::docker::DockerDiscoveryResult {
+    manyfw_core::docker::DockerDiscovery::new(
         super::docker_engine::local_docker_transport(),
         super::DiscoveryClock,
     )
-    .collect();
-    validate_forward_docker_targets(plan, &docker)
+    .collect()
+}
+
+fn validate_live_forward_targets(plan: &TransactionPlan) -> TxResult<()> {
+    validate_forward_docker_targets_with(plan, &discover_live_docker(), verify_forward_nat)
 }
 
 fn run_after_forward_revalidation<T>(
@@ -894,17 +897,10 @@ fn run_after_forward_revalidation<T>(
     mutate()
 }
 
-fn validate_forward_docker_targets(
-    plan: &TransactionPlan,
-    observed: &manyfw_core::docker::DockerDiscoveryResult,
-) -> TxResult<()> {
-    validate_forward_docker_targets_with(plan, observed, |mapping| {
-        manyfw_linux::verify_docker_nat_mapping(mapping)
-            .map(|evidence| evidence.is_some())
-            .map_err(|error| {
-                backend_error(&format!("live Docker DNAT verification failed: {error:?}"))
-            })
-    })
+fn verify_forward_nat(mapping: &manyfw_linux::DockerNatMapping) -> TxResult<bool> {
+    manyfw_linux::verify_docker_nat_mapping(mapping)
+        .map(|evidence| evidence.is_some())
+        .map_err(|error| backend_error(&format!("live Docker DNAT verification failed: {error:?}")))
 }
 
 fn validate_forward_docker_targets_with(
@@ -912,6 +908,19 @@ fn validate_forward_docker_targets_with(
     observed: &manyfw_core::docker::DockerDiscoveryResult,
     verify_nat: impl Fn(&manyfw_linux::DockerNatMapping) -> TxResult<bool>,
 ) -> TxResult<()> {
+    match check_forward_docker_targets_with(plan, observed, verify_nat)? {
+        Some(detail) => Err(backend_error(&detail)),
+        None => Ok(()),
+    }
+}
+
+/// `Some` means definite Docker mapping drift. An error means the mapping
+/// could not be verified; Apply refuses both, but forward-check distinguishes them.
+fn check_forward_docker_targets_with(
+    plan: &TransactionPlan,
+    observed: &manyfw_core::docker::DockerDiscoveryResult,
+    verify_nat: impl Fn(&manyfw_linux::DockerNatMapping) -> TxResult<bool>,
+) -> TxResult<Option<String>> {
     let forward_rules = plan
         .operations
         .iter()
@@ -927,15 +936,13 @@ fn validate_forward_docker_targets_with(
         })
         .collect::<Vec<_>>();
     if forward_rules.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     if observed.completeness != manyfw_core::docker::Completeness::Complete
         || observed.outcome != manyfw_core::docker::CollectionOutcome::Complete
     {
-        return Err(backend_error(
-            "live Docker observation is incomplete; rediscover and re-plan before Apply",
-        ));
+        return Err(backend_error("live Docker observation is incomplete"));
     }
 
     for operation in forward_rules {
@@ -967,7 +974,7 @@ fn validate_forward_docker_targets_with(
                 ));
             }
         };
-        let mut observed_targets = observed
+        let observed_targets = observed
             .containers
             .iter()
             .filter(|container| {
@@ -1019,10 +1026,15 @@ fn validate_forward_docker_targets_with(
             .iter()
             .map(|target| target.address)
             .collect::<BTreeSet<_>>();
-        if planned_targets.is_empty() || observed_targets != planned_targets {
+        if planned_targets.is_empty() {
             return Err(backend_error(
-                "Docker identity, publication, or target addresses changed since planning; rediscover and re-plan before FORWARD Apply",
+                "FORWARD operation has no planned Docker target addresses",
             ));
+        }
+        if observed_targets != planned_targets {
+            return Ok(Some(format!(
+                "Docker identity, publication, or target addresses changed for {selector} on host port {host_port}; rediscover, re-plan, bind, and Apply"
+            )));
         }
         let mapping = manyfw_linux::DockerNatMapping {
             host_address: **host_address,
@@ -1037,9 +1049,8 @@ fn validate_forward_docker_targets_with(
                 "live firewall state does not verify the planned Docker DNAT mapping",
             ));
         }
-        observed_targets.clear();
     }
-    Ok(())
+    Ok(None)
 }
 
 impl TransactionBackend for NftBackend {
@@ -1406,12 +1417,22 @@ impl NftBackend {
             );
         }
         expected.extend(defaults);
-        if !forward_expected.is_empty() {
+        let input_rule_count = expected.len();
+        let expects_forward_chain = !forward_expected.is_empty();
+        if expects_forward_chain {
             expected.push((
                 "manyfw-forward-exception-v1-established-related".into(),
                 forward_established_related_expression(),
             ));
             expected.extend(forward_expected);
+        }
+        let has_forward_chain = state["nftables"].as_array().is_some_and(|objects| {
+            objects
+                .iter()
+                .any(|object| object["chain"]["name"] == "forward")
+        });
+        if has_forward_chain != expects_forward_chain {
+            return Err(TransactionError::OwnershipChanged);
         }
         let mut actual = Vec::new();
         let mut comments = BTreeSet::new();
@@ -1422,7 +1443,12 @@ impl NftBackend {
             let comment = rule["comment"]
                 .as_str()
                 .ok_or(TransactionError::OwnershipChanged)?;
-            if !comments.insert(comment.to_owned()) {
+            let expected_chain = if actual.len() < input_rule_count {
+                "input"
+            } else {
+                "forward"
+            };
+            if rule["chain"] != expected_chain || !comments.insert(comment.to_owned()) {
                 return Err(TransactionError::OwnershipChanged);
             }
             actual.push((comment.to_owned(), rule["expr"].clone()));
@@ -2842,8 +2868,11 @@ fn write_atomic(path: &str, data: Vec<u8>) -> TxResult<()> {
     Ok(())
 }
 
-fn secure_directory_owned_by(path: &std::path::Path, expected_uid: u32) -> TxResult<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+fn recovery_directory_metadata(
+    path: &std::path::Path,
+    expected_uid: u32,
+) -> TxResult<std::fs::Metadata> {
+    use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| TransactionError::Store(error.to_string()))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() || metadata.uid() != expected_uid {
@@ -2851,6 +2880,12 @@ fn secure_directory_owned_by(path: &std::path::Path, expected_uid: u32) -> TxRes
             "unsafe recovery-state directory".into(),
         ));
     }
+    Ok(metadata)
+}
+
+fn secure_directory_owned_by(path: &std::path::Path, expected_uid: u32) -> TxResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    recovery_directory_metadata(path, expected_uid)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
         .map_err(|error| TransactionError::Store(error.to_string()))
 }

@@ -94,6 +94,11 @@ enum Command {
     },
     /// Confirm a transaction using its one-time token.
     Confirm { transaction_id: String },
+    /// Check confirmed Docker FORWARD drops for drift (read-only).
+    ///
+    /// Requires root in a marked disposable KVM guest. Checking does not change
+    /// rules. FORWARD Apply remains gated by the experimental-forward feature.
+    ForwardCheck,
     /// Run the independent recovery worker (normally via the supplied systemd unit).
     Recover {
         #[arg(long)]
@@ -120,6 +125,14 @@ enum ColorChoice {
 
 fn main() {
     let cli = Cli::parse();
+    if matches!(cli.command, Command::ForwardCheck) {
+        let report = nft_apply::forward_check();
+        println!("{}", serde_json::json!(report));
+        if !report.is_success() {
+            std::process::exit(1);
+        }
+        return;
+    }
     let color = color_enabled_for(cli.color, std::io::stderr().is_terminal());
     let structured_error = matches!(
         &cli.command,
@@ -187,7 +200,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::Audit { file, .. }
         | Command::Explain { file, .. }
         | Command::Apply { file, .. } => file,
-        Command::Bind { .. } | Command::Confirm { .. } | Command::Recover { .. } => unreachable!(),
+        Command::Bind { .. }
+        | Command::Confirm { .. }
+        | Command::ForwardCheck
+        | Command::Recover { .. } => unreachable!(),
         Command::Discover { .. } => unreachable!("discovery is handled before policy loading"),
     };
     let input = std::fs::read_to_string(file)?;
@@ -312,6 +328,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Apply { .. }
         | Command::Bind { .. }
         | Command::Confirm { .. }
+        | Command::ForwardCheck
         | Command::Recover { .. } => unreachable!(),
     }
     Ok(())
@@ -496,7 +513,7 @@ fn run_apply(
     }
     nft_apply::NftBackend::require_isolated_guest()?;
     let (bundle, owned_state_binding) = parse_apply_bundle(&std::fs::read(path)?)?;
-    if bundle.plan.operations.iter().any(|operation| {
+    let has_forward_rules = bundle.plan.operations.iter().any(|operation| {
         matches!(
             operation,
             manyfw_core::backend::PlanOperation::EnsureRule {
@@ -504,7 +521,8 @@ fn run_apply(
                 ..
             }
         )
-    }) {
+    });
+    if has_forward_rules {
         #[cfg(target_os = "linux")]
         {
             let observed = bundle.input.observation.docker();
@@ -549,6 +567,12 @@ fn run_apply(
                 .to_owned(),
         ),
     }
+    if has_forward_rules {
+        warnings.push(
+            "FORWARD drops match only the container addresses observed at Apply. Container recreation or IP changes can stop a drop from matching its intended container or cause it to match a reused address. After container changes, re-plan, bind, and Apply. Run `manyfw forward-check` to report drift in the live Docker mappings."
+                .to_owned(),
+        );
+    }
     nft_apply::NftBackend::prepare_recovery_storage()?;
     let token_source = OsTokenSource;
     let transaction_id = token_source.token()?;
@@ -582,7 +606,7 @@ fn run_apply(
             "warnings": warnings,
             "experimental": true,
             "environment": "disposable-kvm-guest",
-            "composition": if bundle.plan.operations.iter().any(|operation| matches!(operation, manyfw_core::backend::PlanOperation::EnsureRule { path: manyfw_core::backend::PacketPath::Forward, .. })) {
+            "composition": if has_forward_rules {
                 "INPUT and FORWARD: drops are terminal for packets reaching their hook; accepts do not override foreign drops or guarantee reachability"
             } else {
                 "INPUT only: drop is terminal for packets reaching this hook; accept does not override foreign drops or guarantee reachability"

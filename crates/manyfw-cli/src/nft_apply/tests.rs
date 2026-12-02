@@ -324,7 +324,7 @@ fn forward_wildcard_host_binding_omits_original_destination_match() {
     }));
 }
 
-fn forward_target_observation(
+pub(super) fn forward_target_observation(
     address: &str,
     host_address: Option<std::net::IpAddr>,
 ) -> manyfw_core::docker::DockerDiscoveryResult {
@@ -385,7 +385,7 @@ fn forward_target_observation(
     }
 }
 
-fn forward_target_plan() -> TransactionPlan {
+pub(super) fn forward_target_plan() -> TransactionPlan {
     use manyfw_core::docker::{ContainerAddress, FieldProvenance, PublicationMechanism};
     let (mut plan, _, _) = interrupted_fixture();
     let operation = plan
@@ -423,7 +423,7 @@ fn forward_target_plan() -> TransactionPlan {
     plan
 }
 
-fn explicit_forward_host() -> Option<std::net::IpAddr> {
+pub(super) fn explicit_forward_host() -> Option<std::net::IpAddr> {
     Some("192.0.2.10".parse().unwrap())
 }
 
@@ -2128,7 +2128,7 @@ fn interrupted_rollback_refuses_foreign_forwarding_and_nat_divergence_before_mut
     assert_eq!(mutations.get(), 1);
 }
 
-fn interrupted_fixture() -> (TransactionPlan, Checkpoint, serde_json::Value) {
+pub(super) fn interrupted_fixture() -> (TransactionPlan, Checkpoint, serde_json::Value) {
     use manyfw_core::transaction::Operation;
     let mut plan = TransactionPlan {
         transaction_id: "interrupted".into(),
