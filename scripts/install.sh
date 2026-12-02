@@ -35,9 +35,10 @@ latest release for the current user in ~/.local/bin and never uses sudo.
 
   VERSION       Release to install, for example 0.3.0 (default: latest)
   --dir DIR     Install into DIR (also: MANYFW_INSTALL_DIR)
-  --system      Install root-owned into /usr/bin; sudo is used only to copy
-                the verified binary. Needed for the privileged experimental
-                commands and the packaged recovery service.
+  --system      Install root-owned into /usr/bin, where 'sudo manyfw' finds
+                it; sudo is used only to copy the verified binary and to
+                check which manyfw root resolves. Needed for the privileged
+                experimental commands and the packaged recovery service.
   --uninstall   Remove only the manyfw executable from the selected location,
                 preserving services, configuration, transaction state, and
                 firewall rules
@@ -176,7 +177,7 @@ place_binary() {
   local source=$1 destination=$2 staged="$2.new.$$"
   if [[ "$SCOPE" == system ]]; then
     if [[ "$(id -u)" -ne 0 ]]; then
-      info "sudo is used only to copy the verified binary into $INSTALL_DIR"
+      info "sudo is used only to copy the verified binary into $INSTALL_DIR and to check which manyfw root resolves"
     fi
     as_owner install -o root -g root -m 0755 "$source" "$staged"
   else
@@ -195,14 +196,32 @@ warn_about_nftables() {
   fi
 }
 
+# After a system install, asks root's own command lookup (sudo's secure_path,
+# or the current PATH when already root) which manyfw a bare `sudo manyfw`
+# runs, so a stale copy earlier in that PATH cannot silently win.
+check_root_resolution() {
+  local destination=$1 resolved
+  resolved="$(as_owner sh -c 'command -v manyfw' 2>/dev/null || true)"
+  if [[ "$resolved" == "$destination" ]]; then
+    success "As root, manyfw resolves to $destination: use sudo manyfw <command>"
+  elif [[ -z "$resolved" ]]; then
+    warn "root does not find manyfw in its PATH; run it by path: sudo $destination <command>"
+  else
+    warn "As root, manyfw resolves to $resolved, which shadows $destination. Remove that copy, or run sudo $destination <command>"
+  fi
+}
+
 post_install_notes() {
+  local destination=$1
+  if [[ "$SCOPE" == system ]]; then
+    check_root_resolution "$destination"
+    return
+  fi
   case ":${PATH}:" in
     *":${INSTALL_DIR%/}:"*) ;;
     *) info "$INSTALL_DIR is not in PATH; add it, for example: export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
   esac
-  if [[ "$SCOPE" != system ]]; then
-    info "Read-only commands run as your user. Privileged experimental commands need a root-owned copy: rerun with --system."
-  fi
+  info "Read-only commands run as your user. sudo does not look in $INSTALL_DIR, so 'sudo manyfw' will not find this copy: privileged experimental commands need the root-owned one from --system."
 }
 
 install_release() {
@@ -231,7 +250,7 @@ install_release() {
   fi
   place_binary "${work}/manyfw" "$destination"
   success "Installed manyfw $version to $destination"
-  post_install_notes
+  post_install_notes "$destination"
 }
 
 uninstall() {

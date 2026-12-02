@@ -164,6 +164,9 @@ for arg in args:
     if arg in ('-o', '-g'):
         skip=True; continue
     clean.append(arg)
+# Root's command lookup uses its own PATH (sudo's secure_path), not the user's.
+if clean[0] == 'sh' and 'MANYFW_TEST_ROOT_PATH' in os.environ:
+    os.execve('/bin/sh', clean, {**os.environ, 'PATH': os.environ['MANYFW_TEST_ROOT_PATH']})
 os.execvp(clean[0], clean)
 """,
         }
@@ -264,6 +267,7 @@ os.execvp(clean[0], clean)
         self.assertFalse((self.system_dir / "manyfw").exists())
         self.assertIn("not in PATH", result.stdout)
         self.assertIn("--system", result.stdout)
+        self.assertIn("'sudo manyfw' will not find this copy", result.stdout)
 
     def test_unwritable_user_directory_fails_without_sudo(self) -> None:
         self.prepare_release()
@@ -292,15 +296,48 @@ os.execvp(clean[0], clean)
             "manyfw 1.2.3",
         )
         escalations = self.logged_calls("sudo")
-        self.assertEqual(len(escalations), 2, escalations)
+        self.assertEqual(len(escalations), 3, escalations)
         self.assertTrue(escalations[0].startswith("install -o root -g root -m 0755 "))
         self.assertTrue(escalations[1].startswith("mv -f -- "))
+        self.assertEqual(escalations[2], "sh -c command -v manyfw")
         self.assertFalse((self.home / ".local" / "bin" / "manyfw").exists())
 
         result = self.run_default("--system", "--uninstall")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.system_dir / "manyfw").exists())
         self.assertTrue(self.logged_calls("sudo")[-1].startswith("rm -- "))
+
+    def test_system_install_reports_which_manyfw_root_resolves(self) -> None:
+        self.prepare_release()
+        system = str(self.system_dir / "manyfw")
+        shadow_dir = self.root / "older-root-bin"
+        shadow_dir.mkdir()
+
+        found = self.run_default(
+            "1.2.3", "--system", MANYFW_TEST_ROOT_PATH=f"{self.system_dir}:/usr/bin:/bin"
+        )
+        self.assertEqual(found.returncode, 0, found.stderr)
+        self.assertIn(f"As root, manyfw resolves to {system}", found.stdout)
+        self.assertIn("sudo manyfw", found.stdout)
+        self.assertNotIn("shadows", found.stdout)
+
+        # A stale copy earlier in root's PATH would win over the new install.
+        shadow = shadow_dir / "manyfw"
+        shadow.write_text("#!/bin/sh\necho 'manyfw 0.3.0'\n", encoding="utf-8")
+        shadow.chmod(0o755)
+        shadowed = self.run_default(
+            "1.2.3",
+            "--system",
+            MANYFW_TEST_ROOT_PATH=f"{shadow_dir}:{self.system_dir}:/usr/bin:/bin",
+        )
+        self.assertEqual(shadowed.returncode, 0, shadowed.stderr)
+        self.assertIn(f"resolves to {shadow}, which shadows {system}", shadowed.stdout)
+        self.assertIn(f"sudo {system}", shadowed.stdout)
+
+        missing = self.run_default("1.2.3", "--system", MANYFW_TEST_ROOT_PATH="/usr/bin:/bin")
+        self.assertEqual(missing.returncode, 0, missing.stderr)
+        self.assertIn("root does not find manyfw in its PATH", missing.stdout)
+        self.assertIn(f"sudo {system}", missing.stdout)
 
     def test_system_and_dir_cannot_be_combined(self) -> None:
         result = self.run_default("--system", "--dir", str(self.install_dir))

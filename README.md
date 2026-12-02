@@ -60,10 +60,12 @@ bash scripts/install.sh --uninstall            # remove only the binary
 bash scripts/install.sh --system               # root-owned copy in /usr/bin
 ```
 
-`--system` is the only mode that uses `sudo`, and only to copy the already
-verified binary. Use it when you need the privileged experimental commands or
-the recovery service: root must never execute a binary from a directory your
-user can write to. The checksum detects corruption, not a compromised release;
+`--system` is the only mode that uses `sudo`: to copy the already verified
+binary and to check which `manyfw` root resolves. Use it when you need the
+privileged experimental commands or the recovery service. `sudo manyfw` does
+not search `~/.local/bin`, and root must never execute a binary from a
+directory your user can write to; `/usr/bin` is in root's `PATH` on every
+supported distribution, and the installer warns if another copy shadows it. The checksum detects corruption, not a compromised release;
 artifact signing is on the [roadmap](docs/ROADMAP.md). Requirements: `curl`,
 `tar`, `sha256sum`, and `ldd` (not needed on Alpine).
 
