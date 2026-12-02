@@ -344,6 +344,23 @@ seam3_forward_reboot_restore() {
         if vm_ssh sudo docker info >/dev/null 2>&1; then docker_ready=yes; break; fi
         sleep 1
     done
+    if [[ "$docker_ready" != yes ]]; then
+        # Capture why dockerd is down after the simulated power loss, then try
+        # one restart. The scenario tests ManyFW restoration, not Docker boot
+        # resilience; the restart is recorded so it stays visible in evidence.
+        vm_ssh sudo systemctl status --no-pager docker \
+            >"$evidence/$name-docker-status-after-reboot.txt" 2>&1 || true
+        vm_ssh sudo journalctl -b --no-pager -u docker -u containerd \
+            >"$evidence/$name-docker-journal-after-reboot.txt" 2>&1 || true
+        printf 'dockerd not ready %ss after reboot; restarting once\n' "$(scaled 60)" \
+            >"$evidence/$name-docker-restart-after-reboot.txt"
+        vm_ssh sudo systemctl restart docker \
+            >>"$evidence/$name-docker-restart-after-reboot.txt" 2>&1 || true
+        for _ in $(seq 1 "$(scaled 60)"); do
+            if vm_ssh sudo docker info >/dev/null 2>&1; then docker_ready=yes; break; fi
+            sleep 1
+        done
+    fi
     [[ "$docker_ready" == yes ]] || die "Docker daemon did not become ready after reboot: $name"
     vm_ssh sudo docker start issue51-forward >/dev/null
     seam3_wait_container_address "$network" "$address" "$name-after-reboot"
