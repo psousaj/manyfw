@@ -98,8 +98,8 @@ unarmed_output=$(vm_ssh sudo manyfw apply --experimental --timeout 20 \
     --file /tmp/issue23-plan-supported.json 2>&1)
 unarmed_status=$?
 set -e
-[[ $unarmed_status -ne 0 && "$unarmed_output" == *"recovery.service is not active"* ]] \
-    || die 'Apply proceeded without a running recovery supervisor'
+[[ $unarmed_status -ne 0 && "$unarmed_output" == *"enabled and active ManyFW recovery supervisor is required"* ]] \
+    || die "Apply was not refused for the stopped recovery supervisor (status $unarmed_status): $unarmed_output"
 printf '%s\n' "$unarmed_output" >"$evidence/recovery-unavailable-refusal.json"
 vm_ssh sudo systemctl start manyfw-recovery.service
 for _ in $(seq 1 20); do

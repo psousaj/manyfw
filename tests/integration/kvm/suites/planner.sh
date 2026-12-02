@@ -18,10 +18,15 @@ guest_cap_eff=$(vm_ssh sudo awk '/^CapEff:/ { print $2 }' /proc/self/status)
 (( (16#$guest_cap_eff & (1 << 12)) != 0 )) \
     || die "guest root lacks effective CAP_NET_ADMIN (CapEff=$guest_cap_eff); refusing privileged tests"
 
-cargo test --locked -p manyfw-core --test planner_netns --no-run
-binary=$(find "$REPO_ROOT/target/debug/deps" -maxdepth 1 -type f \
-    -name 'planner_netns-*' -perm /111 -printf '%T@ %p\n' \
-    | sort -nr | head -1 | cut -d' ' -f2-)
+# Ask Cargo where it put the test executable; its build-dir layout varies
+# between Cargo versions, so never search target/ for it.
+binary=$(cargo test --locked -p manyfw-core --test planner_netns --no-run \
+    --message-format=json \
+    | python3 -c 'import json, sys
+paths = [m["executable"] for m in map(json.loads, sys.stdin)
+         if m.get("reason") == "compiler-artifact" and m.get("executable")
+         and m["target"]["name"] == "planner_netns"]
+print(paths[-1] if paths else "")')
 [[ -n "$binary" && -x "$binary" ]] || die 'planner_netns test executable was not built'
 guest_binary=/tmp/manyfw-planner-netns-test
 vm_scp_to "$binary" "$guest_binary"
