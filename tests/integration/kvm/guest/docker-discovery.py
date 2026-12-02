@@ -396,9 +396,15 @@ def main():
             iptables = command(["iptables-save"], check=False).stdout
             ip6tables = command(["ip6tables-save"], check=False).stdout
             nft = command(["nft", "list", "ruleset"], check=False).stdout
+            def save_rules(text):
+                # iptables-save comment lines only carry a generation
+                # timestamp; comparing them fails when the second ticks over.
+                rules = "\n".join(line for line in text.splitlines() if not line.startswith("#"))
+                return re.sub(r"\[\d+:\d+\]", "[COUNTERS]", rules)
+
             return (
-                re.sub(r"\[\d+:\d+\]", "[COUNTERS]", iptables),
-                re.sub(r"\[\d+:\d+\]", "[COUNTERS]", ip6tables),
+                save_rules(iptables),
+                save_rules(ip6tables),
                 re.sub(r"counter packets \d+ bytes \d+", "counter packets X bytes Y", nft),
             )
 
