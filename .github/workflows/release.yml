@@ -105,7 +105,7 @@ jobs:
         name: Verify planner packet verdicts and read-only behavior
         env:
           MANYFW_PLANNER_TEST_IMAGE: postgres:17
-        run: bash tests/planner_readonly_namespace.sh
+        run: bash tests/integration/namespace/planner-readonly.sh
       - if: steps.release.outputs.should_release == 'true'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - if: steps.release.outputs.should_release == 'true'

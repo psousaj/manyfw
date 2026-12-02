@@ -129,7 +129,7 @@ def read_line(process, timeout):
 def main():
     if len(sys.argv) != 5:
         raise SystemExit(
-            "usage: issue51-forward-packet.py <planner-bundle> "
+            "usage: docker-forward-packet.py <planner-bundle> "
             "<published-host-address> <planned-source-address> <outside-source-address>"
         )
     plan = pathlib.Path(sys.argv[1])

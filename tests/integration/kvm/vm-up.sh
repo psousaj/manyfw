@@ -2,7 +2,7 @@
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=vm-lib.sh
-source "$SCRIPT_DIR/vm-lib.sh"
+source "$SCRIPT_DIR/lib/vm-lib.sh"
 check_host_prerequisites
 
 run_id="mfw-$(date -u +%Y%m%dT%H%M%SZ)-$$"
@@ -42,4 +42,4 @@ GUEST
 printf 'VM ready: %s\n' "$run_id"
 printf 'VM state: %s\nSSH: 127.0.0.1:%s (forward bound to loopback only)\n' \
     "$CURRENT_DIR" "$(cat "$CURRENT_DIR/ssh-port")"
-printf 'Run scripts/integration/vm-test.sh [binary-path] to execute issue #3 acceptance.\n'
+printf 'Run tests/integration/kvm/suites/docker-discovery.sh [binary-path] to execute issue #3 acceptance.\n'

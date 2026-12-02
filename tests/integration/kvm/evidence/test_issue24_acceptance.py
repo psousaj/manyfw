@@ -689,7 +689,7 @@ class AcceptanceTests(unittest.TestCase):
     def test_producer_reject_json_accepted_for_both_families(self):
         # Synthetic producer-shaped JSON, checked against the producer's actual
         # pure verifier as well as the aggregate; no guest/runtime claim.
-        source = pathlib.Path(__file__).with_name('issue24-linux-packet-guest.py').read_text()
+        source = (pathlib.Path(__file__).parent.parent / 'guest' / 'issue24-linux-packet-guest.py').read_text()
         method = next(n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.FunctionDef)
                       and n.name == 'verify_reject')
         method.decorator_list = []
@@ -724,7 +724,7 @@ class AcceptanceTests(unittest.TestCase):
                 self.assertFalse(self.result()['generic_linux_accepted'])
 
     def test_required_packet_ledger_matches_producer_without_running_it(self):
-        source = pathlib.Path(__file__).with_name('issue24-linux-packet-guest.py').read_text()
+        source = (pathlib.Path(__file__).parent.parent / 'guest' / 'issue24-linux-packet-guest.py').read_text()
         tree = ast.parse(source)
         method = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
                       and n.name == 'expected_cases')
@@ -736,7 +736,7 @@ class AcceptanceTests(unittest.TestCase):
 
 
 class SshProbeTimeoutTests(unittest.TestCase):
-    probe_helper = pathlib.Path(__file__).with_name('ssh-probe.sh')
+    probe_helper = (pathlib.Path(__file__).parent.parent / 'lib' / 'ssh-probe.sh')
 
     def classifies_as_expected_timeout(self, output):
         result = subprocess.run(

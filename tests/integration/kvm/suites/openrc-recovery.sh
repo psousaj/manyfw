@@ -8,7 +8,7 @@ export MANYFW_VM_DISK_NAME=alpine-openrc-overlay.qcow2
 export MANYFW_GUEST_USER=alpine
 export MANYFW_VM_PRIVILEGE_COMMAND=doas
 # shellcheck source=vm-lib.sh
-source "$SCRIPT_DIR/vm-lib.sh"
+source "$SCRIPT_DIR/../lib/vm-lib.sh"
 export TMPDIR=${TMPDIR:-"$VM_ROOT/tmp"}
 export MANYFW_VM_SSH_CONNECT_TIMEOUT=${MANYFW_VM_SSH_CONNECT_TIMEOUT:-5}
 mkdir -p -- "$TMPDIR"
@@ -148,7 +148,7 @@ cleanup() {
                 fi
             fi
             MANYFW_VM_ROOT="$VM_ROOT" MANYFW_VM_DISK_NAME="$MANYFW_VM_DISK_NAME" \
-                bash "$SCRIPT_DIR/vm-down.sh" >"$evidence/vm-down.log" 2>&1 || status=1
+                bash "$KVM_DIR/vm-down.sh" >"$evidence/vm-down.log" 2>&1 || status=1
         else
             printf 'QEMU identity verification failed; guest state retained at %s\n' \
                 "$CURRENT_DIR" >>"$evidence/cleanup-warning.txt"
@@ -283,9 +283,9 @@ vm_scp_to "$binary" /tmp/manyfw
 vm_scp_to "$VM_ROOT/issue8-openrc-ssh-plan.json" /tmp/issue8-openrc-ssh-plan.json
 vm_scp_to "$VM_ROOT/issue8-openrc-cli-plan.json" /tmp/issue8-openrc-cli-plan.json
 vm_scp_to "$REPO_ROOT/packaging/openrc/manyfw-recovery" /tmp/manyfw-recovery
-vm_scp_to "$SCRIPT_DIR/issue24-nft-test-shim.sh" /tmp/manyfw-nft-test-shim
-vm_scp_to "$SCRIPT_DIR/issue24-redacted-apply.py" /tmp/issue24-redacted-apply.py
-vm_scp_to "$SCRIPT_DIR/issue24-wait-transaction.py" /tmp/issue24-wait-transaction.py
+vm_scp_to "$KVM_DIR/lib/nft-test-shim.sh" /tmp/manyfw-nft-test-shim
+vm_scp_to "$KVM_DIR/lib/redacted-apply.py" /tmp/issue24-redacted-apply.py
+vm_scp_to "$KVM_DIR/lib/wait-transaction.py" /tmp/issue24-wait-transaction.py
 vm_ssh sudo install -d -m 0755 /usr/local/sbin
 vm_ssh sudo install -m 0755 /tmp/manyfw /usr/bin/manyfw
 vm_ssh sudo install -m 0755 /tmp/manyfw-nft-test-shim /usr/local/sbin/nft
@@ -347,7 +347,7 @@ vm_ssh sudo issue24-wait-transaction rolled_back 30 "$cli_kill_id" >/dev/null
 vm_ssh sudo nft list table inet manyfw >/dev/null 2>&1 \
     && die 'ManyFW state remained after recovery from CLI SIGKILL'
 vm_ssh sudo nft --json list table inet issue8_foreign >"$evidence/foreign-after-cli-recovery.json"
-python3 "$SCRIPT_DIR/assert-openrc-foreign-state.py" \
+python3 "$KVM_DIR/guest/assert-openrc-foreign-state.py" \
     "$evidence/foreign-ruleset-before.json" "$evidence/foreign-after-cli-recovery.json"
 vm_ssh sudo rc-service manyfw-recovery status >"$evidence/openrc-status-after-cli-kill.txt"
 printf '%s\n' "$cli_kill_id" >"$evidence/cli-kill-transaction-id.txt"
@@ -401,7 +401,7 @@ vm_ssh sudo issue24-wait-transaction rolled_back 20 "$ssh_loss_id" >/dev/null
 vm_ssh sudo nft list table inet manyfw >/dev/null 2>&1 \
     && die 'ManyFW table remained after connectivity-loss rollback'
 vm_ssh sudo nft --json list table inet issue8_foreign >"$evidence/foreign-after-ssh-recovery.json"
-python3 "$SCRIPT_DIR/assert-openrc-foreign-state.py" \
+python3 "$KVM_DIR/guest/assert-openrc-foreign-state.py" \
     "$evidence/foreign-ruleset-before.json" "$evidence/foreign-after-ssh-recovery.json"
 printf '%s\n' "$ssh_loss_id" >"$evidence/ssh-loss-transaction-id.txt"
 
@@ -412,7 +412,7 @@ vm_ssh sudo issue24-wait-transaction confirmation 20 >"$evidence/reboot-pending-
 reboot_id=$(cat "$evidence/reboot-pending-transaction-id.txt")
 before_boot=$(vm_ssh sudo cat /proc/sys/kernel/random/boot_id)
 printf '%s\n' "$before_boot" >"$evidence/boot-id-before-reboot.txt"
-python3 "$SCRIPT_DIR/issue8-qmp-reset.py" "$CURRENT_DIR/qmp.sock" \
+python3 "$KVM_DIR/lib/qmp-reset.py" "$CURRENT_DIR/qmp.sock" \
     >"$evidence/qmp-reset-response.txt"
 rebooted=no
 for attempt in $(seq 1 180); do

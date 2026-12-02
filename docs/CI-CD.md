@@ -56,7 +56,7 @@ build or distro artifact matrix. The complete four-target architecture matrix
 and five-distribution smoke matrix run on `main`, schedule, or normal manual
 dispatch.
 
-Normal compatibility runs also execute `tests/host_namespace.sh` in a disposable
+Normal compatibility runs also execute `tests/integration/namespace/host-discovery.sh` in a disposable
 Docker container with `--network none`, no Docker socket, no capabilities, and a
 read-only root filesystem. This tests live host-source collection in an isolated
 network namespace; it does not inspect or mutate firewall rules. The image is
@@ -147,7 +147,7 @@ remain the source of truth for hosted checks:
   [recovery matrix](TEST-MATRIX.md), not the local wrapper. The recovery matrix
   identifies separately invoked evidence validators and their inputs.
 - When changing the issue #24 acceptance harness, run
-  `python3 -B -m unittest scripts.integration.test_issue24_acceptance` for
+  `python3 -B -m unittest discover -s tests/integration/kvm/evidence -p 'test_*.py'` for
   offline evidence-contract coverage. This uses disposable fixtures and is not
   guest evidence; see the [issue #24 contract](specs/issue-24-linux-enforcement.md).
 - Apply, recovery, and coexistence changes require the applicable
@@ -179,7 +179,7 @@ Validated locally:
 - shell syntax validation for `scripts/run-qemu-recovery.sh`
 - candidate-bound recovery report validation with all critical scenarios
 - disposable read-only network-namespace discovery with
-  `MANYFW_HOST_TEST_IMAGE=postgres:17.4 bash tests/host_namespace.sh`
+  `MANYFW_HOST_TEST_IMAGE=postgres:17.4 bash tests/integration/namespace/host-discovery.sh`
 
 Validated by the v0.2.0 GitHub Actions release run:
 

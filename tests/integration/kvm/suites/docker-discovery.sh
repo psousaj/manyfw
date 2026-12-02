@@ -2,7 +2,7 @@
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=vm-lib.sh
-source "$SCRIPT_DIR/vm-lib.sh"
+source "$SCRIPT_DIR/../lib/vm-lib.sh"
 check_host_prerequisites
 [[ -f "$CURRENT_DIR/.manyfw-owned" && -f "$CURRENT_DIR/run-id" ]] \
     || die 'no harness-owned guest exists; run vm-up.sh first'
@@ -24,7 +24,7 @@ guest_policy=/tmp/manyfw-issue3-policy.toml
 guest_evidence=/tmp/manyfw-issue3-evidence
 
 vm_scp_to "$binary" "$guest_binary"
-vm_scp_to "$SCRIPT_DIR/../../tests/integration/docker/issue-3.py" "$guest_suite"
+vm_scp_to "$KVM_DIR/guest/docker-discovery.py" "$guest_suite"
 vm_scp_to "$REPO_ROOT/examples/manyfw.toml" "$guest_policy"
 vm_ssh sudo chmod 0755 "$guest_binary"
 vm_ssh sudo chmod 0644 "$guest_suite"

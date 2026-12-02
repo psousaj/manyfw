@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=vm-lib.sh
-source "$SCRIPT_DIR/vm-lib.sh"
+source "$SCRIPT_DIR/../lib/vm-lib.sh"
 check_host_prerequisites
 
 export MANYFW_VM_QMP=1
@@ -16,9 +16,9 @@ candidate_sha=$(git -C "$REPO_ROOT" rev-parse HEAD)
 if [[ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
     source_digest=$(
         cd "$REPO_ROOT"
-        sha256sum scripts/integration/vm-lib.sh \
-            scripts/integration/recovery-fixture.sh \
-            scripts/integration/recovery-vm-test.sh \
+        sha256sum tests/integration/kvm/lib/vm-lib.sh \
+            tests/integration/kvm/suites/recovery-fixture.sh \
+            tests/integration/kvm/suites/recovery-fixture-gate.sh \
             scripts/validate-recovery-gate.py \
             scripts/test_validate_recovery_gate.py \
             | sha256sum | awk '{print $1}'
@@ -117,7 +117,7 @@ started=1
 start_guest "$run_id"
 vm_ssh sudo apt-get update
 vm_ssh sudo apt-get install -y iproute2 nftables iptables python3
-vm_scp_to "$SCRIPT_DIR/recovery-fixture.sh" /tmp/manyfw-recovery-fixture.sh
+vm_scp_to "$KVM_DIR/suites/recovery-fixture.sh" /tmp/manyfw-recovery-fixture.sh
 vm_ssh sudo install -m 0755 /tmp/manyfw-recovery-fixture.sh /usr/local/sbin/manyfw-recovery-fixture
 vm_ssh sudo /usr/local/sbin/manyfw-recovery-fixture install
 [[ "$(vm_ssh systemd-detect-virt)" == kvm ]] || die 'SSH target is not a KVM guest'

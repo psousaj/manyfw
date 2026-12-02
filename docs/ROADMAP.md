@@ -25,7 +25,7 @@ current release gates below rather than restarting the original queue.
 - [x] End-to-end observation of Docker publishers and host network state
   - [x] Read-only host interfaces, addresses, listeners, and routes for the current namespace
   - [x] Netlink/Socket Diagnostics primary sources with explicit sysfs/procfs fallback limitations
-  - [x] Disposable network-namespace discovery smoke test (`tests/host_namespace.sh`)
+  - [x] Disposable network-namespace discovery smoke test (`tests/integration/namespace/host-discovery.sh`)
   - [x] Docker observation DTOs, stable metadata identity, and endpoint normalization
 - [x] Concrete read-only Docker API transport and CLI snapshot collection
 - [x] Live Docker/host discovery, audit, and Explain smoke-tested with real local observations ([evidence](validation/v0.2.0-discovery.md))

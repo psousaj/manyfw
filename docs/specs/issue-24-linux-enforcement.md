@@ -88,7 +88,7 @@ remain unsupported/unknown unless separately measured; this suite neither
 disables nor exhaustively detects them. Evidence must not imply control over
 those paths or production authorization.
 
-`scripts/integration/issue24-acceptance.py` verifies evidence gates only; it
+`tests/integration/kvm/evidence/issue24-acceptance.py` verifies evidence gates only; it
 does not consume review attestations or grant acceptance. The final review and
 its disposition belong in the ADR/task record so an evidence bundle cannot
 self-assert approval.

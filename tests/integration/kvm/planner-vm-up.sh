@@ -2,7 +2,7 @@
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=vm-lib.sh
-source "$SCRIPT_DIR/vm-lib.sh"
+source "$SCRIPT_DIR/lib/vm-lib.sh"
 check_host_prerequisites
 
 run_id="mfw-planner-$(date -u +%Y%m%dT%H%M%SZ)-$$"

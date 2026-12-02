@@ -51,7 +51,7 @@ def endpoint(container, *, address, protocol, host_port, container_port, family)
 
 def main():
     if len(sys.argv) != 4:
-        fail("usage: issue-3.py <run-id> <manyfw-binary> <evidence-directory>")
+        fail("usage: docker-discovery.py <run-id> <manyfw-binary> <evidence-directory>")
     run_id, manyfw_path, evidence_arg = sys.argv[1:]
     marker = pathlib.Path("/etc/manyfw-disposable-vm")
     if not marker.is_file() or marker.read_text().strip() != run_id:

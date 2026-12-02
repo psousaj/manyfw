@@ -88,7 +88,7 @@ source limitations, temporal inconsistencies, and unknown process ownership.
   interface/address state only inside the test container's isolated network
   namespace; the ManyFW collector remains read-only, and the test does not alter
   the development host firewall or routing configuration.
-- `bash tests/host_namespace.sh` first runs the collector in a disposable Docker
+- `bash tests/integration/namespace/host-discovery.sh` first runs the collector in a disposable Docker
   network namespace with `--network none`, no Docker socket, and no capabilities.
   A second disposable `--network none` container grants only `NET_ADMIN` to the
   fixture setup, toggles loopback state, and adds documentation-only IPv4/IPv6

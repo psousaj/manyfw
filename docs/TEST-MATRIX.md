@@ -366,7 +366,8 @@ claim.
 
 ## Disposable VM fixture execution (historical scope)
 
-`scripts/integration/recovery-vm-test.sh` provisions a fresh QEMU/KVM Ubuntu
+`tests/integration/kvm/suites/recovery-fixture-gate.sh` (formerly
+`scripts/integration/recovery-vm-test.sh`) provisions a fresh QEMU/KVM Ubuntu
 guest using the existing cloud-image harness. It installs nftables and
 iptables only inside that disposable guest. The test-only fixture creates its
 own uniquely named nftables table or iptables/ip6tables chains, then inserts
@@ -400,7 +401,7 @@ Run the matrix with a locally provisioned Ubuntu cloud image and KVM access:
 
 ```sh
 MANYFW_VM_ROOT="$HOME/.cache/manyfw-issue24" \
-  scripts/integration/recovery-vm-test.sh
+  tests/integration/kvm/suites/recovery-fixture-gate.sh
 ```
 
 The harness never mutates the development host firewall. It verifies the

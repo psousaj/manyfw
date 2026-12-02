@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 image="${MANYFW_HOST_TEST_IMAGE:-debian:bookworm-slim}"
 
 command -v docker >/dev/null 2>&1 || {

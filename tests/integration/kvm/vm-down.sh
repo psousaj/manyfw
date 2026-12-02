@@ -2,7 +2,7 @@
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=vm-lib.sh
-source "$SCRIPT_DIR/vm-lib.sh"
+source "$SCRIPT_DIR/lib/vm-lib.sh"
 [[ -f "$CURRENT_DIR/.manyfw-owned" ]] \
     || die "refusing to remove state not marked as harness-owned: $CURRENT_DIR"
 if [[ ! -f "$CURRENT_DIR/qemu.pid" ]]; then

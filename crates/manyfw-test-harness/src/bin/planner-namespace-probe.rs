@@ -1,5 +1,5 @@
 //! Test probe that runs the real pure planner inside the disposable namespace
-//! used by `tests/planner_readonly_namespace.sh`.
+//! used by `tests/integration/namespace/planner-readonly.sh`.
 
 use manyfw_core::backend::{
     AddressFamily, BackendCapabilityObservation, BackendKind, BackendMode, BackendObservation,

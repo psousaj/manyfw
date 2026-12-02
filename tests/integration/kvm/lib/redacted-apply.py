@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 if len(sys.argv) != 4:
-    raise SystemExit("usage: issue24-redacted-apply.py PLAN TIMEOUT OUTPUT")
+    raise SystemExit("usage: redacted-apply.py PLAN TIMEOUT OUTPUT")
 
 plan, timeout, output = sys.argv[1:]
 result = subprocess.run(

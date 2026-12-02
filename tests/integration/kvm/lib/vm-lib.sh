@@ -3,7 +3,9 @@
 set -euo pipefail
 
 INTEGRATION_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-REPO_ROOT=$(git -C "$INTEGRATION_DIR/../.." rev-parse --show-toplevel)
+REPO_ROOT=$(git -C "$INTEGRATION_DIR" rev-parse --show-toplevel)
+# Root of the KVM suites: lib/, suites/, guest/, and evidence/ live under it.
+KVM_DIR=$(cd -- "$INTEGRATION_DIR/.." && pwd)
 VM_ROOT=${MANYFW_VM_ROOT:-${XDG_CACHE_HOME:-"$HOME/.cache"}/manyfw-integration}
 mkdir -p -- "$VM_ROOT"
 VM_ROOT=$(cd -- "$VM_ROOT" && pwd)

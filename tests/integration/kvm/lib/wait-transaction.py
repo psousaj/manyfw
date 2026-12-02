@@ -8,7 +8,7 @@ import sys
 import time
 
 if len(sys.argv) not in (3, 4):
-    raise SystemExit("usage: issue24-wait-transaction.py STATE TIMEOUT_SECONDS [TRANSACTION_ID]")
+    raise SystemExit("usage: wait-transaction.py STATE TIMEOUT_SECONDS [TRANSACTION_ID]")
 
 expected, timeout = sys.argv[1], float(sys.argv[2])
 transaction_id = sys.argv[3] if len(sys.argv) == 4 else None

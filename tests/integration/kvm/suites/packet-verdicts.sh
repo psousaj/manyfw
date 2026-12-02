@@ -2,7 +2,7 @@
 # No privileged host commands: all packet operations run in the verified guest.
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-source "$SCRIPT_DIR/vm-lib.sh"
+source "$SCRIPT_DIR/../lib/vm-lib.sh"
 check_host_prerequisites
 mkdir -m 0700 -p "$VM_ROOT/tmp"
 export TMPDIR="$VM_ROOT/tmp"
@@ -25,7 +25,7 @@ cleanup() {
         if [[ "${MANYFW_KEEP_VM:-0}" == 1 ]]; then
             teardown=diagnostic-retained
             rc=1
-        elif "$SCRIPT_DIR/vm-down.sh" >"$evidence/vm-down.log" 2>&1; then
+        elif "$KVM_DIR/vm-down.sh" >"$evidence/vm-down.log" 2>&1; then
             teardown=destroyed
         else
             teardown=failed
@@ -78,7 +78,7 @@ git -C "$REPO_ROOT" rev-parse HEAD >"$evidence/commit.txt"
 git -C "$REPO_ROOT" diff --binary HEAD >"$evidence/worktree.patch"
 vm_ssh uname -a >"$evidence/guest-kernel.txt"
 vm_ssh cat /etc/os-release >"$evidence/guest-os.txt"
-sha256sum "$binary" "$SCRIPT_DIR/issue24-linux-packet-guest.py" >"$evidence/artifacts.sha256"
+sha256sum "$binary" "$KVM_DIR/guest/issue24-linux-packet-guest.py" >"$evidence/artifacts.sha256"
 python3 - "$REPO_ROOT" "$evidence/source-manifest.json" <<'PY'
 import hashlib, json, pathlib, subprocess, sys
 root = pathlib.Path(sys.argv[1])
@@ -113,7 +113,7 @@ vm_ssh sudo test ! -e "$guest_dir" || die 'guest evidence directory already exis
 vm_ssh sudo install -d -m 0700 "$guest_dir"
 vm_scp_to "$binary" /tmp/issue24-linux-manyfw
 vm_scp_to "$REPO_ROOT/packaging/systemd/manyfw-recovery.service" /tmp/issue24-linux-manyfw-recovery.service
-vm_scp_to "$SCRIPT_DIR/issue24-linux-packet-guest.py" /tmp/issue24-linux-packet-guest.py
+vm_scp_to "$KVM_DIR/guest/issue24-linux-packet-guest.py" /tmp/issue24-linux-packet-guest.py
 vm_scp_to "$evidence/seed.json" /tmp/issue24-linux-seed.json
 for family in v4 v6; do
     vm_scp_to "$evidence/host-binding-$family.json" "/tmp/issue24-host-binding-$family.json"
@@ -127,7 +127,7 @@ expected_sha=$(sha256sum "$binary" | awk '{print $1}')
 installed_sha=$(vm_ssh sudo sha256sum /usr/bin/manyfw | awk '{print $1}')
 [[ "$expected_sha" == "$installed_sha" ]] || die 'installed binary hash mismatch'
 printf '%s  /usr/bin/manyfw\n' "$installed_sha" >"$evidence/installed-binary.sha256"
-expected_helper_sha=$(sha256sum "$SCRIPT_DIR/issue24-linux-packet-guest.py" | awk '{print $1}')
+expected_helper_sha=$(sha256sum "$KVM_DIR/guest/issue24-linux-packet-guest.py" | awk '{print $1}')
 installed_helper_sha=$(vm_ssh sudo sha256sum /tmp/issue24-linux-packet-guest.py | awk '{print $1}')
 [[ "$expected_helper_sha" == "$installed_helper_sha" ]] || die 'installed helper hash mismatch'
 printf '%s  /tmp/issue24-linux-packet-guest.py\n' "$installed_helper_sha" >>"$evidence/installed-binary.sha256"

@@ -2,7 +2,7 @@
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=vm-lib.sh
-source "$SCRIPT_DIR/vm-lib.sh"
+source "$SCRIPT_DIR/../lib/vm-lib.sh"
 check_host_prerequisites
 [[ -f "$CURRENT_DIR/.manyfw-owned" && -f "$CURRENT_DIR/run-id" ]] \
     || die 'no harness-owned disposable guest; run vm-up.sh first'
@@ -39,7 +39,7 @@ python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["inpu
 
 vm_scp_to "$binary" "$guest_binary"
 vm_scp_to "$REPO_ROOT/packaging/systemd/manyfw-recovery.service" /tmp/manyfw-recovery.service
-vm_scp_to "$SCRIPT_DIR/normalize-nft-state.py" /tmp/normalize-nft-state.py
+vm_scp_to "$KVM_DIR/lib/normalize-nft-state.py" /tmp/normalize-nft-state.py
 for variant in supported unsupported timeout; do
     vm_scp_to "$evidence/input-$variant.json" "/tmp/issue23-input-$variant.json"
 done
@@ -168,5 +168,5 @@ vm_ssh sudo systemctl stop mfw-issue23-listener.service || true
 
 printf 'Issue #23 real apply evidence: %s\n' "$evidence"
 if [[ "${MANYFW_KEEP_VM:-0}" != 1 ]]; then
-    "$SCRIPT_DIR/vm-down.sh"
+    "$KVM_DIR/vm-down.sh"
 fi

@@ -145,7 +145,7 @@ jobs:
           MANYFW_HOST_TEST_IMAGE: debian:bookworm-slim
         shell: bash
         run: |
-          if bash tests/host_namespace.sh; then
+          if bash tests/integration/namespace/host-discovery.sh; then
             exit 0
           else
             status=$?
@@ -170,7 +170,7 @@ jobs:
       - name: Verify planner verdicts and read-only behavior in a disposable namespace
         env:
           MANYFW_PLANNER_TEST_IMAGE: postgres:17
-        run: bash tests/planner_readonly_namespace.sh
+        run: bash tests/integration/namespace/planner-readonly.sh
 
   distro-smoke:
     name: smoke ${{ matrix.distribution }}
