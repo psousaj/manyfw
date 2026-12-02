@@ -22,11 +22,11 @@ mkdir -m 0700 -p -- "$evidence"
 chmod 0700 "$evidence"
 guest_binary=/tmp/manyfw-issue23
 
-TMPDIR="$VM_ROOT/tmp" cargo run --quiet -p manyfw --example issue23_bundle \
+TMPDIR="$VM_ROOT/tmp" cargo run --locked --quiet -p manyfw-test-harness --bin input-apply-bundle \
     >"$evidence/bundle-supported.json"
-TMPDIR="$VM_ROOT/tmp" cargo run --quiet -p manyfw --example issue23_bundle -- unsupported \
+TMPDIR="$VM_ROOT/tmp" cargo run --locked --quiet -p manyfw-test-harness --bin input-apply-bundle -- unsupported \
     >"$evidence/bundle-unsupported.json"
-TMPDIR="$VM_ROOT/tmp" cargo run --quiet -p manyfw --example issue23_bundle -- timeout \
+TMPDIR="$VM_ROOT/tmp" cargo run --locked --quiet -p manyfw-test-harness --bin input-apply-bundle -- timeout \
     >"$evidence/bundle-timeout.json"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["plan"]["preconditions"]["input_fingerprint"]="stale-fingerprint"; json.dump(d,open(sys.argv[2],"w"))' \
     "$evidence/bundle-supported.json" "$evidence/bundle-stale.json"

@@ -320,9 +320,9 @@ grep -qx ENABLED=no /etc/ufw/ufw.conf
 # TODO(#51): FORWARD Apply is compiled out of default builds until accepted;
 # this disposable-KVM evidence build opts in explicitly.
 TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw --features experimental-forward
-TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw --features experimental-forward --example issue51_bundle
+TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw-test-harness --bin docker-forward-bundle
 built_binary="$REPO_ROOT/target/release/manyfw"
-issue51_bundle_binary="$REPO_ROOT/target/release/examples/issue51_bundle"
+docker_forward_bundle_binary="$REPO_ROOT/target/release/docker-forward-bundle"
 binary=${1:-$built_binary}
 [[ -x "$binary" ]] || die "ManyFW executable missing: $binary"
 binary_sha256=$(sha256sum "$binary" | awk '{print $1}')
@@ -335,18 +335,18 @@ guest_os=$(vm_ssh sudo bash -c '. /etc/os-release; printf "%s" "$PRETTY_NAME"')
     printf 'candidate_commit=%s\n' "$candidate_commit"
     printf 'candidate_worktree_sha256=%s\n' "$candidate_worktree_digest"
     printf 'binary_sha256=%s\n' "$binary_sha256"
-    printf 'issue51_bundle_sha256=%s\n' "$(sha256sum "$issue51_bundle_binary" | awk '{print $1}')"
+    printf 'docker_forward_bundle_sha256=%s\n' "$(sha256sum "$docker_forward_bundle_binary" | awk '{print $1}')"
     printf 'guest=%s\n' "$guest_os"
 } >"$evidence/metadata.txt"
 vm_scp_to "$binary" /tmp/manyfw-issue24
-vm_scp_to "$issue51_bundle_binary" /tmp/issue51-bundle
+vm_scp_to "$docker_forward_bundle_binary" /tmp/docker-forward-bundle
 vm_scp_to "$SCRIPT_DIR/issue51-forward-packet.py" /tmp/issue51-forward-packet.py
 vm_scp_to "$REPO_ROOT/packaging/systemd/manyfw-recovery.service" /tmp/manyfw-recovery.service
 vm_scp_to "$SCRIPT_DIR/issue24-nft-test-shim.sh" /tmp/issue24-nft-test-shim
 vm_scp_to "$SCRIPT_DIR/issue24-wait-transaction.py" /tmp/issue24-wait-transaction.py
 vm_scp_to "$SCRIPT_DIR/issue24-redacted-apply.py" /tmp/issue24-redacted-apply.py
 vm_ssh sudo install -m 0755 /tmp/manyfw-issue24 /usr/bin/manyfw
-vm_ssh sudo install -m 0755 /tmp/issue51-bundle /usr/local/bin/issue51-bundle
+vm_ssh sudo install -m 0755 /tmp/docker-forward-bundle /usr/local/bin/docker-forward-bundle
 vm_ssh sudo install -m 0755 /tmp/issue51-forward-packet.py /usr/local/bin/issue51-forward-packet
 installed_binary_sha256=$(vm_ssh sudo sha256sum /usr/bin/manyfw | awk '{print $1}')
 [[ "$installed_binary_sha256" == "$binary_sha256" ]] || die 'guest binary hash mismatch'
@@ -362,9 +362,9 @@ vm_ssh sudo systemctl daemon-reload
 vm_ssh sudo systemctl enable --now manyfw-recovery.service
 vm_ssh sudo systemctl is-active --quiet manyfw-recovery.service
 
-TMPDIR="$VM_ROOT/tmp" cargo run --quiet -p manyfw --example issue23_bundle \
+TMPDIR="$VM_ROOT/tmp" cargo run --locked --quiet -p manyfw-test-harness --bin input-apply-bundle \
     >"$evidence/bundle-v4.json"
-TMPDIR="$VM_ROOT/tmp" cargo run --quiet -p manyfw --example issue23_bundle -- ipv6 \
+TMPDIR="$VM_ROOT/tmp" cargo run --locked --quiet -p manyfw-test-harness --bin input-apply-bundle -- ipv6 \
     >"$evidence/bundle-v6.json"
 ssh_source=$(vm_ssh bash -c 'printf "%s\n" "$SSH_CONNECTION"' | awk 'NR == 1 {print $1}')
 python3 - "$ssh_source" <<'PY'
@@ -373,7 +373,7 @@ address = ipaddress.ip_address(sys.argv[1])
 if address.version != 4 or address.is_unspecified or address.is_multicast:
     raise SystemExit("SSH test requires the actual non-wildcard IPv4 peer address")
 PY
-TMPDIR="$VM_ROOT/tmp" cargo run --quiet -p manyfw --example issue23_bundle -- ssh "$ssh_source" \
+TMPDIR="$VM_ROOT/tmp" cargo run --locked --quiet -p manyfw-test-harness --bin input-apply-bundle -- ssh "$ssh_source" \
     >"$evidence/bundle-ssh.json"
 runtime_nft_version=$(vm_ssh sudo /usr/sbin/nft --version)
 runtime_kernel_version=$(vm_ssh sudo uname -r)
@@ -653,7 +653,7 @@ issue51_plan_from_live_docker() {
         source=198.18.51.2/32
     fi
     vm_ssh sudo manyfw discover --output /tmp/issue51-observation.json
-    vm_ssh sudo /usr/local/bin/issue51-bundle \
+    vm_ssh sudo /usr/local/bin/docker-forward-bundle \
         /tmp/issue51-observation.json issue51-web "$source" "$mode" \
         "/tmp/$evidence_name-verified-dnat-rule.json" \
         >"$evidence/$evidence_name-input.json"

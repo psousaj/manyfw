@@ -6,6 +6,19 @@ socket, namespace, firewall, routes, or interfaces. The QEMU user network has
 one SSH forward bound to `127.0.0.1`; the guest has its own overlay-backed
 `/var/lib/docker` and firewall namespace.
 
+## Test harness binaries
+
+Helpers that generate planner bundles or probe packet verdicts live in the
+`crates/manyfw-test-harness` crate (`publish = false`), not in the product
+crates. It is excluded from `default-members`, so release builds never pull in
+its `manyfw-core/test-support` dependency; `--workspace` builds still compile it.
+
+| Binary | Used by |
+| --- | --- |
+| `input-apply-bundle` | INPUT apply, packet, recovery, and OpenRC KVM suites |
+| `docker-forward-bundle` | Docker FORWARD drop scenarios in the production KVM suite |
+| `planner-namespace-probe` | `tests/planner_readonly_namespace.sh` |
+
 ## Requirements and commands
 
 On an x86_64 Linux/WSL2 host install QEMU, KVM, OpenSSH, `curl`, `python3`,

@@ -96,14 +96,14 @@ for name in sorted(set(filter(None, names))):
         entries.append({'path': relative, 'deleted': True})
 pathlib.Path(sys.argv[2]).write_text(json.dumps({'contract_version': 'issue24-linux-packets-v5', 'sources': entries}, indent=2)+'\n')
 PY
-TMPDIR="$VM_ROOT/tmp" cargo run --quiet -p manyfw --example issue23_bundle >"$evidence/seed.json"
+TMPDIR="$VM_ROOT/tmp" cargo run --locked --quiet -p manyfw-test-harness --bin input-apply-bundle >"$evidence/seed.json"
 test_nft_version=$(vm_ssh nft --version)
 test_kernel_version=$(vm_ssh uname -r)
 vm_ssh sudo nft -j list ruleset >/dev/null
 for family in v4 v6; do
     MANYFW_TEST_NFT_VERSION="$test_nft_version" \
     MANYFW_TEST_KERNEL_VERSION="$test_kernel_version" \
-        cargo run --quiet -p manyfw --example issue23_bundle -- "host-binding-$family" \
+        cargo run --locked --quiet -p manyfw-test-harness --bin input-apply-bundle -- "host-binding-$family" \
         >"$evidence/host-binding-$family.json"
 done
 vm_ssh sudo test ! -e /var/lib/manyfw || die 'fresh guest required (no existing transaction store)'

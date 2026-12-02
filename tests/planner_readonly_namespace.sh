@@ -22,7 +22,7 @@ docker image inspect "$image" >/dev/null 2>&1 || not_applicable "image is not ca
 
 repo_root="$(cd "$repo_root" && pwd -P)"
 nft="$(readlink -f "$nft")"
-cargo build --locked -p manyfw-core --example planner_readonly_probe
+cargo build --locked -p manyfw-test-harness --bin planner-namespace-probe
 
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
@@ -44,7 +44,7 @@ docker run --rm \
   --security-opt=no-new-privileges \
   --read-only --tmpfs /tmp:rw,nosuid,nodev,size=16m \
   --log-driver=none \
-  --mount "type=bind,src=$repo_root/target/debug/examples/planner_readonly_probe,dst=/usr/local/bin/planner_readonly_probe,readonly" \
+  --mount "type=bind,src=$repo_root/target/debug/planner-namespace-probe,dst=/usr/local/bin/planner-namespace-probe,readonly" \
   --mount "type=bind,src=$nft,dst=/mnt/nft,readonly" \
   --mount "type=bind,src=$tmp_dir/nft-libs,dst=/host-libs,readonly" \
   --entrypoint sh "$image" -ec '
@@ -52,18 +52,18 @@ docker run --rm \
     command -v setpriv >/dev/null 2>&1 || { echo "setpriv is required in the test image" >&2; exit 1; }
     # The test-only reference installer converts the actual typed planner
     # operation into an isolated nft rule; it is not production apply code.
-    /usr/local/bin/planner_readonly_probe --install-plan
+    /usr/local/bin/planner-namespace-probe --install-plan
     setpriv --bounding-set=-net_admin --inh-caps=-net_admin --ambient-caps=-net_admin \
       --reuid=65534 --regid=65534 --clear-groups \
-      /usr/local/bin/planner_readonly_probe --packet-allow
+      /usr/local/bin/planner-namespace-probe --packet-allow
     setpriv --bounding-set=-net_admin --inh-caps=-net_admin --ambient-caps=-net_admin \
       --reuid=65534 --regid=65534 --clear-groups \
-      /usr/local/bin/planner_readonly_probe --packet-drop
+      /usr/local/bin/planner-namespace-probe --packet-drop
     nft list chain inet manyfw_probe input > /tmp/verdict-counters.txt
     grep -Eq '45123.*counter[[:space:]]+packets[[:space:]]+[1-9][0-9]*[[:space:]]+bytes[[:space:]]+[1-9][0-9]*.*accept' /tmp/verdict-counters.txt
     grep -Eq '45124.*counter[[:space:]]+packets[[:space:]]+[1-9][0-9]*[[:space:]]+bytes[[:space:]]+[1-9][0-9]*.*drop' /tmp/verdict-counters.txt
     nft -j list ruleset > /tmp/before-blocked-install.json
-    if /usr/local/bin/planner_readonly_probe --install-plan --blocked > /dev/null 2> /tmp/blocked-install.err; then
+    if /usr/local/bin/planner-namespace-probe --install-plan --blocked > /dev/null 2> /tmp/blocked-install.err; then
       echo "blocked planner output must not be installed" >&2
       exit 1
     fi
@@ -72,11 +72,11 @@ docker run --rm \
     nft -j list ruleset > /tmp/before.json
     setpriv --bounding-set=-net_admin --inh-caps=-net_admin --ambient-caps=-net_admin \
       --reuid=65534 --regid=65534 --clear-groups \
-      /usr/local/bin/planner_readonly_probe > /tmp/planner.out
+      /usr/local/bin/planner-namespace-probe > /tmp/planner.out
     grep -q '"Applicable"' /tmp/planner.out
     setpriv --bounding-set=-net_admin --inh-caps=-net_admin --ambient-caps=-net_admin \
       --reuid=65534 --regid=65534 --clear-groups \
-      /usr/local/bin/planner_readonly_probe --blocked > /tmp/planner-blocked.out
+      /usr/local/bin/planner-namespace-probe --blocked > /tmp/planner-blocked.out
     grep -q '"Blocked"' /tmp/planner-blocked.out
     nft -j list ruleset > /tmp/after.json
     cmp /tmp/before.json /tmp/after.json

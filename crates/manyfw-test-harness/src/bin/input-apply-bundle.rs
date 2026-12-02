@@ -31,16 +31,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "host-binding-v6" => Some("fd24:0::1".parse()?),
         _ => None,
     };
-    let nft_runtime = if host_binding.is_some() {
-        Some(NftRuntimeCapability {
-            nf_tables: CapabilityState::Supported,
-            nft_binary: CapabilityState::Supported,
-            nft_version: Some(std::env::var("MANYFW_TEST_NFT_VERSION")?),
-            kernel_version: Some(std::env::var("MANYFW_TEST_KERNEL_VERSION")?),
-        })
-    } else {
-        None
-    };
+    // Synthetic bundles declare the guest's nft runtime when the harness
+    // supplies it, and otherwise a healthy one. Either way Apply independently
+    // re-checks the live runtime in the guest before mutating anything.
+    let nft_runtime = Some(
+        match (
+            std::env::var("MANYFW_TEST_NFT_VERSION"),
+            std::env::var("MANYFW_TEST_KERNEL_VERSION"),
+        ) {
+            (Ok(nft_version), Ok(kernel_version)) => NftRuntimeCapability {
+                nf_tables: CapabilityState::Supported,
+                nft_binary: CapabilityState::Supported,
+                nft_version: Some(nft_version),
+                kernel_version: Some(kernel_version),
+            },
+            _ if host_binding.is_some() => {
+                return Err("host-binding bundles require MANYFW_TEST_NFT_VERSION and MANYFW_TEST_KERNEL_VERSION".into());
+            }
+            _ => manyfw_core::fixtures::healthy_nft_runtime(),
+        },
+    );
     if let Some(address) = host_binding {
         host.addresses
             .records

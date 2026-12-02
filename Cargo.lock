@@ -784,6 +784,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "manyfw-test-harness"
+version = "0.4.0"
+dependencies = [
+ "ipnet",
+ "manyfw-core",
+ "manyfw-linux",
+ "serde_json",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,5 +1,14 @@
 [workspace]
-members = ["crates/manyfw-core", "crates/manyfw-cli", "crates/manyfw-linux"]
+members = [
+    "crates/manyfw-core",
+    "crates/manyfw-cli",
+    "crates/manyfw-linux",
+    "crates/manyfw-test-harness",
+]
+# The test harness enables manyfw-core's `test-support` feature. Keep it out
+# of default builds (including release) so features never unify into the
+# shipped binary; `--workspace` builds still compile and lint it.
+default-members = ["crates/manyfw-core", "crates/manyfw-cli", "crates/manyfw-linux"]
 resolver = "2"
 
 [workspace.package]

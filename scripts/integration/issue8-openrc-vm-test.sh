@@ -270,12 +270,12 @@ printf '%s  manyfw\n' "$binary_sha" >"$evidence/manyfw-binary.sha256"
 printf 'base=%s\nworktree_sha256=%s\nbinary_sha256=%s\n' \
     "$candidate_base" "$(cat "$evidence/worktree-sha256.txt")" "$binary_sha" \
     >"$evidence/candidate-binding.txt"
-TMPDIR="$VM_ROOT/tmp" cargo run --quiet -p manyfw --example issue23_bundle \
+TMPDIR="$VM_ROOT/tmp" cargo run --locked --quiet -p manyfw-test-harness --bin input-apply-bundle \
     >"$VM_ROOT/issue8-openrc-cli-plan.json"
 ssh_source=$(vm_ssh bash -c 'printf "%s\\n" "$SSH_CONNECTION"' | awk 'NR == 1 {print $1}')
 [[ -n "$ssh_source" ]] || die 'cannot determine the actual QEMU user-network SSH peer'
 printf '%s\n' "$ssh_source" >"$evidence/ssh-source-address.txt"
-TMPDIR="$VM_ROOT/tmp" cargo run --quiet -p manyfw --example issue23_bundle -- ssh "$ssh_source" \
+TMPDIR="$VM_ROOT/tmp" cargo run --locked --quiet -p manyfw-test-harness --bin input-apply-bundle -- ssh "$ssh_source" \
     >"$VM_ROOT/issue8-openrc-ssh-plan.json"
 cp "$VM_ROOT/issue8-openrc-cli-plan.json" "$evidence/cli-plan.json"
 cp "$VM_ROOT/issue8-openrc-ssh-plan.json" "$evidence/ssh-loss-plan.json"
