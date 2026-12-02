@@ -2350,10 +2350,10 @@ fn validate_checkpoint_address(value: &serde_json::Value, family: u8) -> TxResul
                         let maximum = if family == 4 { 32 } else { 128 };
                         prefix.len() != 2
                             || !valid_address(address)
-                            || !prefix
+                            || prefix
                                 .get("len")
                                 .and_then(Value::as_u64)
-                                .is_some_and(|length| length <= maximum)
+                                .is_none_or(|length| length > maximum)
                     })
                 {
                     return Err(invalid());

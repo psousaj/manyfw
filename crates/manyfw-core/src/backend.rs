@@ -50,10 +50,11 @@ impl NftRuntimeCapability {
         }
         if self.nft_binary != CapabilityState::Supported {
             errors.push(format!("nft executable is {:?}", self.nft_binary));
-        } else if !self
+        } else if self
             .nft_version
             .as_deref()
-            .is_some_and(|value| parse_nft_version(value).is_some_and(|v| v >= MINIMUM_NFT_VERSION))
+            .and_then(parse_nft_version)
+            .is_none_or(|version| version < MINIMUM_NFT_VERSION)
         {
             errors.push(format!(
                 "nft version {:?} is missing, malformed or below {}.{}.{}",
@@ -1163,24 +1164,23 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             }
         }
     }
-    if !operations.is_empty()
-        && !backend
-            .observation
-            .resources
-            .iter()
-            .any(|resource| resource.ownership == Ownership::Manyfw)
-        && !(verified_forward_drop_plan
-            && backend.capabilities.ownership_boundary == CapabilityState::Supported
-            && operations.iter().any(|operation| {
-                matches!(
-                    operation,
-                    PlanOperation::EnsureRule {
-                        path: PacketPath::Forward,
-                        ..
-                    }
-                )
-            }))
-    {
+    let owned_resource_observed = backend
+        .observation
+        .resources
+        .iter()
+        .any(|resource| resource.ownership == Ownership::Manyfw);
+    let forward_drop_creates_owned_scope = verified_forward_drop_plan
+        && backend.capabilities.ownership_boundary == CapabilityState::Supported
+        && operations.iter().any(|operation| {
+            matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    path: PacketPath::Forward,
+                    ..
+                }
+            )
+        });
+    if !(operations.is_empty() || owned_resource_observed || forward_drop_creates_owned_scope) {
         reasons.push(BlockReason::Unknown {
             detail: "no ManyFW-owned backend resource was observed".into(),
         });
