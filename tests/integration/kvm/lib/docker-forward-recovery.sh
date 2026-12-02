@@ -312,8 +312,9 @@ seam3_forward_reboot_restore() {
         || die "checkpoint lacks the ManyFW forward chain: $name"
     seam3_owned_table_mentions "$evidence/$name-checkpoint.json" "$address" \
         || die "checkpoint lacks the planned container target: $name"
-    # Long fixed deadline: only the boot change may expire this transaction.
-    output=$(apply_plan /tmp/issue24-plan-v4.json 600)
+    # Longest deadline Apply accepts (1-300 s): only the boot change should
+    # expire this transaction.
+    output=$(apply_plan /tmp/issue24-plan-v4.json 300)
     save_apply "$name-pending-apply" "$output"
     pending_id=$(seam3_json_field "$output" transaction_id)
     wait_state confirmation 10 "$pending_id" >/dev/null
