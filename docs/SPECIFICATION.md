@@ -333,7 +333,9 @@ Implemented commands:
   the FORWARD drops of the latest confirmed transaction with live Docker
   identity, publication, and container targets, and reports `in_sync`,
   `drifted`, `no_forward_rules`, or `unknown` (non-zero exit for drift or
-  unknown). Unknown is never reported as in sync.
+  unknown). Unknown is never reported as in sync. It detects changes to the
+  recorded identity, publication, or container targets; it cannot detect a
+  container recreated with an identical mapping.
 - `manyfw apply --file <planner-bundle.json> --experimental [--timeout N]` is an
   isolated experimental operation, not a supported production firewall
   manager. It requires root in a marked KVM guest, an active explicitly
