@@ -234,6 +234,97 @@ fn docker_ingress_interfaces(
     Ok(interfaces)
 }
 
+/// True when an earlier rule in the same Docker NAT chain provably cannot
+/// match this publication's packets: before any statement or verdict, it has
+/// an exact `==` predicate on a different L4 protocol, destination port, or
+/// host destination address. Anything else is treated as possibly shadowing.
+fn nft_rule_provably_disjoint(
+    expressions: &[serde_json::Value],
+    expected_family: &str,
+    expected_protocol: &str,
+    mapping: &DockerNatMapping,
+) -> bool {
+    let differs_from_host_port = |right: Option<&serde_json::Value>| {
+        right
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|port| port != u64::from(mapping.host_port))
+    };
+    for expression in expressions {
+        if expression.get("counter").is_some() {
+            continue;
+        }
+        let Some(matcher) = expression.get("match") else {
+            // A statement or verdict executes before any disjoint predicate.
+            return false;
+        };
+        if matcher.get("op").and_then(serde_json::Value::as_str) != Some("==") {
+            continue;
+        }
+        let right = matcher.get("right");
+        if let Some(payload) = matcher.pointer("/left/payload") {
+            let protocol = payload.get("protocol").and_then(serde_json::Value::as_str);
+            let field = payload.get("field").and_then(serde_json::Value::as_str);
+            let disjoint = match (protocol, field) {
+                (Some(protocol @ ("tcp" | "udp")), Some("dport")) => {
+                    protocol != expected_protocol || differs_from_host_port(right)
+                }
+                (Some("th"), Some("dport")) => differs_from_host_port(right),
+                (Some(family), Some("daddr")) if family == expected_family => {
+                    let observed = right
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|value| value.parse::<IpAddr>().ok());
+                    matches!((observed, mapping.host_address), (Some(observed), Some(expected)) if observed != expected)
+                }
+                _ => false,
+            };
+            if disjoint {
+                return true;
+            }
+        } else if matcher
+            .pointer("/left/meta/key")
+            .and_then(serde_json::Value::as_str)
+            == Some("l4proto")
+            && right
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|protocol| {
+                    matches!(protocol, "tcp" | "udp") && protocol != expected_protocol
+                })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// iptables-save counterpart of `nft_rule_provably_disjoint`, for a DOCKER
+/// chain rule whose every token was understood by the parser.
+fn iptables_rule_provably_disjoint(
+    destination: Option<&str>,
+    protocol: Option<&str>,
+    host_port: Option<u16>,
+    expected_protocol: &str,
+    mapping: &DockerNatMapping,
+) -> bool {
+    if protocol
+        .is_some_and(|protocol| matches!(protocol, "tcp" | "udp") && protocol != expected_protocol)
+    {
+        return true;
+    }
+    if protocol == Some(expected_protocol)
+        && host_port.is_some_and(|port| port != mapping.host_port)
+    {
+        return true;
+    }
+    match (destination, mapping.host_address) {
+        (Some(value), Some(expected)) => value
+            .parse::<ipnet::IpNet>()
+            .ok()
+            .or_else(|| value.parse::<IpAddr>().ok().map(ipnet::IpNet::from))
+            .is_some_and(|network| !network.contains(&expected)),
+        _ => false,
+    }
+}
+
 fn planned_sources_disjoint_from(mapping: &DockerNatMapping, excluded: ipnet::IpNet) -> bool {
     let Some(target) = mapping.targets.first() else {
         return false;
@@ -502,7 +593,12 @@ fn nft_json_docker_dnat(
                             expressions.iter().any(|expression| {
                                 expression.get("match").is_none()
                                     && expression.get("counter").is_none()
-                            })
+                            }) && !nft_rule_provably_disjoint(
+                                expressions,
+                                expected_family,
+                                expected_protocol,
+                                mapping,
+                            )
                         })
             })
         {
@@ -748,9 +844,19 @@ fn iptables_save_docker_dnat(
         if matches_mapping {
             return (!shadowed).then(|| line.to_owned());
         }
-        if jump.is_some() {
+        if jump.is_some()
+            && !(predicates_supported
+                && iptables_rule_provably_disjoint(
+                    destination,
+                    protocol,
+                    host_port,
+                    expected_protocol,
+                    mapping,
+                ))
+        {
             // Any earlier jump, return, or verdict in the user chain may
-            // shadow the matching DNAT entry for this packet.
+            // shadow the matching DNAT entry for this packet, unless every
+            // token parsed and a predicate proves it cannot match.
             shadowed = true;
         }
         None
@@ -2196,6 +2302,51 @@ mod tests {
                 }}),
             );
         assert!(nft_json_docker_dnat(&shadowed_nft_rule, &mapping, &no_interfaces).is_none());
+        // A second publication on another port earlier in the chain is
+        // provably disjoint and must not block this one.
+        let second_publication = |port: u64, protocol: &str| {
+            let mut document = document.clone();
+            document["nftables"].as_array_mut().unwrap().insert(
+                1,
+                serde_json::json!({"rule": {
+                    "family": "ip", "table": "docker-bridges",
+                    "chain": "nat-prerouting-and-output",
+                    "expr": [
+                        {"match": {
+                            "op": "==",
+                            "left": {"payload": {"protocol": "ip", "field": "daddr"}},
+                            "right": "198.18.51.1"
+                        }},
+                        {"match": {
+                            "op": "==",
+                            "left": {"payload": {"protocol": protocol, "field": "dport"}},
+                            "right": port
+                        }},
+                        {"counter": {"packets": 0, "bytes": 0}},
+                        {"dnat": {"addr": "172.18.0.9", "port": 8080}}
+                    ]
+                }}),
+            );
+            document
+        };
+        assert!(
+            nft_json_docker_dnat(&second_publication(18081, "tcp"), &mapping, &no_interfaces)
+                .is_some()
+        );
+        assert!(
+            nft_json_docker_dnat(&second_publication(18080, "udp"), &mapping, &no_interfaces)
+                .is_some()
+        );
+        assert!(
+            nft_json_docker_dnat(&second_publication(18080, "tcp"), &mapping, &no_interfaces)
+                .is_none()
+        );
+        let mut statement_first = second_publication(18081, "tcp");
+        statement_first["nftables"][1]["rule"]["expr"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, serde_json::json!({"accept": null}));
+        assert!(nft_json_docker_dnat(&statement_first, &mapping, &no_interfaces).is_none());
         let mut contradictory_destination = document.clone();
         contradictory_destination["nftables"][1]["rule"]["expr"]
             .as_array_mut()
@@ -2413,6 +2564,36 @@ mod tests {
         let exact = ":PREROUTING ACCEPT [0:0]\n:DOCKER - [0:0]\n-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER\n-A DOCKER -d 198.18.51.1/32 ! -i br-test -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.18.0.2:8080";
         let interfaces = std::collections::BTreeSet::from(["eth0".to_owned()]);
         assert!(iptables_save_docker_dnat(exact, &mapping, true, &interfaces).is_some());
+        let with_earlier = |rule: &str| {
+            exact.replace(
+                "\n-A DOCKER -d 198.18.51.1/32",
+                &format!("\n{rule}\n-A DOCKER -d 198.18.51.1/32"),
+            )
+        };
+        // Earlier publications on another port, protocol, or host address are
+        // provably disjoint; anything not fully understood still shadows.
+        for disjoint in [
+            "-A DOCKER -d 198.18.51.1/32 ! -i br-test -p tcp -m tcp --dport 18081 -j DNAT --to-destination 172.18.0.9:8080",
+            "-A DOCKER -d 198.18.51.1/32 ! -i br-test -p udp -m udp --dport 18080 -j DNAT --to-destination 172.18.0.9:8080",
+            "-A DOCKER -d 198.18.51.7/32 ! -i br-test -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.18.0.9:8080",
+        ] {
+            assert!(
+                iptables_save_docker_dnat(&with_earlier(disjoint), &mapping, true, &interfaces)
+                    .is_some(),
+                "{disjoint}"
+            );
+        }
+        for shadowing in [
+            "-A DOCKER -d 198.18.51.1/32 ! -i br-test -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.18.0.9:8080",
+            "-A DOCKER -i br-test -j RETURN",
+            "-A DOCKER -p tcp -m comment --comment x --dport 18081 -j DROP",
+        ] {
+            assert!(
+                iptables_save_docker_dnat(&with_earlier(shadowing), &mapping, true, &interfaces)
+                    .is_none(),
+                "{shadowing}"
+            );
+        }
         assert!(
             iptables_save_docker_dnat(exact, &mapping, true, &std::collections::BTreeSet::new())
                 .is_none()
