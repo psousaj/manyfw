@@ -184,7 +184,10 @@ Alpine base images once (`tests/integration/kvm/fetch-images.sh`) and caches
 them with `actions/cache`, keyed on `tests/integration/kvm/lib/images.env`;
 suites re-verify each digest before using a cached copy, and fall back to
 downloading on a cache miss. Guest package installs inside the VMs are not
-cached. Suite jobs set `MANYFW_KVM_TIME_SCALE=3`, which multiplies only
+cached. The production recovery evidence contract is
+`issue24-linux-packets-v4`; its `rollback_timeliness` scenario requires
+rollback within the persisted monotonic deadline plus a fixed 10 s margin
+that the time scale never widens. Suite jobs set `MANYFW_KVM_TIME_SCALE=3`, which multiplies only
 observer patience (state polling, SSH connect/retry budgets, guest boot), never
 transaction deadlines or "nothing happens for N seconds" checks. The run uses the dispatched ref, so dispatch it on the
 candidate branch. Evidence still needs the candidate-bound gates and review

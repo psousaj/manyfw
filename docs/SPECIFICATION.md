@@ -467,7 +467,10 @@ there is no repository-relative default policy path.
   checkpoint integrity, ownership/fingerprint checks, scoped restoration, and
   actual resource verification. It does not relax Apply's active-supervisor
   prerequisite or replace independent recovery for unattended interrupted
-  transactions.
+  transactions. Foreign changes during the confirmation window, such as
+  Docker container recreation, make the automatic rollback refuse and keep the
+  transaction as a critical `rollback_failure`: remediate the foreign state
+  back to its post-Apply state, then run `manyfw recover --rollback <id>`.
 
 Apply is not enabled by default and is not authorized on development/WSL or
 production hosts. The test harness must verify disposable VM identity from

@@ -352,8 +352,9 @@ class Suite:
         unbound = self.directory/(name+'.unbound.json')
         unbound.write_text(json.dumps(generated))
         bundle = self.directory/(name+'.bundle.json')
-        # Apply requires a bundle bound to the current ManyFW-owned table;
-        # bind (read-only) immediately before each Apply.
+        # Apply requires a bound bundle. Operators bind at review time
+        # (`plan --input X --bind`); this harness re-binds each reused fixture
+        # plan just before Apply on purpose (read-only).
         bound = self.ns(
             'm24target', 'env',
             'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',

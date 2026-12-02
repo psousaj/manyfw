@@ -12,8 +12,9 @@ if len(sys.argv) != 4:
     raise SystemExit("usage: redacted-apply.py PLAN TIMEOUT OUTPUT")
 
 plan, timeout, output = sys.argv[1:]
-# Apply requires a bundle bound to the current ManyFW-owned table. Suites reuse
-# plans across rollbacks, so bind the unbound plan immediately before Apply.
+# Apply requires a bound bundle. Operators bind at review time
+# (`plan --input X --bind`); suites reuse fixture plans across rollbacks, so
+# this test helper re-binds each unbound plan just before Apply on purpose.
 bound_descriptor, bound_name = tempfile.mkstemp(
     prefix=f".{Path(plan).name}.", suffix=".bound.json", dir=Path(plan).parent
 )

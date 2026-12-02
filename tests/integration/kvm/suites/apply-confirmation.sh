@@ -65,8 +65,9 @@ vm_scp_to "$evidence/plan-unsupported.json" /tmp/issue23-plan-unsupported.json
 vm_scp_to "$evidence/plan-timeout.json" /tmp/issue23-plan-timeout.json
 
 # Apply requires a bundle bound to the ManyFW-owned table (`inet manyfw`) it
-# will replace. Bind each reused plan immediately before its Apply so every
-# scenario keeps its semantics while the stale-binding refusal stays active.
+# will replace. Operators bind at review time (`plan --input X --bind`); this
+# harness re-binds each reused fixture plan just before its Apply on purpose so
+# every scenario keeps its semantics, and tests the stale-binding refusal separately.
 bind_plan() {
     local plan=$1 bound=$2
     vm_ssh sudo manyfw bind --file "$plan" --output "$bound"
