@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::{
     Action, InterfaceSelector, NormalizedPolicy, PortScope, Protocol, Rule, Selector, Zone,
@@ -2178,64 +2177,7 @@ fn planner_scenarios_match_versioned_golden_artifacts() {
             }));
         }
         let actual = serde_json::to_string_pretty(&plan).unwrap() + "\n";
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden/planner")
-            .join(format!("{name}.json"));
-        if std::env::var_os("UPDATE_PLANNER_GOLDENS").is_some() {
-            std::fs::write(path, &actual).expect("write planner golden");
-            continue;
-        }
-        let expected = match name {
-            "host-only" => include_str!("../../tests/golden/planner/host-only.json"),
-            "nft-runtime-missing-nf-tables" => {
-                include_str!("../../tests/golden/planner/nft-runtime-missing-nf-tables.json")
-            }
-            "nft-runtime-missing-binary" => {
-                include_str!("../../tests/golden/planner/nft-runtime-missing-binary.json")
-            }
-            "nft-runtime-old" => include_str!("../../tests/golden/planner/nft-runtime-old.json"),
-            "docker-iptables" => {
-                include_str!("../../tests/golden/planner/docker-iptables.json")
-            }
-            "docker-iptables-without-docker-user" => {
-                include_str!("../../tests/golden/planner/docker-iptables-without-docker-user.json")
-            }
-            "docker-native-nftables" => {
-                include_str!("../../tests/golden/planner/docker-native-nftables.json")
-            }
-            "docker-unknown-firewall-mode" => {
-                include_str!("../../tests/golden/planner/docker-unknown-firewall-mode.json")
-            }
-            "docker-userland-proxy" => {
-                include_str!("../../tests/golden/planner/docker-userland-proxy.json")
-            }
-            "mixed-managers" => {
-                include_str!("../../tests/golden/planner/mixed-managers.json")
-            }
-            "conflicting-hook-priorities" => {
-                include_str!("../../tests/golden/planner/conflicting-hook-priorities.json")
-            }
-            "unknown-capability" => {
-                include_str!("../../tests/golden/planner/unknown-capability.json")
-            }
-            "foreign-drop-v4-before" => {
-                include_str!("../../tests/golden/planner/foreign-drop-v4-before.json")
-            }
-            "foreign-drop-v4-after" => {
-                include_str!("../../tests/golden/planner/foreign-drop-v4-after.json")
-            }
-            "foreign-drop-v6" => {
-                include_str!("../../tests/golden/planner/foreign-drop-v6.json")
-            }
-            "foreign-drop-possible" => {
-                include_str!("../../tests/golden/planner/foreign-drop-possible.json")
-            }
-            "foreign-drop-redundant" => {
-                include_str!("../../tests/golden/planner/foreign-drop-redundant.json")
-            }
-            _ => unreachable!("scenario list is exhaustive"),
-        };
-        assert_eq!(actual, expected, "planner golden changed: {name}");
+        crate::test_support::assert_golden("planner", name, &actual);
     }
 }
 

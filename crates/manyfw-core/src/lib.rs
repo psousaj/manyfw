@@ -1007,4 +1007,6 @@ fn ports_overlap(left: &PortScope, right: &PortScope) -> bool {
 use PolicyError::Validation;
 
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;

@@ -1,4 +1,3 @@
-
 use super::*;
 
 fn snapshot_for_identities(identities: &[&str]) -> snapshot::ObservationSnapshot {
@@ -84,23 +83,7 @@ fn explain_golden(name: &str, policy: &NormalizedPolicy, snapshot: &snapshot::Ob
         .expect("golden scenario should produce an explanation")
         .json()
         .unwrap();
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/golden/explain")
-        .join(format!("{name}.json"));
-    if std::env::var_os("UPDATE_EXPLAIN_GOLDENS").is_some() {
-        std::fs::write(path, &actual).expect("write explain golden");
-        return;
-    }
-    let expected = match name {
-        "nat" => include_str!("../../tests/golden/explain/nat.json"),
-        "host-network" => include_str!("../../tests/golden/explain/host-network.json"),
-        "multiple-mappings" => include_str!("../../tests/golden/explain/multiple-mappings.json"),
-        "conflicting-policies" => {
-            include_str!("../../tests/golden/explain/conflicting-policies.json")
-        }
-        _ => panic!("unknown explain golden scenario {name}"),
-    };
-    assert_eq!(actual, expected, "explain golden changed: {name}");
+    crate::test_support::assert_golden("explain", name, &actual);
 }
 
 fn explain_golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::ObservationSnapshot) {

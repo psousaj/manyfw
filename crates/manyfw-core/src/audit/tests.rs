@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::{Action, docker, host};
 use std::net::{IpAddr, Ipv4Addr};
@@ -78,21 +77,7 @@ fn audit_golden(name: &str, policy: &NormalizedPolicy, snapshot: &snapshot::Obse
         .expect("golden scenario should produce a valid report")
         .json()
         .unwrap();
-    let golden_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/golden/audit")
-        .join(format!("{name}.json"));
-    if std::env::var_os("UPDATE_AUDIT_GOLDENS").is_some() {
-        std::fs::write(&golden_path, &actual).expect("write audit golden");
-        return;
-    }
-    let expected = match name {
-        "public-bind" => include_str!("../../tests/golden/audit/public-bind.json"),
-        "loopback" => include_str!("../../tests/golden/audit/loopback.json"),
-        "tailscale-only" => include_str!("../../tests/golden/audit/tailscale-only.json"),
-        "dual-stack" => include_str!("../../tests/golden/audit/dual-stack.json"),
-        _ => panic!("unknown audit golden scenario {name}"),
-    };
-    assert_eq!(actual, expected, "audit golden changed: {name}");
+    crate::test_support::assert_golden("audit", name, &actual);
 }
 
 fn golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::ObservationSnapshot) {
