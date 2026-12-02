@@ -39,6 +39,8 @@ service managers and does not claim universal Linux portability.
 
 Docker iptables mode may use DOCKER-USER, while Docker's experimental native nftables mode does not create it. Different hook priorities and packet paths require separate test coverage. Docker port publishing may use NAT, forwarding, or userland proxies. An `INPUT` chain alone cannot protect forwarded traffic. Published Docker DNAT traffic can be protected by the experimental drop-only ManyFW-owned FORWARD chain at priority −300; Docker-owned chains are observed but are not an insertion-point prerequisite or ManyFW write target.
 
+Operator note: Docker's native nftables backend does not enable IP forwarding itself and refuses to start when `net.ipv4.ip_forward` (and, for IPv6 publications, `net.ipv6.conf.all.forwarding`) is disabled. Persist these sysctls on the host, for example in `/etc/sysctl.d/`, so dockerd starts after a reboot; a runtime `sysctl -w` does not survive it. ManyFW never changes these sysctls; they are host prerequisites of that Docker mode.
+
 Observing Docker-owned DOCKER-USER does not grant ManyFW write ownership.
 
 Service identity must not depend on changing container IPs; use Docker metadata, labels and publish mappings and reconcile on events. Conntrack original-destination matching is a possible backend mechanism, not the service identity model.
