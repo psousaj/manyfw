@@ -171,7 +171,12 @@ fn planner_input() -> PlannerInput {
         },
         observation: snapshot::ObservationSnapshot::compose(docker, host),
         backend: BackendCapabilityObservation {
-            nft_runtime: None,
+            nft_runtime: Some(manyfw_core::backend::NftRuntimeCapability {
+                nf_tables: CapabilityState::Supported,
+                nft_binary: CapabilityState::Supported,
+                nft_version: Some("nftables v1.1.3 (stable)".into()),
+                kernel_version: Some("6.8.0".into()),
+            }),
             observation,
             capabilities,
             family_limitations: Default::default(),
