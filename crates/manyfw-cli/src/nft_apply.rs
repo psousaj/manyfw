@@ -158,28 +158,85 @@ impl NftBackend {
         })?))
     }
 
-    fn validate_plan(&self, plan: &TransactionPlan) -> TxResult<()> {
-        if plan.operations.is_empty() {
-            return Err(backend_error("empty operation list"));
+    /// Confirms the live ManyFW table holds exactly the plan's owned rules.
+    fn verify_owned_rules(&self, plan: &TransactionPlan) -> TxResult<()> {
+        self.owned_table()?
+            .ok_or_else(|| backend_error("ManyFW table missing after apply"))?;
+        let output = Command::new("nft")
+            .args(["--json", "list", "table", "inet", TABLE])
+            .output()
+            .map_err(|error| backend_error(&format!("cannot verify applied table: {error}")))?;
+        if !output.status.success() {
+            return Err(backend_error("cannot verify applied ManyFW table"));
         }
+        let state: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|_| backend_error("invalid ManyFW table JSON after apply"))?;
+        let actual = state["nftables"]
+            .as_array()
+            .ok_or_else(|| backend_error("ManyFW JSON lacks nftables objects"))?
+            .iter()
+            .filter_map(|object| object.get("rule"))
+            .map(|rule| rule["comment"].as_str().unwrap_or_default().to_owned())
+            .collect::<BTreeSet<_>>();
+        let expected = expected_owned_comments(plan);
+        if actual != expected {
+            return Err(backend_error(
+                "applied ManyFW rules differ from the reviewed plan",
+            ));
+        }
+        Self::verify_interrupted_plan(plan, &state)?;
+        Ok(())
+    }
+
+    /// Full admission check for new mutations: structure, ownership, and
+    /// foreign-conflict analysis (including iptables-legacy state).
+    fn validate_plan(&self, plan: &TransactionPlan) -> TxResult<()> {
+        let (ruleset, planned_operations) = self.validate_plan_structure(plan)?;
+        let legacy = manyfw_linux::observe_legacy_firewall();
+        validate_foreign_rules(&ruleset, &planned_operations, &legacy)
+    }
+
+    /// Structural and ownership checks only. Recovery paths use this: a
+    /// checkpoint restore removes the plan's changes, so a foreign drop that
+    /// appeared later (for example after reboot) or unreadable legacy state
+    /// must not prevent returning ManyFW's table to its checkpoint.
+    fn validate_plan_structure(
+        &self,
+        plan: &TransactionPlan,
+    ) -> TxResult<(serde_json::Value, Vec<PlanOperation>)> {
         let ruleset = self.ruleset()?;
-        let has_own_input = compatible_input_hook(&ruleset)?;
-        let has_own_forward = compatible_forward_hook(&ruleset)?;
-        let owned = self.owned_table()?;
-        if (has_own_input || has_own_forward) && owned.is_none() {
+        let owned_present = self.owned_table()?.is_some();
+        let planned_operations = validate_plan_structure_against(plan, &ruleset, owned_present)?;
+        Ok((ruleset, planned_operations))
+    }
+}
+
+/// Pure structural/ownership validation of a plan against an observed ruleset.
+/// Deliberately excludes foreign-conflict analysis; see `validate_plan`.
+fn validate_plan_structure_against(
+    plan: &TransactionPlan,
+    ruleset: &serde_json::Value,
+    owned_present: bool,
+) -> TxResult<Vec<PlanOperation>> {
+    if plan.operations.is_empty() {
+        return Err(backend_error("empty operation list"));
+    }
+    let has_own_input = compatible_input_hook(ruleset)?;
+    let has_own_forward = compatible_forward_hook(ruleset)?;
+    if (has_own_input || has_own_forward) && !owned_present {
+        return Err(TransactionError::OwnershipChanged);
+    }
+    let mut defaults = BTreeMap::new();
+    for operation in &plan.operations {
+        let typed = operation
+            .planned_operation
+            .as_ref()
+            .ok_or(TransactionError::OwnershipChanged)?;
+        if operation.resource.is_empty() {
             return Err(TransactionError::OwnershipChanged);
         }
-        let mut defaults = BTreeMap::new();
-        for operation in &plan.operations {
-            let typed = operation
-                .planned_operation
-                .as_ref()
-                .ok_or(TransactionError::OwnershipChanged)?;
-            if operation.resource.is_empty() {
-                return Err(TransactionError::OwnershipChanged);
-            }
-            reject_forward_allow(typed)?;
-            match typed {
+        reject_forward_allow(typed)?;
+        match typed {
                 PlanOperation::SetManagedDefault {
                     action,
                     path: manyfw_core::backend::PacketPath::Input,
@@ -283,19 +340,19 @@ impl NftBackend {
                 {}
                 _ => return Err(backend_error("unsupported typed operation")),
             }
-        }
-        if defaults.is_empty() {
-            return Err(backend_error("plan must define an explicit input default"));
-        }
-        let planned_operations = plan
-            .operations
-            .iter()
-            .filter_map(|operation| operation.planned_operation.clone())
-            .collect::<Vec<_>>();
-        let legacy = manyfw_linux::observe_legacy_firewall();
-        validate_foreign_rules(&ruleset, &planned_operations, &legacy)
     }
+    if defaults.is_empty() {
+        return Err(backend_error("plan must define an explicit input default"));
+    }
+    let planned_operations = plan
+        .operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.clone())
+        .collect::<Vec<_>>();
+    Ok(planned_operations)
+}
 
+impl NftBackend {
     pub(crate) fn transaction_fingerprint(&self) -> TxResult<String> {
         let mut ruleset = self.ruleset()?;
         strip_volatile_counters(&mut ruleset);
@@ -827,7 +884,7 @@ impl TransactionBackend for NftBackend {
         let Some(saved) = authorized_reboot_script(record, &request, &now.boot_id)? else {
             return Ok(false);
         };
-        self.validate_plan(&record.plan)?;
+        self.validate_plan_structure(&record.plan)?;
         // An exact checkpoint may already be restored after a crash between
         // kernel commit and durable success. Never rewrite a present table.
         if let Some(current) = self.owned_table()? {
@@ -972,32 +1029,7 @@ impl TransactionBackend for NftBackend {
 
     fn verify(&self, plan: &TransactionPlan) -> TxResult<()> {
         self.validate_plan(plan)?;
-        self.owned_table()?
-            .ok_or_else(|| backend_error("ManyFW table missing after apply"))?;
-        let output = Command::new("nft")
-            .args(["--json", "list", "table", "inet", TABLE])
-            .output()
-            .map_err(|error| backend_error(&format!("cannot verify applied table: {error}")))?;
-        if !output.status.success() {
-            return Err(backend_error("cannot verify applied ManyFW table"));
-        }
-        let state: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .map_err(|_| backend_error("invalid ManyFW table JSON after apply"))?;
-        let actual = state["nftables"]
-            .as_array()
-            .ok_or_else(|| backend_error("ManyFW JSON lacks nftables objects"))?
-            .iter()
-            .filter_map(|object| object.get("rule"))
-            .map(|rule| rule["comment"].as_str().unwrap_or_default().to_owned())
-            .collect::<BTreeSet<_>>();
-        let expected = expected_owned_comments(plan);
-        if actual != expected {
-            return Err(backend_error(
-                "applied ManyFW rules differ from the reviewed plan",
-            ));
-        }
-        Self::verify_interrupted_plan(plan, &state)?;
-        Ok(())
+        self.verify_owned_rules(plan)
     }
 
     fn rollback(&self, checkpoint: &Checkpoint) -> TxResult<()> {
@@ -1034,7 +1066,10 @@ impl TransactionBackend for NftBackend {
         // and before the post-apply fingerprint is durable. In that narrow gap,
         // recover only for the simple operation subset whose full nft JSON
         // expressions can be independently reconstructed and compared below.
-        self.verify(plan)?;
+        // Recovery must not depend on the plan still being admissible: a
+        // foreign drop added after commit cannot block restoring the checkpoint.
+        self.validate_plan_structure(plan)?;
+        self.verify_owned_rules(plan)?;
         let state = self.ruleset()?;
         guarded_interrupted_rollback(plan, checkpoint, &state, || self.rollback(checkpoint))
     }
@@ -3189,6 +3224,27 @@ mod tests {
         );
         assert!(error.to_string().contains("iptables-legacy/filter"));
         assert!(error.to_string().contains("resolve the foreign rule"));
+    }
+
+    #[test]
+    fn recovery_structure_check_ignores_foreign_conflicts_that_block_apply() {
+        // After a reboot a foreign manager may reload a conflicting drop or
+        // legacy state may be unreadable. That must refuse new Apply, but not
+        // the structural check recovery uses to restore the checkpoint.
+        let (plan, _, state) = interrupted_fixture();
+        let operations = validate_plan_structure_against(&plan, &state, true)
+            .expect("recovery structure check must not depend on foreign conflicts");
+        let legacy = manyfw_linux::LegacyFirewallObservation {
+            rules: Vec::new(),
+            limitations: vec!["active legacy IPv4 rules could not be read".into()],
+        };
+        assert!(validate_foreign_rules(&state, &operations, &legacy).is_err());
+    }
+
+    #[test]
+    fn recovery_structure_check_still_rejects_unowned_input_hook() {
+        let (plan, _, state) = interrupted_fixture();
+        assert!(validate_plan_structure_against(&plan, &state, false).is_err());
     }
 
     #[test]
