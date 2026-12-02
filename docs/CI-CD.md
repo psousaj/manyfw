@@ -95,16 +95,18 @@ prereleases are not published by this workflow.
 
 The release installer at `scripts/install.sh` detects Linux architecture and
 GNU versus musl libc, selects the matching release archive, verifies its
-SHA-256 checksum and binary version, then installs `manyfw` for the current
-user in `~/.local/bin` (or `--dir`/`MANYFW_INSTALL_DIR`) without `sudo`. It
-never escalates on its own: a directory it cannot write to is an error. The
-explicit `--system` option installs a root-owned copy in `/usr/bin`, the path
-the packaged recovery services run and where `sudo manyfw` finds it, using
-`sudo` only to copy the already verified binary and to ask which `manyfw`
-root's command lookup resolves; it warns when root finds none or when a stale
-copy earlier in root's `PATH` (for example in `/usr/local/bin`) shadows the
-new one. `sudo` does not search a user's `~/.local/bin`, so privileged
-experimental commands must use the system copy, never a user-writable one. `latest` is resolved through the release page redirect,
+SHA-256 checksum and binary version, then installs one root-owned `manyfw`
+in `/usr/bin`, the path the packaged recovery services run and where
+`sudo manyfw` finds it. Everything up to and including verification runs as
+the invoking user; `sudo` is used only afterwards, to copy the verified binary
+and to ask which `manyfw` root's command lookup resolves. It warns when root
+finds none or when a stale copy earlier in root's `PATH` (for example in
+`/usr/local/bin`) shadows the new one, and fails before downloading when
+neither root nor `sudo` is available. `--user` (`~/.local/bin`) and
+`--dir`/`MANYFW_INSTALL_DIR` install without `sudo` and never escalate: a
+directory they cannot write to is an error. Those copies serve the read-only
+commands only; `sudo` does not search them and privileged experimental
+commands refuse a user-replaceable executable. `latest` is resolved through the release page redirect,
 so the installer needs neither the rate-limited API nor `jq`. Re-running it
 updates an existing recognized ManyFW binary; unrelated files and symlinks
 are never overwritten. `--uninstall` removes only that executable from the

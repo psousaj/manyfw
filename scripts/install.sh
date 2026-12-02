@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # ManyFW release installer.
 #
-# Installs for the current user by default and never asks for root on its own.
+# Installs one root-owned system copy by default, like other firewall tools:
+# everything runs as the invoking user and sudo is used once, at the end, to
+# copy the already verified binary. --user installs without root instead.
 # Everything lives in functions and runs from `main` on the last line, so a
 # truncated download (curl | bash) executes nothing.
 set -euo pipefail
 
 REPO="psousaj/manyfw"
 RELEASES="https://github.com/${REPO}/releases"
-# System-wide location used by --system. The packaged recovery services
+# System-wide location of the default install. The packaged recovery services
 # (packaging/systemd, packaging/openrc) run /usr/bin/manyfw.
 SYSTEM_DIR="${MANYFW_SYSTEM_DIR:-/usr/bin}"
 VERSION_PATTERN='^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$'
@@ -28,17 +30,20 @@ usage() {
   cat <<'EOF'
 ManyFW release installer
 
-Usage: install.sh [VERSION|latest] [--dir DIR | --system] [--uninstall] [--help]
+Usage: install.sh [VERSION|latest] [--user | --dir DIR] [--uninstall] [--help]
 
 Installs or updates the manyfw executable. Without options it installs the
-latest release for the current user in ~/.local/bin and never uses sudo.
+latest release once, root-owned, into /usr/bin: read-only commands then run
+as any user and privileged ones as 'sudo manyfw <command>'. Download and
+verification run as the invoking user; sudo is used only to copy the verified
+binary and to check which manyfw root resolves.
 
   VERSION       Release to install, for example 0.3.0 (default: latest)
-  --dir DIR     Install into DIR (also: MANYFW_INSTALL_DIR)
-  --system      Install root-owned into /usr/bin, where 'sudo manyfw' finds
-                it; sudo is used only to copy the verified binary and to
-                check which manyfw root resolves. Needed for the privileged
-                experimental commands and the packaged recovery service.
+  --user        Install for the current user in ~/.local/bin without sudo.
+                Enough for the read-only commands; sudo will not find this
+                copy and the privileged experimental commands refuse it.
+  --dir DIR     Like --user, but into DIR (also: MANYFW_INSTALL_DIR)
+  --system      The default, stated explicitly
   --uninstall   Remove only the manyfw executable from the selected location,
                 preserving services, configuration, transaction state, and
                 firewall rules
@@ -84,7 +89,15 @@ as_owner() {
   elif command -v sudo >/dev/null 2>&1; then
     sudo "$@"
   else
-    die "a system install needs root: rerun this installer as root"
+    die "installing into $INSTALL_DIR needs root: rerun this installer as root, or use --user for an install without root"
+  fi
+}
+
+# Fails before any download when a system install cannot obtain root.
+require_owner_access() {
+  if [[ "$SCOPE" == system && "$(id -u)" -ne 0 ]]; then
+    command -v sudo >/dev/null 2>&1 \
+      || die "installing into $INSTALL_DIR needs root and sudo was not found: rerun this installer as root, or use --user for an install without root"
   fi
 }
 
@@ -177,13 +190,13 @@ place_binary() {
   local source=$1 destination=$2 staged="$2.new.$$"
   if [[ "$SCOPE" == system ]]; then
     if [[ "$(id -u)" -ne 0 ]]; then
-      info "sudo is used only to copy the verified binary into $INSTALL_DIR and to check which manyfw root resolves"
+      info "sudo is used now, only to copy the verified binary into $INSTALL_DIR and to check which manyfw root resolves"
     fi
     as_owner install -o root -g root -m 0755 "$source" "$staged"
   else
     mkdir -p -- "$INSTALL_DIR" 2>/dev/null || true
     [[ -d "$INSTALL_DIR" && -w "$INSTALL_DIR" ]] \
-      || die "cannot write to $INSTALL_DIR; choose a writable --dir, or use --system for a root-owned install"
+      || die "cannot write to $INSTALL_DIR; choose a writable --dir, or omit --user and --dir for the root-owned system install"
     install -m 0755 "$source" "$staged"
   fi
   as_owner mv -f -- "$staged" "$destination"
@@ -221,12 +234,13 @@ post_install_notes() {
     *":${INSTALL_DIR%/}:"*) ;;
     *) info "$INSTALL_DIR is not in PATH; add it, for example: export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
   esac
-  info "Read-only commands run as your user. sudo does not look in $INSTALL_DIR, so 'sudo manyfw' will not find this copy: privileged experimental commands need the root-owned one from --system."
+  info "Read-only commands run as your user. sudo does not look in $INSTALL_DIR, so 'sudo manyfw' will not find this copy: privileged experimental commands need the root-owned system copy: rerun this installer without --user or --dir."
 }
 
 install_release() {
   local requested=$1 target version archive work destination current
   require_commands curl tar sha256sum install uname awk mktemp grep id
+  require_owner_access
   step 1 5 "Detecting Linux architecture and libc"
   target="$(detect_target)"
   warn_about_nftables
@@ -255,6 +269,7 @@ install_release() {
 
 uninstall() {
   local destination="${INSTALL_DIR%/}/manyfw" installed
+  require_owner_access
   step 1 1 "Removing the ManyFW executable from $destination"
   [[ ! -L "$destination" ]] || die "refusing to remove symlink at $destination"
   if [[ ! -e "$destination" ]]; then
@@ -265,14 +280,14 @@ uninstall() {
   installed="$(manyfw_version_of "$destination")" \
     || die "refusing to remove unrecognized file at $destination"
   if [[ "$SCOPE" != system && ! -w "$INSTALL_DIR" ]]; then
-    die "cannot write to $INSTALL_DIR; use --system for a root-owned install"
+    die "cannot write to $INSTALL_DIR"
   fi
   as_owner rm -- "$destination"
   success "Removed $installed; no other files or system state were changed"
 }
 
 main() {
-  local version=latest mode=install directory="" system=no
+  local version=latest mode=install directory="" system=no user=no
   setup_colors
   while (($#)); do
     case "$1" in
@@ -282,6 +297,7 @@ main() {
         ;;
       --uninstall) mode=uninstall ;;
       --system) system=yes ;;
+      --user) user=yes ;;
       --dir)
         [[ $# -ge 2 && -n "$2" ]] || die "--dir needs a directory"
         directory=$2
@@ -297,19 +313,24 @@ main() {
     shift
   done
   [[ "$system" == no || -z "$directory" ]] || die "--system and --dir cannot be combined"
+  [[ "$system" == no || "$user" == no ]] || die "--system and --user cannot be combined"
+  [[ "$user" == no || -z "$directory" ]] || die "--user and --dir cannot be combined"
 
-  # SCOPE and INSTALL_DIR are read by the helpers above.
-  SCOPE=user
-  if [[ "$system" == yes ]]; then
-    SCOPE=system
-    INSTALL_DIR=$SYSTEM_DIR
-  elif [[ -n "$directory" ]]; then
+  # SCOPE and INSTALL_DIR are read by the helpers above. An explicit directory
+  # (flag or environment) is always an unprivileged install into it.
+  if [[ -n "$directory" ]]; then
+    SCOPE=user
     INSTALL_DIR=$directory
-  elif [[ -n "${MANYFW_INSTALL_DIR:-}" ]]; then
+  elif [[ "$user" == yes ]]; then
+    SCOPE=user
+    [[ -n "${HOME:-}" ]] || die "HOME is not set; pass --dir"
+    INSTALL_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+  elif [[ "$system" == no && -n "${MANYFW_INSTALL_DIR:-}" ]]; then
+    SCOPE=user
     INSTALL_DIR=$MANYFW_INSTALL_DIR
   else
-    [[ -n "${HOME:-}" ]] || die "HOME is not set; pass --dir or --system"
-    INSTALL_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+    SCOPE=system
+    INSTALL_DIR=$SYSTEM_DIR
   fi
 
   if [[ "$mode" == uninstall ]]; then

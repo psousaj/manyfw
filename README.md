@@ -47,27 +47,29 @@ container IP. The full schema is in the
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/psousaj/manyfw/main/scripts/install.sh | bash
 ```
 
-This installs the latest release for **your user** in `~/.local/bin`. It does
-not use `sudo`, and the read-only commands do not need root. The installer
-detects the architecture (x86_64, aarch64) and libc (GNU, musl), verifies the
-published SHA-256 checksum and the binary version, and only replaces a
+This installs the latest release **once**, root-owned, in `/usr/bin`, the way
+other firewall tools are installed. Read-only commands then run as any user,
+and privileged ones as `sudo manyfw <command>`. The installer runs as your
+user: it detects the architecture (x86_64, aarch64) and libc (GNU, musl),
+verifies the published SHA-256 checksum and the binary version, and only then
+uses `sudo`, once, to copy the binary and to check which `manyfw` root
+resolves (it warns if an older copy shadows the new one). It only replaces a
 previous ManyFW binary. Review the script before piping it to a shell.
 
 ```sh
 bash scripts/install.sh 0.3.0                  # a specific release
-bash scripts/install.sh --dir "$HOME/bin"      # another directory
 bash scripts/install.sh --uninstall            # remove only the binary
-bash scripts/install.sh --system               # root-owned copy in /usr/bin
+bash scripts/install.sh --user                 # ~/.local/bin, no sudo
+bash scripts/install.sh --dir "$HOME/bin"      # another directory, no sudo
 ```
 
-`--system` is the only mode that uses `sudo`: to copy the already verified
-binary and to check which `manyfw` root resolves. Use it when you need the
-privileged experimental commands or the recovery service. `sudo manyfw` does
-not search `~/.local/bin`, and root must never execute a binary from a
-directory your user can write to; `/usr/bin` is in root's `PATH` on every
-supported distribution, and the installer warns if another copy shadows it. The checksum detects corruption, not a compromised release;
-artifact signing is on the [roadmap](docs/ROADMAP.md). Requirements: `curl`,
-`tar`, `sha256sum`, and `ldd` (not needed on Alpine).
+`--user` and `--dir` never use `sudo` and are enough for the read-only
+commands. `sudo manyfw` does not search those directories, and root must never
+execute a binary your user can replace, so the privileged experimental
+commands need the default system install. The checksum detects corruption,
+not a compromised release; artifact signing is on the
+[roadmap](docs/ROADMAP.md). Requirements: `curl`, `tar`, `sha256sum`, and
+`ldd` (not needed on Alpine).
 
 ## Quick start
 
@@ -95,8 +97,8 @@ Available only when building from source. It is opt-in (`--experimental`) and
 refuses to run unless all of these hold:
 
 - root, inside a **marked disposable QEMU/KVM guest**. ManyFW never elevates
-  itself: run `sudo manyfw …` using the root-owned copy from
-  `install.sh --system`. Apply and confirm refuse to run as root from a binary
+  itself: run `sudo manyfw …` using the root-owned copy from the
+  default install. Apply and confirm refuse to run as root from a binary
   other users could replace, such as one in `~/.local/bin`;
 - an active recovery supervisor (systemd or OpenRC units in
   [`packaging/`](packaging/), which run `/usr/bin/manyfw`);

@@ -63,7 +63,7 @@ that an unprivileged user could replace, such as a `~/.local/bin` install run
 through sudo. Apply, `apply --dry-run`, and confirm therefore refuse unless the
 running executable and every directory from its parent up to `/` are
 root-owned and not writable by group or others (no sticky-bit exception); the
-installer's `--system` mode produces such a copy in `/usr/bin`. Recovery
+installer's default system install produces such a copy in `/usr/bin`. Recovery
 (`recover --watch`, `recover --rollback`) and the read-only root commands
 (`bind`, `plan --bind`, `forward-check`) only print a warning in that
 situation, so a rollback is never withheld. This is setup hygiene: it prevents

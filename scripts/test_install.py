@@ -253,9 +253,9 @@ os.execvp(clean[0], clean)
         self.assertNotIn("nftables required", result.stdout.lower())
         self.assertEqual(self.logged_calls("nft"), ["--version"])
 
-    def test_default_install_is_user_local_and_never_uses_sudo(self) -> None:
+    def test_user_install_is_local_and_never_uses_sudo(self) -> None:
         self.prepare_release()
-        result = self.run_default("1.2.3")
+        result = self.run_default("1.2.3", "--user")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         installed = self.home / ".local" / "bin" / "manyfw"
@@ -266,7 +266,7 @@ os.execvp(clean[0], clean)
         self.assertEqual(self.logged_calls("sudo"), [])
         self.assertFalse((self.system_dir / "manyfw").exists())
         self.assertIn("not in PATH", result.stdout)
-        self.assertIn("--system", result.stdout)
+        self.assertIn("rerun this installer without --user", result.stdout)
         self.assertIn("'sudo manyfw' will not find this copy", result.stdout)
 
     def test_unwritable_user_directory_fails_without_sudo(self) -> None:
@@ -284,9 +284,9 @@ os.execvp(clean[0], clean)
         self.assertEqual(self.logged_calls("sudo"), [])
         self.assertFalse((locked / "manyfw").exists())
 
-    def test_system_install_uses_sudo_only_to_place_the_verified_binary(self) -> None:
+    def test_default_install_is_system_wide_with_sudo_only_after_verification(self) -> None:
         self.prepare_release()
-        result = self.run_default("1.2.3", "--system")
+        result = self.run_default("1.2.3")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
@@ -302,10 +302,46 @@ os.execvp(clean[0], clean)
         self.assertEqual(escalations[2], "sh -c command -v manyfw")
         self.assertFalse((self.home / ".local" / "bin" / "manyfw").exists())
 
+        # Nothing was escalated before the download and its verification.
+        calls = self.calls.read_text(encoding="utf-8").splitlines()
+        first_sudo = next(i for i, call in enumerate(calls) if call.startswith("sudo "))
+        self.assertTrue(
+            all(call.startswith("sudo ") for call in calls[first_sudo:]),
+            calls,
+        )
+        self.assertTrue(any(call.startswith("curl ") for call in calls[:first_sudo]), calls)
+
+        # --system states the default explicitly.
         result = self.run_default("--system", "--uninstall")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.system_dir / "manyfw").exists())
         self.assertTrue(self.logged_calls("sudo")[-1].startswith("rm -- "))
+
+    def test_bad_checksum_never_reaches_sudo_in_the_default_install(self) -> None:
+        self.prepare_release(valid_checksum=False)
+        result = self.run_default("1.2.3")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.logged_calls("sudo"), [])
+        self.assertFalse((self.system_dir / "manyfw").exists())
+
+    def test_default_install_without_root_or_sudo_fails_before_downloading(self) -> None:
+        self.prepare_release()
+        (self.fake_bin / "sudo").unlink()
+        tools = self.root / "tools-without-sudo"
+        tools.mkdir()
+        for name in ("bash", "curl", "tar", "sha256sum", "install", "uname", "awk",
+                     "mktemp", "grep", "id", "ldd", "cat", "rm", "mv", "mkdir", "env",
+                     "python3", "sh"):
+            found = shutil.which(name, path=f"{self.fake_bin}:{os.environ['PATH']}")
+            if found:
+                (tools / name).symlink_to(found)
+        result = self.run_default("1.2.3", PATH=str(tools))
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("needs root and sudo was not found", result.stderr)
+        self.assertIn("--user", result.stderr)
+        self.assertEqual(self.logged_calls("curl"), [])
 
     def test_system_install_reports_which_manyfw_root_resolves(self) -> None:
         self.prepare_release()
@@ -314,7 +350,7 @@ os.execvp(clean[0], clean)
         shadow_dir.mkdir()
 
         found = self.run_default(
-            "1.2.3", "--system", MANYFW_TEST_ROOT_PATH=f"{self.system_dir}:/usr/bin:/bin"
+            "1.2.3", MANYFW_TEST_ROOT_PATH=f"{self.system_dir}:/usr/bin:/bin"
         )
         self.assertEqual(found.returncode, 0, found.stderr)
         self.assertIn(f"As root, manyfw resolves to {system}", found.stdout)
@@ -327,22 +363,26 @@ os.execvp(clean[0], clean)
         shadow.chmod(0o755)
         shadowed = self.run_default(
             "1.2.3",
-            "--system",
             MANYFW_TEST_ROOT_PATH=f"{shadow_dir}:{self.system_dir}:/usr/bin:/bin",
         )
         self.assertEqual(shadowed.returncode, 0, shadowed.stderr)
         self.assertIn(f"resolves to {shadow}, which shadows {system}", shadowed.stdout)
         self.assertIn(f"sudo {system}", shadowed.stdout)
 
-        missing = self.run_default("1.2.3", "--system", MANYFW_TEST_ROOT_PATH="/usr/bin:/bin")
+        missing = self.run_default("1.2.3", MANYFW_TEST_ROOT_PATH="/usr/bin:/bin")
         self.assertEqual(missing.returncode, 0, missing.stderr)
         self.assertIn("root does not find manyfw in its PATH", missing.stdout)
         self.assertIn(f"sudo {system}", missing.stdout)
 
-    def test_system_and_dir_cannot_be_combined(self) -> None:
-        result = self.run_default("--system", "--dir", str(self.install_dir))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("cannot be combined", result.stderr)
+    def test_install_scopes_cannot_be_combined(self) -> None:
+        for flags in (
+            ("--system", "--dir", str(self.install_dir)),
+            ("--system", "--user"),
+            ("--user", "--dir", str(self.install_dir)),
+        ):
+            result = self.run_default(*flags)
+            self.assertNotEqual(result.returncode, 0, flags)
+            self.assertIn("cannot be combined", result.stderr)
 
     def test_latest_resolves_through_the_release_redirect_without_the_api(self) -> None:
         self.prepare_release("2.0.1")
