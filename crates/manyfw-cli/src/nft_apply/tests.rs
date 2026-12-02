@@ -2305,3 +2305,133 @@ fn inet_defaults_are_scoped_to_the_explicit_address_family() {
         Err(TransactionError::Backend(_))
     ));
 }
+
+fn trust_fixture(name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "manyfw-exe-trust-{name}-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(root.join("prefix/bin")).unwrap();
+    std::fs::write(root.join("prefix/bin/manyfw"), b"#!/bin/sh\n").unwrap();
+    for (path, mode) in [
+        ("", 0o755),
+        ("prefix", 0o755),
+        ("prefix/bin", 0o755),
+        ("prefix/bin/manyfw", 0o755),
+    ] {
+        std::fs::set_permissions(root.join(path), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    root
+}
+
+fn trust_violation_after(name: &str, path: &str, mode: u32) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = trust_fixture(name);
+    std::fs::set_permissions(root.join(path), std::fs::Permissions::from_mode(mode)).unwrap();
+    // SAFETY: geteuid reads the test process's effective UID.
+    let uid = unsafe { libc::geteuid() };
+    let violation = executable_trust_violation(&root.join("prefix/bin/manyfw"), &root, uid);
+    // Restore a removable mode before cleaning up.
+    std::fs::set_permissions(root.join(path), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    violation
+}
+
+#[test]
+fn executable_owned_by_the_trusted_user_in_private_directories_is_trusted() {
+    assert_eq!(
+        trust_violation_after("ok", "prefix/bin/manyfw", 0o755),
+        None
+    );
+    // Read-only system directories (mode 0555) are trusted too.
+    assert_eq!(trust_violation_after("ro", "prefix/bin", 0o555), None);
+}
+
+#[test]
+fn executable_writable_by_group_or_others_is_refused() {
+    for mode in [0o775, 0o757] {
+        let violation = trust_violation_after("file", "prefix/bin/manyfw", mode)
+            .expect("replaceable executable must be refused");
+        assert!(violation.contains("prefix/bin/manyfw"), "{violation}");
+        assert!(violation.contains("writable by its group"), "{violation}");
+    }
+}
+
+#[test]
+fn executable_in_a_replaceable_directory_chain_is_refused() {
+    // The parent, any ancestor, and the boundary itself are all checked: a
+    // writable ancestor lets a user swap the whole directory below it.
+    for (name, path) in [
+        ("parent", "prefix/bin"),
+        ("ancestor", "prefix"),
+        ("boundary", ""),
+    ] {
+        for mode in [0o775, 0o757, 0o1777] {
+            let violation = trust_violation_after(name, path, mode)
+                .expect("replaceable directory must be refused");
+            assert!(violation.contains("writable by its group"), "{violation}");
+            assert!(!violation.contains("bin/manyfw is"), "{violation}");
+        }
+    }
+}
+
+#[test]
+fn executable_or_directory_owned_by_another_user_is_refused() {
+    let root = trust_fixture("owner");
+    // SAFETY: geteuid reads the test process's effective UID.
+    let other_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+    let violation = executable_trust_violation(&root.join("prefix/bin/manyfw"), &root, other_uid)
+        .expect("executable owned by another user must be refused");
+    assert!(violation.contains("is owned by uid"), "{violation}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unverifiable_executable_is_refused() {
+    let root = trust_fixture("shape");
+    // SAFETY: geteuid reads the test process's effective UID.
+    let uid = unsafe { libc::geteuid() };
+    for (path, expected) in [
+        ("prefix/bin/missing", "cannot inspect"),
+        ("prefix/bin", "unexpected file type"),
+    ] {
+        let violation = executable_trust_violation(&root.join(path), &root, uid)
+            .expect("unverifiable executable must be refused");
+        assert!(violation.contains(expected), "{violation}");
+    }
+    // A boundary that is not an ancestor can never vouch for the path.
+    let violation = executable_trust_violation(
+        &root.join("prefix/bin/manyfw"),
+        &root.join("elsewhere"),
+        uid,
+    );
+    assert!(violation.is_some());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn missing_root_is_reported_first_with_how_to_obtain_it() {
+    // SAFETY: geteuid reads the test process's effective UID.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    // The root refusal precedes every environment refusal (marker, KVM,
+    // supervisor), so forgetting sudo yields actionable guidance.
+    for result in [
+        NftBackend::require_guest(),
+        NftBackend::require_isolated_guest(),
+    ] {
+        let Err(TransactionError::Backend(message)) = result else {
+            panic!("unprivileged invocation must be refused");
+        };
+        assert!(message.contains("requires root"), "{message}");
+        assert!(message.contains("sudo manyfw"), "{message}");
+        assert!(message.contains("install.sh --system"), "{message}");
+        assert!(message.contains("never elevates itself"), "{message}");
+    }
+}

@@ -56,6 +56,21 @@ the controls. Transaction identity and recovery-arm binding continue to scope
 each transaction; they are not represented as cryptographic supervisor-process
 identity.
 
+ManyFW never elevates itself: privilege is always the operator's explicit act
+(`sudo manyfw …`). A command run without root reports that first, before any
+environment refusal, and says how to obtain it. Root must not run a ManyFW
+that an unprivileged user could replace, such as a `~/.local/bin` install run
+through sudo. Apply, `apply --dry-run`, and confirm therefore refuse unless the
+running executable and every directory from its parent up to `/` are
+root-owned and not writable by group or others (no sticky-bit exception); the
+installer's `--system` mode produces such a copy in `/usr/bin`. Recovery
+(`recover --watch`, `recover --rollback`) and the read-only root commands
+(`bind`, `plan --bind`, `forward-check`) only print a warning in that
+situation, so a rollback is never withheld. This is setup hygiene: it prevents
+establishing a privileged workflow on a replaceable binary. It is not a
+defence against an executable that was already tampered with, which would not
+check itself.
+
 An authorized root operator may invoke `recover --rollback` while the recovery
 supervisor is inactive. That path still requires the marked KVM guest and root,
 prepares/validates protected recovery storage, serializes transaction access,

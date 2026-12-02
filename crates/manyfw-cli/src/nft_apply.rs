@@ -251,7 +251,11 @@ fn verify_recovery_arms(arm_dir: &std::path::Path, records: &[TransactionRecord]
 }
 
 impl NftBackend {
+    /// Gate for commands that can change the firewall on request (Apply and
+    /// confirm, plus the read-only `apply --dry-run` that mirrors them).
     pub(crate) fn require_isolated_guest() -> TxResult<()> {
+        Self::require_root()?;
+        require_trusted_executable()?;
         Self::require_guest()?;
         if !recovery_supervisor_ready() {
             return Err(backend_error(
@@ -261,15 +265,23 @@ impl NftBackend {
         Ok(())
     }
 
-    pub(crate) fn require_guest() -> TxResult<()> {
-        if !std::path::Path::new("/etc/manyfw-disposable-vm").is_file() {
-            return Err(backend_error("not a marked ManyFW disposable guest"));
-        }
+    /// ManyFW never elevates itself. A missing privilege is reported first,
+    /// with the way to obtain it, before any environment refusal.
+    fn require_root() -> TxResult<()> {
         // SAFETY: geteuid reads the calling process' effective UID.
         if unsafe { libc::geteuid() } != 0 {
-            return Err(backend_error(
-                "experimental Apply requires explicit root privilege",
-            ));
+            return Err(backend_error(ROOT_REQUIRED));
+        }
+        Ok(())
+    }
+
+    /// Gate shared with recovery and read-only inspection. It deliberately
+    /// does not check the executable's ownership: recovery must stay
+    /// available, so those commands only warn (`warn_if_untrusted_executable`).
+    pub(crate) fn require_guest() -> TxResult<()> {
+        Self::require_root()?;
+        if !std::path::Path::new("/etc/manyfw-disposable-vm").is_file() {
+            return Err(backend_error("not a marked ManyFW disposable guest"));
         }
         if !kvm_guest_detected() {
             return Err(backend_error("target is not a verified KVM guest"));
@@ -326,7 +338,17 @@ impl NftBackend {
     /// Read-only digest of the live ManyFW-owned table used to bind a bundle
     /// to the owned state it was reviewed against.
     pub(crate) fn live_owned_state_binding(&self) -> TxResult<String> {
-        owned_state_binding(self.owned_table()?.as_deref())
+        let table = self.owned_table().map_err(|error| {
+            // Listing `inet manyfw` normally needs root; say how to get it.
+            // SAFETY: geteuid reads the calling process' effective UID.
+            match error {
+                TransactionError::Backend(reason) if unsafe { libc::geteuid() } != 0 => {
+                    backend_error(&format!("{reason}; {ROOT_REQUIRED}"))
+                }
+                error => error,
+            }
+        })?;
+        owned_state_binding(table.as_deref())
     }
 
     /// Confirms the live ManyFW table holds exactly the plan's owned rules.
@@ -2882,6 +2904,89 @@ fn kvm_guest_detected() -> bool {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         false
+    }
+}
+const ROOT_REQUIRED: &str = "this command requires root and ManyFW never elevates itself: run it as `sudo manyfw <command>`. If sudo cannot find manyfw, install the root-owned system copy with `install.sh --system`";
+
+/// Why root must not run `executable`, if an unprivileged user could replace
+/// it: the file and every directory from its parent up to `boundary` must be
+/// owned by `trusted_uid` and not writable by group or others.
+fn executable_trust_violation(
+    executable: &std::path::Path,
+    boundary: &std::path::Path,
+    trusted_uid: u32,
+) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let inspect = |path: &std::path::Path, directory: bool| -> Option<String> {
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) => return Some(format!("cannot inspect {}: {error}", path.display())),
+        };
+        if directory != metadata.is_dir() || (!directory && !metadata.is_file()) {
+            return Some(format!("{} has an unexpected file type", path.display()));
+        }
+        if metadata.uid() != trusted_uid {
+            return Some(format!(
+                "{} is owned by uid {}, not root",
+                path.display(),
+                metadata.uid()
+            ));
+        }
+        if metadata.mode() & 0o022 != 0 {
+            return Some(format!(
+                "{} is writable by its group or by other users",
+                path.display()
+            ));
+        }
+        None
+    };
+    if let Some(violation) = inspect(executable, false) {
+        return Some(violation);
+    }
+    let mut reached_boundary = false;
+    for directory in executable.ancestors().skip(1) {
+        if let Some(violation) = inspect(directory, true) {
+            return Some(violation);
+        }
+        if directory == boundary {
+            reached_boundary = true;
+            break;
+        }
+    }
+    (!reached_boundary).then(|| format!("{} is not an absolute path", executable.display()))
+}
+
+fn running_executable_trust_violation() -> Option<String> {
+    match std::env::current_exe() {
+        Ok(executable) => executable_trust_violation(&executable, std::path::Path::new("/"), 0),
+        Err(error) => Some(format!("cannot determine the running executable: {error}")),
+    }
+}
+
+/// Root must not run firewall-changing commands from a ManyFW that an
+/// unprivileged user could replace (for example a `~/.local/bin` install run
+/// through sudo). This is setup hygiene, not a defence against a binary that
+/// was already tampered with.
+fn require_trusted_executable() -> TxResult<()> {
+    match running_executable_trust_violation() {
+        None => Ok(()),
+        Some(violation) => Err(backend_error(&format!(
+            "refusing to run as root from an executable other users could replace: {violation}. Install the root-owned system copy with `install.sh --system` and run `sudo manyfw <command>`"
+        ))),
+    }
+}
+
+/// Recovery and read-only root commands keep working from such an executable
+/// so that a rollback is never withheld, but say so.
+pub(crate) fn warn_if_untrusted_executable() {
+    // SAFETY: geteuid reads the calling process' effective UID.
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    if let Some(violation) = running_executable_trust_violation() {
+        eprintln!(
+            "WARNING: running as root from an executable other users could replace: {violation}. Install the root-owned system copy with `install.sh --system`; Apply and confirm refuse to run from this one."
+        );
     }
 }
 fn fingerprint(value: &str) -> String {

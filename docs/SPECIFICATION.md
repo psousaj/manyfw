@@ -351,8 +351,8 @@ there is no repository-relative default policy path.
   container recreated with an identical mapping.
 - `manyfw apply --file <planner-bundle.json> --experimental --dry-run [-t|--timeout N]`
   runs every Apply admission check below without mutating anything: the
-  experimental opt-in and timeout bounds, root in a marked KVM guest with an
-  active recovery supervisor, bundle currency and binding format, FORWARD
+  experimental opt-in and timeout bounds, root in a marked KVM guest from a
+  root-owned non-replaceable executable with an active recovery supervisor, bundle currency and binding format, FORWARD
   Docker revalidation, the ruleset fingerprint and transaction-plan
   construction, read-only recovery-state inspection (unsafe directories,
   blocking recovery arms, and pending or rollback-failure transactions refuse;
@@ -368,8 +368,10 @@ there is no repository-relative default policy path.
   Apply is not excluded; Apply repeats every check.
 - `manyfw apply --file <planner-bundle.json> --experimental [-t|--timeout N]` is an
   isolated experimental operation, not a supported production firewall
-  manager. It requires root in a marked KVM guest, an active explicitly
-  installed recovery supervisor (verified `manyfw-recovery.service` under
+  manager. It requires root in a marked KVM guest, a root-owned executable
+  that other users cannot replace (see the
+  [security model](SECURITY.md#experimental-supervisor-trust-boundary)), an
+  active explicitly installed recovery supervisor (verified `manyfw-recovery.service` under
   systemd or the installed `manyfw-recovery` OpenRC service), a matching
   applicable planner bundle, and input-hook composition admitted by the
   reviewed [Issue #24 contract](specs/issue-24-linux-enforcement.md). The input

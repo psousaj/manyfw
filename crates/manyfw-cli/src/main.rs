@@ -181,6 +181,7 @@ enum ColorChoice {
 fn main() {
     let cli = Cli::parse();
     if matches!(cli.command, Command::ForwardCheck) {
+        nft_apply::warn_if_untrusted_executable();
         let report = nft_apply::forward_check();
         println!("{}", serde_json::json!(report));
         if !report.is_success() {
@@ -236,6 +237,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             return run_apply(file, *experimental, *timeout);
         }
         Command::Bind { file, output } => {
+            nft_apply::warn_if_untrusted_executable();
             return run_bind(file, output.as_deref());
         }
         Command::Confirm { transaction_id } => {
@@ -249,6 +251,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             bind,
             ..
         } => {
+            if *bind {
+                nft_apply::warn_if_untrusted_executable();
+            }
             let bundle = planner_bundle_output(&std::fs::read(input)?, *bind, || {
                 nft_apply::NftBackend.live_owned_state_binding()
             })?;
@@ -881,6 +886,7 @@ fn run_recovery_worker(
         Clock, FileStore, LinuxClock, OsTokenSource, TransactionRunner, TransactionState,
         TransactionStore,
     };
+    nft_apply::warn_if_untrusted_executable();
     if let Some(transaction_id) = rollback {
         nft_apply::NftBackend::require_guest()?;
         nft_apply::NftBackend::prepare_recovery_storage()?;

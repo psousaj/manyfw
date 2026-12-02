@@ -92,7 +92,10 @@ paths, upstream security groups and other firewall managers.
 Available only when building from source. It is opt-in (`--experimental`) and
 refuses to run unless all of these hold:
 
-- root, inside a **marked disposable QEMU/KVM guest**;
+- root, inside a **marked disposable QEMU/KVM guest**. ManyFW never elevates
+  itself: run `sudo manyfw …` using the root-owned copy from
+  `install.sh --system`. Apply and confirm refuse to run as root from a binary
+  other users could replace, such as one in `~/.local/bin`;
 - an active recovery supervisor (systemd or OpenRC units in
   [`packaging/`](packaging/), which run `/usr/bin/manyfw`);
 - `nft` 1.0.9 or newer on Linux 5.10 or newer.
