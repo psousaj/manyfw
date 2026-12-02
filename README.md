@@ -2,151 +2,155 @@
 
 **Policy-first firewall coordination for Linux, containers and private networks.**
 
-> **Current stable release: [v0.3.0](https://github.com/psousaj/manyfw/releases/tag/v0.3.0).** Published releases are read-only. This branch also contains an opt-in experimental Apply path restricted to marked disposable QEMU/KVM guests; it must never be relied on for host protection.
+ManyFW gives you one declarative policy, tells you what your host actually
+exposes and why (`audit`, `explain`), and is designed to coexist with Docker,
+UFW and firewalld instead of overwriting their rules.
 
-> **v0.4.0 is being prepared for review on this branch and is not published.** Its experimental Apply implementation remains explicitly opt-in and restricted to the reviewed disposable-VM scope; distribution does not authorize production or development-host use.
+> **Status.** The latest published release,
+> [v0.3.0](https://github.com/psousaj/manyfw/releases/tag/v0.3.0), is
+> **read-only**: it never changes firewall rules. The unreleased v0.4.0 adds an
+> opt-in **experimental** Apply that only runs inside marked disposable
+> QEMU/KVM guests. Nothing here protects a host yet, and production use is
+> unauthorized. See [Experimental Apply](#experimental-apply-unreleased-v040).
 
-ManyFW aims to provide one declarative policy model, a comprehensible `explain`/`audit` experience, and safe integration with existing firewall managers. It is **not** intended to overwrite Docker, UFW or firewalld rules.
+## A policy
 
-## v0.3.0: Read-only Planner (latest published)
+```toml
+version = 1
+default_action = "deny"
 
-The published v0.3.0 release provides
-Linux binaries for x86_64 and aarch64, each built for GNU libc and musl, with
-SHA-256 checksums. The release workflow builds and smoke-tests packaged
-artifacts; this does not validate privileged firewall behavior or external
-reachability.
+[zones.lan]
+interfaces = ["eth0", "enp*"]
+subnets = ["192.168.10.0/24"]
 
-This release adds read-only nftables/iptables backend observations and a
-deterministic, typed diagnostic planner in the core library. Unknown backend
-mode, hooks, priorities, ownership, and required capabilities remain explicit
-and block applicability. The planner never mutates kernel rules. Existing
-Docker and host discovery, snapshots, and audit/explain reports remain
-read-only; they do not establish external reachability.
+[zones.tailscale]
+interfaces = ["tailscale0"]
 
-## v0.4.0: Experimental Guarded Enforcement (candidate; not published)
-
-This branch prepares v0.4.0 for review. It adds an explicit `--experimental`
-Apply path for the narrowly reviewed nftables host-INPUT operations described
-in [ADR-0005](docs/adr/0005-scoped-experimental-nftables-apply.md), with
-pre-mutation validation, ManyFW-owned state only, independently supervised
-recovery, confirmation deadlines, and rollback. The implementation has
-systemd/OpenRC recovery integration and disposable QEMU/KVM packet and recovery
-evidence. Docker/FORWARD/NAT enforcement, Tailscale compatibility, general
-Linux path coverage, and production use are not supported or claimed. CI builds
-and smoke tests are not privileged firewall/recovery evidence.
-
-## CLI
-
-Rust workspace with a **single CLI binary** (`manyfw`) and independently testable libraries. The release provides GNU and musl target builds; see the release matrix for the exact supported targets.
-
-```sh
-cargo run -p manyfw -- check --file examples/manyfw.toml
-cargo run -p manyfw -- plan --file examples/manyfw.toml
-cargo run -p manyfw -- discover
-cargo run -p manyfw -- discover --output snapshot.json
-cargo run -p manyfw -- audit --file examples/manyfw.toml --snapshot snapshot.json
-cargo run -p manyfw -- explain SERVICE --file examples/manyfw.toml --snapshot snapshot.json
-cargo test --workspace
+[[rules]]
+id = "postgres-tailscale"
+source = "zone:tailscale"
+destination = "docker:homelab/postgres"
+ports = [5432]
+protocol = "tcp"
+action = "allow"
+priority = 100
 ```
 
-Policy commands require `-f/--file`; there is no default policy path.
+Services are named by stable identity (`docker:<project>/<service>`), not by
+container IP. The full schema is in the
+[specification](docs/SPECIFICATION.md); more examples are in
+[`examples/`](examples/).
 
-`discover` reads the local Docker Engine through its Unix socket and host network
-sources in the current namespace, then presents a concise human report in an
-interactive terminal or writes a sanitized, versioned JSON snapshot when output
-is redirected or `--output` names a file. Use `-F/--format json` for machine-readable
-stdout and `--color never` to disable ANSI styling. Human-readable CLI commands
-support `--color auto|always|never` (`auto` respects `NO_COLOR`); `audit`,
-`explain`, `discover`, and `plan --file` accept `-F auto|human|json`.
-Use `discover -v/--verbose` when you need individual host records rather than the
-concise summary.
-`audit` and `explain` analyze a saved snapshot; neither performs live collection.
-`explain` reports observed paths, policy evaluation, evidence, and unknowns; it
-does not establish external reachability. `plan --file` prints a **policy
-summary**, not an executable kernel ruleset; `plan --input PLANNER_INPUT` emits
-a planner bundle. The stable v0.3.0 release has no Apply command. On this
-branch, bind a bundle when it is produced and reviewed
-(`plan --input PLANNER_INPUT --bind`); Apply refuses it if the ManyFW-owned
-state changed since that review. `apply --file BUNDLE --experimental`
-(optionally `--dry-run` to run its checks read-only) is for the explicitly
-marked disposable QEMU/KVM test environment only; see
-[`ADR-0005`](docs/adr/0005-scoped-experimental-nftables-apply.md). It is not
-production enforcement or authorization to modify a development host.
-
-## Supported build environment
-
-The published v0.3.0 release provides Linux x86_64 and aarch64 binaries for GNU libc and
-musl. These targets were built and their packaged artifacts smoke-tested by the
-release workflow; see the [CI/CD policy](docs/CI-CD.md) for the validation
-matrix and its limits. The minimum supported Rust version (MSRV) is 1.85.0. CI verifies the
-MSRV and the latest stable Rust toolchain.
-
-## Install a release
-
-The installer supports Linux `x86_64` and `aarch64` with GNU libc or musl. It
-detects the architecture and libc, downloads the matching archive, verifies
-its published SHA-256 checksum, and
-checks the binary version before installing it to `/usr/local/bin/manyfw`.
-Running the installer again updates an existing ManyFW binary after validating
-the downloaded release. To remove only the binary, pass `--uninstall`; the
-installer preserves configuration, services, transaction state, and firewall
-rules. Set `MANYFW_INSTALL_DIR` to select a non-default location.
-
-Install the current stable release explicitly:
-
-```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/psousaj/manyfw/main/scripts/install.sh | bash -s -- 0.3.0
-```
-
-To install whichever release is latest at install time, omit the version:
+## Install
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/psousaj/manyfw/main/scripts/install.sh | bash
 ```
 
-The installer requires `curl`, `jq`, `tar`, `sha256sum`, and `ldd` (Alpine is
-detected without `ldd`). It uses `sudo` only if the destination is not writable.
-To install a specific release or choose a writable destination:
+This installs the latest release for **your user** in `~/.local/bin`. It does
+not use `sudo`, and the read-only commands do not need root. The installer
+detects the architecture (x86_64, aarch64) and libc (GNU, musl), verifies the
+published SHA-256 checksum and the binary version, and only replaces a
+previous ManyFW binary. Review the script before piping it to a shell.
 
 ```sh
-bash scripts/install.sh 0.3.0
-MANYFW_INSTALL_DIR="$HOME/.local/bin" bash scripts/install.sh 0.3.0
+bash scripts/install.sh 0.3.0                  # a specific release
+bash scripts/install.sh --dir "$HOME/bin"      # another directory
+bash scripts/install.sh --uninstall            # remove only the binary
+bash scripts/install.sh --system               # root-owned copy in /usr/bin
 ```
 
-Review the script before piping it to a shell. Published ManyFW releases are
-read-only CLI tools; they do not protect a host or modify firewall rules.
-Unsupported operating systems, architectures, and libc variants fail with an
-error rather than falling back to another binary.
+`--system` is the only mode that uses `sudo`, and only to copy the already
+verified binary. Use it when you need the privileged experimental commands or
+the recovery service: root must never execute a binary from a directory your
+user can write to. The checksum detects corruption, not a compromised release;
+artifact signing is on the [roadmap](docs/ROADMAP.md). Requirements: `curl`,
+`tar`, `sha256sum`, and `ldd` (not needed on Alpine).
 
-Run local verification:
+## Quick start
 
 ```sh
-bash scripts/verify.sh
+manyfw check -f manyfw.toml                      # validate the policy
+manyfw plan -f manyfw.toml                       # summarize it
+manyfw discover -o snapshot.json                 # observe Docker and the host (read-only)
+manyfw audit -f manyfw.toml -s snapshot.json     # policy vs. what was observed
+manyfw explain homelab/postgres -f manyfw.toml -s snapshot.json
 ```
 
-See the [verification guide](docs/CI-CD.md#local-verification) for offline
-prerequisites, static-only checks, and separate CI and guest gates.
+- `discover` reads the local Docker Engine socket and host network state in
+  the current namespace. It never reads or writes firewall rules.
+- `audit` and `explain` analyze a saved snapshot; they do no live collection.
+- Human output is the default; `audit` and `explain` accept `--format json`,
+  and `--color never` disables styling. Every command has `--help`.
 
-## Safety and scope
+These reports describe **observed** state with explicit unknowns. They are
+not proof of external reachability, which also depends on IPv6, forwarding
+paths, upstream security groups and other firewall managers.
 
-Backend planning was checked in a disposable Docker network namespace for both
-applicable and blocked plans. Test-only reference translation verifies one
-IPv4 loopback UDP Allow/Deny verdict, and nftables rules remain unchanged during
-planning. This is not external-reachability or enforcement evidence. See the
-detailed [validation evidence](docs/validation/v0.3.0-planner.md).
-The stable v0.3.0 release has no `apply` command. This branch contains the
-opt-in experimental guest-only Apply path described above; broader guarded
-enforcement remains gated and production use is unauthorized. See the
-[roadmap](docs/ROADMAP.md) and [security model](docs/SECURITY.md).
+## Experimental Apply (unreleased v0.4.0)
 
-## Direction
+Available only when building from source. It is opt-in (`--experimental`) and
+refuses to run unless all of these hold:
 
-- Linux host + Docker-published services + VPN/LAN zones
-- Stable service identities rather than changing container addresses
-- Native nftables strategy and an iptables strategy where supported
-- Read-only audits explaining *observed* exposure, with explicit uncertainty
-- Transactional apply, persistent rollback guard, confirm step, and recovery
-- Least privilege, explicit backend capability checks, no destructive flush
+- root, inside a **marked disposable QEMU/KVM guest**;
+- an active recovery supervisor (systemd or OpenRC units in
+  [`packaging/`](packaging/), which run `/usr/bin/manyfw`);
+- `nft` 1.0.9 or newer on Linux 5.10 or newer.
+
+What it does:
+
+- writes **only** ManyFW's own `inet manyfw` nftables table; it never edits,
+  flushes or reorders rules owned by Docker, UFW, firewalld or anything else;
+- nftables is the only write backend; iptables rules, including
+  iptables-legacy, are observed for conflicts and never written;
+- a block is final. An allow is only as good as the other managers let it be:
+  if a foreign rule drops (or might drop) the traffic, the whole plan is
+  refused and the report names the rule to fix;
+- every change needs confirmation within a deadline, otherwise an independent
+  supervisor rolls it back, including after a crash, lost SSH or reboot.
+
+```sh
+manyfw plan --input planner-input.json --bind > bundle.json  # review this
+sudo manyfw apply -f bundle.json --experimental --dry-run    # would it apply now?
+sudo manyfw apply -f bundle.json --experimental              # prints a one-time token
+sudo manyfw confirm <transaction-id>                         # token on stdin
+```
+
+`--bind` ties the bundle to the ManyFW state you reviewed; Apply refuses it if
+that state changed. `manyfw recover --rollback <id>` retries a rollback after
+you fix what blocked it.
+
+Current limits:
+
+- host INPUT rules only. Blocking a published Docker port (a drop-only
+  FORWARD rule) is implemented but compiled out of default builds until its
+  review is accepted; `manyfw forward-check` reports when such drops no longer
+  match the live containers;
+- no OUTPUT rules, no FORWARD allows, no NAT;
+- Tailscale interoperability is not validated;
+- planner inputs are produced by the integration harness today; there is no
+  end-user command yet that builds one from a policy and a snapshot.
+
+The reasoning and evidence are in
+[ADR-0005](docs/adr/0005-scoped-experimental-nftables-apply.md),
+[ADR-0006](docs/adr/0006-nftables-only-enforcement-backend.md) and the
+[security model](docs/SECURITY.md).
+
+## Development
+
+Rust workspace with one CLI binary (`manyfw`) and independently testable
+libraries. The minimum supported Rust version is 1.85.
+
+```sh
+cargo build -p manyfw
+bash scripts/verify.sh        # format, lint, tests, fixtures; offline
+bash scripts/coverage.sh      # line coverage with cargo-llvm-cov
+```
+
+`verify.sh` needs no Docker, VM, root or network. Firewall-mutating tests only
+run inside disposable KVM guests; see [integration tests](tests/integration/README.md)
+and the [CI/CD policy](docs/CI-CD.md). Never run them against a development
+host.
 
 ## Documentation
 
@@ -159,6 +163,9 @@ enforcement remains gated and production use is unauthorized. See the
 
 ## Why a new project?
 
-Firewall ownership is fragmented between container runtimes, host firewall tools and overlays. ManyFW's objective is to **observe first and coordinate carefully**. Effective exposure also depends on IPv6, forwarding paths, upstream security groups and other managers; static rules inspection is not a proof of external reachability.
+Firewall ownership is fragmented between container runtimes, host firewall
+tools and overlays. ManyFW's objective is to **observe first and coordinate
+carefully**: explain what is exposed, state what it cannot know, and change
+only what it owns.
 
 License: Apache-2.0.
