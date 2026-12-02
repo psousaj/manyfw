@@ -317,8 +317,10 @@ grep -qx ENABLED=no /etc/ufw/ufw.conf
 [[ ! -e /etc/firewalld && ! -L /etc/firewalld ]]
 [[ ! -e /var/lib/manyfw && ! -e /usr/bin/manyfw ]]
 ' || die 'fresh disposable guest required: UFW firewall disabled, firewalld and ManyFW absent'
-TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw
-TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw --example issue51_bundle
+# TODO(#51): FORWARD Apply is compiled out of default builds until accepted;
+# this disposable-KVM evidence build opts in explicitly.
+TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw --features experimental-forward
+TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw --features experimental-forward --example issue51_bundle
 built_binary="$REPO_ROOT/target/release/manyfw"
 issue51_bundle_binary="$REPO_ROOT/target/release/examples/issue51_bundle"
 binary=${1:-$built_binary}

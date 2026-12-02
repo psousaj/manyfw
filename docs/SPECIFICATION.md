@@ -25,7 +25,11 @@ The proposed #51 amendment and its candidate implementation cover only explicit
 deny rules for published Docker services: an owned accept-policy chain accepts
 established/related traffic first, then drops matching published flows using
 post-DNAT targets and conntrack original publication mappings. FORWARD allows,
-FORWARD default actions, and OUTPUT rules remain refused. This proposed
+FORWARD default actions, and OUTPUT rules remain refused. Default builds refuse
+any FORWARD operation at Apply; only builds compiled with the
+`experimental-forward` Cargo feature (used by the disposable-KVM evidence
+harness) can apply these drops. TODO(#51): remove that gate once the evidence
+and review below are recorded. This proposed
 experimental behavior is not enabled as an accepted contract until its
 disposable-KVM evidence and separate Goal Architecture/Security review pass;
 it does not inherit the earlier INPUT-only evidence or authorization. The

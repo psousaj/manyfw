@@ -20,3 +20,11 @@ serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 tokio = { version = "1.38", features = ["rt"] }
+
+[features]
+# TODO(#51): FORWARD drop enforcement for published Docker destinations is a
+# proposed, not yet accepted, scope (ADR-0005 amendment / ADR-0006). It is
+# compiled out of Apply by default. Enable only for disposable-KVM evidence
+# runs; remove this gate once candidate-bound KVM evidence and the Goal
+# Architecture/Security review are recorded and the ADRs are Accepted.
+experimental-forward = []

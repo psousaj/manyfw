@@ -33,7 +33,10 @@ enabled.
   FORWARD default-drop policies remain unsupported. Docker firewall mode is
   detected for explanation only; no DOCKER-USER or Docker-owned table is
   written. This reverses the
-  "OUTPUT/FORWARD unsupported" limit for FORWARD drops only.
+  "OUTPUT/FORWARD unsupported" limit for FORWARD drops only. Until accepted,
+  default builds refuse FORWARD operations at Apply; the candidate is compiled
+  in only with the `experimental-forward` Cargo feature for disposable-KVM
+  evidence runs (TODO(#51): remove the gate on acceptance).
 - **Exclusive creation and JSON.** First Apply creates the table exclusively;
   apply, checkpoint, and restore move to nftables JSON.
 

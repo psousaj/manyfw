@@ -191,6 +191,7 @@ impl NftBackend {
     /// Full admission check for new mutations: structure, ownership, and
     /// foreign-conflict analysis (including iptables-legacy state).
     fn validate_plan(&self, plan: &TransactionPlan) -> TxResult<()> {
+        refuse_disabled_forward(plan, cfg!(feature = "experimental-forward"))?;
         let (ruleset, planned_operations) = self.validate_plan_structure(plan)?;
         let legacy = manyfw_linux::observe_legacy_firewall();
         validate_foreign_rules(&ruleset, &planned_operations, &legacy)
@@ -2674,6 +2675,32 @@ fn secure_directory_owned_by(path: &std::path::Path, expected_uid: u32) -> TxRes
         .map_err(|error| TransactionError::Store(error.to_string()))
 }
 
+/// TODO(#51): re-enable FORWARD Apply by removing this gate (and the
+/// `experimental-forward` feature) only after candidate-bound disposable-KVM
+/// evidence for both Docker firewall modes and a clean Goal
+/// Architecture/Security review are recorded in ADR-0005/ADR-0006.
+/// Recovery paths do not call this, so an armed transaction can still roll back.
+fn refuse_disabled_forward(plan: &TransactionPlan, forward_enabled: bool) -> TxResult<()> {
+    let has_forward = plan.operations.iter().any(|operation| {
+        matches!(
+            operation.planned_operation,
+            Some(PlanOperation::EnsureRule {
+                path: manyfw_core::backend::PacketPath::Forward,
+                ..
+            }) | Some(PlanOperation::SetManagedDefault {
+                path: manyfw_core::backend::PacketPath::Forward,
+                ..
+            })
+        )
+    });
+    if has_forward && !forward_enabled {
+        return Err(backend_error(
+            "FORWARD enforcement is disabled in this build: it is a proposed scope pending disposable-KVM evidence and Architecture/Security review (ADR-0005 amendment, issue #51)",
+        ));
+    }
+    Ok(())
+}
+
 fn reject_forward_allow(operation: &PlanOperation) -> TxResult<()> {
     if matches!(
         operation,
@@ -3224,6 +3251,29 @@ mod tests {
         );
         assert!(error.to_string().contains("iptables-legacy/filter"));
         assert!(error.to_string().contains("resolve the foreign rule"));
+    }
+
+    #[test]
+    fn forward_apply_is_refused_unless_explicitly_enabled() {
+        let (mut plan, _, _) = interrupted_fixture();
+        assert!(refuse_disabled_forward(&plan, false).is_ok());
+        plan.operations.push(manyfw_core::transaction::Operation {
+            resource: "owned".into(),
+            description: "forward drop".into(),
+            planned_operation: Some(PlanOperation::SetManagedDefault {
+                action: Action::Deny,
+                path: manyfw_core::backend::PacketPath::Forward,
+                family: AddressFamily::Ipv4,
+                managed_resource: Some("owned".into()),
+            }),
+        });
+        let error = refuse_disabled_forward(&plan, false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("FORWARD enforcement is disabled")
+        );
+        assert!(refuse_disabled_forward(&plan, true).is_ok());
     }
 
     #[test]
