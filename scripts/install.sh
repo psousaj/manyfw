@@ -1,98 +1,303 @@
 #!/usr/bin/env bash
+# ManyFW release installer.
+#
+# Installs for the current user by default and never asks for root on its own.
+# Everything lives in functions and runs from `main` on the last line, so a
+# truncated download (curl | bash) executes nothing.
 set -euo pipefail
+
 REPO="psousaj/manyfw"
-INSTALL_DIR="${MANYFW_INSTALL_DIR:-/usr/local/bin}"
-VERSION=latest
-MODE=install
-if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then RESET=$'\033[0m'; BLUE=$'\033[1;34m'; GREEN=$'\033[1;32m'; RED=$'\033[1;31m'; else RESET=; BLUE=; GREEN=; RED=; fi
+RELEASES="https://github.com/${REPO}/releases"
+# System-wide location used by --system. The packaged recovery services
+# (packaging/systemd, packaging/openrc) run /usr/bin/manyfw.
+SYSTEM_DIR="${MANYFW_SYSTEM_DIR:-/usr/bin}"
+VERSION_PATTERN='^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$'
+
+RESET='' BLUE='' GREEN='' YELLOW='' RED=''
+
 info() { printf '%s[ManyFW]%s %s\n' "$BLUE" "$RESET" "$*"; }
 success() { printf '%s[ManyFW] ✓%s %s\n' "$GREEN" "$RESET" "$*"; }
-die() { printf '%s[ManyFW] ✗%s %s\n' "$RED" "$RESET" "$*" >&2; exit 1; }
+warn() { printf '%s[ManyFW] !%s %s\n' "$YELLOW" "$RESET" "$*"; }
+die() {
+  printf '%s[ManyFW] ✗%s %s\n' "$RED" "$RESET" "$*" >&2
+  exit 1
+}
 step() { info "[$1/$2] $3"; }
+
 usage() {
   cat <<'EOF'
 ManyFW release installer
-Usage: install.sh [VERSION|latest] [--uninstall] [--help]
-Install or update the latest stable release, or a specified version.
---uninstall removes only the ManyFW executable from MANYFW_INSTALL_DIR
-(default /usr/local/bin), preserving other files, services, configuration,
-transaction state, and firewall rules. Set NO_COLOR to disable colors.
+
+Usage: install.sh [VERSION|latest] [--dir DIR | --system] [--uninstall] [--help]
+
+Installs or updates the manyfw executable. Without options it installs the
+latest release for the current user in ~/.local/bin and never uses sudo.
+
+  VERSION       Release to install, for example 0.3.0 (default: latest)
+  --dir DIR     Install into DIR (also: MANYFW_INSTALL_DIR)
+  --system      Install root-owned into /usr/bin; sudo is used only to copy
+                the verified binary. Needed for the privileged experimental
+                commands and the packaged recovery service.
+  --uninstall   Remove only the manyfw executable from the selected location,
+                preserving services, configuration, transaction state, and
+                firewall rules
+  --help        Show this help
+
+Set NO_COLOR to disable colors.
 EOF
 }
-while (($#)); do
-  case "$1" in
-    --help|-h) usage; exit 0 ;;
-    --uninstall) MODE=uninstall ;;
-    --*) die "unknown option: $1 (use --help)" ;;
-    *) [[ "$VERSION" == latest ]] || die "only one version may be specified"; VERSION="$1" ;;
+
+setup_colors() {
+  if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    RESET=$'\033[0m'
+    BLUE=$'\033[1;34m'
+    GREEN=$'\033[1;32m'
+    YELLOW=$'\033[1;33m'
+    RED=$'\033[1;31m'
+  fi
+}
+
+require_commands() {
+  local command
+  for command in "$@"; do
+    command -v "$command" >/dev/null 2>&1 || die "required command not found: $command"
+  done
+}
+
+fetch() {
+  curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location "$@"
+}
+
+# Prints `manyfw X.Y.Z` when the file at $1 is a ManyFW executable.
+manyfw_version_of() {
+  local reported
+  reported="$("$1" --version 2>/dev/null)" || return 1
+  [[ "${reported#manyfw }" =~ $VERSION_PATTERN && "$reported" == manyfw\ * ]] || return 1
+  printf '%s\n' "$reported"
+}
+
+# Runs a command as root only for system installs; never for user installs.
+as_owner() {
+  if [[ "$SCOPE" != system || "$(id -u)" -eq 0 ]]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    die "a system install needs root: rerun this installer as root"
+  fi
+}
+
+detect_target() {
+  local arch libc ldd_output
+  [[ "$(uname -s)" == Linux ]] \
+    || die "unsupported operating system; ManyFW releases currently target Linux only"
+  case "$(uname -m)" in
+    x86_64 | amd64) arch=x86_64 ;;
+    aarch64 | arm64) arch=aarch64 ;;
+    *) die "unsupported architecture: $(uname -m)" ;;
   esac
-  shift
-done
-if [[ "$MODE" == uninstall ]]; then
+  if [[ -f /etc/alpine-release ]]; then
+    libc=musl
+  else
+    require_commands ldd
+    ldd_output="$(ldd --version 2>&1 || true)"
+    if grep -qi musl <<<"$ldd_output"; then
+      libc=musl
+    elif grep -Eqi 'gnu libc|glibc' <<<"$ldd_output"; then
+      libc=gnu
+    else
+      die "could not identify libc (GNU or musl) from ldd"
+    fi
+  fi
+  printf '%s-unknown-linux-%s\n' "$arch" "$libc"
+}
+
+# Resolves `latest` through the release page redirect, which needs neither
+# the rate-limited API nor a JSON parser.
+resolve_version() {
+  local requested=$1 effective tag
+  if [[ "$requested" != latest ]]; then
+    requested="${requested#v}"
+    [[ "$requested" =~ $VERSION_PATTERN ]] || die "invalid version: $requested"
+    printf '%s\n' "$requested"
+    return
+  fi
+  effective="$(fetch --output /dev/null --write-out '%{url_effective}' "${RELEASES}/latest")" \
+    || die "could not resolve the latest release"
+  tag="${effective##*/}"
+  [[ "$effective" == */releases/tag/v* && "${tag#v}" =~ $VERSION_PATTERN ]] \
+    || die "could not resolve the latest release"
+  printf '%s\n' "${tag#v}"
+}
+
+download_verified_archive() {
+  local version=$1 archive=$2 work=$3 base
+  base="${RELEASES}/download/v${version}"
+  fetch --output "${work}/${archive}" "${base}/${archive}" \
+    || die "release v${version} has no artifact ${archive}"
+  fetch --output "${work}/${archive}.sha256" "${base}/${archive}.sha256" \
+    || die "could not download the checksum for ${archive}"
+  awk -v expected="$archive" \
+    '$2 == expected || $2 == "*" expected { found = 1 } END { exit !found }' \
+    "${work}/${archive}.sha256" || die "checksum file does not match ${archive}"
+  (cd "$work" && sha256sum --check --status "${archive}.sha256") \
+    || die "SHA-256 verification failed"
+}
+
+extract_validated_binary() {
+  local version=$1 archive=$2 work=$3 mode entry
+  while read -r mode entry; do
+    if [[ "$mode" == d && "$entry" == ./ ]]; then continue; fi
+    [[ "$mode" == - ]] || die "non-regular file in release archive: $entry"
+    case "$entry" in
+      ./manyfw | ./README.md | ./LICENSE) ;;
+      *) die "unexpected path in release archive: $entry" ;;
+    esac
+  done < <(tar -tvzf "${work}/${archive}" | awk '{print substr($0, 1, 1), $NF}')
+  tar -xzf "${work}/${archive}" -C "$work" --no-same-owner --no-same-permissions
+  [[ -f "${work}/manyfw" && ! -L "${work}/manyfw" ]] \
+    || die "archive does not contain a regular manyfw executable"
+  [[ "$("${work}/manyfw" --version)" == "manyfw ${version}" ]] \
+    || die "downloaded binary version does not match v${version}"
+}
+
+# Refuses anything at the destination that is not a previous ManyFW binary.
+existing_version() {
+  local destination=$1 reported
+  if [[ -L "$destination" ]]; then die "refusing to overwrite symlink at $destination"; fi
+  [[ -e "$destination" ]] || return 0
+  [[ -f "$destination" ]] || die "refusing to overwrite non-regular file at $destination"
+  reported="$(manyfw_version_of "$destination")" \
+    || die "refusing to overwrite unrecognized file at $destination"
+  printf '%s\n' "${reported#manyfw }"
+}
+
+place_binary() {
+  local source=$1 destination=$2 staged="$2.new.$$"
+  if [[ "$SCOPE" == system ]]; then
+    if [[ "$(id -u)" -ne 0 ]]; then
+      info "sudo is used only to copy the verified binary into $INSTALL_DIR"
+    fi
+    as_owner install -o root -g root -m 0755 "$source" "$staged"
+  else
+    mkdir -p -- "$INSTALL_DIR" 2>/dev/null || true
+    [[ -d "$INSTALL_DIR" && -w "$INSTALL_DIR" ]] \
+      || die "cannot write to $INSTALL_DIR; choose a writable --dir, or use --system for a root-owned install"
+    install -m 0755 "$source" "$staged"
+  fi
+  as_owner mv -f -- "$staged" "$destination"
+}
+
+warn_about_nftables() {
+  # Only asks nft for its version: the installer never reads firewall state.
+  if ! nft --version >/dev/null 2>&1; then
+    warn "nftables required for the experimental Apply: the nft tool was not found. Read-only commands work without it; kernel support is checked at runtime."
+  fi
+}
+
+post_install_notes() {
+  case ":${PATH}:" in
+    *":${INSTALL_DIR%/}:"*) ;;
+    *) info "$INSTALL_DIR is not in PATH; add it, for example: export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
+  esac
+  if [[ "$SCOPE" != system ]]; then
+    info "Read-only commands run as your user. Privileged experimental commands need a root-owned copy: rerun with --system."
+  fi
+}
+
+install_release() {
+  local requested=$1 target version archive work destination current
+  require_commands curl tar sha256sum install uname awk mktemp grep id
+  step 1 5 "Detecting Linux architecture and libc"
+  target="$(detect_target)"
+  warn_about_nftables
+  step 2 5 "Resolving release (${requested})"
+  version="$(resolve_version "$requested")"
+  archive="manyfw-${target}-${version}.tar.gz"
+  work="$(mktemp -d)" || die "could not create temporary directory"
+  # shellcheck disable=SC2064
+  trap "rm -rf -- '$work'" EXIT
+  step 3 5 "Downloading and verifying SHA-256 checksum"
+  download_verified_archive "$version" "$archive" "$work"
+  step 4 5 "Validating release archive and executable"
+  extract_validated_binary "$version" "$archive" "$work"
   destination="${INSTALL_DIR%/}/manyfw"
+  current="$(existing_version "$destination")"
+  if [[ -n "$current" ]]; then
+    info "Existing installation detected: manyfw $current"
+    step 5 5 "Updating ManyFW $current to $version"
+  else
+    step 5 5 "Installing ManyFW $version"
+  fi
+  place_binary "${work}/manyfw" "$destination"
+  success "Installed manyfw $version to $destination"
+  post_install_notes
+}
+
+uninstall() {
+  local destination="${INSTALL_DIR%/}/manyfw" installed
   step 1 1 "Removing the ManyFW executable from $destination"
   [[ ! -L "$destination" ]] || die "refusing to remove symlink at $destination"
-  if [[ ! -e "$destination" ]]; then success "ManyFW is already absent from $destination"; exit 0; fi
+  if [[ ! -e "$destination" ]]; then
+    success "ManyFW is already absent from $destination"
+    return
+  fi
   [[ -f "$destination" ]] || die "refusing to remove non-regular file at $destination"
-  if ! installed_version="$("$destination" --version 2>/dev/null)" || [[ ! "$installed_version" =~ ^manyfw\ [0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]; then die "refusing to remove unrecognized file at $destination"; fi
-  if [[ -w "$INSTALL_DIR" ]]; then rm -- "$destination"; elif command -v sudo >/dev/null 2>&1; then sudo rm -- "$destination"; else die "cannot write to $INSTALL_DIR; rerun with sudo or set MANYFW_INSTALL_DIR"; fi
-  success "Removed $installed_version; no other files or system state were changed"
-  exit 0
-fi
-for command in curl jq tar sha256sum install uname awk mktemp; do command -v "$command" >/dev/null 2>&1 || die "required command not found: $command"; done
-[[ "$(uname -s)" == Linux ]] || die "unsupported operating system; ManyFW releases currently target Linux only"
-if ! command -v nft >/dev/null 2>&1 || ! nft --version >/dev/null 2>&1 || ! nft -j list ruleset >/dev/null 2>&1; then
-  info "WARNING: nftables required for experimental Apply; installation continues, runtime capability checks are authoritative"
-fi
-case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) die "unsupported architecture: $(uname -m)" ;; esac
-step 1 5 "Detecting Linux architecture and libc"
-if [[ -f /etc/alpine-release ]]; then libc=musl; else
-  command -v ldd >/dev/null 2>&1 || die "required command not found: ldd"
-  ldd_output="$(ldd --version 2>&1 || true)"
-  if grep -qi musl <<<"$ldd_output"; then libc=musl; elif grep -Eqi 'gnu libc|glibc' <<<"$ldd_output"; then libc=gnu; else die "could not identify libc (GNU or musl) from ldd"; fi
-fi
-target="${arch}-unknown-linux-${libc}"
-if [[ "$VERSION" == latest ]]; then release_api="https://api.github.com/repos/${REPO}/releases/latest"; else
-  VERSION="${VERSION#v}"
-  [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || die "invalid version: $VERSION"
-  release_api="https://api.github.com/repos/${REPO}/releases/tags/v${VERSION}"
-fi
-tmp_dir="$(mktemp -d)" || die "could not create temporary directory"
-trap 'rm -rf "$tmp_dir"' EXIT
-release_json="${tmp_dir}/release.json"
-step 2 5 "Fetching release metadata (${VERSION})"
-curl --fail --silent --show-error --location "$release_api" --output "$release_json" || die "could not fetch release metadata (${VERSION})"
-release_tag="$(jq -er '.tag_name' "$release_json")" || die "release metadata has no tag"
-release_version="${release_tag#v}"
-archive="manyfw-${target}-${release_version}.tar.gz"
-asset_url="$(jq -er --arg name "$archive" '.assets[] | select(.name == $name) | .browser_download_url' "$release_json")" || die "release $release_tag has no artifact for $target"
-checksum_url="$(jq -er --arg name "${archive}.sha256" '.assets[] | select(.name == $name) | .browser_download_url' "$release_json")" || die "release $release_tag has no checksum for $target"
-step 3 5 "Downloading and verifying SHA-256 checksum"
-curl --fail --silent --show-error --location "$asset_url" --output "${tmp_dir}/${archive}" || die "could not download $archive"
-curl --fail --silent --show-error --location "$checksum_url" --output "${tmp_dir}/${archive}.sha256" || die "could not download checksum for $archive"
-awk -v expected="$archive" '$2 == expected || $2 == "*" expected { found = 1 } END { exit !found }' "${tmp_dir}/${archive}.sha256" || die "checksum file does not match $archive"
-(cd "$tmp_dir" && sha256sum --check --status "${archive}.sha256") || die "SHA-256 verification failed"
-step 4 5 "Validating release archive and executable"
-while read -r mode entry; do
-  if [[ "$mode" == d && "$entry" == ./ ]]; then continue; fi
-  [[ "$mode" == - ]] || die "non-regular file in release archive: $entry"
-  case "$entry" in ./manyfw|./README.md|./LICENSE) ;; *) die "unexpected path in release archive: $entry" ;; esac
-done < <(tar -tvzf "${tmp_dir}/${archive}" | awk '{print substr($0, 1, 1), $NF}')
-tar -xzf "${tmp_dir}/${archive}" -C "$tmp_dir" --no-same-owner --no-same-permissions
-[[ -f "${tmp_dir}/manyfw" && ! -L "${tmp_dir}/manyfw" ]] || die "archive does not contain a regular manyfw executable"
-[[ "$("${tmp_dir}/manyfw" --version)" == "manyfw ${release_version}" ]] || die "downloaded binary version does not match $release_tag"
-destination="${INSTALL_DIR%/}/manyfw"
-current_version=
-if [[ -L "$destination" ]]; then die "refusing to overwrite symlink at $destination"; elif [[ -e "$destination" ]]; then
-  [[ -f "$destination" ]] || die "refusing to overwrite non-regular file at $destination"
-  if current_version="$("$destination" --version 2>/dev/null)" && [[ "$current_version" =~ ^manyfw\ [0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]; then info "Existing installation detected: $current_version"; current_version="${current_version#manyfw }"; else die "refusing to overwrite unrecognized file at $destination"; fi
-fi
-if [[ -n "$current_version" ]]; then step 5 5 "Updating ManyFW $current_version to $release_version"; else step 5 5 "Installing ManyFW $release_version"; fi
-if [[ -w "$INSTALL_DIR" ]]; then
-  install -m 0755 "${tmp_dir}/manyfw" "$destination.new.$$"
-  mv -f -- "$destination.new.$$" "$destination"
-elif command -v sudo >/dev/null 2>&1; then
-  sudo install -m 0755 "${tmp_dir}/manyfw" "$destination.new.$$"
-  sudo mv -f -- "$destination.new.$$" "$destination"
-else die "cannot write to $INSTALL_DIR; rerun with sudo or set MANYFW_INSTALL_DIR"; fi
-success "Installed manyfw $release_version to $destination"
+  installed="$(manyfw_version_of "$destination")" \
+    || die "refusing to remove unrecognized file at $destination"
+  if [[ "$SCOPE" != system && ! -w "$INSTALL_DIR" ]]; then
+    die "cannot write to $INSTALL_DIR; use --system for a root-owned install"
+  fi
+  as_owner rm -- "$destination"
+  success "Removed $installed; no other files or system state were changed"
+}
+
+main() {
+  local version=latest mode=install directory="" system=no
+  setup_colors
+  while (($#)); do
+    case "$1" in
+      --help | -h)
+        usage
+        exit 0
+        ;;
+      --uninstall) mode=uninstall ;;
+      --system) system=yes ;;
+      --dir)
+        [[ $# -ge 2 && -n "$2" ]] || die "--dir needs a directory"
+        directory=$2
+        shift
+        ;;
+      --dir=*) directory="${1#--dir=}" ;;
+      --*) die "unknown option: $1 (use --help)" ;;
+      *)
+        [[ "$version" == latest ]] || die "only one version may be specified"
+        version=$1
+        ;;
+    esac
+    shift
+  done
+  [[ "$system" == no || -z "$directory" ]] || die "--system and --dir cannot be combined"
+
+  # SCOPE and INSTALL_DIR are read by the helpers above.
+  SCOPE=user
+  if [[ "$system" == yes ]]; then
+    SCOPE=system
+    INSTALL_DIR=$SYSTEM_DIR
+  elif [[ -n "$directory" ]]; then
+    INSTALL_DIR=$directory
+  elif [[ -n "${MANYFW_INSTALL_DIR:-}" ]]; then
+    INSTALL_DIR=$MANYFW_INSTALL_DIR
+  else
+    [[ -n "${HOME:-}" ]] || die "HOME is not set; pass --dir or --system"
+    INSTALL_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+  fi
+
+  if [[ "$mode" == uninstall ]]; then
+    uninstall
+  else
+    install_release "$version"
+  fi
+}
+
+main "$@"

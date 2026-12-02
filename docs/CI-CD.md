@@ -95,14 +95,21 @@ prereleases are not published by this workflow.
 
 The release installer at `scripts/install.sh` detects Linux architecture and
 GNU versus musl libc, selects the matching release archive, verifies its
-SHA-256 checksum and binary version, then installs `manyfw` into
-`/usr/local/bin` (using `sudo` only when needed). Re-running it updates an
-existing recognized ManyFW binary; unrelated files and symlinks are never
-overwritten. `--uninstall` removes only that executable from
-`MANYFW_INSTALL_DIR` (default `/usr/local/bin`), preserving services,
-configuration, transaction state, and firewall rules. The installer fails
-closed for unsupported platforms or missing release assets and performs no
-firewall operations. Offline installer contract tests run with
+SHA-256 checksum and binary version, then installs `manyfw` for the current
+user in `~/.local/bin` (or `--dir`/`MANYFW_INSTALL_DIR`) without `sudo`. It
+never escalates on its own: a directory it cannot write to is an error. The
+explicit `--system` option installs a root-owned copy in `/usr/bin`, the path
+the packaged recovery services run, using `sudo` only to copy the already
+verified binary; privileged experimental commands must use that copy, never
+a user-writable one. `latest` is resolved through the release page redirect,
+so the installer needs neither the rate-limited API nor `jq`. Re-running it
+updates an existing recognized ManyFW binary; unrelated files and symlinks
+are never overwritten. `--uninstall` removes only that executable from the
+selected location, preserving services, configuration, transaction state, and
+firewall rules. The installer fails closed for unsupported platforms or
+missing release assets, runs entirely from a final `main` call so a truncated
+download executes nothing, and performs no firewall operations (it only asks
+`nft` for its version). Offline installer contract tests run with
 `python3 -m unittest scripts.test_install`.
 
 The v0.4.0 candidate is not published by this PR or by merging it. The release
