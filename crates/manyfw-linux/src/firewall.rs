@@ -1242,12 +1242,17 @@ fn parse_iptables_legacy(
         }
         if line.starts_with('[') || line.starts_with("-A ") || line.starts_with("--append ") {
             let table = current_table?;
-            let tokens = line
-                .split_whitespace()
-                .filter(|token| {
-                    !(token.starts_with('[') && token.ends_with(']') && token.contains(':'))
+            // Quoted arguments (for example `--comment "a -s 10.0.0.0/8"`)
+            // are single tokens; splitting them would invent predicates.
+            let tokens = tokenize_iptables_save_line(line)?
+                .into_iter()
+                .filter(|(token, quoted)| {
+                    *quoted
+                        || !(token.starts_with('[') && token.ends_with(']') && token.contains(':'))
                 })
+                .map(|(token, _)| token)
                 .collect::<Vec<_>>();
+            let tokens = tokens.iter().map(String::as_str).collect::<Vec<_>>();
             rules.push(parse_iptables_legacy_rule(&tokens, table, family)?);
             continue;
         }
@@ -1261,6 +1266,44 @@ fn parse_iptables_legacy(
         return None;
     }
     Some(rules)
+}
+
+/// Splits an `iptables-save` rule line the way iptables-save quotes it:
+/// double-quoted arguments may contain whitespace and `\"`/`\\` escapes.
+/// Returns `None` for an unterminated quote so the dump fails closed.
+fn tokenize_iptables_save_line(line: &str) -> Option<Vec<(String, bool)>> {
+    let mut tokens = Vec::new();
+    let mut chars = line.chars().peekable();
+    loop {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        let Some(&first) = chars.peek() else {
+            return Some(tokens);
+        };
+        let mut token = String::new();
+        let mut quoted = false;
+        if first == '"' {
+            quoted = true;
+            chars.next();
+            loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => token.push(chars.next()?),
+                    other => token.push(other),
+                }
+            }
+            if chars.peek().is_some_and(|c| !c.is_whitespace()) {
+                return None;
+            }
+        } else {
+            while let Some(c) = chars.next_if(|c| !c.is_whitespace()) {
+                if c == '"' {
+                    return None;
+                }
+                token.push(c);
+            }
+        }
+        tokens.push((token, quoted));
+    }
 }
 
 fn parse_iptables_legacy_rule(
@@ -3098,6 +3141,34 @@ mod tests {
         assert_eq!(rules[3].hook, Hook::Unknown);
         assert_eq!(rules[3].verdict, ObservedRuleVerdict::Drop);
         assert!(!rules[3].analyzable);
+    }
+
+    #[test]
+    fn quoted_legacy_comment_cannot_invent_predicates() {
+        let rules = parse_iptables_legacy(
+            b"*filter\n:INPUT ACCEPT [0:0]\n[0:0] -A INPUT -m comment --comment \"label -s 198.51.100.0/24 \\\"q\\\" suffix\" -j DROP\nCOMMIT\n",
+            AddressFamily::Ipv4,
+            &["filter".into()],
+        )
+        .unwrap();
+        assert_eq!(rules.len(), 1);
+        let drop = &rules[0];
+        assert_eq!(drop.verdict, ObservedRuleVerdict::Drop);
+        assert!(drop.source_subnets.is_empty());
+        assert!(drop.destination_subnets.is_empty());
+        assert_eq!(drop.protocol, None);
+    }
+
+    #[test]
+    fn unterminated_legacy_quote_fails_closed() {
+        assert!(
+            parse_iptables_legacy(
+                b"*filter\n:INPUT ACCEPT [0:0]\n[0:0] -A INPUT -m comment --comment \"open -j DROP\nCOMMIT\n",
+                AddressFamily::Ipv4,
+                &["filter".into()],
+            )
+            .is_none()
+        );
     }
 
     #[test]
