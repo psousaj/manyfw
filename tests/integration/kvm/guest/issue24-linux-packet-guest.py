@@ -349,8 +349,16 @@ class Suite:
     def apply(self, data, name, timeout=60, refusal=False, optional_refusal=False, opt_in=True,
               no_systemctl_path=None):
         generated = self.diagnostic_plan(data, name)
+        unbound = self.directory/(name+'.unbound.json')
+        unbound.write_text(json.dumps(generated))
         bundle = self.directory/(name+'.bundle.json')
-        bundle.write_text(json.dumps(generated))
+        # Apply requires a bundle bound to the current ManyFW-owned table;
+        # bind (read-only) immediately before each Apply.
+        bound = self.ns(
+            'm24target', 'env',
+            'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            'manyfw', 'bind', '--file', str(unbound), '--output', str(bundle), check=False)
+        assert bound.returncode == 0, f'binding {name} failed: {bound.stderr}'
         before = self.state()
         captured_document = self.directory/f'{name}.submitted.nft.json'
         captured_document.unlink(missing_ok=True)

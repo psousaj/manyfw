@@ -156,8 +156,16 @@ def main():
         if read_line(client, 40) != "ESTABLISHED":
             raise RuntimeError("persistent client failed before establishing the published flow")
 
+        # Apply requires a bundle bound to the current ManyFW-owned table;
+        # bind the reviewed plan immediately before applying it.
+        bound = plan.with_name(plan.stem + "-bound.json")
+        checked(
+            ["manyfw", "bind", "--file", str(plan), "--output", str(bound)],
+            capture_output=True,
+            timeout=30,
+        )
         applied = checked(
-            ["manyfw", "apply", "--experimental", "--timeout", "60", "--file", str(plan)],
+            ["manyfw", "apply", "--experimental", "--timeout", "60", "--file", str(bound)],
             capture_output=True,
             timeout=90,
         )

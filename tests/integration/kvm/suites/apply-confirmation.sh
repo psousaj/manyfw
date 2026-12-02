@@ -64,6 +64,14 @@ vm_scp_to "$evidence/plan-supported.json" /tmp/issue23-plan-supported.json
 vm_scp_to "$evidence/plan-unsupported.json" /tmp/issue23-plan-unsupported.json
 vm_scp_to "$evidence/plan-timeout.json" /tmp/issue23-plan-timeout.json
 
+# Apply requires a bundle bound to the ManyFW-owned table (`inet manyfw`) it
+# will replace. Bind each reused plan immediately before its Apply so every
+# scenario keeps its semantics while the stale-binding refusal stays active.
+bind_plan() {
+    local plan=$1 bound=$2
+    vm_ssh sudo manyfw bind --file "$plan" --output "$bound"
+}
+
 # Baseline external firewall state before refusal and mutation scenarios.
 vm_ssh sudo iptables-save \
     | sed -E 's/^# (Generated|Completed).*/# timestamp omitted/; s/\[[0-9]+:[0-9]+\]/[COUNTERS]/g' \
@@ -84,18 +92,20 @@ set -e
 printf '%s\n' "$stale_output" >"$evidence/stale-plan-refusal.json"
 
 set +e
+bind_plan /tmp/issue23-plan-unsupported.json /tmp/issue23-plan-unsupported-bound.json
 unsupported_output=$(vm_ssh sudo manyfw apply --experimental --timeout 20 \
-    --file /tmp/issue23-plan-unsupported.json 2>&1)
+    --file /tmp/issue23-plan-unsupported-bound.json 2>&1)
 unsupported_status=$?
 set -e
 [[ $unsupported_status -ne 0 && "$unsupported_output" == *"unsupported typed operation"* ]] \
     || die "unsupported planner operation was not rejected: $unsupported_output"
 printf '%s\n' "$unsupported_output" >"$evidence/unsupported-refusal.json"
 
+bind_plan /tmp/issue23-plan-supported.json /tmp/issue23-plan-supported-bound.json
 vm_ssh sudo systemctl stop manyfw-recovery.service
 set +e
 unarmed_output=$(vm_ssh sudo manyfw apply --experimental --timeout 20 \
-    --file /tmp/issue23-plan-supported.json 2>&1)
+    --file /tmp/issue23-plan-supported-bound.json 2>&1)
 unarmed_status=$?
 set -e
 [[ $unarmed_status -ne 0 && "$unarmed_output" == *"enabled and active ManyFW recovery supervisor is required"* ]] \
@@ -120,8 +130,12 @@ for _ in $(seq 1 20); do
 done
 [[ -s "$evidence/listener-before.html" ]] || die 'test TCP listener did not become ready'
 
+# Bind a second bundle against the same pre-apply owned state. Once the first
+# transaction is confirmed, this stale binding must be refused under the lock.
+bind_plan /tmp/issue23-plan-timeout.json /tmp/issue23-plan-timeout-prebound.json
+bind_plan /tmp/issue23-plan-supported.json /tmp/issue23-plan-supported-bound.json
 apply_output=$(vm_ssh sudo manyfw apply --experimental --timeout 180 \
-    --file /tmp/issue23-plan-supported.json)
+    --file /tmp/issue23-plan-supported-bound.json)
 printf '%s\n' "$apply_output" >"$evidence/apply-confirmation.json"
 transaction_id=$(APPLY_OUTPUT="$apply_output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["transaction_id"])')
 confirmation_token=$(APPLY_OUTPUT="$apply_output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["confirmation_token"])')
@@ -138,10 +152,24 @@ set -e
 printf '%s\n' "$confirmation_token" \
     | vm_ssh sudo manyfw confirm "$transaction_id" >"$evidence/confirm.json"
 
+vm_ssh sudo nft --json list table inet manyfw >"$evidence/owned-table-before-stale-binding.json"
+set +e
+stale_binding_output=$(vm_ssh sudo manyfw apply --experimental --timeout 20 \
+    --file /tmp/issue23-plan-timeout-prebound.json 2>&1)
+stale_binding_status=$?
+set -e
+[[ $stale_binding_status -ne 0 && "$stale_binding_output" == *"changed since this bundle was bound"* ]] \
+    || die "stale owned-state binding was not refused: $stale_binding_output"
+printf '%s\n' "$stale_binding_output" >"$evidence/stale-owned-state-binding-refusal.json"
+vm_ssh sudo nft --json list table inet manyfw >"$evidence/owned-table-after-stale-binding.json"
+python3 -c 'import json,sys; strip=lambda x: ({k:strip(v) for k,v in x.items() if k not in {"packets","bytes"}} if isinstance(x,dict) else [strip(v) for v in x] if isinstance(x,list) else x); a=strip(json.load(open(sys.argv[1]))); b=strip(json.load(open(sys.argv[2]))); assert a==b, "stale binding refusal changed the owned table"' \
+    "$evidence/owned-table-before-stale-binding.json" "$evidence/owned-table-after-stale-binding.json"
+
 # Expiry without confirmation must restore the exact preceding ManyFW table.
 vm_ssh sudo nft --json list table inet manyfw >"$evidence/owned-table-before-timeout.json"
+bind_plan /tmp/issue23-plan-timeout.json /tmp/issue23-plan-timeout-bound.json
 timeout_output=$(vm_ssh sudo manyfw apply --experimental --timeout 5 \
-    --file /tmp/issue23-plan-timeout.json)
+    --file /tmp/issue23-plan-timeout-bound.json)
 printf '%s\n' "$timeout_output" >"$evidence/apply-timeout.json"
 timeout_id=$(APPLY_OUTPUT="$timeout_output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["transaction_id"])')
 for _ in $(seq 1 30); do

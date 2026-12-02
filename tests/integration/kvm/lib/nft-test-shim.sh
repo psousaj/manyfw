@@ -33,6 +33,13 @@ def matches(value):
                 if entity == "table" and details.get("family") == "inet" \
                         and details.get("name") == "manyfw":
                     return True
+                # ManyFW deletes its verified table by kernel handle only, so
+                # a replaced table makes the batch fail instead of deleting it.
+                if action == "delete" and entity == "table" \
+                        and details.get("family") == "inet" \
+                        and "name" not in details \
+                        and type(details.get("handle")) is int:
+                    return True
                 if details.get("family") == "inet" \
                         and (details.get("table") == "manyfw"
                              or details.get("name") == "manyfw"):

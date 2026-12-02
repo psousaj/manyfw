@@ -38,6 +38,13 @@ def _decode_operation(command):
     if not isinstance(details.get("family"), str) or details["family"] != "inet":
         return None
     if entity == "table":
+        if operation == "delete" and "name" not in details:
+            # ManyFW deletes its verified table by kernel handle only; nft
+            # would resolve a present name instead of the handle.
+            handle = details.get("handle")
+            if set(details) != {"family", "handle"} or type(handle) is not int or handle <= 0:
+                return None
+            return operation, entity, details
         if not isinstance(details.get("name"), str) or not details["name"]:
             return None
     else:
@@ -92,7 +99,7 @@ def validate(text):
             raise ValueError(
                 f"production batch archive line {number} has an invalid nftables batch envelope"
             )
-        for command in transaction["nftables"]:
+        for index, command in enumerate(transaction["nftables"]):
             if isinstance(command, dict) and "flush" in command:
                 raise ValueError("production batch archive contains an nftables flush operation")
             decoded = _decode_operation(command)
@@ -100,6 +107,17 @@ def validate(text):
                 raise ValueError(
                     f"production batch archive line {number} has an invalid nftables operation"
                 )
+            operation, entity, details = decoded
+            if operation == "delete" and entity == "table" and "name" not in details:
+                # The handle was read from the verified marked inet manyfw
+                # table; a replaced table makes the atomic batch fail. Accept
+                # only ManyFW's shape: one handle delete leading the batch.
+                if index != 0:
+                    raise ValueError(
+                        f"production batch archive line {number} has a misplaced handle delete"
+                    )
+                has_manyfw_transaction = True
+                continue
             if not _is_manyfw_operation(*decoded):
                 raise ValueError(
                     f"production batch archive line {number} mutates outside inet manyfw"

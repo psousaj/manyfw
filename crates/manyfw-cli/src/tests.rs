@@ -1,6 +1,6 @@
 use super::{
-    DiscoveryFormat, docker_observations_match_for_forward, escape_terminal_text,
-    render_discovery_human, resolve_discovery_format,
+    DiscoveryFormat, bind_bundle, docker_observations_match_for_forward, escape_terminal_text,
+    parse_apply_bundle, render_discovery_human, resolve_discovery_format,
 };
 use crate::nft_apply::recovery_arm_matches_record;
 use manyfw_core::snapshot::ObservationSnapshot;
@@ -201,4 +201,102 @@ fn discovery_report_hides_records_until_verbose_mode() {
         escape_terminal_text("safe\n\u{1b}[31m"),
         "safe\\u{000a}\\u{001b}[31m"
     );
+}
+
+fn planner_bundle() -> serde_json::Value {
+    use manyfw_core::backend::{
+        BackendCapabilityObservation, BackendKind, BackendMode, BackendObservation,
+        CapabilityState, Planner, PlannerInput,
+    };
+    let policy = manyfw_core::parse_and_normalize(include_str!("../../../examples/manyfw.toml"))
+        .unwrap()
+        .policy;
+    let input = PlannerInput {
+        policy,
+        observation: manyfw_core::fixtures::empty_snapshot(),
+        backend: BackendCapabilityObservation {
+            observation: BackendObservation {
+                backend: BackendKind::Nftables,
+                mode: BackendMode::NativeNftables,
+                identity: "nft".into(),
+                version: None,
+                generation: 1,
+                hooks: Vec::new(),
+                resources: Vec::new(),
+                rules: Vec::new(),
+                limitations: Vec::new(),
+            },
+            capabilities: manyfw_core::fixtures::capabilities(CapabilityState::Supported),
+            family_limitations: Default::default(),
+            nft_runtime: Some(manyfw_core::fixtures::healthy_nft_runtime()),
+        },
+    };
+    let plan = Planner::plan(&input);
+    serde_json::json!({"input": input, "plan": plan})
+}
+
+const BOUND_DIGEST: &str =
+    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn apply_refuses_bundles_without_an_owned_state_binding() {
+    let unbound = serde_json::to_vec(&planner_bundle()).unwrap();
+    let Err(error) = parse_apply_bundle(&unbound) else {
+        panic!("unbound bundle must be refused");
+    };
+    assert!(error.contains("lacks an owned-state binding"), "{error}");
+    assert!(error.contains("manyfw bind"), "{error}");
+}
+
+#[test]
+fn bind_adds_a_versioned_binding_that_apply_accepts() {
+    let unbound = serde_json::to_vec(&planner_bundle()).unwrap();
+    for state in [crate::nft_apply::OWNED_STATE_ABSENT, BOUND_DIGEST] {
+        let bound = bind_bundle(&unbound, state.to_owned()).unwrap();
+        assert_eq!(
+            bound["owned_state_binding"],
+            serde_json::json!({"version": 1, "table": "inet manyfw", "state": state})
+        );
+        let (_, accepted) = parse_apply_bundle(&serde_json::to_vec(&bound).unwrap()).unwrap();
+        assert_eq!(accepted, state);
+    }
+}
+
+#[test]
+fn bind_refuses_rebinding_and_stale_bundles() {
+    let unbound = serde_json::to_vec(&planner_bundle()).unwrap();
+    let bound =
+        serde_json::to_vec(&bind_bundle(&unbound, BOUND_DIGEST.to_owned()).unwrap()).unwrap();
+    let Err(error) = bind_bundle(&bound, crate::nft_apply::OWNED_STATE_ABSENT.to_owned()) else {
+        panic!("an existing binding must not be replaced");
+    };
+    assert!(error.contains("already bound"), "{error}");
+
+    let mut stale = planner_bundle();
+    stale["plan"]["preconditions"]["input_fingerprint"] = serde_json::json!("stale-fingerprint");
+    let Err(error) = bind_bundle(
+        &serde_json::to_vec(&stale).unwrap(),
+        crate::nft_apply::OWNED_STATE_ABSENT.to_owned(),
+    ) else {
+        panic!("stale bundles must not be bound");
+    };
+    assert!(error.contains("stale"), "{error}");
+}
+
+#[test]
+fn apply_refuses_malformed_owned_state_bindings() {
+    for binding in [
+        serde_json::json!({"version": 2, "table": "inet manyfw", "state": "absent"}),
+        serde_json::json!({"version": 1, "table": "inet other", "state": "absent"}),
+        serde_json::json!({"version": 1, "table": "inet manyfw", "state": "present"}),
+        serde_json::json!({"version": 1, "table": "inet manyfw", "state": "sha256:ABC"}),
+        serde_json::json!({"version": 1, "table": "inet manyfw", "state": "absent", "extra": 1}),
+    ] {
+        let mut bundle = planner_bundle();
+        bundle["owned_state_binding"] = binding.clone();
+        assert!(
+            parse_apply_bundle(&serde_json::to_vec(&bundle).unwrap()).is_err(),
+            "{binding}"
+        );
+    }
 }

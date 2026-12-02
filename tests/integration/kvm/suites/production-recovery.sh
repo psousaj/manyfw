@@ -514,9 +514,18 @@ manager_coexistence() {
     assert_foreign_rules_preserved "$evidence/$name-ruleset-before.json" \
         "$evidence/$name-ruleset-after.json"
 }
+# Apply requires a bundle bound to the current ManyFW-owned table. Scenarios
+# deliberately reuse plans across rollbacks, so bind the unbound plan right
+# before each Apply; a stale binding is otherwise refused under the lock.
+bind_plan() {
+    local plan=$1 bound=${1%.json}-bound.json
+    vm_ssh sudo manyfw bind --file "$plan" --output "$bound" >&2 || return
+    printf '%s\n' "$bound"
+}
 apply_plan() {
-    local plan=$1 timeout=$2
-    vm_ssh sudo manyfw apply --experimental --timeout "$timeout" --file "$plan"
+    local plan=$1 timeout=$2 bound
+    bound=$(bind_plan "$plan") || return
+    vm_ssh sudo manyfw apply --experimental --timeout "$timeout" --file "$bound"
 }
 vm_ssh_probe() {
     local hard_timeout=${1:-45} output rc=0
@@ -685,8 +694,10 @@ mark ambiguous_apply_commit_recovered Passed
 # Kill the actual CLI after its durable Applying state and before the delayed
 # real nft batch commits. The surviving nft child commits; the independent
 # worker must prove the complete plan and restore its checkpoint after timeout.
+killed_cli_plan=$(bind_plan /tmp/issue24-plan-v4.json)
 vm_ssh sudo touch /run/manyfw-issue24/delay-apply
-vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout 24 --file /tmp/issue24-plan-v4.json >/tmp/issue24-killed-cli.log 2>&1 </dev/null & echo $! >/tmp/issue24-killed-cli.pid'
+vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout 24 --file "$1" >/tmp/issue24-killed-cli.log 2>&1 </dev/null & echo $! >/tmp/issue24-killed-cli.pid' \
+    _ "$killed_cli_plan"
 kill_id=$(wait_state applying 20)
 sleep 1
 vm_ssh sudo kill -KILL "$(vm_ssh sudo cat /tmp/issue24-killed-cli.pid)"

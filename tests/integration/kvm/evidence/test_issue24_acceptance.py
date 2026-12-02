@@ -33,6 +33,37 @@ class NftBatchEvidenceTests(unittest.TestCase):
         ]})
         nft_batch_evidence.validate(batch)
 
+    def test_accepts_leading_handle_delete_of_verified_manyfw_table(self):
+        for batch in (
+            [{'delete': {'table': {'family': 'inet', 'handle': 7}}}],
+            [
+                {'delete': {'table': {'family': 'inet', 'handle': 7}}},
+                {'create': {'table': {'family': 'inet', 'name': 'manyfw'}}},
+            ],
+        ):
+            with self.subTest(batch=batch):
+                nft_batch_evidence.validate(json.dumps({'nftables': batch}))
+
+    def test_rejects_malformed_or_misplaced_handle_delete(self):
+        for batch, message in (
+            ([{'delete': {'table': {'family': 'inet', 'handle': 0}}}],
+             'invalid nftables operation'),
+            ([{'delete': {'table': {'family': 'inet', 'handle': True}}}],
+             'invalid nftables operation'),
+            ([{'delete': {'table': {'family': 'inet', 'handle': '7'}}}],
+             'invalid nftables operation'),
+            ([{'delete': {'table': {'family': 'ip', 'handle': 7}}}],
+             'invalid nftables operation'),
+            ([{'delete': {'table': {'family': 'inet', 'handle': 7, 'comment': 'x'}}}],
+             'invalid nftables operation'),
+            ([
+                {'create': {'table': {'family': 'inet', 'name': 'manyfw'}}},
+                {'delete': {'table': {'family': 'inet', 'handle': 7}}},
+            ], 'misplaced handle delete'),
+        ):
+            with self.subTest(batch=batch), self.assertRaisesRegex(ValueError, message):
+                nft_batch_evidence.validate(json.dumps({'nftables': batch}))
+
     def test_rejects_flush_operation_in_json(self):
         batch = json.dumps({'nftables': [
             {'flush': {'table': {'family': 'inet', 'name': 'manyfw'}}},

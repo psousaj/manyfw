@@ -99,7 +99,7 @@ fn forward_json_is_drop_only_post_dnat_and_preserves_established_flows() {
         provenance: FieldProvenance::DockerInspection,
     }];
 
-    let document = build_apply_document(&plan, false).unwrap();
+    let document = build_apply_document(&plan, None).unwrap();
     let value: serde_json::Value = serde_json::from_str(&document).unwrap();
     let objects = value["nftables"].as_array().unwrap();
     let forward_chain = objects
@@ -233,7 +233,7 @@ fn forward_ipv6_udp_rule_renders_original_destination_and_transport_port() {
         provenance: FieldProvenance::DockerInspection,
     }];
 
-    let document = build_apply_document(&plan, false).unwrap();
+    let document = build_apply_document(&plan, None).unwrap();
     let value: serde_json::Value = serde_json::from_str(&document).unwrap();
     let forward_rule = value["nftables"]
         .as_array()
@@ -300,7 +300,7 @@ fn forward_wildcard_host_binding_omits_original_destination_match() {
         provenance: manyfw_core::docker::FieldProvenance::DockerInspection,
     }];
 
-    let document = build_apply_document(&plan, false).unwrap();
+    let document = build_apply_document(&plan, None).unwrap();
     let value: serde_json::Value = serde_json::from_str(&document).unwrap();
     let forward_rule = value["nftables"]
         .as_array()
@@ -649,7 +649,7 @@ fn unknown_legacy_state_blocks_live_preflight() {
 #[test]
 fn change_document_is_versioned_json_with_exclusive_table_creation() {
     let (plan, _, _) = interrupted_fixture();
-    let document = build_apply_document(&plan, false).unwrap();
+    let document = build_apply_document(&plan, None).unwrap();
     let value: serde_json::Value = serde_json::from_str(&document).unwrap();
     assert_eq!(value["nftables"][0]["create"]["table"]["family"], "inet");
     assert_eq!(value["nftables"][0]["create"]["table"]["name"], TABLE);
@@ -682,10 +682,270 @@ fn change_document_is_versioned_json_with_exclusive_table_creation() {
 #[test]
 fn change_document_replaces_only_a_verified_owned_table() {
     let (plan, _, _) = interrupted_fixture();
-    let document = build_apply_document(&plan, true).unwrap();
+    let document = build_apply_document(&plan, Some(42)).unwrap();
     let value: serde_json::Value = serde_json::from_str(&document).unwrap();
-    assert_eq!(value["nftables"][0]["delete"]["table"]["name"], TABLE);
+    // The verified table is deleted by kernel handle only: nft resolves a
+    // table delete by name whenever a name is present, which would delete a
+    // table another manager recreated after inspection.
+    assert_eq!(
+        value["nftables"][0],
+        serde_json::json!({"delete":{"table":{"family":"inet","handle":42}}})
+    );
     assert_eq!(value["nftables"][1]["create"]["table"]["name"], TABLE);
+    let deletes = value["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|command| command.get("delete").is_some())
+        .count();
+    assert_eq!(deletes, 1);
+    assert!(build_apply_document(&plan, Some(0)).is_err());
+}
+
+const OWNED_HANDLE: u64 = 7;
+
+fn listed_owned_table(handle: Option<u64>, rule_port: u16) -> serde_json::Value {
+    let mut table = serde_json::json!({"family":"inet","name":TABLE,"comment":TABLE_MARKER});
+    if let Some(handle) = handle {
+        table["handle"] = serde_json::json!(handle);
+    }
+    serde_json::json!({"nftables":[
+        {"metainfo":{"version":"1.0.9","release_name":"Old Doc Yak #3","json_schema_version":1}},
+        {"table":table},
+        {"chain":{"family":"inet","table":TABLE,"name":"input","handle":1,"type":"filter","hook":"input","prio":CHAIN_PRIORITY,"policy":"accept"}},
+        {"rule":{"family":"inet","table":TABLE,"chain":"input","handle":3,"comment":format!("manyfw-rule-v1-{}", "a".repeat(64)),"expr":[
+            {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"127.0.0.1"}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":rule_port}},
+            {"counter":{"packets":5,"bytes":300}},
+            {"drop":null}
+        ]}}
+    ]})
+}
+
+#[test]
+fn owned_table_inspection_keeps_the_verified_marked_table_handle() {
+    let inspected = inspect_owned_table_json(listed_owned_table(Some(OWNED_HANDLE), 22)).unwrap();
+    assert_eq!(inspected.handle, Some(OWNED_HANDLE));
+    assert!(!inspected.canonical.contains("\"handle\""));
+    assert!(!inspected.canonical.contains("\"packets\""));
+    let without_handle = inspect_owned_table_json(listed_owned_table(None, 22)).unwrap();
+    assert_eq!(without_handle.handle, None);
+    let mut unmarked = listed_owned_table(Some(OWNED_HANDLE), 22);
+    unmarked["nftables"][1]["table"]["comment"] = serde_json::json!("other-manager");
+    assert!(matches!(
+        inspect_owned_table_json(unmarked),
+        Err(TransactionError::OwnershipChanged)
+    ));
+}
+
+#[test]
+fn rollback_deletes_the_verified_table_by_handle_and_restores_checkpoint() {
+    let saved = saved_table(vec![
+        serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"127.0.0.1"}}),
+        serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":22}}),
+        serde_json::json!({"drop":null}),
+    ]);
+    let checkpoint = Checkpoint::new(
+        BTreeMap::from([(format!("inet {TABLE}"), saved)]),
+        BTreeSet::new(),
+        "before".into(),
+    );
+    let current = inspect_owned_table_json(listed_owned_table(Some(OWNED_HANDLE), 80)).unwrap();
+    let document: serde_json::Value = serde_json::from_str(
+        &rollback_document(Some(&current), &checkpoint)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let commands = document["nftables"].as_array().unwrap();
+    assert_eq!(
+        commands[0],
+        serde_json::json!({"delete":{"table":{"family":"inet","handle":OWNED_HANDLE}}})
+    );
+    assert_eq!(commands[1]["create"]["table"]["name"], TABLE);
+    assert_eq!(commands[1]["create"]["table"]["comment"], TABLE_MARKER);
+    assert!(
+        commands[1..]
+            .iter()
+            .all(|command| command.get("delete").is_none()),
+        "only the handle-addressed delete may appear"
+    );
+
+    // An empty checkpoint still deletes the verified owned table by handle.
+    let empty = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
+    let document: serde_json::Value =
+        serde_json::from_str(&rollback_document(Some(&current), &empty).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        document,
+        serde_json::json!({"nftables":[{"delete":{"table":{"family":"inet","handle":OWNED_HANDLE}}}]})
+    );
+    // Absent table plus empty checkpoint needs no write; absent table with a
+    // populated checkpoint is divergence and is refused.
+    assert!(rollback_document(None, &empty).unwrap().is_none());
+    assert!(matches!(
+        rollback_document(None, &checkpoint),
+        Err(TransactionError::OwnershipChanged)
+    ));
+}
+
+#[test]
+fn rollback_and_replacement_refuse_without_a_verified_handle() {
+    let current = inspect_owned_table_json(listed_owned_table(None, 80)).unwrap();
+    let empty = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
+    let error = rollback_document(Some(&current), &empty).unwrap_err();
+    assert!(backend_message(&error).contains("no kernel handle"));
+    let error = delete_owned_table_command(None).unwrap_err();
+    assert!(backend_message(&error).contains("refusing to delete inet manyfw by name"));
+    assert!(delete_owned_table_command(Some(0)).is_err());
+}
+
+#[test]
+fn interrupted_rollback_reaches_the_handle_addressed_rollback_batch() {
+    let (plan, checkpoint, state) = interrupted_fixture();
+    let mut listed = state.clone();
+    listed["nftables"][0]["table"]["handle"] = serde_json::json!(OWNED_HANDLE);
+    let current = inspect_owned_table_json(listed).unwrap();
+    let mut submitted = None;
+    guarded_interrupted_rollback(&plan, &checkpoint, &state, || {
+        submitted = rollback_document(Some(&current), &checkpoint)?;
+        Ok(())
+    })
+    .unwrap();
+    let submitted: serde_json::Value = serde_json::from_str(&submitted.unwrap()).unwrap();
+    assert_eq!(
+        submitted["nftables"],
+        serde_json::json!([{"delete":{"table":{"family":"inet","handle":OWNED_HANDLE}}}])
+    );
+}
+
+#[test]
+fn reboot_restore_never_deletes_and_only_creates_exclusively() {
+    let saved = saved_table(vec![
+        serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"127.0.0.1"}}),
+        serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":22}}),
+        serde_json::json!({"drop":null}),
+    ]);
+    let restore: serde_json::Value =
+        serde_json::from_str(&reboot_restore_script(&saved).unwrap()).unwrap();
+    let commands = restore["nftables"].as_array().unwrap();
+    // A table recreated by another manager after reboot makes the exclusive
+    // create fail; reboot restore never deletes any table.
+    assert!(
+        commands
+            .iter()
+            .all(|command| command.get("delete").is_none())
+    );
+    assert_eq!(commands[0]["create"]["table"]["name"], TABLE);
+    assert!(
+        commands[1..]
+            .iter()
+            .all(|command| command.get("create").is_none())
+    );
+}
+
+fn bound_plan(binding: &str) -> TransactionPlan {
+    let (mut plan, _, _) = interrupted_fixture();
+    plan.preconditions = vec![
+        "{}".into(),
+        format!("{OWNED_STATE_PRECONDITION_PREFIX}{binding}"),
+    ];
+    plan
+}
+
+#[test]
+fn owned_state_binding_ignores_counters_handles_and_metadata_only() {
+    let first = inspect_owned_table_json(listed_owned_table(Some(OWNED_HANDLE), 22)).unwrap();
+    let mut relisted = listed_owned_table(Some(OWNED_HANDLE + 10), 22);
+    relisted["nftables"][0]["metainfo"]["version"] = serde_json::json!("1.0.9-other");
+    relisted["nftables"][3]["rule"]["expr"][2]["counter"]["packets"] = serde_json::json!(99);
+    let relisted = inspect_owned_table_json(relisted).unwrap();
+    let digest = owned_state_binding(Some(&first.canonical)).unwrap();
+    assert!(digest.starts_with("sha256:") && digest.len() == "sha256:".len() + 64);
+    assert_eq!(
+        digest,
+        owned_state_binding(Some(&relisted.canonical)).unwrap()
+    );
+    let changed = inspect_owned_table_json(listed_owned_table(Some(OWNED_HANDLE), 80)).unwrap();
+    assert_ne!(
+        digest,
+        owned_state_binding(Some(&changed.canonical)).unwrap()
+    );
+    assert_eq!(owned_state_binding(None).unwrap(), OWNED_STATE_ABSENT);
+}
+
+#[test]
+fn two_bundles_bound_to_the_same_state_refuse_the_second_after_the_first_is_confirmed() {
+    // Both bundles were planned and bound while ManyFW owned nothing.
+    let first = bound_plan(OWNED_STATE_ABSENT);
+    let second = bound_plan(OWNED_STATE_ABSENT);
+    check_owned_state_binding(&first, None).expect("first bundle matches the bound state");
+
+    // The first transaction is applied and confirmed: inet manyfw now holds
+    // its rules, exactly as `nft --json list table inet manyfw` reports them.
+    let applied = inspect_owned_table_json(listed_owned_table(Some(OWNED_HANDLE), 22)).unwrap();
+    let error = check_owned_state_binding(&second, Some(&applied.canonical)).unwrap_err();
+    assert!(backend_message(&error).contains("changed since this bundle was bound"));
+
+    // A bundle bound after the first confirmation is admitted.
+    let rebound = bound_plan(&owned_state_binding(Some(&applied.canonical)).unwrap());
+    check_owned_state_binding(&rebound, Some(&applied.canonical)).unwrap();
+    // ...and a later change to the owned table invalidates it again.
+    let newer = inspect_owned_table_json(listed_owned_table(Some(OWNED_HANDLE + 1), 80)).unwrap();
+    assert!(check_owned_state_binding(&rebound, Some(&newer.canonical)).is_err());
+    // A binding to present state refuses when the table has disappeared.
+    assert!(check_owned_state_binding(&rebound, None).is_err());
+}
+
+#[test]
+fn transaction_plans_without_exactly_one_owned_state_binding_are_refused() {
+    let (unbound, _, _) = interrupted_fixture();
+    let error = check_owned_state_binding(&unbound, None).unwrap_err();
+    assert!(backend_message(&error).contains("lacks exactly one ManyFW-owned state binding"));
+    let mut duplicated = bound_plan(OWNED_STATE_ABSENT);
+    duplicated.preconditions.push(format!(
+        "{OWNED_STATE_PRECONDITION_PREFIX}{OWNED_STATE_ABSENT}"
+    ));
+    assert!(check_owned_state_binding(&duplicated, None).is_err());
+}
+
+fn forward_bypass_ruleset(chain: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"nftables":[
+        {"metainfo":{"version":"1.0.9"}},
+        {"table":{"family":chain["family"].clone(),"name":"foreign","handle":9}},
+        {"chain":chain}
+    ]})
+}
+
+#[test]
+fn forward_apply_refuses_live_netdev_and_unknown_hook_base_chains() {
+    let plan = forward_target_plan();
+    let input_only = interrupted_fixture().0;
+    for chain in [
+        serde_json::json!({"family":"netdev","table":"foreign","name":"ingress","handle":1,"type":"filter","hook":"ingress","dev":"eth0","prio":-500,"policy":"accept"}),
+        serde_json::json!({"family":"netdev","table":"foreign","name":"egress","handle":1,"type":"filter","hook":"egress","dev":"eth0","prio":0,"policy":"accept"}),
+        serde_json::json!({"family":"inet","table":"foreign","name":"ingress","handle":1,"type":"filter","hook":"ingress","dev":"eth0","prio":0,"policy":"accept"}),
+        serde_json::json!({"family":"ip","table":"foreign","name":"odd","handle":1,"type":"filter","hook":"future-hook","prio":0,"policy":"accept"}),
+        serde_json::json!({"family":"ip","table":"foreign","name":"odd","handle":1,"type":"filter","hook":7,"prio":0,"policy":"accept"}),
+    ] {
+        let ruleset = forward_bypass_ruleset(chain.clone());
+        let error = refuse_forward_bypass_chains(&plan, &ruleset).unwrap_err();
+        assert!(
+            backend_message(&error).contains("may bypass the FORWARD hook"),
+            "{chain}"
+        );
+        // INPUT-only plans keep their existing admission behavior.
+        refuse_forward_bypass_chains(&input_only, &ruleset).unwrap();
+    }
+    // Regular chains and supported base-chain hooks remain admissible.
+    let compatible = serde_json::json!({"nftables":[
+        {"table":{"family":"ip","name":"nat","handle":2}},
+        {"chain":{"family":"ip","table":"nat","name":"PREROUTING","handle":1,"type":"nat","hook":"prerouting","prio":-100,"policy":"accept"}},
+        {"chain":{"family":"ip","table":"nat","name":"POSTROUTING","handle":2,"type":"nat","hook":"postrouting","prio":100,"policy":"accept"}},
+        {"chain":{"family":"ip","table":"filter","name":"DOCKER","handle":3}},
+        {"chain":{"family":"inet","table":"filter","name":"forward","handle":4,"type":"filter","hook":"forward","prio":0,"policy":"accept"}},
+        {"chain":{"family":"inet","table":"filter","name":"output","handle":5,"type":"filter","hook":"output","prio":0,"policy":"accept"}}
+    ]});
+    refuse_forward_bypass_chains(&plan, &compatible).unwrap();
 }
 
 fn managed_default_deny_plan() -> TransactionPlan {
@@ -713,7 +973,7 @@ fn managed_default_deny_plan() -> TransactionPlan {
 }
 
 fn managed_default_deny_document(plan: &TransactionPlan) -> serde_json::Value {
-    serde_json::from_str(&build_apply_document(plan, false).unwrap()).unwrap()
+    serde_json::from_str(&build_apply_document(plan, None).unwrap()).unwrap()
 }
 
 fn managed_default_deny_rules(value: &serde_json::Value) -> Vec<&serde_json::Value> {
@@ -882,7 +1142,7 @@ fn checkpoint_integrity_binds_the_exact_change_artifact() {
     let artifact = ChangeArtifact {
         format: "nftables-json".into(),
         version: 1,
-        document: build_apply_document(&plan, false).unwrap(),
+        document: build_apply_document(&plan, None).unwrap(),
     };
     let binding = format!("change-artifact-v1:{}", fingerprint(&artifact.document));
     let checkpoint = Checkpoint::new(

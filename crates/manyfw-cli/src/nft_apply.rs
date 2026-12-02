@@ -17,9 +17,161 @@ const TABLE_MARKER: &str = "manyfw-owner-v1";
 const CHAIN_PRIORITY: i32 = -300;
 const FORWARD_CHAIN_PRIORITY: i32 = manyfw_core::backend::MANAGED_FORWARD_CHAIN_PRIORITY;
 const STORE: &str = "/var/lib/manyfw";
+/// Transaction-plan precondition carrying the bundle's owned-state binding.
+pub(crate) const OWNED_STATE_PRECONDITION_PREFIX: &str = "manyfw-owned-state-v1:";
+/// Binding value for a host where `inet manyfw` does not exist.
+pub(crate) const OWNED_STATE_ABSENT: &str = "absent";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct NftBackend;
+
+/// A verified ManyFW-owned table listing: the canonical (counter- and
+/// handle-free) JSON and the kernel handle of the verified marked table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnedTable {
+    canonical: String,
+    handle: Option<u64>,
+}
+
+/// Verifies a `nft --json list table inet manyfw` document and extracts the
+/// kernel handle from the same marked table object that passed verification.
+fn inspect_owned_table_json(mut value: serde_json::Value) -> TxResult<OwnedTable> {
+    verify_owned_table_json(&value)?;
+    let handle = value["nftables"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|object| object.get("table"))
+        .and_then(|table| table.get("handle"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|handle| *handle > 0);
+    strip_volatile_counters(&mut value);
+    let canonical = serde_json::to_string(&value)
+        .map_err(|_| backend_error("cannot canonicalize ManyFW table JSON"))?;
+    Ok(OwnedTable { canonical, handle })
+}
+
+/// Canonical binding of the ManyFW-owned state: `absent`, or the SHA-256 of
+/// the verified owned table with counters, handles, and listing metadata
+/// removed. Rule order within each owned chain is preserved.
+pub(crate) fn owned_state_binding(owned_canonical: Option<&str>) -> TxResult<String> {
+    let Some(owned) = owned_canonical else {
+        return Ok(OWNED_STATE_ABSENT.to_owned());
+    };
+    let mut value: serde_json::Value = serde_json::from_str(owned)
+        .map_err(|_| backend_error("cannot canonicalize ManyFW-owned state"))?;
+    verify_owned_table_json(&value)?;
+    strip_volatile_counters(&mut value);
+    value["nftables"]
+        .as_array_mut()
+        .ok_or_else(|| backend_error("ManyFW JSON lacks nftables objects"))?
+        .retain(|object| object.get("metainfo").is_none());
+    normalize_ruleset_object_order(&mut value);
+    let serialized = serde_json::to_string(&value)
+        .map_err(|_| backend_error("cannot canonicalize ManyFW-owned state"))?;
+    Ok(format!("sha256:{}", fingerprint(&serialized)))
+}
+
+/// Refuses a transaction whose bundle was bound to a different ManyFW-owned
+/// state than the one present now. This runs under the transaction lock, so a
+/// stale bundle cannot replace a newer confirmed ManyFW transaction.
+fn check_owned_state_binding(
+    plan: &TransactionPlan,
+    owned_canonical: Option<&str>,
+) -> TxResult<()> {
+    let bindings = plan
+        .preconditions
+        .iter()
+        .filter_map(|entry| entry.strip_prefix(OWNED_STATE_PRECONDITION_PREFIX))
+        .collect::<Vec<_>>();
+    let [expected] = bindings.as_slice() else {
+        return Err(backend_error(
+            "transaction plan lacks exactly one ManyFW-owned state binding; bind the bundle with `manyfw bind` immediately before Apply",
+        ));
+    };
+    if *expected != owned_state_binding(owned_canonical)? {
+        return Err(backend_error(
+            "ManyFW-owned state (inet manyfw) changed since this bundle was bound, for example by a later ManyFW transaction; refusing to overwrite it: re-plan, review, and bind against the current owned state",
+        ));
+    }
+    Ok(())
+}
+
+/// Delete command addressing the verified owned table by kernel handle only.
+/// nft resolves a table delete by name when a name is present, so the name is
+/// deliberately omitted: if the table was replaced after inspection, the
+/// handle no longer exists and the whole atomic batch fails.
+fn delete_owned_table_command(handle: Option<u64>) -> TxResult<serde_json::Value> {
+    let handle = handle.filter(|handle| *handle > 0).ok_or_else(|| {
+        backend_error(
+            "verified ManyFW table has no kernel handle; refusing to delete inet manyfw by name",
+        )
+    })?;
+    Ok(serde_json::json!({"delete":{"table":{"family":"inet","handle":handle}}}))
+}
+
+/// Rollback batch for the current owned table. `Ok(None)` means the scoped
+/// state is already the empty checkpoint and no write is needed.
+fn rollback_document(
+    current: Option<&OwnedTable>,
+    checkpoint: &Checkpoint,
+) -> TxResult<Option<String>> {
+    let Some(current) = current else {
+        if checkpoint.owned_resources.is_empty() {
+            return Ok(None);
+        }
+        return Err(TransactionError::OwnershipChanged);
+    };
+    let mut commands = vec![delete_owned_table_command(current.handle)?];
+    if let Some(saved) = checkpoint.owned_resources.get(&format!("inet {TABLE}")) {
+        let restore = restore_document(saved)?;
+        commands.extend(
+            restore["nftables"]
+                .as_array()
+                .ok_or(TransactionError::CorruptCheckpoint)?
+                .iter()
+                .cloned(),
+        );
+    }
+    serde_json::to_string(&serde_json::json!({"nftables":commands}))
+        .map(Some)
+        .map_err(|_| TransactionError::CorruptCheckpoint)
+}
+
+/// FORWARD drops do not protect packets that leave the stack before the
+/// forward hook. Refuse live netdev-family base chains (ingress/egress can
+/// redirect or forward packets around FORWARD) and base chains on hooks this
+/// adapter has no reviewed semantics for. Not used by recovery paths.
+fn refuse_forward_bypass_chains(
+    plan: &TransactionPlan,
+    ruleset: &serde_json::Value,
+) -> TxResult<()> {
+    if !plan_has_forward_rules(plan) {
+        return Ok(());
+    }
+    let entries = ruleset["nftables"]
+        .as_array()
+        .ok_or_else(|| backend_error("nftables ruleset lacks object list"))?;
+    for chain in entries.iter().filter_map(|entry| entry.get("chain")) {
+        let Some(hook) = chain.get("hook") else {
+            continue;
+        };
+        if chain["family"] == "netdev" {
+            return Err(backend_error(
+                "unsupported netdev base chain may bypass the FORWARD hook; FORWARD Apply refused",
+            ));
+        }
+        if !matches!(
+            hook.as_str(),
+            Some("prerouting" | "input" | "forward" | "output" | "postrouting")
+        ) {
+            return Err(backend_error(
+                "unsupported base chain on an unknown hook may bypass the FORWARD hook; FORWARD Apply refused",
+            ));
+        }
+    }
+    Ok(())
+}
 
 impl NftBackend {
     pub(crate) fn prepare_recovery_storage() -> TxResult<()> {
@@ -131,6 +283,13 @@ impl NftBackend {
     }
 
     fn owned_table(&self) -> TxResult<Option<String>> {
+        Ok(self.inspect_owned_table()?.map(|table| table.canonical))
+    }
+
+    /// Lists and verifies the marked ManyFW table, retaining the kernel handle
+    /// of that exact verified table so destructive commands address it by
+    /// identity rather than by a name another manager could reuse.
+    fn inspect_owned_table(&self) -> TxResult<Option<OwnedTable>> {
         let output = Command::new("nft")
             .args(["--json", "list", "table", "inet", TABLE])
             .output()
@@ -149,13 +308,15 @@ impl NftBackend {
             }
             return Err(backend_error("ManyFW table inspection failed"));
         }
-        let mut value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
             .map_err(|_| backend_error("invalid ManyFW table JSON"))?;
-        verify_owned_table_json(&value)?;
-        strip_volatile_counters(&mut value);
-        Ok(Some(serde_json::to_string(&value).map_err(|_| {
-            backend_error("cannot canonicalize ManyFW table JSON")
-        })?))
+        inspect_owned_table_json(value).map(Some)
+    }
+
+    /// Read-only digest of the live ManyFW-owned table used to bind a bundle
+    /// to the owned state it was reviewed against.
+    pub(crate) fn live_owned_state_binding(&self) -> TxResult<String> {
+        owned_state_binding(self.owned_table()?.as_deref())
     }
 
     /// Confirms the live ManyFW table holds exactly the plan's owned rules.
@@ -211,6 +372,7 @@ impl NftBackend {
     fn validate_plan(&self, plan: &TransactionPlan) -> TxResult<()> {
         refuse_disabled_forward(plan, cfg!(feature = "experimental-forward"))?;
         let (ruleset, planned_operations) = self.validate_plan_structure(plan)?;
+        refuse_forward_bypass_chains(plan, &ruleset)?;
         let legacy = manyfw_linux::observe_legacy_firewall();
         validate_foreign_rules(&ruleset, &planned_operations, &legacy)
     }
@@ -433,11 +595,18 @@ impl NftBackend {
 
     fn change_artifact_for(&self, plan: &TransactionPlan) -> TxResult<ChangeArtifact> {
         self.validate_plan(plan)?;
-        let replace_owned_table = self.owned_table()?.is_some();
+        let replaced_owned_table = match self.inspect_owned_table()? {
+            Some(table) => Some(table.handle.ok_or_else(|| {
+                backend_error(
+                    "verified ManyFW table has no kernel handle; refusing to replace inet manyfw by name",
+                )
+            })?),
+            None => None,
+        };
         Ok(ChangeArtifact {
             format: "nftables-json".into(),
             version: 1,
-            document: build_apply_document(plan, replace_owned_table)?,
+            document: build_apply_document(plan, replaced_owned_table)?,
         })
     }
 }
@@ -466,12 +635,17 @@ fn validate_foreign_rules(
     Ok(())
 }
 
-fn build_apply_document(plan: &TransactionPlan, replace_owned_table: bool) -> TxResult<String> {
+/// Builds the atomic apply batch. `replaced_owned_table` is the kernel handle
+/// of the verified owned table to replace, or `None` for exclusive creation.
+fn build_apply_document(
+    plan: &TransactionPlan,
+    replaced_owned_table: Option<u64>,
+) -> TxResult<String> {
     use serde_json::json;
 
     let mut commands = Vec::new();
-    if replace_owned_table {
-        commands.push(json!({"delete":{"table":{"family":"inet","name":TABLE}}}));
+    if let Some(handle) = replaced_owned_table {
+        commands.push(delete_owned_table_command(Some(handle))?);
     }
     commands.push(json!({"create":{"table":{
         "family":"inet", "name":TABLE, "comment":TABLE_MARKER
@@ -933,6 +1107,7 @@ impl TransactionBackend for NftBackend {
         Self::require_isolated_guest()?;
         Self::verify_recovery_arm_directory()?;
         self.validate_plan(plan)?;
+        check_owned_state_binding(plan, self.owned_table()?.as_deref())?;
         validate_live_forward_targets(plan)?;
         Ok(())
     }
@@ -949,6 +1124,10 @@ impl TransactionBackend for NftBackend {
     fn checkpoint(&self, plan: &TransactionPlan) -> TxResult<Checkpoint> {
         self.validate_plan(plan)?;
         let table = self.owned_table()?;
+        // Last pre-mutation read of the owned table under the transaction
+        // lock; the whole-ruleset fingerprint check before apply covers any
+        // later change.
+        check_owned_state_binding(plan, table.as_deref())?;
         let mut owned_resources = BTreeMap::new();
         if let Some(table) = table {
             owned_resources.insert(format!("inet {TABLE}"), table);
@@ -1052,28 +1231,11 @@ impl TransactionBackend for NftBackend {
     }
 
     fn rollback(&self, checkpoint: &Checkpoint) -> TxResult<()> {
-        let current = self.owned_table()?;
-        if current.is_none() && checkpoint.owned_resources.is_empty() {
-            return Ok(());
+        let current = self.inspect_owned_table()?;
+        match rollback_document(current.as_ref(), checkpoint)? {
+            Some(document) => run_nft_json(&document),
+            None => Ok(()),
         }
-        current.ok_or(TransactionError::OwnershipChanged)?;
-        let mut commands = vec![serde_json::json!({"delete":{"table":{
-            "family":"inet","name":TABLE
-        }}})];
-        if let Some(saved) = checkpoint.owned_resources.get(&format!("inet {TABLE}")) {
-            let restore = restore_document(saved)?;
-            commands.extend(
-                restore["nftables"]
-                    .as_array()
-                    .ok_or(TransactionError::CorruptCheckpoint)?
-                    .iter()
-                    .cloned(),
-            );
-        }
-        run_nft_json(
-            &serde_json::to_string(&serde_json::json!({"nftables":commands}))
-                .map_err(|_| TransactionError::CorruptCheckpoint)?,
-        )
     }
 
     fn rollback_interrupted(

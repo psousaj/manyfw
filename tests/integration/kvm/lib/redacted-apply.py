@@ -12,12 +12,32 @@ if len(sys.argv) != 4:
     raise SystemExit("usage: redacted-apply.py PLAN TIMEOUT OUTPUT")
 
 plan, timeout, output = sys.argv[1:]
-result = subprocess.run(
-    ["/usr/bin/manyfw", "apply", "--experimental", "--timeout", timeout, "--file", plan],
-    check=False,
-    capture_output=True,
-    text=True,
+# Apply requires a bundle bound to the current ManyFW-owned table. Suites reuse
+# plans across rollbacks, so bind the unbound plan immediately before Apply.
+bound_descriptor, bound_name = tempfile.mkstemp(
+    prefix=f".{Path(plan).name}.", suffix=".bound.json", dir=Path(plan).parent
 )
+os.close(bound_descriptor)
+bound_path = Path(bound_name)
+try:
+    bound = subprocess.run(
+        ["/usr/bin/manyfw", "bind", "--file", plan, "--output", str(bound_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if bound.returncode:
+        print(bound.stderr, file=sys.stderr, end="")
+        raise SystemExit(bound.returncode)
+    result = subprocess.run(
+        ["/usr/bin/manyfw", "apply", "--experimental", "--timeout", timeout,
+         "--file", str(bound_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+finally:
+    bound_path.unlink(missing_ok=True)
 if result.returncode:
     print(result.stderr, file=sys.stderr, end="")
     raise SystemExit(result.returncode)

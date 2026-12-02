@@ -351,9 +351,13 @@ while True:
         || die "Docker container stopped during IP change: $name"
     vm_ssh sudo nft --json list ruleset >"$evidence/$name-stale-before.json"
     issue51_snapshot_iptables "$name-stale-plan" before
+    # Bind against the current owned table so the refusal under test is the
+    # live Docker revalidation, not the stale owned-state binding.
+    vm_ssh sudo manyfw bind --file "/tmp/issue51-plan-$name-before.json" \
+        --output "/tmp/issue51-plan-$name-before-bound.json"
     set +e
     stale_apply_output=$(vm_ssh sudo manyfw apply --experimental --timeout 60 \
-        --file "/tmp/issue51-plan-$name-before.json" 2>&1)
+        --file "/tmp/issue51-plan-$name-before-bound.json" 2>&1)
     stale_apply_status=$?
     set -e
     if [[ "$stale_apply_status" -ne 0 ]]; then

@@ -81,6 +81,17 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         timeout: u64,
     },
+    /// Bind a planner bundle to the current ManyFW-owned table (read-only).
+    ///
+    /// Apply refuses a bound bundle once `inet manyfw` no longer matches the
+    /// bound state, so a stale bundle cannot overwrite a newer transaction.
+    Bind {
+        #[arg(short, long)]
+        file: PathBuf,
+        /// Write the bound bundle to this file instead of stdout.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Confirm a transaction using its one-time token.
     Confirm { transaction_id: String },
     /// Run the independent recovery worker (normally via the supplied systemd unit).
@@ -144,6 +155,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => {
             return run_apply(file, *experimental, *timeout);
         }
+        Command::Bind { file, output } => {
+            return run_bind(file, output.as_deref());
+        }
         Command::Confirm { transaction_id } => {
             return run_confirm(transaction_id);
         }
@@ -173,7 +187,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::Audit { file, .. }
         | Command::Explain { file, .. }
         | Command::Apply { file, .. } => file,
-        Command::Confirm { .. } | Command::Recover { .. } => unreachable!(),
+        Command::Bind { .. } | Command::Confirm { .. } | Command::Recover { .. } => unreachable!(),
         Command::Discover { .. } => unreachable!("discovery is handled before policy loading"),
     };
     let input = std::fs::read_to_string(file)?;
@@ -295,7 +309,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Command::Discover { .. } => unreachable!("discovery is handled before policy loading"),
-        Command::Apply { .. } | Command::Confirm { .. } | Command::Recover { .. } => unreachable!(),
+        Command::Apply { .. }
+        | Command::Bind { .. }
+        | Command::Confirm { .. }
+        | Command::Recover { .. } => unreachable!(),
     }
     Ok(())
 }
@@ -348,6 +365,119 @@ fn run_diagnostic_plan(path: &std::path::Path) -> Result<(), Box<dyn std::error:
 struct ApplyBundle {
     input: manyfw_core::backend::PlannerInput,
     plan: manyfw_core::backend::DiagnosticPlan,
+    /// Owned-state binding added by `manyfw bind`. Bundles without it are
+    /// refused by Apply rather than bound implicitly to the live state.
+    #[serde(default)]
+    owned_state_binding: Option<OwnedStateBinding>,
+}
+
+const BUNDLE_BINDING_KEY: &str = "owned_state_binding";
+const OWNED_TABLE_NAME: &str = "inet manyfw";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnedStateBinding {
+    version: u32,
+    table: String,
+    /// `absent`, or `sha256:<hex>` of the canonical owned table.
+    state: String,
+}
+
+impl OwnedStateBinding {
+    fn new(state: String) -> Self {
+        Self {
+            version: 1,
+            table: OWNED_TABLE_NAME.to_owned(),
+            state,
+        }
+    }
+
+    fn validated_state(&self) -> Result<&str, String> {
+        let digest_valid = self.state.strip_prefix("sha256:").is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        });
+        if self.version != 1
+            || self.table != OWNED_TABLE_NAME
+            || !(self.state == nft_apply::OWNED_STATE_ABSENT || digest_valid)
+        {
+            return Err("planner bundle has an unsupported or malformed owned-state binding; re-plan and bind it with `manyfw bind`".into());
+        }
+        Ok(&self.state)
+    }
+}
+
+/// Parses a bundle and verifies its plan is the deterministic result of its
+/// input. The owned-state binding is returned separately when present.
+fn parse_bundle(bytes: &[u8]) -> Result<ApplyBundle, String> {
+    let bundle: ApplyBundle = serde_json::from_slice(bytes)
+        .map_err(|error| format!("invalid planner bundle: {error}"))?;
+    let current_plan = manyfw_core::backend::Planner::plan(&bundle.input);
+    if current_plan != bundle.plan || !bundle.plan.matches_input(&bundle.input) {
+        return Err("planner bundle is stale or does not match its normalized input".into());
+    }
+    Ok(bundle)
+}
+
+/// Apply-side bundle admission: the bundle must be current with its input and
+/// carry a well-formed owned-state binding. A missing binding is a
+/// backward-incompatible refusal, never an implicit bind to the live state.
+fn parse_apply_bundle(bytes: &[u8]) -> Result<(ApplyBundle, String), String> {
+    let bundle = parse_bundle(bytes)?;
+    let state = bundle
+        .owned_state_binding
+        .as_ref()
+        .ok_or_else(|| {
+            "planner bundle lacks an owned-state binding (bundle format change); run `manyfw bind --file <bundle> --output <bound>` immediately before Apply so it cannot overwrite newer ManyFW-owned state".to_owned()
+        })?
+        .validated_state()?
+        .to_owned();
+    Ok((bundle, state))
+}
+
+/// Adds the owned-state binding to an unbound bundle, preserving every other
+/// field. Already-bound bundles are refused so a reviewed binding is never
+/// silently replaced; bind the original unbound plan again instead.
+fn bind_bundle(bytes: &[u8], state: String) -> Result<serde_json::Value, String> {
+    parse_bundle(bytes)?;
+    let mut value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| format!("invalid planner bundle: {error}"))?;
+    let object = value
+        .as_object_mut()
+        .ok_or("planner bundle must be a JSON object")?;
+    if object.contains_key(BUNDLE_BINDING_KEY) {
+        return Err(
+            "planner bundle is already bound; bind the unbound plan output instead of rebinding"
+                .into(),
+        );
+    }
+    let binding = OwnedStateBinding::new(state);
+    binding.validated_state()?;
+    object.insert(
+        BUNDLE_BINDING_KEY.to_owned(),
+        serde_json::to_value(binding).map_err(|error| error.to_string())?,
+    );
+    Ok(value)
+}
+
+fn run_bind(
+    path: &std::path::Path,
+    output: Option<&std::path::Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = std::fs::read(path)?;
+    // Validate the bundle before touching live state.
+    bind_bundle(&bytes, nft_apply::OWNED_STATE_ABSENT.to_owned())?;
+    // Read-only: lists and verifies `inet manyfw`; nothing is written to the
+    // firewall. An unmarked or unverifiable table fails closed.
+    let state = nft_apply::NftBackend.live_owned_state_binding()?;
+    let bound = serde_json::to_string_pretty(&bind_bundle(&bytes, state)?)?;
+    match output {
+        Some(output) => std::fs::write(output, format!("{bound}\n"))?,
+        None => println!("{bound}"),
+    }
+    Ok(())
 }
 
 fn run_apply(
@@ -365,11 +495,7 @@ fn run_apply(
         return Err("--timeout must be between 1 and 300 seconds".into());
     }
     nft_apply::NftBackend::require_isolated_guest()?;
-    let bundle: ApplyBundle = serde_json::from_slice(&std::fs::read(path)?)?;
-    let current_plan = manyfw_core::backend::Planner::plan(&bundle.input);
-    if current_plan != bundle.plan || !bundle.plan.matches_input(&bundle.input) {
-        return Err("planner bundle is stale or does not match its normalized input".into());
-    }
+    let (bundle, owned_state_binding) = parse_apply_bundle(&std::fs::read(path)?)?;
     if bundle.plan.operations.iter().any(|operation| {
         matches!(
             operation,
@@ -428,7 +554,7 @@ fn run_apply(
     let transaction_id = token_source.token()?;
     let transaction_id = format!("mfw-{}", &transaction_id[..24]);
     let fingerprint = backend.transaction_fingerprint()?;
-    let plan = TransactionPlan::from_diagnostic_plan(
+    let mut plan = TransactionPlan::from_diagnostic_plan(
         &bundle.plan,
         transaction_id.clone(),
         // Keep the established lock key: pending transactions created before
@@ -437,6 +563,12 @@ fn run_apply(
         fingerprint,
         timeout,
     )?;
+    // The backend compares this binding with the live owned table under the
+    // transaction lock (preflight and checkpoint) and refuses on mismatch.
+    plan.preconditions.push(format!(
+        "{}{owned_state_binding}",
+        nft_apply::OWNED_STATE_PRECONDITION_PREFIX
+    ));
     let store = FileStore::new("/var/lib/manyfw/transactions");
     let runner = TransactionRunner::new(backend, store, LinuxClock, token_source);
     let confirmation = runner.start(plan)?;
