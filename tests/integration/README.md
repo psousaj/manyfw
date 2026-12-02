@@ -14,27 +14,9 @@ Everything that exercises ManyFW beyond `cargo test` lives under this directory:
 Offline validator tests run without a VM:
 `python3 -B -m unittest discover -s tests/integration/kvm/evidence -p 'test_*.py'`.
 
-### Former names
-
-Historical evidence (ADRs, `docs/TEST-MATRIX.md`, `docs/validation/`) cites the
-paths that existed when each run happened. Guest-side install names such as
-`/tmp/issue24-linux-packet-guest.py` and `/usr/local/sbin/issue24-*` are part of
-the evidence contract and were intentionally kept.
-
-| Current | Former |
-| --- | --- |
-| `namespace/host-discovery.sh` | `tests/host_namespace.sh` |
-| `namespace/planner-readonly.sh` | `tests/planner_readonly_namespace.sh` |
-| `kvm/suites/docker-discovery.sh` + `kvm/guest/docker-discovery.py` | `scripts/integration/vm-test.sh` + `tests/integration/docker/issue-3.py` |
-| `kvm/suites/planner.sh` | `scripts/integration/planner-vm-test.sh` |
-| `kvm/suites/apply-confirmation.sh` | `scripts/integration/issue23-apply-vm-test.sh` |
-| `kvm/suites/packet-verdicts.sh` | `scripts/integration/issue24-linux-packet-vm-test.sh` |
-| `kvm/suites/production-recovery.sh` | `scripts/integration/issue24-production-vm-test.sh` |
-| `kvm/suites/openrc-recovery.sh` | `scripts/integration/issue8-openrc-vm-test.sh` |
-| `kvm/suites/recovery-fixture-gate.sh` | `scripts/integration/recovery-vm-test.sh` |
-| `kvm/guest/docker-forward-packet.py` | `scripts/integration/issue51-forward-packet.py` |
-| `kvm/lib/{nft-test-shim.sh,redacted-apply.py,wait-transaction.py,qmp-reset.py}` | `scripts/integration/issue24-*`, `issue8-qmp-reset.py` |
-| `kvm/evidence/*`, other `kvm/lib/*` and `kvm/guest/*` | same basename under `scripts/integration/` |
+Guest-side install names such as `/tmp/issue24-linux-packet-guest.py` and
+`/usr/local/sbin/issue24-*` are part of the versioned evidence contract and are
+intentionally unchanged.
 
 ## Disposable Docker integration (issue #3)
 

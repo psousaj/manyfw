@@ -39,7 +39,7 @@ critical scenario blocks release approval.
 | Reboot before apply, during apply, verify, confirmation | NotApplicable | Requires disposable VM |
 | IPv4/IPv6 backend matrix | NotApplicable | Requires disposable VM |
 | No-global-flush invariant | NotApplicable | Requires disposable VM and backend adapters |
-| Test-only QEMU firewall recovery: SSH interruption, failed/interrupted apply, reboot, recovery-process death, and partial rollback across nftables/iptables | Passed (10 scenarios) | `scripts/integration/recovery-vm-test.sh`; run `mfw-recovery-20261107T152556Z-370956`, candidate `worktree:0d34a682ac5efaa55da2c07e22fd6a2cede0569dfae5dba5add9ed7bb5547afe`; archived reports and guest artifacts: [`docs/validation/issue-24-recovery/mfw-recovery-20261107T152556Z-370956`](validation/issue-24-recovery/mfw-recovery-20261107T152556Z-370956) |
+| Test-only QEMU firewall recovery: SSH interruption, failed/interrupted apply, reboot, recovery-process death, and partial rollback across nftables/iptables | Passed (10 scenarios) | `tests/integration/kvm/suites/recovery-fixture-gate.sh` (then `scripts/integration/recovery-vm-test.sh`); run `mfw-recovery-20261107T152556Z-370956`, candidate `worktree:0d34a682ac5efaa55da2c07e22fd6a2cede0569dfae5dba5add9ed7bb5547afe`; archived reports and guest artifacts: [`docs/validation/issue-24-recovery/mfw-recovery-20261107T152556Z-370956`](validation/issue-24-recovery/mfw-recovery-20261107T152556Z-370956) |
 | Historical planner INPUT explicit-allow/default-deny verdict and nftables no-mutation check | Passed (one IPv4 host case only; superseded by expanded #7 evidence below) | `mfw-planner-20261107T044427Z-154011/planner/test.log` in operator-local evidence archive |
 
 The fixture tests use injected test-only backend observations and stores. They
@@ -366,8 +366,7 @@ claim.
 
 ## Disposable VM fixture execution (historical scope)
 
-`tests/integration/kvm/suites/recovery-fixture-gate.sh` (formerly
-`scripts/integration/recovery-vm-test.sh`) provisions a fresh QEMU/KVM Ubuntu
+`tests/integration/kvm/suites/recovery-fixture-gate.sh` provisions a fresh QEMU/KVM Ubuntu
 guest using the existing cloud-image harness. It installs nftables and
 iptables only inside that disposable guest. The test-only fixture creates its
 own uniquely named nftables table or iptables/ip6tables chains, then inserts
