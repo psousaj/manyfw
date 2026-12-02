@@ -439,3 +439,24 @@ Any future enforcement gate must bind the report to the candidate SHA and
 fail closed when any critical scenario is `Failed`, `Skipped`, or
 `NotApplicable`. No workflow in this repository applies host firewall rules by
 default.
+
+## Review-driven recovery scenarios (added 2026-12-02; pending KVM evidence)
+
+The 2026-12-02 Architecture/Security review required FORWARD recovery and
+coexistence evidence before the ADR-0005 amendment and ADR-0006 can be
+accepted. `kvm/suites/production-recovery.sh` (recovery contract
+`issue24-linux-packets-v4`; older `v2`/`v3` reports no longer validate) now
+adds these critical scenarios. None has passed yet; this table is updated with
+candidate-bound run IDs once they do.
+
+| Scenario | Docker mode | Proves |
+| --- | --- | --- |
+| `docker_forward_timeout_rollback` | native nftables, iptables | Unconfirmed FORWARD drop rolls back; published port reachable again |
+| `rollback_timeliness` | n/a | Rollback lands between the persisted monotonic deadline and a fixed 10 s margin; `MANYFW_KVM_TIME_SCALE` never widens it |
+| `docker_forward_cli_kill_rollback` | native nftables | Killed CLI after the batch; independent recovery restores a FORWARD-bearing checkpoint |
+| `docker_forward_reboot_restore` | native nftables | Reboot before confirmation restores a checkpoint that contains the forward chain, and the drop is effective again |
+| `docker_forward_container_churn` | native nftables | Container recreation during the window yields `rollback_failure`; operator path `recover --rollback` after remediation restores owned state without touching Docker state |
+| `forward_check_detects_drift` | native nftables, iptables | `forward-check` reports `in_sync`, then `drifted` after a network move without re-plan, then `in_sync` after re-plan/bind/apply |
+| `ufw_reload_preserves_manyfw`, `firewalld_reload_preserves_manyfw` | n/a | Manager reload leaves `inet manyfw` unchanged and a ManyFW deny still holds |
+| `legacy_readable_nonconflicting_apply` | n/a | Readable, non-conflicting iptables-legacy rules allow Apply |
+

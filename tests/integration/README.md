@@ -22,9 +22,12 @@ from `kvm/lib/images.env` into `$MANYFW_VM_ROOT/images`.
 Offline validator tests run without a VM:
 `python3 -B -m unittest discover -s tests/integration/kvm/evidence -p 'test_*.py'`.
 
-Guest-side install names such as `/tmp/issue24-linux-packet-guest.py` and
-`/usr/local/sbin/issue24-*` are part of the versioned evidence contract and are
-intentionally unchanged.
+Guest-side install names such as `/tmp/issue24-linux-packet-guest.py`,
+`/usr/local/sbin/issue24-*` (including `issue24-rollback-timeliness`), and
+`/usr/local/bin/issue51-forward-probe` are part of the versioned evidence
+contract and are intentionally unchanged. The production recovery contract is
+`issue24-linux-packets-v4`; its offline tests are
+`kvm/evidence/test_issue24_acceptance.py` and `kvm/evidence/test_rollback_timeliness.py`.
 
 ## Disposable Docker integration (issue #3)
 
