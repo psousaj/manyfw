@@ -1,8 +1,11 @@
 use super::*;
 use std::collections::BTreeMap;
 
-#[test]
-fn native_nft_dnat_verification_matches_the_complete_publication_tuple() {
+fn native_nft_dnat_fixture() -> (
+    DockerNatMapping,
+    serde_json::Value,
+    std::collections::BTreeSet<String>,
+) {
     let mapping = DockerNatMapping {
         host_address: Some("198.18.51.1".parse().unwrap()),
         host_port: 18080,
@@ -43,18 +46,44 @@ fn native_nft_dnat_verification_matches_the_complete_publication_tuple() {
         }]
     });
     let no_interfaces = std::collections::BTreeSet::new();
+    (mapping, document, no_interfaces)
+}
+
+#[test]
+fn native_nft_dnat_matches_the_complete_publication_tuple() {
+    let (mapping, document, no_interfaces) = native_nft_dnat_fixture();
     assert!(nft_json_docker_dnat(&document, &mapping, &no_interfaces).is_some());
+}
+
+#[test]
+fn native_nft_dnat_rejects_inactive_nat_hook() {
+    let (mapping, document, no_interfaces) = native_nft_dnat_fixture();
     let mut inactive = document.clone();
     inactive["nftables"][0]["chain"]["hook"] = serde_json::json!("output");
     assert!(nft_json_docker_dnat(&inactive, &mapping, &no_interfaces).is_none());
+}
+
+#[test]
+fn native_nft_dnat_rejects_wrong_dnat_target() {
+    let (mapping, document, no_interfaces) = native_nft_dnat_fixture();
     let mut wrong_target = document.clone();
     wrong_target["nftables"][1]["rule"]["expr"][2]["dnat"]["addr"] =
         serde_json::json!("172.18.0.3");
     assert!(nft_json_docker_dnat(&wrong_target, &mapping, &no_interfaces).is_none());
+}
+
+#[test]
+fn native_nft_dnat_rejects_wrong_protocol() {
+    let (mapping, document, no_interfaces) = native_nft_dnat_fixture();
     let mut wrong_protocol = document.clone();
     wrong_protocol["nftables"][1]["rule"]["expr"][1]["match"]["left"]["payload"]["protocol"] =
         serde_json::json!("udp");
     assert!(nft_json_docker_dnat(&wrong_protocol, &mapping, &no_interfaces).is_none());
+}
+
+#[test]
+fn native_nft_dnat_rejects_earlier_shadowing_rule() {
+    let (mapping, document, no_interfaces) = native_nft_dnat_fixture();
     let mut shadowed_nft_rule = document.clone();
     shadowed_nft_rule["nftables"]
         .as_array_mut()
@@ -76,6 +105,11 @@ fn native_nft_dnat_verification_matches_the_complete_publication_tuple() {
             }}),
         );
     assert!(nft_json_docker_dnat(&shadowed_nft_rule, &mapping, &no_interfaces).is_none());
+}
+
+#[test]
+fn native_nft_dnat_allows_provably_disjoint_earlier_publications() {
+    let (mapping, document, no_interfaces) = native_nft_dnat_fixture();
     // A second publication on another port earlier in the chain is
     // provably disjoint and must not block this one.
     let second_publication = |port: u64, protocol: &str| {
@@ -118,6 +152,11 @@ fn native_nft_dnat_verification_matches_the_complete_publication_tuple() {
         .unwrap()
         .insert(0, serde_json::json!({"accept": null}));
     assert!(nft_json_docker_dnat(&statement_first, &mapping, &no_interfaces).is_none());
+}
+
+#[test]
+fn native_nft_dnat_rejects_contradictory_destination() {
+    let (mapping, document, no_interfaces) = native_nft_dnat_fixture();
     let mut contradictory_destination = document.clone();
     contradictory_destination["nftables"][1]["rule"]["expr"]
         .as_array_mut()
@@ -131,6 +170,11 @@ fn native_nft_dnat_verification_matches_the_complete_publication_tuple() {
             }}),
         );
     assert!(nft_json_docker_dnat(&contradictory_destination, &mapping, &no_interfaces).is_none());
+}
+
+#[test]
+fn native_nft_dnat_rejects_contradictory_target() {
+    let (mapping, document, no_interfaces) = native_nft_dnat_fixture();
     let mut contradictory_target = document.clone();
     contradictory_target["nftables"][1]["rule"]["expr"]
         .as_array_mut()
@@ -140,6 +184,11 @@ fn native_nft_dnat_verification_matches_the_complete_publication_tuple() {
             serde_json::json!({"dnat": {"addr": "172.18.0.3", "port": 8080}}),
         );
     assert!(nft_json_docker_dnat(&contradictory_target, &mapping, &no_interfaces).is_none());
+}
+
+#[test]
+fn native_nft_dnat_rejects_unsupported_predicate() {
+    let (mapping, document, no_interfaces) = native_nft_dnat_fixture();
     let mut unsupported_predicate = document.clone();
     unsupported_predicate["nftables"][1]["rule"]["expr"]
         .as_array_mut()
@@ -153,6 +202,11 @@ fn native_nft_dnat_verification_matches_the_complete_publication_tuple() {
             }}),
         );
     assert!(nft_json_docker_dnat(&unsupported_predicate, &mapping, &no_interfaces).is_none());
+}
+
+#[test]
+fn native_nft_dnat_interface_exclusion_requires_known_ingress() {
+    let (mapping, document, no_interfaces) = native_nft_dnat_fixture();
     let mut interface_exclusion = document.clone();
     interface_exclusion["nftables"][1]["rule"]["expr"]
         .as_array_mut()
@@ -190,6 +244,11 @@ fn native_nft_dnat_verification_matches_the_complete_publication_tuple() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn native_nft_dnat_follows_jump_from_hooked_prerouting_chain() {
+    let (mapping, document, no_interfaces) = native_nft_dnat_fixture();
     let mut reachable = document.clone();
     reachable["nftables"][0]["chain"]["hook"] = serde_json::json!("forward");
     reachable["nftables"]
@@ -210,6 +269,11 @@ fn native_nft_dnat_verification_matches_the_complete_publication_tuple() {
     assert!(nft_json_docker_dnat(&reachable, &mapping, &no_interfaces).is_some());
     reachable["nftables"][3]["rule"]["expr"][0]["match"]["right"] = serde_json::json!("unicast");
     assert!(nft_json_docker_dnat(&reachable, &mapping, &no_interfaces).is_none());
+}
+
+#[test]
+fn native_nft_dnat_earlier_prerouting_base_chain_must_not_drop() {
+    let (mapping, document, no_interfaces) = native_nft_dnat_fixture();
     let mut earlier_base_chain = document.clone();
     earlier_base_chain["nftables"]
         .as_array_mut()
@@ -236,7 +300,11 @@ fn native_nft_dnat_verification_matches_the_complete_publication_tuple() {
     earlier_base_chain["nftables"][3]["rule"]["expr"][0]["match"]["right"] =
         serde_json::json!("198.18.51.1");
     assert!(nft_json_docker_dnat(&earlier_base_chain, &mapping, &no_interfaces).is_none());
+}
 
+#[test]
+fn native_nft_dnat_rejects_same_named_cross_family_chain() {
+    let (mapping, document, no_interfaces) = native_nft_dnat_fixture();
     let mut same_named_cross_family_chain = document.clone();
     same_named_cross_family_chain["nftables"]
         .as_array_mut()
