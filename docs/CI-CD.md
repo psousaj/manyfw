@@ -5,7 +5,7 @@ workflows:
 
 | Workflow | Responsibility | Fast PR path? |
 | --- | --- | --- |
-| `ci.yml` | fmt, clippy, workspace tests, docs, fixtures, dependency audit | Yes |
+| `ci.yml` | fmt, clippy, workspace tests, docs, fixtures, line-coverage gate, dependency audit | Yes |
 | `compatibility.yml` | GNU/musl builds, Linux architecture matrix, distro/binary smoke tests, disposable host-namespace discovery | Main, scheduled, manual, relevant PRs |
 | `release.yml` | Detect unpublished Cargo workspace versions, package/checksum/smoke artifacts, create an annotated tag and GitHub Release | Explicit manual dispatch from `main` only |
 
@@ -155,6 +155,21 @@ remain the source of truth for hosted checks:
   verification. Review dependency-direction and adapter boundaries against
   the [architecture](ARCHITECTURE.md) explicitly; there is no dedicated
   architecture linter.
+
+### Coverage
+
+`bash scripts/coverage.sh` measures region and line coverage of the shipped
+crates with `cargo-llvm-cov` (install it with
+`cargo install cargo-llvm-cov --locked --version 0.9.2` and add the
+`llvm-tools-preview` rustup component). It excludes test modules, integration
+tests, shared fixtures, and the test-harness crate, writes
+`target/coverage/summary.txt` and `lcov.info` (`--html` adds an HTML report),
+and fails when line coverage is below `MANYFW_COVERAGE_MIN_LINES` (78% by
+default; the baseline when introduced was 79.16%). The CI `coverage` job runs
+the same script, posts the summary to the job page, and uploads the reports as
+the `coverage` artifact. Privileged KVM-only tests stay ignored, so coverage
+reflects unprivileged unit, integration, and fixture tests only. Raise the
+minimum as coverage grows; never lower it to make a change pass.
 
 ### KVM runner fallback
 

@@ -10,6 +10,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 bash -n scripts/verify.sh
 bash -n scripts/run-qemu-recovery.sh
+bash -n scripts/coverage.sh
 python3 -B -m unittest scripts.test_workflow_contracts
 cargo fmt --all -- --check
 
