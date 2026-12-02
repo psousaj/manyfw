@@ -13,7 +13,11 @@ Everything that exercises ManyFW beyond `cargo test` lives under this directory:
 
 Run any suite end to end (build, guest creation, suite, teardown) with
 `tests/integration/kvm/run-suite.sh <suite>`; CI uses the same entry point
-(see `docs/CI-CD.md`). Set `MANYFW_KEEP_VM=1` to keep a failed guest.
+(see `docs/CI-CD.md`). Set `MANYFW_KEEP_VM=1` to keep a failed guest, and
+`MANYFW_KVM_TIME_SCALE=<n>` to give a slow host n times more patience when
+waiting for expected states (deadlines are never scaled).
+`tests/integration/kvm/fetch-images.sh` pre-downloads the pinned base images
+from `kvm/lib/images.env` into `$MANYFW_VM_ROOT/images`.
 
 Offline validator tests run without a VM:
 `python3 -B -m unittest discover -s tests/integration/kvm/evidence -p 'test_*.py'`.

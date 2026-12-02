@@ -84,9 +84,10 @@ class WorkflowContractTests(unittest.TestCase):
         )
 
     def test_kvm_suites_run_only_on_manual_dispatch_with_read_permissions(self) -> None:
-        condition = top_level_job_condition("compatibility.yml", "kvm-suites")
-        self.assertIn("github.event_name == 'workflow_dispatch'", condition)
-        self.assertIn("inputs.kvm_suites != ''", condition)
+        for job_name in ("kvm-images", "kvm-suites"):
+            condition = top_level_job_condition("compatibility.yml", job_name)
+            self.assertIn("github.event_name == 'workflow_dispatch'", condition, job_name)
+            self.assertIn("inputs.kvm_suites != ''", condition, job_name)
         job = "\n".join(workflow_job("compatibility.yml", "kvm-suites"))
         self.assertIn("runs-on: ubuntu-latest", job)
         self.assertNotIn("self-hosted", job)

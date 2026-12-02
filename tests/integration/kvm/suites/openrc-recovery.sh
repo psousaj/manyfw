@@ -14,10 +14,6 @@ export MANYFW_VM_SSH_CONNECT_TIMEOUT=${MANYFW_VM_SSH_CONNECT_TIMEOUT:-5}
 mkdir -p -- "$TMPDIR"
 check_host_prerequisites
 
-ALPINE_RELEASE=3.23.8
-ALPINE_IMAGE="alpine-${ALPINE_RELEASE}-x86_64-bios-cloudinit-r0.qcow2"
-ALPINE_SHA512=a25fda500f1dbce25a0283b5fe155cbc7da8718996664d5975b2747d9fb8e03bad332d973b04662aa59dc957c7c2098dbefea7cd5dd631fefcca82362b97d387
-ALPINE_URL="https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/cloud/$ALPINE_IMAGE"
 BASE_IMAGE="$IMAGES_DIR/$ALPINE_IMAGE"
 run_id="mfw-openrc-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 evidence="$EVIDENCE_ROOT/issue8-openrc-$run_id"
@@ -74,15 +70,7 @@ done
 require file
 require readelf
 
-if [[ ! -f "$BASE_IMAGE" ]]; then
-    curl --fail --location --retry 3 --silent --show-error \
-        "$ALPINE_URL" -o "$BASE_IMAGE.tmp.$$"
-    [[ "$(sha512sum "$BASE_IMAGE.tmp.$$" | awk '{print $1}')" == "$ALPINE_SHA512" ]] \
-        || die 'official Alpine cloud image did not match its pinned SHA-512'
-    mv -- "$BASE_IMAGE.tmp.$$" "$BASE_IMAGE"
-fi
-[[ "$(sha512sum "$BASE_IMAGE" | awk '{print $1}')" == "$ALPINE_SHA512" ]] \
-    || die 'cached Alpine cloud image did not match its pinned SHA-512'
+ensure_alpine_image
 qemu-img info "$BASE_IMAGE" >"$evidence/alpine-image-info.txt"
 cp -- "$BASE_IMAGE" "$evidence/alpine-source-image.qcow2"
 cp -- "$VM_ROOT/images/alpine-image.yaml" "$evidence/alpine-image-metadata.yaml" 2>/dev/null || true

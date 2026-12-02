@@ -159,8 +159,8 @@ issue51_apply_forward_packet_plan() {
     vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-before.json"
     if [[ "$mode" == nftables ]]; then
         vm_ssh sudo bash -c \
-            'set -euo pipefail; rm -f "$1" "$2"; nohup tcpdump -ni any -nn -l "tcp port 18080 or tcp port 8080" >"$1" 2>&1 </dev/null & pid=$!; printf "%s\n" "$pid" >"$2"; for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || { cat "$1"; exit 1; }; grep -F "listening on" "$1" >/dev/null && exit 0; sleep 0.1; done; cat "$1"; exit 1' \
-            _ "$capture_log" "$capture_pid"
+            'set -euo pipefail; rm -f "$1" "$2"; nohup tcpdump -ni any -nn -l "tcp port 18080 or tcp port 8080" >"$1" 2>&1 </dev/null & pid=$!; printf "%s\n" "$pid" >"$2"; for _ in $(seq 1 "$3"); do kill -0 "$pid" 2>/dev/null || { cat "$1"; exit 1; }; grep -F "listening on" "$1" >/dev/null && exit 0; sleep 0.1; done; cat "$1"; exit 1' \
+            _ "$capture_log" "$capture_pid" "$(scaled 30)"
     fi
     set +e
     vm_ssh sudo /usr/local/bin/issue51-forward-packet \

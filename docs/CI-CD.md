@@ -179,7 +179,14 @@ comma-separated subset (`docker-discovery`, `apply-confirmation`, `planner`,
 in its own `ubuntu-latest` job that enables `/dev/kvm`, runs
 `tests/integration/kvm/run-suite.sh <suite>`, and uploads
 `kvm-evidence-<suite>-<sha>`. The normal compatibility jobs are skipped for
-such a dispatch. The run uses the dispatched ref, so dispatch it on the
+such a dispatch. A preceding `kvm-images` job downloads the pinned Ubuntu and
+Alpine base images once (`tests/integration/kvm/fetch-images.sh`) and caches
+them with `actions/cache`, keyed on `tests/integration/kvm/lib/images.env`;
+suites re-verify each digest before using a cached copy, and fall back to
+downloading on a cache miss. Guest package installs inside the VMs are not
+cached. Suite jobs set `MANYFW_KVM_TIME_SCALE=3`, which multiplies only
+observer patience (state polling, SSH connect/retry budgets, guest boot), never
+transaction deadlines or "nothing happens for N seconds" checks. The run uses the dispatched ref, so dispatch it on the
 candidate branch. Evidence still needs the candidate-bound gates and review
 in [ADR-0005](adr/0005-scoped-experimental-nftables-apply.md#hosted-runner-execution-environment-2026-12-02)
 before it counts. With the GitHub CLI:

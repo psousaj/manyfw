@@ -289,29 +289,57 @@ jobs:
           if-no-files-found: error
 
 
+  kvm-images:
+    # Download the pinned guest base images once per pin set and cache them
+    # across runs; suites re-verify the digests before using cached copies.
+    name: KVM guest images
+    needs: validate-inputs
+    if: github.event_name == 'workflow_dispatch' && inputs.kvm_suites != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: images
+        with:
+          path: ${{ runner.temp }}/manyfw-vm/images
+          key: kvm-images-${{ hashFiles('tests/integration/kvm/lib/images.env') }}
+      - name: Download and verify the pinned images
+        if: steps.images.outputs.cache-hit != 'true'
+        env:
+          MANYFW_VM_ROOT: ${{ runner.temp }}/manyfw-vm
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-utils
+          tests/integration/kvm/fetch-images.sh
+
   kvm-suites:
     # Owner-authorized (ADR-0005, 2026-12-02): GitHub-hosted runners are
     # ephemeral VMs; every firewall mutation happens inside the nested
     # disposable QEMU/KVM guest each suite creates. Manual dispatch only.
     name: KVM ${{ matrix.suite }}
-    needs: validate-inputs
+    needs: [validate-inputs, kvm-images]
     if: github.event_name == 'workflow_dispatch' && inputs.kvm_suites != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 180
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
         suite: ${{ fromJSON(needs.validate-inputs.outputs.kvm_matrix) }}
-    env:
-      MANYFW_VM_ROOT: ${{ runner.temp }}/manyfw-vm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
         with:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - name: Restore cached guest images
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/manyfw-vm/images
+          key: kvm-images-${{ hashFiles('tests/integration/kvm/lib/images.env') }}
       - name: Install QEMU and enable KVM for the runner user
         run: |
           set -euo pipefail
@@ -327,6 +355,9 @@ jobs:
       - name: Run ${{ matrix.suite }} in a disposable KVM guest
         env:
           SUITE: ${{ matrix.suite }}
+          MANYFW_VM_ROOT: ${{ runner.temp }}/manyfw-vm
+          # Nested KVM is slower: triple observer patience (never deadlines).
+          MANYFW_KVM_TIME_SCALE: "3"
         run: tests/integration/kvm/run-suite.sh "$SUITE"
       - name: Upload candidate-bound evidence
         if: always()
@@ -335,7 +366,6 @@ jobs:
           name: kvm-evidence-${{ matrix.suite }}-${{ github.sha }}
           path: ${{ runner.temp }}/manyfw-vm/evidence
           if-no-files-found: warn
-
   privileged-recovery:
     name: issue #24 privileged recovery evidence
     needs: validate-inputs

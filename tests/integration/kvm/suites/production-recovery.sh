@@ -68,7 +68,7 @@ check_host_prerequisites
 require_command timeout
 require_command flock
 mkdir -p -- "$VM_ROOT/tmp"
-export MANYFW_VM_SSH_CONNECT_TIMEOUT=${MANYFW_VM_SSH_CONNECT_TIMEOUT:-1}
+export MANYFW_VM_SSH_CONNECT_TIMEOUT=${MANYFW_VM_SSH_CONNECT_TIMEOUT:-$(scaled 1)}
 [[ -f "$CURRENT_DIR/.manyfw-owned" && -f "$CURRENT_DIR/run-id" ]] \
     || die 'start a disposable guest with vm-up.sh first'
 [[ -S "$CURRENT_DIR/qmp.sock" ]] || die 'start the guest with MANYFW_VM_QMP=1 for reboot validation'
@@ -565,14 +565,14 @@ confirm_apply() {
 }
 wait_state() {
     if [[ -n "${3:-}" ]]; then
-        vm_ssh sudo issue24-wait-transaction "$1" "$2" "$3"
+        vm_ssh sudo issue24-wait-transaction "$1" "$(scaled "$2")" "$3"
     else
-        vm_ssh sudo issue24-wait-transaction "$1" "$2"
+        vm_ssh sudo issue24-wait-transaction "$1" "$(scaled "$2")"
     fi
 }
 wait_table_absent() {
     local attempt result
-    for attempt in $(seq 1 "$2"); do
+    for attempt in $(seq 1 "$(scaled "$2")"); do
         if ! result=$(vm_ssh sudo bash -c 'output=$(nft list table inet manyfw 2>&1); status=$?; if [[ $status -eq 0 ]]; then printf PRESENT; elif [[ $status -eq 1 && "$output" == *"No such file or directory"* ]]; then printf ABSENT; else printf "%s\\n" "$output" >&2; exit 2; fi'); then
             printf 'could not verify ManyFW table state: %s\n' "$result" >&2
             return 1
@@ -585,17 +585,17 @@ wait_table_absent() {
     return 1
 }
 reset_remote_batch_logs() {
-    MANYFW_VM_SSH_CONNECT_TIMEOUT=2 ssh_retry_status_255 12 \
+    MANYFW_VM_SSH_CONNECT_TIMEOUT=2 ssh_retry_status_255 "$(scaled 12)" \
         vm_ssh sudo bash -c '
             install -d -m 0700 /run/manyfw-issue24
             install -m 0600 /dev/null /run/manyfw-issue24/batches.log
             install -m 0600 /dev/null /run/manyfw-issue24/manyfw-batches.log
         '
-    MANYFW_VM_SSH_CONNECT_TIMEOUT=2 ssh_retry_status_255 12 \
+    MANYFW_VM_SSH_CONNECT_TIMEOUT=2 ssh_retry_status_255 "$(scaled 12)" \
         vm_scp_to "$evidence/bundle-v4.json" /tmp/issue24-plan-v4.json
-    MANYFW_VM_SSH_CONNECT_TIMEOUT=2 ssh_retry_status_255 12 \
+    MANYFW_VM_SSH_CONNECT_TIMEOUT=2 ssh_retry_status_255 "$(scaled 12)" \
         vm_scp_to "$evidence/bundle-v6.json" /tmp/issue24-plan-v6.json
-    MANYFW_VM_SSH_CONNECT_TIMEOUT=2 ssh_retry_status_255 12 \
+    MANYFW_VM_SSH_CONNECT_TIMEOUT=2 ssh_retry_status_255 "$(scaled 12)" \
         vm_scp_to "$evidence/bundle-ssh.json" /tmp/issue24-plan-ssh.json
 }
 reboot_guest() {
@@ -615,7 +615,7 @@ while True:
     if "error" in response: raise SystemExit(response["error"])
 PY
     new_boot=$old_boot
-    for _ in $(seq 1 120); do
+    for _ in $(seq 1 "$(scaled 120)"); do
         new_boot=$(vm_ssh sudo cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
         if [[ -n "$new_boot" && "$new_boot" != "$old_boot" ]]; then break; fi
         sleep 1
@@ -691,7 +691,7 @@ kill_id=$(wait_state applying 20)
 sleep 1
 vm_ssh sudo kill -KILL "$(vm_ssh sudo cat /tmp/issue24-killed-cli.pid)"
 save_status cli-kill-transaction-id "$kill_id"
-for _ in $(seq 1 20); do
+for _ in $(seq 1 "$(scaled 20)"); do
     if vm_ssh sudo nft list table inet manyfw >/dev/null 2>&1; then break; fi
     sleep 1
 done
@@ -709,7 +709,7 @@ vm_ssh sudo install -m 0600 /dev/null "$ssh_apply_log"
 vm_ssh sudo bash -c \
     'nohup /usr/local/sbin/issue24-redacted-apply /tmp/issue24-plan-ssh.json 180 "$1" >>"$2" 2>&1 </dev/null &' \
     _ "$ssh_apply_result" "$ssh_apply_log"
-for attempt in $(seq 1 15); do
+for attempt in $(seq 1 "$(scaled 15)"); do
     probe_status=0
     probe_output=$(vm_ssh_probe 8 2>&1) || probe_status=$?
     if [[ $probe_status == 0 ]]; then
@@ -728,7 +728,7 @@ for attempt in $(seq 1 15); do
     fi
     # Each probe is bounded; only ssh status 255 plus its anchored timeout
     # diagnostic above is acceptance evidence. Status 124 only retries.
-    [[ "$attempt" == 15 ]] || sleep 0.25
+    [[ "$attempt" == "$(scaled 15)" ]] || sleep 0.25
 done
 if [[ $ssh_loss_observed != 1 ]]; then
     vm_ssh sudo bash -c '
@@ -760,7 +760,7 @@ fi
 printf 'Firewall-induced SSH loss observed; peer=%s port=22\n' "$ssh_source" \
     >"$evidence/ssh-loss-observed.txt"
 ssh_reconnected=0
-reconnect_deadline=$((SECONDS + 210))
+reconnect_deadline=$((SECONDS + $(scaled 210)))
 reconnect_attempt=0
 while (( SECONDS < reconnect_deadline )); do
     reconnect_attempt=$((reconnect_attempt + 1))
@@ -815,7 +815,7 @@ partial_rollback_output=$(apply_plan /tmp/issue24-plan-v4.json 8)
 save_apply partial-rollback-apply "$partial_rollback_output"
 partial_rollback_id=$(APPLY_OUTPUT="$partial_rollback_output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["transaction_id"])')
 vm_ssh sudo touch /run/manyfw-issue24/fail-rollback
-for _ in $(seq 1 20); do
+for _ in $(seq 1 "$(scaled 20)"); do
     state=$(vm_ssh sudo python3 -c 'import glob,json; r=[json.load(open(p)) for p in glob.glob("/var/lib/manyfw/transactions/*.json")]; print(next((x["state"] for x in r if x.get("plan",{}).get("transaction_id")=="'"$partial_rollback_id"'"),"missing"))')
     [[ "$state" == rollback_failure ]] && break
     sleep 1
@@ -867,7 +867,7 @@ vm_ssh sudo cp "$corrupt_record_path" "/tmp/$corrupt_id.record-backup"
 vm_ssh sudo python3 -c 'import json,sys; p=sys.argv[1]; r=json.load(open(p)); r["checkpoint"]["owner_fingerprint"]="tampered"; json.dump(r,open(p,"w"))' \
     "$corrupt_record_path"
 corrupt_state=
-for _ in $(seq 1 25); do
+for _ in $(seq 1 "$(scaled 25)"); do
     corrupt_state=$(vm_ssh sudo python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$corrupt_record_path")
     [[ "$corrupt_state" == rollback_failure ]] && break
     sleep 1
@@ -1101,7 +1101,7 @@ mark concurrent_manyfw_transaction Passed
 # loopback listener. No IPv6 claim is inferred from an IPv4-only test.
 vm_ssh sudo systemd-run --unit=mfw-issue24-v6-listener --property=Restart=no \
     /usr/bin/python3 -m http.server 65435 --bind ::1 --directory /tmp
-for _ in $(seq 1 20); do
+for _ in $(seq 1 "$(scaled 20)"); do
     if vm_ssh sudo curl --ipv6 --fail --silent --max-time 2 'http://[::1]:65435/' \
         >"$evidence/ipv6-before.html" 2>/dev/null; then break; fi
     sleep 1
@@ -1125,7 +1125,7 @@ mark ipv6_real_loopback Passed
 # remains live through a real ManyFW transaction.
 vm_ssh sudo systemd-run --unit=mfw-issue24-v4-listener --property=Restart=no \
     /usr/bin/python3 -m http.server 65434 --bind 127.0.0.1 --directory /tmp
-for _ in $(seq 1 20); do
+for _ in $(seq 1 "$(scaled 20)"); do
     if vm_ssh sudo curl --fail --silent --max-time 2 http://127.0.0.1:65434/ \
         >"$evidence/ipv4-before.html" 2>/dev/null; then break; fi
     sleep 1

@@ -12,16 +12,22 @@ VM_ROOT=$(cd -- "$VM_ROOT" && pwd)
 IMAGES_DIR="$VM_ROOT/images"
 CURRENT_DIR="$VM_ROOT/current"
 EVIDENCE_ROOT="$VM_ROOT/evidence"
-BASE_NAME=noble-server-cloudimg-amd64.img
-BASE_URL=https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-amd64.img
-BASE_SUMS_URL=https://cloud-images.ubuntu.com/noble/20261017/SHA256SUMS
-BASE_SHA256=04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+# shellcheck source=images.env
+source "$INTEGRATION_DIR/images.env"
 GUEST_USER=${MANYFW_GUEST_USER:-mfw}
 GUEST_MEMORY_MB=${MANYFW_VM_MEMORY_MB:-2048}
 GUEST_CPUS=${MANYFW_VM_CPUS:-2}
 GUEST_DISK_GB=${MANYFW_VM_DISK_GB:-20}
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+# Observer-patience multiplier for slower hosts such as nested KVM on CI.
+# Scale only waits for an expected state (polling, connect/retry budgets, guest
+# boot). Never scale transaction deadlines or "nothing happens for N seconds"
+# checks: those are part of each scenario's reviewed semantics.
+KVM_TIME_SCALE=${MANYFW_KVM_TIME_SCALE:-1}
+[[ "$KVM_TIME_SCALE" =~ ^[1-9][0-9]*$ ]] || die 'MANYFW_KVM_TIME_SCALE must be a positive integer'
+scaled() { printf '%s' "$(( $1 * KVM_TIME_SCALE ))"; }
 require_command() { command -v "$1" >/dev/null 2>&1 || die "required command is missing: $1"; }
 
 ensure_cloud_localds() {
@@ -89,6 +95,20 @@ ensure_base_image() {
     qemu-img info "$base" >/dev/null || die 'invalid qcow2 Ubuntu cloud image'
 }
 
+ensure_alpine_image() {
+    mkdir -p -- "$IMAGES_DIR"
+    local image="$IMAGES_DIR/$ALPINE_IMAGE"
+    if [[ ! -f "$image" ]]; then
+        curl --fail --location --retry 3 --silent --show-error \
+            "$ALPINE_URL" -o "$image.tmp.$$"
+        [[ "$(sha512sum "$image.tmp.$$" | awk '{print $1}')" == "$ALPINE_SHA512" ]] \
+            || { rm -f -- "$image.tmp.$$"; die 'official Alpine cloud image did not match its pinned SHA-512'; }
+        mv -- "$image.tmp.$$" "$image"
+    fi
+    [[ "$(sha512sum "$image" | awk '{print $1}')" == "$ALPINE_SHA512" ]] \
+        || die 'cached Alpine cloud image did not match its pinned SHA-512'
+}
+
 pick_loopback_port() {
     python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
 }
@@ -139,7 +159,7 @@ vm_pid_matches() {
 
 wait_for_guest() {
     local pid=$1 observed i
-    for i in $(seq 1 240); do
+    for i in $(seq 1 "$(scaled 240)"); do
         if vm_ssh sudo test -r /etc/manyfw-disposable-vm >/dev/null 2>&1; then
             observed=$(vm_ssh sudo cat /etc/manyfw-disposable-vm)
             [[ "$observed" == "$(cat "$CURRENT_DIR/run-id")" ]] || die 'VM marker mismatch'
