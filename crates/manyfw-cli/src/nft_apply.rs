@@ -12,6 +12,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod admission;
 mod forward_check;
 pub(crate) use forward_check::forward_check;
 
@@ -89,12 +90,12 @@ fn check_owned_state_binding(
         .collect::<Vec<_>>();
     let [expected] = bindings.as_slice() else {
         return Err(backend_error(
-            "transaction plan lacks exactly one ManyFW-owned state binding; bind the bundle with `manyfw bind` immediately before Apply",
+            "transaction plan lacks exactly one ManyFW-owned state binding; bind the bundle when the plan is produced and reviewed (`manyfw plan --input <planner-input> --bind`, or `manyfw bind` right after planning)",
         ));
     };
     if *expected != owned_state_binding(owned_canonical)? {
         return Err(backend_error(
-            "ManyFW-owned state (inet manyfw) changed since this bundle was bound, for example by a later ManyFW transaction; refusing to overwrite it: re-plan, review, and bind against the current owned state",
+            "ManyFW-owned state (inet manyfw) changed since this bundle was bound at review, for example by a later ManyFW transaction; refusing to overwrite it: re-plan with `manyfw plan --input <planner-input> --bind` and review it again",
         ));
     }
     Ok(())
@@ -199,51 +200,57 @@ impl NftBackend {
         let arm_dir = std::path::Path::new(STORE).join("arm");
         let store = FileStore::new(std::path::Path::new(STORE).join("transactions"));
         let records = store.list()?;
-        for entry in std::fs::read_dir(&arm_dir)
+        verify_recovery_arms(&arm_dir, &records)
+    }
+}
+
+/// Refuses orphaned, malformed, unsafe, or mismatched recovery arms. Reads only.
+fn verify_recovery_arms(arm_dir: &std::path::Path, records: &[TransactionRecord]) -> TxResult<()> {
+    for entry in
+        std::fs::read_dir(arm_dir).map_err(|error| TransactionError::Store(error.to_string()))?
+    {
+        let path = entry
             .map_err(|error| TransactionError::Store(error.to_string()))?
-        {
-            let path = entry
-                .map_err(|error| TransactionError::Store(error.to_string()))?
-                .path();
-            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                return Err(TransactionError::Store(
-                    "critical recovery arm has an invalid filename".into(),
-                ));
-            };
-            if recovery_arm_path(&arm_dir, id).as_deref() != Some(path.as_path()) {
-                return Err(TransactionError::Store(
-                    "critical recovery arm has an unsafe transaction identity".into(),
-                ));
-            }
-            let record = records
-                .iter()
-                .find(|record| record.plan.transaction_id == id)
-                .ok_or_else(|| {
-                    TransactionError::Store(
-                        "critical orphaned recovery arm blocks new firewall transactions".into(),
-                    )
-                })?;
-            let request: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(&path)
-                    .map_err(|error| TransactionError::Store(error.to_string()))?,
-            )
-            .map_err(|_| {
+            .path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            return Err(TransactionError::Store(
+                "critical recovery arm has an invalid filename".into(),
+            ));
+        };
+        if recovery_arm_path(arm_dir, id).as_deref() != Some(path.as_path()) {
+            return Err(TransactionError::Store(
+                "critical recovery arm has an unsafe transaction identity".into(),
+            ));
+        }
+        let record = records
+            .iter()
+            .find(|record| record.plan.transaction_id == id)
+            .ok_or_else(|| {
                 TransactionError::Store(
-                    "critical malformed recovery arm blocks new firewall transactions".into(),
+                    "critical orphaned recovery arm blocks new firewall transactions".into(),
                 )
             })?;
-            if !recovery_arm_matches_record(&request, record) {
-                return Err(TransactionError::Store(
-                    "critical mismatched recovery arm blocks new firewall transactions".into(),
-                ));
-            }
+        let request: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&path).map_err(|error| TransactionError::Store(error.to_string()))?,
+        )
+        .map_err(|_| {
+            TransactionError::Store(
+                "critical malformed recovery arm blocks new firewall transactions".into(),
+            )
+        })?;
+        if !recovery_arm_matches_record(&request, record) {
+            return Err(TransactionError::Store(
+                "critical mismatched recovery arm blocks new firewall transactions".into(),
+            ));
         }
-        Ok(())
     }
+    Ok(())
+}
 
+impl NftBackend {
     pub(crate) fn require_isolated_guest() -> TxResult<()> {
         Self::require_guest()?;
         if !recovery_supervisor_ready() {
@@ -2722,6 +2729,43 @@ fn run_nft_json(document: &str) -> TxResult<()> {
         .map_err(|error| backend_error(&format!("cannot wait for nft: {error}")))?;
     if !output.status.success() {
         return Err(backend_error("nft JSON batch failed"));
+    }
+    Ok(())
+}
+
+/// `nft` arguments for validating a JSON batch. `--check` makes nft validate
+/// the batch without committing it, so the ruleset is never changed.
+const NFT_CHECK_ARGS: [&str; 4] = ["--check", "--json", "--file", "-"];
+
+/// Validates an nftables JSON change artifact with `nft --check`; never commits.
+fn check_nft_json(document: &str) -> TxResult<()> {
+    let value: serde_json::Value = serde_json::from_str(document)
+        .map_err(|_| backend_error("invalid nftables JSON change artifact"))?;
+    if value["nftables"].as_array().is_none() {
+        return Err(backend_error("nftables JSON artifact lacks commands"));
+    }
+    let mut child = Command::new("nft")
+        .args(NFT_CHECK_ARGS)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| backend_error(&format!("cannot start nft --check: {error}")))?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| backend_error("nft stdin unavailable"))?
+        .write_all(document.as_bytes())
+        .map_err(|error| backend_error(&format!("cannot submit nft JSON batch: {error}")))?;
+    let output = child
+        .wait_with_output()
+        .map_err(|error| backend_error(&format!("cannot wait for nft --check: {error}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.lines().next().unwrap_or_default();
+        return Err(backend_error(&format!(
+            "nft --check rejected the change artifact: {detail}"
+        )));
     }
     Ok(())
 }

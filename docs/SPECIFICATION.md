@@ -293,17 +293,23 @@ the policy is resolvable, safe to apply, or free from runtime conflicts.
 
 Implemented commands:
 
+Policy commands (`check`, `plan`, `audit`, `explain`) require `-f/--file`;
+there is no repository-relative default policy path.
+
 - `manyfw check --file <path>` parses and normalizes a policy, prints warnings
   and informational diagnostics, and exits zero for valid policies with
   warnings. It exits nonzero for any `PolicyError`.
-- `manyfw plan --file <path>` remains a read-only policy summary and is not an
-  executable kernel ruleset.
-- `manyfw audit --file <policy> --snapshot <snapshot.json> [--format human|json]`
+- `manyfw plan --file <path> [-F|--format auto|human|json]` remains a read-only
+  policy summary and is not an executable kernel ruleset. The default is the
+  human summary; `json` emits `{"version":1,"kind":"policy_summary",
+  "executable":false,...}` with the normalized policy and diagnostics. `--file`
+  and `--input` are mutually exclusive.
+- `manyfw audit --file <policy> --snapshot <snapshot.json> [-F|--format auto|human|json]`
   evaluates a policy against a previously collected, sanitized observation
   snapshot. It performs no live or privileged collection. A valid complete or
   partial report exits zero; file, parsing, unsupported-version, or rendering
   failures exit nonzero. Findings are not safety or reachability verdicts.
-- `manyfw explain <service> --file <policy> --snapshot <snapshot.json> [--format human|json]`
+- `manyfw explain <service> --file <policy> --snapshot <snapshot.json> [-F|--format auto|human|json]`
   resolves a stable identity (or a unique short Docker selector) and renders a
   versioned explanation from the snapshot. Ambiguous and unresolved selectors
   emit the typed explanation, candidates, and a nonzero command status; the
@@ -316,19 +322,26 @@ Implemented commands:
   composes a sanitized versioned observation snapshot, and writes JSON to the
   requested file or stdout (`-`). On an interactive terminal, stdout defaults
   to a concise human-readable report; when stdout is redirected or piped, it
-  defaults to JSON. `--format human|json` selects the stdout format explicitly,
-  while `--verbose` includes per-record detail in human mode. File output is
+  defaults to JSON. `-F/--format human|json` selects the stdout format explicitly,
+  while `-v/--verbose` includes per-record detail in human mode. File output is
   always JSON. Docker socket, permission, and partial-source
   failures remain represented in the report or snapshot; discovery never reads
   or writes firewall rules.
-- `manyfw plan --diagnostic-input <planner-input.json>` emits a versioned JSON
-  planner bundle for integration/diagnostic use. It does not inspect live
-  firewall state and does not apply the plan.
+- `manyfw plan --input <planner-input.json> [--bind]` emits a versioned JSON
+  planner bundle (`--diagnostic-input` remains an accepted alias). Without
+  `--bind` it does not inspect live firewall state, needs no privilege, and
+  does not apply the plan. `--bind` additionally performs the same read-only
+  owned-state read as `manyfw bind` and emits the bundle already bound; the
+  output equals the unbound bundle plus `owned_state_binding`.
 - `manyfw bind --file <planner-bundle.json> [--output <path>]` is read-only. It
   checks that the bundle is current with its input, reads the ManyFW-owned
   `inet manyfw` table (verifying its marker), and records its canonical
   digest (or `absent`) in the bundle as `owned_state_binding`. Apply refuses
-  bundles without this binding; bind immediately before applying.
+  bundles without this binding. The binding must capture the state the
+  operator reviewed, so bind when the plan is produced and reviewed
+  (`plan --input <planner-input.json> --bind`, or `bind` right after
+  planning), not at Apply time. An Apply refusal because the owned state
+  changed means it changed since review: re-plan and review again.
 - `manyfw forward-check` is read-only (root in the marked guest). It compares
   the FORWARD drops of the latest confirmed transaction with live Docker
   identity, publication, and container targets, and reports `in_sync`,
@@ -336,7 +349,24 @@ Implemented commands:
   unknown). Unknown is never reported as in sync. It detects changes to the
   recorded identity, publication, or container targets; it cannot detect a
   container recreated with an identical mapping.
-- `manyfw apply --file <planner-bundle.json> --experimental [--timeout N]` is an
+- `manyfw apply --file <planner-bundle.json> --experimental --dry-run [-t|--timeout N]`
+  runs every Apply admission check below without mutating anything: the
+  experimental opt-in and timeout bounds, root in a marked KVM guest with an
+  active recovery supervisor, bundle currency and binding format, FORWARD
+  Docker revalidation, the ruleset fingerprint and transaction-plan
+  construction, read-only recovery-state inspection (unsafe directories,
+  blocking recovery arms, and pending or rollback-failure transactions refuse;
+  missing directories or permissions Apply would tighten are warnings), plan
+  admission (FORWARD feature gate, structure/ownership, bypass hooks, live
+  foreign-conflict and legacy analysis), the owned-state binding, live
+  FORWARD targets, and the generated nftables JSON change artifact validated
+  with `nft --check`, which never commits. It creates no transaction record,
+  recovery arm, or storage directory and takes no transaction lock. Success
+  prints `{"status":"would_apply","warnings":[...],"checks":[{"name","status"}...]}`;
+  a refusal exits non-zero with a structured error (`stage: apply_dry_run`)
+  naming the refusing check. A live race between the dry run and a later
+  Apply is not excluded; Apply repeats every check.
+- `manyfw apply --file <planner-bundle.json> --experimental [-t|--timeout N]` is an
   isolated experimental operation, not a supported production firewall
   manager. It requires root in a marked KVM guest, an active explicitly
   installed recovery supervisor (verified `manyfw-recovery.service` under
@@ -418,9 +448,12 @@ Implemented commands:
   rather than being silently ignored.
 - `manyfw confirm <transaction-id>` confirms a verified pending apply by
   reading the one-time token from stdin, so it is not exposed in process
-  arguments or command history.
-  `manyfw recover --watch` runs the separately supervised worker; operators
-  must install/enable the packaged unit explicitly. If an automatic rollback
+  arguments or command history. The transaction ID is the `transaction_id`
+  Apply printed.
+  `manyfw recover` requires exactly one of `--watch` or `--rollback`.
+  `manyfw recover --watch` runs the separately supervised worker under the
+  packaged systemd unit or OpenRC service; operators
+  must install/enable it explicitly. If an automatic rollback
   attempt fails, the worker retains the durable critical record and matching
   recovery arm, then retries at a throttled interval only while the arm and
   transaction identity still match. Each retry uses the same checkpoint and
@@ -443,6 +476,10 @@ successful input-chain rule is not a global reachability guarantee.
 
 All human-readable CLI commands accept `--color auto|always|never`. `auto`
 colors only terminal output, respects `NO_COLOR`, and leaves JSON untouched.
+`audit`, `explain`, `discover`, and `plan --file` share `-F/--format
+auto|human|json`, where `auto` is human on a terminal and JSON otherwise.
+`discover` defaults to `auto`; the others default to `human` so existing
+pipelines keep their output.
 
 The CLI must present diagnostic codes and actionable messages. Diagnostic data
 must remain suitable for future JSON output and CI automation.
@@ -453,7 +490,15 @@ Discovery examples:
 manyfw discover                         # human report in a terminal
 manyfw discover --format json           # JSON to stdout
 manyfw discover --output snapshot.json  # JSON file
-manyfw discover --format human --color always
+manyfw discover -F human -v --color always
+```
+
+Planning and binding at review time (Apply itself is experimental and
+restricted to disposable KVM guests):
+
+```sh
+manyfw plan --input planner-input.json > plan.json            # unprivileged
+sudo manyfw plan --input planner-input.json --bind > bound.json  # review this
 ```
 
 Experimental Apply is documented separately from ordinary read-only CLI use;

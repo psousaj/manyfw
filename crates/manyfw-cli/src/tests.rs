@@ -1,6 +1,6 @@
 use super::{
-    DiscoveryFormat, bind_bundle, docker_observations_match_for_forward, escape_terminal_text,
-    parse_apply_bundle, render_discovery_human, resolve_discovery_format,
+    OutputFormat, bind_bundle, docker_observations_match_for_forward, escape_terminal_text,
+    parse_apply_bundle, render_discovery_human, resolve_output_format,
 };
 use crate::nft_apply::recovery_arm_matches_record;
 use manyfw_core::snapshot::ObservationSnapshot;
@@ -122,16 +122,16 @@ fn recovery_arm_is_bound_to_persisted_deadline_not_current_wall_clock() {
 #[test]
 fn automatic_discovery_format_follows_stdout_destination() {
     assert!(matches!(
-        resolve_discovery_format(DiscoveryFormat::Auto, true),
-        DiscoveryFormat::Human
+        resolve_output_format(OutputFormat::Auto, true),
+        OutputFormat::Human
     ));
     assert!(matches!(
-        resolve_discovery_format(DiscoveryFormat::Auto, false),
-        DiscoveryFormat::Json
+        resolve_output_format(OutputFormat::Auto, false),
+        OutputFormat::Json
     ));
     assert!(matches!(
-        resolve_discovery_format(DiscoveryFormat::Json, true),
-        DiscoveryFormat::Json
+        resolve_output_format(OutputFormat::Json, true),
+        OutputFormat::Json
     ));
 }
 
@@ -281,6 +281,174 @@ fn bind_refuses_rebinding_and_stale_bundles() {
         panic!("stale bundles must not be bound");
     };
     assert!(error.contains("stale"), "{error}");
+}
+
+fn planner_input_bytes() -> Vec<u8> {
+    serde_json::to_vec(&planner_bundle()["input"]).unwrap()
+}
+
+#[test]
+fn plan_bind_output_is_plan_output_plus_binding() {
+    let input = planner_input_bytes();
+    let plain = super::planner_bundle_output(&input, false, || {
+        panic!("plain plan must not read live state")
+    })
+    .unwrap();
+    assert_eq!(plain, super::planner_bundle(&input).unwrap());
+    assert!(plain.get("owned_state_binding").is_none());
+
+    let bound = super::planner_bundle_output(&input, true, || Ok(BOUND_DIGEST.to_owned())).unwrap();
+    let mut without_binding = bound.clone();
+    let binding = without_binding
+        .as_object_mut()
+        .unwrap()
+        .remove("owned_state_binding")
+        .expect("plan --bind adds the binding");
+    assert_eq!(without_binding, plain);
+    assert_eq!(
+        binding,
+        serde_json::json!({"version": 1, "table": "inet manyfw", "state": BOUND_DIGEST})
+    );
+    // Identical to `manyfw bind` applied to the plain plan output.
+    let via_bind = super::bind_bundle_live(&serde_json::to_vec(&plain).unwrap(), || {
+        Ok(BOUND_DIGEST.to_owned())
+    })
+    .unwrap();
+    assert_eq!(bound, via_bind);
+    parse_apply_bundle(&serde_json::to_vec(&bound).unwrap()).unwrap();
+}
+
+#[test]
+fn plan_bind_validates_input_before_reading_live_state_and_propagates_failures() {
+    let error = super::planner_bundle_output(b"{}", true, || {
+        panic!("invalid input must be refused before the live read")
+    })
+    .unwrap_err();
+    assert!(!error.to_string().is_empty());
+
+    let error = super::planner_bundle_output(&planner_input_bytes(), true, || {
+        Err(manyfw_core::transaction::TransactionError::Backend(
+            "cannot inspect ManyFW table".into(),
+        ))
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("cannot inspect ManyFW table"));
+}
+
+#[test]
+fn cli_argument_contracts() {
+    use clap::{CommandFactory, Parser};
+    crate::Cli::command().debug_assert();
+    let parse = |args: &[&str]| crate::Cli::try_parse_from(args);
+    let kind = |args: &[&str]| parse(args).err().map(|error| error.kind());
+
+    // -f no longer defaults to a repository-relative policy.
+    for command in ["check", "plan", "audit", "explain"] {
+        assert!(parse(&["manyfw", command]).is_err(), "{command}");
+    }
+    assert!(parse(&["manyfw", "check", "-f", "policy.toml"]).is_ok());
+    // plan: --file and --input are exclusive; --bind needs --input.
+    assert_eq!(
+        kind(&["manyfw", "plan", "-f", "p.toml", "--input", "i.json"]),
+        Some(clap::error::ErrorKind::ArgumentConflict)
+    );
+    assert!(parse(&["manyfw", "plan", "-f", "p.toml", "--bind"]).is_err());
+    assert!(parse(&["manyfw", "plan", "--input", "i.json", "--format", "json"]).is_err());
+    for flag in ["--input", "--diagnostic-input"] {
+        let Ok(crate::Cli {
+            command: crate::Command::Plan { input, bind, .. },
+            ..
+        }) = parse(&["manyfw", "plan", flag, "i.json", "--bind"])
+        else {
+            panic!("{flag} must parse");
+        };
+        assert_eq!(input.as_deref(), Some(std::path::Path::new("i.json")));
+        assert!(bind);
+    }
+    // recover: exactly one mode.
+    assert_eq!(
+        kind(&["manyfw", "recover"]),
+        Some(clap::error::ErrorKind::MissingRequiredArgument)
+    );
+    assert_eq!(
+        kind(&["manyfw", "recover", "--watch", "--rollback", "mfw-1"]),
+        Some(clap::error::ErrorKind::ArgumentConflict)
+    );
+    assert!(parse(&["manyfw", "recover", "--watch"]).is_ok());
+    assert!(parse(&["manyfw", "recover", "--rollback", "mfw-1"]).is_ok());
+    // Short flags.
+    assert!(parse(&["manyfw", "discover", "-v", "-F", "json", "-o", "-"]).is_ok());
+    assert!(parse(&["manyfw", "audit", "-f", "p", "-s", "s", "-F", "auto"]).is_ok());
+    assert!(
+        parse(&[
+            "manyfw", "explain", "svc", "-f", "p", "-s", "s", "-F", "human"
+        ])
+        .is_ok()
+    );
+    let Ok(crate::Cli {
+        command: crate::Command::Apply {
+            timeout, dry_run, ..
+        },
+        ..
+    }) = parse(&[
+        "manyfw",
+        "apply",
+        "-f",
+        "b.json",
+        "--experimental",
+        "-t",
+        "30",
+        "--dry-run",
+    ])
+    else {
+        panic!("apply short flags must parse");
+    };
+    assert_eq!(timeout, 30);
+    assert!(dry_run);
+    assert!(parse(&["manyfw", "apply", "-f", "b.json", "-e"]).is_err());
+}
+
+#[test]
+fn help_text_states_the_experimental_scope() {
+    use clap::CommandFactory;
+    let mut command = crate::Cli::command();
+    let help = command.render_help().to_string();
+    assert!(!help.contains("preview: read-only"));
+    assert!(help.contains("experimental Apply"));
+    assert!(help.contains("disposable KVM"));
+    assert!(help.contains("production use is unauthorized"));
+    for (name, needle) in [
+        ("confirm", "stdin"),
+        ("recover", "systemd or OpenRC"),
+        ("plan", "--input"),
+        ("bind", "review"),
+        ("apply", "--dry-run"),
+    ] {
+        let help = command
+            .find_subcommand_mut(name)
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains(needle), "{name} help lacks {needle}: {help}");
+        assert!(!help.contains("immediately before"), "{name}");
+    }
+}
+
+#[test]
+fn plan_summary_json_is_versioned_and_not_executable() {
+    let report =
+        manyfw_core::parse_and_normalize(include_str!("../../../examples/manyfw.toml")).unwrap();
+    let summary = super::plan_summary_json(&report.policy, &report.diagnostics);
+    assert_eq!(summary["version"], 1);
+    assert_eq!(summary["kind"], "policy_summary");
+    assert_eq!(summary["executable"], false);
+    assert_eq!(summary["policy"]["rules"].as_array().unwrap().len(), 3);
+    assert!(
+        summary["explanations"][0]
+            .as_str()
+            .unwrap()
+            .contains("default-deny")
+    );
 }
 
 #[test]

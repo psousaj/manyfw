@@ -49,20 +49,27 @@ cargo run -p manyfw -- explain SERVICE --file examples/manyfw.toml --snapshot sn
 cargo test --workspace
 ```
 
+Policy commands require `-f/--file`; there is no default policy path.
+
 `discover` reads the local Docker Engine through its Unix socket and host network
 sources in the current namespace, then presents a concise human report in an
 interactive terminal or writes a sanitized, versioned JSON snapshot when output
-is redirected or `--output` names a file. Use `--format json` for machine-readable
+is redirected or `--output` names a file. Use `-F/--format json` for machine-readable
 stdout and `--color never` to disable ANSI styling. Human-readable CLI commands
-support `--color auto|always|never` (`auto` respects `NO_COLOR`).
-Use `discover --verbose` when you need individual host records rather than the
+support `--color auto|always|never` (`auto` respects `NO_COLOR`); `audit`,
+`explain`, `discover`, and `plan --file` accept `-F auto|human|json`.
+Use `discover -v/--verbose` when you need individual host records rather than the
 concise summary.
 `audit` and `explain` analyze a saved snapshot; neither performs live collection.
 `explain` reports observed paths, policy evaluation, evidence, and unknowns; it
-does not establish external reachability. `plan` currently prints a **policy
-summary**, not an executable kernel ruleset. The stable v0.3.0 release has no
-Apply command. This branch's `apply --file BUNDLE --experimental` path is for
-the explicitly marked disposable QEMU/KVM test environment only; see
+does not establish external reachability. `plan --file` prints a **policy
+summary**, not an executable kernel ruleset; `plan --input PLANNER_INPUT` emits
+a planner bundle. The stable v0.3.0 release has no Apply command. On this
+branch, bind a bundle when it is produced and reviewed
+(`plan --input PLANNER_INPUT --bind`); Apply refuses it if the ManyFW-owned
+state changed since that review. `apply --file BUNDLE --experimental`
+(optionally `--dry-run` to run its checks read-only) is for the explicitly
+marked disposable QEMU/KVM test environment only; see
 [`ADR-0005`](docs/adr/0005-scoped-experimental-nftables-apply.md). It is not
 production enforcement or authorization to modify a development host.
 

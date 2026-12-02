@@ -257,7 +257,133 @@ fn explain_rejects_unknown_format() {
         .output()
         .expect("run manyfw explain");
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported explain format"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid value 'yaml'"), "{stderr}");
+    assert!(stderr.contains("auto, human, json"), "{stderr}");
+}
+
+#[test]
+fn policy_commands_require_an_explicit_file() {
+    for args in [
+        vec!["check"],
+        vec!["plan"],
+        vec!["audit", "--snapshot", "../../examples/empty-snapshot.json"],
+        vec![
+            "explain",
+            "missing",
+            "--snapshot",
+            "../../examples/empty-snapshot.json",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+            .args(&args)
+            .output()
+            .expect("run manyfw");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--file"), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn plan_summary_supports_json_format() {
+    let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+        .args([
+            "plan",
+            "-f",
+            "../../examples/manyfw.toml",
+            "-F",
+            "json",
+            "--color",
+            "always",
+        ])
+        .output()
+        .expect("run manyfw plan");
+    assert!(output.status.success());
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["kind"], "policy_summary");
+    assert_eq!(summary["executable"], false);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("\u{1b}["));
+}
+
+#[test]
+fn plan_input_emits_a_bundle_without_privilege_and_keeps_the_legacy_alias() {
+    let policy = manyfw_core::parse_and_normalize(include_str!("../../../examples/manyfw.toml"))
+        .unwrap()
+        .policy;
+    let input = manyfw_core::backend::PlannerInput {
+        policy,
+        observation: manyfw_core::fixtures::empty_snapshot(),
+        backend: manyfw_core::backend::BackendCapabilityObservation {
+            observation: manyfw_core::backend::BackendObservation {
+                backend: manyfw_core::backend::BackendKind::Nftables,
+                mode: manyfw_core::backend::BackendMode::NativeNftables,
+                identity: "nft".into(),
+                version: None,
+                generation: 1,
+                hooks: Vec::new(),
+                resources: Vec::new(),
+                rules: Vec::new(),
+                limitations: Vec::new(),
+            },
+            capabilities: manyfw_core::fixtures::capabilities(
+                manyfw_core::backend::CapabilityState::Supported,
+            ),
+            family_limitations: Default::default(),
+            nft_runtime: Some(manyfw_core::fixtures::healthy_nft_runtime()),
+        },
+    };
+    let path = std::env::temp_dir().join(format!("manyfw-plan-input-{}.json", std::process::id()));
+    std::fs::write(&path, serde_json::to_vec(&input).unwrap()).unwrap();
+    let mut outputs = Vec::new();
+    for flag in ["--input", "--diagnostic-input"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+            .args(["plan", flag])
+            .arg(&path)
+            .output()
+            .expect("run manyfw plan");
+        assert!(
+            output.status.success(),
+            "{flag}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        outputs.push(output.stdout);
+    }
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(outputs[0], outputs[1]);
+    let bundle: serde_json::Value = serde_json::from_slice(&outputs[0]).unwrap();
+    assert!(bundle.get("input").is_some() && bundle.get("plan").is_some());
+    assert!(bundle.get("owned_state_binding").is_none());
+}
+
+#[test]
+fn recover_requires_exactly_one_mode() {
+    for args in [
+        vec!["recover"],
+        vec!["recover", "--watch", "--rollback", "x"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+            .args(&args)
+            .output()
+            .expect("run manyfw recover");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn apply_dry_run_refuses_without_opt_in_as_structured_json() {
+    let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+        .args(["apply", "--dry-run", "-f", "/not-read-before-opt-in.json"])
+        .output()
+        .expect("run manyfw apply --dry-run");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(diagnostic["status"], "error");
+    assert_eq!(diagnostic["stage"], "apply_dry_run");
+    let message = diagnostic["diagnostic"].as_str().unwrap();
+    assert!(message.contains("experimental_opt_in"), "{message}");
+    assert!(message.contains("--experimental"), "{message}");
 }
 
 #[test]

@@ -1,0 +1,175 @@
+//! `apply --dry-run`: every Apply admission check, read-only.
+//!
+//! The orchestration only sees the [`AdmissionProbe`] trait, whose methods
+//! inspect state and never change it. It has no access to the transaction
+//! runner, the durable store, the recovery arm, or the nft batch executor, so
+//! a dry run cannot record a transaction, create storage, arm recovery, or
+//! commit a ruleset change. The production probe lives in
+//! `nft_apply::admission`.
+
+use manyfw_core::backend::ObservedFirewallRule;
+use manyfw_core::docker::DockerDiscoveryResult;
+use manyfw_core::transaction::{ChangeArtifact, Result as TxResult, TransactionPlan};
+
+/// Transaction identity used only to build the in-memory plan; never stored.
+const DRY_RUN_TRANSACTION_ID: &str = "mfw-dry-run";
+
+/// Read-only probes for each Apply admission check.
+pub(crate) trait AdmissionProbe {
+    /// Root, marked disposable KVM guest, nft runtime, active recovery supervisor.
+    fn require_isolated_guest(&self) -> TxResult<()>;
+    /// Live Docker observation for FORWARD revalidation.
+    fn live_docker(&self) -> Result<DockerDiscoveryResult, String>;
+    /// Live foreign nftables and legacy rules (warnings only).
+    fn live_foreign_rules(&self) -> TxResult<Vec<ObservedFirewallRule>>;
+    /// Whole-ruleset fingerprint Apply binds the transaction to.
+    fn transaction_fingerprint(&self) -> TxResult<String>;
+    /// Existing recovery storage is safe, no recovery arm blocks new
+    /// transactions, and no transaction in `ownership_domain` is pending or
+    /// awaiting rollback remediation. Returns non-blocking warnings.
+    fn check_recovery_state(&self, ownership_domain: &str) -> TxResult<Vec<String>>;
+    /// FORWARD gate, structure/ownership, bypass hooks, live foreign-conflict
+    /// and legacy analysis.
+    fn validate_plan(&self, plan: &TransactionPlan) -> TxResult<()>;
+    /// The plan's owned-state binding matches the live `inet manyfw` table.
+    fn check_owned_state_binding(&self, plan: &TransactionPlan) -> TxResult<()>;
+    /// Live Docker FORWARD targets and DNAT mappings match the plan.
+    fn validate_live_forward_targets(&self, plan: &TransactionPlan) -> TxResult<()>;
+    /// Builds the nftables JSON change artifact Apply would submit.
+    fn change_artifact(&self, plan: &TransactionPlan) -> TxResult<ChangeArtifact>;
+    /// Validates the artifact with `nft --check`, which never commits.
+    fn check_change_artifact(&self, artifact: &ChangeArtifact) -> TxResult<()>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct CheckResult {
+    pub(crate) name: &'static str,
+    pub(crate) status: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct DryRunReport {
+    pub(crate) status: &'static str,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) checks: Vec<CheckResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DryRunRefusal {
+    pub(crate) check: &'static str,
+    pub(crate) reason: String,
+}
+
+impl std::fmt::Display for DryRunRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Apply would refuse ({} check): {}",
+            self.check, self.reason
+        )
+    }
+}
+
+impl std::error::Error for DryRunRefusal {}
+
+struct Checks(Vec<CheckResult>);
+
+impl Checks {
+    fn run<T, E: std::fmt::Display>(
+        &mut self,
+        name: &'static str,
+        result: Result<T, E>,
+    ) -> Result<T, DryRunRefusal> {
+        match result {
+            Ok(value) => {
+                self.0.push(CheckResult {
+                    name,
+                    status: "passed",
+                });
+                Ok(value)
+            }
+            Err(error) => Err(DryRunRefusal {
+                check: name,
+                reason: error.to_string(),
+            }),
+        }
+    }
+
+    fn not_applicable(&mut self, name: &'static str) {
+        self.0.push(CheckResult {
+            name,
+            status: "not_applicable",
+        });
+    }
+}
+
+/// Runs Apply's admission checks in Apply's order and stops at the first
+/// refusal. `read_bundle` runs only after the opt-in checks pass.
+pub(crate) fn dry_run_apply<P: AdmissionProbe>(
+    probe: &P,
+    experimental: bool,
+    timeout: u64,
+    read_bundle: impl FnOnce() -> std::io::Result<Vec<u8>>,
+) -> Result<DryRunReport, DryRunRefusal> {
+    let mut checks = Checks(Vec::new());
+    checks.run(
+        "experimental_opt_in",
+        crate::check_apply_opt_in(experimental, timeout),
+    )?;
+    checks.run("isolated_guest", probe.require_isolated_guest())?;
+    let bytes = checks.run("bundle_readable", read_bundle())?;
+    let (bundle, owned_state_binding) =
+        checks.run("bundle_current", crate::parse_apply_bundle(&bytes))?;
+    let has_forward_rules = crate::bundle_has_forward_rules(&bundle);
+    if has_forward_rules {
+        checks.run(
+            "forward_docker_revalidation",
+            probe
+                .live_docker()
+                .and_then(|current| crate::revalidate_forward_docker(&bundle, &current)),
+        )?;
+    } else {
+        checks.not_applicable("forward_docker_revalidation");
+    }
+    let mut warnings =
+        crate::apply_warnings(&bundle, probe.live_foreign_rules(), has_forward_rules);
+    let fingerprint = checks.run("ruleset_fingerprint", probe.transaction_fingerprint())?;
+    let plan = checks.run(
+        "transaction_plan",
+        crate::bound_transaction_plan(
+            &bundle,
+            &owned_state_binding,
+            DRY_RUN_TRANSACTION_ID.into(),
+            fingerprint,
+            timeout,
+        )
+        .and_then(|plan| plan.validate_for_execution().map(|()| plan)),
+    )?;
+    warnings.extend(checks.run(
+        "recovery_state",
+        probe.check_recovery_state(&plan.ownership_domain),
+    )?);
+    checks.run("plan_admission", probe.validate_plan(&plan))?;
+    checks.run(
+        "owned_state_binding",
+        probe.check_owned_state_binding(&plan),
+    )?;
+    if has_forward_rules {
+        checks.run(
+            "forward_targets",
+            probe.validate_live_forward_targets(&plan),
+        )?;
+    } else {
+        checks.not_applicable("forward_targets");
+    }
+    let artifact = checks.run("change_artifact", probe.change_artifact(&plan))?;
+    checks.run("nft_check", probe.check_change_artifact(&artifact))?;
+    Ok(DryRunReport {
+        status: "would_apply",
+        warnings,
+        checks: checks.0,
+    })
+}
+
+#[cfg(test)]
+mod tests;

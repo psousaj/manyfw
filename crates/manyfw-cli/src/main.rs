@@ -1,15 +1,16 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
 mod docker_engine;
+mod dry_run;
 mod nft_apply;
 
 #[derive(Parser)]
 #[command(
     name = "manyfw",
     version,
-    about = "Policy-first firewall manager (preview: read-only)"
+    about = "Policy-first firewall manager. Read-only except an opt-in experimental Apply restricted to marked disposable KVM guests; production use is unauthorized."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -23,94 +24,148 @@ struct Cli {
 enum Command {
     /// Validate a TOML policy without accessing the firewall.
     Check {
-        #[arg(short, long, default_value = "examples/manyfw.toml")]
+        /// TOML policy file.
+        #[arg(short, long, value_name = "POLICY")]
         file: PathBuf,
     },
-    /// Show a deterministic policy summary; no kernel changes are made.
+    /// Summarize a TOML policy, or emit a planner bundle from --input (read-only).
+    #[command(
+        after_help = "With --file, print a deterministic policy summary; it is not an executable kernel ruleset.\n\
+With --input, emit the versioned JSON planner bundle for a normalized PlannerInput artifact. \
+Neither mode reads live firewall state.\n\n\
+--bind (with --input) binds the bundle to the live ManyFW-owned table at review time, \
+exactly like `manyfw bind`. It only reads firewall state and needs root to list `inet manyfw`. \
+Apply refuses the bundle if that owned state later changes; re-plan and review again."
+    )]
     Plan {
-        #[arg(short, long, default_value = "examples/manyfw.toml")]
-        file: PathBuf,
-        /// Emit a versioned plan bundle from a normalized PlannerInput JSON artifact.
-        #[arg(long)]
-        diagnostic_input: Option<PathBuf>,
+        /// TOML policy to summarize.
+        #[arg(
+            short,
+            long,
+            value_name = "POLICY",
+            required_unless_present = "input",
+            conflicts_with = "input"
+        )]
+        file: Option<PathBuf>,
+        /// Normalized PlannerInput JSON; emits a versioned planner bundle.
+        #[arg(long, value_name = "PLANNER_INPUT", visible_alias = "diagnostic-input")]
+        input: Option<PathBuf>,
+        /// Bind the emitted bundle to the live ManyFW-owned state now, at review time.
+        #[arg(long, requires = "input", conflicts_with = "file")]
+        bind: bool,
+        /// Policy-summary format; auto is human in a terminal and JSON otherwise.
+        #[arg(short = 'F', long, value_enum, default_value_t = OutputFormat::Human, conflicts_with = "input")]
+        format: OutputFormat,
     },
     /// Evaluate a normalized policy against a read-only observation snapshot.
     Audit {
-        #[arg(short, long, default_value = "examples/manyfw.toml")]
+        /// TOML policy file.
+        #[arg(short, long, value_name = "POLICY")]
         file: PathBuf,
         /// JSON snapshot produced by discovery; no live collection is performed.
         #[arg(short, long)]
         snapshot: PathBuf,
-        /// Output format: human or json.
-        #[arg(long, default_value = "human")]
-        format: String,
+        /// Output format; auto is human in a terminal and JSON otherwise.
+        #[arg(short = 'F', long, value_enum, default_value_t = OutputFormat::Human)]
+        format: OutputFormat,
     },
     /// Explain one stable service identity from a read-only observation snapshot.
     Explain {
-        #[arg(short, long, default_value = "examples/manyfw.toml")]
+        /// TOML policy file.
+        #[arg(short, long, value_name = "POLICY")]
         file: PathBuf,
         /// JSON snapshot produced by discovery; no live collection is performed.
         #[arg(short, long)]
         snapshot: PathBuf,
         /// Stable identity or unique short Docker service selector.
         service: String,
-        /// Output format: human or json.
-        #[arg(long, default_value = "human")]
-        format: String,
+        /// Output format; auto is human in a terminal and JSON otherwise.
+        #[arg(short = 'F', long, value_enum, default_value_t = OutputFormat::Human)]
+        format: OutputFormat,
     },
     /// Collect a read-only Docker/host observation snapshot.
     Discover {
         /// Write JSON to this file, or `-` for stdout.
         #[arg(short, long, default_value = "-")]
         output: PathBuf,
-        /// Output format on stdout. Auto uses a human report in a terminal and JSON in a pipe.
-        #[arg(long, value_enum, default_value_t = DiscoveryFormat::Auto)]
-        format: DiscoveryFormat,
+        /// Stdout format; auto is human in a terminal and JSON otherwise. Files are always JSON.
+        #[arg(short = 'F', long, value_enum, default_value_t = OutputFormat::Auto)]
+        format: OutputFormat,
         /// Include individual addresses, listeners, routes, and every Docker endpoint.
-        #[arg(long)]
+        #[arg(short, long)]
         verbose: bool,
     },
-    /// Apply a previously reviewed planner bundle. Requires explicit experimental opt-in.
+    /// Apply a reviewed, bound planner bundle (experimental; disposable KVM guests only).
+    #[command(
+        after_help = "Requires --experimental, root in a marked disposable KVM guest, and an active recovery \
+supervisor (systemd or OpenRC). Production and development hosts are unauthorized. \
+Prints a transaction ID and a one-time confirmation token; unconfirmed changes roll back \
+at the deadline.\n\n\
+--dry-run runs every admission check read-only (the change is validated with `nft --check`) \
+and records no transaction."
+    )]
     Apply {
-        #[arg(short, long)]
+        /// Bound planner bundle from `plan --input <PLANNER_INPUT> --bind`.
+        #[arg(short, long, value_name = "BUNDLE")]
         file: PathBuf,
         /// Explicitly opt in to the isolated experimental Apply path.
         #[arg(long)]
         experimental: bool,
-        /// Confirmation deadline in seconds (bounded to 300).
-        #[arg(long, default_value_t = 60)]
+        /// Confirmation deadline in seconds (1-300).
+        #[arg(short, long, value_name = "SECONDS", default_value_t = 60)]
         timeout: u64,
+        /// Run every admission check without changing firewall state or recording a transaction.
+        #[arg(long)]
+        dry_run: bool,
     },
-    /// Bind a planner bundle to the current ManyFW-owned table (read-only).
-    ///
-    /// Apply refuses a bound bundle once `inet manyfw` no longer matches the
-    /// bound state, so a stale bundle cannot overwrite a newer transaction.
+    /// Bind a planner bundle to the live ManyFW-owned table (read-only).
+    #[command(
+        after_help = "Bind when the plan is produced and reviewed (`plan --input <PLANNER_INPUT> --bind` does both). \
+Apply refuses the bundle once `inet manyfw` no longer matches the bound state, so a stale \
+bundle cannot overwrite a newer transaction; re-plan and review again after a refusal. \
+Needs root to list the owned table."
+    )]
     Bind {
-        #[arg(short, long)]
+        /// Unbound planner bundle from `plan --input`.
+        #[arg(short, long, value_name = "BUNDLE")]
         file: PathBuf,
         /// Write the bound bundle to this file instead of stdout.
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Confirm a transaction using its one-time token.
-    Confirm { transaction_id: String },
-    /// Check confirmed Docker FORWARD drops for drift (read-only).
-    ///
-    /// Requires root in a marked disposable KVM guest. Checking does not change
-    /// rules. FORWARD Apply remains gated by the experimental-forward feature.
+    /// Confirm a pending Apply; the one-time token is read from stdin.
+    Confirm {
+        /// Transaction ID printed by `apply` (`transaction_id`, for example mfw-…).
+        transaction_id: String,
+    },
+    /// Report drift in confirmed Docker FORWARD drops (read-only).
+    #[command(
+        after_help = "Compares the latest confirmed transaction's FORWARD drops with live Docker identity, \
+publication, and container targets. Requires root in a marked disposable KVM guest and \
+changes no rules. Exits non-zero for drift or unknown. FORWARD Apply remains gated by the \
+experimental-forward build feature."
+    )]
     ForwardCheck,
-    /// Run the independent recovery worker (normally via the supplied systemd unit).
+    /// Run the recovery supervisor (--watch) or retry one rollback (--rollback).
+    #[command(
+        after_help = "--watch runs continuously as the independent recovery worker, normally started by the \
+packaged systemd or OpenRC service. --rollback retries a recorded ownership-scoped \
+rollback after operator remediation. Exactly one is required.",
+        group(ArgGroup::new("mode").required(true).args(["watch", "rollback"]))
+    )]
     Recover {
+        /// Run continuously as the recovery supervisor (systemd or OpenRC service).
         #[arg(long)]
         watch: bool,
         /// Retry a recorded ownership-scoped rollback after operator remediation.
-        #[arg(long, value_name = "TRANSACTION_ID", conflicts_with = "watch")]
+        #[arg(long, value_name = "TRANSACTION_ID")]
         rollback: Option<String>,
     },
 }
 
+/// Output format shared by the read-only reporting commands.
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum DiscoveryFormat {
+enum OutputFormat {
     Auto,
     Human,
     Json,
@@ -134,17 +189,20 @@ fn main() {
         return;
     }
     let color = color_enabled_for(cli.color, std::io::stderr().is_terminal());
-    let structured_error = matches!(
-        &cli.command,
-        Command::Apply { .. } | Command::Confirm { .. } | Command::Recover { .. }
-    );
+    let structured_stage = match &cli.command {
+        Command::Apply { dry_run: true, .. } => Some("apply_dry_run"),
+        Command::Apply { .. } | Command::Confirm { .. } | Command::Recover { .. } => {
+            Some("apply_or_recovery")
+        }
+        _ => None,
+    };
     if let Err(e) = run(cli) {
-        if structured_error {
+        if let Some(stage) = structured_stage {
             eprintln!(
                 "{}",
                 serde_json::json!({
                     "status": "error",
-                    "stage": "apply_or_recovery",
+                    "stage": stage,
                     "diagnostic": escape_terminal_text(&e.to_string())
                 })
             );
@@ -165,6 +223,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             file,
             experimental,
             timeout,
+            dry_run: true,
+        } => {
+            return run_apply_dry_run(file, *experimental, *timeout);
+        }
+        Command::Apply {
+            file,
+            experimental,
+            timeout,
+            dry_run: false,
         } => {
             return run_apply(file, *experimental, *timeout);
         }
@@ -178,10 +245,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             return run_recovery_worker(*watch, rollback.as_deref());
         }
         Command::Plan {
-            diagnostic_input: Some(input),
+            input: Some(input),
+            bind,
             ..
         } => {
-            return run_diagnostic_plan(input);
+            let bundle = planner_bundle_output(&std::fs::read(input)?, *bind, || {
+                nft_apply::NftBackend.live_owned_state_binding()
+            })?;
+            println!("{}", serde_json::to_string_pretty(&bundle)?);
+            return Ok(());
         }
         _ => {}
     }
@@ -196,11 +268,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     let file = match &cli.command {
         Command::Check { file }
-        | Command::Plan { file, .. }
+        | Command::Plan {
+            file: Some(file), ..
+        }
         | Command::Audit { file, .. }
-        | Command::Explain { file, .. }
-        | Command::Apply { file, .. } => file,
-        Command::Bind { .. }
+        | Command::Explain { file, .. } => file,
+        Command::Plan { file: None, .. } => {
+            unreachable!("clap requires --file or --input for plan")
+        }
+        Command::Apply { .. }
+        | Command::Bind { .. }
         | Command::Confirm { .. }
         | Command::ForwardCheck
         | Command::Recover { .. } => unreachable!(),
@@ -210,7 +287,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let report = manyfw_core::parse_and_normalize(&input)?;
     let policy = report.policy;
     let diagnostics = report.diagnostics;
+    let stdout_is_terminal = std::io::stdout().is_terminal();
     match cli.command {
+        Command::Plan { format, .. }
+            if matches!(
+                resolve_output_format(format, stdout_is_terminal),
+                OutputFormat::Json
+            ) =>
+        {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&plan_summary_json(&policy, &diagnostics))?
+            );
+        }
         Command::Check { .. } => {
             println!(
                 "{}",
@@ -273,14 +362,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let snapshot: manyfw_core::snapshot::ObservationSnapshot =
                 serde_json::from_str(&snapshot_input)?;
             let report = manyfw_core::audit::evaluate(&policy, &snapshot)?;
-            match format.as_str() {
-                "human" => print!("{}", render_audit_human(&report, use_color)),
-                "json" => print!("{}", report.json()?),
-                other => {
-                    return Err(
-                        format!("unsupported audit format {other:?}; use human or json").into(),
-                    );
-                }
+            match resolve_output_format(format, stdout_is_terminal) {
+                OutputFormat::Json => print!("{}", report.json()?),
+                _ => print!("{}", render_audit_human(&report, use_color)),
             }
         }
         Command::Explain {
@@ -293,14 +377,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let snapshot: manyfw_core::snapshot::ObservationSnapshot =
                 serde_json::from_str(&snapshot_input)?;
             let explanation = manyfw_core::explain::explain(&policy, &snapshot, &service)?;
-            match format.as_str() {
-                "human" => print!("{}", render_explanation_human(&explanation, use_color)),
-                "json" => print!("{}", explanation.json()?),
-                other => {
-                    return Err(
-                        format!("unsupported explain format {other:?}; use human or json").into(),
-                    );
-                }
+            match resolve_output_format(format, stdout_is_terminal) {
+                OutputFormat::Json => print!("{}", explanation.json()?),
+                _ => print!("{}", render_explanation_human(&explanation, use_color)),
             }
             match &explanation.identity {
                 manyfw_core::explain::IdentityResolution::AmbiguousIdentity { candidates } => {
@@ -336,11 +415,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
 fn run_discover(
     output: &std::path::Path,
-    format: DiscoveryFormat,
+    format: OutputFormat,
     color: bool,
     verbose: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if output != std::path::Path::new("-") && matches!(format, DiscoveryFormat::Human) {
+    if output != std::path::Path::new("-") && matches!(format, OutputFormat::Human) {
         return Err(
             "human discovery output is only supported on stdout; use --format json for files"
                 .into(),
@@ -368,14 +447,47 @@ fn run_discover(
     }
 }
 
-fn run_diagnostic_plan(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    let input: manyfw_core::backend::PlannerInput = serde_json::from_slice(&std::fs::read(path)?)?;
+/// Versioned planner bundle for a normalized PlannerInput artifact. Pure: no
+/// live state is read.
+fn planner_bundle(input_bytes: &[u8]) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let input: manyfw_core::backend::PlannerInput = serde_json::from_slice(input_bytes)?;
     let plan = manyfw_core::backend::Planner::plan(&input);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({"input":input,"plan":plan}))?
-    );
-    Ok(())
+    Ok(serde_json::json!({"input":input,"plan":plan}))
+}
+
+/// `plan --input` output. `read_live_binding` is called only for `--bind`, so
+/// plain planning never reads live firewall state.
+fn planner_bundle_output(
+    input_bytes: &[u8],
+    bind: bool,
+    read_live_binding: impl FnOnce() -> manyfw_core::transaction::Result<String>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let bundle = planner_bundle(input_bytes)?;
+    if !bind {
+        return Ok(bundle);
+    }
+    bind_bundle_live(&serde_json::to_vec(&bundle)?, read_live_binding)
+}
+
+/// JSON form of the `plan --file` policy summary.
+fn plan_summary_json(
+    policy: &manyfw_core::NormalizedPolicy,
+    diagnostics: &[manyfw_core::Diagnostic],
+) -> serde_json::Value {
+    let explanations = if policy.default_action == manyfw_core::Action::Deny {
+        vec![manyfw_core::backend::MANAGED_DEFAULT_DENY_EXPLANATION]
+    } else {
+        Vec::new()
+    };
+    serde_json::json!({
+        "version": 1,
+        "kind": "policy_summary",
+        "executable": false,
+        "notice": "policy preview only; read-only and not an executable kernel ruleset",
+        "diagnostics": diagnostics,
+        "explanations": explanations,
+        "policy": policy,
+    })
 }
 
 #[derive(serde::Deserialize)]
@@ -420,7 +532,7 @@ impl OwnedStateBinding {
             || self.table != OWNED_TABLE_NAME
             || !(self.state == nft_apply::OWNED_STATE_ABSENT || digest_valid)
         {
-            return Err("planner bundle has an unsupported or malformed owned-state binding; re-plan and bind it with `manyfw bind`".into());
+            return Err("planner bundle has an unsupported or malformed owned-state binding; re-plan and bind it at review time with `manyfw plan --input <planner-input> --bind`, then review it again".into());
         }
         Ok(&self.state)
     }
@@ -447,7 +559,7 @@ fn parse_apply_bundle(bytes: &[u8]) -> Result<(ApplyBundle, String), String> {
         .owned_state_binding
         .as_ref()
         .ok_or_else(|| {
-            "planner bundle lacks an owned-state binding (bundle format change); run `manyfw bind --file <bundle> --output <bound>` immediately before Apply so it cannot overwrite newer ManyFW-owned state".to_owned()
+            "planner bundle lacks an owned-state binding (bundle format change); bind it when the plan is produced and reviewed (`manyfw plan --input <planner-input> --bind`, or `manyfw bind --file <bundle> --output <bound>` right after planning) so it cannot overwrite newer ManyFW-owned state".to_owned()
         })?
         .validated_state()?
         .to_owned();
@@ -479,17 +591,28 @@ fn bind_bundle(bytes: &[u8], state: String) -> Result<serde_json::Value, String>
     Ok(value)
 }
 
+/// Binds an unbound bundle to the live owned state. The bundle is validated
+/// before `read_live_binding` touches live state. Shared by `bind` and
+/// `plan --input --bind` so both capture the reviewed state identically.
+fn bind_bundle_live(
+    bytes: &[u8],
+    read_live_binding: impl FnOnce() -> manyfw_core::transaction::Result<String>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    bind_bundle(bytes, nft_apply::OWNED_STATE_ABSENT.to_owned())?;
+    // Read-only: lists and verifies `inet manyfw`; nothing is written to the
+    // firewall. An unmarked or unverifiable table fails closed.
+    let state = read_live_binding()?;
+    Ok(bind_bundle(bytes, state)?)
+}
+
 fn run_bind(
     path: &std::path::Path,
     output: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let bytes = std::fs::read(path)?;
-    // Validate the bundle before touching live state.
-    bind_bundle(&bytes, nft_apply::OWNED_STATE_ABSENT.to_owned())?;
-    // Read-only: lists and verifies `inet manyfw`; nothing is written to the
-    // firewall. An unmarked or unverifiable table fails closed.
-    let state = nft_apply::NftBackend.live_owned_state_binding()?;
-    let bound = serde_json::to_string_pretty(&bind_bundle(&bytes, state)?)?;
+    let bound = serde_json::to_string_pretty(&bind_bundle_live(&bytes, || {
+        nft_apply::NftBackend.live_owned_state_binding()
+    })?)?;
     match output {
         Some(output) => std::fs::write(output, format!("{bound}\n"))?,
         None => println!("{bound}"),
@@ -503,96 +626,39 @@ fn run_apply(
     timeout: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use manyfw_core::transaction::{
-        FileStore, LinuxClock, OsTokenSource, TokenSource, TransactionPlan, TransactionRunner,
+        FileStore, LinuxClock, OsTokenSource, TokenSource, TransactionRunner,
     };
-    if !experimental {
-        return Err("Apply is disabled unless --experimental is explicitly supplied".into());
-    }
-    if !(1..=300).contains(&timeout) {
-        return Err("--timeout must be between 1 and 300 seconds".into());
-    }
+    check_apply_opt_in(experimental, timeout)?;
     nft_apply::NftBackend::require_isolated_guest()?;
     let (bundle, owned_state_binding) = parse_apply_bundle(&std::fs::read(path)?)?;
-    let has_forward_rules = bundle.plan.operations.iter().any(|operation| {
-        matches!(
-            operation,
-            manyfw_core::backend::PlanOperation::EnsureRule {
-                path: manyfw_core::backend::PacketPath::Forward,
-                ..
-            }
-        )
-    });
+    let has_forward_rules = bundle_has_forward_rules(&bundle);
     if has_forward_rules {
         #[cfg(target_os = "linux")]
         {
-            let observed = bundle.input.observation.docker();
             let current = manyfw_core::docker::DockerDiscovery::new(
                 docker_engine::local_docker_transport(),
                 DiscoveryClock,
             )
             .collect();
-            if observed.completeness != manyfw_core::docker::Completeness::Complete
-                || current.completeness != manyfw_core::docker::Completeness::Complete
-                || observed.outcome != manyfw_core::docker::CollectionOutcome::Complete
-                || current.outcome != manyfw_core::docker::CollectionOutcome::Complete
-                || observed.firewall_mode != current.firewall_mode
-                || !docker_observations_match_for_forward(&observed, &current)
-            {
-                return Err(
-                    "Docker identity, publication, or target addresses changed since planning; rediscover and re-plan"
-                        .into(),
-                );
-            }
+            revalidate_forward_docker(&bundle, &current)?;
         }
         #[cfg(not(target_os = "linux"))]
         return Err("FORWARD Apply requires live Linux Docker revalidation".into());
     }
     let backend = nft_apply::NftBackend;
-    // Non-blocking: the live conflict analysis inside the transaction is the
-    // safety gate. This only tells the operator the reviewed diagnostics may
-    // be outdated because foreign rules changed after planning.
-    let mut warnings = Vec::new();
-    match backend.live_foreign_rules() {
-        Ok(live)
-            if nft_apply::foreign_rules_drift(&bundle.input.backend.observation.rules, &live) =>
-        {
-            warnings.push(
-                "foreign firewall rules changed since planning; Apply re-checked conflicts against the live state, but the reviewed plan diagnostics may be outdated: rediscover and re-plan to review them"
-                    .to_owned(),
-            );
-        }
-        Ok(_) => {}
-        Err(_) => warnings.push(
-            "could not compare foreign firewall rules with the reviewed plan; Apply still re-checks conflicts against the live state"
-                .to_owned(),
-        ),
-    }
-    if has_forward_rules {
-        warnings.push(
-            "FORWARD drops match only the container addresses observed at Apply. Container recreation or IP changes can stop a drop from matching its intended container or cause it to match a reused address. After container changes, re-plan, bind, and Apply. Run `manyfw forward-check` to report drift in the live Docker mappings."
-                .to_owned(),
-        );
-    }
+    let warnings = apply_warnings(&bundle, backend.live_foreign_rules(), has_forward_rules);
     nft_apply::NftBackend::prepare_recovery_storage()?;
     let token_source = OsTokenSource;
     let transaction_id = token_source.token()?;
     let transaction_id = format!("mfw-{}", &transaction_id[..24]);
     let fingerprint = backend.transaction_fingerprint()?;
-    let mut plan = TransactionPlan::from_diagnostic_plan(
-        &bundle.plan,
+    let plan = bound_transaction_plan(
+        &bundle,
+        &owned_state_binding,
         transaction_id.clone(),
-        // Keep the established lock key: pending transactions created before
-        // FORWARD support protect the same owned inet table.
-        "nft:inet:input".into(),
         fingerprint,
         timeout,
     )?;
-    // The backend compares this binding with the live owned table under the
-    // transaction lock (preflight and checkpoint) and refuses on mismatch.
-    plan.preconditions.push(format!(
-        "{}{owned_state_binding}",
-        nft_apply::OWNED_STATE_PRECONDITION_PREFIX
-    ));
     let store = FileStore::new("/var/lib/manyfw/transactions");
     let runner = TransactionRunner::new(backend, store, LinuxClock, token_source);
     let confirmation = runner.start(plan)?;
@@ -613,6 +679,126 @@ fn run_apply(
             }
         })
     );
+    Ok(())
+}
+
+/// Lock key for the owned inet table. Keep the established key: pending
+/// transactions created before FORWARD support protect the same table.
+const APPLY_OWNERSHIP_DOMAIN: &str = "nft:inet:input";
+
+fn check_apply_opt_in(experimental: bool, timeout: u64) -> Result<(), String> {
+    if !experimental {
+        return Err("Apply is disabled unless --experimental is explicitly supplied".into());
+    }
+    if !(1..=300).contains(&timeout) {
+        return Err("--timeout must be between 1 and 300 seconds".into());
+    }
+    Ok(())
+}
+
+fn bundle_has_forward_rules(bundle: &ApplyBundle) -> bool {
+    bundle.plan.operations.iter().any(|operation| {
+        matches!(
+            operation,
+            manyfw_core::backend::PlanOperation::EnsureRule {
+                path: manyfw_core::backend::PacketPath::Forward,
+                ..
+            }
+        )
+    })
+}
+
+/// Refuses FORWARD Apply when live Docker state differs from the planned
+/// observation.
+fn revalidate_forward_docker(
+    bundle: &ApplyBundle,
+    current: &manyfw_core::docker::DockerDiscoveryResult,
+) -> Result<(), String> {
+    let observed = bundle.input.observation.docker();
+    if observed.completeness != manyfw_core::docker::Completeness::Complete
+        || current.completeness != manyfw_core::docker::Completeness::Complete
+        || observed.outcome != manyfw_core::docker::CollectionOutcome::Complete
+        || current.outcome != manyfw_core::docker::CollectionOutcome::Complete
+        || observed.firewall_mode != current.firewall_mode
+        || !docker_observations_match_for_forward(&observed, current)
+    {
+        return Err(
+            "Docker identity, publication, or target addresses changed since planning; rediscover and re-plan"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Non-blocking Apply warnings. The live conflict analysis inside the
+/// transaction is the safety gate; foreign drift only tells the operator the
+/// reviewed diagnostics may be outdated.
+fn apply_warnings(
+    bundle: &ApplyBundle,
+    live_foreign_rules: manyfw_core::transaction::Result<
+        Vec<manyfw_core::backend::ObservedFirewallRule>,
+    >,
+    has_forward_rules: bool,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    match live_foreign_rules {
+        Ok(live)
+            if nft_apply::foreign_rules_drift(&bundle.input.backend.observation.rules, &live) =>
+        {
+            warnings.push(
+                "foreign firewall rules changed since planning; Apply re-checked conflicts against the live state, but the reviewed plan diagnostics may be outdated: rediscover and re-plan to review them"
+                    .to_owned(),
+            );
+        }
+        Ok(_) => {}
+        Err(_) => warnings.push(
+            "could not compare foreign firewall rules with the reviewed plan; Apply still re-checks conflicts against the live state"
+                .to_owned(),
+        ),
+    }
+    if has_forward_rules {
+        warnings.push(
+            "FORWARD drops match only the container addresses observed at Apply. Container recreation or IP changes can stop a drop from matching its intended container or cause it to match a reused address. After container changes, re-plan, bind, and Apply. Run `manyfw forward-check` to report drift in the live Docker mappings."
+                .to_owned(),
+        );
+    }
+    warnings
+}
+
+/// Transaction plan carrying the bundle's owned-state binding. The backend
+/// compares this binding with the live owned table under the transaction lock
+/// (preflight and checkpoint) and refuses on mismatch.
+fn bound_transaction_plan(
+    bundle: &ApplyBundle,
+    owned_state_binding: &str,
+    transaction_id: String,
+    fingerprint: String,
+    timeout: u64,
+) -> manyfw_core::transaction::Result<manyfw_core::transaction::TransactionPlan> {
+    let mut plan = manyfw_core::transaction::TransactionPlan::from_diagnostic_plan(
+        &bundle.plan,
+        transaction_id,
+        APPLY_OWNERSHIP_DOMAIN.into(),
+        fingerprint,
+        timeout,
+    )?;
+    plan.preconditions.push(format!(
+        "{}{owned_state_binding}",
+        nft_apply::OWNED_STATE_PRECONDITION_PREFIX
+    ));
+    Ok(plan)
+}
+
+/// `apply --dry-run`: every Apply admission check, read-only. See `dry_run`.
+fn run_apply_dry_run(
+    path: &std::path::Path,
+    experimental: bool,
+    timeout: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let report = dry_run::dry_run_apply(&nft_apply::NftBackend, experimental, timeout, || {
+        std::fs::read(path)
+    })?;
+    println!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
 
@@ -938,18 +1124,18 @@ fn write_worker_file(path: &std::path::Path, bytes: Vec<u8>) -> std::io::Result<
 
 fn write_discovery_output(
     output: &std::path::Path,
-    format: DiscoveryFormat,
+    format: OutputFormat,
     color: bool,
     verbose: bool,
     snapshot: &manyfw_core::snapshot::ObservationSnapshot,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if output == std::path::Path::new("-") {
-        match resolve_discovery_format(format, std::io::stdout().is_terminal()) {
-            DiscoveryFormat::Human => {
+        match resolve_output_format(format, std::io::stdout().is_terminal()) {
+            OutputFormat::Human => {
                 print!("{}", render_discovery_human(snapshot, color, verbose))
             }
-            DiscoveryFormat::Json => println!("{}", serde_json::to_string_pretty(snapshot)?),
-            DiscoveryFormat::Auto => unreachable!("auto format is resolved before rendering"),
+            OutputFormat::Json => println!("{}", serde_json::to_string_pretty(snapshot)?),
+            OutputFormat::Auto => unreachable!("auto format is resolved before rendering"),
         }
     } else {
         std::fs::write(output, serde_json::to_vec_pretty(snapshot)?)?;
@@ -1326,10 +1512,10 @@ fn color_enabled_for(choice: ColorChoice, is_terminal: bool) -> bool {
     }
 }
 
-fn resolve_discovery_format(format: DiscoveryFormat, stdout_is_terminal: bool) -> DiscoveryFormat {
+fn resolve_output_format(format: OutputFormat, stdout_is_terminal: bool) -> OutputFormat {
     match format {
-        DiscoveryFormat::Auto if stdout_is_terminal => DiscoveryFormat::Human,
-        DiscoveryFormat::Auto => DiscoveryFormat::Json,
+        OutputFormat::Auto if stdout_is_terminal => OutputFormat::Human,
+        OutputFormat::Auto => OutputFormat::Json,
         explicit => explicit,
     }
 }
