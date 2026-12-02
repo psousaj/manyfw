@@ -180,9 +180,14 @@ fn docker_native_nat_input() -> PlannerInput {
             subnets: vec!["198.18.1.0/24".parse().unwrap()],
         },
     );
+    // Issue #51: FORWARD supports only explicit drops for published Docker
+    // destinations, under owner-bound INPUT default-Allow scopes.
+    input.policy.default_action = Action::Allow;
     input.policy.rules[0].source = Selector::Zone("lan".into());
     input.policy.rules[0].destination = Selector::Docker("web".into());
     input.policy.rules[0].ports = PortScope::Any;
+    input.policy.rules[0].action = Action::Deny;
+    input.policy.rules[0].id = "deny-isolated-web".into();
 
     let mut docker = input.observation.docker();
     docker.containers.push(docker::ContainerObservation {
@@ -222,6 +227,11 @@ fn docker_native_nat_input() -> PlannerInput {
     input.backend.observation.mode = BackendMode::NativeNftables;
     input.backend.observation.hooks = vec![
         HookObservation {
+            hook: Hook::Input,
+            priority: Some(0),
+            present: CapabilityState::Supported,
+        },
+        HookObservation {
             hook: Hook::Forward,
             priority: Some(0),
             present: CapabilityState::Supported,
@@ -232,13 +242,29 @@ fn docker_native_nat_input() -> PlannerInput {
             present: CapabilityState::Supported,
         },
     ];
-    input.backend.observation.resources = vec![ResourceObservation {
-        name: "manyfw-forward-v4".into(),
-        ownership: Ownership::Manyfw,
-        path: PacketPath::Forward,
-        family: AddressFamily::Ipv4,
-        hook: Some(Hook::Forward),
-    }];
+    input.backend.observation.resources = vec![
+        ResourceObservation {
+            name: "manyfw-input-v4".into(),
+            ownership: Ownership::Manyfw,
+            path: PacketPath::Input,
+            family: AddressFamily::Ipv4,
+            hook: Some(Hook::Input),
+        },
+        ResourceObservation {
+            name: "manyfw-input-v6".into(),
+            ownership: Ownership::Manyfw,
+            path: PacketPath::Input,
+            family: AddressFamily::Ipv6,
+            hook: Some(Hook::Input),
+        },
+        ResourceObservation {
+            name: "manyfw-forward-v4".into(),
+            ownership: Ownership::Manyfw,
+            path: PacketPath::Forward,
+            family: AddressFamily::Ipv4,
+            hook: Some(Hook::Forward),
+        },
+    ];
     input.backend.capabilities.mode = BackendMode::NativeNftables;
     input.backend.capabilities.forward_hook = CapabilityState::Supported;
     input.backend.capabilities.ipv6 = CapabilityState::Supported;
@@ -274,6 +300,27 @@ impl Drop for Namespaces {
             let _ = Command::new("ip").args(["netns", "del", service]).status();
         }
     }
+}
+
+/// Unprivileged check of the plan the privileged Docker FORWARD test applies,
+/// so a planner contract change fails here instead of only in the KVM guest.
+#[test]
+fn docker_forward_drop_fixture_plan_is_applicable() {
+    let plan = Planner::plan(&docker_native_nat_input());
+    assert_eq!(
+        plan.applicability,
+        PlanApplicability::Applicable,
+        "unknowns: {:?}",
+        plan.unknowns
+    );
+    assert!(plan.operations.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::EnsureRule {
+            path: PacketPath::Forward,
+            action: Action::Deny,
+            ..
+        }
+    )));
 }
 
 #[test]
@@ -883,11 +930,37 @@ assert s.recv(2)==b'ok'
         13,
         "all v4/v6 planner rules and scoped defaults must be present"
     );
+    // 4 matching plan rules (allow and priority deny, both families), the
+    // 3 default-deny exceptions exercised by the probes above (established
+    // reply, loopback service, IPv6 neighbor discovery), and both defaults.
     assert_eq!(
         packet_counters.iter().filter(|count| **count > 0).count(),
-        7,
-        "matching allow, priority deny, default deny, and neighbor discovery should count: {packet_counters:?}"
+        9,
+        "matching rules, all three default-deny exceptions, and both defaults should count: {packet_counters:?}"
     );
+    for exception in [
+        "test-exception-established-related",
+        "test-exception-loopback",
+        "test-exception-icmpv6-control",
+    ] {
+        let packets = counters["nftables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|object| object.get("rule"))
+            .filter(|rule| rule["comment"] == exception)
+            .filter_map(|rule| {
+                rule["expr"]
+                    .as_array()?
+                    .iter()
+                    .find_map(|expression| expression["counter"]["packets"].as_u64())
+            })
+            .sum::<u64>();
+        assert!(
+            packets > 0,
+            "{exception} exception saw no packets: {packet_counters:?}"
+        );
+    }
     let neighbor_discovery_packets = counters["nftables"]
         .as_array()
         .unwrap()
@@ -936,7 +1009,7 @@ fn docker_native_nat_plan_matches_real_forwarded_packets_without_planning_mutati
                 source_subnets,
                 path: PacketPath::Forward,
                 family: AddressFamily::Ipv4,
-                requires_dnat_original_destination: true,
+                requires_dnat_original_destination: false,
                 requires_conntrack: true,
                 host_address,
                 host_port: Some(host_port),
@@ -944,7 +1017,7 @@ fn docker_native_nat_plan_matches_real_forwarded_packets_without_planning_mutati
                 container_targets,
                 publication: Some(docker::PublicationMechanism::Nat),
                 managed_resource: Some(resource),
-                action: Action::Allow,
+                action: Action::Deny,
                 protocol: Protocol::Tcp,
                 ..
             } => Some((
@@ -958,7 +1031,7 @@ fn docker_native_nat_plan_matches_real_forwarded_packets_without_planning_mutati
             )),
             _ => None,
         })
-        .expect("native Docker publication produces a typed DNAT/FORWARD operation");
+        .expect("native Docker publication produces a typed FORWARD drop operation");
     let (interfaces, subnets, host_address, host_port, container_port, targets, resource) = forward;
     assert_eq!(interfaces, &[InterfaceSelector::Exact("wan0".into())]);
     assert_eq!(subnets, &["198.18.1.0/24".parse().unwrap()]);
@@ -969,15 +1042,26 @@ fn docker_native_nat_plan_matches_real_forwarded_packets_without_planning_mutati
     );
     assert_eq!(targets.len(), 1);
     assert_eq!(targets[0].address.to_string(), "172.18.0.20");
-    assert!(plan.operations.iter().any(|operation| matches!(
+    // FORWARD is drop-only: no FORWARD default policy, and INPUT keeps
+    // owner-bound default-Allow scopes in both families.
+    assert!(!plan.operations.iter().any(|operation| matches!(
         operation,
         PlanOperation::SetManagedDefault {
-            action: Action::Deny,
             path: PacketPath::Forward,
-            family: AddressFamily::Ipv4,
             ..
         }
     )));
+    for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+        assert!(plan.operations.iter().any(|operation| matches!(
+            operation,
+            PlanOperation::SetManagedDefault {
+                action: Action::Allow,
+                path: PacketPath::Input,
+                family: planned,
+                ..
+            } if *planned == family
+        )));
+    }
 
     let suffix = std::process::id();
     let namespaces = Namespaces {
@@ -1168,8 +1252,7 @@ table ip manyfw_plan_nat {{
 table inet manyfw_plan_filter {{
  chain forward {{ type filter hook forward priority 0; policy accept;
   ct state established,related counter accept
-  iifname {operation_interface} ip saddr {operation_source} ct original ip daddr {host_address} ct original proto-dst {host_port} ip daddr {target_address} tcp dport {container_port} counter accept
-  meta nfproto ipv4 counter drop
+  iifname {operation_interface} ip saddr {operation_source} ct original ip daddr {host_address} ip daddr {target_address} ct status dnat ct original proto-dst {host_port} tcp dport {container_port} counter drop
  }}
 }}
 "#
@@ -1257,12 +1340,30 @@ sys.exit(0 if allowed is {expected} else 1)
             if expected_allow { "allow" } else { "deny" }
         );
     };
-    probe(*host_port, true);
-    probe(18081, false);
-    let mut counters = Vec::new();
-    find_counter_packets(&nft_json(&namespaces.target), &mut counters);
+    // The planned publication is dropped; another publication on the same
+    // host stays reachable because FORWARD keeps an accept policy.
+    probe(*host_port, false);
+    probe(18081, true);
+    let ruleset = nft_json(&namespaces.target);
+    let drop_packets = ruleset["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|object| object.get("rule"))
+        .filter(|rule| {
+            rule["expr"]
+                .as_array()
+                .is_some_and(|expressions| expressions.iter().any(|e| e.get("drop").is_some()))
+        })
+        .filter_map(|rule| {
+            rule["expr"]
+                .as_array()?
+                .iter()
+                .find_map(|expression| expression["counter"]["packets"].as_u64())
+        })
+        .sum::<u64>();
     assert!(
-        counters.iter().any(|count| *count > 0),
-        "forwarded packet did not hit planner-derived rule"
+        drop_packets > 0,
+        "the published-port packet did not hit the planner-derived FORWARD drop: {ruleset:?}"
     );
 }
