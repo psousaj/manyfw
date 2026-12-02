@@ -21,7 +21,6 @@ fi
 
 python3 -B -m unittest \
   scripts.test_install \
-  scripts.test_validate_recovery_gate \
   scripts.test_validate_recovery_report
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline

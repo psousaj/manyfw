@@ -39,7 +39,7 @@ critical scenario blocks release approval.
 | Reboot before apply, during apply, verify, confirmation | NotApplicable | Requires disposable VM |
 | IPv4/IPv6 backend matrix | NotApplicable | Requires disposable VM |
 | No-global-flush invariant | NotApplicable | Requires disposable VM and backend adapters |
-| Test-only QEMU firewall recovery: SSH interruption, failed/interrupted apply, reboot, recovery-process death, and partial rollback across nftables/iptables | Passed (10 scenarios) | `tests/integration/kvm/suites/recovery-fixture-gate.sh` (then `scripts/integration/recovery-vm-test.sh`); run `mfw-recovery-20261107T152556Z-370956`, candidate `worktree:0d34a682ac5efaa55da2c07e22fd6a2cede0569dfae5dba5add9ed7bb5547afe`; archived reports and guest artifacts: [`docs/validation/issue-24-recovery/mfw-recovery-20261107T152556Z-370956`](validation/issue-24-recovery/mfw-recovery-20261107T152556Z-370956) |
+| Test-only QEMU firewall recovery: SSH interruption, failed/interrupted apply, reboot, recovery-process death, and partial rollback across nftables/iptables | Passed (10 scenarios) | `scripts/integration/recovery-vm-test.sh` (removed 2026-12-02; see the historical section below); run `mfw-recovery-20261107T152556Z-370956`, candidate `worktree:0d34a682ac5efaa55da2c07e22fd6a2cede0569dfae5dba5add9ed7bb5547afe`; archived reports and guest artifacts: [`docs/validation/issue-24-recovery/mfw-recovery-20261107T152556Z-370956`](validation/issue-24-recovery/mfw-recovery-20261107T152556Z-370956) |
 | Historical planner INPUT explicit-allow/default-deny verdict and nftables no-mutation check | Passed (one IPv4 host case only; superseded by expanded #7 evidence below) | `mfw-planner-20261107T044427Z-154011/planner/test.log` in operator-local evidence archive |
 
 The fixture tests use injected test-only backend observations and stores. They
@@ -366,7 +366,7 @@ claim.
 
 ## Disposable VM fixture execution (historical scope)
 
-`tests/integration/kvm/suites/recovery-fixture-gate.sh` provisions a fresh QEMU/KVM Ubuntu
+The removed fixture harness provisioned a fresh QEMU/KVM Ubuntu
 guest using the existing cloud-image harness. It installs nftables and
 iptables only inside that disposable guest. The test-only fixture creates its
 own uniquely named nftables table or iptables/ip6tables chains, then inserts
@@ -396,27 +396,12 @@ gate above records their subsequent status. Before #23 can implement production 
 the OS-supervisor deployment contract and ownership/capability boundaries;
 this VM fixture does not choose or authorize them.
 
-Run the matrix with a locally provisioned Ubuntu cloud image and KVM access:
-
-```sh
-MANYFW_VM_ROOT="$HOME/.cache/manyfw-issue24" \
-  tests/integration/kvm/suites/recovery-fixture-gate.sh
-```
-
-The harness never mutates the development host firewall. It verifies the
-loopback-only SSH endpoint and guest identity, observes SSH protocol loss and
-recovery independently, records effective firewall state before/during/after,
-checks reboot identity and durable fixture recovery records, validates the
-scenario report against the candidate/worktree digest, and refuses to claim
-teardown if it cannot verify ownership of the QEMU process. Evidence is
-retained under the VM root for review. Network access is needed in the guest to
-install its test-only firewall packages. When the pinned Ubuntu cloud image is
-not already cached, the shared harness downloads it and checks its pinned
-SHA-256; if `cloud-localds` is missing, it downloads the Ubuntu
-`cloud-image-utils` and `genisoimage` packages into the configured VM cache.
-Pre-provision those artifacts for offline runs. QEMU/KVM, image integrity, and
-package sources are explicit environmental dependencies; no unpinned image is
-used.
+The fixture harness and its gate validator were removed on 2026-12-02,
+superseded by the production-code `kvm/suites/production-recovery.sh` suite.
+The archived run above remains historical evidence; to inspect the removed
+harness, use the repository history before that date
+(`tests/integration/kvm/suites/recovery-fixture-gate.sh`,
+`recovery-fixture.sh`, `scripts/validate-recovery-gate.py`).
 
 `scripts/run-qemu-recovery.sh` is only an evidence-contract validator. It
 requires `qemu-system-x86_64`, `MANYFW_QEMU_KERNEL`, `MANYFW_QEMU_INITRD`, and
