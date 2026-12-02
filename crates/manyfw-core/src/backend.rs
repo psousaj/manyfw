@@ -3896,9 +3896,12 @@ mod tests {
             conflicting_plan.applicability,
             PlanApplicability::Blocked { .. }
         ));
-        assert!(conflicting_plan.unknowns.iter().any(|detail| {
-            detail.contains("owner-bound INPUT Allow scope for Ipv4")
-        }));
+        assert!(
+            conflicting_plan
+                .unknowns
+                .iter()
+                .any(|detail| { detail.contains("owner-bound INPUT Allow scope for Ipv4") })
+        );
     }
 
     #[test]
@@ -3967,9 +3970,12 @@ mod tests {
             ambiguous_plan.applicability,
             PlanApplicability::Blocked { .. }
         ));
-        assert!(ambiguous_plan.unknowns.iter().any(|detail| {
-            detail.contains("owner-bound INPUT Allow scope for Ipv4")
-        }));
+        assert!(
+            ambiguous_plan
+                .unknowns
+                .iter()
+                .any(|detail| { detail.contains("owner-bound INPUT Allow scope for Ipv4") })
+        );
     }
 
     #[test]
@@ -3991,13 +3997,17 @@ mod tests {
                 present: CapabilityState::Supported,
             },
         ]);
-        input.backend.observation.resources.push(ResourceObservation {
-            name: "manyfw-input-v4".into(),
-            ownership: Ownership::Unknown,
-            path: PacketPath::Input,
-            family: AddressFamily::Ipv4,
-            hook: Some(Hook::Input),
-        });
+        input
+            .backend
+            .observation
+            .resources
+            .push(ResourceObservation {
+                name: "manyfw-input-v4".into(),
+                ownership: Ownership::Unknown,
+                path: PacketPath::Input,
+                family: AddressFamily::Ipv4,
+                hook: Some(Hook::Input),
+            });
 
         let plan = Planner::plan(&input);
 
@@ -4005,9 +4015,11 @@ mod tests {
             plan.applicability,
             PlanApplicability::Blocked { .. }
         ));
-        assert!(plan.unknowns.iter().any(|detail| {
-            detail.contains("owner-bound INPUT Allow scope for Ipv4")
-        }));
+        assert!(
+            plan.unknowns
+                .iter()
+                .any(|detail| { detail.contains("owner-bound INPUT Allow scope for Ipv4") })
+        );
     }
 
     #[test]
