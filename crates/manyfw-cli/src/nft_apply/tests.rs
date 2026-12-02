@@ -1,0 +1,1952 @@
+
+use super::*;
+
+fn saved_table(expr: Vec<serde_json::Value>) -> String {
+    serde_json::json!({"nftables":[
+            {"metainfo":{"version":"1.0.9"}},
+            {"table":{"family":"inet","name":TABLE,"comment":TABLE_MARKER}},
+            {"chain":{"family":"inet","table":TABLE,"name":"input","type":"filter","hook":"input","prio":CHAIN_PRIORITY,"policy":"accept"}},
+            {"rule":{"family":"inet","table":TABLE,"chain":"input","comment":format!("manyfw-rule-v1-{}", "a".repeat(64)),"expr":expr}}
+        ]})
+        .to_string()
+}
+
+#[test]
+fn crafted_forward_allow_is_rejected_by_apply_preflight_guard() {
+    let (plan, _, _) = interrupted_fixture();
+    let mut operation = plan
+        .operations
+        .iter()
+        .find_map(|entry| {
+            entry
+                .planned_operation
+                .clone()
+                .filter(|operation| matches!(operation, PlanOperation::EnsureRule { .. }))
+        })
+        .unwrap();
+    let PlanOperation::EnsureRule { path, action, .. } = &mut operation else {
+        panic!("fixture contains an explicit rule operation");
+    };
+    *path = manyfw_core::backend::PacketPath::Forward;
+    *action = Action::Allow;
+
+    let error = reject_forward_allow(&operation).unwrap_err();
+    assert!(error.to_string().contains("FORWARD allows are unsupported"));
+}
+
+#[test]
+fn crafted_forward_default_drop_is_rejected_by_apply_preflight_guard() {
+    let operation = PlanOperation::SetManagedDefault {
+        action: Action::Deny,
+        path: manyfw_core::backend::PacketPath::Forward,
+        family: AddressFamily::Ipv4,
+        managed_resource: Some("forward".into()),
+    };
+    let error = reject_forward_allow(&operation).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("FORWARD base-chain policies are unsupported")
+    );
+}
+
+#[test]
+fn forward_json_is_drop_only_post_dnat_and_preserves_established_flows() {
+    use manyfw_core::docker::{ContainerAddress, FieldProvenance, PublicationMechanism};
+    let (mut plan, _, _) = interrupted_fixture();
+    let rule = plan
+        .operations
+        .iter_mut()
+        .find_map(|operation| {
+            operation
+                .planned_operation
+                .as_mut()
+                .filter(|operation| matches!(operation, PlanOperation::EnsureRule { .. }))
+        })
+        .unwrap();
+    let PlanOperation::EnsureRule {
+        destination,
+        path,
+        action,
+        requires_dnat_original_destination,
+        requires_conntrack,
+        publication,
+        host_address,
+        host_port,
+        container_port,
+        container_targets,
+        ..
+    } = rule
+    else {
+        unreachable!()
+    };
+    *destination = Selector::Docker("web".into());
+    *path = manyfw_core::backend::PacketPath::Forward;
+    *action = Action::Deny;
+    *requires_dnat_original_destination = false;
+    *requires_conntrack = true;
+    *publication = Some(PublicationMechanism::Nat);
+    **host_address = Some("192.0.2.10".parse().unwrap());
+    *host_port = Some(18080);
+    *container_port = Some(8080);
+    **container_targets = vec![ContainerAddress {
+        network: "bridge".into(),
+        address: "172.18.0.20".parse().unwrap(),
+        provenance: FieldProvenance::DockerInspection,
+    }];
+
+    let document = build_apply_document(&plan, false).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&document).unwrap();
+    let objects = value["nftables"].as_array().unwrap();
+    let forward_chain = objects
+        .iter()
+        .filter_map(|object| object.get("add").and_then(|add| add.get("chain")))
+        .find(|chain| chain["hook"] == "forward")
+        .unwrap();
+    assert_eq!(forward_chain["name"], "forward");
+    assert_eq!(forward_chain["prio"], FORWARD_CHAIN_PRIORITY);
+    assert_eq!(forward_chain["policy"], "accept");
+
+    let forward_rules = objects
+        .iter()
+        .filter_map(|object| object.get("add").and_then(|add| add.get("rule")))
+        .filter(|rule| rule["chain"] == "forward")
+        .collect::<Vec<_>>();
+    assert_eq!(forward_rules.len(), 2);
+    assert_eq!(
+        forward_rules[0]["comment"],
+        "manyfw-forward-exception-v1-established-related"
+    );
+    assert_eq!(
+        forward_rules[0]["expr"][1],
+        serde_json::json!({"accept":null})
+    );
+    let drop = forward_rules[1];
+    assert_eq!(
+        drop["expr"].as_array().unwrap().last().unwrap(),
+        &serde_json::json!({"drop":null})
+    );
+    assert!(drop["expr"].as_array().unwrap().iter().any(|expression| {
+        expression["match"]["left"]["payload"]["field"] == "daddr"
+            && expression["match"]["right"] == "172.18.0.20"
+    }));
+    assert!(drop["expr"].as_array().unwrap().iter().any(|expression| {
+        expression["match"]["left"]["payload"]["field"] == "dport"
+            && expression["match"]["right"] == 8080
+    }));
+    assert!(drop["expr"].as_array().unwrap().iter().any(|expression| {
+        expression["match"]["left"]["ct"]["dir"] == "original"
+            && expression["match"]["left"]["ct"]["key"] == "ip daddr"
+            && expression["match"]["right"] == "192.0.2.10"
+    }));
+    assert!(drop["expr"].as_array().unwrap().iter().any(|expression| {
+        expression["match"]["left"]["ct"]["dir"] == "original"
+            && expression["match"]["left"]["ct"]["key"] == "proto-dst"
+            && expression["match"]["right"] == 18080
+    }));
+    assert!(drop["expr"].as_array().unwrap().iter().any(|expression| {
+        expression["match"]["left"]["ct"]["key"] == "status"
+            && expression["match"]["op"] == "in"
+            && expression["match"]["right"] == "dnat"
+    }));
+    assert_eq!(
+        expected_owned_comments(&plan).len(),
+        2,
+        "forward rule and established exception are verified"
+    );
+    let mut listed_objects = vec![serde_json::json!({"table":{
+        "family":"inet",
+        "name":TABLE,
+        "comment":TABLE_MARKER
+    }})];
+    for command in objects {
+        if let Some(add) = command.get("add") {
+            for kind in ["chain", "rule"] {
+                if let Some(object) = add.get(kind) {
+                    listed_objects.push(serde_json::json!({kind:object}));
+                }
+            }
+        }
+    }
+    listed_objects
+        .iter_mut()
+        .find(|object| {
+            object["rule"]["comment"] == "manyfw-forward-exception-v1-established-related"
+        })
+        .unwrap()["rule"]["expr"][0]["match"]["op"] = serde_json::json!("==");
+    let listed = serde_json::json!({"nftables":listed_objects});
+    verify_owned_table_json(&listed).unwrap();
+    NftBackend::verify_interrupted_plan(&plan, &listed).unwrap();
+    validate_reboot_checkpoint_json(&listed.to_string()).unwrap();
+}
+
+#[test]
+fn forward_ipv6_udp_rule_renders_original_destination_and_transport_port() {
+    use manyfw_core::docker::{ContainerAddress, FieldProvenance, PublicationMechanism};
+    let (mut plan, _, _) = interrupted_fixture();
+    let operation = plan
+        .operations
+        .iter_mut()
+        .find_map(|operation| {
+            operation
+                .planned_operation
+                .as_mut()
+                .filter(|operation| matches!(operation, PlanOperation::EnsureRule { .. }))
+        })
+        .unwrap();
+    let PlanOperation::EnsureRule {
+        destination,
+        source_subnets,
+        path,
+        family,
+        action,
+        protocol,
+        requires_conntrack,
+        publication,
+        host_address,
+        host_port,
+        container_port,
+        container_targets,
+        ..
+    } = operation
+    else {
+        unreachable!()
+    };
+    *destination = Selector::Docker("web".into());
+    *source_subnets = vec!["2001:db8:51::1/128".parse().unwrap()];
+    *path = manyfw_core::backend::PacketPath::Forward;
+    *family = manyfw_core::backend::AddressFamily::Ipv6;
+    *action = Action::Deny;
+    *protocol = manyfw_core::Protocol::Udp;
+    *requires_conntrack = true;
+    *publication = Some(PublicationMechanism::Nat);
+    **host_address = Some("2001:db8::80".parse().unwrap());
+    *host_port = Some(18080);
+    *container_port = Some(8080);
+    **container_targets = vec![ContainerAddress {
+        network: "bridge".into(),
+        address: "2001:db8:1::20".parse().unwrap(),
+        provenance: FieldProvenance::DockerInspection,
+    }];
+
+    let document = build_apply_document(&plan, false).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&document).unwrap();
+    let forward_rule = value["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|object| object.get("add").and_then(|add| add.get("rule")))
+        .find(|rule| {
+            rule["chain"] == "forward"
+                && rule["comment"] != "manyfw-forward-exception-v1-established-related"
+        })
+        .unwrap();
+    let expressions = forward_rule["expr"].as_array().unwrap();
+    assert!(expressions.iter().any(|expression| {
+        expression["match"]["left"]["ct"]["dir"] == "original"
+            && expression["match"]["left"]["ct"]["key"] == "ip6 daddr"
+            && expression["match"]["right"] == "2001:db8::80"
+    }));
+    assert!(expressions.iter().any(|expression| {
+        expression["match"]["left"]["payload"]["protocol"] == "udp"
+            && expression["match"]["left"]["payload"]["field"] == "dport"
+            && expression["match"]["right"] == 8080
+    }));
+}
+
+#[test]
+fn forward_wildcard_host_binding_omits_original_destination_match() {
+    let (mut plan, _, _) = interrupted_fixture();
+    let operation = plan
+        .operations
+        .iter_mut()
+        .find_map(|operation| {
+            operation
+                .planned_operation
+                .as_mut()
+                .filter(|operation| matches!(operation, PlanOperation::EnsureRule { .. }))
+        })
+        .unwrap();
+    let PlanOperation::EnsureRule {
+        destination,
+        path,
+        action,
+        requires_conntrack,
+        publication,
+        host_address,
+        host_port,
+        container_port,
+        container_targets,
+        ..
+    } = operation
+    else {
+        unreachable!()
+    };
+    *destination = Selector::Docker("web".into());
+    *path = manyfw_core::backend::PacketPath::Forward;
+    *action = Action::Deny;
+    *requires_conntrack = true;
+    *publication = Some(manyfw_core::docker::PublicationMechanism::Nat);
+    **host_address = None;
+    *host_port = Some(18080);
+    *container_port = Some(8080);
+    **container_targets = vec![manyfw_core::docker::ContainerAddress {
+        network: "bridge".into(),
+        address: "172.18.0.20".parse().unwrap(),
+        provenance: manyfw_core::docker::FieldProvenance::DockerInspection,
+    }];
+
+    let document = build_apply_document(&plan, false).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&document).unwrap();
+    let forward_rule = value["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|object| object.get("add").and_then(|add| add.get("rule")))
+        .find(|rule| {
+            rule["chain"] == "forward"
+                && rule["comment"] != "manyfw-forward-exception-v1-established-related"
+        })
+        .unwrap();
+    let expressions = forward_rule["expr"].as_array().unwrap();
+    assert!(!expressions.iter().any(|expression| {
+        expression["match"]["left"]["ct"]["dir"] == "original"
+            && (expression["match"]["left"]["ct"]["key"] == "ip daddr"
+                || expression["match"]["left"]["ct"]["key"] == "ip6 daddr")
+    }));
+    assert!(expressions.iter().any(|expression| {
+        expression["match"]["left"]["ct"]["key"] == "proto-dst"
+            && expression["match"]["right"] == 18080
+    }));
+}
+
+#[test]
+fn forward_preflight_refuses_container_address_change_after_planning() {
+    use manyfw_core::docker::{
+        CollectionInterval, CollectionOutcome, Completeness, ContainerAddress, ContainerInstance,
+        ContainerObservation, DockerDiscoveryResult, DockerFirewallMode, FieldProvenance,
+        HostBinding, IpFamily, LifecycleState, LogicalIdentity, NetworkMode,
+        ObservedPublishedEndpoint, OperationalStatus, Provenance, PublicationMechanism,
+        TransportProtocol,
+    };
+    let (mut plan, _, _) = interrupted_fixture();
+    let operation = plan
+        .operations
+        .iter_mut()
+        .filter_map(|operation| operation.planned_operation.as_mut())
+        .find(|operation| matches!(operation, PlanOperation::EnsureRule { .. }))
+        .unwrap();
+    let PlanOperation::EnsureRule {
+        destination,
+        path,
+        action,
+        publication,
+        host_address,
+        host_port,
+        container_port,
+        container_targets,
+        ..
+    } = operation
+    else {
+        panic!("fixture contains an explicit rule operation");
+    };
+    *destination = Selector::Docker("web".into());
+    *path = manyfw_core::backend::PacketPath::Forward;
+    *action = Action::Deny;
+    *publication = Some(PublicationMechanism::Nat);
+    **host_address = Some("192.0.2.10".parse().unwrap());
+    *host_port = Some(18080);
+    *container_port = Some(8080);
+    **container_targets = vec![ContainerAddress {
+        network: "bridge".into(),
+        address: "172.18.0.20".parse().unwrap(),
+        provenance: FieldProvenance::DockerInspection,
+    }];
+    let instance_id = "container-instance-1";
+    let make_observation =
+        |address: &str, host_address: Option<std::net::IpAddr>| DockerDiscoveryResult {
+            collected_at: CollectionInterval {
+                started_at: 1,
+                finished_at: 2,
+            },
+            outcome: CollectionOutcome::Complete,
+            completeness: Completeness::Complete,
+            firewall_mode: DockerFirewallMode::Iptables,
+            containers: vec![ContainerObservation {
+                logical_identity: Some(LogicalIdentity {
+                    value: "docker:web".into(),
+                    source: manyfw_core::docker::IdentitySource::ManyfwLabel,
+                }),
+                instance: ContainerInstance {
+                    id: instance_id.into(),
+                    replica_key: instance_id.into(),
+                },
+                lifecycle: LifecycleState::Running,
+                operational_status: OperationalStatus::Running,
+                network_mode: NetworkMode::Bridge,
+                configured_publications: vec![],
+                observed_endpoints: vec![ObservedPublishedEndpoint {
+                    instance_id: instance_id.into(),
+                    host: HostBinding {
+                        address: host_address,
+                        port: 18080,
+                    },
+                    container_port: 8080,
+                    container_addresses: vec![ContainerAddress {
+                        network: "bridge".into(),
+                        address: address.parse().unwrap(),
+                        provenance: FieldProvenance::DockerInspection,
+                    }],
+                    protocol: TransportProtocol::Tcp,
+                    family: IpFamily::Ipv4,
+                    network_mode: NetworkMode::Custom("issue51-test-bridge".into()),
+                    mechanism: PublicationMechanism::Unknown(
+                        "Engine binding does not identify the packet path".into(),
+                    ),
+                    provenance: FieldProvenance::DockerInspection,
+                }],
+            }],
+            diagnostics: vec![],
+            provenance: Provenance {
+                source: "test".into(),
+                operation: "inspect".into(),
+            },
+            limitations: vec![],
+        };
+    let explicit_host = Some("192.0.2.10".parse().unwrap());
+    validate_forward_docker_targets_with(
+        &plan,
+        &make_observation("172.18.0.20", explicit_host),
+        |_| Ok(true),
+    )
+    .unwrap();
+    let error = validate_forward_docker_targets_with(
+        &plan,
+        &make_observation("172.18.0.21", explicit_host),
+        |_| Ok(true),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("target addresses changed"));
+    let mut mutation_started = false;
+    let error = run_after_forward_revalidation(
+        &plan,
+        || {
+            validate_forward_docker_targets_with(
+                &plan,
+                &make_observation("172.18.0.21", explicit_host),
+                |_| Ok(true),
+            )
+        },
+        || {
+            mutation_started = true;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("target addresses changed"));
+    assert!(
+        !mutation_started,
+        "stale target must not reach nft mutation"
+    );
+
+    let PlanOperation::EnsureRule { host_address, .. } = plan
+        .operations
+        .iter_mut()
+        .filter_map(|operation| operation.planned_operation.as_mut())
+        .find(|operation| matches!(operation, PlanOperation::EnsureRule { .. }))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    **host_address = None;
+    validate_forward_docker_targets_with(&plan, &make_observation("172.18.0.20", None), |_| {
+        Ok(true)
+    })
+    .unwrap();
+    let error = validate_forward_docker_targets_with(
+        &plan,
+        &make_observation("172.18.0.20", explicit_host),
+        |_| Ok(true),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("target addresses changed"));
+}
+
+#[test]
+fn live_preflight_conflicts_with_normalized_legacy_rules() {
+    let (plan, _, _) = interrupted_fixture();
+    let mut operations = plan
+        .operations
+        .iter()
+        .filter_map(|entry| entry.planned_operation.clone())
+        .collect::<Vec<_>>();
+    let operation = operations
+        .iter_mut()
+        .find(|operation| matches!(operation, PlanOperation::EnsureRule { .. }))
+        .unwrap();
+    let PlanOperation::EnsureRule { action, .. } = operation else {
+        unreachable!()
+    };
+    *action = Action::Allow;
+
+    let legacy = manyfw_linux::LegacyFirewallObservation {
+        rules: vec![manyfw_core::backend::ObservedFirewallRule {
+            family: AddressFamily::Ipv4,
+            table: "iptables-legacy/filter".into(),
+            chain: "INPUT".into(),
+            hook: manyfw_core::backend::Hook::Input,
+            priority: None,
+            handle: None,
+            owner: manyfw_core::backend::Ownership::Unknown,
+            verdict: manyfw_core::backend::ObservedRuleVerdict::Drop,
+            source_subnets: vec!["127.0.0.1/32".parse().unwrap()],
+            destination_subnets: Vec::new(),
+            protocol: Some(Protocol::Tcp),
+            destination_ports: vec![manyfw_core::PortRange {
+                start: 12345,
+                end: 12345,
+            }],
+            input_interfaces: Vec::new(),
+            address_family: Some(AddressFamily::Ipv4),
+            analyzable: true,
+        }],
+        limitations: Vec::new(),
+    };
+    let error = validate_foreign_rules(&serde_json::json!({"nftables":[]}), &operations, &legacy)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("allow rule deny-loopback conflicts")
+    );
+    assert!(error.to_string().contains("iptables-legacy/filter"));
+    assert!(error.to_string().contains("resolve the foreign rule"));
+}
+
+#[test]
+fn foreign_rule_drift_ignores_handles_and_order_but_not_new_rules() {
+    let rule = |handle, port| manyfw_core::backend::ObservedFirewallRule {
+        family: AddressFamily::Ipv4,
+        table: "filter".into(),
+        chain: "INPUT".into(),
+        hook: manyfw_core::backend::Hook::Input,
+        priority: Some(0),
+        handle: Some(handle),
+        owner: manyfw_core::backend::Ownership::Unknown,
+        verdict: manyfw_core::backend::ObservedRuleVerdict::Drop,
+        source_subnets: vec!["198.51.100.0/24".parse().unwrap()],
+        destination_subnets: Vec::new(),
+        protocol: Some(Protocol::Tcp),
+        destination_ports: vec![manyfw_core::PortRange {
+            start: port,
+            end: port,
+        }],
+        input_interfaces: Vec::new(),
+        address_family: Some(AddressFamily::Ipv4),
+        analyzable: true,
+    };
+    let planned = vec![rule(1, 22), rule(2, 80)];
+    assert!(!foreign_rules_drift(&planned, &[rule(9, 80), rule(8, 22)]));
+    assert!(foreign_rules_drift(&planned, &[rule(1, 22)]));
+    assert!(foreign_rules_drift(
+        &planned,
+        &[rule(1, 22), rule(2, 80), rule(3, 443)]
+    ));
+}
+
+#[test]
+fn forward_apply_is_refused_unless_explicitly_enabled() {
+    let (mut plan, _, _) = interrupted_fixture();
+    assert!(refuse_disabled_forward(&plan, false).is_ok());
+    plan.operations.push(manyfw_core::transaction::Operation {
+        resource: "owned".into(),
+        description: "forward drop".into(),
+        planned_operation: Some(PlanOperation::SetManagedDefault {
+            action: Action::Deny,
+            path: manyfw_core::backend::PacketPath::Forward,
+            family: AddressFamily::Ipv4,
+            managed_resource: Some("owned".into()),
+        }),
+    });
+    let error = refuse_disabled_forward(&plan, false).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("FORWARD enforcement is disabled")
+    );
+    assert!(refuse_disabled_forward(&plan, true).is_ok());
+}
+
+#[test]
+fn recovery_structure_check_ignores_foreign_conflicts_that_block_apply() {
+    // After a reboot a foreign manager may reload a conflicting drop or
+    // legacy state may be unreadable. That must refuse new Apply, but not
+    // the structural check recovery uses to restore the checkpoint.
+    let (plan, _, state) = interrupted_fixture();
+    let operations = validate_plan_structure_against(&plan, &state, true)
+        .expect("recovery structure check must not depend on foreign conflicts");
+    let legacy = manyfw_linux::LegacyFirewallObservation {
+        rules: Vec::new(),
+        limitations: vec!["active legacy IPv4 rules could not be read".into()],
+    };
+    assert!(validate_foreign_rules(&state, &operations, &legacy).is_err());
+}
+
+#[test]
+fn recovery_structure_check_still_rejects_unowned_input_hook() {
+    let (plan, _, state) = interrupted_fixture();
+    assert!(validate_plan_structure_against(&plan, &state, false).is_err());
+}
+
+#[test]
+fn unknown_legacy_state_blocks_live_preflight() {
+    let (plan, _, _) = interrupted_fixture();
+    let operations = plan
+        .operations
+        .iter()
+        .filter_map(|entry| entry.planned_operation.clone())
+        .collect::<Vec<_>>();
+    let legacy = manyfw_linux::LegacyFirewallObservation {
+        rules: Vec::new(),
+        limitations: vec!["active legacy IPv4 rules could not be read".into()],
+    };
+    let error = validate_foreign_rules(&serde_json::json!({"nftables":[]}), &operations, &legacy)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("legacy firewall state is unknown")
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("active legacy IPv4 rules could not be read")
+    );
+}
+
+#[test]
+fn change_document_is_versioned_json_with_exclusive_table_creation() {
+    let (plan, _, _) = interrupted_fixture();
+    let document = build_apply_document(&plan, false).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&document).unwrap();
+    assert_eq!(value["nftables"][0]["create"]["table"]["family"], "inet");
+    assert_eq!(value["nftables"][0]["create"]["table"]["name"], TABLE);
+    assert_eq!(
+        value["nftables"][0]["create"]["table"]["comment"],
+        TABLE_MARKER
+    );
+    assert_eq!(value["nftables"][1]["add"]["chain"]["name"], "input");
+    let rule = value["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|command| command["add"].get("rule"))
+        .unwrap();
+    assert_eq!(
+        rule["comment"]
+            .as_str()
+            .unwrap()
+            .split('-')
+            .take(3)
+            .collect::<Vec<_>>(),
+        ["manyfw", "rule", "v1"]
+    );
+    assert_eq!(rule["expr"][0]["match"]["right"], "127.0.0.1");
+    assert_eq!(rule["expr"][1]["match"]["right"], 12345);
+    assert_eq!(rule["expr"][2]["drop"], serde_json::Value::Null);
+    assert!(!document.contains("add table inet"));
+}
+
+#[test]
+fn change_document_replaces_only_a_verified_owned_table() {
+    let (plan, _, _) = interrupted_fixture();
+    let document = build_apply_document(&plan, true).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&document).unwrap();
+    assert_eq!(value["nftables"][0]["delete"]["table"]["name"], TABLE);
+    assert_eq!(value["nftables"][1]["create"]["table"]["name"], TABLE);
+}
+
+#[test]
+fn managed_default_deny_exceptions_precede_family_drops_and_are_verified() {
+    let (mut plan, _, _) = interrupted_fixture();
+    let default = plan
+        .operations
+        .iter_mut()
+        .find_map(|operation| operation.planned_operation.as_mut())
+        .unwrap();
+    let PlanOperation::SetManagedDefault { action, .. } = default else {
+        panic!("fixture starts with managed default");
+    };
+    *action = Action::Deny;
+    plan.operations.push(manyfw_core::transaction::Operation {
+        resource: "owned".into(),
+        description: "IPv6 default".into(),
+        planned_operation: Some(PlanOperation::SetManagedDefault {
+            action: Action::Deny,
+            path: manyfw_core::backend::PacketPath::Input,
+            family: AddressFamily::Ipv6,
+            managed_resource: Some("owned".into()),
+        }),
+    });
+
+    let value: serde_json::Value =
+        serde_json::from_str(&build_apply_document(&plan, false).unwrap()).unwrap();
+    let rules = value["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|command| command["add"].get("rule"))
+        .collect::<Vec<_>>();
+    assert_eq!(rules.len(), 6);
+    assert!(
+        rules[0]["comment"]
+            .as_str()
+            .unwrap()
+            .starts_with("manyfw-rule-v1-")
+    );
+    assert_eq!(
+        rules[1]["comment"],
+        "manyfw-exception-v1-established-related"
+    );
+    assert_eq!(rules[1]["expr"][0]["match"]["left"]["ct"]["key"], "state");
+    assert_eq!(
+        rules[1]["expr"][0]["match"]["right"]["set"][0],
+        "established"
+    );
+    assert_eq!(rules[1]["expr"][0]["match"]["right"]["set"][1], "related");
+    assert_eq!(rules[1]["expr"][1]["accept"], serde_json::Value::Null);
+    assert_eq!(rules[2]["comment"], "manyfw-exception-v1-loopback");
+    assert_eq!(rules[2]["expr"][0]["match"]["right"], "lo");
+    assert_eq!(rules[2]["expr"][1]["accept"], serde_json::Value::Null);
+    assert_eq!(rules[3]["comment"], "manyfw-exception-v1-icmpv6-control");
+    assert_eq!(
+        rules[3]["expr"][1]["match"]["right"]["set"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert!(rules[3]["expr"][2]["accept"].is_null());
+    assert!(
+        rules[4]["comment"]
+            .as_str()
+            .unwrap()
+            .starts_with("manyfw-default-v1-")
+    );
+    assert!(
+        rules[5]["comment"]
+            .as_str()
+            .unwrap()
+            .starts_with("manyfw-default-v1-")
+    );
+
+    let expected = expected_owned_comments(&plan);
+    assert!(expected.contains("manyfw-exception-v1-established-related"));
+    assert!(expected.contains("manyfw-exception-v1-loopback"));
+    assert!(expected.contains("manyfw-exception-v1-icmpv6-control"));
+    assert_eq!(expected.len(), 6);
+    let mut listed_state = serde_json::json!({"nftables":[
+        {"table":{"family":"inet","name":TABLE,"comment":TABLE_MARKER}},
+        {"chain":{"family":"inet","table":TABLE,"name":"input","type":"filter","hook":"input","prio":CHAIN_PRIORITY,"policy":"accept"}}
+    ]});
+    listed_state["nftables"].as_array_mut().unwrap().extend(
+        rules
+            .iter()
+            .map(|rule| serde_json::json!({"rule":(*rule).clone()})),
+    );
+    let observed_established = serde_json::json!([
+        {"match":{
+            "op":"==",
+            "left":{"ct":{"key":"state"}},
+            "right":{"set":["established","related"]}
+        }},
+        {"accept":null}
+    ]);
+    assert!(verified_established_related_expression(
+        &observed_established
+    ));
+    let mut weakened_established = observed_established.clone();
+    weakened_established[0]["match"]["right"]["set"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert!(!verified_established_related_expression(
+        &weakened_established
+    ));
+    listed_state["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["rule"]["comment"] == "manyfw-exception-v1-established-related")
+        .unwrap()["rule"]["expr"] = observed_established;
+    let observed_icmpv6 = serde_json::json!([
+        {"match":{
+            "op":"==",
+            "left":{"payload":{"protocol":"icmpv6","field":"type"}},
+            "right":{"set":[
+                "nd-router-solicit",
+                "nd-router-advert",
+                "nd-neighbor-solicit",
+                "nd-neighbor-advert"
+            ]}
+        }},
+        {"accept":null}
+    ]);
+    assert!(verified_icmpv6_control_expression(&observed_icmpv6));
+    listed_state["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["rule"]["comment"] == "manyfw-exception-v1-icmpv6-control")
+        .unwrap()["rule"]["expr"] = observed_icmpv6.clone();
+    NftBackend::verify_interrupted_plan(&plan, &listed_state).unwrap();
+    let mut weakened = observed_icmpv6;
+    weakened[0]["match"]["right"]["set"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert!(!verified_icmpv6_control_expression(&weakened));
+    let mut altered = listed_state;
+    altered["nftables"][4]["rule"]["expr"][1] = serde_json::json!({"drop":null});
+    assert_eq!(
+        NftBackend::verify_interrupted_plan(&plan, &altered),
+        Err(TransactionError::OwnershipChanged)
+    );
+}
+
+#[test]
+fn checkpoint_integrity_binds_the_exact_change_artifact() {
+    let (plan, _, _) = interrupted_fixture();
+    let artifact = ChangeArtifact {
+        format: "nftables-json".into(),
+        version: 1,
+        document: build_apply_document(&plan, false).unwrap(),
+    };
+    let binding = format!("change-artifact-v1:{}", fingerprint(&artifact.document));
+    let checkpoint = Checkpoint::new(
+        BTreeMap::new(),
+        BTreeSet::from([binding]),
+        plan.ownership_fingerprint.clone(),
+    );
+    verify_change_artifact_binding(&checkpoint, &plan, &artifact).unwrap();
+
+    let mut substituted = artifact.clone();
+    substituted.document.push(' ');
+    assert_eq!(
+        verify_change_artifact_binding(&checkpoint, &plan, &substituted),
+        Err(TransactionError::CorruptCheckpoint)
+    );
+    let mut tampered = checkpoint;
+    tampered
+        .foreign_resources
+        .insert("change-artifact-v1:substituted".into());
+    assert_eq!(
+        verify_change_artifact_binding(&tampered, &plan, &artifact),
+        Err(TransactionError::CorruptCheckpoint)
+    );
+}
+
+#[test]
+fn recovery_storage_directory_rejects_symlinks_and_enforces_root_private_mode() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("manyfw-storage-dir-{}-{nonce}", std::process::id()));
+    let expected_uid = unsafe { libc::geteuid() };
+    NftBackend::prepare_recovery_storage_at(&root, expected_uid).unwrap();
+    for path in [&root, &root.join("arm"), &root.join("transactions")] {
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(std::fs::metadata(path).unwrap().uid(), expected_uid);
+    }
+
+    std::fs::remove_dir_all(root.join("arm")).unwrap();
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    symlink(&outside, root.join("arm")).unwrap();
+    assert!(NftBackend::prepare_recovery_storage_at(&root, expected_uid).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recovery_supervisor_selection_accepts_systemd_or_openrc_and_fails_closed() {
+    assert_eq!(
+        select_recovery_supervisor(true, false),
+        Some(RecoverySupervisor::Systemd)
+    );
+    assert_eq!(
+        select_recovery_supervisor(false, true),
+        Some(RecoverySupervisor::OpenRc)
+    );
+    assert_eq!(select_recovery_supervisor(false, false), None);
+    // On hybrid or containerized systems, prefer the actively mounted
+    // systemd runtime; readiness still independently checks enabled+active.
+    assert_eq!(
+        select_recovery_supervisor(true, true),
+        Some(RecoverySupervisor::Systemd)
+    );
+}
+
+#[test]
+fn reboot_restore_creates_checkpoint_marker_in_the_exclusive_declaration() {
+    let saved = saved_table(vec![
+        serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"127.0.0.1"}}),
+        serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":65434}}),
+        serde_json::json!({"drop":null}),
+    ]);
+    let restore: serde_json::Value =
+        serde_json::from_str(&reboot_restore_script(&saved).unwrap()).unwrap();
+    assert_eq!(
+        restore["nftables"][0]["create"]["table"]["comment"],
+        TABLE_MARKER
+    );
+    assert_eq!(restore["nftables"][1]["add"]["chain"]["name"], "input");
+    assert_eq!(
+        restore["nftables"][2]["add"]["rule"]["expr"][2]["drop"],
+        serde_json::Value::Null
+    );
+    let mut invalid: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    invalid["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"flush":{"ruleset":null}}));
+    assert!(reboot_restore_script(&invalid.to_string()).is_err());
+}
+
+#[test]
+fn reboot_restore_explicitly_creates_chain_even_for_ruleless_checkpoint() {
+    let saved = serde_json::json!({"nftables":[
+            {"table":{"family":"inet","name":TABLE,"comment":TABLE_MARKER}},
+            {"chain":{"family":"inet","table":TABLE,"name":"input","type":"filter","hook":"input","prio":CHAIN_PRIORITY,"policy":"accept"}}
+        ]}).to_string();
+    let restore: serde_json::Value =
+        serde_json::from_str(&reboot_restore_script(&saved).unwrap()).unwrap();
+    assert_eq!(restore["nftables"].as_array().unwrap().len(), 2);
+    assert!(restore["nftables"][0].get("create").is_some());
+    assert!(restore["nftables"][1].get("add").is_some());
+}
+
+#[test]
+fn reboot_checkpoint_accepts_only_exact_default_deny_exception_rules() {
+    let mut saved: serde_json::Value = serde_json::from_str(&saved_table(
+        default_deny_exception_rules(true)[0]
+            .1
+            .as_array()
+            .unwrap()
+            .clone(),
+    ))
+    .unwrap();
+    saved["nftables"][3]["rule"]["comment"] = "manyfw-exception-v1-established-related".into();
+    assert!(validate_reboot_checkpoint_json(&saved.to_string()).is_ok());
+
+    saved["nftables"][3]["rule"]["expr"] = serde_json::json!([
+        {"match":{
+            "op":"==",
+            "left":{"ct":{"key":"state"}},
+            "right":{"set":["established","related"]}
+        }},
+        {"accept":null}
+    ]);
+    assert!(validate_reboot_checkpoint_json(&saved.to_string()).is_ok());
+    saved["nftables"][3]["rule"]["expr"][0]["match"]["right"]["set"][0] = "invalid".into();
+    assert_eq!(
+        validate_reboot_checkpoint_json(&saved.to_string()),
+        Err(TransactionError::CorruptCheckpoint)
+    );
+    saved["nftables"][3]["rule"]["comment"] = "manyfw-exception-v1-unknown".into();
+    assert_eq!(
+        validate_reboot_checkpoint_json(&saved.to_string()),
+        Err(TransactionError::CorruptCheckpoint)
+    );
+}
+
+#[test]
+fn reboot_checkpoint_accepts_nft_normalized_icmpv6_exception_and_rejects_broadening() {
+    let expression = vec![
+        serde_json::json!({"match":{
+            "op":"==",
+            "left":{"payload":{"protocol":"icmpv6","field":"type"}},
+            "right":{"set":[
+                "nd-router-solicit",
+                "nd-router-advert",
+                "nd-neighbor-solicit",
+                "nd-neighbor-advert"
+            ]}
+        }}),
+        serde_json::json!({"accept":null}),
+    ];
+    let mut saved: serde_json::Value = serde_json::from_str(&saved_table(expression)).unwrap();
+    saved["nftables"][3]["rule"]["comment"] = "manyfw-exception-v1-icmpv6-control".into();
+    assert!(validate_reboot_checkpoint_json(&saved.to_string()).is_ok());
+    saved["nftables"][3]["rule"]["expr"][0]["match"]["right"]["set"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert_eq!(
+        validate_reboot_checkpoint_json(&saved.to_string()),
+        Err(TransactionError::CorruptCheckpoint)
+    );
+}
+
+#[test]
+fn reboot_checkpoint_rejects_default_drop_before_exceptions() {
+    let expression = vec![
+        serde_json::json!({"match":{
+            "op":"==",
+            "left":{"meta":{"key":"iifname"}},
+            "right":"lo"
+        }}),
+        serde_json::json!({"accept":null}),
+    ];
+    let mut saved: serde_json::Value = serde_json::from_str(&saved_table(expression)).unwrap();
+    saved["nftables"][3]["rule"]["comment"] = "manyfw-exception-v1-loopback".into();
+    let default = serde_json::json!({"rule":{
+        "family":"inet",
+        "table":TABLE,
+        "chain":"input",
+        "comment":format!("manyfw-default-v1-{}", "a".repeat(64)),
+        "expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv4"}},
+            {"drop":null}
+        ]
+    }});
+    saved["nftables"].as_array_mut().unwrap().insert(3, default);
+    assert_eq!(
+        validate_reboot_checkpoint_json(&saved.to_string()),
+        Err(TransactionError::CorruptCheckpoint)
+    );
+}
+
+#[test]
+fn reboot_checkpoint_json_is_strictly_scoped() {
+    let valid_expr = vec![
+        serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"127.0.0.1"}}),
+        serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":12345}}),
+        serde_json::json!({"drop":null}),
+    ];
+    let saved = saved_table(valid_expr);
+    assert!(validate_reboot_checkpoint_json(&saved).is_ok());
+    let mut subnet_set: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    subnet_set["nftables"][3]["rule"]["expr"][0]["match"]["right"] =
+        serde_json::json!({"set":["127.0.0.1",{"prefix":{"addr":"192.0.2.0","len":24}}]});
+    assert!(validate_reboot_checkpoint_json(&subnet_set.to_string()).is_ok());
+    let mutations: [fn(&mut serde_json::Value); 6] = [
+        |value: &mut serde_json::Value| value["nftables"][1]["table"]["name"] = "foreign".into(),
+        |value: &mut serde_json::Value| value["nftables"][2]["chain"]["policy"] = "drop".into(),
+        |value: &mut serde_json::Value| {
+            value["nftables"][3]["rule"]["expr"][0] =
+                serde_json::json!({"jump":{"target":"foreign"}})
+        },
+        |value: &mut serde_json::Value| {
+            value["nftables"][3]["rule"]["expr"][2] = serde_json::json!({"flush":{"ruleset":null}})
+        },
+        |value: &mut serde_json::Value| {
+            value["nftables"][3]["rule"]["expr"][0]["match"]["left"]["payload"]["protocol"] =
+                "ip6".into()
+        },
+        |value: &mut serde_json::Value| {
+            value["nftables"][3]["rule"]["expr"][0]["match"]["left"]["payload"]["field"] =
+                "dport".into()
+        },
+    ];
+    for mutate in mutations {
+        let mut bad: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        mutate(&mut bad);
+        assert!(validate_reboot_checkpoint_json(&bad.to_string()).is_err());
+    }
+}
+
+#[test]
+fn reboot_authorization_requires_intact_bound_record_and_changed_boot() {
+    use manyfw_core::transaction::{ConfirmationDeadline, TransactionState};
+    let saved = serde_json::json!({"nftables":[
+            {"table":{"family":"inet","name":TABLE,"comment":TABLE_MARKER}},
+            {"chain":{"family":"inet","table":TABLE,"name":"input","type":"filter","hook":"input","prio":CHAIN_PRIORITY,"policy":"accept"}}
+        ]}).to_string();
+    let checkpoint = Checkpoint::new(
+        BTreeMap::from([("inet manyfw".into(), saved.clone())]),
+        BTreeSet::new(),
+        "before".into(),
+    );
+    let record = TransactionRecord {
+        plan: TransactionPlan {
+            transaction_id: "mfw-test".into(),
+            ownership_domain: "domain".into(),
+            operations: vec![],
+            preconditions: vec![],
+            ownership_fingerprint: "before".into(),
+            deadline_seconds: 60,
+        },
+        checkpoint: Some(checkpoint.clone()),
+        state: TransactionState::Rollback,
+        confirmed_deadline: Some(ConfirmationDeadline {
+            boot_id: "old".into(),
+            wall_clock_deadline_seconds: 100,
+            monotonic_deadline_seconds: 60,
+        }),
+        confirmation_token_hash: None,
+        post_apply_fingerprint: Some("after".into()),
+        progress: vec![],
+        diagnostics: vec![],
+    };
+    let arm = serde_json::json!({"transaction_id":"mfw-test", "ownership_domain":"domain", "checkpoint_digest":checkpoint.integrity, "deadline_seconds":60, "deadline_wall":100, "boot_id":"old"});
+    assert_eq!(
+        authorized_reboot_script(&record, &arm, "new").unwrap(),
+        Some(saved.as_str())
+    );
+    assert!(
+        authorized_reboot_script(&record, &arm, "old")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        authorized_reboot_script(&record, &arm, "")
+            .unwrap()
+            .is_none()
+    );
+    for field in [
+        "transaction_id",
+        "ownership_domain",
+        "checkpoint_digest",
+        "deadline_seconds",
+        "deadline_wall",
+        "boot_id",
+    ] {
+        let mut bad = arm.clone();
+        bad[field] = serde_json::Value::Null;
+        assert!(
+            authorized_reboot_script(&record, &bad, "new").is_err(),
+            "{field}"
+        );
+    }
+    let mut corrupt = record.clone();
+    corrupt
+        .checkpoint
+        .as_mut()
+        .unwrap()
+        .owned_resources
+        .insert("inet foreign".into(), saved.clone());
+    assert!(authorized_reboot_script(&corrupt, &arm, "new").is_err());
+    let mut unbound = record.clone();
+    unbound.plan.ownership_fingerprint = "other".into();
+    assert!(authorized_reboot_script(&unbound, &arm, "new").is_err());
+    let mut missing = record.clone();
+    missing.confirmed_deadline = None;
+    assert!(
+        authorized_reboot_script(&missing, &arm, "new")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn reboot_restore_requires_compatible_current_foreign_input_hook() {
+    assert!(!compatible_input_hook(&serde_json::json!({"nftables":[]})).unwrap());
+    assert!(compatible_input_hook(&serde_json::json!({})).is_err());
+    assert!(
+        compatible_input_hook(&serde_json::json!({"nftables":[{"flowtable":{
+            "family":"inet", "table":"foreign", "name":"ft", "hook":"ingress"
+        }}]}))
+        .unwrap_err()
+        .to_string()
+        .contains("flowtable/offload")
+    );
+    for family in ["ip", "ip6", "inet"] {
+        for policy in ["accept", "drop"] {
+            assert!(
+                !compatible_input_hook(&serde_json::json!({"nftables":[{"chain":{
+                    "family":family,"table":"foreign","name":"input","hook":"input",
+                    "type":"filter","prio":0,"policy":policy
+                }}]}))
+                .unwrap()
+            );
+        }
+    }
+    for family in ["ip", "ip6", "inet", "unknown"] {
+        assert!(
+            compatible_input_hook(&serde_json::json!({"nftables":[{"chain":{
+                "family":family, "table":"foreign", "name":"input", "hook":"input"
+            }}]}))
+            .is_err()
+        );
+    }
+    // Independently reconstructed foreign forwarding/NAT state is not
+    // restored or required to equal the pre-reboot whole-ruleset snapshot.
+    assert!(
+        !compatible_input_hook(&serde_json::json!({"nftables":[{"chain":{
+            "family":"ip", "table":"docker", "name":"forward", "hook":"forward"
+        }}]}))
+        .unwrap()
+    );
+}
+
+#[test]
+fn exact_interfaces_are_safe_checkpoint_tokens() {
+    for name in ["lo", "eth0", "tailscale0", "enp0s1.42", "veth-test"] {
+        assert!(valid_interface_name(name));
+        let saved = saved_table(vec![
+            serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv4"}}),
+            serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":name}}),
+            serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":12345}}),
+            serde_json::json!({"drop":null}),
+        ]);
+        assert!(validate_reboot_checkpoint_json(&saved).is_ok());
+        let restored: serde_json::Value =
+            serde_json::from_str(&reboot_restore_script(&saved).unwrap()).unwrap();
+        assert_eq!(
+            restored["nftables"][2]["add"]["rule"]["expr"][1]["match"]["right"],
+            name
+        );
+    }
+    for name in [
+        "",
+        "*",
+        "eth+",
+        "a b",
+        "a\";drop",
+        "abcdefghijklmnop",
+        "a\\b",
+        "a\nb",
+    ] {
+        assert!(!valid_interface_name(name));
+    }
+}
+
+#[test]
+fn reboot_batch_guard_refuses_present_tables_and_foreign_input_changes() {
+    let empty = serde_json::json!({"nftables":[]});
+    assert!(absent_reboot_fingerprint(empty.clone()).is_ok());
+    let present = serde_json::json!({"nftables":[{"table":{
+        "family":"inet", "name":"manyfw", "comment":"divergent"
+    }}]});
+    assert!(absent_reboot_fingerprint(present).is_err());
+    let foreign = serde_json::json!({"nftables":[{"chain":{
+        "family":"inet", "table":"foreign", "hook":"input"
+    }}]});
+    assert!(absent_reboot_fingerprint(foreign).is_err());
+    let rebuilt = serde_json::json!({"nftables":[{"table":{
+        "family":"ip", "name":"foreign"
+    }}]});
+    assert_ne!(
+        absent_reboot_fingerprint(empty).unwrap(),
+        absent_reboot_fingerprint(rebuilt).unwrap()
+    );
+}
+
+#[test]
+fn recovery_arm_paths_reject_non_component_transaction_ids() {
+    let directory = std::path::Path::new("/tmp/manyfw-arm-test");
+    assert_eq!(
+        recovery_arm_path(directory, "mfw-0123"),
+        Some(directory.join("mfw-0123.json"))
+    );
+    assert!(recovery_arm_path(directory, "../outside").is_none());
+    assert!(recovery_arm_path(directory, "").is_none());
+}
+
+#[test]
+fn missing_owned_table_is_restored_when_checkpoint_was_empty() {
+    let empty = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "baseline".into());
+    assert!(checkpoint_is_restored(&empty, false));
+    assert!(!checkpoint_is_restored(&empty, true));
+
+    let populated = Checkpoint::new(
+        BTreeMap::from([("inet manyfw".into(), "saved table".into())]),
+        BTreeSet::new(),
+        "baseline".into(),
+    );
+    assert!(!checkpoint_is_restored(&populated, false));
+}
+
+#[test]
+fn owned_table_json_rejects_unowned_objects_and_wrong_priority() {
+    let valid = serde_json::json!({
+        "nftables": [
+            {"metainfo":{"version":"1"}},
+            {"table":{"family":"inet","name":"manyfw","comment":"manyfw-owner-v1"}},
+            {"chain":{"family":"inet","table":"manyfw","name":"input","type":"filter","hook":"input","prio":-300,"policy":"accept"}},
+            {"rule":{"family":"inet","table":"manyfw","chain":"input","comment":"manyfw-rule-v1-a"}}
+        ]
+    });
+    assert!(verify_owned_table_json(&valid).is_ok());
+    for (field, value) in [("policy", "drop"), ("type", "route"), ("dev", "eth0")] {
+        let mut changed = valid.clone();
+        changed["nftables"][2]["chain"][field] = serde_json::json!(value);
+        assert_eq!(
+            verify_owned_table_json(&changed),
+            Err(TransactionError::OwnershipChanged)
+        );
+    }
+    let mut wrong_priority = valid.clone();
+    wrong_priority["nftables"][2]["chain"]["prio"] = serde_json::json!(0);
+    assert_eq!(
+        verify_owned_table_json(&wrong_priority),
+        Err(TransactionError::OwnershipChanged)
+    );
+    let mut foreign_object = valid;
+    foreign_object["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"set":{"family":"inet","table":"manyfw","name":"foreign"}}));
+    assert_eq!(
+        verify_owned_table_json(&foreign_object),
+        Err(TransactionError::OwnershipChanged)
+    );
+}
+
+#[test]
+fn interrupted_rollback_refuses_chain_policy_change_without_mutation() {
+    let (plan, checkpoint, mut state) = interrupted_fixture();
+    state["nftables"][1]["chain"]["policy"] = serde_json::json!("drop");
+    let mutations = std::cell::Cell::new(0);
+    let result = guarded_interrupted_rollback(&plan, &checkpoint, &state, || {
+        mutations.set(mutations.get() + 1);
+        Ok(())
+    });
+    assert_eq!(result, Err(TransactionError::OwnershipChanged));
+    assert_eq!(mutations.get(), 0);
+}
+
+#[test]
+fn exact_interface_verification_refuses_changed_expression() {
+    for protocol in [
+        Protocol::Tcp,
+        Protocol::Udp,
+        Protocol::Icmp,
+        Protocol::Icmpv6,
+    ] {
+        for action in [Action::Allow, Action::Deny, Action::Reject] {
+            let (mut plan, _, mut state) = interrupted_fixture();
+            let typed = plan
+                .operations
+                .iter_mut()
+                .find_map(|operation| match operation.planned_operation.as_mut() {
+                    Some(typed @ PlanOperation::EnsureRule { .. }) => Some(typed),
+                    _ => None,
+                })
+                .unwrap();
+            if let PlanOperation::EnsureRule {
+                source_interfaces,
+                protocol: proto,
+                action: verdict,
+                ports,
+                family,
+                source_subnets,
+                ..
+            } = typed
+            {
+                *source_interfaces =
+                    vec![manyfw_core::InterfaceSelector::Exact("tailscale0".into())];
+                *proto = protocol;
+                *verdict = action;
+                if matches!(protocol, Protocol::Icmp | Protocol::Icmpv6) {
+                    *ports = PortScope::NotApplicable;
+                }
+                if protocol == Protocol::Icmpv6 {
+                    *family = AddressFamily::Ipv6;
+                    *source_subnets = vec!["::1/128".parse().unwrap()];
+                }
+            }
+            state["nftables"][2]["rule"]["expr"] = expected_rule_expression(typed).unwrap();
+            state["nftables"][2]["rule"]["comment"] = serde_json::json!(format!(
+                "manyfw-rule-v1-{}",
+                fingerprint(&serde_json::to_string(typed).unwrap())
+            ));
+            NftBackend::verify_interrupted_plan(&plan, &state).unwrap();
+            state["nftables"][2]["rule"]["expr"][1]["match"]["right"] = serde_json::json!("eth0");
+            assert_eq!(
+                NftBackend::verify_interrupted_plan(&plan, &state),
+                Err(TransactionError::OwnershipChanged)
+            );
+        }
+    }
+}
+
+#[test]
+fn exact_verification_refuses_reordered_rules() {
+    let (mut plan, _, mut state) = interrupted_fixture();
+    let mut second = plan
+        .operations
+        .iter()
+        .find(|operation| {
+            matches!(
+                operation.planned_operation,
+                Some(PlanOperation::EnsureRule { .. })
+            )
+        })
+        .unwrap()
+        .clone();
+    if let Some(PlanOperation::EnsureRule { action, .. }) = second.planned_operation.as_mut() {
+        *action = Action::Allow;
+    }
+    let typed = second.planned_operation.as_ref().unwrap();
+    let mut rule = state["nftables"][2].clone();
+    rule["rule"]["comment"] = serde_json::json!(format!(
+        "manyfw-rule-v1-{}",
+        fingerprint(&serde_json::to_string(typed).unwrap())
+    ));
+    rule["rule"]["expr"] = expected_rule_expression(typed).unwrap();
+    state["nftables"].as_array_mut().unwrap().push(rule);
+    plan.operations.push(second);
+    NftBackend::verify_interrupted_plan(&plan, &state).unwrap();
+    state["nftables"].as_array_mut().unwrap().swap(2, 3);
+    assert_eq!(
+        NftBackend::verify_interrupted_plan(&plan, &state),
+        Err(TransactionError::OwnershipChanged)
+    );
+}
+
+#[test]
+fn any_transport_ports_keep_protocol_and_refuse_broadening() {
+    for protocol in [Protocol::Tcp, Protocol::Udp] {
+        for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+            assert!(valid_protocol_ports(protocol, &PortScope::Any, family));
+            assert!(!valid_protocol_ports(
+                protocol,
+                &PortScope::NotApplicable,
+                family
+            ));
+            let proto = if protocol == Protocol::Tcp {
+                "tcp"
+            } else {
+                "udp"
+            };
+            assert_eq!(
+                nft_transport(protocol, &PortScope::Any).unwrap(),
+                format!("meta l4proto {proto}")
+            );
+            let (mut plan, _, mut state) = interrupted_fixture();
+            let typed = plan
+                .operations
+                .iter_mut()
+                .find_map(|operation| match operation.planned_operation.as_mut() {
+                    Some(typed @ PlanOperation::EnsureRule { .. }) => Some(typed),
+                    _ => None,
+                })
+                .unwrap();
+            if let PlanOperation::EnsureRule {
+                protocol: actual_protocol,
+                ports,
+                family: actual_family,
+                source_subnets,
+                ..
+            } = typed
+            {
+                *actual_protocol = protocol;
+                *ports = PortScope::Any;
+                *actual_family = family;
+                if family == AddressFamily::Ipv6 {
+                    *source_subnets = vec!["::1/128".parse().unwrap()];
+                }
+            }
+            state["nftables"][2]["rule"]["expr"] = expected_rule_expression(typed).unwrap();
+            state["nftables"][2]["rule"]["comment"] = serde_json::json!(format!(
+                "manyfw-rule-v1-{}",
+                fingerprint(&serde_json::to_string(typed).unwrap())
+            ));
+            NftBackend::verify_interrupted_plan(&plan, &state).unwrap();
+            let exact = state.clone();
+            state["nftables"][2]["rule"]["expr"][1] = serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":proto,"field":"dport"}},"right":65434}});
+            assert_eq!(
+                NftBackend::verify_interrupted_plan(&plan, &state),
+                Err(TransactionError::OwnershipChanged)
+            );
+            state = exact;
+            state["nftables"][2]["rule"]["expr"]
+                .as_array_mut()
+                .unwrap()
+                .remove(1);
+            assert_eq!(
+                NftBackend::verify_interrupted_plan(&plan, &state),
+                Err(TransactionError::OwnershipChanged)
+            );
+        }
+    }
+}
+
+#[test]
+fn checkpoint_restores_any_ports_without_losing_protocol() {
+    for (family, protocol) in [("ipv4", "tcp"), ("ipv6", "udp")] {
+        let saved = saved_table(vec![
+            serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":family}}),
+            serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"eth0"}}),
+            serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"l4proto"}},"right":protocol}}),
+            serde_json::json!({"drop":null}),
+        ]);
+        let restore: serde_json::Value =
+            serde_json::from_str(&reboot_restore_script(&saved).unwrap()).unwrap();
+        let serialized = restore.to_string();
+        assert!(serialized.contains("\"key\":\"l4proto\""));
+        assert!(serialized.contains(protocol));
+        assert!(!serialized.contains("dport"));
+    }
+}
+
+#[test]
+fn reject_json_matches_actual_nft_1_0_9_kvm_listings() {
+    // Captured in the verified disposable KVM mfw-reject diagnostic run,
+    // Linux 6.8.0-147, nftables 1.0.9; expressions are not helper-generated.
+    let cases = [
+        (
+            Protocol::Tcp,
+            AddressFamily::Ipv4,
+            r#"[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"192.0.2.2"}},{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":65434}},{"reject":{"type":"icmp","expr":"port-unreachable"}}]"#,
+        ),
+        (
+            Protocol::Udp,
+            AddressFamily::Ipv4,
+            r#"[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"192.0.2.2"}},{"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":65434}},{"reject":{"type":"icmp","expr":"port-unreachable"}}]"#,
+        ),
+        (
+            Protocol::Icmp,
+            AddressFamily::Ipv4,
+            r#"[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"192.0.2.2"}},{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"protocol"}},"right":"icmp"}},{"reject":{"type":"icmp","expr":"port-unreachable"}}]"#,
+        ),
+        (
+            Protocol::Tcp,
+            AddressFamily::Ipv6,
+            r#"[{"match":{"op":"==","left":{"payload":{"protocol":"ip6","field":"saddr"}},"right":"fd24::2"}},{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":65434}},{"reject":{"type":"icmpv6","expr":"port-unreachable"}}]"#,
+        ),
+        (
+            Protocol::Udp,
+            AddressFamily::Ipv6,
+            r#"[{"match":{"op":"==","left":{"payload":{"protocol":"ip6","field":"saddr"}},"right":"fd24::2"}},{"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":65434}},{"reject":{"type":"icmpv6","expr":"port-unreachable"}}]"#,
+        ),
+        (
+            Protocol::Icmpv6,
+            AddressFamily::Ipv6,
+            r#"[{"match":{"op":"==","left":{"payload":{"protocol":"ip6","field":"saddr"}},"right":"fd24::2"}},{"match":{"op":"==","left":{"meta":{"key":"l4proto"}},"right":"ipv6-icmp"}},{"reject":{"type":"icmpv6","expr":"port-unreachable"}}]"#,
+        ),
+    ];
+    for (protocol, family, observed) in cases {
+        let (mut plan, _, mut state) = interrupted_fixture();
+        let typed = plan
+            .operations
+            .iter_mut()
+            .find_map(|operation| match operation.planned_operation.as_mut() {
+                Some(typed @ PlanOperation::EnsureRule { .. }) => Some(typed),
+                _ => None,
+            })
+            .unwrap();
+        if let PlanOperation::EnsureRule {
+            protocol: p,
+            family: f,
+            action,
+            source_subnets,
+            ports,
+            ..
+        } = typed
+        {
+            *p = protocol;
+            *f = family;
+            *action = Action::Reject;
+            *source_subnets = vec![
+                if family == AddressFamily::Ipv4 {
+                    "192.0.2.2/32"
+                } else {
+                    "fd24::2/128"
+                }
+                .parse()
+                .unwrap(),
+            ];
+            *ports = if matches!(protocol, Protocol::Tcp | Protocol::Udp) {
+                PortScope::Specific(vec![manyfw_core::PortRange {
+                    start: 65434,
+                    end: 65434,
+                }])
+            } else {
+                PortScope::NotApplicable
+            };
+        }
+        state["nftables"][2]["rule"]["comment"] = serde_json::json!(format!(
+            "manyfw-rule-v1-{}",
+            fingerprint(&serde_json::to_string(typed).unwrap())
+        ));
+        state["nftables"][2]["rule"]["expr"] = serde_json::from_str(observed).unwrap();
+        NftBackend::verify_interrupted_plan(&plan, &state).unwrap();
+        state["nftables"][2]["rule"]["expr"][2]["reject"]["expr"] =
+            serde_json::json!("admin-prohibited");
+        assert_eq!(
+            NftBackend::verify_interrupted_plan(&plan, &state),
+            Err(TransactionError::OwnershipChanged)
+        );
+    }
+}
+
+#[test]
+fn checkpoint_accepts_only_captured_reject_code_forms() {
+    for (addr, source, reject_type) in [("ip", "192.0.2.2", "icmp"), ("ip6", "fd24::2", "icmpv6")] {
+        let saved = saved_table(vec![
+            serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":addr,"field":"saddr"}},"right":source}}),
+            serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":65434}}),
+            serde_json::json!({"reject":{"type":reject_type,"expr":"port-unreachable"}}),
+        ]);
+        let restore: serde_json::Value =
+            serde_json::from_str(&reboot_restore_script(&saved).unwrap()).unwrap();
+        assert_eq!(
+            restore["nftables"][2]["add"]["rule"]["expr"][2]["reject"]["type"],
+            reject_type
+        );
+        for invalid in ["admin-prohibited", "port-unreachable; flush ruleset"] {
+            let mut bad: serde_json::Value = serde_json::from_str(&saved).unwrap();
+            bad["nftables"][3]["rule"]["expr"][2]["reject"]["expr"] = invalid.into();
+            assert!(validate_reboot_checkpoint_json(&bad.to_string()).is_err());
+        }
+    }
+}
+
+#[test]
+fn interface_only_reject_matches_captured_family_elision() {
+    for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+        let (mut plan, _, mut state) = interrupted_fixture();
+        let typed = plan
+            .operations
+            .iter_mut()
+            .find_map(|operation| match operation.planned_operation.as_mut() {
+                Some(typed @ PlanOperation::EnsureRule { .. }) => Some(typed),
+                _ => None,
+            })
+            .unwrap();
+        if let PlanOperation::EnsureRule {
+            family: f,
+            action,
+            source_subnets,
+            source_interfaces,
+            ports,
+            ..
+        } = typed
+        {
+            *f = family;
+            *action = Action::Reject;
+            source_subnets.clear();
+            *source_interfaces = vec![manyfw_core::InterfaceSelector::Exact("eth0".into())];
+            *ports = PortScope::Specific(vec![manyfw_core::PortRange {
+                start: 65434,
+                end: 65434,
+            }]);
+        }
+        // Exact observed nft 1.0.9 expression: reject type constrains the
+        // family and nft elides the redundant explicit meta nfproto match.
+        state["nftables"][2]["rule"]["expr"] = serde_json::json!([
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"eth0"}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":65434}},
+            {"reject":{"type":if family==AddressFamily::Ipv4 {"icmp"} else {"icmpv6"},"expr":"port-unreachable"}}
+        ]);
+        state["nftables"][2]["rule"]["comment"] = serde_json::json!(format!(
+            "manyfw-rule-v1-{}",
+            fingerprint(&serde_json::to_string(typed).unwrap())
+        ));
+        NftBackend::verify_interrupted_plan(&plan, &state).unwrap();
+        state["nftables"][2]["rule"]["expr"][2]["reject"]["type"] = serde_json::json!("icmpx");
+        assert_eq!(
+            NftBackend::verify_interrupted_plan(&plan, &state),
+            Err(TransactionError::OwnershipChanged)
+        );
+    }
+}
+
+#[test]
+fn interface_only_icmp_matches_captured_family_elision() {
+    for (family, protocol, transport) in [
+        (
+            AddressFamily::Ipv4,
+            Protocol::Icmp,
+            serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"protocol"}},"right":"icmp"}}),
+        ),
+        (
+            AddressFamily::Ipv6,
+            Protocol::Icmpv6,
+            serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"l4proto"}},"right":"ipv6-icmp"}}),
+        ),
+    ] {
+        for action in [Action::Allow, Action::Deny] {
+            let (mut plan, _, mut state) = interrupted_fixture();
+            let typed = plan
+                .operations
+                .iter_mut()
+                .find_map(|operation| match operation.planned_operation.as_mut() {
+                    Some(typed @ PlanOperation::EnsureRule { .. }) => Some(typed),
+                    _ => None,
+                })
+                .unwrap();
+            if let PlanOperation::EnsureRule {
+                family: f,
+                protocol: p,
+                action: a,
+                source_subnets,
+                source_interfaces,
+                ports,
+                ..
+            } = typed
+            {
+                *f = family;
+                *p = protocol;
+                *a = action;
+                source_subnets.clear();
+                *source_interfaces = vec![manyfw_core::InterfaceSelector::Exact("eth0".into())];
+                *ports = PortScope::NotApplicable;
+            }
+            state["nftables"][2]["rule"]["expr"] = serde_json::json!([
+                {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"eth0"}},
+                transport.clone(), if action == Action::Allow { serde_json::json!({"accept":null}) } else { serde_json::json!({"drop":null}) }
+            ]);
+            state["nftables"][2]["rule"]["comment"] = serde_json::json!(format!(
+                "manyfw-rule-v1-{}",
+                fingerprint(&serde_json::to_string(typed).unwrap())
+            ));
+            NftBackend::verify_interrupted_plan(&plan, &state).unwrap();
+            state["nftables"][2]["rule"]["expr"]
+                .as_array_mut()
+                .unwrap()
+                .remove(1);
+            assert_eq!(
+                NftBackend::verify_interrupted_plan(&plan, &state),
+                Err(TransactionError::OwnershipChanged)
+            );
+        }
+    }
+}
+
+#[test]
+fn interrupted_rollback_requires_integrity_bound_foreign_metadata() {
+    let (plan, checkpoint, state) = interrupted_fixture();
+    let legacy = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
+    let mut corrupt = checkpoint.clone();
+    corrupt.foreign_resources.clear();
+    for invalid in [legacy, corrupt] {
+        let mutations = std::cell::Cell::new(0);
+        assert!(
+            guarded_interrupted_rollback(&plan, &invalid, &state, || {
+                mutations.set(mutations.get() + 1);
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(mutations.get(), 0);
+    }
+}
+
+#[test]
+fn foreign_fingerprint_excludes_only_owned_state_and_volatile_counters() {
+    let (_, _, state) = interrupted_fixture();
+    let before = foreign_ruleset_fingerprint(&state).unwrap();
+    let mut owned_changed = state.clone();
+    owned_changed["nftables"][2]["rule"]["expr"] = serde_json::json!([{"accept":null}]);
+    assert_eq!(before, foreign_ruleset_fingerprint(&owned_changed).unwrap());
+    let mut foreign_added = state;
+    foreign_added["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"rule":{
+            "family":"ip", "table":"manyfw", "chain":"forward", "expr":[{"drop":null}],
+            "handle":9, "packets":2, "bytes":80
+        }}));
+    assert_ne!(before, foreign_ruleset_fingerprint(&foreign_added).unwrap());
+    let foreign_before = foreign_ruleset_fingerprint(&foreign_added).unwrap();
+    foreign_added["nftables"][3]["rule"]["packets"] = serde_json::json!(999);
+    assert_eq!(
+        foreign_before,
+        foreign_ruleset_fingerprint(&foreign_added).unwrap()
+    );
+}
+
+#[test]
+fn interrupted_rollback_refuses_foreign_forwarding_and_nat_divergence_before_mutation() {
+    let (plan, checkpoint, state) = interrupted_fixture();
+    for hook in ["input", "forward", "prerouting", "postrouting"] {
+        let mut divergent = state.clone();
+        divergent["nftables"].as_array_mut().unwrap().push(serde_json::json!({"chain":{
+                "family":"ip", "table":"foreign", "name":"manager", "hook":hook,
+                "type":if matches!(hook, "input" | "forward") { "filter" } else { "nat" }, "prio":0, "policy":"accept"
+            }}));
+        let mutations = std::cell::Cell::new(0);
+        let result = guarded_interrupted_rollback(&plan, &checkpoint, &divergent, || {
+            mutations.set(mutations.get() + 1);
+            Ok(())
+        });
+        assert_eq!(result, Err(TransactionError::OwnershipChanged));
+        assert_eq!(mutations.get(), 0);
+    }
+    let mutations = std::cell::Cell::new(0);
+    guarded_interrupted_rollback(&plan, &checkpoint, &state, || {
+        mutations.set(mutations.get() + 1);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(mutations.get(), 1);
+}
+
+fn interrupted_fixture() -> (TransactionPlan, Checkpoint, serde_json::Value) {
+    use manyfw_core::transaction::Operation;
+    let mut plan = TransactionPlan {
+        transaction_id: "interrupted".into(),
+        ownership_domain: "owned".into(),
+        ownership_fingerprint: "before".into(),
+        deadline_seconds: 60,
+        preconditions: vec![],
+        operations: vec![Operation {
+            resource: "owned".into(),
+            description: "default".into(),
+            planned_operation: Some(PlanOperation::SetManagedDefault {
+                action: Action::Allow,
+                path: manyfw_core::backend::PacketPath::Input,
+                family: AddressFamily::Ipv4,
+                managed_resource: Some("owned".into()),
+            }),
+        }],
+    };
+    let deny = PlanOperation::EnsureRule {
+        rule_id: "deny-loopback".into(),
+        source: Selector::Cidr("127.0.0.1/32".parse().unwrap()),
+        source_interfaces: vec![],
+        source_subnets: vec!["127.0.0.1/32".parse().unwrap()],
+        destination: Selector::Host("host".into()),
+        priority: 1,
+        requires_dnat_original_destination: false,
+        requires_conntrack: false,
+        path: manyfw_core::backend::PacketPath::Input,
+        family: AddressFamily::Ipv4,
+        action: Action::Deny,
+        protocol: Protocol::Tcp,
+        ports: PortScope::Specific(vec![manyfw_core::PortRange {
+            start: 12345,
+            end: 12345,
+        }]),
+        host_port: None,
+        container_port: None,
+        publication: None,
+        container_targets: Box::default(),
+        host_address: Box::default(),
+        managed_resource: Some("owned".into()),
+    };
+    let marker = format!(
+        "manyfw-rule-v1-{}",
+        fingerprint(&serde_json::to_string(&deny).unwrap())
+    );
+    plan.operations.push(Operation {
+        resource: "owned".into(),
+        description: "deny".into(),
+        planned_operation: Some(deny),
+    });
+    let state = serde_json::json!({"nftables":[
+        {"table":{"family":"inet","name":"manyfw","comment":TABLE_MARKER}},
+        {"chain":{"family":"inet","table":"manyfw","name":"input","type":"filter","hook":"input","prio":-300,"policy":"accept"}},
+        {"rule":{"family":"inet","table":"manyfw","chain":"input","comment":marker,"expr":[
+            {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"127.0.0.1"}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":12345}},
+            {"drop":null}
+        ]}}
+    ]});
+    let checkpoint = Checkpoint::new(
+        BTreeMap::new(),
+        BTreeSet::from([format!(
+            "foreign-ruleset-v1:{}",
+            foreign_ruleset_fingerprint(&state).unwrap()
+        )]),
+        "before".into(),
+    );
+    (plan, checkpoint, state)
+}
+
+#[test]
+fn strips_only_volatile_counter_values_from_fingerprints() {
+    let mut state = serde_json::json!({"rule":{"packets":9,"bytes":300,"comment":"owned"}});
+    strip_volatile_counters(&mut state);
+    assert_eq!(state, serde_json::json!({"rule":{"comment":"owned"}}));
+}
+
+#[test]
+fn ruleset_fingerprints_ignore_object_listing_order_but_preserve_rule_order() {
+    let mut original = serde_json::json!({"nftables":[
+        {"metainfo":{"version":"1.0.9"}},
+        {"table":{"family":"inet","name":"manyfw"}},
+        {"chain":{"family":"inet","table":"manyfw","name":"input"}},
+        {"rule":{"family":"inet","table":"manyfw","chain":"input","expr":[{"drop":null}]}},
+        {"rule":{"family":"inet","table":"manyfw","chain":"input","expr":[{"accept":null}]}},
+        {"table":{"family":"ip","name":"raw"}},
+        {"chain":{"family":"ip","table":"raw","name":"PREROUTING"}}
+    ]});
+    let mut reordered = serde_json::json!({"nftables":[
+        {"metainfo":{"version":"1.0.9"}},
+        {"table":{"family":"ip","name":"raw"}},
+        {"chain":{"family":"ip","table":"raw","name":"PREROUTING"}},
+        {"table":{"family":"inet","name":"manyfw"}},
+        {"chain":{"family":"inet","table":"manyfw","name":"input"}},
+        {"rule":{"family":"inet","table":"manyfw","chain":"input","expr":[{"drop":null}]}},
+        {"rule":{"family":"inet","table":"manyfw","chain":"input","expr":[{"accept":null}]}}
+    ]});
+    normalize_ruleset_object_order(&mut original);
+    normalize_ruleset_object_order(&mut reordered);
+    assert_eq!(original, reordered);
+
+    reordered["nftables"].as_array_mut().unwrap().swap(3, 4);
+    normalize_ruleset_object_order(&mut reordered);
+    assert_ne!(
+        original, reordered,
+        "reordering rules within one chain changes packet semantics"
+    );
+}
+
+#[test]
+fn ruleset_fingerprints_preserve_base_chain_registration_order() {
+    let make_state = |reverse: bool| {
+        let first = serde_json::json!({"chain":{
+            "family":"ip","table":"first","name":"hook","type":"nat",
+            "hook":"prerouting","prio":-100
+        }});
+        let second = serde_json::json!({"chain":{
+            "family":"inet","table":"second","name":"hook","type":"nat",
+            "hook":"prerouting","prio":-100
+        }});
+        serde_json::json!({"nftables": if reverse {
+            vec![second, first]
+        } else {
+            vec![first, second]
+        }})
+    };
+    let mut first = make_state(false);
+    let mut reordered = make_state(true);
+    normalize_ruleset_object_order(&mut first);
+    normalize_ruleset_object_order(&mut reordered);
+    assert_ne!(
+        first, reordered,
+        "same-hook, same-priority base chains across ip/inet may see the same packets"
+    );
+}
+
+#[test]
+fn port_rendering_rejects_wildcards_and_formats_ranges_deterministically() {
+    assert_eq!(
+        nft_ports(&PortScope::Specific(vec![manyfw_core::PortRange {
+            start: 80,
+            end: 82
+        }]))
+        .unwrap(),
+        "{ 80-82 }"
+    );
+    assert!(nft_ports(&PortScope::Any).is_err());
+    assert!(nft_ports(&PortScope::NotApplicable).is_err());
+}
+
+#[test]
+fn inet_defaults_are_scoped_to_the_explicit_address_family() {
+    assert_eq!(
+        default_rule(AddressFamily::Ipv4, Action::Allow).unwrap(),
+        None
+    );
+    assert_eq!(
+        default_rule(AddressFamily::Ipv4, Action::Deny).unwrap(),
+        Some("meta nfproto ipv4 drop")
+    );
+    assert_eq!(
+        default_rule(AddressFamily::Ipv6, Action::Deny).unwrap(),
+        Some("meta nfproto ipv6 drop")
+    );
+    assert!(default_rule(AddressFamily::Ipv6, Action::Reject).is_err());
+}
