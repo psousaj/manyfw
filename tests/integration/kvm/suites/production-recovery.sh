@@ -190,6 +190,7 @@ PY
 docker_config_existed=no
 docker_native_config_touched=no
 docker_restart_required=no
+docker_native_forwarding_persisted=no
 docker_native_forward_policy_saved=no
 docker_native_forward_policy_v4=""
 docker_native_forward_policy_v6=""
@@ -251,6 +252,10 @@ cleanup() {
                 vm_ssh sudo systemctl restart docker >/dev/null 2>&1 \
                     || record_cleanup_failure 'restart Docker after restoring configuration'
             fi
+        fi
+        if [[ "$docker_native_forwarding_persisted" == yes ]]; then
+            vm_ssh sudo rm -f /etc/sysctl.d/99-manyfw-issue51-forwarding.conf >/dev/null 2>&1 \
+                || record_cleanup_failure 'remove temporary persisted forwarding sysctls'
         fi
         if [[ "$docker_native_forward_policy_saved" == yes ]]; then
             issue51_restore_native_docker_forward_baseline \
@@ -1251,6 +1256,15 @@ if vm_ssh sudo test -e /etc/docker/daemon.json; then
 fi
 docker_native_config_touched=yes
 vm_ssh sudo bash -c 'printf "%s\n" "{\"firewall-backend\":\"nftables\"}" >/etc/docker/daemon.json'
+# Host prerequisite of Docker's native nftables backend: it never enables IP
+# forwarding and refuses to start without it. A dockerd that fails at boot for
+# this reason also drops the bridge driver state of user-defined networks
+# (observed with Docker 29.10.1), so a runtime sysctl after a reboot is too
+# late. Persist the sysctls for the native-mode scenarios, as an operator must.
+docker_native_forwarding_persisted=yes
+vm_ssh sudo bash -c 'printf "%s\n" net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 net.ipv6.conf.default.forwarding=1 >/etc/sysctl.d/99-manyfw-issue51-forwarding.conf'
+vm_ssh sudo sysctl -p /etc/sysctl.d/99-manyfw-issue51-forwarding.conf \
+    >"$evidence/docker-native-forwarding-sysctls.txt"
 docker_restart_required=yes
 if ! vm_ssh sudo systemctl restart docker; then
     vm_ssh sudo systemctl status --no-pager docker >"$evidence/docker-native-start-failure.txt" 2>&1 || true
@@ -1293,6 +1307,8 @@ else
 fi
 vm_ssh sudo systemctl restart docker
 vm_ssh sudo systemctl is-active --quiet docker
+vm_ssh sudo rm -f /etc/sysctl.d/99-manyfw-issue51-forwarding.conf
+docker_native_forwarding_persisted=no
 issue51_restore_native_docker_forward_baseline \
     || die 'native Docker test baseline FORWARD policies were not restored exactly'
 docker_native_config_touched=no

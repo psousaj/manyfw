@@ -288,6 +288,15 @@ seam3_forward_cli_kill_rollback() {
     seam3_end
 }
 
+seam3_capture_docker_diagnostics() {
+    vm_ssh sudo systemctl status --no-pager docker \
+        >"$evidence/$1-docker-status-after-reboot.txt" 2>&1 || true
+    vm_ssh sudo journalctl -b --no-pager -u docker -u containerd \
+        >"$evidence/$1-docker-journal-after-reboot.txt" 2>&1 || true
+    vm_ssh sudo docker network ls --no-trunc \
+        >"$evidence/$1-docker-networks-after-reboot.txt" 2>&1 || true
+}
+
 # 3. A confirmed FORWARD drop is the checkpoint; a further pending Apply is
 # interrupted by reboot. Recovery restores exactly the checkpoint (including
 # the forward chain) and the drop is effective again once the container runs.
@@ -338,26 +347,25 @@ seam3_forward_reboot_restore() {
     issue51_setup_client_namespace
     seam3_reapply_native_forward_baseline
     # Docker's native nftables backend refuses to start with forwarding
-    # disabled and does not enable it itself; the harness set it with a
-    # runtime sysctl, which the reboot cleared. Restore it in the guest, then
-    # start dockerd and wait for it (observer patience only).
-    vm_ssh sudo sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 \
-        net.ipv6.conf.default.forwarding=1 >/dev/null
-    vm_ssh sudo systemctl reset-failed docker.service docker.socket >/dev/null 2>&1 || true
-    vm_ssh sudo systemctl start docker >/dev/null 2>&1 || true
+    # disabled and, when it fails at boot, loses its user-defined networks.
+    # The suite persists the forwarding sysctls before entering native mode,
+    # so dockerd must come up on its own; wait for it (observer patience only).
+    [[ "$(vm_ssh sudo sysctl -n net.ipv4.ip_forward)" == 1 ]] \
+        || die "persisted IPv4 forwarding was not restored at boot: $name"
     local docker_ready=no
     for _ in $(seq 1 "$(scaled 60)"); do
         if vm_ssh sudo docker info >/dev/null 2>&1; then docker_ready=yes; break; fi
         sleep 1
     done
     if [[ "$docker_ready" != yes ]]; then
-        vm_ssh sudo systemctl status --no-pager docker \
-            >"$evidence/$name-docker-status-after-reboot.txt" 2>&1 || true
-        vm_ssh sudo journalctl -b --no-pager -u docker -u containerd \
-            >"$evidence/$name-docker-journal-after-reboot.txt" 2>&1 || true
+        seam3_capture_docker_diagnostics "$name"
         die "Docker daemon did not become ready after reboot: $name"
     fi
-    vm_ssh sudo docker start issue51-forward >/dev/null
+    if ! vm_ssh sudo docker start issue51-forward \
+        >"$evidence/$name-docker-start-after-reboot.txt" 2>&1; then
+        seam3_capture_docker_diagnostics "$name"
+        die "Docker could not restart the planned container after reboot: $name"
+    fi
     seam3_wait_container_address "$network" "$address" "$name-after-reboot"
     seam3_probe "$name-after-reboot-dropped" dropped "$seam3_planned_source" \
         || die "restored FORWARD drop was not effective after reboot: $name"
