@@ -284,6 +284,70 @@ fn disjoint_foreign_drop_does_not_block_and_matching_block_is_informational() {
 }
 
 #[test]
+fn foreign_interface_prefixes_may_conflict_with_an_exact_interface_allow() {
+    let fixture = input(CapabilityState::Supported);
+    let operations = Planner::plan(&fixture).operations;
+    for (table, interface) in [("filter", "eth*"), ("iptables-legacy/filter", "eth+")] {
+        let mut foreign = observed_drop_rule(AddressFamily::Ipv4, 0);
+        foreign.table = table.into();
+        foreign.source_subnets.clear();
+        foreign.input_interfaces = vec![interface.into()];
+        let conflicts = analyze_foreign_rules(&operations, &[foreign]);
+        assert_eq!(conflicts.blocking.len(), 1, "{interface}");
+        assert_eq!(conflicts.blocking[0].code, "foreign_drop_possible_conflict");
+    }
+}
+
+#[test]
+fn foreign_forward_policy_drop_conflicts_with_allows_but_does_not_make_denies_redundant() {
+    let fixture = input(CapabilityState::Supported);
+    let mut operations = Planner::plan(&fixture).operations;
+    for operation in &mut operations {
+        if let PlanOperation::EnsureRule { path, .. } = operation {
+            *path = PacketPath::Forward;
+        }
+    }
+    let policies =
+        [("filter", Some(0)), ("iptables-legacy/filter", None)].map(|(table, priority)| {
+            let mut foreign = observed_drop_rule(AddressFamily::Ipv4, 0);
+            foreign.table = table.into();
+            foreign.chain = "FORWARD".into();
+            foreign.hook = Hook::Forward;
+            foreign.priority = priority;
+            foreign.handle = None;
+            foreign.verdict = ObservedRuleVerdict::PolicyDrop;
+            foreign.source_subnets.clear();
+            foreign.protocol = None;
+            foreign.destination_ports.clear();
+            foreign.input_interfaces.clear();
+            foreign
+        });
+    let allows = analyze_foreign_rules(&operations, &policies);
+    assert_eq!(allows.blocking.len(), 2);
+    assert!(
+        allows
+            .blocking
+            .iter()
+            .all(|conflict| conflict.code == "foreign_drop_conflict")
+    );
+
+    for operation in &mut operations {
+        if let PlanOperation::EnsureRule { action, .. } = operation {
+            *action = Action::Deny;
+        }
+    }
+    let denies = analyze_foreign_rules(&operations, &policies);
+    assert!(denies.blocking.is_empty());
+    assert_eq!(denies.informational.len(), 2);
+    assert!(
+        denies
+            .informational
+            .iter()
+            .all(|info| info.contains("may overlap") && !info.contains("redundant"))
+    );
+}
+
+#[test]
 fn foreign_rules_change_the_planner_fingerprint() {
     let fixture = input(CapabilityState::Supported);
     let original = Planner::plan(&fixture);

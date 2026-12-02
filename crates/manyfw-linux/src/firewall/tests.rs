@@ -155,6 +155,23 @@ fn native_nft_dnat_allows_provably_disjoint_earlier_publications() {
 }
 
 #[test]
+fn native_nft_dnat_rejects_unsupported_predecessor_predicates() {
+    let (mapping, mut document, interfaces) = native_nft_dnat_fixture();
+    let mut predecessor = document["nftables"][1].clone();
+    predecessor["rule"]["expr"][1]["match"]["right"] = serde_json::json!(18081);
+    predecessor["rule"]["expr"][2]["dnat"]["addr"] = serde_json::json!("172.18.0.9");
+    predecessor["rule"]["expr"].as_array_mut().unwrap().insert(
+        0,
+        serde_json::json!({"match":{"op":"!=","left":{"meta":{"key":"mark"}},"right":1}}),
+    );
+    document["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, predecessor);
+    assert!(nft_json_docker_dnat(&document, &mapping, &interfaces).is_none());
+}
+
+#[test]
 fn native_nft_dnat_rejects_contradictory_destination() {
     let (mapping, document, no_interfaces) = native_nft_dnat_fixture();
     let mut contradictory_destination = document.clone();
@@ -445,6 +462,7 @@ fn iptables_nft_dnat_verification_ignores_earlier_publications_that_are_provably
 fn iptables_nft_dnat_verification_rejects_earlier_rules_that_may_shadow_the_publication() {
     let (mapping, exact, interfaces) = iptables_dnat_fixture();
     for shadowing in [
+        "-A DOCKER ! -d 198.18.51.7/32 -j RETURN",
         "-A DOCKER -d 198.18.51.1/32 ! -i br-test -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.18.0.9:8080",
         "-A DOCKER -i br-test -j RETURN",
         "-A DOCKER -p tcp -m comment --comment x --dport 18081 -j DROP",
@@ -644,6 +662,56 @@ fn live_dnat_verifier_rejects_a_partial_multi_target_mapping() {
         verify_docker_nat_mapping_with(&mapping, &runner).unwrap(),
         None
     );
+}
+
+#[test]
+fn live_dnat_verifier_refuses_mixed_nat_even_if_either_backend_matches() {
+    let (mapping, native, _) = native_nft_dnat_fixture();
+    let iptables = b"*nat\n:PREROUTING ACCEPT [0:0]\n:DOCKER - [0:0]\n-A PREROUTING -j DOCKER\n-A DOCKER -d 198.18.51.1/32 -p tcp --dport 18080 -j DNAT --to-destination 172.18.0.2:8080\nCOMMIT\n";
+    let mut wrong_native = native.clone();
+    wrong_native["nftables"][1]["rule"]["expr"][2]["dnat"]["addr"] =
+        serde_json::json!("172.18.0.9");
+    let mut earlier_native = wrong_native.clone();
+    earlier_native["nftables"][0]["chain"]["table"] = serde_json::json!("foreign-nat");
+    earlier_native["nftables"][0]["chain"]["prio"] = serde_json::json!(-110);
+    earlier_native["nftables"][1]["rule"]["table"] = serde_json::json!("foreign-nat");
+    let runner_for = |document: &serde_json::Value, xtables: &[u8]| {
+        FixtureRunner(BTreeMap::from([
+            ("nft", Ok(serde_json::to_vec(document).unwrap())),
+            ("iptables-save", Ok(xtables.to_vec())),
+            (
+                "ip",
+                Ok(br#"[{"type":"local","dst":"198.18.51.1"}]"#.to_vec()),
+            ),
+        ]))
+    };
+    for document in [&wrong_native, &native, &earlier_native] {
+        assert_eq!(
+            verify_docker_nat_mapping_with(&mapping, &runner_for(document, iptables)).unwrap(),
+            None
+        );
+    }
+    assert!(matches!(
+        verify_docker_nat_mapping_with(
+            &mapping,
+            &runner_for(&native, b"*nat\n:PREROUTING ACCEPT [0:0]\nCOMMIT\n"),
+        )
+        .unwrap(),
+        Some(DockerNatEvidence::NftRules(_))
+    ));
+    // xtables filter leftovers (e.g. after switching Docker to native
+    // nftables) cannot reorder DNAT and must not block native certification.
+    assert!(matches!(
+        verify_docker_nat_mapping_with(
+            &mapping,
+            &runner_for(
+                &native,
+                b"*filter\n:FORWARD DROP [0:0]\n:DOCKER-USER - [0:0]\n-A FORWARD -j DOCKER-USER\nCOMMIT\n*nat\n:PREROUTING ACCEPT [0:0]\nCOMMIT\n",
+            ),
+        )
+        .unwrap(),
+        Some(DockerNatEvidence::NftRules(_))
+    ));
 }
 
 #[test]
@@ -909,16 +977,42 @@ fn unsupported_nft_family_rules_are_kept_as_unknown_candidates() {
 }
 
 #[test]
-fn nft_drop_base_chain_policy_is_observed_as_an_unconditional_drop() {
+fn nft_drop_base_chain_policy_is_observed_as_a_policy_drop() {
     let data = br#"{"nftables":[{"chain":{"family":"inet","table":"security","name":"input","type":"filter","hook":"input","prio":5,"policy":"drop"}}]}"#;
     let rules = parse_nft_rule_observations(data).unwrap();
     assert_eq!(rules.len(), 2);
     assert!(rules.iter().all(|rule| {
-        rule.verdict == ObservedRuleVerdict::Drop
+        rule.verdict == ObservedRuleVerdict::PolicyDrop
             && rule.hook == Hook::Input
             && rule.priority == Some(5)
             && rule.analyzable
     }));
+}
+
+#[test]
+fn interface_prefixes_are_not_normalized_as_exact_interface_names() {
+    let nft_rules = parse_nft_rule_observations(
+        br#"{"nftables":[
+        {"chain":{"family":"ip","table":"filter","name":"input","hook":"input","prio":0}},
+        {"rule":{"family":"ip","table":"filter","chain":"input","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"eth*"}},
+            {"drop":null}
+        ]}}
+    ]}"#,
+    )
+    .unwrap();
+    let legacy_rules = parse_iptables_legacy(
+        b"*filter\n:INPUT ACCEPT [0:0]\n-A INPUT -i eth+ -j DROP\nCOMMIT\n",
+        AddressFamily::Ipv4,
+        &["filter".into()],
+    )
+    .unwrap();
+    for rules in [nft_rules, legacy_rules] {
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].verdict, ObservedRuleVerdict::Drop);
+        assert!(!rules[0].analyzable);
+        assert!(rules[0].input_interfaces.is_empty());
+    }
 }
 
 #[test]
@@ -946,7 +1040,9 @@ fn drop_policy_without_a_recognized_hook_is_preserved_as_unknown() {
         .unwrap();
     assert_eq!(rules.len(), 2);
     assert!(rules.iter().all(|rule| {
-        rule.hook == Hook::Unknown && rule.verdict == ObservedRuleVerdict::Drop && !rule.analyzable
+        rule.hook == Hook::Unknown
+            && rule.verdict == ObservedRuleVerdict::PolicyDrop
+            && !rule.analyzable
     }));
 }
 
@@ -1242,7 +1338,7 @@ fn repeated_legacy_predicates_are_preserved_as_unanalyzable_conflicts() {
 }
 
 #[test]
-fn legacy_input_and_forward_drop_policies_are_observed_as_unconditional_drops() {
+fn legacy_input_and_forward_drop_policies_are_observed_as_policy_drops() {
     let rules = parse_iptables_legacy(
         b"*filter\n:INPUT DROP [0:0]\n:FORWARD DROP [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n",
         AddressFamily::Ipv4,
@@ -1255,7 +1351,7 @@ fn legacy_input_and_forward_drop_policies_are_observed_as_unconditional_drops() 
     assert!(
         rules
             .iter()
-            .all(|rule| { rule.verdict == ObservedRuleVerdict::Drop && rule.analyzable })
+            .all(|rule| { rule.verdict == ObservedRuleVerdict::PolicyDrop && rule.analyzable })
     );
 }
 

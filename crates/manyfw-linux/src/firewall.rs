@@ -90,24 +90,25 @@ fn verify_docker_nat_mapping_with(
             program: "nft",
             code: None,
         })?;
-    let ingress_interfaces = docker_ingress_interfaces(mapping, runner).unwrap_or_default();
-    let targets = mapping
-        .targets
-        .iter()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>();
-    let nft_rules = targets
-        .iter()
-        .map(|target| {
-            let mut target_mapping = mapping.clone();
-            target_mapping.targets = vec![*target];
-            nft_json_docker_dnat(&nft_document, &target_mapping, &ingress_interfaces)
-        })
-        .collect::<Option<Vec<_>>>();
-    if let Some(rules) = nft_rules {
-        return Ok(Some(DockerNatEvidence::NftRules(rules)));
+    let Some(nft_entries) = nft_document
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(None);
+    };
+    let (family, nft_family) = if is_ipv4 {
+        (AddressFamily::Ipv4, "ip")
+    } else {
+        (AddressFamily::Ipv6, "ip6")
+    };
+    // The selected iptables frontend need not see legacy hooks. An active
+    // legacy NAT table makes this packet's ordering ambiguous.
+    if runner
+        .legacy_table_names(family)?
+        .is_some_and(|tables| tables.iter().any(|table| table == "nat"))
+    {
+        return Ok(None);
     }
-
     let save_program = if is_ipv4 {
         "iptables-save"
     } else {
@@ -118,8 +119,37 @@ fn verify_docker_nat_mapping_with(
         program: save_program,
         code: None,
     })?;
-    let local_destination = iptables_local_destination_exists(runner, mapping)?;
+    let targets = mapping
+        .targets
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
     let ingress_interfaces = docker_ingress_interfaces(mapping, runner).unwrap_or_default();
+    if nft_has_native_docker_state(nft_entries, nft_family) {
+        // Never fall back from unresolved native Docker state, and do not
+        // certify native evidence if xtables NAT is active or unreadable.
+        // Only the nat table can reorder DNAT; xtables filter leftovers (for
+        // example after switching Docker from its iptables backend) cannot.
+        if !parse_iptables_legacy(saved.as_bytes(), family, &[])
+            .is_some_and(|rules| rules.iter().all(|rule| !rule.table.ends_with("/nat")))
+        {
+            return Ok(None);
+        }
+        let nft_rules = targets
+            .iter()
+            .map(|target| {
+                let mut target_mapping = mapping.clone();
+                target_mapping.targets = vec![*target];
+                nft_json_docker_dnat(&nft_document, &target_mapping, &ingress_interfaces)
+            })
+            .collect::<Option<Vec<_>>>();
+        return Ok(nft_rules.map(DockerNatEvidence::NftRules));
+    }
+
+    if nft_has_competing_prerouting_nat(nft_entries, nft_family) {
+        return Ok(None);
+    }
+    let local_destination = iptables_local_destination_exists(runner, mapping)?;
     let iptables_rules = targets
         .iter()
         .map(|target| {
@@ -139,6 +169,55 @@ fn verify_docker_nat_mapping_with(
             rules,
         }),
     )
+}
+
+fn nft_has_native_docker_state(entries: &[serde_json::Value], family: &str) -> bool {
+    let is_docker_table = |object: &serde_json::Value, field: &str| {
+        nft_may_apply_to_nat_family(object, family)
+            && object.get(field).and_then(serde_json::Value::as_str) == Some("docker-bridges")
+    };
+    entries.iter().any(|entry| {
+        entry
+            .get("table")
+            .is_some_and(|table| is_docker_table(table, "name"))
+            || ["chain", "rule"].iter().any(|kind| {
+                entry
+                    .get(kind)
+                    .is_some_and(|object| is_docker_table(object, "table"))
+            })
+    })
+}
+
+fn nft_has_competing_prerouting_nat(entries: &[serde_json::Value], family: &str) -> bool {
+    // xtables NAT PREROUTING runs at the kernel's dstnat priority. At equal
+    // priority registration order is not a reliable cross-backend proof.
+    const IPTABLES_DSTNAT_PRIORITY: i64 = -100;
+    entries
+        .iter()
+        .filter_map(|entry| entry.get("chain"))
+        .any(|chain| {
+            let field = |name| chain.get(name).and_then(serde_json::Value::as_str);
+            field("hook") == Some("prerouting")
+            && nft_may_apply_to_nat_family(chain, family)
+            && matches!(field("type"), Some("nat") | None)
+            && chain.get("prio").and_then(nft_priority)
+                .is_none_or(|priority| priority <= IPTABLES_DSTNAT_PRIORITY)
+            // The conventional iptables-nft base chain is observed through
+            // iptables-save; don't count the same chain as a second backend.
+            && !(field("family") == Some(family)
+                && field("table") == Some("nat")
+                && field("name") == Some("PREROUTING")
+                && field("type") == Some("nat")
+                && chain.get("prio").and_then(nft_priority) == Some(IPTABLES_DSTNAT_PRIORITY))
+        })
+}
+
+fn nft_may_apply_to_nat_family(object: &serde_json::Value, family: &str) -> bool {
+    match object.get("family").and_then(serde_json::Value::as_str) {
+        Some(observed @ ("ip" | "ip6")) => observed == family,
+        Some("bridge" | "arp" | "netdev") => false,
+        _ => true,
+    }
 }
 
 fn iptables_local_destination_exists(
@@ -234,70 +313,104 @@ fn docker_ingress_interfaces(
     Ok(interfaces)
 }
 
-/// True when an earlier rule in the same Docker NAT chain provably cannot
-/// match this publication's packets: before any statement or verdict, it has
-/// an exact `==` predicate on a different L4 protocol, destination port, or
-/// host destination address. Anything else is treated as possibly shadowing.
-fn nft_rule_provably_disjoint(
+/// A predecessor is harmless only if fully understood and either inert or
+/// proven disjoint before its terminal statement.
+fn nft_predecessor_cannot_shadow(
     expressions: &[serde_json::Value],
     expected_family: &str,
     expected_protocol: &str,
     mapping: &DockerNatMapping,
 ) -> bool {
-    let differs_from_host_port = |right: Option<&serde_json::Value>| {
-        right
-            .and_then(serde_json::Value::as_u64)
-            .is_some_and(|port| port != u64::from(mapping.host_port))
-    };
-    for expression in expressions {
+    let mut disjoint = false;
+    for (index, expression) in expressions.iter().enumerate() {
+        if expression
+            .as_object()
+            .is_none_or(|object| object.len() != 1)
+        {
+            return false;
+        }
         if expression.get("counter").is_some() {
             continue;
         }
         let Some(matcher) = expression.get("match") else {
-            // A statement or verdict executes before any disjoint predicate.
-            return false;
+            let known_terminal = expression.get("dnat").is_some_and(|dnat| {
+                dnat.get("addr")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|addr| addr.parse::<IpAddr>().is_ok())
+                    && dnat
+                        .get("port")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some_and(|port| u16::try_from(port).is_ok())
+            }) || ["accept", "drop", "return"].iter().any(|verdict| {
+                expression
+                    .get(verdict)
+                    .is_some_and(serde_json::Value::is_null)
+            }) || ["jump", "goto"].iter().any(|transfer| {
+                expression
+                    .get(transfer)
+                    .and_then(|value| value.get("target"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|target| !target.is_empty())
+            });
+            return disjoint && known_terminal && index + 1 == expressions.len();
         };
-        if matcher.get("op").and_then(serde_json::Value::as_str) != Some("==") {
+        let op = matcher.get("op").and_then(serde_json::Value::as_str);
+        let right = matcher.get("right");
+        let field = matcher
+            .pointer("/left/payload/field")
+            .and_then(serde_json::Value::as_str);
+        let protocol = matcher
+            .pointer("/left/payload/protocol")
+            .and_then(serde_json::Value::as_str);
+        let meta = matcher
+            .pointer("/left/meta/key")
+            .and_then(serde_json::Value::as_str);
+        let port = right
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok());
+        if op == Some("!=")
+            && (meta == Some("iifname")
+                && right
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| !name.is_empty() && !name.contains('*'))
+                || matches!(protocol, Some("ip" | "ip6"))
+                    && field == Some("saddr")
+                    && right.and_then(parse_ip_network).is_some())
+        {
             continue;
         }
-        let right = matcher.get("right");
-        if let Some(payload) = matcher.pointer("/left/payload") {
-            let protocol = payload.get("protocol").and_then(serde_json::Value::as_str);
-            let field = payload.get("field").and_then(serde_json::Value::as_str);
-            let disjoint = match (protocol, field) {
-                (Some(protocol @ ("tcp" | "udp")), Some("dport")) => {
-                    protocol != expected_protocol || differs_from_host_port(right)
-                }
-                (Some("th"), Some("dport")) => differs_from_host_port(right),
-                (Some(family), Some("daddr")) if family == expected_family => {
-                    let observed = right
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|value| value.parse::<IpAddr>().ok());
-                    matches!((observed, mapping.host_address), (Some(observed), Some(expected)) if observed != expected)
-                }
-                _ => false,
-            };
-            if disjoint {
-                return true;
-            }
-        } else if matcher
-            .pointer("/left/meta/key")
-            .and_then(serde_json::Value::as_str)
-            == Some("l4proto")
-            && right
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|protocol| {
-                    matches!(protocol, "tcp" | "udp") && protocol != expected_protocol
-                })
-        {
-            return true;
+        if op == Some("==") && protocol == Some("th") && field == Some("dport") {
+            let Some(port) = port else { return false };
+            disjoint |= port != mapping.host_port;
+            continue;
         }
+        let mut parsed = NftMatchState::default();
+        if !parse_nft_match(matcher, &mut parsed) {
+            return false;
+        }
+        disjoint |= match (protocol, field, meta) {
+            (Some(protocol @ ("tcp" | "udp")), Some("dport"), _) => {
+                protocol != expected_protocol || port.is_some_and(|port| port != mapping.host_port)
+            }
+            (Some(family), Some("daddr"), _) if family == expected_family => {
+                mapping.host_address.is_some_and(|addr| {
+                    parsed
+                        .destination_subnets
+                        .iter()
+                        .all(|net| !net.contains(&addr))
+                })
+            }
+            (_, _, Some("l4proto")) => right
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|protocol| protocol != expected_protocol),
+            _ => false,
+        };
     }
-    false
+    true
 }
 
-/// iptables-save counterpart of `nft_rule_provably_disjoint`, for a DOCKER
-/// chain rule whose every token was understood by the parser.
+/// Proof of disjointness for an iptables-save rule whose every token was
+/// understood by the parser.
 fn iptables_rule_provably_disjoint(
     destination: Option<&str>,
     protocol: Option<&str>,
@@ -522,10 +635,12 @@ fn nft_json_docker_dnat(
                         .get("expr")
                         .and_then(serde_json::Value::as_array)
                         .is_none_or(|expressions| {
-                            expressions.iter().any(|expression| {
-                                expression.get("match").is_none()
-                                    && expression.get("counter").is_none()
-                            })
+                            !nft_predecessor_cannot_shadow(
+                                expressions,
+                                expected_family,
+                                expected_protocol,
+                                mapping,
+                            )
                         })
             })
         {
@@ -590,10 +705,7 @@ fn nft_json_docker_dnat(
                         .get("expr")
                         .and_then(serde_json::Value::as_array)
                         .is_none_or(|expressions| {
-                            expressions.iter().any(|expression| {
-                                expression.get("match").is_none()
-                                    && expression.get("counter").is_none()
-                            }) && !nft_rule_provably_disjoint(
+                            !nft_predecessor_cannot_shadow(
                                 expressions,
                                 expected_family,
                                 expected_protocol,
@@ -626,6 +738,7 @@ fn nft_json_docker_dnat(
                         .and_then(serde_json::Value::as_str)
                         .is_some_and(|interface| {
                             !interface.is_empty()
+                                && !interface.contains('*')
                                 && !ingress_interfaces.is_empty()
                                 && ingress_interfaces
                                     .iter()
@@ -763,7 +876,8 @@ fn iptables_save_docker_dnat(
                             predicates_supported = false;
                             break;
                         };
-                        if ingress_interfaces.is_empty()
+                        if interface.contains(['+', '*'])
+                            || ingress_interfaces.is_empty()
                             || ingress_interfaces
                                 .iter()
                                 .any(|candidate| candidate == interface)
@@ -808,7 +922,8 @@ fn iptables_save_docker_dnat(
                 "--to-destination" if target.is_none() => target = Some(value),
                 "-m" | "--match" if value == "tcp" || value == "udp" => {}
                 "-i" | "--in-interface"
-                    if !ingress_interfaces.is_empty()
+                    if !value.contains(['+', '*'])
+                        && !ingress_interfaces.is_empty()
                         && ingress_interfaces
                             .iter()
                             .all(|candidate| candidate == value) => {}
@@ -844,9 +959,9 @@ fn iptables_save_docker_dnat(
         if matches_mapping {
             return (!shadowed).then(|| line.to_owned());
         }
-        if jump.is_some()
-            && !(predicates_supported
-                && iptables_rule_provably_disjoint(
+        if !predicates_supported
+            || (jump.is_some()
+                && !iptables_rule_provably_disjoint(
                     destination,
                     protocol,
                     host_port,
@@ -1332,7 +1447,7 @@ fn parse_iptables_legacy(
                     priority: None,
                     handle: None,
                     owner: Ownership::Unknown,
-                    verdict: ObservedRuleVerdict::Drop,
+                    verdict: ObservedRuleVerdict::PolicyDrop,
                     source_subnets: Vec::new(),
                     destination_subnets: Vec::new(),
                     protocol: None,
@@ -1840,7 +1955,7 @@ fn parse_nftables_rules(entries: &[serde_json::Value]) -> Vec<ObservedFirewallRu
                             .and_then(|value| i32::try_from(value).ok()),
                         handle: None,
                         owner: Ownership::Unknown,
-                        verdict: ObservedRuleVerdict::Drop,
+                        verdict: ObservedRuleVerdict::PolicyDrop,
                         source_subnets: Vec::new(),
                         destination_subnets: Vec::new(),
                         protocol: None,
@@ -2073,10 +2188,13 @@ fn parse_nft_match(matcher: &serde_json::Value, state: &mut NftMatchState) -> bo
         .and_then(serde_json::Value::as_str)
         == Some("iifname")
     {
-        return right.as_str().is_some_and(|value| {
-            state.input_interfaces.push(value.into());
-            true
-        });
+        return right
+            .as_str()
+            .filter(|value| !value.contains('*'))
+            .is_some_and(|value| {
+                state.input_interfaces.push(value.into());
+                true
+            });
     }
     if left
         .get("meta")

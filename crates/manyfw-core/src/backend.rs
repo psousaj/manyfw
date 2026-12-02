@@ -196,6 +196,8 @@ pub struct ResourceObservation {
 #[serde(rename_all = "snake_case")]
 pub enum ObservedRuleVerdict {
     Drop,
+    /// A base-chain fallback, not an explicit packet-matching verdict.
+    PolicyDrop,
     Reject,
     Accept,
     Other,
@@ -1412,6 +1414,7 @@ pub fn analyze_foreign_rules(
                 || !matches!(
                     foreign.verdict,
                     ObservedRuleVerdict::Drop
+                        | ObservedRuleVerdict::PolicyDrop
                         | ObservedRuleVerdict::Reject
                         | ObservedRuleVerdict::Unknown
                 )
@@ -1459,6 +1462,11 @@ pub fn analyze_foreign_rules(
                     code: code.into(),
                     detail,
                 });
+            } else if *action == Action::Deny && foreign.verdict == ObservedRuleVerdict::PolicyDrop
+            {
+                analysis.informational.push(format!(
+                    "block rule {rule_id} may overlap {location}; the drop policy applies only to packets that reach the end of the base chain"
+                ));
             } else if *action == Action::Deny
                 && foreign.analyzable
                 && foreign.verdict != ObservedRuleVerdict::Unknown
@@ -1548,7 +1556,14 @@ fn foreign_rule_overlap(
         }
     }
     if !foreign.input_interfaces.is_empty() {
-        if source_interfaces.is_empty() {
+        // Prefix syntax in old or externally supplied observations is not an
+        // exact interface name. Do not use it to rule out an overlap.
+        if source_interfaces.is_empty()
+            || foreign
+                .input_interfaces
+                .iter()
+                .any(|observed| observed.contains(['*', '+']))
+        {
             unknown = true;
         } else if !source_interfaces.iter().any(|selector| {
             matches!(selector, InterfaceSelector::Exact(name)
@@ -1590,8 +1605,13 @@ fn format_foreign_rule(rule: &ObservedFirewallRule) -> String {
         Ownership::Unknown => "unknown".into(),
         value => format!("{value:?}"),
     };
+    let kind = if rule.verdict == ObservedRuleVerdict::PolicyDrop {
+        "foreign drop policy"
+    } else {
+        "foreign rule"
+    };
     format!(
-        "foreign rule table {} chain {} hook {:?} priority {} handle {} owner {}",
+        "{kind} table {} chain {} hook {:?} priority {} handle {} owner {}",
         rule.table, rule.chain, rule.hook, priority, handle, owner
     )
 }
