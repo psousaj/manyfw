@@ -5,6 +5,7 @@ import io
 import importlib.util
 import json
 import pathlib
+import re
 import subprocess
 import tempfile
 import tarfile
@@ -764,6 +765,69 @@ class AcceptanceTests(unittest.TestCase):
         exec(compile(ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])),
                      '<expected packet cases>', 'exec'), namespace)
         self.assertEqual(acceptance.packet_cases(), namespace['expected_cases']())
+
+    def test_each_missing_seam3_scenario_blocks(self):
+        self.assertTrue(self.result()['evidence_gates_passed'])
+        for name in sorted(acceptance.SEAM3_RECOVERY):
+            with self.subTest(name=name):
+                reduced = {n: 'Passed' for n in acceptance.RECOVERY if n != name}
+                (self.recovery / 'status.tsv').write_text(
+                    ''.join(f'{n}\t{s}\n' for n, s in reduced.items()))
+                gate = dict(self.rg, critical_scenarios=dict(reduced, harness_completion='Passed'))
+                self.write(self.recovery, 'issue24-release-gate.json', gate)
+                result = self.result()
+                self.assertFalse(result['evidence_gates_passed'])
+                self.assertIn('recovery scenario not passed: ' + name, result['blockers'])
+
+    def test_previous_recovery_contract_is_refused(self):
+        manifest = json.loads((self.recovery / 'source-manifest.json').read_text())
+        manifest['contract_version'] = 'issue24-linux-packets-v3'
+        self.write(self.recovery, 'source-manifest.json', manifest)
+        self.write(self.recovery, 'issue24-release-gate.json',
+                   dict(self.rg, contract_version='issue24-linux-packets-v3'))
+        self.assertFalse(self.result()['evidence_gates_passed'])
+
+
+class RecoverySuiteContractTests(unittest.TestCase):
+    """The aggregator and the production suite must agree on the contract."""
+
+    KVM = pathlib.Path(__file__).resolve().parents[1]
+    SUITE = KVM / 'suites' / 'production-recovery.sh'
+    LIBRARY = KVM / 'lib' / 'docker-forward-recovery.sh'
+
+    def suite_text(self):
+        return self.SUITE.read_text(encoding='utf-8')
+
+    def suite_critical(self):
+        text = self.suite_text()
+        start = text.index('critical = [')
+        body = text[start + len('critical = '):text.index(']\n', start) + 1]
+        lines = [line.split('#', 1)[0] for line in body.splitlines()]
+        return ast.literal_eval('\n'.join(lines))
+
+    def marked_scenarios(self):
+        text = self.suite_text() + self.LIBRARY.read_text(encoding='utf-8')
+        marked = set(re.findall(r'^\s*mark ([a-z0-9_]+) Passed$', text, re.M))
+        per_mode = re.findall(r'mark "([a-z0-9_]+)_\$mode" Passed', text)
+        modes = set(re.findall(r'^\s*seam3_[a-z_]+ (nftables|iptables)$', text, re.M))
+        marked.update(f'{prefix}_{mode}' for prefix in per_mode for mode in modes)
+        if 'mark "${name}_reload_preserves_manyfw" Passed' in text:
+            marked.update(f'{manager}_reload_preserves_manyfw' for manager in
+                          re.findall(r'^manager_reload_preserves ([a-z]+) ', text, re.M))
+        return marked
+
+    def test_suite_writes_the_recovery_contract_version(self):
+        versions = set(re.findall(r'issue24-linux-packets-v\d+', self.suite_text()))
+        self.assertEqual(versions, {acceptance.RECOVERY_CONTRACT})
+
+    def test_required_recovery_scenarios_are_suite_critical(self):
+        critical = self.suite_critical()
+        self.assertEqual(len(critical), len(set(critical)))
+        self.assertEqual(acceptance.RECOVERY - set(critical), set())
+        self.assertTrue(acceptance.SEAM3_RECOVERY <= acceptance.RECOVERY)
+
+    def test_every_seam3_scenario_is_marked_by_the_suite(self):
+        self.assertEqual(acceptance.SEAM3_RECOVERY - self.marked_scenarios(), set())
 
 
 class SshProbeTimeoutTests(unittest.TestCase):

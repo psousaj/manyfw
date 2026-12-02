@@ -15,9 +15,19 @@ import subprocess
 import tarfile
 
 PACKET_CONTRACT = 'issue24-linux-packets-v5'
-RECOVERY_CONTRACT = 'issue24-linux-packets-v2'
+RECOVERY_CONTRACT = 'issue24-linux-packets-v4'
 CONTRACT = PACKET_CONTRACT
-RECOVERY = set('''partial_apply ambiguous_apply_commit_recovered cli_kill_after_batch
+# nftables-by-default spec, Seam 3: FORWARD recovery, forward-check, manager
+# reload and readable iptables-legacy scenarios required since contract v4.
+SEAM3_RECOVERY = set('''docker_forward_timeout_rollback docker_forward_timeout_rollback_nftables
+docker_forward_timeout_rollback_iptables rollback_timeliness
+docker_forward_cli_kill_rollback docker_forward_cli_kill_rollback_nftables
+docker_forward_reboot_restore docker_forward_reboot_restore_nftables
+docker_forward_container_churn docker_forward_container_churn_nftables
+forward_check_detects_drift forward_check_detects_drift_nftables
+forward_check_detects_drift_iptables ufw_reload_preserves_manyfw
+firewalld_reload_preserves_manyfw legacy_readable_nonconflicting_apply'''.split())
+RECOVERY = SEAM3_RECOVERY | set('''partial_apply ambiguous_apply_commit_recovered cli_kill_after_batch
 ssh_loss_and_recovery successful_confirmation rollback_failure_and_retry
 ambiguous_rollback_commit_retry corrupt_checkpoint_refusal_and_retry
 supervisor_loss_and_restart recovery_arm_mismatch_fails_closed

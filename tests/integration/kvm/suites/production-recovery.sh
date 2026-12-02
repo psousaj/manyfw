@@ -112,7 +112,7 @@ for name in sorted(set(filter(None, names))):
     path = root / relative
     if path.is_file():
         entries.append({"path": relative, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
-pathlib.Path(sys.argv[2]).write_text(json.dumps({"contract_version": "issue24-linux-packets-v3", "sources": entries}, indent=2) + "\n")
+pathlib.Path(sys.argv[2]).write_text(json.dumps({"contract_version": "issue24-linux-packets-v4", "sources": entries}, indent=2) + "\n")
 print(h.hexdigest())
 PY
 )
@@ -134,6 +134,7 @@ PY
 write_release_gate() {
     python3 - "$evidence/status.tsv" "$evidence/issue24-release-gate.json" "${1:-incomplete}" "${guest_teardown:-pending}" <<'PY'
 import json, pathlib, sys
+CONTRACT = "issue24-linux-packets-v4"
 source, target = map(pathlib.Path, sys.argv[1:3])
 statuses = {}
 for row in source.read_text(encoding="utf-8").splitlines():
@@ -159,12 +160,22 @@ critical = [
     "docker_native_nftables", "docker_forward_drop_native_nftables",
     "ufw_coexistence", "firewalld_coexistence",
     "concurrent_external_manager_divergence", "no_global_or_table_flush",
+    # nftables-by-default Seam 3 recovery scenarios.
+    "docker_forward_timeout_rollback", "docker_forward_timeout_rollback_nftables",
+    "docker_forward_timeout_rollback_iptables", "rollback_timeliness",
+    "docker_forward_cli_kill_rollback", "docker_forward_cli_kill_rollback_nftables",
+    "docker_forward_reboot_restore", "docker_forward_reboot_restore_nftables",
+    "docker_forward_container_churn", "docker_forward_container_churn_nftables",
+    "forward_check_detects_drift", "forward_check_detects_drift_nftables",
+    "forward_check_detects_drift_iptables",
+    "ufw_reload_preserves_manyfw", "firewalld_reload_preserves_manyfw",
+    "legacy_readable_nonconflicting_apply",
 ]
 reported = {scenario: statuses.get(scenario, "NotRun") for scenario in critical}
 completed = len(sys.argv) > 3 and sys.argv[3] == "complete"
 reported["harness_completion"] = "Passed" if completed else "NotRun"
 blocked = [scenario for scenario, status in reported.items() if status != "Passed"]
-target.write_text(json.dumps({"contract_version": "issue24-linux-packets-v3",
+target.write_text(json.dumps({"contract_version": CONTRACT,
                               "teardown": sys.argv[4], "suite_type": "production_recovery",
                               "critical_scenarios": reported, "recovery_eligible": not blocked,
                               "release_eligible": False,
@@ -184,6 +195,7 @@ docker_native_forward_policy_v4=""
 docker_native_forward_policy_v6=""
 guest_clock_skewed=no
 firewall_manager_test_started=no
+legacy_rule_inserted=no
 ssh_loss_observed=0
 issue51_diagnostic_name=""
 issue51_capture_log=""
@@ -250,8 +262,12 @@ cleanup() {
             vm_ssh sudo bash -c 'set -e; if command -v ufw >/dev/null; then ufw --force disable; fi; if systemctl cat firewalld.service >/dev/null 2>&1; then systemctl disable --now firewalld.service; fi' \
                 >/dev/null 2>&1 || record_cleanup_failure 'disable test-owned UFW/firewalld manager'
         fi
+        if [[ "$legacy_rule_inserted" == yes ]]; then
+            vm_ssh sudo iptables-legacy -w -D INPUT -p tcp --dport 65499 -j DROP >/dev/null 2>&1 \
+                || record_cleanup_failure 'remove test-owned iptables-legacy rule'
+        fi
         vm_ssh sudo systemctl stop mfw-issue24-v4-listener.service mfw-issue24-v6-listener.service \
-            >/dev/null 2>&1 || true
+            mfw-issue24-reload-listener.service >/dev/null 2>&1 || true
         if vm_ssh sudo test -f /etc/systemd/system/manyfw-recovery.service; then
             vm_ssh sudo systemctl stop manyfw-recovery.service >/dev/null 2>&1 \
                 || record_cleanup_failure 'stop ManyFW recovery supervisor'
@@ -341,6 +357,8 @@ guest_os=$(vm_ssh sudo bash -c '. /etc/os-release; printf "%s" "$PRETTY_NAME"')
 vm_scp_to "$binary" /tmp/manyfw-issue24
 vm_scp_to "$docker_forward_bundle_binary" /tmp/docker-forward-bundle
 vm_scp_to "$KVM_DIR/guest/docker-forward-packet.py" /tmp/issue51-forward-packet.py
+vm_scp_to "$KVM_DIR/guest/docker-forward-probe.py" /tmp/issue51-forward-probe.py
+vm_scp_to "$KVM_DIR/lib/rollback-timeliness.py" /tmp/issue24-rollback-timeliness.py
 vm_scp_to "$REPO_ROOT/packaging/systemd/manyfw-recovery.service" /tmp/manyfw-recovery.service
 vm_scp_to "$KVM_DIR/lib/nft-test-shim.sh" /tmp/issue24-nft-test-shim
 vm_scp_to "$KVM_DIR/lib/wait-transaction.py" /tmp/issue24-wait-transaction.py
@@ -348,6 +366,8 @@ vm_scp_to "$KVM_DIR/lib/redacted-apply.py" /tmp/issue24-redacted-apply.py
 vm_ssh sudo install -m 0755 /tmp/manyfw-issue24 /usr/bin/manyfw
 vm_ssh sudo install -m 0755 /tmp/docker-forward-bundle /usr/local/bin/docker-forward-bundle
 vm_ssh sudo install -m 0755 /tmp/issue51-forward-packet.py /usr/local/bin/issue51-forward-packet
+vm_ssh sudo install -m 0755 /tmp/issue51-forward-probe.py /usr/local/bin/issue51-forward-probe
+vm_ssh sudo install -m 0755 /tmp/issue24-rollback-timeliness.py /usr/local/sbin/issue24-rollback-timeliness
 installed_binary_sha256=$(vm_ssh sudo sha256sum /usr/bin/manyfw | awk '{print $1}')
 [[ "$installed_binary_sha256" == "$binary_sha256" ]] || die 'guest binary hash mismatch'
 printf '%s  /usr/bin/manyfw\n' "$installed_binary_sha256" >"$evidence/installed-binary.sha256"
@@ -568,6 +588,8 @@ capture_remote_evidence() {
     fi
 }
 source "$KVM_DIR/lib/docker-forward.sh"
+# shellcheck source=../lib/docker-forward-recovery.sh
+source "$KVM_DIR/lib/docker-forward-recovery.sh"
 confirm_apply() {
     local transaction_id=$1 token=$2
     printf '%s\n' "$token" | vm_ssh sudo manyfw confirm "$transaction_id"
@@ -1251,6 +1273,17 @@ else
         issue51-forward-native-v6 ipv6
     issue51_run_ip_change_scenario nftables docker-forward-ip-change-nftables
     mark docker_forward_drop_native_nftables Passed
+    # Seam 3 FORWARD recovery in native nftables mode. The reboot scenario
+    # runs last because it resets runtime fixtures in the guest.
+    seam3_forward_timeout_rollback nftables
+    seam3_forward_cli_kill_rollback nftables
+    mark docker_forward_cli_kill_rollback Passed
+    seam3_forward_container_churn nftables
+    mark docker_forward_container_churn Passed
+    seam3_forward_check_drift nftables
+    seam3_forward_reboot_restore nftables
+    mark docker_forward_reboot_restore Passed
+    current_stage=docker_native_nftables
     vm_ssh sudo systemctl is-active --quiet docker
 fi
 if [[ "$docker_config_existed" == yes ]]; then
@@ -1271,6 +1304,12 @@ mark docker_native_nftables "$docker_native_status"
 issue51_run_ip_change_scenario iptables docker-forward-ip-change-iptables
 mark docker_container_ip_change Passed
 mark docker_forward_ip_change Passed
+seam3_forward_timeout_rollback iptables
+mark docker_forward_timeout_rollback Passed
+# Both timeout rollbacks passed the unscaled guest-clock bound.
+mark rollback_timeliness Passed
+seam3_forward_check_drift iptables
+mark forward_check_detects_drift Passed
 
 # External manager mutation during the confirmation window must be preserved;
 # ManyFW records critical divergence and refuses destructive rollback. Once the
@@ -1304,6 +1343,151 @@ assert_same_json_ignoring_counters \
     || die 'manager-divergence retry did not exactly restore the ManyFW checkpoint'
 mark concurrent_external_manager_divergence Passed
 
+# Readable iptables-legacy rules are foreign state that ManyFW analyses. A
+# legacy drop on a disjoint port cannot conflict with an allow for 65434, so
+# Apply must succeed and confirm without changing legacy state. Afterwards the
+# test-owned rule and any legacy table it registered are removed again.
+legacy_readable_nonconflicting_apply() {
+    local name=legacy-readable-nonconflicting output status=0 transaction_id token
+    local legacy_tables_before
+    current_stage=legacy_readable_nonconflicting_apply
+    vm_ssh sudo bash -c 'command -v iptables-legacy && command -v iptables-legacy-save && command -v modprobe' \
+        >"$evidence/$name-tools.txt" \
+        || die 'iptables-legacy tools are unavailable in the disposable guest'
+    vm_ssh sudo bash -c 'cat /proc/net/ip_tables_names 2>/dev/null || true' \
+        >"$evidence/$name-legacy-tables-before.txt"
+    legacy_tables_before=$(cat "$evidence/$name-legacy-tables-before.txt")
+    vm_ssh sudo iptables-legacy-save >"$evidence/$name-legacy-before.rules"
+    legacy_rule_inserted=yes
+    vm_ssh sudo iptables-legacy -w -I INPUT 1 -p tcp --dport 65499 -j DROP
+    vm_ssh sudo iptables-legacy-save >"$evidence/$name-legacy-active.rules"
+    grep -Fx -- '-A INPUT -p tcp -m tcp --dport 65499 -j DROP' \
+        "$evidence/$name-legacy-active.rules" >/dev/null \
+        || die 'test-owned iptables-legacy rule is not readable through iptables-legacy-save'
+    python3 - "$evidence/plan-input-v4.json" "$evidence/$name-input.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+rules = data["policy"]["rules"]
+if len(rules) != 1 or rules[0]["action"] != "Deny":
+    raise SystemExit("unexpected INPUT fixture shape")
+rules[0]["action"] = "Allow"
+with open(sys.argv[2], "w", encoding="utf-8") as target:
+    json.dump(data, target, indent=2)
+    target.write("\n")
+PY
+    vm_scp_to "$evidence/$name-input.json" "/tmp/issue24-$name-input.json"
+    vm_ssh sudo manyfw plan --diagnostic-input "/tmp/issue24-$name-input.json" \
+        >"$evidence/$name-plan.json"
+    python3 - "$evidence/bundle-v4.json" "$evidence/$name-input.json" \
+        "$evidence/$name-plan.json" "$evidence/$name-bundle.json" <<'PY'
+import json, sys
+bundle = json.load(open(sys.argv[1], encoding="utf-8"))
+bundle["input"] = json.load(open(sys.argv[2], encoding="utf-8"))
+plan = json.load(open(sys.argv[3], encoding="utf-8"))["plan"]
+if plan.get("applicability") != "Applicable":
+    raise SystemExit(f"legacy allow plan is not applicable: {plan.get('applicability')}")
+rules = [op["EnsureRule"] for op in plan["operations"] if "EnsureRule" in op]
+if len(rules) != 1 or rules[0].get("action") != "Allow":
+    raise SystemExit("legacy scenario plan must contain exactly one allow rule")
+bundle["plan"] = plan
+with open(sys.argv[4], "w", encoding="utf-8") as target:
+    json.dump(bundle, target, indent=2)
+    target.write("\n")
+PY
+    vm_scp_to "$evidence/$name-bundle.json" "/tmp/issue24-$name-bundle.json"
+    vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-before.json"
+    output=$(apply_plan "/tmp/issue24-$name-bundle.json" 60 2>"$evidence/$name-apply-error.txt") \
+        || status=$?
+    [[ "$status" -eq 0 ]] \
+        || die "Apply refused with readable non-conflicting iptables-legacy rules (see $name-apply-error.txt)"
+    save_apply "$name-apply" "$output"
+    transaction_id=$(APPLY_OUTPUT="$output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["transaction_id"])')
+    token=$(APPLY_OUTPUT="$output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["confirmation_token"])')
+    confirm_apply "$transaction_id" "$token" >"$evidence/$name-confirm.json"
+    wait_state confirmed 10 "$transaction_id" >/dev/null
+    vm_ssh sudo iptables-legacy-save >"$evidence/$name-legacy-after.rules"
+    compare_iptables_policy "$evidence/$name-legacy-active.rules" "$evidence/$name-legacy-after.rules" \
+        || die 'ManyFW Apply changed iptables-legacy state'
+    vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-after.json"
+    assert_foreign_rules_preserved "$evidence/$name-ruleset-before.json" \
+        "$evidence/$name-ruleset-after.json" \
+        || die 'Apply with readable legacy rules changed foreign nftables state'
+    vm_ssh sudo iptables-legacy -w -D INPUT -p tcp --dport 65499 -j DROP
+    legacy_rule_inserted=no
+    # Unload only legacy tables absent before this scenario. A table that was
+    # already registered must instead return to its exact earlier content.
+    vm_ssh sudo bash -c '
+        set -euo pipefail
+        for table in $(cat /proc/net/ip_tables_names 2>/dev/null || true); do
+            if grep -qx -- "$table" <<<"$1"; then continue; fi
+            printf "unloading legacy table module iptable_%s\n" "$table"
+            modprobe -r "iptable_$table"
+        done
+    ' _ "$legacy_tables_before" >"$evidence/$name-legacy-cleanup.txt" 2>&1 \
+        || die "could not unload legacy tables registered by this scenario (see $name-legacy-cleanup.txt)"
+    vm_ssh sudo bash -c 'cat /proc/net/ip_tables_names 2>/dev/null || true' \
+        >"$evidence/$name-legacy-tables-after.txt"
+    python3 - "$evidence/$name-legacy-tables-before.txt" "$evidence/$name-legacy-tables-after.txt" <<'PY' \
+        || die 'kernel iptables-legacy tables were not returned to their pre-scenario set'
+import pathlib, sys
+before, after = (set(pathlib.Path(p).read_text().split()) for p in sys.argv[1:3])
+raise SystemExit(0 if before == after else f"before={sorted(before)} after={sorted(after)}")
+PY
+    vm_ssh sudo iptables-legacy-save >"$evidence/$name-legacy-after-cleanup.rules"
+    compare_iptables_policy "$evidence/$name-legacy-before.rules" \
+        "$evidence/$name-legacy-after-cleanup.rules" \
+        || die 'iptables-legacy state was not restored after removing the test rule'
+    mark legacy_readable_nonconflicting_apply Passed
+}
+legacy_readable_nonconflicting_apply
+
+# After a manager reload the ManyFW-owned table must be unchanged and its
+# source-scoped deny must still decide: 127.0.0.1 is silently dropped while
+# 127.0.0.2 (outside the deny, accepted by the manager on lo) reaches the same
+# listener. curl exit 28 is the only accepted drop outcome.
+loopback_verdicts() {
+    local name=$1 planned_status=0 outside_status=0
+    vm_ssh sudo curl --fail --silent --max-time 2 --interface 127.0.0.1 \
+        http://127.0.0.1:65434/ >/dev/null 2>&1 || planned_status=$?
+    vm_ssh sudo curl --fail --silent --max-time "$(scaled 5)" --interface 127.0.0.2 \
+        http://127.0.0.1:65434/ >/dev/null 2>&1 || outside_status=$?
+    printf 'planned_source=127.0.0.1 curl_status=%s expected=28\noutside_source=127.0.0.2 curl_status=%s expected=0\n' \
+        "$planned_status" "$outside_status" >"$evidence/$name.txt"
+    [[ "$planned_status" -eq 28 && "$outside_status" -eq 0 ]]
+}
+reload_listener_start() {
+    vm_ssh sudo systemd-run --unit=mfw-issue24-reload-listener --property=Restart=no \
+        /usr/bin/python3 -m http.server 65434 --bind 127.0.0.1 --directory /tmp
+    for _ in $(seq 1 "$(scaled 20)"); do
+        if vm_ssh sudo curl --fail --silent --max-time 2 --interface 127.0.0.2 \
+            http://127.0.0.1:65434/ >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+manager_reload_preserves() {
+    local name=$1
+    shift
+    current_stage="${name}_reload_preserves_manyfw"
+    seam3_owned_table_snapshot "$evidence/$name-reload-owned-before.json"
+    seam3_owned_table_mentions "$evidence/$name-reload-owned-before.json" 65434 \
+        || die "confirmed ManyFW deny is missing before $name reload"
+    loopback_verdicts "$name-verdicts-before-reload" \
+        || die "ManyFW deny verdict did not hold before $name reload"
+    vm_ssh sudo nft --json list ruleset >"$evidence/$name-reload-ruleset-before.json"
+    vm_ssh sudo "$@" >"$evidence/$name-reload-output.txt" 2>&1
+    vm_ssh sudo nft --json list ruleset >"$evidence/$name-reload-ruleset-after.json"
+    seam3_owned_table_snapshot "$evidence/$name-reload-owned-after.json"
+    assert_same_json_ignoring_counters "$evidence/$name-reload-owned-before.json" \
+        "$evidence/$name-reload-owned-after.json" \
+        || die "$name reload changed the ManyFW-owned table"
+    loopback_verdicts "$name-verdicts-after-reload" \
+        || die "ManyFW deny verdict did not survive $name reload"
+    mark "${name}_reload_preserves_manyfw" Passed
+}
+
 # Real manager installations add foreign input-hook ownership. Supported rules
 # must apply and confirm without changing foreign state. This checks ownership
 # coexistence only, not vendor packet-path compatibility or reachability.
@@ -1314,11 +1498,15 @@ vm_ssh sudo DEBIAN_FRONTEND=noninteractive apt-get install --no-upgrade -y ufw f
 vm_ssh sudo ufw allow 22/tcp
 vm_ssh sudo ufw --force enable
 manager_coexistence ufw
+reload_listener_start || die 'reload test listener did not become ready'
+manager_reload_preserves ufw ufw reload
 vm_ssh sudo ufw --force disable
 vm_ssh sudo firewall-offline-cmd --zone=public --add-service=ssh
 vm_ssh sudo systemctl enable --now firewalld
 manager_coexistence firewalld
+manager_reload_preserves firewalld firewall-cmd --reload
 vm_ssh sudo systemctl disable --now firewalld
+vm_ssh sudo systemctl stop mfw-issue24-reload-listener.service
 mark ufw_coexistence Passed
 mark firewalld_coexistence Passed
 
@@ -1381,6 +1569,19 @@ reports \`recovery_eligible\` only; \`release_eligible\` remains false until the
 separately mandatory generic Linux packet suite and aggregate acceptance gate
 are evaluated. This evidence alone is **not enforcement release approval**.
 No production host deployment or mutation was performed.
+
+Seam 3 FORWARD recovery (nftables-by-default spec) adds, for a bound Docker
+FORWARD drop: deadline rollback in native nftables and iptables Docker modes
+with the published port reachable again; CLI SIGKILL after the batch; exact
+reboot restoration of a checkpoint containing the forward chain; container
+recreation during confirmation (expected retained rollback_failure from
+whole-ruleset divergence, then remediation and \`manyfw recover --rollback\`);
+and \`manyfw forward-check\` in_sync/drifted/in_sync in both modes. Rollback
+timeliness is measured in the guest from /proc/uptime against the persisted
+monotonic deadline with a fixed, unscaled 10-second margin
+(\`lib/rollback-timeliness.py\`); MANYFW_KVM_TIME_SCALE never widens it. UFW
+and firewalld reloads must leave the owned table and its deny verdict intact,
+and readable non-conflicting iptables-legacy rules must not block Apply.
 
 The nftables backend commits each supported batch atomically; a partial
 in-kernel nftables transaction is not representable in this scope. The harness
