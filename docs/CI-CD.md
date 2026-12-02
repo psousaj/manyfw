@@ -171,6 +171,20 @@ the `coverage` artifact. Privileged KVM-only tests stay ignored, so coverage
 reflects unprivileged unit, integration, and fixture tests only. Raise the
 minimum as coverage grows; never lower it to make a change pass.
 
+### Disposable-KVM suites on GitHub-hosted runners
+
+Dispatch `compatibility.yml` manually with `kvm_suites` set to `all` or a
+comma-separated subset (`docker-discovery`, `apply-confirmation`, `planner`,
+`packet-verdicts`, `production-recovery`, `openrc-recovery`). Each suite runs
+in its own `ubuntu-latest` job that enables `/dev/kvm`, runs
+`tests/integration/kvm/run-suite.sh <suite>`, and uploads
+`kvm-evidence-<suite>-<sha>`. The normal compatibility jobs are skipped for
+such a dispatch. The run uses the dispatched ref, so dispatch it on the
+candidate branch. Evidence still needs the candidate-bound gates and review
+in [ADR-0005](adr/0005-scoped-experimental-nftables-apply.md#hosted-runner-execution-environment-2026-12-02)
+before it counts. With the GitHub CLI:
+`gh workflow run compatibility.yml --ref <branch> -f kvm_suites=all`.
+
 ### KVM runner fallback
 
 The POS00191 development host may expose `/dev/kvm` but fail an open or ioctl

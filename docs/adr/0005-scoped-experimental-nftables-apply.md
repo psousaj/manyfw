@@ -660,3 +660,22 @@ not evidence for this candidate. These runs validate only the bounded
 experimental recovery behavior in the named isolated guests. They do not
 establish generic packet acceptance, production authorization, or permission
 to mutate the development host.
+
+## Hosted-runner execution environment (2026-12-02)
+
+The project owner authorized GitHub-hosted, ephemeral `ubuntu-latest` runners
+as an additional host for the existing disposable QEMU/KVM guests. The
+`kvm-suites` job in `compatibility.yml` runs only on manual
+`workflow_dispatch` with an allowlisted `kvm_suites` input, uses read-only
+repository permissions, and calls `tests/integration/kvm/run-suite.sh`. The
+runner host receives only QEMU packages and a udev rule granting `/dev/kvm`
+access; every firewall mutation still happens inside the nested guest each
+suite creates and destroys.
+
+This changes the execution environment, so under the
+[security gate](../SECURITY.md#applyrollback-design-gate) evidence produced
+there counts only after it passes the existing candidate-bound evidence gates
+and review; until such a run passes, no acceptance in this ADR rests on hosted
+runners. Nested-virtualization timing may differ from the WSL KVM runner. It
+does not authorize development/WSL host or production mutation, and the
+self-hosted `privileged-recovery` path is unchanged.

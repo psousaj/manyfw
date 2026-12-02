@@ -83,6 +83,23 @@ class WorkflowContractTests(unittest.TestCase):
             {"ci.yml", "compatibility.yml", "release.yml"},
         )
 
+    def test_kvm_suites_run_only_on_manual_dispatch_with_read_permissions(self) -> None:
+        condition = top_level_job_condition("compatibility.yml", "kvm-suites")
+        self.assertIn("github.event_name == 'workflow_dispatch'", condition)
+        self.assertIn("inputs.kvm_suites != ''", condition)
+        job = "\n".join(workflow_job("compatibility.yml", "kvm-suites"))
+        self.assertIn("runs-on: ubuntu-latest", job)
+        self.assertNotIn("self-hosted", job)
+        self.assertIn("tests/integration/kvm/run-suite.sh", job)
+        # Suite names reach the shell only through the validated matrix.
+        self.assertNotIn("${{ inputs.kvm_suites }}", job)
+        for job_name in ("build", "host-namespace-smoke", "planner-namespace-smoke"):
+            self.assertIn(
+                "inputs.kvm_suites == ''",
+                top_level_job_condition("compatibility.yml", job_name),
+                job_name,
+            )
+
     def test_compatibility_matrix_is_deferred_on_pull_requests(self) -> None:
         source = (WORKFLOWS / "compatibility.yml").read_text(encoding="utf-8")
         self.assertRegex(source, r"(?m)^  pull_request:\s*(?:#.*)?$")

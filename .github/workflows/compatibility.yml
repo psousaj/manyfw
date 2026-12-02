@@ -24,6 +24,13 @@ on:
         description: Completed recovery run containing the recovery-evidence artifact
         required: false
         type: string
+      kvm_suites:
+        description: >-
+          Disposable-KVM suites to run on GitHub-hosted runners: "all" or a
+          comma-separated subset of docker-discovery, apply-confirmation,
+          planner, packet-verdicts, production-recovery, openrc-recovery
+        required: false
+        type: string
   workflow_call:
     inputs:
       qemu_kernel:
@@ -52,6 +59,8 @@ jobs:
   validate-inputs:
     name: validate compatibility inputs
     runs-on: ubuntu-latest
+    outputs:
+      kvm_matrix: ${{ steps.kvm.outputs.matrix }}
     steps:
       - name: Require complete specialized input pairs
         env:
@@ -71,11 +80,30 @@ jobs:
             echo 'candidate_sha and recovery_run_id must be supplied together' >&2
             exit 1
           fi
+      - name: Resolve requested KVM suites
+        id: kvm
+        env:
+          KVM_SUITES: ${{ inputs.kvm_suites }}
+        run: |
+          set -euo pipefail
+          known=(docker-discovery apply-confirmation planner packet-verdicts production-recovery openrc-recovery)
+          requested=()
+          if [[ "$KVM_SUITES" == all ]]; then
+            requested=("${known[@]}")
+          elif [[ -n "$KVM_SUITES" ]]; then
+            IFS=, read -r -a items <<<"$KVM_SUITES"
+            for item in "${items[@]}"; do
+              item=${item// /}
+              [[ " ${known[*]} " == *" $item "* ]] || { echo "unknown KVM suite: $item" >&2; exit 1; }
+              requested+=("$item")
+            done
+          fi
+          printf 'matrix=%s\n' "$(printf '%s\n' "${requested[@]}" | python3 -c 'import json,sys; print(json.dumps(sorted({l.strip() for l in sys.stdin if l.strip()})))')" >>"$GITHUB_OUTPUT"
 
   build:
     name: build ${{ matrix.target }}
     needs: validate-inputs
-    if: github.event_name != 'pull_request' && github.event_name != 'workflow_call' && inputs.qemu_kernel == '' && inputs.candidate_sha == ''
+    if: github.event_name != 'pull_request' && github.event_name != 'workflow_call' && inputs.qemu_kernel == '' && inputs.candidate_sha == '' && inputs.kvm_suites == ''
     strategy:
       fail-fast: false
       matrix:
@@ -129,7 +157,7 @@ jobs:
   host-namespace-smoke:
     name: read-only host discovery in a disposable namespace
     needs: validate-inputs
-    if: inputs.qemu_kernel == '' && inputs.candidate_sha == ''
+    if: inputs.qemu_kernel == '' && inputs.candidate_sha == '' && inputs.kvm_suites == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -158,7 +186,7 @@ jobs:
   planner-namespace-smoke:
     name: isolated planner packet verdicts and no-mutation check
     needs: validate-inputs
-    if: inputs.qemu_kernel == '' && inputs.candidate_sha == ''
+    if: inputs.qemu_kernel == '' && inputs.candidate_sha == '' && inputs.kvm_suites == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -174,7 +202,7 @@ jobs:
 
   distro-smoke:
     name: smoke ${{ matrix.distribution }}
-    if: github.event_name != 'pull_request' && inputs.qemu_kernel == '' && inputs.candidate_sha == ''
+    if: github.event_name != 'pull_request' && inputs.qemu_kernel == '' && inputs.candidate_sha == '' && inputs.kvm_suites == ''
     needs: [validate-inputs, build]
     strategy:
       fail-fast: false
@@ -232,7 +260,7 @@ jobs:
 
   integration-contracts:
     name: integration and recovery contracts
-    if: github.event_name != 'pull_request' && inputs.qemu_kernel == '' && inputs.candidate_sha == ''
+    if: github.event_name != 'pull_request' && inputs.qemu_kernel == '' && inputs.candidate_sha == '' && inputs.kvm_suites == ''
     needs: [validate-inputs, build, distro-smoke]
     runs-on: ubuntu-latest
     steps:
@@ -259,6 +287,54 @@ jobs:
           name: compatibility-status-integration
           path: status/integration.txt
           if-no-files-found: error
+
+
+  kvm-suites:
+    # Owner-authorized (ADR-0005, 2026-12-02): GitHub-hosted runners are
+    # ephemeral VMs; every firewall mutation happens inside the nested
+    # disposable QEMU/KVM guest each suite creates. Manual dispatch only.
+    name: KVM ${{ matrix.suite }}
+    needs: validate-inputs
+    if: github.event_name == 'workflow_dispatch' && inputs.kvm_suites != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.validate-inputs.outputs.kvm_matrix) }}
+    env:
+      MANYFW_VM_ROOT: ${{ runner.temp }}/manyfw-vm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - name: Install QEMU and enable KVM for the runner user
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            qemu-system-x86 qemu-utils cloud-image-utils genisoimage musl-tools jq
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-manyfw-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          grep -cE 'vmx|svm' /proc/cpuinfo
+      - name: Run ${{ matrix.suite }} in a disposable KVM guest
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: tests/integration/kvm/run-suite.sh "$SUITE"
+      - name: Upload candidate-bound evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+        with:
+          name: kvm-evidence-${{ matrix.suite }}-${{ github.sha }}
+          path: ${{ runner.temp }}/manyfw-vm/evidence
+          if-no-files-found: warn
 
   privileged-recovery:
     name: issue #24 privileged recovery evidence

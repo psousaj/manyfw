@@ -11,6 +11,10 @@ Everything that exercises ManyFW beyond `cargo test` lives under this directory:
 | `kvm/guest/` | Programs copied into and run inside the guest. |
 | `kvm/evidence/` | Evidence validators and their offline unit tests. |
 
+Run any suite end to end (build, guest creation, suite, teardown) with
+`tests/integration/kvm/run-suite.sh <suite>`; CI uses the same entry point
+(see `docs/CI-CD.md`). Set `MANYFW_KEEP_VM=1` to keep a failed guest.
+
 Offline validator tests run without a VM:
 `python3 -B -m unittest discover -s tests/integration/kvm/evidence -p 'test_*.py'`.
 
