@@ -337,6 +337,14 @@ seam3_forward_reboot_restore() {
     # container at its planned address to prove the restored drop is live.
     issue51_setup_client_namespace
     seam3_reapply_native_forward_baseline
+    # dockerd may still be starting after the reboot; wait for it (observer
+    # patience only) before starting the fixture container again.
+    local docker_ready=no
+    for _ in $(seq 1 "$(scaled 60)"); do
+        if vm_ssh sudo docker info >/dev/null 2>&1; then docker_ready=yes; break; fi
+        sleep 1
+    done
+    [[ "$docker_ready" == yes ]] || die "Docker daemon did not become ready after reboot: $name"
     vm_ssh sudo docker start issue51-forward >/dev/null
     seam3_wait_container_address "$network" "$address" "$name-after-reboot"
     seam3_probe "$name-after-reboot-dropped" dropped "$seam3_planned_source" \
