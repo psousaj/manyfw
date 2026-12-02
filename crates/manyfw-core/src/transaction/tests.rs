@@ -407,16 +407,16 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         unknowns: Vec::new(),
         explanations: Vec::new(),
     };
-    assert!(
+    assert!(matches!(
         TransactionPlan::from_diagnostic_plan(
             &blocked,
             "tx".into(),
             "domain".into(),
             "fingerprint".into(),
             10,
-        )
-        .is_err()
-    );
+        ),
+        Err(TransactionError::InvalidState)
+    ));
     let operation = PlanOperation::EnsureRule {
         rule_id: "allow-web".into(),
         source: crate::Selector::Cidr("192.0.2.0/24".parse().unwrap()),
@@ -483,16 +483,16 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         }],
         ..applicable
     };
-    assert!(
+    assert!(matches!(
         TransactionPlan::from_diagnostic_plan(
             &foreign,
             "tx".into(),
             "domain".into(),
             "fingerprint".into(),
             10,
-        )
-        .is_err()
-    );
+        ),
+        Err(TransactionError::OwnershipChanged)
+    ));
 }
 
 #[test]
@@ -638,16 +638,16 @@ fn planner_conversion_allows_only_metadata_unknowns_for_docker_forward_drops() {
     unclassified
         .unknowns
         .push("unclassified observation limitation".into());
-    assert!(
+    assert!(matches!(
         TransactionPlan::from_diagnostic_plan(
             &unclassified,
             "forward-deny".into(),
             "nft:inet:manyfw".into(),
             "fingerprint".into(),
             60,
-        )
-        .is_err()
-    );
+        ),
+        Err(TransactionError::InvalidState)
+    ));
 
     let allow = make_plan(crate::Action::Allow);
     assert!(
@@ -783,7 +783,10 @@ fn checkpoint_tampering_is_rejected_before_rollback() {
         .insert("owned".into(), "tampered".into());
     store.save(&record).unwrap();
     let supervisor = TransactionRunner::new(backend, store.clone(), TestClock::at(200), TestTokens);
-    assert!(supervisor.recover().is_err());
+    assert!(matches!(
+        supervisor.recover(),
+        Err(TransactionError::CorruptCheckpoint)
+    ));
     assert_eq!(
         store.load("two").unwrap().unwrap().state,
         TransactionState::RollbackFailure
@@ -796,7 +799,10 @@ fn partial_apply_rolls_back_and_is_not_success() {
     let backend = Backend::new();
     backend.partial.store(true, Ordering::Relaxed);
     let runner = TransactionRunner::new(backend, store.clone(), TestClock::at(1), TestTokens);
-    assert!(runner.start(plan("three")).is_err());
+    assert!(matches!(
+        runner.start(plan("three")),
+        Err(TransactionError::Backend(_))
+    ));
     assert_eq!(
         store.load("three").unwrap().unwrap().state,
         TransactionState::RolledBack
@@ -811,7 +817,10 @@ fn rollback_failure_is_critical_and_sanitizes_diagnostics() {
     backend.fail_rollback.store(true, Ordering::Relaxed);
     backend.partial.store(true, Ordering::Relaxed);
     let runner = TransactionRunner::new(backend, store.clone(), TestClock::at(1), TestTokens);
-    assert!(runner.start(plan("four")).is_err());
+    assert!(matches!(
+        runner.start(plan("four")),
+        Err(TransactionError::Backend(_))
+    ));
     let record = store.load("four").unwrap().unwrap();
     assert_eq!(record.state, TransactionState::RollbackFailure);
     assert!(record.diagnostics.iter().all(|d| !d.contains('\n')));
@@ -918,10 +927,19 @@ fn file_store_rejects_symlinked_records_and_lock_files() {
     fs::hard_link(&outside, directory.join("6c696e6b6564.json")).unwrap();
     let store = FileStore::new(&directory);
 
-    assert!(store.load("record").is_err());
-    assert!(store.load("linked").is_err());
-    assert!(store.list().is_err());
-    assert!(store.acquire_domain_exclusive("domain", "owner").is_err());
+    assert!(matches!(
+        store.load("record"),
+        Err(TransactionError::Store(_))
+    ));
+    assert!(matches!(
+        store.load("linked"),
+        Err(TransactionError::Store(_))
+    ));
+    assert!(matches!(store.list(), Err(TransactionError::Store(_))));
+    assert!(matches!(
+        store.acquire_domain_exclusive("domain", "owner"),
+        Err(TransactionError::Store(_))
+    ));
     assert_eq!(fs::read(&outside).unwrap(), b"must not be read or modified");
 
     let _ = fs::remove_dir_all(&directory);

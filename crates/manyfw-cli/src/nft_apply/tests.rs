@@ -1,5 +1,14 @@
 use super::*;
 
+/// Asserts the error is a backend refusal and returns its message, so tests
+/// check both the error kind and the operator-facing explanation.
+fn backend_message(error: &TransactionError) -> &str {
+    match error {
+        TransactionError::Backend(message) => message,
+        other => panic!("expected a backend refusal, got {other:?}"),
+    }
+}
+
 fn saved_table(expr: Vec<serde_json::Value>) -> String {
     serde_json::json!({"nftables":[
             {"metainfo":{"version":"1.0.9"}},
@@ -30,7 +39,7 @@ fn crafted_forward_allow_is_rejected_by_apply_preflight_guard() {
     *action = Action::Allow;
 
     let error = reject_forward_allow(&operation).unwrap_err();
-    assert!(error.to_string().contains("FORWARD allows are unsupported"));
+    assert!(backend_message(&error).contains("FORWARD allows are unsupported"));
 }
 
 #[test]
@@ -42,11 +51,7 @@ fn crafted_forward_default_drop_is_rejected_by_apply_preflight_guard() {
         managed_resource: Some("forward".into()),
     };
     let error = reject_forward_allow(&operation).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("FORWARD base-chain policies are unsupported")
-    );
+    assert!(backend_message(&error).contains("FORWARD base-chain policies are unsupported"));
 }
 
 #[test]
@@ -423,7 +428,7 @@ fn forward_preflight_refuses_container_address_change_after_planning() {
         |_| Ok(true),
     )
     .unwrap_err();
-    assert!(error.to_string().contains("target addresses changed"));
+    assert!(backend_message(&error).contains("target addresses changed"));
     let mut mutation_started = false;
     let error = run_after_forward_revalidation(
         &plan,
@@ -440,7 +445,7 @@ fn forward_preflight_refuses_container_address_change_after_planning() {
         },
     )
     .unwrap_err();
-    assert!(error.to_string().contains("target addresses changed"));
+    assert!(backend_message(&error).contains("target addresses changed"));
     assert!(
         !mutation_started,
         "stale target must not reach nft mutation"
@@ -466,7 +471,7 @@ fn forward_preflight_refuses_container_address_change_after_planning() {
         |_| Ok(true),
     )
     .unwrap_err();
-    assert!(error.to_string().contains("target addresses changed"));
+    assert!(backend_message(&error).contains("target addresses changed"));
 }
 
 #[test]
@@ -511,13 +516,9 @@ fn live_preflight_conflicts_with_normalized_legacy_rules() {
     };
     let error = validate_foreign_rules(&serde_json::json!({"nftables":[]}), &operations, &legacy)
         .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("allow rule deny-loopback conflicts")
-    );
-    assert!(error.to_string().contains("iptables-legacy/filter"));
-    assert!(error.to_string().contains("resolve the foreign rule"));
+    assert!(backend_message(&error).contains("allow rule deny-loopback conflicts"));
+    assert!(backend_message(&error).contains("iptables-legacy/filter"));
+    assert!(backend_message(&error).contains("resolve the foreign rule"));
 }
 
 #[test]
@@ -566,11 +567,7 @@ fn forward_apply_is_refused_unless_explicitly_enabled() {
         }),
     });
     let error = refuse_disabled_forward(&plan, false).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("FORWARD enforcement is disabled")
-    );
+    assert!(backend_message(&error).contains("FORWARD enforcement is disabled"));
     assert!(refuse_disabled_forward(&plan, true).is_ok());
 }
 
@@ -586,13 +583,19 @@ fn recovery_structure_check_ignores_foreign_conflicts_that_block_apply() {
         rules: Vec::new(),
         limitations: vec!["active legacy IPv4 rules could not be read".into()],
     };
-    assert!(validate_foreign_rules(&state, &operations, &legacy).is_err());
+    assert!(matches!(
+        validate_foreign_rules(&state, &operations, &legacy),
+        Err(TransactionError::Backend(_))
+    ));
 }
 
 #[test]
 fn recovery_structure_check_still_rejects_unowned_input_hook() {
     let (plan, _, state) = interrupted_fixture();
-    assert!(validate_plan_structure_against(&plan, &state, false).is_err());
+    assert!(matches!(
+        validate_plan_structure_against(&plan, &state, false),
+        Err(TransactionError::OwnershipChanged)
+    ));
 }
 
 #[test]
@@ -609,16 +612,8 @@ fn unknown_legacy_state_blocks_live_preflight() {
     };
     let error = validate_foreign_rules(&serde_json::json!({"nftables":[]}), &operations, &legacy)
         .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("legacy firewall state is unknown")
-    );
-    assert!(
-        error
-            .to_string()
-            .contains("active legacy IPv4 rules could not be read")
-    );
+    assert!(backend_message(&error).contains("legacy firewall state is unknown"));
+    assert!(backend_message(&error).contains("active legacy IPv4 rules could not be read"));
 }
 
 #[test]
@@ -867,7 +862,10 @@ fn recovery_storage_directory_rejects_symlinks_and_enforces_root_private_mode() 
     let outside = root.join("outside");
     std::fs::create_dir(&outside).unwrap();
     symlink(&outside, root.join("arm")).unwrap();
-    assert!(NftBackend::prepare_recovery_storage_at(&root, expected_uid).is_err());
+    assert!(matches!(
+        NftBackend::prepare_recovery_storage_at(&root, expected_uid),
+        Err(TransactionError::Store(_))
+    ));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -913,7 +911,10 @@ fn reboot_restore_creates_checkpoint_marker_in_the_exclusive_declaration() {
         .as_array_mut()
         .unwrap()
         .push(serde_json::json!({"flush":{"ruleset":null}}));
-    assert!(reboot_restore_script(&invalid.to_string()).is_err());
+    assert!(matches!(
+        reboot_restore_script(&invalid.to_string()),
+        Err(TransactionError::CorruptCheckpoint)
+    ));
 }
 
 #[test]
@@ -1055,7 +1056,10 @@ fn reboot_checkpoint_json_is_strictly_scoped() {
     for mutate in mutations {
         let mut bad: serde_json::Value = serde_json::from_str(&saved).unwrap();
         mutate(&mut bad);
-        assert!(validate_reboot_checkpoint_json(&bad.to_string()).is_err());
+        assert!(matches!(
+            validate_reboot_checkpoint_json(&bad.to_string()),
+            Err(TransactionError::CorruptCheckpoint)
+        ));
     }
 }
 
@@ -1129,10 +1133,16 @@ fn reboot_authorization_requires_intact_bound_record_and_changed_boot() {
         .unwrap()
         .owned_resources
         .insert("inet foreign".into(), saved.clone());
-    assert!(authorized_reboot_script(&corrupt, &arm, "new").is_err());
+    assert!(matches!(
+        authorized_reboot_script(&corrupt, &arm, "new"),
+        Err(TransactionError::OwnershipChanged)
+    ));
     let mut unbound = record.clone();
     unbound.plan.ownership_fingerprint = "other".into();
-    assert!(authorized_reboot_script(&unbound, &arm, "new").is_err());
+    assert!(matches!(
+        authorized_reboot_script(&unbound, &arm, "new"),
+        Err(TransactionError::OwnershipChanged)
+    ));
     let mut missing = record.clone();
     missing.confirmed_deadline = None;
     assert!(
@@ -1145,15 +1155,15 @@ fn reboot_authorization_requires_intact_bound_record_and_changed_boot() {
 #[test]
 fn reboot_restore_requires_compatible_current_foreign_input_hook() {
     assert!(!compatible_input_hook(&serde_json::json!({"nftables":[]})).unwrap());
-    assert!(compatible_input_hook(&serde_json::json!({})).is_err());
-    assert!(
-        compatible_input_hook(&serde_json::json!({"nftables":[{"flowtable":{
-            "family":"inet", "table":"foreign", "name":"ft", "hook":"ingress"
-        }}]}))
-        .unwrap_err()
-        .to_string()
-        .contains("flowtable/offload")
-    );
+    assert!(matches!(
+        compatible_input_hook(&serde_json::json!({})),
+        Err(TransactionError::Backend(_))
+    ));
+    let flowtable = compatible_input_hook(&serde_json::json!({"nftables":[{"flowtable":{
+        "family":"inet", "table":"foreign", "name":"ft", "hook":"ingress"
+    }}]}))
+    .unwrap_err();
+    assert!(backend_message(&flowtable).contains("flowtable/offload"));
     for family in ["ip", "ip6", "inet"] {
         for policy in ["accept", "drop"] {
             assert!(
@@ -1166,12 +1176,12 @@ fn reboot_restore_requires_compatible_current_foreign_input_hook() {
         }
     }
     for family in ["ip", "ip6", "inet", "unknown"] {
-        assert!(
+        assert!(matches!(
             compatible_input_hook(&serde_json::json!({"nftables":[{"chain":{
                 "family":family, "table":"foreign", "name":"input", "hook":"input"
-            }}]}))
-            .is_err()
-        );
+            }}]})),
+            Err(TransactionError::Backend(_))
+        ));
     }
     // Independently reconstructed foreign forwarding/NAT state is not
     // restored or required to equal the pre-reboot whole-ruleset snapshot.
@@ -1222,11 +1232,17 @@ fn reboot_batch_guard_refuses_present_tables_and_foreign_input_changes() {
     let present = serde_json::json!({"nftables":[{"table":{
         "family":"inet", "name":"manyfw", "comment":"divergent"
     }}]});
-    assert!(absent_reboot_fingerprint(present).is_err());
+    assert!(matches!(
+        absent_reboot_fingerprint(present),
+        Err(TransactionError::OwnershipChanged)
+    ));
     let foreign = serde_json::json!({"nftables":[{"chain":{
         "family":"inet", "table":"foreign", "hook":"input"
     }}]});
-    assert!(absent_reboot_fingerprint(foreign).is_err());
+    assert!(matches!(
+        absent_reboot_fingerprint(foreign),
+        Err(TransactionError::Backend(_))
+    ));
     let rebuilt = serde_json::json!({"nftables":[{"table":{
         "family":"ip", "name":"foreign"
     }}]});
@@ -1593,7 +1609,10 @@ fn checkpoint_accepts_only_captured_reject_code_forms() {
         for invalid in ["admin-prohibited", "port-unreachable; flush ruleset"] {
             let mut bad: serde_json::Value = serde_json::from_str(&saved).unwrap();
             bad["nftables"][3]["rule"]["expr"][2]["reject"]["expr"] = invalid.into();
-            assert!(validate_reboot_checkpoint_json(&bad.to_string()).is_err());
+            assert!(matches!(
+                validate_reboot_checkpoint_json(&bad.to_string()),
+                Err(TransactionError::CorruptCheckpoint)
+            ));
         }
     }
 }
@@ -1927,8 +1946,14 @@ fn port_rendering_rejects_wildcards_and_formats_ranges_deterministically() {
         .unwrap(),
         "{ 80-82 }"
     );
-    assert!(nft_ports(&PortScope::Any).is_err());
-    assert!(nft_ports(&PortScope::NotApplicable).is_err());
+    assert!(matches!(
+        nft_ports(&PortScope::Any),
+        Err(TransactionError::Backend(_))
+    ));
+    assert!(matches!(
+        nft_ports(&PortScope::NotApplicable),
+        Err(TransactionError::Backend(_))
+    ));
 }
 
 #[test]
@@ -1945,5 +1970,8 @@ fn inet_defaults_are_scoped_to_the_explicit_address_family() {
         default_rule(AddressFamily::Ipv6, Action::Deny).unwrap(),
         Some("meta nfproto ipv6 drop")
     );
-    assert!(default_rule(AddressFamily::Ipv6, Action::Reject).is_err());
+    assert!(matches!(
+        default_rule(AddressFamily::Ipv6, Action::Reject),
+        Err(TransactionError::Backend(_))
+    ));
 }

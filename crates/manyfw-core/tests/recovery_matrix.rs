@@ -293,11 +293,10 @@ fn recovery_matrix_reports_supported_scenarios() {
         ..FixtureBackend::new()
     };
     let store = Arc::new(MemoryStore::default());
-    assert!(
-        runner(backend.clone(), store.clone(), 0)
-            .start(plan("partial"))
-            .is_err()
-    );
+    assert!(matches!(
+        runner(backend.clone(), store.clone(), 0).start(plan("partial")),
+        Err(TransactionError::Backend(_))
+    ));
     assert_eq!(backend.fingerprint(), "before");
 
     println!("Passed: rollback failure is terminal and visible");
@@ -307,11 +306,10 @@ fn recovery_matrix_reports_supported_scenarios() {
         ..FixtureBackend::new()
     };
     let store = Arc::new(MemoryStore::default());
-    assert!(
-        runner(backend, store.clone(), 0)
-            .start(plan("rollback-failure"))
-            .is_err()
-    );
+    assert!(matches!(
+        runner(backend, store.clone(), 0).start(plan("rollback-failure")),
+        Err(TransactionError::Backend(_))
+    ));
     assert_eq!(
         store.load("rollback-failure").unwrap().unwrap().state,
         TransactionState::RollbackFailure
@@ -403,7 +401,10 @@ fn independent_supervisor_retries_transient_rollback_failure() {
     // Let the confirmation deadline expire, then have the independent worker
     // encounter one transient rollback failure and persist its terminal state.
     let expired = RecoverySupervisor::new(backend.clone(), store.clone(), TestClock::at(20));
-    assert!(expired.recover().is_err());
+    assert!(matches!(
+        expired.recover(),
+        Err(TransactionError::Backend(_))
+    ));
     assert_eq!(
         store.load("supervisor-retry").unwrap().unwrap().state,
         TransactionState::RollbackFailure
@@ -437,7 +438,10 @@ fn rollback_failure_persistence_error_keeps_record_recoverable_without_lock_leak
         .start(plan("rollback-store-failure"))
         .expect("start transaction");
     backend.fail_rollback.store(true, Ordering::SeqCst);
-    assert!(transaction.rollback("rollback-store-failure").is_err());
+    assert!(matches!(
+        transaction.rollback("rollback-store-failure"),
+        Err(TransactionError::Store(_))
+    ));
     assert_eq!(
         store.load("rollback-store-failure").unwrap().unwrap().state,
         TransactionState::Rollback
@@ -445,11 +449,11 @@ fn rollback_failure_persistence_error_keeps_record_recoverable_without_lock_leak
 
     // The durable unresolved record still prevents a new transaction even
     // though the lock is released for the independent supervisor to recover.
-    assert!(
+    assert!(matches!(
         file_runner(backend.clone(), store.clone(), 0)
-            .start(plan("blocked-by-unresolved-rollback"))
-            .is_err()
-    );
+            .start(plan("blocked-by-unresolved-rollback")),
+        Err(TransactionError::Busy)
+    ));
     backend.fail_rollback.store(false, Ordering::SeqCst);
     let supervisor = RecoverySupervisor::new(backend.clone(), store.clone(), TestClock::at(20));
     assert_eq!(
@@ -560,7 +564,10 @@ fn rollback_failure_keeps_domain_reserved_for_administrative_recovery() {
         ..FixtureBackend::new()
     };
     let runner = file_runner(backend, store.clone(), 0);
-    assert!(runner.start(plan("rollback-failed")).is_err());
+    assert!(matches!(
+        runner.start(plan("rollback-failed")),
+        Err(TransactionError::Backend(_))
+    ));
     assert_eq!(
         store.load("rollback-failed").unwrap().unwrap().state,
         TransactionState::RollbackFailure
