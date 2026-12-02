@@ -1,4 +1,3 @@
-
 use super::*;
 use manyfw_core::docker::{
     CollectionOutcome, DockerDiscovery, IdentitySource, NetworkMode, ObservedPublishedEndpoint,

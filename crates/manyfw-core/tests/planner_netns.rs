@@ -68,9 +68,6 @@ fn planner_input() -> PlannerInput {
     fn dimension<T>() -> host::DimensionObservation<T> {
         host::DimensionObservation {
             records: Vec::new(),
-            alternative_records: Vec::new(),
-            completeness: host::Completeness::Complete,
-            outcome: host::CollectionOutcome::Complete,
             interval: host::CollectionInterval {
                 started_at: 10,
                 finished_at: 20,
@@ -79,8 +76,7 @@ fn planner_input() -> PlannerInput {
                 source: "isolated-planner-test".into(),
                 operation: "read-only-fixture".into(),
             }],
-            alternative_provenance: Vec::new(),
-            limitations: Vec::new(),
+            ..manyfw_core::fixtures::host_dimension(Vec::new())
         }
     }
     let docker = docker::DockerDiscoveryResult {
@@ -88,16 +84,12 @@ fn planner_input() -> PlannerInput {
             started_at: 10,
             finished_at: 20,
         },
-        outcome: docker::CollectionOutcome::Complete,
-        completeness: docker::Completeness::Complete,
-        firewall_mode: docker::DockerFirewallMode::Unknown,
         containers: Vec::new(),
-        diagnostics: Vec::new(),
         provenance: docker::Provenance {
             source: "isolated-planner-test".into(),
             operation: "read-only-fixture".into(),
         },
-        limitations: Vec::new(),
+        ..manyfw_core::fixtures::docker_result()
     };
     let host = host::HostNetworkObservation {
         namespace: host::NamespaceScope {
@@ -113,7 +105,7 @@ fn planner_input() -> PlannerInput {
         listeners: dimension(),
         routes: dimension(),
         tailscale: dimension(),
-        diagnostics: Vec::new(),
+        ..manyfw_core::fixtures::host_observation()
     };
     let observation = BackendObservation {
         backend: BackendKind::Nftables,
@@ -171,12 +163,7 @@ fn planner_input() -> PlannerInput {
         },
         observation: snapshot::ObservationSnapshot::compose(docker, host),
         backend: BackendCapabilityObservation {
-            nft_runtime: Some(manyfw_core::backend::NftRuntimeCapability {
-                nf_tables: CapabilityState::Supported,
-                nft_binary: CapabilityState::Supported,
-                nft_version: Some("nftables v1.1.3 (stable)".into()),
-                kernel_version: Some("6.8.0".into()),
-            }),
+            nft_runtime: Some(manyfw_core::fixtures::healthy_nft_runtime()),
             observation,
             capabilities,
             family_limitations: Default::default(),

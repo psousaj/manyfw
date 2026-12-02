@@ -6,53 +6,7 @@ use crate::{docker, host, snapshot};
 use std::collections::BTreeMap;
 
 fn snapshot() -> snapshot::ObservationSnapshot {
-    let interval = docker::CollectionInterval {
-        started_at: 1,
-        finished_at: 2,
-    };
-    let docker = docker::DockerDiscoveryResult {
-        collected_at: interval,
-        outcome: docker::CollectionOutcome::Complete,
-        completeness: docker::Completeness::Complete,
-        firewall_mode: docker::DockerFirewallMode::Unknown,
-        containers: Vec::new(),
-        diagnostics: Vec::new(),
-        provenance: docker::Provenance {
-            source: "test".into(),
-            operation: "fixture".into(),
-        },
-        limitations: Vec::new(),
-    };
-    fn dimension<T>(interval: host::CollectionInterval) -> host::DimensionObservation<T> {
-        host::DimensionObservation {
-            records: Vec::new(),
-            alternative_records: Vec::new(),
-            completeness: host::Completeness::Complete,
-            outcome: host::CollectionOutcome::Complete,
-            interval,
-            provenance: Vec::new(),
-            alternative_provenance: Vec::new(),
-            limitations: Vec::new(),
-        }
-    }
-    let hi = host::CollectionInterval {
-        started_at: 1,
-        finished_at: 2,
-    };
-    let host = host::HostNetworkObservation {
-        namespace: host::NamespaceScope {
-            kind: host::NamespaceKind::CurrentNetworkNamespace,
-            description: "test".into(),
-        },
-        collected_at: hi,
-        interfaces: dimension(hi),
-        addresses: dimension(hi),
-        listeners: dimension(hi),
-        routes: dimension(hi),
-        tailscale: dimension(hi),
-        diagnostics: Vec::new(),
-    };
-    snapshot::ObservationSnapshot::compose(docker, host)
+    crate::fixtures::empty_snapshot()
 }
 
 fn input(capability: CapabilityState) -> PlannerInput {
@@ -106,21 +60,7 @@ fn input(capability: CapabilityState) -> PlannerInput {
         rules: Vec::new(),
         limitations: Vec::new(),
     };
-    let capabilities = BackendCapabilities {
-        backend: BackendKind::Nftables,
-        mode: BackendMode::NativeNftables,
-        ipv4: capability,
-        ipv6: capability,
-        input_hook: capability,
-        forward_hook: capability,
-        hook_priorities: capability,
-        interface_matching: capability,
-        actions: capability,
-        dnat_original_destination: capability,
-        conntrack: capability,
-        docker_user: capability,
-        ownership_boundary: capability,
-    };
+    let capabilities = crate::fixtures::capabilities(capability);
     PlannerInput {
         policy,
         observation: snapshot(),
@@ -128,12 +68,7 @@ fn input(capability: CapabilityState) -> PlannerInput {
             observation,
             capabilities,
             family_limitations: BTreeMap::new(),
-            nft_runtime: Some(NftRuntimeCapability {
-                nf_tables: CapabilityState::Supported,
-                nft_binary: CapabilityState::Supported,
-                nft_version: Some("nftables v1.1.3 (stable)".into()),
-                kernel_version: Some("6.8.0".into()),
-            }),
+            nft_runtime: Some(crate::fixtures::healthy_nft_runtime()),
         },
     }
 }

@@ -1,4 +1,3 @@
-
 use super::*;
 
 fn saved_table(expr: Vec<serde_json::Value>) -> String {
@@ -323,11 +322,10 @@ fn forward_wildcard_host_binding_omits_original_destination_match() {
 #[test]
 fn forward_preflight_refuses_container_address_change_after_planning() {
     use manyfw_core::docker::{
-        CollectionInterval, CollectionOutcome, Completeness, ContainerAddress, ContainerInstance,
-        ContainerObservation, DockerDiscoveryResult, DockerFirewallMode, FieldProvenance,
-        HostBinding, IpFamily, LifecycleState, LogicalIdentity, NetworkMode,
-        ObservedPublishedEndpoint, OperationalStatus, Provenance, PublicationMechanism,
-        TransportProtocol,
+        CollectionInterval, ContainerAddress, ContainerInstance, ContainerObservation,
+        DockerDiscoveryResult, DockerFirewallMode, FieldProvenance, HostBinding, IpFamily,
+        LifecycleState, LogicalIdentity, NetworkMode, ObservedPublishedEndpoint, OperationalStatus,
+        Provenance, PublicationMechanism, TransportProtocol,
     };
     let (mut plan, _, _) = interrupted_fixture();
     let operation = plan
@@ -369,8 +367,6 @@ fn forward_preflight_refuses_container_address_change_after_planning() {
                 started_at: 1,
                 finished_at: 2,
             },
-            outcome: CollectionOutcome::Complete,
-            completeness: Completeness::Complete,
             firewall_mode: DockerFirewallMode::Iptables,
             containers: vec![ContainerObservation {
                 logical_identity: Some(LogicalIdentity {
@@ -412,6 +408,7 @@ fn forward_preflight_refuses_container_address_change_after_planning() {
                 operation: "inspect".into(),
             },
             limitations: vec![],
+            ..manyfw_core::fixtures::docker_result()
         };
     let explicit_host = Some("192.0.2.10".parse().unwrap());
     validate_forward_docker_targets_with(

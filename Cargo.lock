@@ -757,6 +757,7 @@ version = "0.4.0"
 dependencies = [
  "ipnet",
  "libc",
+ "manyfw-core",
  "serde",
  "serde_json",
  "sha2",

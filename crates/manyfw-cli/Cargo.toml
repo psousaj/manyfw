@@ -21,6 +21,10 @@ serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 tokio = { version = "1.38", features = ["rt"] }
 
+
+[dev-dependencies]
+manyfw-core = { path = "../manyfw-core", features = ["test-support"] }
+
 [features]
 # TODO(#51): FORWARD drop enforcement for published Docker destinations is a
 # proposed, not yet accepted, scope (ADR-0005 amendment / ADR-0006). It is

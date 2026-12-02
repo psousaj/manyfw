@@ -2,12 +2,12 @@
 //! used by `tests/planner_readonly_namespace.sh`.
 
 use manyfw_core::backend::{
-    AddressFamily, BackendCapabilities, BackendCapabilityObservation, BackendKind, BackendMode,
-    BackendObservation, CapabilityState, Hook, HookObservation, Ownership, PacketPath,
-    PlannerInput, ResourceObservation,
+    AddressFamily, BackendCapabilityObservation, BackendKind, BackendMode, BackendObservation,
+    CapabilityState, Hook, HookObservation, Ownership, PacketPath, PlannerInput,
+    ResourceObservation,
 };
 use manyfw_core::docker::{
-    CollectionInterval as DockerInterval, CollectionOutcome as DockerOutcome, Completeness,
+    CollectionInterval as DockerInterval, CollectionOutcome as DockerOutcome,
     DockerDiscoveryResult, Provenance,
 };
 use manyfw_core::host::{
@@ -38,15 +38,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let docker = DockerDiscoveryResult {
         collected_at: interval,
         outcome: DockerOutcome::Complete,
-        completeness: Completeness::Complete,
-        firewall_mode: manyfw_core::docker::DockerFirewallMode::Unknown,
         containers: Vec::new(),
-        diagnostics: Vec::new(),
         provenance: Provenance {
             source: "test".into(),
             operation: "fixture".into(),
         },
-        limitations: Vec::new(),
+        ..manyfw_core::fixtures::docker_result()
     };
     let host_interval = HostInterval {
         started_at: 1,
@@ -55,13 +52,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fn dimension<T>(interval: HostInterval) -> DimensionObservation<T> {
         DimensionObservation {
             records: Vec::new(),
-            alternative_records: Vec::new(),
-            completeness: manyfw_core::host::Completeness::Complete,
             outcome: HostOutcome::Complete,
             interval,
-            provenance: Vec::new(),
-            alternative_provenance: Vec::new(),
-            limitations: Vec::new(),
+            ..manyfw_core::fixtures::host_dimension(Vec::new())
         }
     }
     let host = HostNetworkObservation {
@@ -75,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         listeners: dimension(host_interval),
         routes: dimension(host_interval),
         tailscale: dimension(host_interval),
-        diagnostics: Vec::new(),
+        ..manyfw_core::fixtures::host_observation()
     };
     let observation_snapshot = manyfw_core::snapshot::ObservationSnapshot::compose(docker, host);
     let policy = NormalizedPolicy {
@@ -151,31 +144,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rules: Vec::new(),
         limitations: Vec::new(),
     };
-    let capabilities = BackendCapabilities {
-        backend: BackendKind::Nftables,
-        mode: BackendMode::NativeNftables,
-        ipv4: state,
-        ipv6: state,
-        input_hook: state,
-        forward_hook: state,
-        hook_priorities: state,
-        interface_matching: state,
-        actions: state,
-        dnat_original_destination: state,
-        conntrack: state,
-        docker_user: state,
-        ownership_boundary: state,
-    };
+    let capabilities = manyfw_core::fixtures::capabilities(state);
     let input = PlannerInput {
         policy,
         observation: observation_snapshot,
         backend: BackendCapabilityObservation {
-            nft_runtime: Some(manyfw_core::backend::NftRuntimeCapability {
-                nf_tables: CapabilityState::Supported,
-                nft_binary: CapabilityState::Supported,
-                nft_version: Some("nftables v1.1.3 (stable)".into()),
-                kernel_version: Some("6.8.0".into()),
-            }),
+            nft_runtime: Some(manyfw_core::fixtures::healthy_nft_runtime()),
             observation: backend_observation,
             capabilities,
             family_limitations: BTreeMap::new(),

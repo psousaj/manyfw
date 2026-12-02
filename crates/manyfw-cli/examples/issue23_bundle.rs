@@ -213,29 +213,20 @@ fn complete_empty_sources() -> (
     };
     let docker = manyfw_core::docker::DockerDiscoveryResult {
         collected_at: docker_interval,
-        outcome: manyfw_core::docker::CollectionOutcome::Complete,
-        completeness: manyfw_core::docker::Completeness::Complete,
-        firewall_mode: manyfw_core::docker::DockerFirewallMode::Unknown,
         containers: Vec::new(),
-        diagnostics: Vec::new(),
         provenance: manyfw_core::docker::Provenance {
             source: "issue23-integration-fixture".into(),
             operation: "empty-docker-observation".into(),
         },
-        limitations: Vec::new(),
+        ..manyfw_core::fixtures::docker_result()
     };
     fn dimension<T>(
         interval: manyfw_core::host::CollectionInterval,
     ) -> manyfw_core::host::DimensionObservation<T> {
         manyfw_core::host::DimensionObservation {
             records: Vec::new(),
-            alternative_records: Vec::new(),
-            completeness: manyfw_core::host::Completeness::Complete,
-            outcome: manyfw_core::host::CollectionOutcome::Complete,
             interval,
-            provenance: Vec::new(),
-            alternative_provenance: Vec::new(),
-            limitations: Vec::new(),
+            ..manyfw_core::fixtures::host_dimension(Vec::new())
         }
     }
     let host_interval = manyfw_core::host::CollectionInterval {
@@ -253,7 +244,7 @@ fn complete_empty_sources() -> (
         listeners: dimension(host_interval),
         routes: dimension(host_interval),
         tailscale: dimension(host_interval),
-        diagnostics: Vec::new(),
+        ..manyfw_core::fixtures::host_observation()
     };
     (docker, host)
 }

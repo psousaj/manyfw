@@ -28,9 +28,6 @@ fn docker(outcome: docker::CollectionOutcome) -> docker::DockerDiscoveryResult {
 fn dimension<T>(records: Vec<T>) -> host::DimensionObservation<T> {
     host::DimensionObservation {
         records,
-        alternative_records: Vec::new(),
-        completeness: host::Completeness::Complete,
-        outcome: host::CollectionOutcome::Complete,
         interval: host::CollectionInterval {
             started_at: 10,
             finished_at: 20,
@@ -39,8 +36,7 @@ fn dimension<T>(records: Vec<T>) -> host::DimensionObservation<T> {
             source: "fixture".into(),
             operation: "test".into(),
         }],
-        alternative_provenance: Vec::new(),
-        limitations: Vec::new(),
+        ..crate::fixtures::host_dimension(Vec::new())
     }
 }
 

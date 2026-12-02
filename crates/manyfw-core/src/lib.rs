@@ -10,6 +10,9 @@ pub mod audit;
 pub mod backend;
 pub mod docker;
 pub mod explain;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod fixtures;
 pub mod host;
 pub mod planner;
 pub mod snapshot;

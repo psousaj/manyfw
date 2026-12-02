@@ -1,4 +1,3 @@
-
 use super::{
     DiscoveryFormat, docker_observations_match_for_forward, escape_terminal_text,
     render_discovery_human, resolve_discovery_format,

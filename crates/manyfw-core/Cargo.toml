@@ -14,4 +14,11 @@ ipnet = { version = "2", features = ["serde"] }
 serde_json = "1"
 sha2 = "0.10"
 
+[features]
+# Exposes `manyfw_core::fixtures` for tests and test harnesses in other
+# crates. Not part of the production API.
+test-support = []
+
 [dev-dependencies]
+# Enables `fixtures` for this crate's own integration tests and examples.
+manyfw-core = { path = ".", features = ["test-support"] }

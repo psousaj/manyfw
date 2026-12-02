@@ -6,9 +6,6 @@ fn snapshot_for_identities(identities: &[&str]) -> snapshot::ObservationSnapshot
             started_at: 1,
             finished_at: 2,
         },
-        outcome: docker::CollectionOutcome::Complete,
-        completeness: docker::Completeness::Complete,
-        firewall_mode: docker::DockerFirewallMode::Unknown,
         containers: identities
             .iter()
             .enumerate()
@@ -28,26 +25,20 @@ fn snapshot_for_identities(identities: &[&str]) -> snapshot::ObservationSnapshot
                 observed_endpoints: Vec::new(),
             })
             .collect(),
-        diagnostics: Vec::new(),
         provenance: docker::Provenance {
             source: "fixture".into(),
             operation: "read".into(),
         },
-        limitations: Vec::new(),
+        ..crate::fixtures::docker_result()
     };
     fn dimension<T>(records: Vec<T>) -> crate::host::DimensionObservation<T> {
         crate::host::DimensionObservation {
             records,
-            alternative_records: Vec::new(),
-            completeness: crate::host::Completeness::Complete,
-            outcome: crate::host::CollectionOutcome::Complete,
             interval: crate::host::CollectionInterval {
                 started_at: 1,
                 finished_at: 2,
             },
-            provenance: Vec::new(),
-            alternative_provenance: Vec::new(),
-            limitations: Vec::new(),
+            ..crate::fixtures::host_dimension(Vec::new())
         }
     }
     let host = crate::host::HostNetworkObservation {
@@ -64,7 +55,7 @@ fn snapshot_for_identities(identities: &[&str]) -> snapshot::ObservationSnapshot
         listeners: dimension(Vec::<crate::host::SocketListener>::new()),
         routes: dimension(Vec::<crate::host::NetworkRoute>::new()),
         tailscale: dimension(Vec::<crate::host::TailscaleObservation>::new()),
-        diagnostics: Vec::new(),
+        ..crate::fixtures::host_observation()
     };
     snapshot::ObservationSnapshot::compose(docker, host)
 }
@@ -147,9 +138,6 @@ fn explain_golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::Observati
             started_at: 10,
             finished_at: 20,
         },
-        outcome: docker::CollectionOutcome::Complete,
-        completeness: docker::Completeness::Complete,
-        firewall_mode: docker::DockerFirewallMode::Unknown,
         containers: vec![ContainerObservation {
             logical_identity: Some(LogicalIdentity {
                 value: "docker:demo/web".into(),
@@ -165,12 +153,11 @@ fn explain_golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::Observati
             configured_publications: Vec::new(),
             observed_endpoints,
         }],
-        diagnostics: Vec::new(),
         provenance: docker::Provenance {
             source: "fixture".into(),
             operation: "read-only snapshot".into(),
         },
-        limitations: Vec::new(),
+        ..crate::fixtures::docker_result()
     };
 
     let mut listeners = Vec::new();
@@ -215,7 +202,7 @@ fn explain_golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::Observati
         listeners: golden_dimension(listeners),
         routes: golden_dimension(Vec::<crate::host::NetworkRoute>::new()),
         tailscale: golden_dimension(Vec::<crate::host::TailscaleObservation>::new()),
-        diagnostics: Vec::new(),
+        ..crate::fixtures::host_observation()
     };
     // Keep fixture construction explicit: the host-network listener cannot
     // be attributed to Docker without process-level ownership evidence.
@@ -241,9 +228,6 @@ fn explain_golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::Observati
 fn golden_dimension<T>(records: Vec<T>) -> crate::host::DimensionObservation<T> {
     crate::host::DimensionObservation {
         records,
-        alternative_records: Vec::new(),
-        completeness: crate::host::Completeness::Complete,
-        outcome: crate::host::CollectionOutcome::Complete,
         interval: crate::host::CollectionInterval {
             started_at: 10,
             finished_at: 20,
@@ -252,8 +236,7 @@ fn golden_dimension<T>(records: Vec<T>) -> crate::host::DimensionObservation<T> 
             source: "fixture".into(),
             operation: "read-only".into(),
         }],
-        alternative_provenance: Vec::new(),
-        limitations: Vec::new(),
+        ..crate::fixtures::host_dimension(Vec::new())
     }
 }
 
