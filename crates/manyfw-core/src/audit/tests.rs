@@ -350,8 +350,7 @@ fn standalone_host_listener_is_not_reported_as_observed_exposure() {
     );
 }
 
-#[test]
-fn docker_policy_uses_container_port_and_target_addresses_remain_distinct() {
+fn docker_published_port_fixture() -> (crate::NormalizedPolicy, snapshot::ObservationSnapshot) {
     let endpoint = docker::ObservedPublishedEndpoint {
         instance_id: "instance-1".into(),
         host: docker::HostBinding {
@@ -445,6 +444,12 @@ priority = 10
     )
     .unwrap()
     .policy;
+    (policy, snapshot)
+}
+
+#[test]
+fn docker_policy_matches_container_port_for_every_published_target() {
+    let (policy, snapshot) = docker_published_port_fixture();
     let report = evaluate(&policy, &snapshot).unwrap();
     let published = report
         .findings
@@ -469,7 +474,11 @@ priority = 10
     }));
     assert!(explanation.human().contains("gateway=None"));
     assert!(explanation.human().contains("type=Unicast"));
+}
 
+#[test]
+fn docker_published_ports_are_unknown_when_listeners_are_partial() {
+    let (policy, snapshot) = docker_published_port_fixture();
     let mut uncertain_host = snapshot.host();
     uncertain_host.listeners.completeness = host::Completeness::Partial;
     uncertain_host.listeners.outcome = host::CollectionOutcome::Partial;
@@ -484,6 +493,11 @@ priority = 10
             .filter(|finding| finding.category == "PublishedPort")
             .all(|finding| finding.assessment == Assessment::Unknown)
     );
+}
+
+#[test]
+fn docker_published_ports_are_unknown_when_routes_are_partial() {
+    let (policy, snapshot) = docker_published_port_fixture();
     let mut uncertain_route_host = snapshot.host();
     uncertain_route_host.routes.completeness = host::Completeness::Partial;
     uncertain_route_host.routes.outcome = host::CollectionOutcome::Partial;
@@ -507,6 +521,18 @@ priority = 10
             .filter(|finding| finding.category == "PublishedPort")
             .all(|finding| finding.assessment == Assessment::Unknown)
     );
+}
+
+#[test]
+fn docker_published_target_addresses_remain_distinct_in_findings_and_json() {
+    let (policy, snapshot) = docker_published_port_fixture();
+    let report = evaluate(&policy, &snapshot).unwrap();
+    let published = report
+        .findings
+        .iter()
+        .filter(|finding| finding.category == "PublishedPort")
+        .collect::<Vec<_>>();
+
     assert_eq!(
         published
             .iter()
@@ -524,7 +550,11 @@ priority = 10
     let json = report.json().unwrap();
     assert!(json.contains("bridge:172.20.0.3"));
     assert!(json.contains("custom:10.20.0.4"));
+}
 
+#[test]
+fn docker_policy_on_host_port_does_not_match_container_port_rules() {
+    let (policy, snapshot) = docker_published_port_fixture();
     let mut host_port_policy = policy.clone();
     host_port_policy.rules[0].ports = crate::PortScope::Specific(vec![crate::PortRange {
         start: 8080,
@@ -538,7 +568,13 @@ priority = 10
             .filter(|finding| { finding.category == "PublishedPort" })
             .all(|finding| finding.policy.matching_rule_ids.is_empty())
     );
+}
 
+#[test]
+fn docker_published_findings_are_stable_across_endpoint_order() {
+    let (policy, snapshot) = docker_published_port_fixture();
+    let report = evaluate(&policy, &snapshot).unwrap();
+    let json = report.json().unwrap();
     let mut reversed_docker = snapshot.docker();
     reversed_docker.containers[0].observed_endpoints.reverse();
     let reversed_snapshot =

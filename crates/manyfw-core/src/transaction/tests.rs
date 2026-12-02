@@ -495,9 +495,8 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
     ));
 }
 
-#[test]
-fn planner_conversion_allows_only_metadata_unknowns_for_docker_forward_drops() {
-    let make_plan = |action| DiagnosticPlan {
+fn forward_drop_plan(action: crate::Action) -> DiagnosticPlan {
+    DiagnosticPlan {
         version: 1,
         applicability: PlanApplicability::Applicable,
         operations: vec![
@@ -574,22 +573,34 @@ fn planner_conversion_allows_only_metadata_unknowns_for_docker_forward_drops() {
             crate::backend::FORWARD_DROP_HOST_ROUTES_LIMITATION.into(),
         ],
         explanations: Vec::new(),
-    };
+    }
+}
 
-    let plan = make_plan(crate::Action::Deny);
+fn convert_forward_plan(
+    plan: &DiagnosticPlan,
+    id: &str,
+) -> std::result::Result<TransactionPlan, TransactionError> {
+    TransactionPlan::from_diagnostic_plan(
+        plan,
+        id.into(),
+        "nft:inet:manyfw".into(),
+        "fingerprint".into(),
+        60,
+    )
+}
+
+#[test]
+fn planner_conversion_accepts_verified_docker_nat_forward_drop_with_known_limitations() {
+    let plan = forward_drop_plan(crate::Action::Deny);
     assert!(
-        TransactionPlan::from_diagnostic_plan(
-            &plan,
-            "forward-deny".into(),
-            "nft:inet:manyfw".into(),
-            "fingerprint".into(),
-            60,
-        )
-        .is_ok(),
+        convert_forward_plan(&plan, "forward-deny").is_ok(),
         "verified Docker NAT FORWARD drops tolerate only the known scoped limitations"
     );
+}
 
-    let mut missing_input_defaults = plan.clone();
+#[test]
+fn planner_conversion_rejects_forward_drop_missing_input_allow_defaults() {
+    let mut missing_input_defaults = forward_drop_plan(crate::Action::Deny);
     missing_input_defaults.operations.retain(|operation| {
         !matches!(
             operation,
@@ -600,18 +611,14 @@ fn planner_conversion_allows_only_metadata_unknowns_for_docker_forward_drops() {
         )
     });
     assert!(
-        TransactionPlan::from_diagnostic_plan(
-            &missing_input_defaults,
-            "forward-deny".into(),
-            "nft:inet:manyfw".into(),
-            "fingerprint".into(),
-            60,
-        )
-        .is_err(),
+        convert_forward_plan(&missing_input_defaults, "forward-deny").is_err(),
         "exceptional unknowns require the planner's IPv4 and IPv6 INPUT Allow companions"
     );
+}
 
-    let mut missing_ipv6_input_default = plan.clone();
+#[test]
+fn planner_conversion_rejects_forward_drop_missing_ipv6_input_default() {
+    let mut missing_ipv6_input_default = forward_drop_plan(crate::Action::Deny);
     missing_ipv6_input_default.operations.retain(|operation| {
         !matches!(
             operation,
@@ -623,46 +630,35 @@ fn planner_conversion_allows_only_metadata_unknowns_for_docker_forward_drops() {
         )
     });
     assert!(
-        TransactionPlan::from_diagnostic_plan(
-            &missing_ipv6_input_default,
-            "forward-deny".into(),
-            "nft:inet:manyfw".into(),
-            "fingerprint".into(),
-            60,
-        )
-        .is_err(),
+        convert_forward_plan(&missing_ipv6_input_default, "forward-deny").is_err(),
         "exceptional unknowns require both expected INPUT families"
     );
+}
 
-    let mut unclassified = plan.clone();
+#[test]
+fn planner_conversion_rejects_unclassified_unknowns_on_forward_drop() {
+    let mut unclassified = forward_drop_plan(crate::Action::Deny);
     unclassified
         .unknowns
         .push("unclassified observation limitation".into());
     assert!(matches!(
-        TransactionPlan::from_diagnostic_plan(
-            &unclassified,
-            "forward-deny".into(),
-            "nft:inet:manyfw".into(),
-            "fingerprint".into(),
-            60,
-        ),
+        convert_forward_plan(&unclassified, "forward-deny"),
         Err(TransactionError::InvalidState)
     ));
+}
 
-    let allow = make_plan(crate::Action::Allow);
+#[test]
+fn planner_conversion_rejects_metadata_exceptions_for_forward_allows() {
+    let allow = forward_drop_plan(crate::Action::Allow);
     assert!(
-        TransactionPlan::from_diagnostic_plan(
-            &allow,
-            "forward-allow".into(),
-            "nft:inet:manyfw".into(),
-            "fingerprint".into(),
-            60,
-        )
-        .is_err(),
+        convert_forward_plan(&allow, "forward-allow").is_err(),
         "metadata exceptions must not enable FORWARD allows"
     );
+}
 
-    let mut wrong_scope_default = plan;
+#[test]
+fn planner_conversion_rejects_metadata_exceptions_with_forward_default_policy() {
+    let mut wrong_scope_default = forward_drop_plan(crate::Action::Deny);
     wrong_scope_default
         .operations
         .push(PlanOperation::SetManagedDefault {
@@ -672,18 +668,14 @@ fn planner_conversion_allows_only_metadata_unknowns_for_docker_forward_drops() {
             managed_resource: Some("manyfw-forward-v4".into()),
         });
     assert!(
-        TransactionPlan::from_diagnostic_plan(
-            &wrong_scope_default,
-            "forward-deny".into(),
-            "nft:inet:manyfw".into(),
-            "fingerprint".into(),
-            60,
-        )
-        .is_err(),
+        convert_forward_plan(&wrong_scope_default, "forward-deny").is_err(),
         "metadata exceptions must not admit a FORWARD default policy"
     );
+}
 
-    let mut input_deny_default = make_plan(crate::Action::Deny);
+#[test]
+fn planner_conversion_rejects_metadata_exceptions_with_input_default_deny() {
+    let mut input_deny_default = forward_drop_plan(crate::Action::Deny);
     input_deny_default
         .operations
         .push(PlanOperation::SetManagedDefault {
@@ -700,14 +692,7 @@ fn planner_conversion_allows_only_metadata_unknowns_for_docker_forward_drops() {
             reason: "ManyFW-owned input scope".into(),
         });
     assert!(
-        TransactionPlan::from_diagnostic_plan(
-            &input_deny_default,
-            "forward-deny".into(),
-            "nft:inet:manyfw".into(),
-            "fingerprint".into(),
-            60,
-        )
-        .is_err(),
+        convert_forward_plan(&input_deny_default, "forward-deny").is_err(),
         "metadata exceptions must not admit unrelated INPUT default-deny operations"
     );
 }

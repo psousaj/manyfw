@@ -386,8 +386,13 @@ fn native_ipv6_dnat_source_exclusion_must_not_overlap_planned_sources() {
     );
 }
 
-#[test]
-fn iptables_nft_dnat_verification_requires_exact_host_target_and_port() {
+const IPTABLES_EXACT_DNAT: &str = ":PREROUTING ACCEPT [0:0]\n:DOCKER - [0:0]\n-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER\n-A DOCKER -d 198.18.51.1/32 ! -i br-test -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.18.0.2:8080";
+
+fn iptables_dnat_fixture() -> (
+    DockerNatMapping,
+    &'static str,
+    std::collections::BTreeSet<String>,
+) {
     let mapping = DockerNatMapping {
         host_address: Some("198.18.51.1".parse().unwrap()),
         host_port: 18080,
@@ -396,15 +401,26 @@ fn iptables_nft_dnat_verification_requires_exact_host_target_and_port() {
         source_subnets: vec![],
         targets: vec!["172.18.0.2".parse().unwrap()],
     };
-    let exact = ":PREROUTING ACCEPT [0:0]\n:DOCKER - [0:0]\n-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER\n-A DOCKER -d 198.18.51.1/32 ! -i br-test -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.18.0.2:8080";
     let interfaces = std::collections::BTreeSet::from(["eth0".to_owned()]);
+    (mapping, IPTABLES_EXACT_DNAT, interfaces)
+}
+
+fn iptables_dnat_with_earlier_rule(exact: &str, rule: &str) -> String {
+    exact.replace(
+        "\n-A DOCKER -d 198.18.51.1/32",
+        &format!("\n{rule}\n-A DOCKER -d 198.18.51.1/32"),
+    )
+}
+
+#[test]
+fn iptables_nft_dnat_verification_accepts_the_exact_host_target_and_port() {
+    let (mapping, exact, interfaces) = iptables_dnat_fixture();
     assert!(iptables_save_docker_dnat(exact, &mapping, true, &interfaces).is_some());
-    let with_earlier = |rule: &str| {
-        exact.replace(
-            "\n-A DOCKER -d 198.18.51.1/32",
-            &format!("\n{rule}\n-A DOCKER -d 198.18.51.1/32"),
-        )
-    };
+}
+
+#[test]
+fn iptables_nft_dnat_verification_ignores_earlier_publications_that_are_provably_disjoint() {
+    let (mapping, exact, interfaces) = iptables_dnat_fixture();
     // Earlier publications on another port, protocol, or host address are
     // provably disjoint; anything not fully understood still shadows.
     for disjoint in [
@@ -413,25 +429,46 @@ fn iptables_nft_dnat_verification_requires_exact_host_target_and_port() {
         "-A DOCKER -d 198.18.51.7/32 ! -i br-test -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.18.0.9:8080",
     ] {
         assert!(
-            iptables_save_docker_dnat(&with_earlier(disjoint), &mapping, true, &interfaces)
-                .is_some(),
+            iptables_save_docker_dnat(
+                &iptables_dnat_with_earlier_rule(exact, disjoint),
+                &mapping,
+                true,
+                &interfaces
+            )
+            .is_some(),
             "{disjoint}"
         );
     }
+}
+
+#[test]
+fn iptables_nft_dnat_verification_rejects_earlier_rules_that_may_shadow_the_publication() {
+    let (mapping, exact, interfaces) = iptables_dnat_fixture();
     for shadowing in [
         "-A DOCKER -d 198.18.51.1/32 ! -i br-test -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.18.0.9:8080",
         "-A DOCKER -i br-test -j RETURN",
         "-A DOCKER -p tcp -m comment --comment x --dport 18081 -j DROP",
     ] {
         assert!(
-            iptables_save_docker_dnat(&with_earlier(shadowing), &mapping, true, &interfaces)
-                .is_none(),
+            iptables_save_docker_dnat(
+                &iptables_dnat_with_earlier_rule(exact, shadowing),
+                &mapping,
+                true,
+                &interfaces
+            )
+            .is_none(),
             "{shadowing}"
         );
     }
+}
+
+#[test]
+fn iptables_nft_dnat_verification_rejects_unknown_or_bridge_only_interface_sets() {
+    let (mapping, exact, _) = iptables_dnat_fixture();
     assert!(
         iptables_save_docker_dnat(exact, &mapping, true, &std::collections::BTreeSet::new())
-            .is_none()
+            .is_none(),
+        "empty interface set"
     );
     assert!(
         iptables_save_docker_dnat(
@@ -440,47 +477,62 @@ fn iptables_nft_dnat_verification_requires_exact_host_target_and_port() {
             true,
             &std::collections::BTreeSet::from(["br-test".to_owned()])
         )
-        .is_none()
+        .is_none(),
+        "only the excluded bridge interface"
     );
-    assert!(
-        iptables_save_docker_dnat(
-            &exact.replace("! -i br-test", "-s 192.0.2.1"),
-            &mapping,
-            true,
-            &interfaces
-        )
-        .is_none()
-    );
-    assert!(
-        iptables_save_docker_dnat(
-            &exact.replace("198.18.51.1/32 !", "198.18.51.1/32 -d 198.18.51.2/32 !"),
-            &mapping,
-            true,
-            &interfaces
-        )
-        .is_none()
-    );
-    assert!(
-        iptables_save_docker_dnat(
-            &exact.replace("--dport 18080", "--dport 18081 --dport 18080"),
-            &mapping,
-            true,
-            &interfaces
-        )
-        .is_none()
-    );
-    assert!(
-        iptables_save_docker_dnat(
-            &exact.replace(
+}
+
+#[test]
+fn iptables_nft_dnat_verification_rejects_mismatched_rule_predicates() {
+    let (mapping, exact, interfaces) = iptables_dnat_fixture();
+    let cases = [
+        (
+            "source predicate instead of interface exclusion",
+            exact.replace("! -i br-test", "-s 192.0.2.1"),
+        ),
+        (
+            "second destination predicate",
+            exact.replace("198.18.51.1/32 !", "198.18.51.1/32 -d 198.18.51.2/32 !"),
+        ),
+        (
+            "duplicate dport",
+            exact.replace("--dport 18080", "--dport 18081 --dport 18080"),
+        ),
+        (
+            "duplicate to-destination",
+            exact.replace(
                 "--to-destination 172.18.0.2:8080",
-                "--to-destination 172.18.0.3:8080 --to-destination 172.18.0.2:8080"
+                "--to-destination 172.18.0.3:8080 --to-destination 172.18.0.2:8080",
             ),
-            &mapping,
-            true,
-            &interfaces
-        )
-        .is_none()
-    );
+        ),
+        (
+            "wider host address range",
+            exact.replace("198.18.51.1/32", "198.18.51.0/24"),
+        ),
+        (
+            "wrong target address",
+            exact.replace("172.18.0.2:8080", "172.18.0.3:8080"),
+        ),
+        (
+            "wrong host port",
+            exact.replace("--dport 18080", "--dport 18081"),
+        ),
+        (
+            "other chain than DOCKER",
+            exact.replace("-A DOCKER", "-A OTHER"),
+        ),
+    ];
+    for (label, rules) in cases {
+        assert!(
+            iptables_save_docker_dnat(&rules, &mapping, true, &interfaces).is_none(),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn iptables_nft_dnat_verification_rejects_inactive_or_shadowed_docker_jump() {
+    let (mapping, exact, interfaces) = iptables_dnat_fixture();
     let inactive = exact.replace(
         "-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER",
         "-A PREROUTING -j RETURN",
@@ -495,45 +547,9 @@ fn iptables_nft_dnat_verification_requires_exact_host_target_and_port() {
     assert!(
         iptables_save_docker_dnat(&shadowed_docker_rule, &mapping, true, &interfaces).is_none()
     );
-    assert!(
-        iptables_save_docker_dnat(
-            &exact.replace("198.18.51.1/32", "198.18.51.0/24"),
-            &mapping,
-            true,
-            &interfaces
-        )
-        .is_none()
-    );
     let wrong_path_predicate = exact.replace("-m addrtype --dst-type LOCAL", "-d 192.0.2.10/32");
     assert!(
         iptables_save_docker_dnat(&wrong_path_predicate, &mapping, true, &interfaces).is_none()
-    );
-    assert!(
-        iptables_save_docker_dnat(
-            &exact.replace("172.18.0.2:8080", "172.18.0.3:8080"),
-            &mapping,
-            true,
-            &interfaces
-        )
-        .is_none()
-    );
-    assert!(
-        iptables_save_docker_dnat(
-            &exact.replace("--dport 18080", "--dport 18081"),
-            &mapping,
-            true,
-            &interfaces
-        )
-        .is_none()
-    );
-    assert!(
-        iptables_save_docker_dnat(
-            &exact.replace("-A DOCKER", "-A OTHER"),
-            &mapping,
-            true,
-            &interfaces
-        )
-        .is_none()
     );
 }
 

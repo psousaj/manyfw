@@ -324,14 +324,69 @@ fn forward_wildcard_host_binding_omits_original_destination_match() {
     }));
 }
 
-#[test]
-fn forward_preflight_refuses_container_address_change_after_planning() {
+fn forward_target_observation(
+    address: &str,
+    host_address: Option<std::net::IpAddr>,
+) -> manyfw_core::docker::DockerDiscoveryResult {
     use manyfw_core::docker::{
         CollectionInterval, ContainerAddress, ContainerInstance, ContainerObservation,
         DockerDiscoveryResult, DockerFirewallMode, FieldProvenance, HostBinding, IpFamily,
         LifecycleState, LogicalIdentity, NetworkMode, ObservedPublishedEndpoint, OperationalStatus,
         Provenance, PublicationMechanism, TransportProtocol,
     };
+    let instance_id = "container-instance-1";
+    DockerDiscoveryResult {
+        collected_at: CollectionInterval {
+            started_at: 1,
+            finished_at: 2,
+        },
+        firewall_mode: DockerFirewallMode::Iptables,
+        containers: vec![ContainerObservation {
+            logical_identity: Some(LogicalIdentity {
+                value: "docker:web".into(),
+                source: manyfw_core::docker::IdentitySource::ManyfwLabel,
+            }),
+            instance: ContainerInstance {
+                id: instance_id.into(),
+                replica_key: instance_id.into(),
+            },
+            lifecycle: LifecycleState::Running,
+            operational_status: OperationalStatus::Running,
+            network_mode: NetworkMode::Bridge,
+            configured_publications: vec![],
+            observed_endpoints: vec![ObservedPublishedEndpoint {
+                instance_id: instance_id.into(),
+                host: HostBinding {
+                    address: host_address,
+                    port: 18080,
+                },
+                container_port: 8080,
+                container_addresses: vec![ContainerAddress {
+                    network: "bridge".into(),
+                    address: address.parse().unwrap(),
+                    provenance: FieldProvenance::DockerInspection,
+                }],
+                protocol: TransportProtocol::Tcp,
+                family: IpFamily::Ipv4,
+                network_mode: NetworkMode::Custom("issue51-test-bridge".into()),
+                mechanism: PublicationMechanism::Unknown(
+                    "Engine binding does not identify the packet path".into(),
+                ),
+                provenance: FieldProvenance::DockerInspection,
+            }],
+        }],
+        diagnostics: vec![],
+        provenance: Provenance {
+            source: "test".into(),
+            operation: "inspect".into(),
+        },
+        limitations: vec![],
+        ..manyfw_core::fixtures::docker_result()
+    }
+}
+
+fn forward_target_plan() -> TransactionPlan {
+    use manyfw_core::docker::{ContainerAddress, FieldProvenance, PublicationMechanism};
     let (mut plan, _, _) = interrupted_fixture();
     let operation = plan
         .operations
@@ -365,77 +420,46 @@ fn forward_preflight_refuses_container_address_change_after_planning() {
         address: "172.18.0.20".parse().unwrap(),
         provenance: FieldProvenance::DockerInspection,
     }];
-    let instance_id = "container-instance-1";
-    let make_observation =
-        |address: &str, host_address: Option<std::net::IpAddr>| DockerDiscoveryResult {
-            collected_at: CollectionInterval {
-                started_at: 1,
-                finished_at: 2,
-            },
-            firewall_mode: DockerFirewallMode::Iptables,
-            containers: vec![ContainerObservation {
-                logical_identity: Some(LogicalIdentity {
-                    value: "docker:web".into(),
-                    source: manyfw_core::docker::IdentitySource::ManyfwLabel,
-                }),
-                instance: ContainerInstance {
-                    id: instance_id.into(),
-                    replica_key: instance_id.into(),
-                },
-                lifecycle: LifecycleState::Running,
-                operational_status: OperationalStatus::Running,
-                network_mode: NetworkMode::Bridge,
-                configured_publications: vec![],
-                observed_endpoints: vec![ObservedPublishedEndpoint {
-                    instance_id: instance_id.into(),
-                    host: HostBinding {
-                        address: host_address,
-                        port: 18080,
-                    },
-                    container_port: 8080,
-                    container_addresses: vec![ContainerAddress {
-                        network: "bridge".into(),
-                        address: address.parse().unwrap(),
-                        provenance: FieldProvenance::DockerInspection,
-                    }],
-                    protocol: TransportProtocol::Tcp,
-                    family: IpFamily::Ipv4,
-                    network_mode: NetworkMode::Custom("issue51-test-bridge".into()),
-                    mechanism: PublicationMechanism::Unknown(
-                        "Engine binding does not identify the packet path".into(),
-                    ),
-                    provenance: FieldProvenance::DockerInspection,
-                }],
-            }],
-            diagnostics: vec![],
-            provenance: Provenance {
-                source: "test".into(),
-                operation: "inspect".into(),
-            },
-            limitations: vec![],
-            ..manyfw_core::fixtures::docker_result()
-        };
-    let explicit_host = Some("192.0.2.10".parse().unwrap());
+    plan
+}
+
+fn explicit_forward_host() -> Option<std::net::IpAddr> {
+    Some("192.0.2.10".parse().unwrap())
+}
+
+#[test]
+fn forward_preflight_accepts_unchanged_container_target_address() {
+    let plan = forward_target_plan();
     validate_forward_docker_targets_with(
         &plan,
-        &make_observation("172.18.0.20", explicit_host),
+        &forward_target_observation("172.18.0.20", explicit_forward_host()),
         |_| Ok(true),
     )
     .unwrap();
+}
+
+#[test]
+fn forward_preflight_refuses_container_address_change_after_planning() {
+    let plan = forward_target_plan();
     let error = validate_forward_docker_targets_with(
         &plan,
-        &make_observation("172.18.0.21", explicit_host),
+        &forward_target_observation("172.18.0.21", explicit_forward_host()),
         |_| Ok(true),
     )
     .unwrap_err();
     assert!(backend_message(&error).contains("target addresses changed"));
+}
+
+#[test]
+fn forward_revalidation_blocks_nft_mutation_when_container_address_changed() {
+    let plan = forward_target_plan();
     let mut mutation_started = false;
     let error = run_after_forward_revalidation(
         &plan,
         || {
             validate_forward_docker_targets_with(
                 &plan,
-                &make_observation("172.18.0.21", explicit_host),
+                &forward_target_observation("172.18.0.21", explicit_forward_host()),
                 |_| Ok(true),
             )
         },
@@ -450,7 +474,11 @@ fn forward_preflight_refuses_container_address_change_after_planning() {
         !mutation_started,
         "stale target must not reach nft mutation"
     );
+}
 
+#[test]
+fn forward_preflight_refuses_explicit_host_binding_when_plan_has_no_host_address() {
+    let mut plan = forward_target_plan();
     let PlanOperation::EnsureRule { host_address, .. } = plan
         .operations
         .iter_mut()
@@ -461,13 +489,15 @@ fn forward_preflight_refuses_container_address_change_after_planning() {
         unreachable!()
     };
     **host_address = None;
-    validate_forward_docker_targets_with(&plan, &make_observation("172.18.0.20", None), |_| {
-        Ok(true)
-    })
+    validate_forward_docker_targets_with(
+        &plan,
+        &forward_target_observation("172.18.0.20", None),
+        |_| Ok(true),
+    )
     .unwrap();
     let error = validate_forward_docker_targets_with(
         &plan,
-        &make_observation("172.18.0.20", explicit_host),
+        &forward_target_observation("172.18.0.20", explicit_forward_host()),
         |_| Ok(true),
     )
     .unwrap_err();
@@ -658,8 +688,7 @@ fn change_document_replaces_only_a_verified_owned_table() {
     assert_eq!(value["nftables"][1]["create"]["table"]["name"], TABLE);
 }
 
-#[test]
-fn managed_default_deny_exceptions_precede_family_drops_and_are_verified() {
+fn managed_default_deny_plan() -> TransactionPlan {
     let (mut plan, _, _) = interrupted_fixture();
     let default = plan
         .operations
@@ -680,15 +709,54 @@ fn managed_default_deny_exceptions_precede_family_drops_and_are_verified() {
             managed_resource: Some("owned".into()),
         }),
     });
+    plan
+}
 
-    let value: serde_json::Value =
-        serde_json::from_str(&build_apply_document(&plan, false).unwrap()).unwrap();
-    let rules = value["nftables"]
+fn managed_default_deny_document(plan: &TransactionPlan) -> serde_json::Value {
+    serde_json::from_str(&build_apply_document(plan, false).unwrap()).unwrap()
+}
+
+fn managed_default_deny_rules(value: &serde_json::Value) -> Vec<&serde_json::Value> {
+    value["nftables"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|command| command["add"].get("rule"))
-        .collect::<Vec<_>>();
+        .collect::<Vec<_>>()
+}
+
+fn observed_established_expression() -> serde_json::Value {
+    serde_json::json!([
+        {"match":{
+            "op":"==",
+            "left":{"ct":{"key":"state"}},
+            "right":{"set":["established","related"]}
+        }},
+        {"accept":null}
+    ])
+}
+
+fn observed_icmpv6_expression() -> serde_json::Value {
+    serde_json::json!([
+        {"match":{
+            "op":"==",
+            "left":{"payload":{"protocol":"icmpv6","field":"type"}},
+            "right":{"set":[
+                "nd-router-solicit",
+                "nd-router-advert",
+                "nd-neighbor-solicit",
+                "nd-neighbor-advert"
+            ]}
+        }},
+        {"accept":null}
+    ])
+}
+
+#[test]
+fn managed_default_deny_exceptions_precede_family_drops() {
+    let plan = managed_default_deny_plan();
+    let value = managed_default_deny_document(&plan);
+    let rules = managed_default_deny_rules(&value);
     assert_eq!(rules.len(), 6);
     assert!(
         rules[0]["comment"]
@@ -731,29 +799,21 @@ fn managed_default_deny_exceptions_precede_family_drops_and_are_verified() {
             .unwrap()
             .starts_with("manyfw-default-v1-")
     );
+}
 
+#[test]
+fn managed_default_deny_exception_comments_are_expected_owned_comments() {
+    let plan = managed_default_deny_plan();
     let expected = expected_owned_comments(&plan);
     assert!(expected.contains("manyfw-exception-v1-established-related"));
     assert!(expected.contains("manyfw-exception-v1-loopback"));
     assert!(expected.contains("manyfw-exception-v1-icmpv6-control"));
     assert_eq!(expected.len(), 6);
-    let mut listed_state = serde_json::json!({"nftables":[
-        {"table":{"family":"inet","name":TABLE,"comment":TABLE_MARKER}},
-        {"chain":{"family":"inet","table":TABLE,"name":"input","type":"filter","hook":"input","prio":CHAIN_PRIORITY,"policy":"accept"}}
-    ]});
-    listed_state["nftables"].as_array_mut().unwrap().extend(
-        rules
-            .iter()
-            .map(|rule| serde_json::json!({"rule":(*rule).clone()})),
-    );
-    let observed_established = serde_json::json!([
-        {"match":{
-            "op":"==",
-            "left":{"ct":{"key":"state"}},
-            "right":{"set":["established","related"]}
-        }},
-        {"accept":null}
-    ]);
+}
+
+#[test]
+fn established_related_expression_verification_rejects_weakened_set() {
+    let observed_established = observed_established_expression();
     assert!(verified_established_related_expression(
         &observed_established
     ));
@@ -765,26 +825,42 @@ fn managed_default_deny_exceptions_precede_family_drops_and_are_verified() {
     assert!(!verified_established_related_expression(
         &weakened_established
     ));
+}
+
+#[test]
+fn icmpv6_control_expression_verification_rejects_weakened_set() {
+    let observed_icmpv6 = observed_icmpv6_expression();
+    assert!(verified_icmpv6_control_expression(&observed_icmpv6));
+    let mut weakened = observed_icmpv6;
+    weakened[0]["match"]["right"]["set"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert!(!verified_icmpv6_control_expression(&weakened));
+}
+
+#[test]
+fn interrupted_plan_verification_accepts_verified_exceptions_and_rejects_altered_default() {
+    let plan = managed_default_deny_plan();
+    let value = managed_default_deny_document(&plan);
+    let rules = managed_default_deny_rules(&value);
+    let mut listed_state = serde_json::json!({"nftables":[
+        {"table":{"family":"inet","name":TABLE,"comment":TABLE_MARKER}},
+        {"chain":{"family":"inet","table":TABLE,"name":"input","type":"filter","hook":"input","prio":CHAIN_PRIORITY,"policy":"accept"}}
+    ]});
+    listed_state["nftables"].as_array_mut().unwrap().extend(
+        rules
+            .iter()
+            .map(|rule| serde_json::json!({"rule":(*rule).clone()})),
+    );
+    let observed_established = observed_established_expression();
     listed_state["nftables"]
         .as_array_mut()
         .unwrap()
         .iter_mut()
         .find(|entry| entry["rule"]["comment"] == "manyfw-exception-v1-established-related")
         .unwrap()["rule"]["expr"] = observed_established;
-    let observed_icmpv6 = serde_json::json!([
-        {"match":{
-            "op":"==",
-            "left":{"payload":{"protocol":"icmpv6","field":"type"}},
-            "right":{"set":[
-                "nd-router-solicit",
-                "nd-router-advert",
-                "nd-neighbor-solicit",
-                "nd-neighbor-advert"
-            ]}
-        }},
-        {"accept":null}
-    ]);
-    assert!(verified_icmpv6_control_expression(&observed_icmpv6));
+    let observed_icmpv6 = observed_icmpv6_expression();
     listed_state["nftables"]
         .as_array_mut()
         .unwrap()
@@ -792,12 +868,6 @@ fn managed_default_deny_exceptions_precede_family_drops_and_are_verified() {
         .find(|entry| entry["rule"]["comment"] == "manyfw-exception-v1-icmpv6-control")
         .unwrap()["rule"]["expr"] = observed_icmpv6.clone();
     NftBackend::verify_interrupted_plan(&plan, &listed_state).unwrap();
-    let mut weakened = observed_icmpv6;
-    weakened[0]["match"]["right"]["set"]
-        .as_array_mut()
-        .unwrap()
-        .pop();
-    assert!(!verified_icmpv6_control_expression(&weakened));
     let mut altered = listed_state;
     altered["nftables"][4]["rule"]["expr"][1] = serde_json::json!({"drop":null});
     assert_eq!(

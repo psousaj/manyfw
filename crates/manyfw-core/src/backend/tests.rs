@@ -1591,8 +1591,7 @@ fn docker_forward_drop_can_create_the_first_owned_forward_chain() {
     );
 }
 
-#[test]
-fn docker_forward_drop_without_an_owned_input_scope_is_blocked_before_conversion() {
+fn docker_forward_drop_input() -> PlannerInput {
     let mut input = input(CapabilityState::Supported);
     input.policy.default_action = Action::Allow;
     input.policy.rules[0].destination = Selector::Docker("web".into());
@@ -1610,6 +1609,12 @@ fn docker_forward_drop_without_an_owned_input_scope_is_blocked_before_conversion
             present: CapabilityState::Supported,
         },
     ]);
+    input
+}
+
+#[test]
+fn docker_forward_drop_without_any_input_scope_is_blocked_before_conversion() {
+    let mut input = docker_forward_drop_input();
     input
         .backend
         .observation
@@ -1640,24 +1645,11 @@ fn docker_forward_drop_without_an_owned_input_scope_is_blocked_before_conversion
         .is_err(),
         "a plan without an owner-bound INPUT default must not reach transaction conversion"
     );
+}
 
-    let mut partial_input = self::input(CapabilityState::Supported);
-    partial_input.policy.default_action = Action::Allow;
-    partial_input.policy.rules[0].destination = Selector::Docker("web".into());
-    partial_input.policy.rules[0].action = Action::Deny;
-    attach_docker_endpoint(&mut partial_input, docker::PublicationMechanism::Nat);
-    partial_input.backend.observation.hooks.extend([
-        HookObservation {
-            hook: Hook::Forward,
-            priority: Some(-300),
-            present: CapabilityState::Supported,
-        },
-        HookObservation {
-            hook: Hook::Prerouting,
-            priority: Some(-100),
-            present: CapabilityState::Supported,
-        },
-    ]);
+#[test]
+fn docker_forward_drop_with_only_ipv4_input_scope_is_blocked_before_conversion() {
+    let mut partial_input = docker_forward_drop_input();
     partial_input
         .backend
         .observation
@@ -1690,24 +1682,11 @@ fn docker_forward_drop_without_an_owned_input_scope_is_blocked_before_conversion
         .is_err(),
         "partial-family INPUT ownership must block before transaction conversion"
     );
+}
 
-    let mut conflicting_input = self::input(CapabilityState::Supported);
-    conflicting_input.policy.default_action = Action::Allow;
-    conflicting_input.policy.rules[0].destination = Selector::Docker("web".into());
-    conflicting_input.policy.rules[0].action = Action::Deny;
-    attach_docker_endpoint(&mut conflicting_input, docker::PublicationMechanism::Nat);
-    conflicting_input.backend.observation.hooks.extend([
-        HookObservation {
-            hook: Hook::Forward,
-            priority: Some(-300),
-            present: CapabilityState::Supported,
-        },
-        HookObservation {
-            hook: Hook::Prerouting,
-            priority: Some(-100),
-            present: CapabilityState::Supported,
-        },
-    ]);
+#[test]
+fn docker_forward_drop_with_conflicting_ipv4_input_ownership_is_blocked() {
+    let mut conflicting_input = docker_forward_drop_input();
     let mut duplicate = conflicting_input
         .backend
         .observation
