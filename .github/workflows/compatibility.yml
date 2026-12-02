@@ -335,6 +335,9 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        with:
+          # One cache per suite: parallel matrix jobs must not race for one key.
+          key: ${{ matrix.suite }}
       - name: Restore cached guest images
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
