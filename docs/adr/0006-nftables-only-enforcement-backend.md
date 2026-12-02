@@ -53,7 +53,14 @@ nftables lacks.
    ManyFW allow targets (owner, table, chain, hook, priority when known).
    Unanalysable foreign rules are possible conflicts. Either outcome makes the
    whole plan non-applicable; Apply never applies a subset. The analysis is
-   repeated at pre-mutation revalidation and is part of the plan fingerprint.
+   repeated against the live state at pre-mutation revalidation and again
+   under the transaction lock; that live re-analysis, not the bundle's
+   recorded observation, is the gate for foreign state. Foreign rule drift
+   since planning that does not create a conflict is reported as an Apply
+   warning. ManyFW-owned state is stricter: a bundle is bound to the
+   `inet manyfw` state it was reviewed against (`manyfw bind`), and Apply
+   refuses under the lock if that owned state changed, so a stale bundle
+   cannot overwrite a newer ManyFW transaction.
 6. **iptables-legacy.** Detected via kernel legacy table names and fixed
    read-only `*-legacy-save` invocations where present. Readable rules join
    the conflict analysis; unreadable or unparseable state is `unknown` and
@@ -61,8 +68,11 @@ nftables lacks.
 7. **JSON apply format.** Apply, checkpoint, and restore use nftables JSON.
    Each transaction stores its JSON document as a versioned change artifact,
    enabling future historical rollback.
-8. **Exclusive creation.** First Apply creates the table exclusively and fails
-   if it already exists.
+8. **Exclusive creation and identity-bound replacement.** First Apply creates
+   the table exclusively and fails if it already exists. Replacement and
+   rollback delete the owned table only by the kernel handle of the verified,
+   marked table in the same atomic batch, so a table recreated by another
+   manager in between makes the batch fail instead of being deleted.
 
 ## Consequences
 

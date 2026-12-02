@@ -324,6 +324,16 @@ Implemented commands:
 - `manyfw plan --diagnostic-input <planner-input.json>` emits a versioned JSON
   planner bundle for integration/diagnostic use. It does not inspect live
   firewall state and does not apply the plan.
+- `manyfw bind --file <planner-bundle.json> [--output <path>]` is read-only. It
+  checks that the bundle is current with its input, reads the ManyFW-owned
+  `inet manyfw` table (verifying its marker), and records its canonical
+  digest (or `absent`) in the bundle as `owned_state_binding`. Apply refuses
+  bundles without this binding; bind immediately before applying.
+- `manyfw forward-check` is read-only (root in the marked guest). It compares
+  the FORWARD drops of the latest confirmed transaction with live Docker
+  identity, publication, and container targets, and reports `in_sync`,
+  `drifted`, `no_forward_rules`, or `unknown` (non-zero exit for drift or
+  unknown). Unknown is never reported as in sync.
 - `manyfw apply --file <planner-bundle.json> --experimental [--timeout N]` is an
   isolated experimental operation, not a supported production firewall
   manager. It requires root in a marked KVM guest, an active explicitly
@@ -340,7 +350,15 @@ Implemented commands:
   mutation and again under the transaction lock. If foreign rules (kernel
   handles ignored) differ from those the bundle observed, Apply proceeds only
   when that live analysis passes and adds a `warnings` entry saying the
-  reviewed diagnostics may be outdated. Apply
+  reviewed diagnostics may be outdated. ManyFW-owned state is stricter: under
+  the transaction lock Apply refuses when the live `inet manyfw` table no
+  longer matches the bundle's `owned_state_binding`, so a stale bundle cannot
+  overwrite a newer ManyFW transaction. Replacement and rollback delete the
+  owned table only by the kernel handle of the verified, marked table in the
+  same atomic batch. When the plan has FORWARD drops, Apply also refuses live
+  netdev or unknown-hook base chains, and its output states that the drops
+  match the container addresses observed at Apply: a container change needs
+  re-plan, bind, and Apply (`manyfw forward-check` reports drift). Apply
   returns a one-time confirmation token and automatically rolls back
   unconfirmed changes at the bounded deadline. After reboot, if the ManyFW
   table is already absent and the recorded checkpoint expected no ManyFW table,

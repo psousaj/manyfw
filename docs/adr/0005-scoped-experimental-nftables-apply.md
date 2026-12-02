@@ -36,9 +36,19 @@ enabled.
   "OUTPUT/FORWARD unsupported" limit for FORWARD drops only. Until accepted,
   default builds refuse FORWARD operations at Apply; the candidate is compiled
   in only with the `experimental-forward` Cargo feature for disposable-KVM
-  evidence runs (TODO(#51): remove the gate on acceptance).
+  evidence runs (TODO(#51): remove the gate on acceptance). Owner decision
+  (2026-12-02): applied drops are bound to the container targets observed at
+  Apply; a container change requires re-plan, bind, and Apply, Apply says so
+  in its output, and the read-only `manyfw forward-check` reports drift.
+  Automatic reconciliation remains a later roadmap item.
 - **Exclusive creation and JSON.** First Apply creates the table exclusively;
-  apply, checkpoint, and restore move to nftables JSON.
+  apply, checkpoint, and restore move to nftables JSON. Replacement and
+  rollback delete the owned table only by its verified kernel handle.
+- **Owned-state binding.** Owner decision (2026-12-02): bundles are bound to
+  the reviewed `inet manyfw` state with the read-only `manyfw bind`; Apply
+  refuses under the transaction lock when that owned state changed. Foreign
+  drift that creates no conflict stays a warning; the live conflict
+  re-analysis is the gate for foreign state.
 
 ## Context and constraints
 
