@@ -337,31 +337,26 @@ seam3_forward_reboot_restore() {
     # container at its planned address to prove the restored drop is live.
     issue51_setup_client_namespace
     seam3_reapply_native_forward_baseline
-    # dockerd may still be starting after the reboot; wait for it (observer
-    # patience only) before starting the fixture container again.
+    # Docker's native nftables backend refuses to start with forwarding
+    # disabled and does not enable it itself; the harness set it with a
+    # runtime sysctl, which the reboot cleared. Restore it in the guest, then
+    # start dockerd and wait for it (observer patience only).
+    vm_ssh sudo sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 \
+        net.ipv6.conf.default.forwarding=1 >/dev/null
+    vm_ssh sudo systemctl reset-failed docker.service docker.socket >/dev/null 2>&1 || true
+    vm_ssh sudo systemctl start docker >/dev/null 2>&1 || true
     local docker_ready=no
     for _ in $(seq 1 "$(scaled 60)"); do
         if vm_ssh sudo docker info >/dev/null 2>&1; then docker_ready=yes; break; fi
         sleep 1
     done
     if [[ "$docker_ready" != yes ]]; then
-        # Capture why dockerd is down after the simulated power loss, then try
-        # one restart. The scenario tests ManyFW restoration, not Docker boot
-        # resilience; the restart is recorded so it stays visible in evidence.
         vm_ssh sudo systemctl status --no-pager docker \
             >"$evidence/$name-docker-status-after-reboot.txt" 2>&1 || true
         vm_ssh sudo journalctl -b --no-pager -u docker -u containerd \
             >"$evidence/$name-docker-journal-after-reboot.txt" 2>&1 || true
-        printf 'dockerd not ready %ss after reboot; restarting once\n' "$(scaled 60)" \
-            >"$evidence/$name-docker-restart-after-reboot.txt"
-        vm_ssh sudo systemctl restart docker \
-            >>"$evidence/$name-docker-restart-after-reboot.txt" 2>&1 || true
-        for _ in $(seq 1 "$(scaled 60)"); do
-            if vm_ssh sudo docker info >/dev/null 2>&1; then docker_ready=yes; break; fi
-            sleep 1
-        done
+        die "Docker daemon did not become ready after reboot: $name"
     fi
-    [[ "$docker_ready" == yes ]] || die "Docker daemon did not become ready after reboot: $name"
     vm_ssh sudo docker start issue51-forward >/dev/null
     seam3_wait_container_address "$network" "$address" "$name-after-reboot"
     seam3_probe "$name-after-reboot-dropped" dropped "$seam3_planned_source" \
