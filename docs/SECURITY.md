@@ -25,7 +25,23 @@ Conflict analysis retains malformed nft rule records and rules from unsupported
 address families as unknown candidates, and uses the first terminal verdict in
 each rule. It considers prerouting drops before INPUT/FORWARD and postrouting
 drops after FORWARD; a known postrouting rule does not falsely block an INPUT
-allow. A FORWARD allow is rejected by pre-mutation validation even when
+allow. An nftables rule in a regular chain is analysed on the hooks of the
+input, forward, or prerouting base chains that provably reach it through
+`jump`/`goto`, and is never treated as fully analysable; if any way into the
+chain is unknown or passes through output or postrouting, or the listing is
+malformed or inconsistent, its hook is unknown and it stays relevant to every
+path. A transfer is a possible drop, except a rule of plain counters and the
+verified `addrtype` match ending in a `jump` (never a `goto`) to a chain that
+holds no rule in the observed listing, which changes neither the packet, nor
+its verdict, nor where evaluation continues. A destination
+address, destination port, or ingress interface never rules out a foreign rule
+that may run in prerouting, and an xtables extension is an unknown verdict at
+its position. This analysis judges a packet within one traversal of the hooks,
+and three limits remain: rules are compared against the field values they
+match even when another foreign rule rewrites that field; `dnat`, `snat`, and
+`masquerade` statements are skipped, not analysed; and output or postrouting base-chain rules are not
+considered for an INPUT allow although locally generated traffic crosses them.
+A FORWARD allow is rejected by pre-mutation validation even when
 presented in a stale or crafted plan.
 
 ## Threat boundaries

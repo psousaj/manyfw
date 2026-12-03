@@ -1474,3 +1474,585 @@ fn backend_version_output_is_parsed_without_conflating_manager_modes() {
     );
     assert_eq!(parse_version(b"version unknown"), None);
 }
+
+/// `(chain, handle, hook, priority, analyzable)` of one observed rule.
+type ObservedHook = (String, Option<u64>, Hook, Option<i32>, bool);
+
+/// Parses `entries` (a JSON array body) and returns every observed rule, in
+/// output order.
+fn observed_hooks(entries: &str) -> Vec<ObservedHook> {
+    parse_nft_rule_observations(format!(r#"{{"nftables":[{entries}]}}"#).as_bytes())
+        .unwrap()
+        .into_iter()
+        .map(|rule| {
+            (
+                rule.chain,
+                rule.handle,
+                rule.hook,
+                rule.priority,
+                rule.analyzable,
+            )
+        })
+        .collect()
+}
+
+const DOCKER_LIKE_FORWARD_CHAINS: &str = r#"
+    {"chain":{"family":"ip","table":"filter","name":"FORWARD","hook":"forward","prio":0,"policy":"accept"}},
+    {"chain":{"family":"ip","table":"filter","name":"DOCKER-FORWARD"}},
+    {"chain":{"family":"ip","table":"filter","name":"DOCKER-BRIDGE"}},
+    {"chain":{"family":"ip","table":"filter","name":"DOCKER"}},
+    {"rule":{"family":"ip","table":"filter","chain":"FORWARD","handle":1,"expr":[{"counter":{}},{"jump":{"target":"DOCKER-FORWARD"}}]}},
+    {"rule":{"family":"ip","table":"filter","chain":"DOCKER-FORWARD","handle":2,"expr":[{"jump":{"target":"DOCKER-BRIDGE"}}]}},
+    {"rule":{"family":"ip","table":"filter","chain":"DOCKER-BRIDGE","handle":3,"expr":[
+        {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"docker0"}},{"goto":{"target":"DOCKER"}}]}},
+    {"rule":{"family":"ip","table":"filter","chain":"DOCKER","handle":4,"expr":[{"drop":null}]}}"#;
+
+#[test]
+fn regular_chain_rules_take_the_hook_of_the_base_chain_that_reaches_them() {
+    let rules = observed_hooks(DOCKER_LIKE_FORWARD_CHAINS);
+    // Every rule here runs only on the forward hook, through jump and goto.
+    assert!(
+        rules.iter().all(|rule| rule.2 == Hook::Forward),
+        "{rules:?}"
+    );
+    let drop = rules.iter().find(|rule| rule.1 == Some(4)).unwrap();
+    assert_eq!(drop.0, "DOCKER");
+    assert_eq!(drop.3, Some(0));
+    // The conditions on the way in are not modelled.
+    assert!(!drop.4, "a rule behind jumps is never fully analyzable");
+}
+
+#[test]
+fn regular_chain_reached_from_several_hooks_is_observed_on_each() {
+    let rules = observed_hooks(
+        r#"
+        {"chain":{"family":"inet","table":"fw","name":"in","hook":"input","prio":0}},
+        {"chain":{"family":"inet","table":"fw","name":"in-late","hook":"input","prio":10}},
+        {"chain":{"family":"inet","table":"fw","name":"fwd","hook":"forward","prio":-5}},
+        {"chain":{"family":"inet","table":"fw","name":"shared"}},
+        {"chain":{"family":"ip","table":"fw","name":"shared"}},
+        {"rule":{"family":"inet","table":"fw","chain":"in","handle":1,"expr":[{"jump":{"target":"shared"}}]}},
+        {"rule":{"family":"inet","table":"fw","chain":"in-late","handle":2,"expr":[{"jump":{"target":"shared"}}]}},
+        {"rule":{"family":"inet","table":"fw","chain":"fwd","handle":3,"expr":[{"jump":{"target":"shared"}}]}},
+        {"rule":{"family":"ip","table":"fw","chain":"shared","handle":9,"expr":[{"drop":null}]}},
+        {"rule":{"family":"inet","table":"fw","chain":"shared","handle":4,"expr":[{"drop":null}]}}"#,
+    );
+    let shared: Vec<_> = rules.iter().filter(|rule| rule.1 == Some(4)).collect();
+    // inet covers both address families; each is observed on both hooks.
+    assert_eq!(shared.len(), 4, "{shared:?}");
+    assert!(shared.iter().all(|rule| !rule.4));
+    // Two input base chains with different priorities: priority is unknown.
+    assert_eq!(
+        shared
+            .iter()
+            .filter(|rule| rule.2 == Hook::Input && rule.3.is_none())
+            .count(),
+        2
+    );
+    assert_eq!(
+        shared
+            .iter()
+            .filter(|rule| rule.2 == Hook::Forward && rule.3 == Some(-5))
+            .count(),
+        2
+    );
+    // Jumps never cross tables or families: `ip fw shared` is a different,
+    // unreferenced chain.
+    let other = rules.iter().find(|rule| rule.1 == Some(9)).unwrap();
+    assert_eq!(other.2, Hook::Unknown);
+    assert!(
+        !other.4,
+        "an unreached regular chain is not analyzable either"
+    );
+}
+
+#[test]
+fn regular_chain_with_any_unprovable_entry_keeps_an_unknown_hook() {
+    let chain_hook = |entries: &str| {
+        observed_hooks(entries)
+            .into_iter()
+            .find(|rule| rule.1 == Some(7))
+            .map(|rule| (rule.2, rule.3))
+            .unwrap()
+    };
+    let unknown = (Hook::Unknown, None);
+    let target = r#"{"chain":{"family":"inet","table":"fw","name":"target"}},
+        {"rule":{"family":"inet","table":"fw","chain":"target","handle":7,"expr":[{"drop":null}]}}"#;
+    let forward = r#"{"chain":{"family":"inet","table":"fw","name":"fwd","hook":"forward","prio":0}},
+        {"rule":{"family":"inet","table":"fw","chain":"fwd","handle":1,"expr":[{"jump":{"target":"target"}}]}}"#;
+
+    // Baseline: reached only from forward.
+    assert_eq!(
+        chain_hook(&format!("{forward},{target}")),
+        (Hook::Forward, Some(0))
+    );
+    // Never referenced.
+    assert_eq!(chain_hook(target), unknown);
+    // Also reachable from a base chain on a hook this parser does not know.
+    assert_eq!(
+        chain_hook(&format!(
+            r#"{forward},{target},
+            {{"chain":{{"family":"inet","table":"fw","name":"early","hook":"ingress","prio":0}}}},
+            {{"rule":{{"family":"inet","table":"fw","chain":"early","handle":2,"expr":[{{"jump":{{"target":"target"}}}}]}}}}"#
+        )),
+        unknown
+    );
+    // Targeted by a verdict stored in a named map: the lookup site is not resolved.
+    assert_eq!(
+        chain_hook(&format!(
+            r#"{forward},{target},
+            {{"map":{{"family":"inet","table":"fw","name":"dispatch","type":"inet_service","map":"verdict",
+                "elem":[[22,{{"jump":{{"target":"target"}}}}]]}}}}"#
+        )),
+        unknown
+    );
+    // Unknown entry propagates through further jumps.
+    assert_eq!(
+        chain_hook(&format!(
+            r#"{forward},{target},
+            {{"chain":{{"family":"inet","table":"fw","name":"middle"}}}},
+            {{"rule":{{"family":"inet","table":"fw","chain":"middle","handle":3,"expr":[{{"jump":{{"target":"target"}}}}]}}}},
+            {{"set":{{"family":"inet","table":"fw","name":"verdicts","elem":[{{"goto":{{"target":"middle"}}}}]}}}}"#
+        )),
+        unknown
+    );
+    // A transfer without a readable target makes every regular chain unknown.
+    assert_eq!(
+        chain_hook(&format!(
+            r#"{forward},{target},
+            {{"rule":{{"family":"ip","table":"other","chain":"x","handle":4,"expr":[{{"jump":{{}}}}]}}}}"#
+        )),
+        unknown
+    );
+    // So does a rule or chain that cannot be placed in a table.
+    assert_eq!(
+        chain_hook(&format!(
+            r#"{forward},{target},{{"rule":{{"handle":5,"expr":[{{"accept":null}}]}}}}"#
+        )),
+        unknown
+    );
+    assert_eq!(
+        chain_hook(&format!(
+            r#"{forward},{target},{{"chain":{{"family":"inet","table":"fw","name":"odd","hook":7}}}}"#
+        )),
+        unknown
+    );
+}
+
+#[test]
+fn inline_verdict_map_targets_are_followed_from_their_chain() {
+    let rules = observed_hooks(
+        r#"
+        {"chain":{"family":"ip","table":"fw","name":"in","hook":"input","prio":-10}},
+        {"chain":{"family":"ip","table":"fw","name":"ssh"}},
+        {"rule":{"family":"ip","table":"fw","chain":"in","handle":1,"expr":[
+            {"vmap":{"key":{"payload":{"protocol":"tcp","field":"dport"}},
+                     "data":{"set":[[22,{"jump":{"target":"ssh"}}]]}}}]}},
+        {"rule":{"family":"ip","table":"fw","chain":"ssh","handle":2,"expr":[{"drop":null}]}}"#,
+    );
+    let drop = rules.iter().find(|rule| rule.1 == Some(2)).unwrap();
+    assert_eq!((drop.2, drop.3, drop.4), (Hook::Input, Some(-10), false));
+}
+
+fn observed_verdicts(entries: &str) -> Vec<(u64, Hook, ObservedRuleVerdict, bool)> {
+    let mut verdicts: Vec<_> =
+        parse_nft_rule_observations(format!(r#"{{"nftables":[{entries}]}}"#).as_bytes())
+            .unwrap()
+            .into_iter()
+            .map(|rule| {
+                (
+                    rule.handle.unwrap(),
+                    rule.hook,
+                    rule.verdict,
+                    rule.analyzable,
+                )
+            })
+            .collect();
+    verdicts.sort();
+    verdicts.dedup();
+    verdicts
+}
+
+const TRANSFER_BASE: &str = r#"{"chain":{"family":"ip","table":"fw","name":"in","hook":"input","prio":0}},
+    {"chain":{"family":"ip","table":"fw","name":"out","hook":"output","prio":0}},
+    {"chain":{"family":"ip","table":"fw","name":"known"}}"#;
+
+fn transfer_rule(handle: u64, chain: &str, port: u16, target: &str) -> String {
+    format!(
+        r#"{{"rule":{{"family":"ip","table":"fw","chain":"{chain}","handle":{handle},"expr":[
+            {{"match":{{"op":"==","left":{{"payload":{{"protocol":"tcp","field":"dport"}}}},"right":{port}}}}},
+            {{"jump":{{"target":"{target}"}}}}]}}}}"#
+    )
+}
+
+#[test]
+fn transfer_is_a_possible_drop_unless_it_is_a_jump_to_an_empty_chain() {
+    let more_chains = r#"{"chain":{"family":"ip","table":"fw","name":"deeper"}}"#;
+    let rule = |handle: u64, chain: &str, expressions: &str| {
+        format!(
+            r#"{{"rule":{{"family":"ip","table":"fw","chain":"{chain}","handle":{handle},"expr":[{expressions}]}}}}"#
+        )
+    };
+    let observe = |rules: &[String]| {
+        observed_verdicts(&format!(
+            "{TRANSFER_BASE},{more_chains},{}",
+            rules.join(",")
+        ))
+    };
+    let jump = |handle: u64, chain: &str, target: &str| {
+        rule(
+            handle,
+            chain,
+            &format!(r#"{{"jump":{{"target":"{target}"}}}}"#),
+        )
+    };
+    let suspect = vec![(1, Hook::Input, ObservedRuleVerdict::Unknown, false)];
+    // Jumping into an empty chain returns to the next rule at once.
+    assert_eq!(observe(&[jump(1, "in", "known")]), vec![]);
+    // A goto into one does not: it returns to the caller's caller and skips
+    // the rest of this chain, which can change what gets dropped.
+    assert_eq!(
+        observe(&[rule(1, "in", r#"{"goto":{"target":"known"}}"#)]),
+        suspect
+    );
+    // Any rule in the target keeps the jump suspect, even one this parser
+    // does not report by itself: an accept, a NAT statement (the rewrite can
+    // make routing discard the packet), or a further jump.
+    for target_rule in [
+        rule(2, "known", r#"{"accept":null}"#),
+        rule(
+            2,
+            "known",
+            r#"{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":443}},
+               {"dnat":{"addr":"127.0.0.1"}}"#,
+        ),
+        rule(2, "known", r#"{"masquerade":null}"#),
+        jump(2, "known", "deeper"),
+    ] {
+        assert_eq!(
+            observe(&[jump(1, "in", "known"), target_rule.clone()]),
+            suspect,
+            "{target_rule}"
+        );
+    }
+    assert_eq!(
+        observe(&[jump(1, "in", "known"), rule(2, "known", r#"{"drop":null}"#)]),
+        vec![
+            (1, Hook::Input, ObservedRuleVerdict::Unknown, false),
+            (2, Hook::Input, ObservedRuleVerdict::Drop, false),
+        ]
+    );
+    // A suspect transfer keeps its own match, so changing it is observable.
+    let parse = |port: u16| {
+        parse_nft_rule_observations(
+            format!(
+                r#"{{"nftables":[{TRANSFER_BASE},{},{}]}}"#,
+                transfer_rule(1, "in", port, "known"),
+                rule(2, "known", r#"{"drop":null}"#)
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+    };
+    assert_ne!(parse(22), parse(443));
+}
+
+#[test]
+fn only_counters_and_the_verified_xtables_match_may_precede_a_jump_to_an_empty_chain() {
+    let rule = |handle: u64, expressions: &str| {
+        format!(
+            r#"{{"rule":{{"family":"ip","table":"fw","chain":"in","handle":{handle},"expr":[{expressions}]}}}}"#
+        )
+    };
+    let jump = r#"{"jump":{"target":"known"}}"#;
+    let observed = |expressions: &str| {
+        !observed_verdicts(&format!("{TRANSFER_BASE},{}", rule(1, expressions))).is_empty()
+    };
+    for prefix in [
+        "",
+        r#"{"counter":{"packets":1,"bytes":2}},"#,
+        r#"{"counter":{}},"#,
+        r#"{"xt":{"type":"match","name":"addrtype"}},{"counter":{"packets":1,"bytes":2}},"#,
+    ] {
+        assert!(!observed(&format!("{prefix}{jump}")), "{prefix}");
+    }
+    // Anything else in front, or an odd transfer, leaves the rule suspect:
+    // a native match (it may consult a set whose elements carry state), a
+    // match extension that can hot-drop, an xtables target, an unreadable
+    // extension, a named or odd counter, a quota, a packet rewrite, a NAT
+    // statement, an extra key, and a base chain as target.
+    for expressions in [
+        format!(
+            r#"{{"match":{{"op":"==","left":{{"payload":{{"protocol":"ip","field":"saddr"}}}},"right":"@clients"}}}},{jump}"#
+        ),
+        format!(
+            r#"{{"match":{{"op":"==","left":{{"payload":{{"protocol":"tcp","field":"dport"}}}},"right":22}}}},{jump}"#
+        ),
+        format!(r#"{{"match":{{}}}},{jump}"#),
+        format!(r#"{{"xt":{{"type":"match","name":"hashlimit"}}}},{jump}"#),
+        format!(r#"{{"xt":{{"type":"target","name":"addrtype"}}}},{jump}"#),
+        format!(r#"{{"xt":{{"type":"match"}}}},{jump}"#),
+        format!(r#"{{"xt":null}},{jump}"#),
+        format!(r#"{{"counter":"named"}},{jump}"#),
+        format!(r#"{{"counter":{{"packets":1,"bytes":2,"extra":3}}}},{jump}"#),
+        format!(r#"{{"quota":{{"val":1,"val_unit":"bytes"}}}},{jump}"#),
+        format!(
+            r#"{{"mangle":{{"key":{{"payload":{{"protocol":"tcp","field":"dport"}}}},"value":443}}}},{jump}"#
+        ),
+        format!(r#"{{"dnat":{{"addr":"127.0.0.1"}}}},{jump}"#),
+        r#"{"jump":{"target":"known","extra":1}}"#.to_owned(),
+        r#"{"jump":{"target":"out"}}"#.to_owned(),
+    ] {
+        assert!(observed(&expressions), "{expressions}");
+    }
+}
+
+#[test]
+fn regular_chain_reached_from_output_or_postrouting_keeps_an_unknown_hook() {
+    // Locally generated traffic crosses output and postrouting before it is
+    // delivered to INPUT, so such a chain must stay relevant to every path.
+    for hook in ["output", "postrouting"] {
+        let verdicts = observed_verdicts(&format!(
+            r#"{{"chain":{{"family":"ip","table":"fw","name":"base","hook":"{hook}","prio":0}}}},
+            {{"chain":{{"family":"ip","table":"fw","name":"fwd","hook":"forward","prio":0}}}},
+            {{"chain":{{"family":"ip","table":"fw","name":"guard"}}}},
+            {{"rule":{{"family":"ip","table":"fw","chain":"base","handle":1,"expr":[{{"jump":{{"target":"guard"}}}}]}}}},
+            {{"rule":{{"family":"ip","table":"fw","chain":"fwd","handle":2,"expr":[{{"jump":{{"target":"guard"}}}}]}}}},
+            {{"rule":{{"family":"ip","table":"fw","chain":"guard","handle":3,"expr":[{{"drop":null}}]}}}}"#
+        ));
+        assert!(
+            verdicts.contains(&(3, Hook::Unknown, ObservedRuleVerdict::Drop, false)),
+            "{hook}: {verdicts:?}"
+        );
+    }
+}
+
+#[test]
+fn rule_without_an_expression_list_disables_all_narrowing() {
+    let verdicts = observed_verdicts(
+        r#"{"chain":{"family":"ip","table":"fw","name":"fwd","hook":"forward","prio":0}},
+        {"chain":{"family":"ip","table":"fw","name":"guard"}},
+        {"rule":{"family":"ip","table":"fw","chain":"fwd","handle":1,"expr":[{"jump":{"target":"guard"}}]}},
+        {"rule":{"family":"ip","table":"fw","chain":"guard","handle":2,"expr":null}}"#,
+    );
+    assert_eq!(
+        verdicts,
+        vec![
+            (1, Hook::Forward, ObservedRuleVerdict::Unknown, false),
+            (2, Hook::Unknown, ObservedRuleVerdict::Unknown, false),
+        ]
+    );
+}
+
+#[test]
+fn transfer_stays_a_possible_drop_when_the_listing_cannot_vouch_for_its_target() {
+    // Undeclared target, a base chain as target, or no target at all.
+    for transfer in [
+        r#"{"jump":{"target":"missing"}}"#,
+        r#"{"goto":{"target":"out"}}"#,
+        r#"{"jump":{}}"#,
+    ] {
+        assert_eq!(
+            observed_verdicts(&format!(
+                r#"{TRANSFER_BASE},{{"rule":{{"family":"ip","table":"fw","chain":"in","handle":1,"expr":[{transfer}]}}}}"#
+            )),
+            vec![(1, Hook::Input, ObservedRuleVerdict::Unknown, false)],
+            "{transfer}"
+        );
+    }
+    let jump_to_known = r#"{"rule":{"family":"ip","table":"fw","chain":"in","handle":1,"expr":[{"jump":{"target":"known"}}]}},
+        {"rule":{"family":"ip","table":"fw","chain":"known","handle":2,"expr":[{"drop":null}]}}"#;
+    let suspect = vec![
+        (1, Hook::Input, ObservedRuleVerdict::Unknown, false),
+        (2, Hook::Unknown, ObservedRuleVerdict::Drop, false),
+    ];
+    // A chain that cannot be placed, a chain declared twice, a rule in an
+    // undeclared chain, and an unreadable hook each disable all narrowing.
+    for inconsistency in [
+        r#"{"chain":{"family":"ip","table":"fw","hook":"input"}}"#,
+        r#"{"chain":{"family":"ip","table":"fw","name":"known"}}"#,
+        r#"{"chain":{"family":"ip","table":"fw","name":"odd","hook":7}}"#,
+    ] {
+        assert_eq!(
+            observed_verdicts(&format!("{TRANSFER_BASE},{inconsistency},{jump_to_known}")),
+            suspect,
+            "{inconsistency}"
+        );
+    }
+    assert_eq!(
+        observed_verdicts(&format!(
+            r#"{TRANSFER_BASE},{jump_to_known},
+            {{"rule":{{"family":"ip","table":"fw","chain":"ghost","handle":3,"expr":[{{"accept":null}}]}}}}"#
+        )),
+        suspect
+    );
+}
+
+#[test]
+fn base_chain_declared_twice_does_not_narrow_what_it_reaches() {
+    // Which declaration holds is unknown, so the drop behind the jump must
+    // stay relevant to every hook.
+    let verdicts = observed_verdicts(
+        r#"
+        {"chain":{"family":"ip","table":"filter","name":"entry","hook":"input","prio":0}},
+        {"chain":{"family":"ip","table":"filter","name":"entry","hook":"forward","prio":0}},
+        {"chain":{"family":"ip","table":"filter","name":"guard"}},
+        {"rule":{"family":"ip","table":"filter","chain":"entry","handle":1,"expr":[{"jump":{"target":"guard"}}]}},
+        {"rule":{"family":"ip","table":"filter","chain":"guard","handle":2,"expr":[{"drop":null}]}}"#,
+    );
+    assert!(verdicts.contains(&(2, Hook::Unknown, ObservedRuleVerdict::Drop, false)));
+    assert!(
+        verdicts
+            .iter()
+            .any(|verdict| verdict.0 == 1 && verdict.2 == ObservedRuleVerdict::Unknown)
+    );
+}
+
+#[test]
+fn chain_no_base_chain_reaches_poisons_the_chains_it_transfers_to() {
+    let rules = observed_hooks(&format!(
+        r#"{DOCKER_LIKE_FORWARD_CHAINS},
+        {{"chain":{{"family":"ip","table":"filter","name":"orphan"}}}},
+        {{"rule":{{"family":"ip","table":"filter","chain":"orphan","handle":9,"expr":[{{"jump":{{"target":"DOCKER"}}}}]}}}}"#
+    ));
+    // DOCKER is reached from FORWARD and from a chain of unknown provenance.
+    let drop = rules.iter().find(|rule| rule.1 == Some(4)).unwrap();
+    assert_eq!((drop.2, drop.3), (Hook::Unknown, None));
+}
+
+#[test]
+fn xtables_extension_is_an_unknown_verdict_wherever_a_rule_can_do_something() {
+    // Outside the do-nothing transfer shape an xtables extension stops the
+    // analysis at its position, verified or not: later matches are not
+    // recorded, so they can never be used to rule the rule out.
+    let rules = parse_nft_rule_observations(
+        br#"{"nftables":[
+            {"chain":{"family":"ip","table":"filter","name":"INPUT","hook":"input","prio":0}},
+            {"rule":{"family":"ip","table":"filter","chain":"INPUT","handle":1,"expr":[
+                {"xt":{"type":"match","name":"addrtype"}},{"accept":null}]}},
+            {"rule":{"family":"ip","table":"filter","chain":"INPUT","handle":2,"expr":[
+                {"xt":{"type":"match","name":"addrtype"}},
+                {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8443}},
+                {"drop":null}]}},
+            {"rule":{"family":"ip","table":"filter","chain":"INPUT","handle":3,"expr":[
+                {"xt":{"type":"match","name":"hashlimit"}},{"accept":null}]}}
+        ]}"#,
+    )
+    .unwrap();
+    assert_eq!(rules.len(), 3);
+    for rule in &rules {
+        assert_eq!(rule.verdict, ObservedRuleVerdict::Unknown);
+        assert!(!rule.analyzable);
+        assert!(rule.destination_ports.is_empty(), "{rule:?}");
+    }
+}
+
+#[test]
+fn set_reference_is_observed_but_never_an_analyzable_interface_name() {
+    let observe = |interface: &str| {
+        parse_nft_rule_observations(
+            format!(
+                r#"{{"nftables":[
+                    {{"chain":{{"family":"ip","table":"filter","name":"INPUT","hook":"input","prio":0}}}},
+                    {{"rule":{{"family":"ip","table":"filter","chain":"INPUT","handle":1,"expr":[
+                        {{"match":{{"op":"==","left":{{"meta":{{"key":"iifname"}}}},"right":"{interface}"}}}},
+                        {{"drop":null}}]}}}}
+                ]}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+    };
+    let by_set = observe("@lan");
+    assert_eq!(by_set[0].input_interfaces, vec!["@lan"]);
+    assert!(!by_set[0].analyzable);
+    // The reference is kept so that pointing the rule at another set is
+    // still an observable change.
+    assert_ne!(by_set, observe("@wan"));
+    let literal = observe("eth0");
+    assert_eq!(literal[0].input_interfaces, vec!["eth0"]);
+    assert!(literal[0].analyzable);
+}
+
+#[test]
+fn statement_object_with_several_keys_disables_all_narrowing() {
+    // `{"counter":{},"drop":null}` is not a statement nft emits; reading it
+    // as a counter would make `guard` look like it cannot drop.
+    let verdicts = observed_verdicts(
+        r#"{"chain":{"family":"ip","table":"fw","name":"in","hook":"input","prio":0}},
+        {"chain":{"family":"ip","table":"fw","name":"guard"}},
+        {"chain":{"family":"ip","table":"fw","name":"spare"}},
+        {"rule":{"family":"ip","table":"fw","chain":"in","handle":1,"expr":[{"jump":{"target":"guard"}}]}},
+        {"rule":{"family":"ip","table":"fw","chain":"in","handle":2,"expr":[{"jump":{"target":"spare"}}]}},
+        {"rule":{"family":"ip","table":"fw","chain":"guard","handle":3,"expr":[{"counter":{},"drop":null}]}}"#,
+    );
+    // Both transfers stay suspect, including the one to the empty chain.
+    assert_eq!(
+        verdicts,
+        vec![
+            (1, Hook::Input, ObservedRuleVerdict::Unknown, false),
+            (2, Hook::Input, ObservedRuleVerdict::Unknown, false),
+        ]
+    );
+}
+
+#[test]
+fn listing_entry_holding_several_objects_disables_all_narrowing() {
+    // The chain declaration must not hide the rule sharing its entry and
+    // make `guard` look empty.
+    let verdicts = observed_verdicts(
+        r#"{"chain":{"family":"ip","table":"fw","name":"in","hook":"input","prio":0}},
+        {"chain":{"family":"ip","table":"fw","name":"spare"}},
+        {"chain":{"family":"ip","table":"fw","name":"guard"},
+         "rule":{"family":"ip","table":"fw","chain":"guard","handle":3,"expr":[{"drop":null}]}},
+        {"rule":{"family":"ip","table":"fw","chain":"in","handle":1,"expr":[{"jump":{"target":"guard"}}]}},
+        {"rule":{"family":"ip","table":"fw","chain":"in","handle":2,"expr":[{"jump":{"target":"spare"}}]}}"#,
+    );
+    assert_eq!(
+        verdicts,
+        vec![
+            (1, Hook::Input, ObservedRuleVerdict::Unknown, false),
+            (2, Hook::Input, ObservedRuleVerdict::Unknown, false),
+        ]
+    );
+}
+
+#[test]
+fn listing_entry_that_is_not_a_listing_object_disables_all_narrowing() {
+    // A command envelope or an unknown object kind may carry a rule this
+    // parser does not see, so no chain may be taken as empty.
+    for foreign_entry in [
+        r#"{"add":{"rule":{"family":"ip","table":"fw","chain":"guard","handle":3,"expr":[{"drop":null}]}}}"#,
+        r#"{"insert":{"rule":{"family":"ip","table":"fw","chain":"guard","handle":3,"expr":[{"drop":null}]}}}"#,
+        r#"{"future-object":{"family":"ip","table":"fw","name":"x"}}"#,
+        r#"[]"#,
+    ] {
+        let verdicts = observed_verdicts(&format!(
+            r#"{{"chain":{{"family":"ip","table":"fw","name":"in","hook":"input","prio":0}}}},
+            {{"chain":{{"family":"ip","table":"fw","name":"spare"}}}},
+            {{"chain":{{"family":"ip","table":"fw","name":"guard"}}}},
+            {foreign_entry},
+            {{"rule":{{"family":"ip","table":"fw","chain":"in","handle":1,"expr":[{{"jump":{{"target":"guard"}}}}]}}}},
+            {{"rule":{{"family":"ip","table":"fw","chain":"in","handle":2,"expr":[{{"jump":{{"target":"spare"}}}}]}}}}"#
+        ));
+        assert_eq!(
+            verdicts,
+            vec![
+                (1, Hook::Input, ObservedRuleVerdict::Unknown, false),
+                (2, Hook::Input, ObservedRuleVerdict::Unknown, false),
+            ],
+            "{foreign_entry}"
+        );
+    }
+    // The ordinary non-rule listing objects do not.
+    let verdicts = observed_verdicts(
+        r#"{"metainfo":{"version":"1.0.9","json_schema_version":1}},
+        {"table":{"family":"ip","name":"fw","handle":1}},
+        {"chain":{"family":"ip","table":"fw","name":"in","hook":"input","prio":0}},
+        {"chain":{"family":"ip","table":"fw","name":"spare"}},
+        {"set":{"family":"ip","table":"fw","name":"clients","type":"ipv4_addr"}},
+        {"counter":{"family":"ip","table":"fw","name":"seen","packets":0,"bytes":0}},
+        {"rule":{"family":"ip","table":"fw","chain":"in","handle":2,"expr":[{"jump":{"target":"spare"}}]}}"#,
+    );
+    assert_eq!(verdicts, vec![]);
+}

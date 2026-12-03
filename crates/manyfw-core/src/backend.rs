@@ -1521,6 +1521,11 @@ fn foreign_rule_overlap(
     ports: &PortScope,
 ) -> RuleOverlap {
     let mut unknown = !foreign.analyzable;
+    // A foreign rule that may run in prerouting sees the packet before
+    // destination NAT can rewrite its address and port, and before a VRF or
+    // similar device can change its ingress interface for INPUT. Those
+    // fields cannot rule such a rule out.
+    let same_view = !matches!(foreign.hook, Hook::Prerouting | Hook::Unknown);
     if foreign
         .address_family
         .is_some_and(|observed| observed != family)
@@ -1551,25 +1556,34 @@ fn foreign_rule_overlap(
                     .destination_subnets
                     .iter()
                     .any(|network| network.contains(address)) => {}
-            Some(_) => return RuleOverlap::Disjoint,
-            None => unknown = true,
+            Some(_) if same_view => return RuleOverlap::Disjoint,
+            Some(_) | None => unknown = true,
         }
     }
     if !foreign.input_interfaces.is_empty() {
-        // Prefix syntax in old or externally supplied observations is not an
-        // exact interface name. Do not use it to rule out an overlap.
+        // Prefix syntax in old or externally supplied observations, or a
+        // set reference (`@name`), is not an exact interface name. Do not
+        // use it to rule out an overlap.
         if source_interfaces.is_empty()
             || foreign
                 .input_interfaces
                 .iter()
-                .any(|observed| observed.contains(['*', '+']))
+                .any(|observed| observed.contains(['*', '+']) || observed.starts_with('@'))
         {
             unknown = true;
         } else if !source_interfaces.iter().any(|selector| {
             matches!(selector, InterfaceSelector::Exact(name)
                 if foreign.input_interfaces.iter().any(|observed| observed == name))
         }) {
-            return RuleOverlap::Disjoint;
+            // A glob may match the observed name; only exact names seen at
+            // the same point can prove the interfaces differ.
+            let all_exact = source_interfaces
+                .iter()
+                .all(|selector| matches!(selector, InterfaceSelector::Exact(_)));
+            if same_view && all_exact {
+                return RuleOverlap::Disjoint;
+            }
+            unknown = true;
         }
     }
     if !foreign.destination_ports.is_empty() {
@@ -1581,7 +1595,10 @@ fn foreign_rule_overlap(
                         policy.start <= observed.end && observed.start <= policy.end
                     })
                 }) {
-                    return RuleOverlap::Disjoint;
+                    if same_view {
+                        return RuleOverlap::Disjoint;
+                    }
+                    unknown = true;
                 }
             }
             PortScope::NotApplicable => return RuleOverlap::Disjoint,

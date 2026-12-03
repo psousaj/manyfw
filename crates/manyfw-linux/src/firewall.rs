@@ -9,7 +9,7 @@ use manyfw_core::backend::{
 use manyfw_core::docker::TransportProtocol;
 use manyfw_core::{PortRange, Protocol};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::process::{Command, Output};
 
@@ -1905,6 +1905,7 @@ fn parse_nftables_rules(entries: &[serde_json::Value]) -> Vec<ObservedFirewallRu
             ChainContext { hook, priority },
         );
     }
+    let regular_chains = observe_regular_chains(entries, &chains);
 
     let mut rules = Vec::new();
     for entry in entries {
@@ -1981,11 +1982,55 @@ fn parse_nftables_rules(entries: &[serde_json::Value]) -> Vec<ObservedFirewallRu
             rules.extend(unclassified_nft_rule(rule, family, table, chain));
             continue;
         };
-        let context = chains.get(&(family.into(), table.into(), chain.into()));
-        let hook = context.map_or(Hook::Unknown, |context| context.hook);
-        let priority = context.and_then(|context| context.priority);
-        let mut parsed = parse_nft_rule(rule, family, table, chain, hook, priority);
-        rules.append(&mut parsed);
+        let key = (family.to_owned(), table.to_owned(), chain.to_owned());
+        if let Some(context) = chains.get(&key) {
+            let mut parsed = parse_nft_rule(
+                rule,
+                family,
+                table,
+                chain,
+                context.hook,
+                context.priority,
+                &regular_chains.empty,
+            );
+            rules.append(&mut parsed);
+            continue;
+        }
+        // A regular chain runs only when a base chain jumps into it. When
+        // every way in is known, its rules belong to those hooks; anything
+        // else keeps an unknown hook. The conditions on the way in are not
+        // modelled, so a rule in a regular chain is never fully analyzable.
+        let Some(entry_points) = regular_chains.entry_points.get(&key) else {
+            let mut parsed = parse_nft_rule(
+                rule,
+                family,
+                table,
+                chain,
+                Hook::Unknown,
+                None,
+                &regular_chains.empty,
+            );
+            for observed in &mut parsed {
+                observed.analyzable = false;
+            }
+            rules.append(&mut parsed);
+            continue;
+        };
+        for context in entry_points {
+            let mut parsed = parse_nft_rule(
+                rule,
+                family,
+                table,
+                chain,
+                context.hook,
+                context.priority,
+                &regular_chains.empty,
+            );
+            for observed in &mut parsed {
+                observed.analyzable = false;
+            }
+            rules.append(&mut parsed);
+        }
     }
     rules.sort_by(|left, right| {
         (
@@ -2004,6 +2049,269 @@ fn parse_nftables_rules(entries: &[serde_json::Value]) -> Vec<ObservedFirewallRu
             ))
     });
     rules
+}
+
+type NftChainKey = (String, String, String);
+
+/// Object kinds `nft --json list ruleset` emits as flat listing entries.
+const NFT_LISTING_OBJECTS: &[&str] = &[
+    "metainfo",
+    "table",
+    "chain",
+    "rule",
+    "set",
+    "map",
+    "element",
+    "flowtable",
+    "counter",
+    "quota",
+    "limit",
+    "secmark",
+    "synproxy",
+    "ct helper",
+    "ct timeout",
+    "ct expectation",
+];
+
+#[derive(Default)]
+struct RegularChains {
+    /// Declared regular chains that hold no rule at all. Nothing is listed
+    /// for a malformed or inconsistent listing.
+    empty: BTreeSet<NftChainKey>,
+    /// The hooks each regular chain provably runs on; see
+    /// [`observe_regular_chains`]. Chains left out keep an unknown hook.
+    entry_points: BTreeMap<NftChainKey, Vec<ChainContext>>,
+}
+
+/// Resolves, for each regular chain whose every entry is provably a jump or
+/// goto path starting at base chains with known hooks, the distinct hooks it
+/// runs on (priority kept only when all base chains of that hook agree).
+///
+/// A chain is left out, and so keeps an unknown hook, when no base chain
+/// reaches it, when it can be entered from a chain whose own hook is unknown
+/// (a base chain on an unrecognized hook, or an unreached chain), or when a
+/// verdict held in a named set or map targets it (the lookup site is not
+/// resolved). Nothing is resolved at all (the default value) when the listing
+/// is malformed or inconsistent: a listing entry that is not a single
+/// known listing object, a chain, rule, or transfer that cannot be placed, a rule whose
+/// expression list is missing or holds anything but single-statement objects, a chain declared twice, a rule in an undeclared
+/// chain, or a transfer to anything but a declared regular chain.
+///
+/// A chain reached from an output or postrouting base chain also keeps an
+/// unknown hook: locally generated traffic crosses those hooks before it is
+/// delivered to INPUT, which the per-path hook model does not represent.
+fn observe_regular_chains(
+    entries: &[serde_json::Value],
+    base_chains: &BTreeMap<NftChainKey, ChainContext>,
+) -> RegularChains {
+    let text = |value: &serde_json::Value, key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let mut edges: BTreeMap<NftChainKey, BTreeSet<String>> = BTreeMap::new();
+    let mut unknown_entry: BTreeSet<NftChainKey> = BTreeSet::new();
+    let mut declared: BTreeSet<NftChainKey> = BTreeSet::new();
+    let mut all_chains: BTreeSet<NftChainKey> = BTreeSet::new();
+    let mut rules_in_chain: BTreeSet<NftChainKey> = BTreeSet::new();
+    for entry in entries {
+        // One known listing object per entry: an entry holding several would
+        // let one hide another, and anything else (a command envelope such
+        // as `add`, an object kind this parser does not know) may carry
+        // rules or chains it would not see.
+        let listed = entry
+            .as_object()
+            .filter(|object| object.len() == 1)
+            .and_then(|object| object.keys().next())
+            .is_some_and(|kind| NFT_LISTING_OBJECTS.contains(&kind.as_str()));
+        if !listed {
+            return RegularChains::default();
+        }
+        if let Some(chain) = entry.get("chain") {
+            let identified = text(chain, "family").is_some()
+                && text(chain, "table").is_some()
+                && text(chain, "name").is_some();
+            let hook_readable = chain
+                .get("hook")
+                .is_none_or(|hook| hook.is_null() || hook.is_string());
+            if !identified || !hook_readable {
+                return RegularChains::default();
+            }
+            if let (Some(family), Some(table), Some(name)) = (
+                text(chain, "family"),
+                text(chain, "table"),
+                text(chain, "name"),
+            ) {
+                let key = (family, table, name);
+                if !all_chains.insert(key.clone()) {
+                    // Declared twice: which declaration holds is unknown.
+                    return RegularChains::default();
+                }
+                if !base_chains.contains_key(&key) {
+                    declared.insert(key);
+                }
+            }
+            continue;
+        }
+        if let Some(rule) = entry.get("rule") {
+            let (Some(family), Some(table), Some(chain)) = (
+                text(rule, "family"),
+                text(rule, "table"),
+                text(rule, "chain"),
+            ) else {
+                return RegularChains::default();
+            };
+            let mut targets = BTreeSet::new();
+            // Every statement must be a single-key object: anything else is
+            // not a listing this parser can read unambiguously.
+            let well_formed = rule
+                .get("expr")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|expressions| {
+                    expressions.iter().all(|expression| {
+                        expression
+                            .as_object()
+                            .is_some_and(|statement| statement.len() == 1)
+                    })
+                });
+            if !well_formed || !collect_nft_transfer_targets(rule, &mut targets) {
+                return RegularChains::default();
+            }
+            let key = (family, table, chain);
+            rules_in_chain.insert(key.clone());
+            edges.entry(key).or_default().extend(targets);
+            continue;
+        }
+        // Sets, maps, and any other object may hold verdicts whose lookup
+        // site this parser does not resolve.
+        for object in entry.as_object().into_iter().flat_map(|map| map.values()) {
+            let mut targets = BTreeSet::new();
+            if !collect_nft_transfer_targets(object, &mut targets) {
+                return RegularChains::default();
+            }
+            if targets.is_empty() {
+                continue;
+            }
+            let (Some(family), Some(table)) = (text(object, "family"), text(object, "table"))
+            else {
+                return RegularChains::default();
+            };
+            unknown_entry.extend(
+                targets
+                    .into_iter()
+                    .map(|target| (family.clone(), table.clone(), target)),
+            );
+        }
+    }
+
+    // Narrowing needs a self-consistent listing: every rule sits in a
+    // declared chain and every transfer targets a declared regular chain
+    // (the kernel never lets a rule jump to a base chain).
+    let consistent = edges.iter().all(|(source, targets)| {
+        all_chains.contains(source)
+            && targets.iter().all(|target| {
+                declared.contains(&(source.0.clone(), source.1.clone(), target.clone()))
+            })
+    }) && unknown_entry.iter().all(|chain| declared.contains(chain));
+    if !consistent {
+        return RegularChains::default();
+    }
+
+    let reachable_from = |start: &NftChainKey| {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![start.clone()];
+        while let Some(current) = pending.pop() {
+            for target in edges.get(&current).into_iter().flatten() {
+                let next = (current.0.clone(), current.1.clone(), target.clone());
+                if !base_chains.contains_key(&next) && seen.insert(next.clone()) {
+                    pending.push(next);
+                }
+            }
+        }
+        seen
+    };
+    let mut contexts: BTreeMap<NftChainKey, Vec<ChainContext>> = BTreeMap::new();
+    for (base, context) in base_chains {
+        for chain in reachable_from(base) {
+            if matches!(
+                context.hook,
+                Hook::Unknown | Hook::Output | Hook::Postrouting
+            ) {
+                unknown_entry.insert(chain);
+            } else {
+                contexts.entry(chain).or_default().push(*context);
+            }
+        }
+    }
+    // A chain no base chain reaches has an unknown hook, and so does
+    // everything it transfers to.
+    unknown_entry.extend(
+        declared
+            .iter()
+            .chain(edges.keys())
+            .filter(|chain| !base_chains.contains_key(*chain) && !contexts.contains_key(*chain))
+            .cloned(),
+    );
+    for start in unknown_entry.clone() {
+        unknown_entry.extend(reachable_from(&start));
+    }
+    let entry_points = contexts
+        .into_iter()
+        .filter(|(chain, _)| !unknown_entry.contains(chain))
+        .map(|(chain, reaching)| {
+            let mut by_hook: BTreeMap<Hook, BTreeSet<Option<i32>>> = BTreeMap::new();
+            for context in reaching {
+                by_hook
+                    .entry(context.hook)
+                    .or_default()
+                    .insert(context.priority);
+            }
+            let entry_points = by_hook
+                .into_iter()
+                .map(|(hook, priorities)| ChainContext {
+                    hook,
+                    priority: if priorities.len() == 1 {
+                        priorities.into_iter().next().flatten()
+                    } else {
+                        None
+                    },
+                })
+                .collect();
+            (chain, entry_points)
+        })
+        .collect();
+    let empty = declared
+        .iter()
+        .filter(|chain| !rules_in_chain.contains(*chain))
+        .cloned()
+        .collect();
+    RegularChains {
+        empty,
+        entry_points,
+    }
+}
+
+/// Collects every `jump`/`goto` target nested anywhere in `value` (including
+/// inline verdict maps). Returns false when a transfer has no readable target.
+fn collect_nft_transfer_targets(value: &serde_json::Value, targets: &mut BTreeSet<String>) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().all(|(key, nested)| {
+            if key == "jump" || key == "goto" {
+                let Some(target) = nested.get("target").and_then(serde_json::Value::as_str) else {
+                    return false;
+                };
+                targets.insert(target.to_owned());
+                true
+            } else {
+                collect_nft_transfer_targets(nested, targets)
+            }
+        }),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .all(|nested| collect_nft_transfer_targets(nested, targets)),
+        _ => true,
+    }
 }
 
 fn unclassified_nft_rule(
@@ -2056,9 +2364,13 @@ fn parse_nft_rule(
     chain: &str,
     hook: Hook,
     priority: Option<i32>,
+    empty_chains: &BTreeSet<NftChainKey>,
 ) -> Vec<ObservedFirewallRule> {
     if nft_family(family).is_empty() {
         return unclassified_nft_rule(rule, Some(family), Some(table), Some(chain));
+    }
+    if is_transfer_to_empty_chain(rule, family, table, empty_chains) {
+        return Vec::new();
     }
     let Some(expressions) = rule.get("expr").and_then(serde_json::Value::as_array) else {
         return nft_family(family)
@@ -2161,6 +2473,74 @@ fn parse_nft_rule(
         .collect()
 }
 
+/// xtables match extensions verified never to drop a packet themselves.
+/// An xtables match can set `hotdrop` (for example `hashlimit` when it cannot
+/// allocate an entry), and nft_compat turns that into a drop. `addrtype` has
+/// no hotdrop path in Linux 5.10 through 6.8 (net/netfilter/xt_addrtype.c).
+const NON_DROPPING_XT_MATCHES: &[&str] = &["addrtype"];
+
+/// True for a rule that does nothing to any packet: only plain counters and
+/// the verified xtables match, ending in a `jump` to a chain that holds no
+/// rule in the observed listing. Entering an empty chain by `jump` returns to
+/// the next rule at once, so the rule changes neither the packet's contents,
+/// nor its verdict, nor where evaluation continues, whatever it matches.
+/// A `goto` is different (it returns to the caller's caller, skipping the
+/// rest of the chain), and a native match may consult stateful objects, so
+/// neither qualifies. Any other statement, extension, or target leaves the
+/// rule to the ordinary analysis, where a transfer is a possible drop.
+fn is_transfer_to_empty_chain(
+    rule: &serde_json::Value,
+    family: &str,
+    table: &str,
+    empty_chains: &BTreeSet<NftChainKey>,
+) -> bool {
+    let Some((transfer, predicates)) = rule
+        .get("expr")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|expressions| expressions.split_last())
+    else {
+        return false;
+    };
+    // The single `(name, value)` of a well-formed statement object.
+    fn statement(expression: &serde_json::Value) -> Option<(&str, &serde_json::Value)> {
+        expression
+            .as_object()
+            .filter(|object| object.len() == 1)
+            .and_then(|object| object.iter().next())
+            .map(|(key, value)| (key.as_str(), value))
+    }
+    let targets_empty_chain = statement(transfer).is_some_and(|(key, value)| {
+        key == "jump"
+            && value
+                .as_object()
+                .filter(|object| object.len() == 1)
+                .and_then(|object| object.get("target"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|target| {
+                    empty_chains.contains(&(family.to_owned(), table.to_owned(), target.to_owned()))
+                })
+    });
+    targets_empty_chain
+        && predicates.iter().all(|expression| {
+            statement(expression).is_some_and(|(key, value)| match key {
+                // A bare counter; a named counter or quota reference is not.
+                "counter" => value.as_object().is_some_and(|counter| {
+                    counter
+                        .keys()
+                        .all(|field| field == "packets" || field == "bytes")
+                }),
+                "xt" => {
+                    value.get("type").and_then(serde_json::Value::as_str) == Some("match")
+                        && value
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|name| NON_DROPPING_XT_MATCHES.contains(&name))
+                }
+                _ => false,
+            })
+        })
+}
+
 #[derive(Default)]
 struct NftMatchState {
     source_subnets: Vec<ipnet::IpNet>,
@@ -2188,12 +2568,15 @@ fn parse_nft_match(matcher: &serde_json::Value, state: &mut NftMatchState) -> bo
         .and_then(serde_json::Value::as_str)
         == Some("iifname")
     {
+        // `@name` is a set reference, not an interface called "@name": it is
+        // kept so a change of set is still observed, but the core never reads
+        // it as an exact name and the rule is not fully analyzable.
         return right
             .as_str()
             .filter(|value| !value.contains('*'))
             .is_some_and(|value| {
                 state.input_interfaces.push(value.into());
-                true
+                !value.starts_with('@')
             });
     }
     if left

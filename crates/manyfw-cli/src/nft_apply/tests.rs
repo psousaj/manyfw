@@ -2435,3 +2435,532 @@ fn missing_root_is_reported_first_with_how_to_obtain_it() {
         assert!(message.contains("never elevates itself"), "{message}");
     }
 }
+
+/// `nft --json list ruleset` captured in a disposable KVM guest running
+/// Docker 29.10.1 in iptables mode with no containers (run 46974958800).
+const DOCKER_IPTABLES_MODE_RULESET: &str =
+    include_str!("fixtures/docker-iptables-mode-ruleset.json");
+
+fn fixture_operations(
+    action: Action,
+    path: manyfw_core::backend::PacketPath,
+) -> Vec<PlanOperation> {
+    let (plan, _, _) = interrupted_fixture();
+    let mut operations = plan
+        .operations
+        .iter()
+        .filter_map(|entry| entry.planned_operation.clone())
+        .collect::<Vec<_>>();
+    for operation in &mut operations {
+        if let PlanOperation::EnsureRule {
+            action: planned_action,
+            path: planned_path,
+            ..
+        } = operation
+        {
+            *planned_action = action;
+            *planned_path = path;
+        }
+    }
+    operations
+}
+
+#[test]
+fn input_allow_is_not_blocked_by_docker_drops_reachable_only_from_forward() {
+    let ruleset: serde_json::Value = serde_json::from_str(DOCKER_IPTABLES_MODE_RULESET).unwrap();
+    // Guard the fixture: Docker's drop lives in a regular chain entered only
+    // through FORWARD -> DOCKER-FORWARD -> DOCKER-BRIDGE -> DOCKER.
+    let observed =
+        manyfw_linux::parse_nft_rule_observations(DOCKER_IPTABLES_MODE_RULESET.as_bytes()).unwrap();
+    let docker_drop = observed
+        .iter()
+        .find(|rule| {
+            rule.chain == "DOCKER"
+                && rule.verdict == manyfw_core::backend::ObservedRuleVerdict::Drop
+        })
+        .expect("fixture must contain Docker's DOCKER-chain drop");
+    assert_eq!(docker_drop.hook, manyfw_core::backend::Hook::Forward);
+    assert!(!docker_drop.analyzable);
+    assert!(
+        observed
+            .iter()
+            .all(|rule| rule.hook != manyfw_core::backend::Hook::Unknown),
+        "every chain in this ruleset has a provable hook"
+    );
+
+    let legacy = manyfw_linux::LegacyFirewallObservation {
+        rules: Vec::new(),
+        limitations: Vec::new(),
+    };
+    let input_allow = fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
+    validate_foreign_rules(&ruleset, &input_allow, &legacy)
+        .expect("a forward-only Docker drop must not refuse a host INPUT allow");
+
+    // The KVM scenario this reproduces: a readable iptables-legacy INPUT drop
+    // on another port does not conflict; the same drop on the allowed port does.
+    let legacy_drop = |port| manyfw_linux::LegacyFirewallObservation {
+        rules: vec![manyfw_core::backend::ObservedFirewallRule {
+            family: AddressFamily::Ipv4,
+            table: "iptables-legacy/filter".into(),
+            chain: "INPUT".into(),
+            hook: manyfw_core::backend::Hook::Input,
+            priority: None,
+            handle: None,
+            owner: manyfw_core::backend::Ownership::Unknown,
+            verdict: manyfw_core::backend::ObservedRuleVerdict::Drop,
+            source_subnets: Vec::new(),
+            destination_subnets: Vec::new(),
+            protocol: Some(Protocol::Tcp),
+            destination_ports: vec![manyfw_core::PortRange {
+                start: port,
+                end: port,
+            }],
+            input_interfaces: Vec::new(),
+            address_family: Some(AddressFamily::Ipv4),
+            analyzable: true,
+        }],
+        limitations: Vec::new(),
+    };
+    validate_foreign_rules(&ruleset, &input_allow, &legacy_drop(65499))
+        .expect("a legacy drop on another port must not refuse the allow");
+    let error = validate_foreign_rules(&ruleset, &input_allow, &legacy_drop(12345)).unwrap_err();
+    assert!(
+        backend_message(&error).contains("conflicts with"),
+        "{error:?}"
+    );
+    assert!(
+        backend_message(&error).contains("iptables-legacy/filter"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn jump_refuses_an_allow_unless_its_target_chain_is_empty() {
+    let legacy = manyfw_linux::LegacyFirewallObservation {
+        rules: Vec::new(),
+        limitations: Vec::new(),
+    };
+    let input_allow = fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
+    let ruleset = |target_rules: Vec<serde_json::Value>| {
+        let mut entries = vec![
+            serde_json::json!({"chain":{"family":"ip","table":"nat","name":"PREROUTING","hook":"prerouting","prio":-100,"policy":"accept"}}),
+            serde_json::json!({"chain":{"family":"ip","table":"nat","name":"DOCKER"}}),
+            serde_json::json!({"rule":{"family":"ip","table":"nat","chain":"PREROUTING","handle":3,"expr":[
+                {"xt":{"type":"match","name":"addrtype"}},{"counter":{"packets":1,"bytes":1}},
+                {"jump":{"target":"DOCKER"}}]}}),
+        ];
+        entries.extend(target_rules);
+        serde_json::json!({ "nftables": entries })
+    };
+    // Docker with no published port: the jump enters an empty chain.
+    validate_foreign_rules(&ruleset(vec![]), &input_allow, &legacy)
+        .expect("a jump into an empty chain must not refuse the allow");
+    // Any rule in the target keeps the jump itself a possible conflict, even
+    // when that rule holds no drop: a DNAT can make routing discard the
+    // packet, and an accept or an opaque statement is not analysed further.
+    for target_rule in [
+        serde_json::json!({"rule":{"family":"ip","table":"nat","chain":"DOCKER","handle":4,"expr":[
+            {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":443}},
+            {"dnat":{"addr":"127.0.0.1"}}]}}),
+        serde_json::json!({"rule":{"family":"ip","table":"nat","chain":"DOCKER","handle":4,"expr":[{"accept":null}]}}),
+        serde_json::json!({"rule":{"family":"ip","table":"nat","chain":"DOCKER","handle":4,"expr":[{"drop":null}]}}),
+        serde_json::json!({"rule":{"family":"ip","table":"nat","chain":"DOCKER","handle":4,"expr":[
+            {"xt":{"type":"target","name":"REJECT"}}]}}),
+    ] {
+        let observed = manyfw_linux::parse_nft_rule_observations(
+            &serde_json::to_vec(&ruleset(vec![target_rule.clone()])).unwrap(),
+        )
+        .unwrap();
+        let analysis = manyfw_core::backend::analyze_foreign_rules(&input_allow, &observed);
+        assert!(
+            analysis.blocking.iter().any(|conflict| {
+                conflict.code == "foreign_drop_possible_conflict"
+                    && conflict
+                        .detail
+                        .contains("chain PREROUTING hook Prerouting priority -100 handle 3")
+            }),
+            "{target_rule}: {:?}",
+            analysis.blocking
+        );
+    }
+}
+
+#[test]
+fn drop_behind_a_verified_xtables_match_is_not_ruled_out_by_its_later_matches() {
+    // INPUT -320: addrtype; tcp dport 8443; drop. A later foreign rewrite of
+    // 8443 to the allowed port would make this drop hit the allowed service,
+    // so the port after the extension must not prove disjointness.
+    let input_allow = fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
+    let ruleset = serde_json::json!({"nftables":[
+        {"chain":{"family":"ip","table":"filter","name":"early","hook":"input","prio":-320,"policy":"accept"}},
+        {"chain":{"family":"ip","table":"filter","name":"rewrite","hook":"input","prio":-310,"policy":"accept"}},
+        {"rule":{"family":"ip","table":"filter","chain":"early","handle":1,"expr":[
+            {"xt":{"type":"match","name":"addrtype"}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8443}},
+            {"drop":null}]}},
+        {"rule":{"family":"ip","table":"filter","chain":"rewrite","handle":2,"expr":[
+            {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8443}},
+            {"mangle":{"key":{"payload":{"protocol":"tcp","field":"dport"}},"value":12345}}]}}
+    ]});
+    let error = validate_foreign_rules(&ruleset, &input_allow, &no_legacy()).unwrap_err();
+    assert!(
+        backend_message(&error).contains("may conflict"),
+        "{error:?}"
+    );
+    assert!(
+        backend_message(&error).contains("chain early hook Input priority -320 handle 1"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn allow_is_still_refused_when_a_drop_behind_jumps_is_on_its_own_hook() {
+    // Same shape as Docker's chains, but entered from the input hook: the
+    // drop may hit the allowed traffic, and the conditions on the way in are
+    // not modelled, so it stays a blocking possible conflict.
+    let ruleset = serde_json::json!({"nftables":[
+        {"chain":{"family":"ip","table":"filter","name":"INPUT","hook":"input","prio":0,"policy":"accept"}},
+        {"chain":{"family":"ip","table":"filter","name":"ufw-user-input"}},
+        {"rule":{"family":"ip","table":"filter","chain":"ufw-user-input","handle":8,"expr":[{"drop":null}]}}
+    ]});
+    let legacy = manyfw_linux::LegacyFirewallObservation {
+        rules: Vec::new(),
+        limitations: Vec::new(),
+    };
+    let input_allow = fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
+    // Unreferenced: provenance unknown, still blocks.
+    let error = validate_foreign_rules(&ruleset, &input_allow, &legacy).unwrap_err();
+    assert!(
+        backend_message(&error).contains("may conflict"),
+        "{error:?}"
+    );
+    assert!(
+        backend_message(&error).contains("hook Unknown"),
+        "{error:?}"
+    );
+
+    let mut reached = ruleset.clone();
+    reached["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!(
+            {"rule":{"family":"ip","table":"filter","chain":"INPUT","handle":3,"expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"lo"}},
+                {"jump":{"target":"ufw-user-input"}}]}}
+        ));
+    let error = validate_foreign_rules(&reached, &input_allow, &legacy).unwrap_err();
+    assert!(
+        backend_message(&error).contains("may conflict"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn docker_iptables_mode_drops_remain_visible_to_the_forward_path() {
+    // The attribution must not hide Docker's drop from the path it is on: a
+    // FORWARD allow (never applicable, but analysed) is refused because of
+    // that exact rule, not only because of the FORWARD base-chain policy.
+    let observed =
+        manyfw_linux::parse_nft_rule_observations(DOCKER_IPTABLES_MODE_RULESET.as_bytes()).unwrap();
+    let forward_allow =
+        fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Forward);
+    let analysis = manyfw_core::backend::analyze_foreign_rules(&forward_allow, &observed);
+    assert!(
+        analysis.blocking.iter().any(|conflict| {
+            conflict.code == "foreign_drop_possible_conflict"
+                && conflict
+                    .detail
+                    .contains("table filter chain DOCKER hook Forward priority 0 handle 18")
+        }),
+        "{:?}",
+        analysis.blocking
+    );
+    let input_allow = fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
+    let analysis = manyfw_core::backend::analyze_foreign_rules(&input_allow, &observed);
+    assert_eq!(analysis.blocking, Vec::new());
+}
+
+fn no_legacy() -> manyfw_linux::LegacyFirewallObservation {
+    manyfw_linux::LegacyFirewallObservation {
+        rules: Vec::new(),
+        limitations: Vec::new(),
+    }
+}
+
+fn input_ruleset(rules: serde_json::Value) -> serde_json::Value {
+    let mut entries = vec![
+        serde_json::json!({"chain":{"family":"ip","table":"filter","name":"INPUT","hook":"input","prio":0,"policy":"accept"}}),
+        serde_json::json!({"chain":{"family":"ip","table":"filter","name":"guard"}}),
+    ];
+    entries.extend(rules.as_array().unwrap().iter().cloned());
+    serde_json::json!({ "nftables": entries })
+}
+
+#[test]
+fn xtables_match_that_can_hot_drop_still_refuses_an_allow() {
+    // hashlimit can drop the packet itself before the accept or the jump.
+    let input_allow = fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
+    for terminal in [
+        serde_json::json!({"accept":null}),
+        serde_json::json!({"jump":{"target":"guard"}}),
+    ] {
+        let ruleset = input_ruleset(serde_json::json!([
+            {"rule":{"family":"ip","table":"filter","chain":"INPUT","handle":1,"expr":[
+                {"xt":{"type":"match","name":"hashlimit"}}, terminal]}}
+        ]));
+        let error = validate_foreign_rules(&ruleset, &input_allow, &no_legacy()).unwrap_err();
+        assert!(
+            backend_message(&error).contains("may conflict"),
+            "{error:?}"
+        );
+        assert!(backend_message(&error).contains("handle 1"), "{error:?}");
+    }
+    // The same rules behind a verified non-dropping match do not refuse.
+    let ruleset = input_ruleset(serde_json::json!([
+        {"rule":{"family":"ip","table":"filter","chain":"INPUT","handle":1,"expr":[
+            {"xt":{"type":"match","name":"addrtype"}}, {"jump":{"target":"guard"}}]}}
+    ]));
+    validate_foreign_rules(&ruleset, &input_allow, &no_legacy()).unwrap();
+}
+
+#[test]
+fn drop_scoped_by_a_named_interface_set_refuses_an_interface_scoped_allow() {
+    let mut input_allow =
+        fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
+    for operation in &mut input_allow {
+        if let PlanOperation::EnsureRule {
+            source_interfaces, ..
+        } = operation
+        {
+            *source_interfaces = vec![manyfw_core::InterfaceSelector::Exact("eth0".into())];
+        }
+    }
+    let ruleset = |interface: &str| {
+        input_ruleset(serde_json::json!([
+            {"rule":{"family":"ip","table":"filter","chain":"INPUT","handle":2,"expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":interface}},{"drop":null}]}}
+        ]))
+    };
+    // The set may contain eth0: membership is not resolved, so it blocks.
+    let error = validate_foreign_rules(&ruleset("@lan"), &input_allow, &no_legacy()).unwrap_err();
+    assert!(
+        backend_message(&error).contains("may conflict"),
+        "{error:?}"
+    );
+    assert!(
+        backend_message(&error).contains("chain INPUT hook Input"),
+        "{error:?}"
+    );
+    // A literal other interface on the same hook is provably disjoint.
+    validate_foreign_rules(&ruleset("eth1"), &input_allow, &no_legacy()).unwrap();
+}
+
+#[test]
+fn ingress_interface_seen_in_prerouting_does_not_rule_out_an_input_allow() {
+    // On a VRF host a packet arrives on eth0 in prerouting and is delivered
+    // to INPUT on the VRF device, so the two names are not comparable.
+    let mut input_allow =
+        fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
+    for operation in &mut input_allow {
+        if let PlanOperation::EnsureRule {
+            source_interfaces, ..
+        } = operation
+        {
+            *source_interfaces = vec![manyfw_core::InterfaceSelector::Exact("blue".into())];
+        }
+    }
+    let ruleset = |hook: &str| {
+        serde_json::json!({"nftables":[
+            {"chain":{"family":"ip","table":"filter","name":"base","hook":hook,"prio":-150,"policy":"accept"}},
+            {"rule":{"family":"ip","table":"filter","chain":"base","handle":2,"expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"eth0"}},{"drop":null}]}}
+        ]})
+    };
+    let error =
+        validate_foreign_rules(&ruleset("prerouting"), &input_allow, &no_legacy()).unwrap_err();
+    assert!(
+        backend_message(&error).contains("may conflict"),
+        "{error:?}"
+    );
+    validate_foreign_rules(&ruleset("input"), &input_allow, &no_legacy()).unwrap();
+}
+
+#[test]
+fn planned_interface_glob_never_proves_disjointness() {
+    let mut input_allow =
+        fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
+    for operation in &mut input_allow {
+        if let PlanOperation::EnsureRule {
+            source_interfaces, ..
+        } = operation
+        {
+            *source_interfaces = vec![manyfw_core::InterfaceSelector::Glob("eth*".into())];
+        }
+    }
+    let observed = manyfw_linux::parse_nft_rule_observations(
+        br#"{"nftables":[
+            {"chain":{"family":"ip","table":"filter","name":"INPUT","hook":"input","prio":0,"policy":"accept"}},
+            {"rule":{"family":"ip","table":"filter","chain":"INPUT","handle":2,"expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"eth0"}},{"drop":null}]}}
+        ]}"#,
+    )
+    .unwrap();
+    let analysis = manyfw_core::backend::analyze_foreign_rules(&input_allow, &observed);
+    assert_eq!(analysis.blocking.len(), 1, "{:?}", analysis.blocking);
+    assert_eq!(analysis.blocking[0].code, "foreign_drop_possible_conflict");
+}
+
+#[test]
+fn drop_before_destination_nat_is_not_ruled_out_by_its_destination() {
+    // Fixture allow: tcp/12345. A prerouting drop on tcp/8443 can still hit
+    // that service when a later DNAT rewrites 8443 to 12345.
+    let input_allow = fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
+    let dport_drop = |chain: &str, handle: u64| {
+        serde_json::json!({"rule":{"family":"ip","table":"filter","chain":chain,"handle":handle,"expr":[
+            {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8443}},
+            {"drop":null}]}})
+    };
+    let daddr_drop = serde_json::json!({"rule":{"family":"ip","table":"filter","chain":"PREROUTING","handle":7,"expr":[
+        {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"203.0.113.9"}},
+        {"drop":null}]}});
+    let ruleset = |rules: Vec<serde_json::Value>| {
+        let mut entries = vec![
+            serde_json::json!({"chain":{"family":"ip","table":"filter","name":"PREROUTING","hook":"prerouting","prio":-110,"policy":"accept"}}),
+            serde_json::json!({"chain":{"family":"ip","table":"filter","name":"INPUT","hook":"input","prio":0,"policy":"accept"}}),
+            serde_json::json!({"chain":{"family":"ip","table":"filter","name":"guard"}}),
+        ];
+        entries.extend(rules);
+        serde_json::json!({ "nftables": entries })
+    };
+    // Directly in a prerouting base chain, and behind a jump from one.
+    for rules in [
+        vec![dport_drop("PREROUTING", 5)],
+        vec![
+            serde_json::json!({"rule":{"family":"ip","table":"filter","chain":"PREROUTING","handle":4,"expr":[{"jump":{"target":"guard"}}]}}),
+            dport_drop("guard", 5),
+        ],
+    ] {
+        let observed = manyfw_linux::parse_nft_rule_observations(
+            &serde_json::to_vec(&ruleset(rules)).unwrap(),
+        )
+        .unwrap();
+        let analysis = manyfw_core::backend::analyze_foreign_rules(&input_allow, &observed);
+        assert!(
+            analysis.blocking.iter().any(|conflict| {
+                conflict.code == "foreign_drop_possible_conflict"
+                    && conflict.detail.contains("handle 5")
+            }),
+            "{:?}",
+            analysis.blocking
+        );
+    }
+    // A destination-address drop before DNAT is not disjoint from an allow
+    // bound to another local address either.
+    let mut bound_allow = input_allow.clone();
+    for operation in &mut bound_allow {
+        if let PlanOperation::EnsureRule { host_address, .. } = operation {
+            **host_address = Some("192.0.2.10".parse().unwrap());
+        }
+    }
+    let error =
+        validate_foreign_rules(&ruleset(vec![daddr_drop]), &bound_allow, &no_legacy()).unwrap_err();
+    assert!(
+        backend_message(&error).contains("may conflict"),
+        "{error:?}"
+    );
+    // After translation (input hook) the port comparison is exact.
+    validate_foreign_rules(
+        &ruleset(vec![dport_drop("INPUT", 5)]),
+        &input_allow,
+        &no_legacy(),
+    )
+    .unwrap();
+    // The protocol is not rewritten by NAT: a udp prerouting drop is disjoint.
+    let udp_drop = serde_json::json!({"rule":{"family":"ip","table":"filter","chain":"PREROUTING","handle":6,"expr":[
+        {"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":8443}},
+        {"drop":null}]}});
+    validate_foreign_rules(&ruleset(vec![udp_drop]), &input_allow, &no_legacy()).unwrap();
+}
+
+#[test]
+fn inconsistent_chain_listing_keeps_a_drop_behind_a_jump_blocking() {
+    let input_allow = fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
+    // `entry` is declared on two hooks; the last one (forward) must not make
+    // the drop behind its jump irrelevant to INPUT.
+    let ruleset = serde_json::json!({"nftables":[
+        {"chain":{"family":"ip","table":"filter","name":"entry","hook":"input","prio":0,"policy":"accept"}},
+        {"chain":{"family":"ip","table":"filter","name":"entry","hook":"forward","prio":0,"policy":"accept"}},
+        {"chain":{"family":"ip","table":"filter","name":"guard"}},
+        {"rule":{"family":"ip","table":"filter","chain":"entry","handle":1,"expr":[{"jump":{"target":"guard"}}]}},
+        {"rule":{"family":"ip","table":"filter","chain":"guard","handle":2,"expr":[{"drop":null}]}}
+    ]});
+    let error = validate_foreign_rules(&ruleset, &input_allow, &no_legacy()).unwrap_err();
+    assert!(
+        backend_message(&error).contains("may conflict"),
+        "{error:?}"
+    );
+    assert!(
+        backend_message(&error).contains("chain guard hook Unknown"),
+        "{error:?}"
+    );
+    // A forward base chain jumping to a chain that has rules but no
+    // declaration must not give those rules the forward hook.
+    let ruleset = serde_json::json!({"nftables":[
+        {"chain":{"family":"ip","table":"filter","name":"FORWARD","hook":"forward","prio":0,"policy":"accept"}},
+        {"rule":{"family":"ip","table":"filter","chain":"FORWARD","handle":1,"expr":[{"jump":{"target":"ghost"}}]}},
+        {"rule":{"family":"ip","table":"filter","chain":"ghost","handle":2,"expr":[{"drop":null}]}}
+    ]});
+    let error = validate_foreign_rules(&ruleset, &input_allow, &no_legacy()).unwrap_err();
+    assert!(
+        backend_message(&error).contains("chain ghost hook Unknown"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn changed_transfer_scope_is_reported_as_foreign_rule_drift() {
+    // Same target drop, same reaching hook; only the jump's port changed, so
+    // what the foreign ruleset drops changed.
+    let observe = |port: u16| {
+        let ruleset = input_ruleset(serde_json::json!([
+            {"rule":{"family":"ip","table":"filter","chain":"INPUT","handle":1,"expr":[
+                {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":port}},
+                {"jump":{"target":"guard"}}]}},
+            {"rule":{"family":"ip","table":"filter","chain":"guard","handle":2,"expr":[{"drop":null}]}}
+        ]));
+        manyfw_linux::parse_nft_rule_observations(&serde_json::to_vec(&ruleset).unwrap()).unwrap()
+    };
+    assert!(foreign_rules_drift(&observe(22), &observe(443)));
+    assert!(!foreign_rules_drift(&observe(22), &observe(22)));
+}
+
+#[test]
+fn goto_to_an_empty_chain_still_refuses_an_allow() {
+    // INPUT -320: `tcp dport 8443 jump dispatch; tcp dport 8443 drop`;
+    // dispatch: `goto empty; accept`. The goto skips the accept, so the
+    // packet returns to INPUT and is dropped. A later chain would have
+    // rewritten 8443 to the allowed port.
+    let input_allow = fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
+    let dport = serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8443}});
+    let ruleset = serde_json::json!({"nftables":[
+        {"chain":{"family":"ip","table":"filter","name":"early","hook":"input","prio":-320,"policy":"accept"}},
+        {"chain":{"family":"ip","table":"filter","name":"rewrite","hook":"input","prio":-310,"policy":"accept"}},
+        {"chain":{"family":"ip","table":"filter","name":"dispatch"}},
+        {"chain":{"family":"ip","table":"filter","name":"empty"}},
+        {"rule":{"family":"ip","table":"filter","chain":"early","handle":1,"expr":[dport, {"jump":{"target":"dispatch"}}]}},
+        {"rule":{"family":"ip","table":"filter","chain":"early","handle":2,"expr":[dport, {"drop":null}]}},
+        {"rule":{"family":"ip","table":"filter","chain":"dispatch","handle":3,"expr":[{"goto":{"target":"empty"}}]}},
+        {"rule":{"family":"ip","table":"filter","chain":"dispatch","handle":4,"expr":[{"accept":null}]}},
+        {"rule":{"family":"ip","table":"filter","chain":"rewrite","handle":5,"expr":[
+            dport, {"mangle":{"key":{"payload":{"protocol":"tcp","field":"dport"}},"value":12345}}]}}
+    ]});
+    let error = validate_foreign_rules(&ruleset, &input_allow, &no_legacy()).unwrap_err();
+    assert!(
+        backend_message(&error).contains("may conflict"),
+        "{error:?}"
+    );
+    assert!(
+        backend_message(&error).contains("chain dispatch hook Input priority -320 handle 3"),
+        "{error:?}"
+    );
+}
