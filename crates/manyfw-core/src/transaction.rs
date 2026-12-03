@@ -543,7 +543,83 @@ pub struct FileStore {
 struct HeldDomainLock {
     owner: String,
     acquisitions: usize,
+    fence_key: u64,
     _file: File,
+}
+
+impl Drop for HeldDomainLock {
+    fn drop(&mut self) {
+        // Unregister before `_file` closes so the fence never hands a child
+        // a descriptor whose lock this process has already given up.
+        if let Ok(mut fences) = HELD_DOMAIN_LOCK_FENCES.lock() {
+            fences.remove(&self.fence_key);
+        }
+    }
+}
+
+/// Close-on-exec duplicates of every transaction-domain lock this process
+/// holds through a [`FileStore`]. A duplicate shares the locked open file
+/// description, so the `flock` stays held while any copy is open.
+static HELD_DOMAIN_LOCK_FENCES: Mutex<BTreeMap<u64, File>> = Mutex::new(BTreeMap::new());
+static NEXT_FENCE_KEY: AtomicU64 = AtomicU64::new(0);
+
+/// Transaction-scoped submission fence: the domain locks this process holds,
+/// to be inherited by a child that submits a change (for example `nft`).
+///
+/// The child keeps the lock until it exits, even if this process dies first,
+/// so recovery, which must take the same lock, waits (`Busy`) instead of
+/// judging the state while a submitted batch can still commit.
+#[derive(Debug)]
+pub struct SubmissionFence {
+    files: Vec<File>,
+}
+
+impl SubmissionFence {
+    /// Duplicates the domain locks currently held by this process.
+    pub fn current() -> Result<Self> {
+        let fences = HELD_DOMAIN_LOCK_FENCES
+            .lock()
+            .map_err(|_| TransactionError::Store("domain lock fence table poisoned".into()))?;
+        let files = fences
+            .values()
+            .map(File::try_clone)
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|error| TransactionError::Store(error.to_string()))?;
+        Ok(Self { files })
+    }
+
+    /// True when this process holds no transaction-domain lock.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Raw descriptors of the duplicates; each is close-on-exec here.
+    pub fn raw_fds(&self) -> Vec<std::os::fd::RawFd> {
+        self.files.iter().map(AsRawFd::as_raw_fd).collect()
+    }
+
+    /// Makes `command`'s child inherit the fence. Close-on-exec is cleared
+    /// only in the forked child, so no other child of this process
+    /// inherits the lock. Keep `self` alive until the child is spawned.
+    pub fn inherit_into(&self, command: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt;
+        let descriptors = self.raw_fds();
+        // SAFETY: the closure runs in the forked child before exec and calls
+        // only fcntl, which is async-signal-safe; it allocates nothing.
+        unsafe {
+            command.pre_exec(move || {
+                for descriptor in &descriptors {
+                    let flags = libc::fcntl(*descriptor, libc::F_GETFD);
+                    if flags < 0
+                        || libc::fcntl(*descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
 }
 
 impl Clone for FileStore {
@@ -633,11 +709,20 @@ impl FileStore {
         )
         .and_then(|()| file.sync_all())
         .map_err(|error| TransactionError::Store(error.to_string()))?;
+        let fence = file
+            .try_clone()
+            .map_err(|error| TransactionError::Store(error.to_string()))?;
+        let fence_key = NEXT_FENCE_KEY.fetch_add(1, Ordering::Relaxed);
+        HELD_DOMAIN_LOCK_FENCES
+            .lock()
+            .map_err(|_| TransactionError::Store("domain lock fence table poisoned".into()))?
+            .insert(fence_key, fence);
         held_locks.insert(
             domain.into(),
             HeldDomainLock {
                 owner: owner.into(),
                 acquisitions: 1,
+                fence_key,
                 _file: file,
             },
         );
@@ -941,11 +1026,23 @@ pub trait TransactionBackend: Send + Sync {
     /// no part in rolling back: the owned state is restored from the
     /// checkpoint whatever other managers did meanwhile, and only a change
     /// to the owned state itself refuses.
+    /// `None` also covers a state the backend cannot prove either way (an
+    /// unsupported or older representation, or an unreadable one); the
+    /// whole-state guards then decide, and an unreadable state surfaces
+    /// there with its own error.
     fn owned_rollback_state(
         &self,
         _record: &TransactionRecord,
     ) -> Result<Option<OwnedRollbackState>> {
         Ok(None)
+    }
+    /// Restores the checkpoint after [`Self::owned_rollback_state`] reported
+    /// [`OwnedRollbackState::AsApplied`]. A backend must build the restore
+    /// from an observation that itself proves `AsApplied` (not from an
+    /// earlier one), so state replaced after the classification refuses
+    /// instead of being overwritten. The default delegates to `rollback`.
+    fn rollback_owned(&self, _record: &TransactionRecord, checkpoint: &Checkpoint) -> Result<()> {
+        self.rollback(checkpoint)
     }
     /// Exceptional reboot recovery. Return true only after validating the full
     /// record, persisted deadline/arm and a real boot change, restoring only
@@ -1825,7 +1922,7 @@ where
         match state {
             OwnedRollbackState::AtCheckpoint => {}
             OwnedRollbackState::AsApplied => {
-                backend.rollback(checkpoint)?;
+                backend.rollback_owned(record, checkpoint)?;
                 if backend.owned_rollback_state(record)? != Some(OwnedRollbackState::AtCheckpoint) {
                     return Err(TransactionError::OwnershipChanged);
                 }

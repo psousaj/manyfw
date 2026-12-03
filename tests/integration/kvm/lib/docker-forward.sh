@@ -91,9 +91,13 @@ issue51_stop_container() {
     vm_ssh sudo docker rm --force issue51-forward >/dev/null
     vm_ssh sudo docker network rm "$network" >/dev/null
 }
+# Optional fourth argument: the planned source CIDR (default: the family's
+# planned test source).
 issue51_plan_from_live_docker() {
-    local mode=$1 evidence_name=$2 family=${3:-ipv4} source
-    if [[ "$family" == ipv6 ]]; then
+    local mode=$1 evidence_name=$2 family=${3:-ipv4} source=${4:-}
+    if [[ -n "$source" ]]; then
+        :
+    elif [[ "$family" == ipv6 ]]; then
         source=2001:db8:51::2/128
     else
         source=198.18.51.2/32
@@ -278,10 +282,13 @@ issue51_restore_native_docker_forward_baseline() {
 # scenario would still cover this scenario's published port. Start every
 # FORWARD scenario without a ManyFW forward chain, keeping the rest of the
 # ManyFW table: the planner-input generator requires an observed owned table.
-# This touches only the disposable guest's ManyFW table, outside any pending
-# transaction.
+# This is harness-only cleanup of the disposable guest's ManyFW forward chain,
+# outside any transaction. It calls the real binary (/usr/sbin/nft, the shim's
+# own `real_nft`) for the check and the flush/delete: it deliberately bypasses
+# the fault-injecting shim at /usr/local/sbin/nft, which refuses every flush
+# by design and must stay that way for ManyFW's own batches.
 issue51_clear_owned_forward_drops() {
-    vm_ssh sudo bash -c 'if nft list chain inet manyfw forward >/dev/null 2>&1; then nft flush chain inet manyfw forward && nft delete chain inet manyfw forward; fi'
+    vm_ssh sudo bash -c 'real_nft=/usr/sbin/nft; if "$real_nft" list chain inet manyfw forward >/dev/null 2>&1; then "$real_nft" flush chain inet manyfw forward && "$real_nft" delete chain inet manyfw forward; fi'
 }
 issue51_run_docker_packet_scenario() {
     local mode=$1 name=$2 network=$3 family=${4:-ipv4}

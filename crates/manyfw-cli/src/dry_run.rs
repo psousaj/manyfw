@@ -33,6 +33,9 @@ pub(crate) trait AdmissionProbe {
     fn validate_plan(&self, plan: &TransactionPlan) -> TxResult<()>;
     /// The plan's owned-state binding matches the live `inet manyfw` table.
     fn check_owned_state_binding(&self, plan: &TransactionPlan) -> TxResult<()>;
+    /// The live `inet manyfw` table is one rollback could restore, as Apply
+    /// requires before replacing it (its checkpoint).
+    fn check_restorable_owned_table(&self) -> TxResult<()>;
     /// Live Docker FORWARD targets and DNAT mappings match the plan.
     fn validate_live_forward_targets(&self, plan: &TransactionPlan) -> TxResult<()>;
     /// Builds the nftables JSON change artifact Apply would submit.
@@ -153,6 +156,10 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
     checks.run(
         "owned_state_binding",
         probe.check_owned_state_binding(&plan),
+    )?;
+    checks.run(
+        "restorable_owned_table",
+        probe.check_restorable_owned_table(),
     )?;
     if has_forward_rules {
         checks.run(

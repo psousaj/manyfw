@@ -514,7 +514,7 @@ fn forward_preflight_accepts_unchanged_container_target_address() {
     validate_forward_docker_targets_with(
         &plan,
         &forward_target_observation("172.18.0.20", explicit_forward_host()),
-        |_| Ok(true),
+        |_| Ok(NatCheck::verified(true)),
     )
     .unwrap();
 }
@@ -525,7 +525,7 @@ fn forward_preflight_refuses_container_address_change_after_planning() {
     let error = validate_forward_docker_targets_with(
         &plan,
         &forward_target_observation("172.18.0.21", explicit_forward_host()),
-        |_| Ok(true),
+        |_| Ok(NatCheck::verified(true)),
     )
     .unwrap_err();
     assert!(backend_message(&error).contains("target addresses changed"));
@@ -543,7 +543,7 @@ fn docker_drift_at_apply_is_a_refusal_before_mutation_not_a_failed_apply() {
             validate_forward_docker_targets_with(
                 &plan,
                 &forward_target_observation("172.18.0.21", explicit_forward_host()),
-                |_| Ok(true),
+                |_| Ok(NatCheck::verified(true)),
             )
             .map_err(refused_before_mutation)
         },
@@ -645,7 +645,7 @@ fn forward_revalidation_blocks_nft_mutation_when_container_address_changed() {
             validate_forward_docker_targets_with(
                 &plan,
                 &forward_target_observation("172.18.0.21", explicit_forward_host()),
-                |_| Ok(true),
+                |_| Ok(NatCheck::verified(true)),
             )
         },
         || {
@@ -677,13 +677,13 @@ fn forward_preflight_refuses_explicit_host_binding_when_plan_has_no_host_address
     validate_forward_docker_targets_with(
         &plan,
         &forward_target_observation("172.18.0.20", None),
-        |_| Ok(true),
+        |_| Ok(NatCheck::verified(true)),
     )
     .unwrap();
     let error = validate_forward_docker_targets_with(
         &plan,
         &forward_target_observation("172.18.0.20", explicit_forward_host()),
-        |_| Ok(true),
+        |_| Ok(NatCheck::verified(true)),
     )
     .unwrap_err();
     assert!(backend_message(&error).contains("target addresses changed"));
@@ -985,6 +985,169 @@ fn interrupted_rollback_reaches_the_handle_addressed_rollback_batch() {
         submitted["nftables"],
         serde_json::json!([{"delete":{"table":{"family":"inet","handle":OWNED_HANDLE}}}])
     );
+}
+
+/// The owned table as `nft --json list table inet manyfw` reports it after
+/// `plan` was applied, with `handle` on the table.
+fn applied_listing(plan: &TransactionPlan, handle: u64) -> serde_json::Value {
+    let document: serde_json::Value =
+        serde_json::from_str(&build_apply_document(plan, None).unwrap()).unwrap();
+    let mut objects = vec![serde_json::json!({"metainfo":{"version":"1.0.9"}})];
+    objects.extend(
+        document["nftables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry.get("add").or_else(|| entry.get("create")))
+            .cloned(),
+    );
+    objects[1]["table"]["handle"] = serde_json::json!(handle);
+    serde_json::json!({ "nftables": objects })
+}
+
+fn pending_record(plan: TransactionPlan, checkpoint: Checkpoint) -> TransactionRecord {
+    TransactionRecord {
+        plan,
+        state: manyfw_core::transaction::TransactionState::Rollback,
+        checkpoint: Some(checkpoint),
+        confirmation_token_hash: None,
+        confirmed_deadline: None,
+        post_apply_fingerprint: Some("after".into()),
+        progress: vec!["apply_started".into()],
+        diagnostics: vec![],
+    }
+}
+
+#[test]
+fn owned_rollback_deletes_only_the_table_that_proved_as_applied() {
+    use manyfw_core::transaction::OwnedRollbackState;
+    let plan = forward_target_plan();
+    let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
+    let record = pending_record(plan.clone(), checkpoint.clone());
+    let applied = inspect_owned_table_json(applied_listing(&plan, OWNED_HANDLE)).unwrap();
+    assert_eq!(
+        classify_owned_table(&record, Some(&applied)).unwrap(),
+        Some(OwnedRollbackState::AsApplied)
+    );
+    let document: serde_json::Value = serde_json::from_str(
+        &as_applied_rollback_document(&record, Some(&applied), &checkpoint).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        document["nftables"],
+        serde_json::json!([{"delete":{"table":{"family":"inet","handle":OWNED_HANDLE}}}])
+    );
+
+    // Another marked table replaced it between the runner's classification
+    // and the rollback listing: refuse instead of deleting the replacement.
+    let (other_plan, _, _) = interrupted_fixture();
+    let replacement =
+        inspect_owned_table_json(applied_listing(&other_plan, OWNED_HANDLE + 2)).unwrap();
+    assert_eq!(
+        classify_owned_table(&record, Some(&replacement)).unwrap(),
+        None
+    );
+    assert_eq!(
+        as_applied_rollback_document(&record, Some(&replacement), &checkpoint),
+        Err(TransactionError::OwnershipChanged)
+    );
+    // Gone, or already at the checkpoint: nothing as-applied to delete.
+    assert_eq!(
+        as_applied_rollback_document(&record, None, &checkpoint),
+        Err(TransactionError::OwnershipChanged)
+    );
+}
+
+#[test]
+fn unproven_owned_tables_fall_back_to_the_whole_ruleset_guards() {
+    let plan = forward_target_plan();
+    let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
+    let record = pending_record(plan.clone(), checkpoint);
+
+    // A record made by an older build: its forward drop also matched the
+    // container address, a shape this build no longer reconstructs.
+    let mut old_shape = applied_listing(&plan, OWNED_HANDLE);
+    let drop_rule = old_shape["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|object| {
+            object["rule"]["chain"] == "forward"
+                && object["rule"]["comment"]
+                    .as_str()
+                    .is_some_and(|comment| comment.starts_with("manyfw-rule-v1-"))
+        })
+        .unwrap();
+    drop_rule["rule"]["expr"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"172.18.0.20"}}));
+    let old_shape = inspect_owned_table_json(old_shape).unwrap();
+    assert_eq!(
+        classify_owned_table(&record, Some(&old_shape)).unwrap(),
+        None
+    );
+
+    // A legacy record without typed operations cannot prove anything either.
+    let mut legacy = record.clone();
+    for operation in &mut legacy.plan.operations {
+        operation.planned_operation = None;
+    }
+    let applied = inspect_owned_table_json(applied_listing(&plan, OWNED_HANDLE)).unwrap();
+    assert_eq!(classify_owned_table(&legacy, Some(&applied)).unwrap(), None);
+
+    // A table missing while the checkpoint had one is not proven either:
+    // the whole-ruleset guards refuse it (the ruleset differs from both).
+    let populated = Checkpoint::new(
+        BTreeMap::from([(format!("inet {TABLE}"), applied.canonical.clone())]),
+        BTreeSet::new(),
+        "before".into(),
+    );
+    assert_eq!(
+        classify_owned_table(&pending_record(plan, populated), None).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn owned_table_comparison_uses_the_binding_canonical_form() {
+    let first = listed_owned_table(Some(OWNED_HANDLE), 22);
+    let mut relisted = listed_owned_table(Some(OWNED_HANDLE + 1), 22);
+    relisted["nftables"][0]["metainfo"]["version"] = serde_json::json!("1.1.1");
+    relisted["nftables"][3]["rule"]["expr"][2]["counter"]["packets"] = serde_json::json!(42);
+    assert!(owned_table_json_equal(&first.to_string(), &relisted.to_string()).unwrap());
+    let changed = listed_owned_table(Some(OWNED_HANDLE), 80);
+    assert!(!owned_table_json_equal(&first.to_string(), &changed.to_string()).unwrap());
+}
+
+#[test]
+fn checkpoint_and_dry_run_share_the_restorable_table_check() {
+    // Passes the live ownership check, but the restore grammar refuses the
+    // rule digest; `checkpoint` and the dry-run probe both call this check.
+    let listing: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/unrestorable-owned-table.json")).unwrap();
+    let inspected = inspect_owned_table_json(listing).unwrap();
+    let error = ensure_restorable_owned_table(Some(&inspected.canonical)).unwrap_err();
+    assert!(backend_message(&error).contains("rollback could restore"));
+    ensure_restorable_owned_table(None).unwrap();
+    ensure_restorable_owned_table(Some(&saved_table(vec![
+        serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"127.0.0.1"}}),
+        serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":22}}),
+        serde_json::json!({"drop":null}),
+    ])))
+    .unwrap();
+}
+
+#[test]
+fn nft_batches_are_submitted_only_under_the_transaction_lock() {
+    // This test binary never takes a FileStore domain lock, so no fence
+    // exists: submission refuses before starting nft.
+    let error = nft_submission_fence().unwrap_err();
+    assert!(backend_message(&error).contains("transaction lock"));
+    let Err(error) = PreparedNftBatch::prepare(r#"{"nftables":[]}"#) else {
+        panic!("a batch must not start without the transaction lock");
+    };
+    assert!(backend_message(&error).contains("transaction lock"));
 }
 
 #[test]

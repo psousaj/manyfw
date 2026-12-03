@@ -17,6 +17,8 @@ struct RecordingProbe {
     calls: RefCell<Vec<&'static str>>,
     fail: Option<&'static str>,
     docker: DockerDiscoveryResult,
+    /// Live `inet manyfw` listing the restorable-table check reads.
+    owned_table: Option<String>,
 }
 
 impl RecordingProbe {
@@ -25,6 +27,7 @@ impl RecordingProbe {
             calls: RefCell::new(Vec::new()),
             fail: None,
             docker,
+            owned_table: None,
         }
     }
 
@@ -79,6 +82,11 @@ impl AdmissionProbe for RecordingProbe {
             "the dry-run plan must carry the bundle's binding"
         );
         self.step("check_owned_state_binding")
+    }
+    fn check_restorable_owned_table(&self) -> TxResult<()> {
+        self.step("check_restorable_owned_table")?;
+        // The production probe runs the same shared check on the live table.
+        crate::nft_apply::ensure_restorable_owned_table(self.owned_table.as_deref())
     }
     fn validate_live_forward_targets(&self, _plan: &TransactionPlan) -> TxResult<()> {
         self.step("validate_live_forward_targets")
@@ -242,18 +250,19 @@ fn with_forward_drop(mut input: PlannerInput) -> PlannerInput {
     input
 }
 
-const INPUT_ONLY_CALLS: [&str; 8] = [
+const INPUT_ONLY_CALLS: [&str; 9] = [
     "require_isolated_guest",
     "live_foreign_rules",
     "transaction_fingerprint",
     "check_recovery_state",
     "validate_plan",
     "check_owned_state_binding",
+    "check_restorable_owned_table",
     "change_artifact",
     "check_change_artifact",
 ];
 
-const FORWARD_CALLS: [&str; 10] = [
+const FORWARD_CALLS: [&str; 11] = [
     "require_isolated_guest",
     "live_docker",
     "live_foreign_rules",
@@ -261,6 +270,7 @@ const FORWARD_CALLS: [&str; 10] = [
     "check_recovery_state",
     "validate_plan",
     "check_owned_state_binding",
+    "check_restorable_owned_table",
     "validate_live_forward_targets",
     "change_artifact",
     "check_change_artifact",
@@ -296,6 +306,7 @@ fn successful_dry_run_reports_would_apply_after_every_read_only_check() {
             ("recovery_state", "passed"),
             ("plan_admission", "passed"),
             ("owned_state_binding", "passed"),
+            ("restorable_owned_table", "passed"),
             ("forward_targets", "not_applicable"),
             ("change_artifact", "passed"),
             ("nft_check", "passed"),
@@ -399,6 +410,58 @@ fn opt_in_and_bundle_refusals_happen_before_live_reads() {
     assert_eq!(
         probe.calls(),
         ["require_isolated_guest", "require_isolated_guest"]
+    );
+}
+
+#[test]
+fn dry_run_refuses_an_owned_table_apply_could_not_checkpoint() {
+    // A marked table that passes the live ownership check but not the
+    // restore grammar (here, a rule digest that is not one): Apply refuses
+    // to replace it at checkpoint, so the dry run must not say would_apply.
+    let bundle = bind(&input_only());
+    let mut probe = RecordingProbe::new(manyfw_core::fixtures::docker_result());
+    probe.owned_table =
+        Some(include_str!("../nft_apply/fixtures/unrestorable-owned-table.json").to_owned());
+    let error = refusal(dry_run_apply(&probe, true, 60, || Ok(bundle.clone())));
+    assert_eq!(error.check, "restorable_owned_table");
+    assert!(error.reason.contains("rollback could restore"), "{error}");
+    assert_eq!(probe.calls(), INPUT_ONLY_CALLS[..7]);
+}
+
+#[test]
+fn forward_bundles_must_record_the_reviewed_forward_semantics() {
+    let input = with_forward_drop(input_only());
+    let mut bound: serde_json::Value = serde_json::from_slice(&bind(&input)).unwrap();
+    assert_eq!(
+        bound["owned_state_binding"]["forward_match"],
+        serde_json::json!("publication-v1")
+    );
+    let probe = RecordingProbe::new(input.observation.docker());
+    dry_run_apply(&probe, true, 60, || Ok(serde_json::to_vec(&bound).unwrap())).unwrap();
+
+    // A FORWARD bundle bound by an older build, when drops matched container
+    // addresses, or under semantics this build does not know: re-plan.
+    for forward_match in [None, Some("container-targets-v0")] {
+        let binding = bound["owned_state_binding"].as_object_mut().unwrap();
+        match forward_match {
+            None => binding.remove("forward_match"),
+            Some(value) => binding.insert("forward_match".into(), serde_json::json!(value)),
+        };
+        let probe = RecordingProbe::new(input.observation.docker());
+        let error = refusal(dry_run_apply(&probe, true, 60, || {
+            Ok(serde_json::to_vec(&bound).unwrap())
+        }));
+        assert_eq!(error.check, "bundle_current");
+        assert!(error.reason.contains("re-plan, bind"), "{error}");
+        assert_eq!(probe.calls(), ["require_isolated_guest"]);
+    }
+
+    // INPUT-only bundles carry no FORWARD semantics and stay valid.
+    let input_bound: serde_json::Value = serde_json::from_slice(&bind(&input_only())).unwrap();
+    assert!(
+        input_bound["owned_state_binding"]
+            .get("forward_match")
+            .is_none()
     );
 }
 

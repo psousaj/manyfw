@@ -63,18 +63,28 @@ pub(crate) fn owned_state_binding(owned_canonical: Option<&str>) -> TxResult<Str
     let Some(owned) = owned_canonical else {
         return Ok(OWNED_STATE_ABSENT.to_owned());
     };
-    let mut value: serde_json::Value = serde_json::from_str(owned)
+    let value: serde_json::Value = serde_json::from_str(owned)
         .map_err(|_| backend_error("cannot canonicalize ManyFW-owned state"))?;
     verify_owned_table_json(&value)?;
+    Ok(format!(
+        "sha256:{}",
+        fingerprint(&canonical_owned_state(value)?)
+    ))
+}
+
+/// The one canonical form of an owned-table listing, shared by the binding
+/// and by every owned-table comparison: counters, handles, and listing
+/// `metainfo` removed, independent objects in a stable order, rule order
+/// within each chain kept.
+fn canonical_owned_state(mut value: serde_json::Value) -> TxResult<String> {
     strip_volatile_counters(&mut value);
     value["nftables"]
         .as_array_mut()
         .ok_or_else(|| backend_error("ManyFW JSON lacks nftables objects"))?
         .retain(|object| object.get("metainfo").is_none());
     normalize_ruleset_object_order(&mut value);
-    let serialized = serde_json::to_string(&value)
-        .map_err(|_| backend_error("cannot canonicalize ManyFW-owned state"))?;
-    Ok(format!("sha256:{}", fingerprint(&serialized)))
+    serde_json::to_string(&value)
+        .map_err(|_| backend_error("cannot canonicalize ManyFW-owned state"))
 }
 
 /// Refuses a transaction whose bundle was bound to a different ManyFW-owned
@@ -98,6 +108,22 @@ fn check_owned_state_binding(
         return Err(backend_error(
             "ManyFW-owned state (inet manyfw) changed since this bundle was bound at review, for example by a later ManyFW transaction; refusing to overwrite it: re-plan with `manyfw plan --input <planner-input> --bind` and review it again",
         ));
+    }
+    Ok(())
+}
+
+/// A checkpoint must be restorable before anything replaces it: the live
+/// ownership check is looser than the restore grammar, and a marked table
+/// that passes one but not the other would make every later rollback of
+/// this transaction fail. Read-only; Apply runs it under the transaction
+/// lock at checkpoint, and `apply --dry-run` runs the same check.
+pub(crate) fn ensure_restorable_owned_table(owned_canonical: Option<&str>) -> TxResult<()> {
+    if let Some(table) = owned_canonical {
+        restore_document(table).map_err(|_| {
+            backend_error(
+                "the current ManyFW table is not one rollback could restore; refusing to replace it",
+            )
+        })?;
     }
     Ok(())
 }
@@ -141,6 +167,56 @@ fn rollback_document(
     serde_json::to_string(&serde_json::json!({"nftables":commands}))
         .map(Some)
         .map_err(|_| TransactionError::CorruptCheckpoint)
+}
+
+/// Where the owned table stands for `record`, judged from one listing.
+///
+/// `AtCheckpoint` and `AsApplied` are proven by exact comparison. Anything
+/// else is `None`: a changed table, but also one this build cannot
+/// reconstruct (a record written with an older rule shape, or without typed
+/// operations). The runner then applies its whole-ruleset guards, which
+/// still refuse a changed owned table because the full ruleset no longer
+/// equals the post-Apply fingerprint.
+fn classify_owned_table(
+    record: &TransactionRecord,
+    current: Option<&OwnedTable>,
+) -> TxResult<Option<manyfw_core::transaction::OwnedRollbackState>> {
+    use manyfw_core::transaction::OwnedRollbackState;
+    let checkpoint = record
+        .checkpoint
+        .as_ref()
+        .ok_or(TransactionError::CorruptCheckpoint)?;
+    let saved = checkpoint.owned_resources.get(&format!("inet {TABLE}"));
+    let current = match (current, saved) {
+        (None, None) => return Ok(Some(OwnedRollbackState::AtCheckpoint)),
+        (None, Some(_)) => return Ok(None),
+        (Some(current), Some(saved)) if owned_table_json_equal(&current.canonical, saved)? => {
+            return Ok(Some(OwnedRollbackState::AtCheckpoint));
+        }
+        (Some(current), _) => current,
+    };
+    let Ok(listed) = serde_json::from_str::<serde_json::Value>(&current.canonical) else {
+        return Ok(None);
+    };
+    Ok(NftBackend::verify_interrupted_plan(&record.plan, &listed)
+        .is_ok()
+        .then_some(OwnedRollbackState::AsApplied))
+}
+
+/// The owned-scope rollback batch, built only from a listing that itself
+/// proves the table is exactly what `record` applied; it deletes that
+/// listing's verified handle.
+fn as_applied_rollback_document(
+    record: &TransactionRecord,
+    current: Option<&OwnedTable>,
+    checkpoint: &Checkpoint,
+) -> TxResult<String> {
+    if classify_owned_table(record, current)?
+        != Some(manyfw_core::transaction::OwnedRollbackState::AsApplied)
+    {
+        return Err(TransactionError::OwnershipChanged);
+    }
+    rollback_document(current, checkpoint)?.ok_or(TransactionError::OwnershipChanged)
 }
 
 /// FORWARD drops do not protect packets that leave the stack before the
@@ -1037,16 +1113,94 @@ fn refused_before_mutation(error: TransactionError) -> TransactionError {
     }
 }
 
-fn verify_forward_nat(mapping: &manyfw_linux::DockerNatMapping) -> TxResult<bool> {
-    manyfw_linux::verify_docker_nat_mapping(mapping)
+/// Live NAT evidence for one publication a FORWARD drop matches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NatCheck {
+    /// Docker's own DNAT for the publication is active and verified.
+    pub(crate) verified: bool,
+    /// Other destination translations that may apply to the same protocol
+    /// and host port; the drop would block their connections too.
+    pub(crate) conflicting: Vec<String>,
+}
+
+impl NatCheck {
+    #[cfg(test)]
+    pub(crate) fn verified(verified: bool) -> Self {
+        Self {
+            verified,
+            conflicting: Vec::new(),
+        }
+    }
+}
+
+fn verify_forward_nat(mapping: &manyfw_linux::DockerNatMapping) -> TxResult<NatCheck> {
+    let verified = manyfw_linux::verify_docker_nat_mapping(mapping)
         .map(|evidence| evidence.is_some())
-        .map_err(|error| backend_error(&format!("live Docker DNAT verification failed: {error:?}")))
+        .map_err(|error| {
+            backend_error(&format!("live Docker DNAT verification failed: {error:?}"))
+        })?;
+    let family = if mapping
+        .targets
+        .first()
+        .is_some_and(std::net::IpAddr::is_ipv4)
+    {
+        AddressFamily::Ipv4
+    } else {
+        AddressFamily::Ipv6
+    };
+    let conflicting =
+        manyfw_linux::conflicting_port_translations(family, mapping).map_err(|error| {
+            backend_error(&format!(
+                "cannot read the destination translations for the published port: {error:?}"
+            ))
+        })?;
+    Ok(NatCheck {
+        verified,
+        conflicting,
+    })
+}
+
+/// Same-family overlap of two publication host addresses: a wildcard
+/// (`None`) covers every address of its family; IPv4 and IPv6 never overlap.
+fn publication_addresses_overlap(
+    left: Option<std::net::IpAddr>,
+    left_family: AddressFamily,
+    right: Option<std::net::IpAddr>,
+    right_family: AddressFamily,
+) -> bool {
+    let in_family = |address: Option<std::net::IpAddr>, family| {
+        address.is_none_or(|address| address.is_ipv4() == (family == AddressFamily::Ipv4))
+    };
+    left_family == right_family
+        && in_family(left, left_family)
+        && in_family(right, right_family)
+        && match (left, right) {
+            (Some(left), Some(right)) => left == right,
+            _ => true,
+        }
+}
+
+/// Address family of an observed endpoint; `None` when Docker did not say.
+fn endpoint_family(
+    endpoint: &manyfw_core::docker::ObservedPublishedEndpoint,
+) -> Option<AddressFamily> {
+    match endpoint.family {
+        manyfw_core::docker::IpFamily::Ipv4 => Some(AddressFamily::Ipv4),
+        manyfw_core::docker::IpFamily::Ipv6 => Some(AddressFamily::Ipv6),
+        manyfw_core::docker::IpFamily::Unspecified => endpoint.host.address.map(|address| {
+            if address.is_ipv4() {
+                AddressFamily::Ipv4
+            } else {
+                AddressFamily::Ipv6
+            }
+        }),
+    }
 }
 
 fn validate_forward_docker_targets_with(
     plan: &TransactionPlan,
     observed: &manyfw_core::docker::DockerDiscoveryResult,
-    verify_nat: impl Fn(&manyfw_linux::DockerNatMapping) -> TxResult<bool>,
+    verify_nat: impl Fn(&manyfw_linux::DockerNatMapping) -> TxResult<NatCheck>,
 ) -> TxResult<()> {
     match check_forward_docker_targets_with(plan, observed, verify_nat, ForwardDrift::Targets)? {
         Some(detail) => Err(backend_error(&detail)),
@@ -1054,8 +1208,6 @@ fn validate_forward_docker_targets_with(
     }
 }
 
-/// `Some` means definite Docker mapping drift. An error means the mapping
-/// could not be verified; Apply refuses both, but forward-check distinguishes them.
 /// What counts as drift between a plan's FORWARD drops and live Docker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ForwardDrift {
@@ -1063,17 +1215,25 @@ pub(crate) enum ForwardDrift {
     /// exactly, addresses included.
     Targets,
     /// `forward-check` on applied drops: they match the publication, so only
-    /// a lost publication, or the host port now serving another identity,
-    /// is drift. A recreated or readdressed container is not.
+    /// a lost or moved publication, the host port now serving another
+    /// identity, or another translation to that port is drift. A recreated
+    /// or readdressed container, or one with a new container port behind
+    /// the same host tuple, is not.
     Publication,
 }
 
+/// `Some` means definite drift. An error means the mapping could not be
+/// verified; Apply refuses both, but forward-check distinguishes them.
 fn check_forward_docker_targets_with(
     plan: &TransactionPlan,
     observed: &manyfw_core::docker::DockerDiscoveryResult,
-    verify_nat: impl Fn(&manyfw_linux::DockerNatMapping) -> TxResult<bool>,
+    verify_nat: impl Fn(&manyfw_linux::DockerNatMapping) -> TxResult<NatCheck>,
     drift: ForwardDrift,
 ) -> TxResult<Option<String>> {
+    use manyfw_core::docker::{
+        IpFamily, LifecycleState, NetworkMode, ObservedPublishedEndpoint, OperationalStatus,
+        PublicationMechanism, TransportProtocol,
+    };
     let forward_rules = plan
         .operations
         .iter()
@@ -1106,7 +1266,7 @@ fn check_forward_docker_targets_with(
             path: manyfw_core::backend::PacketPath::Forward,
             host_port: Some(host_port),
             container_port: Some(container_port),
-            publication: Some(manyfw_core::docker::PublicationMechanism::Nat),
+            publication: Some(PublicationMechanism::Nat),
             protocol,
             container_targets,
             host_address,
@@ -1119,62 +1279,60 @@ fn check_forward_docker_targets_with(
             ));
         };
         let expected_protocol = match protocol {
-            Protocol::Tcp => manyfw_core::docker::TransportProtocol::Tcp,
-            Protocol::Udp => manyfw_core::docker::TransportProtocol::Udp,
+            Protocol::Tcp => TransportProtocol::Tcp,
+            Protocol::Udp => TransportProtocol::Udp,
             _ => {
                 return Err(backend_error(
                     "FORWARD operation has an unsupported Docker transport protocol",
                 ));
             }
         };
-        let observed_targets = observed
+        let planned_address: Option<std::net::IpAddr> =
+            (**host_address).filter(|address| !address.is_unspecified());
+        let expected_family = match family {
+            AddressFamily::Ipv4 => IpFamily::Ipv4,
+            AddressFamily::Ipv6 => IpFamily::Ipv6,
+        };
+        let is_selector = |container: &manyfw_core::docker::ContainerObservation| {
+            container.logical_identity.as_ref().is_some_and(|identity| {
+                identity.value == *selector || identity.value == format!("docker:{selector}")
+            })
+        };
+        let family_addresses = |endpoint: &ObservedPublishedEndpoint| {
+            endpoint
+                .container_addresses
+                .iter()
+                .map(|target| target.address)
+                .filter(|address| address.is_ipv4() == (*family == AddressFamily::Ipv4))
+                .collect::<BTreeSet<_>>()
+        };
+        // The selector's published endpoints for this protocol, host port,
+        // and family.
+        let selector_endpoints = observed
             .containers
             .iter()
             .filter(|container| {
-                container.operational_status == manyfw_core::docker::OperationalStatus::Running
-                    && container.lifecycle == manyfw_core::docker::LifecycleState::Running
-                    && container.logical_identity.as_ref().is_some_and(|identity| {
-                        identity.value == *selector
-                            || identity.value == format!("docker:{selector}")
-                    })
+                container.operational_status == OperationalStatus::Running
+                    && container.lifecycle == LifecycleState::Running
+                    && is_selector(container)
             })
             .flat_map(|container| {
-                container
-                    .observed_endpoints
-                    .iter()
-                    .filter(move |endpoint| {
-                        endpoint.instance_id == container.instance.id
-                            && matches!(
-                                endpoint.mechanism,
-                                manyfw_core::docker::PublicationMechanism::Nat
-                                    | manyfw_core::docker::PublicationMechanism::Unknown(_)
-                            )
-                            && matches!(
-                                endpoint.network_mode,
-                                manyfw_core::docker::NetworkMode::Bridge
-                                    | manyfw_core::docker::NetworkMode::Custom(_)
-                            )
-                            && endpoint.protocol == expected_protocol
-                            && endpoint.host.port == *host_port
-                            && endpoint.container_port == *container_port
-                            && endpoint.host.address.as_ref() == host_address.as_ref().as_ref()
-                            && match family {
-                                AddressFamily::Ipv4 => {
-                                    endpoint.family == manyfw_core::docker::IpFamily::Ipv4
-                                }
-                                AddressFamily::Ipv6 => {
-                                    endpoint.family == manyfw_core::docker::IpFamily::Ipv6
-                                }
-                            }
-                    })
-                    .flat_map(|endpoint| endpoint.container_addresses.iter())
-                    .filter(move |target| match family {
-                        AddressFamily::Ipv4 => target.address.is_ipv4(),
-                        AddressFamily::Ipv6 => target.address.is_ipv6(),
-                    })
-                    .map(|target| target.address)
+                container.observed_endpoints.iter().filter(move |endpoint| {
+                    endpoint.instance_id == container.instance.id
+                        && matches!(
+                            endpoint.mechanism,
+                            PublicationMechanism::Nat | PublicationMechanism::Unknown(_)
+                        )
+                        && matches!(
+                            endpoint.network_mode,
+                            NetworkMode::Bridge | NetworkMode::Custom(_)
+                        )
+                        && endpoint.protocol == expected_protocol
+                        && endpoint.host.port == *host_port
+                        && endpoint.family == expected_family
+                })
             })
-            .collect::<BTreeSet<_>>();
+            .collect::<Vec<_>>();
         let planned_targets = container_targets
             .iter()
             .map(|target| target.address)
@@ -1184,26 +1342,54 @@ fn check_forward_docker_targets_with(
                 "FORWARD operation has no planned Docker target addresses",
             ));
         }
-        let verified_targets = match drift {
+        let mapping = |address: Option<std::net::IpAddr>,
+                       container_port: u16,
+                       targets: BTreeSet<std::net::IpAddr>| {
+            manyfw_linux::DockerNatMapping {
+                host_address: address,
+                host_port: *host_port,
+                protocol: expected_protocol,
+                container_port,
+                source_subnets: source_subnets.clone(),
+                targets: targets.into_iter().collect(),
+            }
+        };
+        let mappings = match drift {
             ForwardDrift::Targets => {
+                let observed_targets = selector_endpoints
+                    .iter()
+                    .filter(|endpoint| {
+                        endpoint.container_port == *container_port
+                            && endpoint.host.address == **host_address
+                    })
+                    .flat_map(|endpoint| family_addresses(endpoint))
+                    .collect::<BTreeSet<_>>();
                 if observed_targets != planned_targets {
                     return Ok(Some(format!(
                         "Docker identity, publication, or target addresses changed for {selector} on host port {host_port} since planning; rediscover, re-plan, bind, and Apply"
                     )));
                 }
-                planned_targets
+                vec![mapping(**host_address, *container_port, planned_targets)]
             }
             ForwardDrift::Publication => {
+                // Any other identity publishing an overlapping tuple (same
+                // family; a wildcard overlaps every address of it) is
+                // served through the drop. An endpoint whose family Docker
+                // did not report is not ruled out.
                 let other_identity = observed.containers.iter().any(|container| {
-                    container.operational_status == manyfw_core::docker::OperationalStatus::Running
-                        && !container.logical_identity.as_ref().is_some_and(|identity| {
-                            identity.value == *selector
-                                || identity.value == format!("docker:{selector}")
-                        })
+                    container.operational_status == OperationalStatus::Running
+                        && !is_selector(container)
                         && container.observed_endpoints.iter().any(|endpoint| {
                             endpoint.protocol == expected_protocol
                                 && endpoint.host.port == *host_port
-                                && endpoint.host.address.as_ref() == host_address.as_ref().as_ref()
+                                && endpoint_family(endpoint).is_none_or(|endpoint_family| {
+                                    publication_addresses_overlap(
+                                        endpoint.host.address,
+                                        endpoint_family,
+                                        planned_address,
+                                        *family,
+                                    )
+                                })
                         })
                 });
                 if other_identity {
@@ -1211,26 +1397,56 @@ fn check_forward_docker_targets_with(
                         "host port {host_port} is now published by a different identity than {selector}; the drop blocks that service. Rediscover, re-plan, bind, and Apply"
                     )));
                 }
-                if observed_targets.is_empty() {
+                if selector_endpoints.is_empty() {
                     return Ok(Some(format!(
                         "{selector} no longer publishes host port {host_port}; the drop now matches nothing of it. Rediscover, re-plan, bind, and Apply"
                     )));
                 }
-                observed_targets
+                // The drop matches the planned host address (every address
+                // of the family when it named none). A publication now on
+                // an address outside it has moved or widened.
+                if selector_endpoints.iter().any(|endpoint| {
+                    planned_address.is_some_and(|planned| endpoint.host.address != Some(planned))
+                }) {
+                    return Ok(Some(format!(
+                        "{selector} now publishes host port {host_port} on an address the drop does not match; the drop no longer covers that publication. Rediscover, re-plan, bind, and Apply"
+                    )));
+                }
+                // Verify each live publication as it is now: its observed
+                // address, container port, and container addresses.
+                let mut mappings = Vec::new();
+                for endpoint in &selector_endpoints {
+                    let targets = family_addresses(endpoint);
+                    if targets.is_empty() {
+                        return Err(backend_error(&format!(
+                            "the live publication of {selector} on host port {host_port} has no container address to verify"
+                        )));
+                    }
+                    mappings.push(mapping(
+                        endpoint.host.address,
+                        endpoint.container_port,
+                        targets,
+                    ));
+                }
+                mappings
             }
         };
-        let mapping = manyfw_linux::DockerNatMapping {
-            host_address: **host_address,
-            host_port: *host_port,
-            protocol: expected_protocol,
-            container_port: *container_port,
-            source_subnets: source_subnets.clone(),
-            targets: verified_targets.iter().copied().collect(),
-        };
-        if !verify_nat(&mapping)? {
-            return Err(backend_error(
-                "live firewall state does not verify the planned Docker DNAT mapping",
-            ));
+        for mapping in mappings {
+            let nat = verify_nat(&mapping)?;
+            if let Some(translation) = nat.conflicting.first() {
+                return Ok(Some(format!(
+                    "another destination translation may apply to {} port {host_port} published by {selector} ({translation}); a FORWARD drop matches every connection translated to that port, whichever manager translated it, so it would block that one too. Remove the translation, then re-plan, bind, and Apply",
+                    match expected_protocol {
+                        TransportProtocol::Tcp => "tcp",
+                        TransportProtocol::Udp => "udp",
+                    }
+                )));
+            }
+            if !nat.verified {
+                return Err(backend_error(
+                    "live firewall state does not verify the planned Docker DNAT mapping",
+                ));
+            }
         }
     }
     Ok(None)
@@ -1322,17 +1538,7 @@ impl TransactionBackend for NftBackend {
         // lock; the whole-ruleset fingerprint check before apply covers any
         // later change.
         check_owned_state_binding(plan, table.as_deref())?;
-        // A checkpoint must be restorable before anything replaces it: the
-        // live ownership check is looser than the restore grammar, and a
-        // marked table that passes one but not the other would make every
-        // later rollback of this transaction fail.
-        if let Some(table) = table.as_deref() {
-            restore_document(table).map_err(|_| {
-                backend_error(
-                    "the current ManyFW table is not one rollback could restore; refusing to replace it",
-                )
-            })?;
-        }
+        ensure_restorable_owned_table(table.as_deref())?;
         let mut owned_resources = BTreeMap::new();
         if let Some(table) = table {
             owned_resources.insert(format!("inet {TABLE}"), table);
@@ -1374,36 +1580,26 @@ impl TransactionBackend for NftBackend {
         &self,
         record: &TransactionRecord,
     ) -> TxResult<Option<manyfw_core::transaction::OwnedRollbackState>> {
-        use manyfw_core::transaction::OwnedRollbackState;
-        let checkpoint = record
-            .checkpoint
-            .as_ref()
-            .ok_or(TransactionError::CorruptCheckpoint)?;
-        // A marked table that fails verification is a changed owned state.
-        let Ok(current) = self.inspect_owned_table() else {
-            return Ok(Some(OwnedRollbackState::Changed));
-        };
-        let saved = checkpoint.owned_resources.get(&format!("inet {TABLE}"));
-        let at_checkpoint = match (current.as_ref(), saved) {
-            (None, None) => true,
-            (Some(current), Some(saved)) => owned_table_json_equal(&current.canonical, saved)?,
-            _ => false,
-        };
-        if at_checkpoint {
-            return Ok(Some(OwnedRollbackState::AtCheckpoint));
+        // An unreadable or unverifiable table is not proof of anything: the
+        // runner's whole-ruleset guards decide, and their own read of the
+        // same table reports the underlying error.
+        match self.inspect_owned_table() {
+            Ok(current) => classify_owned_table(record, current.as_ref()),
+            Err(_) => Ok(None),
         }
-        let Some(current) = current else {
-            return Ok(Some(OwnedRollbackState::Changed));
-        };
-        let listed: serde_json::Value = serde_json::from_str(&current.canonical)
-            .map_err(|_| TransactionError::OwnershipChanged)?;
-        Ok(Some(
-            if Self::verify_interrupted_plan(&record.plan, &listed).is_ok() {
-                OwnedRollbackState::AsApplied
-            } else {
-                OwnedRollbackState::Changed
-            },
-        ))
+    }
+
+    fn rollback_owned(&self, record: &TransactionRecord, checkpoint: &Checkpoint) -> TxResult<()> {
+        // List once, prove `AsApplied` on that listing, and delete by the
+        // handle of that same verified table. A table replaced after the
+        // runner's classification refuses here; one replaced after this
+        // listing no longer has the handle, so the atomic batch fails.
+        let current = self.inspect_owned_table()?;
+        run_nft_json(&as_applied_rollback_document(
+            record,
+            current.as_ref(),
+            checkpoint,
+        )?)
     }
 
     fn is_checkpoint_restored(
@@ -2911,14 +3107,18 @@ fn reboot_restore_script(saved: &str) -> TxResult<String> {
         .map_err(|_| TransactionError::CorruptCheckpoint)
 }
 
+/// Owned-table equality in the binding's canonical form, so a listing that
+/// differs only in `metainfo` (for example after an nft upgrade), counters,
+/// handles, or object order is the same owned state.
 fn owned_table_json_equal(left: &str, right: &str) -> TxResult<bool> {
-    let mut left: serde_json::Value =
-        serde_json::from_str(left).map_err(|_| TransactionError::CorruptCheckpoint)?;
-    let mut right: serde_json::Value =
-        serde_json::from_str(right).map_err(|_| TransactionError::CorruptCheckpoint)?;
-    strip_volatile_counters(&mut left);
-    strip_volatile_counters(&mut right);
-    Ok(left == right)
+    let canonical = |listing: &str| {
+        serde_json::from_str::<serde_json::Value>(listing)
+            .map_err(|_| TransactionError::CorruptCheckpoint)
+            .and_then(|value| {
+                canonical_owned_state(value).map_err(|_| TransactionError::CorruptCheckpoint)
+            })
+    };
+    Ok(canonical(left)? == canonical(right)?)
 }
 
 #[cfg(test)]
@@ -2949,10 +3149,29 @@ fn run_nft_json(document: &str) -> TxResult<()> {
     PreparedNftBatch::prepare(document)?.submit()
 }
 
+/// The transaction lock this process holds, for the `nft` child to inherit.
+/// A batch is only ever submitted under that lock; without it there is
+/// nothing to keep recovery from judging the state while the batch can still
+/// commit, so submission refuses.
+fn nft_submission_fence() -> TxResult<manyfw_core::transaction::SubmissionFence> {
+    let fence = manyfw_core::transaction::SubmissionFence::current()?;
+    if fence.is_empty() {
+        return Err(backend_error(
+            "an nft batch is submitted only under the ManyFW transaction lock, and this process holds none",
+        ));
+    }
+    Ok(fence)
+}
+
 /// A validated batch with its `nft --json --file -` process started and
 /// nothing written to it yet. Preparing changes no firewall state, so a
 /// failure up to this point is a refusal before mutation; `submit` is the
 /// first step whose outcome may be a change.
+///
+/// The `nft` child inherits the transaction lock (the submission fence) and
+/// holds it until it exits. If this process dies after handing over the
+/// batch, recovery cannot take the lock, and so cannot record a rollback,
+/// until the batch has committed or failed.
 struct PreparedNftBatch {
     child: std::process::Child,
     document: String,
@@ -2965,13 +3184,19 @@ impl PreparedNftBatch {
         if value["nftables"].as_array().is_none() {
             return Err(backend_error("nftables JSON artifact lacks commands"));
         }
-        let child = Command::new("nft")
+        let fence = nft_submission_fence()?;
+        let mut command = Command::new("nft");
+        command
             .args(["--json", "--file", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        fence.inherit_into(&mut command);
+        let child = command
             .spawn()
             .map_err(|error| backend_error(&format!("cannot start nft: {error}")))?;
+        // The child has its own copies; this process keeps its lock as before.
+        drop(fence);
         Ok(Self {
             child,
             document: document.to_owned(),

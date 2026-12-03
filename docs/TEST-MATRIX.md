@@ -453,16 +453,35 @@ The 2026-12-02 Architecture/Security review required FORWARD recovery and
 coexistence evidence before the ADR-0005 amendment and ADR-0006 could be
 accepted. `kvm/suites/production-recovery.sh` (recovery contract
 `issue24-linux-packets-v4`; older `v2`/`v3` reports no longer validate) adds
-these critical scenarios. All passed on the final candidate above.
+these critical scenarios. All passed on the final candidate above, with the
+behavior recorded in this table; the expectations that changed afterwards
+are listed separately below and have not yet run on a candidate.
 
-| Scenario | Docker mode | Proves |
+| Scenario | Docker mode | Proved on `6fffc21` |
 | --- | --- | --- |
 | `docker_forward_timeout_rollback` | native nftables, iptables | Unconfirmed FORWARD drop rolls back; published port reachable again |
 | `rollback_timeliness` | n/a | Rollback lands between the persisted monotonic deadline and a fixed 10 s margin; `MANYFW_KVM_TIME_SCALE` never widens it |
 | `docker_forward_cli_kill_rollback` | native nftables | Killed CLI after the batch; independent recovery restores a FORWARD-bearing checkpoint |
 | `docker_forward_reboot_restore` | native nftables | Reboot before confirmation restores a checkpoint that contains the forward chain, and the drop is effective again |
 | `docker_forward_container_churn` | native nftables | Container recreation during the window yields `rollback_failure`; operator path `recover --rollback` after remediation restores owned state without touching Docker state |
-| `forward_check_detects_drift` | native nftables, iptables | After a network move without re-plan the drop still holds for the planned source only, the owned table is unchanged, and `forward-check` stays `in_sync`; removing the publication is `drifted`; recreating the container behind it is `in_sync` and dropped again. (Before the 2026-12-03 decision: `in_sync`, then `drifted` after a network move, then `in_sync` after re-plan/bind/apply.) |
+| `forward_check_detects_drift` | native nftables, iptables | `in_sync`, then `drifted` after a network move without re-plan, then `in_sync` after re-plan, bind, and Apply |
 | `ufw_reload_preserves_manyfw`, `firewalld_reload_preserves_manyfw` | n/a | Manager reload leaves `inet manyfw` unchanged and a ManyFW deny still holds |
 | `legacy_readable_nonconflicting_apply` | n/a | Readable, non-conflicting iptables-legacy rules allow Apply |
 
+### Expectations after the #56 decisions (pending candidate evidence)
+
+The owner decisions of 2026-12-03 (#56: drops match the publication;
+rollback decided from the ManyFW table alone) and the hardening that
+followed change what these scenarios assert. No candidate has passed them
+yet; they are expectations, not results.
+
+| Scenario | Docker mode | Expects |
+| --- | --- | --- |
+| `docker_forward_cli_kill_rollback` | native nftables | The checkpoint holds a confirmed, disjoint FORWARD drop (the outside source on the same publication), effective before Apply. The killed CLI's nft child is held past the deadline: until it exits the transaction stays `applying` and the owned table is unchanged (the child holds the transaction lock). After it commits, the worker restores the checkpoint, the seeded drop is present and effective again, and the planned source is reachable. Once scenario setup started removing the forward chain (`7e13c60`), the earlier form of this case proved only the restoration of its absence. |
+| `docker_forward_container_churn` | native nftables | The drop keeps covering the recreated container; the deadline rollback ends `rolled_back`, restores the owned checkpoint, and leaves Docker's churned nftables and IPv4/IPv6 iptables state exactly as Docker left it. |
+| `forward_check_detects_drift` | native nftables, iptables | After a network move without re-plan the drop still holds for the planned source only, the owned table is unchanged, and `forward-check` stays `in_sync`; removing the publication is `drifted`; recreating the container behind it is `in_sync` and dropped again. |
+| `concurrent_external_manager_divergence` | n/a | A foreign table added during the window does not stop the rollback; a change to the ManyFW table refuses it (`rollback_failure`). With the worker stopped, undoing that change and running `recover --rollback` restores the checkpoint, proving the operator path; the worker is restarted afterwards. |
+
+Scenario cleanup that removes a ManyFW forward chain between scenarios calls
+`/usr/sbin/nft` directly: the fault-injecting shim refuses every flush, by
+design (run 47146164435 at `7e13c60` failed there with exit 44).

@@ -1,0 +1,10 @@
+{"nftables":[
+  {"metainfo":{"version":"1.0.9","release_name":"Old Doc Yak #3","json_schema_version":1}},
+  {"table":{"family":"inet","name":"manyfw","handle":7,"comment":"manyfw-owner-v1"}},
+  {"chain":{"family":"inet","table":"manyfw","name":"input","handle":1,"type":"filter","hook":"input","prio":-300,"policy":"accept"}},
+  {"rule":{"family":"inet","table":"manyfw","chain":"input","handle":3,"comment":"manyfw-rule-v1-not-a-digest","expr":[
+    {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"127.0.0.1"}},
+    {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":22}},
+    {"drop":null}
+  ]}}
+]}

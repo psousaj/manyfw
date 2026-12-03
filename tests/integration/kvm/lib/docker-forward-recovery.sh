@@ -236,32 +236,71 @@ seam3_forward_timeout_rollback() {
     seam3_end
 }
 
-# 2. Kill the CLI after the FORWARD batch reaches nft (delay-apply shim);
-# the independent worker must restore the checkpoint.
+# 2. Kill the CLI after the FORWARD batch reaches nft (delay-apply shim). The
+# surviving nft child inherits the transaction lock (the submission fence)
+# and is held past the deadline, so the worker must not decide the
+# transaction while the batch can still commit; once the child has committed
+# and exited, the worker restores the checkpoint. The checkpoint is not
+# empty: it holds a confirmed, disjoint drop (the outside source on the same
+# publication, untouched by the killed plan), which must be present and
+# effective before Apply and after the rollback, so the rollback restores a
+# real forward chain rather than only its absence.
 seam3_forward_cli_kill_rollback() {
     local mode=$1 name="docker-forward-cli-kill-$1"
-    local network="seam3-kill-$1" address=172.31.61.10 bound kill_id committed=no
+    local network="seam3-kill-$1" address=172.31.61.10 deadline=24
+    local bound kill_id committed=no seed_output seed_id seed_token state child_delay
     seam3_begin "docker_forward_cli_kill_rollback_$mode" "$name"
     issue51_setup_client_namespace
     seam3_start_container "$network" 172.31.61.0/24 "$address" "$name"
     seam3_probe "$name-before-reachable" reachable "$seam3_planned_source" \
         || die "published port unreachable before Apply: $name"
+    issue51_plan_from_live_docker "$mode" "$name-seed" ipv4 "$seam3_outside_source/32"
+    seed_output=$(apply_plan "/tmp/issue51-plan-$name-seed.json" 60)
+    save_apply "$name-seed-apply" "$seed_output"
+    seed_id=$(seam3_json_field "$seed_output" transaction_id)
+    seed_token=$(seam3_json_field "$seed_output" confirmation_token)
+    confirm_apply "$seed_id" "$seed_token" >"$evidence/$name-seed-confirm.json"
+    wait_state confirmed 10 "$seed_id" >/dev/null
+    seam3_probe "$name-seed-dropped-before" dropped "$seam3_outside_source" \
+        || die "seeded disjoint FORWARD drop was not effective before Apply: $name"
+    seam3_probe "$name-before-reachable-with-seed" reachable "$seam3_planned_source" \
+        || die "seeded drop for the outside source also dropped the planned source: $name"
     issue51_plan_from_live_docker "$mode" "$name"
     seam3_owned_table_snapshot "$evidence/$name-checkpoint-before.json"
+    seam3_owned_table_has_forward_chain "$evidence/$name-checkpoint-before.json" \
+        || die "checkpoint lacks the seeded forward chain; rollback would only restore absence: $name"
     vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-before.json"
     issue51_snapshot_iptables "$name" before
     bound=$(bind_plan "/tmp/issue51-plan-$name.json")
-    vm_ssh sudo touch /run/manyfw-issue24/delay-apply
-    vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout 24 --file "$1" >"$2.log" 2>&1 </dev/null & echo $! >"$2.pid"' \
-        _ "$bound" "/tmp/$name-cli"
+    # The shim holds the batch this long before handing it to the real nft;
+    # it outlives the deadline below by a wide margin.
+    child_delay=$(scaled 60)
+    vm_ssh sudo bash -c 'printf "%s\n" "$1" >/run/manyfw-issue24/delay-apply' _ "$child_delay"
+    vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout "$3" --file "$1" >"$2.log" 2>&1 </dev/null & echo $! >"$2.pid"' \
+        _ "$bound" "/tmp/$name-cli" "$deadline"
     kill_id=$(wait_state applying 20)
     sleep 1
     vm_ssh sudo kill -KILL "$(vm_ssh sudo cat "/tmp/$name-cli.pid")"
     save_status "$name-transaction-id" "$kill_id"
-    # The surviving delayed nft child commits the FORWARD batch.
-    for _ in $(seq 1 "$(scaled 20)"); do
+    # Recovery before the child commits: the deadline (armed before the
+    # Applying state, so before the kill) has passed and the worker is
+    # trying to roll back, but the nft child still holds the lock.
+    sleep "$((deadline + 6))"
+    state=$(seam3_transaction_state "$kill_id")
+    seam3_capture_record "$kill_id" "$evidence/$name-record-before-child-commit.json"
+    seam3_owned_table_snapshot "$evidence/$name-before-child-commit.json"
+    printf 'state_after_deadline=%s\nexpected_state=applying\nchild_delay_seconds=%s\n' \
+        "$state" "$child_delay" >"$evidence/$name-before-child-commit-state.txt"
+    assert_same_json_ignoring_counters "$evidence/$name-checkpoint-before.json" \
+        "$evidence/$name-before-child-commit.json" \
+        || die "the delayed nft child committed before the deadline; recovery-before-commit was not exercised: $name"
+    [[ "$state" == applying ]] \
+        || die "recovery decided the transaction ($state) while its nft child could still commit: $name"
+    # The surviving child commits the FORWARD batch, then exits.
+    for _ in $(seq 1 "$(scaled 90)"); do
         seam3_owned_table_snapshot "$evidence/$name-applied-state.json"
-        if seam3_owned_table_mentions "$evidence/$name-applied-state.json" 18080; then
+        if ! assert_same_json_ignoring_counters "$evidence/$name-checkpoint-before.json" \
+            "$evidence/$name-applied-state.json" 2>/dev/null; then
             committed=yes
             break
         fi
@@ -276,6 +315,10 @@ seam3_forward_cli_kill_rollback() {
     assert_same_json_ignoring_counters "$evidence/$name-checkpoint-before.json" \
         "$evidence/$name-checkpoint-after.json" \
         || die "recovery did not restore the owned checkpoint after CLI SIGKILL: $name"
+    seam3_owned_table_has_forward_chain "$evidence/$name-checkpoint-after.json" \
+        || die "rollback lost the seeded forward chain: $name"
+    seam3_probe "$name-seed-dropped-after" dropped "$seam3_outside_source" \
+        || die "seeded disjoint FORWARD drop was not effective after rollback: $name"
     seam3_probe "$name-after-reachable" reachable "$seam3_planned_source" \
         || die "published port not reachable after CLI-kill recovery: $name"
     vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-after.json"
@@ -378,9 +421,11 @@ seam3_forward_reboot_restore() {
 }
 
 # 4. Recreate the container on another address during an unconfirmed FORWARD
-# transaction. Expected (review finding N1): whole-ruleset divergence makes
-# the deadline rollback a retained rollback_failure. The operator path is to
-# remediate the divergence and retry with `manyfw recover --rollback <id>`.
+# transaction. The drop keeps covering the recreated container, and the
+# deadline rollback is decided from the ManyFW table alone (owner decision,
+# #56): it restores the checkpoint and leaves Docker's churned state, in
+# nftables and iptables, exactly as Docker made it. (Before #56 the
+# whole-ruleset divergence stranded this as a rollback_failure.)
 seam3_forward_container_churn() {
     local mode=$1 name="docker-forward-container-churn-$1"
     local network="seam3-churn-$1" address=172.31.63.10 churn_address=172.31.63.11
@@ -402,6 +447,9 @@ seam3_forward_container_churn() {
     vm_ssh sudo docker rm --force issue51-forward >/dev/null
     seam3_run_container "$network" "$churn_address" "$name-churned"
     vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-after-churn.json"
+    # Docker's churn is the new foreign baseline; the rollback must leave
+    # the iptables state exactly as it made it.
+    issue51_snapshot_iptables "$name-churn" before
     # The drop matches the publication, so it still covers the recreated
     # container at its new address.
     seam3_probe "$name-after-churn-dropped" dropped "$seam3_planned_source" \
@@ -427,6 +475,8 @@ seam3_forward_container_churn() {
         "$evidence/$name-ruleset-after-recovery.json" \
         || die "rollback changed foreign Docker state: $name"
     issue51_snapshot_iptables "$name" after
+    issue51_snapshot_iptables "$name-churn" after
+    issue51_assert_iptables_unchanged "$name-churn"
     seam3_probe "$name-after-recovery-reachable" reachable "$seam3_planned_source" \
         || die "published port not reachable after rollback: $name"
     seam3_remove_container "$network"

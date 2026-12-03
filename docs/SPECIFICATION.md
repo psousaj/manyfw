@@ -338,7 +338,13 @@ there is no repository-relative default policy path.
   checks that the bundle is current with its input, reads the ManyFW-owned
   `inet manyfw` table (verifying its marker), and records its canonical
   digest (or `absent`) in the bundle as `owned_state_binding`. Apply refuses
-  bundles without this binding. The binding must capture the state the
+  bundles without this binding. When the plan has FORWARD operations the
+  binding also records the FORWARD matching semantics the bundle is reviewed
+  under, `"forward_match": "publication-v1"` (a drop matches the translated
+  publication, below); INPUT-only bindings carry no such field. Apply (and
+  `apply --dry-run`) refuse a FORWARD bundle whose binding lacks it, for
+  example one bound when drops matched container addresses, or names other
+  semantics: re-plan, bind, and review it again. The binding must capture the state the
   operator reviewed, so bind when the plan is produced and reviewed
   (`plan --input <planner-input.json> --bind`, or `bind` right after
   planning), not at Apply time. An Apply refusal because the owned state
@@ -346,11 +352,21 @@ there is no repository-relative default policy path.
 - `manyfw forward-check` is read-only (root in the marked guest). For each
   FORWARD drop of the latest confirmed transaction it checks that the Docker
   identity still publishes the host address, port, and protocol the drop
-  matches, that no other identity publishes them, and that the live DNAT
-  verifies; it reports `in_sync`, `drifted`, `no_forward_rules`, or `unknown`
-  (non-zero exit for drift or unknown). Unknown is never reported as in sync.
-  A recreated or readdressed container behind the same publication is not
-  drift, because the drop does not match container addresses.
+  matches, that no other identity publishes an overlapping tuple, and that
+  the live DNAT verifies; it reports `in_sync`, `drifted`, `no_forward_rules`,
+  or `unknown` (non-zero exit for drift or unknown). Unknown is never
+  reported as in sync. Overlap is per address family: a wildcard publication
+  covers every address of its own family only, so another identity's IPv6
+  wildcard never overlaps an IPv4 drop, while its IPv4 address does overlap
+  an IPv4 wildcard drop. The identity's publication counts when the drop
+  covers its observed address (a drop on one address does not cover a
+  publication that moved to another address or widened to all of them), and
+  its live DNAT is verified against the observed address, container port,
+  and container addresses. A recreated or readdressed container behind the
+  same publication, including one with a new container port, is not drift,
+  because the drop does not match the container. Any other destination
+  translation for the drop's protocol and host port (see Apply below) is
+  `drifted`, naming the rule.
 - `manyfw apply --file <planner-bundle.json> --experimental --dry-run [-t|--timeout N]`
   runs every Apply admission check below without mutating anything: the
   experimental opt-in and timeout bounds, root in a marked KVM guest from a
@@ -360,8 +376,10 @@ there is no repository-relative default policy path.
   blocking recovery arms, and pending or rollback-failure transactions refuse;
   missing directories or permissions Apply would tighten are warnings), plan
   admission (structure/ownership, bypass hooks, live
-  foreign-conflict and legacy analysis), the owned-state binding, live
-  FORWARD targets, and the generated nftables JSON change artifact validated
+  foreign-conflict and legacy analysis), the owned-state binding, that the
+  live owned table is one rollback could restore (the check Apply repeats at
+  checkpoint under the lock), live FORWARD targets and other destination
+  translations, and the generated nftables JSON change artifact validated
   with `nft --check`, which never commits. It creates no transaction record,
   recovery arm, or storage directory and takes no transaction lock. Success
   prints `{"status":"would_apply","warnings":[...],"checks":[{"name","status"}...]}`;
@@ -398,13 +416,27 @@ there is no repository-relative default policy path.
   `tproxy`, `queue`, or the `TPROXY`/`NFQUEUE` targets (and any readable
   iptables-legacy rule with a `TPROXY`, `NFQUEUE`, or `QUEUE` target), which can carry
   traffic past the drop. Each drop matches the original destination of a
-  connection Docker translated (`ct status dnat`, `ct original` host address
-  when the publication names one, host port, and protocol), not the
-  container address, so it keeps covering a recreated or readdressed
-  container. Apply still refuses a bundle whose planned container targets no
-  longer match live Docker, and its output says that a publication moved to
-  another host port or address needs re-plan, bind, and Apply (`manyfw
-  forward-check` reports it). Apply
+  forwarded connection whose destination was translated (`ct status dnat`,
+  `ct original` host address when the publication names one, host port, and
+  protocol), not the container address, so it keeps covering a recreated or
+  readdressed container. `ct status dnat` does not say which manager
+  translated the connection, so the drop also matches any other translation
+  to that port. Owner decision (2026-12-03): for any FORWARD drop, with or
+  without a host address, Apply and `apply --dry-run` refuse while the
+  readable ruleset holds another destination translation for the same
+  protocol and host port: a native `dnat` or `redirect` statement in any
+  foreign nftables table, or a `DNAT`, `REDIRECT`, or `NETMAP` rule in the
+  iptables-nft `nat` table (`iptables-save -t nat`) or in an active
+  iptables-legacy `nat` table. Only a translation to the publication's own
+  container address and port (Docker's mapping, which the NAT verifier
+  proves) is excepted, and only protocol and port predicates before the
+  translation can rule a rule out; a translation whose protocol or port
+  cannot be read refuses (unknown is not safe). A translation added after
+  Apply is matched by the drop and is caught only by `manyfw forward-check`,
+  which reports it as `drifted`. Apply still refuses a bundle whose planned
+  container targets no longer match live Docker, and its output says that a
+  later translation or a publication moved to another host port or address
+  needs re-plan, bind, and Apply (`manyfw forward-check` reports both). Apply
   returns a one-time confirmation token and automatically rolls back
   unconfirmed changes at the bounded deadline. After reboot, if the ManyFW
   table is already absent and the recorded checkpoint expected no ManyFW table,
@@ -423,8 +455,10 @@ there is no repository-relative default policy path.
   state. An exactly restored table is an idempotent no-op; a present divergent
   table is never overwritten. Same-boot disappearance does not authorize
   recreation. This exceptional reboot path does not require foreign state to
-  equal the pre-reboot whole-ruleset fingerprint; ordinary recovery retains its
-  whole-ruleset concurrency guards. Uncertain or divergent ManyFW-owned state
+  equal the pre-reboot whole-ruleset fingerprint. Ordinary recovery decides
+  from the ManyFW table when it can prove where that table stands (below);
+  otherwise it keeps the whole-ruleset concurrency guards described here.
+  Uncertain or divergent ManyFW-owned state
   remains a visible critical failure. Interrupted apply recovery without a
   durable post-apply fingerprint additionally requires the exact reviewed
   owned table/chain/rule state, including `type filter` and `policy accept`,
@@ -482,12 +516,31 @@ there is no repository-relative default policy path.
   actual resource verification. It does not relax Apply's active-supervisor
   prerequisite or replace independent recovery for unattended interrupted
   transactions. Rollback is decided from the ManyFW table alone (owner
-  decision 2026-12-03, #56): when that table is exactly what the transaction
-  applied, it is restored to the checkpoint whatever other managers changed
-  meanwhile (a recreated container, a firewalld reload), and their state is
-  left as they made it. Only a change to the ManyFW table itself refuses and
-  keeps the transaction as a critical `rollback_failure`: undo that change,
-  then run `manyfw recover --rollback <id>`.
+  decision 2026-12-03, #56) whenever that table proves where it stands. It
+  is compared, in the same canonical form as the owned-state binding
+  (counters, handles, and listing `metainfo` removed), with the checkpoint
+  and with what the transaction applied. At the checkpoint, nothing is
+  written. Exactly as applied, it is restored to the checkpoint whatever
+  other managers changed meanwhile (a recreated container, a firewalld
+  reload), and their state is left as they made it; the restore is built
+  from a fresh listing that must itself prove "as applied" and deletes that
+  listing's kernel handle, so a table replaced after the decision refuses
+  rather than being deleted. In every other case (a changed ManyFW table, a
+  record whose rules this build cannot reconstruct, such as one written
+  when FORWARD drops matched container addresses or without typed
+  operations, or a table that cannot be read) the whole-ruleset guards
+  above decide: rollback proceeds only when the full ruleset still equals
+  the post-Apply fingerprint (or, without one, the interrupted-Apply checks
+  pass), so a changed ManyFW table still refuses, and a read failure is
+  reported as itself. A refusal keeps the transaction as a critical
+  `rollback_failure`: undo the change to the ManyFW table, then run
+  `manyfw recover --rollback <id>`. Every nft batch is submitted by an `nft`
+  child that inherits the transaction lock and holds it until it exits; if
+  the submitting process dies first, recovery waits (the transaction stays
+  pending) until that batch has committed or failed instead of deciding
+  while it can still commit. The recovery worker handles an expired request
+  (rolling back or aborting it) before, and independently of, the
+  readiness check that gates a new acknowledgement.
   A refusal raised by Apply's last read-only revalidation, before the nft
   batch is submitted (for example a container recreated since the bundle was
   bound), is different: nothing was changed, so the transaction ends as

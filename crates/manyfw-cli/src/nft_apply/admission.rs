@@ -3,15 +3,16 @@
 //! Every method only lists or inspects state: nft `list`/`--check`, Docker
 //! Engine reads, legacy iptables saves, and file metadata/content reads. The
 //! shared Apply validators called here (`validate_plan`, `change_artifact_for`,
-//! `check_owned_state_binding`, `validate_live_forward_targets`) are the same
+//! `check_owned_state_binding`, `ensure_restorable_owned_table`,
+//! `validate_live_forward_targets`) are the same
 //! read-only checks Apply runs before mutation. Recovery storage is inspected
 //! without the transaction store type, which can tighten record permissions,
 //! and missing directories are reported rather than created.
 
 use super::{
     NftBackend, STORE, TransactionError, TransactionRecord, TxResult, backend_error,
-    check_nft_json, check_owned_state_binding, discover_live_docker, recovery_directory_metadata,
-    validate_live_forward_targets, verify_recovery_arms,
+    check_nft_json, check_owned_state_binding, discover_live_docker, ensure_restorable_owned_table,
+    recovery_directory_metadata, validate_live_forward_targets, verify_recovery_arms,
 };
 use crate::dry_run::AdmissionProbe;
 use manyfw_core::transaction::{ChangeArtifact, TransactionPlan, TransactionState};
@@ -43,6 +44,10 @@ impl AdmissionProbe for NftBackend {
 
     fn check_owned_state_binding(&self, plan: &TransactionPlan) -> TxResult<()> {
         check_owned_state_binding(plan, self.owned_table()?.as_deref())
+    }
+
+    fn check_restorable_owned_table(&self) -> TxResult<()> {
+        ensure_restorable_owned_table(self.owned_table()?.as_deref())
     }
 
     fn validate_live_forward_targets(&self, plan: &TransactionPlan) -> TxResult<()> {

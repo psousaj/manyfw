@@ -119,7 +119,10 @@ if [[ "$batch_file" == - ]]; then
     fi
     if batch_has_apply "$batch" \
         && [[ -e /run/manyfw-issue24/delay-apply ]]; then
-        sleep 8
+        # The file may hold the delay in seconds; empty (touch) means 8.
+        delay=$(cat /run/manyfw-issue24/delay-apply 2>/dev/null || true)
+        [[ "$delay" =~ ^[0-9]+$ ]] || delay=8
+        sleep "$delay"
     fi
     if batch_has_apply "$batch" \
         && [[ -e /run/manyfw-issue24/pause-verification ]]; then

@@ -1389,9 +1389,19 @@ else:
     raise SystemExit("tamper rule not found")
 PY
 )
+# Stop the worker first: its throttled retry would otherwise restore the
+# table as soon as the change is undone, and the explicit retry below would
+# only find the work done. With it stopped, success proves the operator path.
+vm_ssh sudo systemctl stop manyfw-recovery.service
 vm_ssh sudo nft delete rule inet manyfw input handle "$tamper_handle"
+tamper_state=$(seam3_transaction_state "$tamper_id")
+[[ "$tamper_state" == rollback_failure ]] \
+    || die "the stopped worker resolved the tampered transaction before the operator retry: $tamper_state"
 vm_ssh sudo manyfw recover --rollback "$tamper_id" >"$evidence/owned-tamper-recovery-retry.json"
 wait_state rolled_back 10 "$tamper_id" >/dev/null
+vm_ssh sudo systemctl start manyfw-recovery.service
+vm_ssh sudo systemctl is-active --quiet manyfw-recovery.service \
+    || die 'recovery worker did not restart after the operator retry'
 vm_ssh sudo nft --json list table inet manyfw >"$evidence/owned-tamper-checkpoint-after.json"
 assert_same_json_ignoring_counters \
     "$evidence/concurrent-manager-checkpoint-before.json" \

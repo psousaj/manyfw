@@ -507,6 +507,12 @@ struct ApplyBundle {
 
 const BUNDLE_BINDING_KEY: &str = "owned_state_binding";
 const OWNED_TABLE_NAME: &str = "inet manyfw";
+/// What a FORWARD drop matches, recorded in the binding of a bundle with
+/// FORWARD operations so the reviewed semantics are the installed ones.
+/// `publication-v1`: a forwarded connection whose original destination was
+/// translated (DNAT) to the published host port and protocol (and host
+/// address when the publication names one), not the container address.
+const FORWARD_MATCH_SEMANTICS: &str = "publication-v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -515,14 +521,35 @@ struct OwnedStateBinding {
     table: String,
     /// `absent`, or `sha256:<hex>` of the canonical owned table.
     state: String,
+    /// FORWARD matching semantics the bundle was reviewed under; required
+    /// when the plan has FORWARD operations, absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forward_match: Option<String>,
 }
 
 impl OwnedStateBinding {
-    fn new(state: String) -> Self {
+    fn new(state: String, has_forward_rules: bool) -> Self {
         Self {
             version: 1,
             table: OWNED_TABLE_NAME.to_owned(),
             state,
+            forward_match: has_forward_rules.then(|| FORWARD_MATCH_SEMANTICS.to_owned()),
+        }
+    }
+
+    /// Refuses a FORWARD bundle reviewed under other (or unrecorded)
+    /// matching semantics, such as one bound when drops matched the
+    /// container addresses: Apply would install a drop it was not reviewed
+    /// as. INPUT-only bundles carry no FORWARD semantics.
+    fn validate_forward_match(&self, has_forward_rules: bool) -> Result<(), String> {
+        match (has_forward_rules, self.forward_match.as_deref()) {
+            (_, Some(semantics)) if semantics != FORWARD_MATCH_SEMANTICS => Err(format!(
+                "planner bundle was bound under unsupported FORWARD matching semantics {semantics:?}; re-plan, bind, and review it again (`manyfw plan --input <planner-input> --bind`)"
+            )),
+            (true, None) => Err(format!(
+                "planner bundle has FORWARD drops but its binding does not record the FORWARD matching semantics it was reviewed under (bound by an older ManyFW, when drops matched container addresses); Apply now installs drops that match the publication ({FORWARD_MATCH_SEMANTICS}): re-plan, bind, and review it again (`manyfw plan --input <planner-input> --bind`)"
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -560,14 +587,11 @@ fn parse_bundle(bytes: &[u8]) -> Result<ApplyBundle, String> {
 /// backward-incompatible refusal, never an implicit bind to the live state.
 fn parse_apply_bundle(bytes: &[u8]) -> Result<(ApplyBundle, String), String> {
     let bundle = parse_bundle(bytes)?;
-    let state = bundle
-        .owned_state_binding
-        .as_ref()
-        .ok_or_else(|| {
-            "planner bundle lacks an owned-state binding (bundle format change); bind it when the plan is produced and reviewed (`manyfw plan --input <planner-input> --bind`, or `manyfw bind --file <bundle> --output <bound>` right after planning) so it cannot overwrite newer ManyFW-owned state".to_owned()
-        })?
-        .validated_state()?
-        .to_owned();
+    let binding = bundle.owned_state_binding.as_ref().ok_or_else(|| {
+        "planner bundle lacks an owned-state binding (bundle format change); bind it when the plan is produced and reviewed (`manyfw plan --input <planner-input> --bind`, or `manyfw bind --file <bundle> --output <bound>` right after planning) so it cannot overwrite newer ManyFW-owned state".to_owned()
+    })?;
+    let state = binding.validated_state()?.to_owned();
+    binding.validate_forward_match(bundle_has_forward_rules(&bundle))?;
     Ok((bundle, state))
 }
 
@@ -575,7 +599,7 @@ fn parse_apply_bundle(bytes: &[u8]) -> Result<(ApplyBundle, String), String> {
 /// field. Already-bound bundles are refused so a reviewed binding is never
 /// silently replaced; bind the original unbound plan again instead.
 fn bind_bundle(bytes: &[u8], state: String) -> Result<serde_json::Value, String> {
-    parse_bundle(bytes)?;
+    let has_forward_rules = bundle_has_forward_rules(&parse_bundle(bytes)?);
     let mut value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|error| format!("invalid planner bundle: {error}"))?;
     let object = value
@@ -587,8 +611,9 @@ fn bind_bundle(bytes: &[u8], state: String) -> Result<serde_json::Value, String>
                 .into(),
         );
     }
-    let binding = OwnedStateBinding::new(state);
+    let binding = OwnedStateBinding::new(state, has_forward_rules);
     binding.validated_state()?;
+    binding.validate_forward_match(has_forward_rules)?;
     object.insert(
         BUNDLE_BINDING_KEY.to_owned(),
         serde_json::to_value(binding).map_err(|error| error.to_string())?,
@@ -763,7 +788,7 @@ fn apply_warnings(
     }
     if has_forward_rules {
         warnings.push(
-            "FORWARD drops match the published host port of connections Docker translated, not container addresses, so they keep covering a recreated or readdressed container. They stop covering the service if it moves to another host port or address, and would block whatever else is published there: run `manyfw forward-check` to report that, then re-plan, bind, and Apply."
+            "FORWARD drops match forwarded connections whose original destination was translated (DNAT) to the published host port and protocol (and host address, when the publication names one), whichever manager translated them, not container addresses, so they keep covering a recreated or readdressed container. Apply refused any other translation for that port it could see, but one added later is matched as well, and the drops stop covering the service if it moves to another host port or address: run `manyfw forward-check` to report either, then re-plan, bind, and Apply."
                 .to_owned(),
         );
     }
@@ -1053,41 +1078,88 @@ fn run_recovery_worker(
             let checkpoint = checkpoint.expect("validated checkpoint exists");
             let deadline_wall = request["deadline_wall"].as_u64().unwrap_or_default();
             let ack_path = arm_dir.join(format!("{id}.armed"));
-            if !ack_path.exists() {
-                // Acknowledge only a transaction this worker could roll back
-                // now, with its own environment's nft. Without the
-                // acknowledgement Apply refuses before changing anything.
-                if let Err(reason) = nft_apply::nft_runtime_ready() {
-                    eprintln!(
-                        "CRITICAL: not acknowledging transaction {id}: the recovery worker cannot run nft: {reason}"
-                    );
-                    continue;
-                }
-                let ack = serde_json::json!({
-                    "transaction_id": id,
-                    "ownership_domain": record.plan.ownership_domain,
-                    "checkpoint_digest": checkpoint.integrity,
-                    "boot_id": request["boot_id"],
-                    "deadline_wall": deadline_wall,
-                    "armed": true,
-                    "worker_pid": std::process::id()
-                });
-                write_worker_file(&ack_path, serde_json::to_vec(&ack)?)?;
-            }
-            if request_expired {
-                let result = if record.state.may_have_mutated() {
-                    runner.rollback(id)
-                } else {
-                    runner.abort(id)
-                };
-                if result.is_ok() {
-                    let _ = std::fs::remove_file(&ack_path);
-                    let _ = std::fs::remove_file(&path);
-                }
+            let outcome = service_recovery_arm(
+                &runner,
+                id,
+                record,
+                request_expired,
+                ack_path.exists(),
+                nft_apply::nft_runtime_ready,
+                || {
+                    let ack = serde_json::json!({
+                        "transaction_id": id,
+                        "ownership_domain": record.plan.ownership_domain,
+                        "checkpoint_digest": checkpoint.integrity,
+                        "boot_id": request["boot_id"],
+                        "deadline_wall": deadline_wall,
+                        "armed": true,
+                        "worker_pid": std::process::id()
+                    });
+                    write_worker_file(&ack_path, serde_json::to_vec(&ack)?)
+                },
+            )?;
+            if outcome == ArmOutcome::Resolved {
+                let _ = std::fs::remove_file(&ack_path);
+                let _ = std::fs::remove_file(&path);
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArmOutcome {
+    /// The transaction reached a final state; its arm can be removed.
+    Resolved,
+    /// Still pending (or busy); look again on the next pass.
+    Pending,
+}
+
+/// One watcher pass over a valid recovery arm that matches its record.
+///
+/// An expired request is resolved first, through the runner's locked
+/// rollback (state that may have changed) or abort (state that cannot
+/// have), whether or not it was ever acknowledged and whatever the worker's
+/// nft readiness: a waiter that died, or a worker that cannot run nft, must
+/// not strand it. Only a new acknowledgement is gated on readiness, so
+/// Apply never proceeds on a transaction this worker could not roll back.
+fn service_recovery_arm<B, S, C, T>(
+    runner: &manyfw_core::transaction::TransactionRunner<B, S, C, T>,
+    id: &str,
+    record: &manyfw_core::transaction::TransactionRecord,
+    request_expired: bool,
+    acknowledged: bool,
+    nft_ready: impl FnOnce() -> Result<(), String>,
+    acknowledge: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<ArmOutcome>
+where
+    B: manyfw_core::transaction::TransactionBackend,
+    S: manyfw_core::transaction::TransactionStore,
+    C: manyfw_core::transaction::Clock,
+    T: manyfw_core::transaction::TokenSource,
+{
+    if request_expired {
+        let result = if record.state.may_have_mutated() {
+            runner.rollback(id)
+        } else {
+            runner.abort(id)
+        };
+        return Ok(if result.is_ok() {
+            ArmOutcome::Resolved
+        } else {
+            ArmOutcome::Pending
+        });
+    }
+    if !acknowledged {
+        if let Err(reason) = nft_ready() {
+            eprintln!(
+                "CRITICAL: not acknowledging transaction {id}: the recovery worker cannot run nft: {reason}"
+            );
+            return Ok(ArmOutcome::Pending);
+        }
+        acknowledge()?;
+    }
+    Ok(ArmOutcome::Pending)
 }
 
 fn fail_closed_recovery_arm<B, S, C, T>(

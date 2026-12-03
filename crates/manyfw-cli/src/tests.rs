@@ -459,6 +459,7 @@ fn apply_refuses_malformed_owned_state_bindings() {
         serde_json::json!({"version": 1, "table": "inet manyfw", "state": "present"}),
         serde_json::json!({"version": 1, "table": "inet manyfw", "state": "sha256:ABC"}),
         serde_json::json!({"version": 1, "table": "inet manyfw", "state": "absent", "extra": 1}),
+        serde_json::json!({"version": 1, "table": "inet manyfw", "state": "absent", "forward_match": "bogus"}),
     ] {
         let mut bundle = planner_bundle();
         bundle["owned_state_binding"] = binding.clone();
@@ -467,4 +468,89 @@ fn apply_refuses_malformed_owned_state_bindings() {
             "{binding}"
         );
     }
+}
+
+#[test]
+fn watcher_expires_a_dead_waiters_request_even_when_nft_is_not_ready() {
+    use manyfw_core::transaction::{
+        LinuxClock, MemoryStore, Operation, OsTokenSource, TransactionPlan, TransactionRecord,
+        TransactionRunner, TransactionState, TransactionStore,
+    };
+    use std::sync::Arc;
+    let record = TransactionRecord {
+        plan: TransactionPlan {
+            transaction_id: "mfw-dead-waiter".into(),
+            ownership_domain: "nft:inet:input".into(),
+            operations: vec![Operation {
+                resource: "owned".into(),
+                description: "default".into(),
+                planned_operation: None,
+            }],
+            preconditions: vec![],
+            ownership_fingerprint: "before".into(),
+            deadline_seconds: 1,
+        },
+        // The Apply that wrote the request died before any acknowledgement.
+        state: TransactionState::Checkpoint,
+        checkpoint: None,
+        confirmation_token_hash: None,
+        confirmed_deadline: None,
+        post_apply_fingerprint: None,
+        progress: vec![],
+        diagnostics: vec![],
+    };
+    let store = Arc::new(MemoryStore::default());
+    store.save(&record).unwrap();
+    let runner = TransactionRunner::new(
+        crate::nft_apply::NftBackend,
+        store.clone(),
+        LinuxClock,
+        OsTokenSource,
+    );
+    let not_ready = || Err::<(), _>("nft executable is unavailable".to_owned());
+
+    // Not yet expired: no acknowledgement while nft cannot run.
+    let outcome = super::service_recovery_arm(
+        &runner,
+        "mfw-dead-waiter",
+        &record,
+        false,
+        false,
+        not_ready,
+        || panic!("a worker that cannot run nft must not acknowledge"),
+    )
+    .unwrap();
+    assert_eq!(outcome, super::ArmOutcome::Pending);
+    let mut acknowledged = false;
+    super::service_recovery_arm(
+        &runner,
+        "mfw-dead-waiter",
+        &record,
+        false,
+        false,
+        || Ok(()),
+        || {
+            acknowledged = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(acknowledged);
+
+    // Expired: aborted through the locked path despite failed readiness.
+    let outcome = super::service_recovery_arm(
+        &runner,
+        "mfw-dead-waiter",
+        &record,
+        true,
+        false,
+        not_ready,
+        || panic!("an expired request is never acknowledged"),
+    )
+    .unwrap();
+    assert_eq!(outcome, super::ArmOutcome::Resolved);
+    assert_eq!(
+        store.load("mfw-dead-waiter").unwrap().unwrap().state,
+        TransactionState::Abort
+    );
 }

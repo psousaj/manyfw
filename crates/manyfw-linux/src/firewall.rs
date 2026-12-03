@@ -1081,6 +1081,380 @@ fn parse_nat_target(value: &str) -> Option<(IpAddr, u16)> {
     Some((address.parse().ok()?, port.parse().ok()?))
 }
 
+/// Destination translations (nft `dnat`/`redirect`, iptables `DNAT`,
+/// `REDIRECT`, `NETMAP`) in the readable ruleset that may apply to the
+/// mapping's protocol and host port, other than a translation to the
+/// mapping's own container target and port (Docker's mapping for this
+/// publication, which the NAT verifier proves separately).
+///
+/// A FORWARD drop matches every connection translated to that original
+/// port, whichever manager translated it, so each of these would be blocked
+/// too. Only protocol and port predicates before the translation can rule a
+/// rule out; a translation whose protocol or port cannot be read is
+/// returned (unknown is not safe). Each entry names where it was found.
+/// Reads use the same fixed argv as the verifier; an unreadable source is
+/// an error.
+pub fn conflicting_port_translations(
+    family: AddressFamily,
+    mapping: &DockerNatMapping,
+) -> Result<Vec<String>, FirewallObservationError> {
+    conflicting_port_translations_with(family, mapping, &ProcessRunner)
+}
+
+fn conflicting_port_translations_with(
+    family: AddressFamily,
+    mapping: &DockerNatMapping,
+    runner: &impl ReadOnlyRunner,
+) -> Result<Vec<String>, FirewallObservationError> {
+    let nft = runner.run("nft", &["-j", "list", "ruleset"])?;
+    let document: serde_json::Value =
+        serde_json::from_slice(&nft).map_err(|_| FirewallObservationError::Failed {
+            program: "nft",
+            code: None,
+        })?;
+    let mut conflicts = nft_translation_conflicts(&document, family, mapping);
+    let (save_program, legacy_program) = match family {
+        AddressFamily::Ipv4 => ("iptables-save", "iptables-legacy-save"),
+        AddressFamily::Ipv6 => ("ip6tables-save", "ip6tables-legacy-save"),
+    };
+    let saved = runner.run(save_program, &["-t", "nat"])?;
+    let saved = std::str::from_utf8(&saved).map_err(|_| FirewallObservationError::Failed {
+        program: save_program,
+        code: None,
+    })?;
+    conflicts.extend(iptables_translation_conflicts(saved, save_program, mapping));
+    if runner
+        .legacy_table_names(family)?
+        .is_some_and(|tables| tables.iter().any(|table| table == "nat"))
+    {
+        let legacy = runner.run(legacy_program, &["-c"])?;
+        let legacy =
+            std::str::from_utf8(&legacy).map_err(|_| FirewallObservationError::Failed {
+                program: legacy_program,
+                code: None,
+            })?;
+        conflicts.extend(iptables_translation_conflicts(
+            legacy,
+            legacy_program,
+            mapping,
+        ));
+    }
+    Ok(conflicts)
+}
+
+fn transport_name(protocol: TransportProtocol) -> &'static str {
+    match protocol {
+        TransportProtocol::Tcp => "tcp",
+        TransportProtocol::Udp => "udp",
+    }
+}
+
+/// Native translations in nft JSON. xtables targets in an iptables-nft `nat`
+/// table are judged from `iptables-save`, which shows their tuple.
+fn nft_translation_conflicts(
+    document: &serde_json::Value,
+    family: AddressFamily,
+    mapping: &DockerNatMapping,
+) -> Vec<String> {
+    let Some(entries) = document
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return vec!["nft ruleset listing has no object list".into()];
+    };
+    let mut conflicts = Vec::new();
+    for rule in entries.iter().filter_map(|entry| entry.get("rule")) {
+        let field = |name| {
+            rule.get(name)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+        };
+        let (rule_family, table, chain) = (field("family"), field("table"), field("chain"));
+        if rule_family == "inet" && table == "manyfw" {
+            continue;
+        }
+        match (rule_family, family) {
+            ("ip", AddressFamily::Ipv6) | ("ip6", AddressFamily::Ipv4) => continue,
+            _ => {}
+        }
+        let Some(expressions) = rule.get("expr").and_then(serde_json::Value::as_array) else {
+            // Without readable statements a translation cannot be ruled out.
+            if nft_translation_kind(rule).is_some() {
+                conflicts.push(format!(
+                    "nft {rule_family} {table} {chain}: unreadable translation"
+                ));
+            }
+            continue;
+        };
+        let Some(kind) = expressions.iter().find_map(nft_translation_kind) else {
+            continue;
+        };
+        if kind.ends_with("target")
+            && matches!(rule_family, "ip" | "ip6")
+            && table == "nat"
+            && expressions
+                .iter()
+                .all(|expression| nft_translation_kind(expression).is_none_or(|k| k == kind))
+        {
+            continue;
+        }
+        if !nft_translation_may_apply(expressions, mapping) {
+            continue;
+        }
+        conflicts.push(format!("nft {rule_family} {table} {chain}: {kind}"));
+    }
+    conflicts
+}
+
+/// The translation statement in `value`, searched at any depth.
+fn nft_translation_kind(value: &serde_json::Value) -> Option<&'static str> {
+    match value {
+        serde_json::Value::Object(map) => map.iter().find_map(|(key, nested)| match key.as_str() {
+            "dnat" => Some("dnat"),
+            "redirect" => Some("redirect"),
+            "xt" => match nested.get("name").and_then(serde_json::Value::as_str) {
+                Some("DNAT") => Some("DNAT target"),
+                Some("REDIRECT") => Some("REDIRECT target"),
+                Some("NETMAP") => Some("NETMAP target"),
+                _ => None,
+            },
+            _ => nft_translation_kind(nested),
+        }),
+        serde_json::Value::Array(items) => items.iter().find_map(nft_translation_kind),
+        _ => None,
+    }
+}
+
+/// False only when the rule provably cannot translate the mapping's
+/// connections, or is a single translation to the mapping's own target.
+fn nft_translation_may_apply(
+    expressions: &[serde_json::Value],
+    mapping: &DockerNatMapping,
+) -> bool {
+    let expected = transport_name(mapping.protocol);
+    let mut translations = 0;
+    let mut own_target = false;
+    let mut excluded = false;
+    let mut before_translation = true;
+    for expression in expressions {
+        let Some(object) = expression.as_object().filter(|object| object.len() == 1) else {
+            return true;
+        };
+        if nft_translation_kind(expression).is_some() {
+            translations += 1;
+            before_translation = false;
+            own_target = expression.get("dnat").is_some_and(|dnat| {
+                dnat.as_object().is_some_and(|fields| {
+                    fields
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "addr" | "port" | "family"))
+                }) && dnat
+                    .get("addr")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|address| address.parse::<IpAddr>().ok())
+                    .is_some_and(|address| mapping.targets.contains(&address))
+                    && dnat.get("port").and_then(serde_json::Value::as_u64)
+                        == Some(u64::from(mapping.container_port))
+            });
+            continue;
+        }
+        let Some(matcher) = object.get("match").filter(|_| before_translation) else {
+            continue;
+        };
+        if !matches!(
+            matcher.get("op").and_then(serde_json::Value::as_str),
+            Some("==" | "in")
+        ) {
+            continue;
+        }
+        let right = matcher.get("right");
+        let protocol = matcher
+            .pointer("/left/payload/protocol")
+            .and_then(serde_json::Value::as_str);
+        let field = matcher
+            .pointer("/left/payload/field")
+            .and_then(serde_json::Value::as_str);
+        let meta = matcher
+            .pointer("/left/meta/key")
+            .and_then(serde_json::Value::as_str);
+        match (protocol, field, meta) {
+            (Some(transport @ ("tcp" | "udp")), Some("dport"), _) => {
+                excluded |= transport != expected
+                    || right.is_some_and(|ports| nft_ports_exclude(ports, mapping.host_port));
+            }
+            (Some("th"), Some("dport"), _) => {
+                excluded |= right.is_some_and(|ports| nft_ports_exclude(ports, mapping.host_port));
+            }
+            (Some(transport @ ("tcp" | "udp")), Some(_), _) => excluded |= transport != expected,
+            (Some("ip"), Some("protocol"), _)
+            | (Some("ip6"), Some("nexthdr"), _)
+            | (_, _, Some("l4proto")) => {
+                excluded |= right.is_some_and(|value| nft_protocols_exclude(value, expected));
+            }
+            _ => {}
+        }
+    }
+    let only_own_translation = translations == 1 && own_target;
+    !(excluded || only_own_translation)
+}
+
+/// True only when every listed port is known and none is `port`.
+fn nft_ports_exclude(value: &serde_json::Value, port: u16) -> bool {
+    let port = u64::from(port);
+    let single = |value: &serde_json::Value| -> Option<bool> {
+        if let Some(number) = value.as_u64() {
+            return Some(number != port);
+        }
+        let range = value.get("range")?.as_array()?;
+        let (start, end) = (range.first()?.as_u64()?, range.get(1)?.as_u64()?);
+        Some(!(start..=end).contains(&port))
+    };
+    match value.get("set").and_then(serde_json::Value::as_array) {
+        Some(members) => {
+            !members.is_empty() && members.iter().all(|member| single(member).unwrap_or(false))
+        }
+        None => single(value).unwrap_or(false),
+    }
+}
+
+/// True only when every listed protocol is known and none is `expected`.
+fn nft_protocols_exclude(value: &serde_json::Value, expected: &str) -> bool {
+    let single = |value: &serde_json::Value| -> Option<bool> {
+        let name = match value {
+            serde_json::Value::String(name) => name.to_ascii_lowercase(),
+            serde_json::Value::Number(number) => match number.as_u64()? {
+                6 => "tcp".into(),
+                17 => "udp".into(),
+                _ => "other".into(),
+            },
+            _ => return None,
+        };
+        (!name.starts_with('@')).then(|| name != expected)
+    };
+    match value.get("set").and_then(serde_json::Value::as_array) {
+        Some(members) => {
+            !members.is_empty() && members.iter().all(|member| single(member).unwrap_or(false))
+        }
+        None => single(value).unwrap_or(false),
+    }
+}
+
+/// `DNAT`, `REDIRECT`, and `NETMAP` rules of the `nat` table in an
+/// `iptables-save` dump (with or without `[packets:bytes]` counters).
+fn iptables_translation_conflicts(
+    contents: &str,
+    program: &str,
+    mapping: &DockerNatMapping,
+) -> Vec<String> {
+    let mut conflicts = Vec::new();
+    // `iptables-save -t nat` prints only the nat table; a full dump names
+    // each table before its rules.
+    let mut table = "nat";
+    for line in contents.lines().map(str::trim) {
+        if line.starts_with('#') {
+            if line.contains("incompatible") {
+                conflicts.push(format!("{program}: a table it cannot represent ({line})"));
+            }
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('*') {
+            table = name;
+            continue;
+        }
+        if table != "nat" || line.is_empty() || line.starts_with(':') || line == "COMMIT" {
+            continue;
+        }
+        let Some(tokens) = tokenize_iptables_save_line(line) else {
+            if ["DNAT", "REDIRECT", "NETMAP"]
+                .iter()
+                .any(|target| line.contains(target))
+            {
+                conflicts.push(format!("{program} nat: unreadable rule {line}"));
+            }
+            continue;
+        };
+        let tokens = tokens
+            .iter()
+            .map(|(token, _)| token.as_str())
+            .skip_while(|token| token.starts_with('[') && token.ends_with(']'))
+            .collect::<Vec<_>>();
+        let target = tokens
+            .windows(2)
+            .find(|pair| matches!(pair[0], "-j" | "--jump"))
+            .map(|pair| pair[1]);
+        let Some(target @ ("DNAT" | "REDIRECT" | "NETMAP")) = target else {
+            continue;
+        };
+        if iptables_translation_may_apply(&tokens, target, mapping) {
+            let chain = tokens
+                .windows(2)
+                .find(|pair| matches!(pair[0], "-A" | "--append"))
+                .map_or("unknown", |pair| pair[1]);
+            conflicts.push(format!("{program} nat {chain}: {target} target"));
+        }
+    }
+    conflicts
+}
+
+fn iptables_translation_may_apply(
+    tokens: &[&str],
+    target: &str,
+    mapping: &DockerNatMapping,
+) -> bool {
+    let expected = transport_name(mapping.protocol);
+    let mut excluded = false;
+    let mut own_target = false;
+    let mut index = 0;
+    while index < tokens.len() {
+        let negated = tokens[index] == "!";
+        if negated {
+            index += 1;
+        }
+        let (Some(option), value) = (tokens.get(index).copied(), tokens.get(index + 1).copied())
+        else {
+            break;
+        };
+        // A negation may also follow the option (`-p ! tcp`); it never narrows.
+        let value = value.filter(|value| *value != "!");
+        match (option, value) {
+            ("-p" | "--protocol", Some(protocol)) if !negated => {
+                let protocol = match protocol.to_ascii_lowercase().as_str() {
+                    "6" => "tcp".to_owned(),
+                    "17" => "udp".to_owned(),
+                    other => other.to_owned(),
+                };
+                excluded |= protocol != "all" && protocol != "0" && protocol != expected;
+            }
+            ("--dport" | "--destination-port", Some(ports))
+            | ("--dports" | "--destination-ports", Some(ports))
+                if !negated =>
+            {
+                excluded |= iptables_ports_exclude(ports, mapping.host_port);
+            }
+            ("--to-destination", Some(destination)) if target == "DNAT" => {
+                own_target = parse_nat_target(destination).is_some_and(|(address, port)| {
+                    mapping.targets.contains(&address) && port == mapping.container_port
+                });
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    !excluded && !own_target
+}
+
+/// True only when every listed port or `a:b` range is known and none
+/// contains `port` (comma lists are multiport syntax).
+fn iptables_ports_exclude(value: &str, port: u16) -> bool {
+    value.split(',').all(|item| {
+        let (start, end) = item.split_once(':').unwrap_or((item, item));
+        match (start.parse::<u16>(), end.parse::<u16>()) {
+            (Ok(start), Ok(end)) => !(start..=end).contains(&port),
+            _ => false,
+        }
+    })
+}
+
 /// Observe active xtables-legacy state using kernel table names and fixed
 /// read-only save commands. Unknown active state is returned as a limitation.
 pub fn observe_legacy_firewall() -> LegacyFirewallObservation {
