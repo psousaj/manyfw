@@ -182,6 +182,53 @@ fn forward_json_is_drop_only_post_dnat_and_preserves_established_flows() {
     verify_owned_table_json(&listed).unwrap();
     NftBackend::verify_interrupted_plan(&plan, &listed).unwrap();
     validate_reboot_checkpoint_json(&listed.to_string()).unwrap();
+
+    // A checkpoint never restores anything but drops in the forward chain.
+    let forward_drop = listed["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|object| {
+            object["rule"]["chain"] == "forward"
+                && object["rule"]["comment"]
+                    .as_str()
+                    .is_some_and(|comment| comment.starts_with("manyfw-rule-v1-"))
+        })
+        .unwrap();
+    for verdict in [
+        serde_json::json!({"accept":null}),
+        serde_json::json!({"reject":{"type":"icmp","expr":"port-unreachable"}}),
+    ] {
+        let mut tampered = listed.clone();
+        let expressions = tampered["nftables"][forward_drop]["rule"]["expr"]
+            .as_array_mut()
+            .unwrap();
+        *expressions.last_mut().unwrap() = verdict.clone();
+        assert_eq!(
+            validate_reboot_checkpoint_json(&tampered.to_string()),
+            Err(TransactionError::CorruptCheckpoint),
+            "{verdict}"
+        );
+        // The live owned table is held to the same rule.
+        assert_eq!(
+            verify_owned_table_json(&tampered),
+            Err(TransactionError::OwnershipChanged),
+            "{verdict}"
+        );
+    }
+    // Nor an INPUT default-deny exception or a managed default placed there.
+    for comment in [
+        "manyfw-exception-v1-loopback",
+        "manyfw-default-v1-0000000000000000000000000000000000000000000000000000000000000000",
+    ] {
+        let mut tampered = listed.clone();
+        tampered["nftables"][forward_drop]["rule"]["comment"] = serde_json::json!(comment);
+        assert_eq!(
+            validate_reboot_checkpoint_json(&tampered.to_string()),
+            Err(TransactionError::CorruptCheckpoint),
+            "{comment}"
+        );
+    }
 }
 
 #[test]

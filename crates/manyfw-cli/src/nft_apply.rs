@@ -2034,9 +2034,18 @@ fn verify_owned_table_json(value: &serde_json::Value) -> TxResult<()> {
             if rule["chain"] == "forward" {
                 forward_rule_count += 1;
             }
+            // FORWARD is drop-only: an owned forward rule ending in anything
+            // else is not state ManyFW wrote.
+            let forward_rule_drops = !comment.starts_with("manyfw-rule-v1-")
+                || rule["chain"] != "forward"
+                || rule["expr"]
+                    .as_array()
+                    .and_then(|expressions| expressions.last())
+                    .is_some_and(|verdict| *verdict == serde_json::json!({"drop": null}));
             if rule["family"] != "inet"
                 || rule["table"] != TABLE
                 || !(valid_input_comment || valid_forward_comment)
+                || !forward_rule_drops
                 || !only_object_fields(
                     rule,
                     &["family", "table", "chain", "comment", "expr", "handle"],
@@ -2336,7 +2345,13 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
             }
             continue;
         }
+        // The forward chain carries only its established/related exception
+        // and drops: a checkpoint must not restore anything else there.
+        let in_forward_chain = rule["chain"] == "forward";
         if comment.starts_with("manyfw-exception-v1-") {
+            if in_forward_chain {
+                return Err(invalid());
+            }
             exception_positions.push(position);
             let expected = default_deny_exception_rules(true)
                 .into_iter()
@@ -2371,6 +2386,11 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
         }
         let verdict = expressions.last().ok_or_else(invalid)?;
         let action = validate_checkpoint_verdict(verdict)?;
+        if in_forward_chain
+            && (action != CheckpointAction::Drop || comment.starts_with("manyfw-default-v1-"))
+        {
+            return Err(invalid());
+        }
         if comment.starts_with("manyfw-default-v1-") {
             default_positions.push(position);
             if expressions.len() != 2
