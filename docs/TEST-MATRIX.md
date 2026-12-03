@@ -483,7 +483,7 @@ reboot with an empty log; the cause was not identified, it did not recur on
 `bf0bf8d` or `9ae15a3`, and the reboot check below now fails with full
 supervisor diagnostics if it does.
 
-| Scenario | Docker mode | Expects |
+| Scenario | Docker mode | Proved |
 | --- | --- | --- |
 | `docker_forward_cli_kill_rollback` | native nftables | The checkpoint holds a confirmed, disjoint FORWARD drop (the outside source on the same publication), effective before Apply. The killed CLI's batch is held past the deadline: until it commits the transaction stays `applying` and the owned table is unchanged (the outstanding submission holds the transaction lock). The shim delays only this CLI's apply batch, once (it consumes the delay file), and hands it to the real nft from a subshell the CLI's death signal does not reach; the scenario kills the CLI only once the shim reports the hand-off (`apply-batch-handed-off`), asserts the shim (the CLI's direct nft child) dies with the CLI while the hand-off subshell lives on or has committed, and waits on the shim's `apply-batch-committed` marker rather than polling the table. The hand-off subshell writes to a file, not the dead CLI's pipes. After it commits, the worker restores the checkpoint, the seeded drop is present and effective again, and the planned source is reachable. Once scenario setup started removing the forward chain (`7e13c60`), the earlier form of this case proved only the restoration of its absence. |
 | `docker_forward_container_churn` | native nftables | The drop keeps covering the recreated container; the deadline rollback ends `rolled_back`, restores the owned checkpoint, and leaves Docker's churned nftables and IPv4/IPv6 iptables state exactly as Docker left it. |
