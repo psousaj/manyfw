@@ -5,7 +5,7 @@
       "reasons": [
         {
           "Unknown": {
-            "detail": "allow rule r1 conflicts with foreign rule table filter chain INPUT hook Input priority 1000 handle 42 owner unknown; resolve the foreign rule in its owning tool before applying"
+            "detail": "allow rule r1 may conflict with foreign rule table filter chain INPUT hook Input priority 1000 handle 42 owner unknown; the foreign rule cannot be fully analyzed, so resolve it in its owning tool before applying"
           }
         }
       ]
@@ -55,8 +55,8 @@
     },
     {
       "Diagnostic": {
-        "code": "foreign_drop_conflict",
-        "detail": "allow rule r1 conflicts with foreign rule table filter chain INPUT hook Input priority 1000 handle 42 owner unknown; resolve the foreign rule in its owning tool before applying"
+        "code": "foreign_drop_possible_conflict",
+        "detail": "allow rule r1 may conflict with foreign rule table filter chain INPUT hook Input priority 1000 handle 42 owner unknown; the foreign rule cannot be fully analyzed, so resolve it in its owning tool before applying"
       }
     }
   ],

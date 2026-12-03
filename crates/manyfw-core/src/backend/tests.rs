@@ -99,7 +99,8 @@ fn observed_drop_rule(family: AddressFamily, priority: i32) -> ObservedFirewallR
 
 #[test]
 fn foreign_drop_blocks_allow_at_any_priority_with_actionable_location() {
-    for priority in [-400, 1000] {
+    // Before and after ManyFW's chain, up to the srcnat priority 100.
+    for priority in [-400, 100] {
         let mut fixture = input(CapabilityState::Supported);
         fixture.policy.zones.get_mut("lan").unwrap().subnets =
             vec!["192.0.2.0/24".parse().unwrap()];
@@ -136,6 +137,39 @@ fn foreign_drop_blocks_allow_at_any_priority_with_actionable_location() {
 }
 
 #[test]
+fn flat_source_match_after_srcnat_is_never_proof_of_a_difference() {
+    // Issue #55: a flat observation does not show source translations. After
+    // the srcnat priority an INPUT chain may see a translated source, so its
+    // source match proves neither a difference nor, partly, an overlap.
+    let mut fixture = input(CapabilityState::Supported);
+    fixture.policy.zones.get_mut("lan").unwrap().subnets = vec!["192.0.2.0/24".parse().unwrap()];
+    for (foreign_source, before) in [("192.0.2.128/25", 100), ("198.51.100.0/24", 100)] {
+        let mut foreign = observed_drop_rule(AddressFamily::Ipv4, before);
+        foreign.source_subnets = vec![foreign_source.parse().unwrap()];
+        foreign.priority = Some(1000);
+        fixture.backend.observation.rules = vec![foreign];
+        let plan = Planner::plan(&fixture);
+        assert!(
+            plan.operations.iter().any(|operation| matches!(
+                operation,
+                PlanOperation::Diagnostic { code, detail }
+                    if code == "foreign_drop_possible_conflict" && detail.contains("priority 1000")
+            )),
+            "{foreign_source}: {:#?}",
+            plan.operations
+        );
+    }
+    // At or before srcnat the comparison stays exact: disjoint, no refusal.
+    let mut foreign = observed_drop_rule(AddressFamily::Ipv4, 100);
+    foreign.source_subnets = vec!["198.51.100.0/24".parse().unwrap()];
+    fixture.backend.observation.rules = vec![foreign];
+    assert_eq!(
+        Planner::plan(&fixture).applicability,
+        PlanApplicability::Applicable
+    );
+}
+
+#[test]
 fn unanalyzable_foreign_drop_is_a_blocking_possible_conflict() {
     let mut fixture = input(CapabilityState::Supported);
     fixture.policy.zones.get_mut("lan").unwrap().subnets = vec!["192.0.2.0/24".parse().unwrap()];
@@ -168,7 +202,7 @@ fn foreign_drop_conflicts_cover_ipv4_and_ipv6_and_refuse_the_whole_plan() {
         second_rule.id = "r2".into();
         second_rule.priority = 20;
         fixture.policy.rules.push(second_rule);
-        let mut foreign = observed_drop_rule(family, 500);
+        let mut foreign = observed_drop_rule(family, 50);
         foreign.source_subnets = vec![foreign_subnet.parse().unwrap()];
         fixture.backend.observation.rules = vec![foreign];
 
@@ -242,6 +276,23 @@ fn postrouting_drop_is_relevant_to_forward_and_locally_generated_input_allows() 
     let mut foreign = observed_drop_rule(AddressFamily::Ipv4, 100);
     foreign.hook = Hook::Postrouting;
     fixture.backend.observation.rules = vec![foreign.clone()];
+    // With no address of this host among the allowed sources, no allowed
+    // traffic is locally generated: the POSTROUTING drop is off its path.
+    assert_eq!(
+        Planner::plan(&fixture).applicability,
+        PlanApplicability::Applicable
+    );
+    // This host holds an allowed source address.
+    let mut host = fixture.observation.host();
+    host.addresses.records.push(crate::host::InterfaceAddress {
+        interface_index: None,
+        interface_name: None,
+        address: "192.0.2.10".parse().unwrap(),
+        prefix_length: Some(24),
+        scope: crate::host::AddressScope::Global,
+    });
+    fixture.observation =
+        snapshot::ObservationSnapshot::compose(fixture.observation.docker(), host);
 
     // Issue #55 limit 2: locally generated traffic crosses POSTROUTING before
     // it is looped back to INPUT, so the drop may defeat the INPUT allow.
@@ -255,10 +306,19 @@ fn postrouting_drop_is_relevant_to_forward_and_locally_generated_input_allows() 
         PlanOperation::Diagnostic { code, detail }
             if code == "foreign_drop_possible_conflict" && detail.contains("hook Postrouting")
     )));
-    // The same drop on another source cannot reach the allowed traffic.
-    let mut disjoint = foreign.clone();
-    disjoint.source_subnets = vec!["198.51.100.0/24".parse().unwrap()];
-    fixture.backend.observation.rules = vec![disjoint];
+    // A flat observation hides source translations, and a POSTROUTING chain
+    // may run before one: its source match never proves a difference.
+    let mut other_source = foreign.clone();
+    other_source.source_subnets = vec!["198.51.100.0/24".parse().unwrap()];
+    fixture.backend.observation.rules = vec![other_source];
+    assert!(matches!(
+        Planner::plan(&fixture).applicability,
+        PlanApplicability::Blocked { .. }
+    ));
+    // Another protocol is never translated: that drop is off the path.
+    let mut other_protocol = foreign.clone();
+    other_protocol.protocol = Some(Protocol::Udp);
+    fixture.backend.observation.rules = vec![other_protocol];
     assert_eq!(
         Planner::plan(&fixture).applicability,
         PlanApplicability::Applicable
@@ -272,10 +332,17 @@ fn postrouting_drop_is_relevant_to_forward_and_locally_generated_input_allows() 
     if let PlanOperation::EnsureRule { path, .. } = forward_allow {
         *path = PacketPath::Forward;
     }
-    let conflicts = analyze_foreign_rules(&operations, &[foreign]);
+    // Before srcnat a POSTROUTING chain sees the source FORWARD saw.
+    let mut before_srcnat = foreign.clone();
+    before_srcnat.priority = Some(50);
+    let conflicts = analyze_foreign_rules(&operations, &[before_srcnat]);
     assert_eq!(conflicts.blocking.len(), 1);
     assert_eq!(conflicts.blocking[0].code, "foreign_drop_conflict");
     assert!(conflicts.blocking[0].detail.contains("hook Postrouting"));
+    // From srcnat on it may see a translated one: still refused, possibly.
+    let conflicts = analyze_foreign_rules(&operations, &[foreign]);
+    assert_eq!(conflicts.blocking.len(), 1);
+    assert_eq!(conflicts.blocking[0].code, "foreign_drop_possible_conflict");
 }
 
 #[test]

@@ -13,10 +13,10 @@ development-host firewall mutation remain unauthorized.
 Backend observation is separate from `discover`. Linux firewall listings use
 fixed read-only argument vectors (`nft -j list ruleset`, `iptables-save -c`,
 `ip6tables-save -c`, and, only when kernel legacy table names are present,
-`iptables-legacy-save -c` / `ip6tables-legacy-save -c`, plus `iptables
---version` / `ip6tables --version` to tell the nf_tables frontend apart);
-`/proc/net` legacy
-table-name reads are also read-only. No shell is invoked. Missing tools,
+`iptables-legacy-save -c` / `ip6tables-legacy-save -c`, plus `iptables-save
+--version` / `ip6tables-save --version` to tell the nf_tables frontend
+apart); `/proc/net` legacy table-name reads and the rtnetlink address dump
+Apply reads for the conflict analysis are also read-only. No shell is invoked. Missing tools,
 permission failures, partial families, and unrecognized active state remain
 unknown and block applicability.
 Readable iptables-legacy rules are merged into foreign-rule conflict analysis;
@@ -26,21 +26,37 @@ Conflict analysis follows each planned allow through every foreign base
 chain on its packet path (PREROUTING and INPUT for traffic from other hosts;
 OUTPUT, POSTROUTING, PREROUTING, and INPUT for locally generated traffic) in
 rule order, through `jump`, `goto`, `return`, and verdict maps, carrying the
-allowed traffic and splitting it exactly on the modelled matches. A drop
+allowed traffic and splitting it exactly on the modelled matches; only
+literal values are compared (a named set, variable, or expression leaves a
+match undecided), and a conntrack-state match in a chain that may run before
+conntrack is undecided. A drop
 some of the traffic reaches refuses the plan; anything the model cannot
 decide is followed both ways and makes the finding a possible conflict,
 never safety. A statement that can change the packet (NAT, field or mark
 rewrites) and that the allowed traffic reaches before ManyFW's chain refuses
 the plan, except a source translation for an allow that does not restrict
 the source; a rewrite that could turn other traffic into the allowed traffic
-refuses the plan when a drop may reach that traffic first; no rule is ever
-compared against a field's value from before a rewrite. Unknown statements,
+refuses the plan when a drop may reach that traffic first, through any
+chain of rewrites; a rewrite after ManyFW's chain makes the field unknown
+in every chain that may run after it, including chains of equal or unknown
+priority; no rule is ever compared against a field's value from before a
+rewrite. Unknown statements,
 unverified xtables extensions, dynamic verdict maps, and a malformed or
 inconsistent listing refuse every allow they may affect. In iptables-nft
 tables, xtables parameters come from the `iptables-save -c` dump only when
 the whole table correlates with the nft listing. Readable iptables-legacy
 user chains are followed the same way. The model and its soundness
 arguments are in the [nftables-by-default spec](specs/nftables-by-default.md#conflict-analysis-path-model-and-decisions-issue-55).
+Two scope decisions are **pending owner confirmation**, each one constant in
+`crates/manyfw-core/src/backend/paths.rs`: a TCP or UDP allow is analysed
+for the `new`, `established`, and `related` packets of the connections it
+admits, so a foreign drop of `invalid` or `untracked` packets does not refuse
+it (`TRANSPORT_CONNTRACK_SCOPE`; ICMP and ICMPv6 allows are analysed in every
+state, since conntrack leaves neighbour discovery untracked and unmatched
+errors invalid); and locally generated traffic is analysed only with the
+allowed sources this host holds, when its addresses are observed, since a
+local process sends from another address only by forging it
+(`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`).
 What remains: a packet is judged within one traversal of the hooks and the
 destination route type comes from the local routing table, so re-injection
 (veth pairs between VRFs), VRF devices, and local delivery through routes
@@ -52,7 +68,9 @@ firewalld host; without a correlating iptables-nft dump xtables rules are
 unknown; an allow that names no destination address may conflict with any
 foreign drop on a specific destination; and planner inputs that carry only
 flat rule observations are analysed without rewrites, so destinations,
-ports, and interfaces outside INPUT never rule a rule out there. Apply always
+ports, and interfaces outside INPUT never rule a rule out there, and neither
+do sources where an unseen source translation may have run first (OUTPUT,
+POSTROUTING, INPUT after priority 100, unplaced hooks). Apply always
 analyses the structured live state.
 A FORWARD allow is rejected by pre-mutation validation even when
 presented in a stale or crafted plan.

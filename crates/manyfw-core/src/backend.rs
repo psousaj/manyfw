@@ -1222,10 +1222,30 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             }
         }
     }
+    let mut foreign_ruleset = backend
+        .observation
+        .ruleset
+        .clone()
+        .unwrap_or_else(|| ForeignRuleset::from_flat(&backend.observation.rules));
+    // This host's addresses bound the sources of locally generated traffic,
+    // only when completely observed.
+    if foreign_ruleset.local_addresses.is_none()
+        && host_snapshot.addresses.completeness == crate::host::Completeness::Complete
+        && host_snapshot.addresses.outcome == crate::host::CollectionOutcome::Complete
+    {
+        foreign_ruleset.local_addresses = Some(
+            host_snapshot
+                .addresses
+                .records
+                .iter()
+                .map(|record| record.address)
+                .collect(),
+        );
+    }
     let conflict_analysis = analyze_foreign_state(
         &operations,
         &backend.observation.rules,
-        backend.observation.ruleset.as_ref(),
+        Some(&foreign_ruleset),
     );
     for diagnostic in conflict_analysis.blocking {
         operations.push(PlanOperation::Diagnostic {

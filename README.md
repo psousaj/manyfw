@@ -147,7 +147,9 @@ Current limits:
   naming no destination next to Docker's per-container drops, and allows from
   a source a local NAT rule rewrites. It assumes one traversal of the hooks
   and local delivery through the local routing table (no VRF or re-injected
-  traffic) ([spec](docs/specs/nftables-by-default.md#conflict-analysis-path-model-and-decisions-issue-55),
+  traffic), and two scope choices await confirmation: `invalid`/`untracked`
+  TCP and UDP packets, and locally generated traffic from a source this host
+  does not hold, are outside an allow's traffic ([spec](docs/specs/nftables-by-default.md#conflict-analysis-path-model-and-decisions-issue-55),
   [#55](https://github.com/psousaj/manyfw/issues/55));
 - planner inputs are produced by the integration harness today; there is no
   end-user command yet that builds one from a policy and a snapshot;

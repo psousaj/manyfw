@@ -511,9 +511,29 @@ Apply proves the allow is effective before it is confirmed.
 | --- | --- | --- |
 | `issue55_docker_published_allow_applies` | Docker in iptables mode with a published port (`--publish 18081:8080`, DNAT verified in `iptables-save -t nat`): an INPUT allow on another port (tcp/22) applies, a new SSH connection passes it under default deny, and foreign nftables and Docker iptables state are unchanged | Pending |
 | `issue55_docker_published_port_allow_refused` | An allow for the published port itself is refused before mutation (`translates the allowed traffic to`), owned table unchanged | Pending |
-| `issue55_foreign_drop_refuses_allow` | With a foreign `inet` input chain dropping tcp/65436 the allow for it is refused before mutation (`conflicts with foreign rule table issue55_foreign chain input`), owned table unchanged; after the foreign table is removed the same allow applies | Pending |
+| `issue55_foreign_drop_refuses_allow` | A guest listener on tcp/65436 is reached from the host through a temporary QEMU `hostfwd` (the guest sees the SSH peer as source). With a foreign `inet` input chain dropping tcp/65436 the connection fails, and the allow for it is refused before mutation (`conflicts with foreign rule table issue55_foreign chain input`), owned table unchanged; after the foreign table is removed the same allow applies and the listener is reached again end to end | Pending |
 | `issue55_ufw_permitted_allow_applies` | UFW active over iptables-nft (`default deny incoming`, `allow 22/tcp`): an allow UFW also permits applies and a new SSH connection passes it under default deny | Pending |
 | `issue55_ufw_dropped_allow_refused` | On the same UFW host an allow for tcp/65436 is refused before mutation by UFW's INPUT drop policy, owned table unchanged | Pending |
+| `issue55_firewalld_permitted_allow_applies` | firewalld active (nftables backend, zone `public` with `ssh`, Docker's iptables rules present): an allow firewalld also permits (tcp/22) applies and a new SSH connection passes it under default deny | Pending |
+| `issue55_firewalld_dropped_allow_refused` | On the same firewalld host an allow for tcp/65436, which firewalld rejects, is refused before mutation (`may conflict with foreign rule table firewalld`), owned table unchanged | Pending |
+
+IPv6 and ICMP allows are not exercised on the guest (not cheap in this
+suite); they are covered locally only.
+
+**Real captures.** The suite saves, with stable names, exactly what the
+conflict analysis consumes on each host shape, so they can later be
+committed as real fixtures next to the synthesized ones:
+`issue55-capture-<shape>-ruleset.json` (`nft --json list ruleset`),
+`-iptables-save-v4.txt` and `-ip6tables-save-v6.txt` (`iptables-save -c`,
+`ip6tables-save -c`), `-save-versions.txt` (`iptables-save --version`,
+`ip6tables-save --version`), `-legacy-tables-v4.txt` /
+`-legacy-tables-v6.txt` (`/proc/net/ip*_tables_names`),
+`-iptables-legacy-save-v4.txt` / `-ip6tables-legacy-save-v6.txt` (when
+legacy tables are active), and `-addresses.json` (`ip -j address`). Shapes:
+`docker-iptables-published`, `docker-nftables-published`,
+`foreign-input-drop`, `ufw-with-docker-iptables`,
+`firewalld-with-docker-iptables`, and `legacy-active` (taken in the existing
+`legacy_readable_nonconflicting_apply` scenario, whose mark is unchanged).
 
 Local, unprivileged coverage of the same shapes is in
 `crates/manyfw-cli/src/nft_apply/conflict_fixtures.rs` (planner and Apply

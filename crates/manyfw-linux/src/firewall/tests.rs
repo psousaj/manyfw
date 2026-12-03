@@ -2625,3 +2625,51 @@ mod issue55_structured {
         );
     }
 }
+
+mod issue55_dump_variant {
+    use super::super::{FirewallObservationError, ReadOnlyRunner, iptables_nft_dumps};
+
+    /// `iptables` and `iptables-save` may be separate alternatives: only the
+    /// save command's own variant decides.
+    struct Alternatives {
+        iptables: &'static str,
+        iptables_save: &'static str,
+    }
+
+    impl ReadOnlyRunner for Alternatives {
+        fn run(
+            &self,
+            program: &'static str,
+            args: &[&str],
+        ) -> Result<Vec<u8>, FirewallObservationError> {
+            match (program, args) {
+                ("iptables", ["--version"]) => Ok(self.iptables.as_bytes().to_vec()),
+                ("iptables-save" | "ip6tables-save", ["--version"]) => {
+                    Ok(self.iptables_save.as_bytes().to_vec())
+                }
+                ("iptables-save" | "ip6tables-save", ["-c"]) => {
+                    Ok(b"*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n".to_vec())
+                }
+                _ => Err(FirewallObservationError::Unavailable { program }),
+            }
+        }
+
+        fn kernel_release(&self) -> Result<String, FirewallObservationError> {
+            Ok("6.8.0".into())
+        }
+    }
+
+    #[test]
+    fn the_save_command_variant_decides_whether_dumps_correlate() {
+        let nft_save = iptables_nft_dumps(&Alternatives {
+            iptables: "iptables v1.8.10 (legacy)",
+            iptables_save: "iptables-save v1.8.10 (nf_tables)",
+        });
+        assert!(nft_save.ipv4.is_some() && nft_save.ipv6.is_some());
+        let legacy_save = iptables_nft_dumps(&Alternatives {
+            iptables: "iptables v1.8.10 (nf_tables)",
+            iptables_save: "iptables-save v1.8.10 (legacy)",
+        });
+        assert!(legacy_save.ipv4.is_none() && legacy_save.ipv6.is_none());
+    }
+}

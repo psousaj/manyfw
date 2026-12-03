@@ -358,6 +358,21 @@ impl From<LinuxHostSources> for HostSources {
     }
 }
 
+/// This host's addresses, read-only through rtnetlink, for the local-origin
+/// path of the conflict analysis. `None` when the dump fails or is partial.
+pub fn local_addresses() -> Option<Vec<std::net::IpAddr>> {
+    let dump = netlink::addresses().ok()?;
+    if dump.partial || !dump.limitations.is_empty() {
+        return None;
+    }
+    Some(
+        dump.records
+            .into_iter()
+            .map(|record| record.address)
+            .collect(),
+    )
+}
+
 pub fn collect() -> HostNetworkObservation {
     host::HostDiscovery::new(LinuxHostSources::new(), SystemClock).collect()
 }

@@ -19,3 +19,18 @@ firewall, and none was produced by running `nft` or `iptables`.
 analysis takes xtables parameters from them when they correlate with the nft
 listing. Replace a synthesized file with a real capture when one exists, and
 record its provenance here.
+
+## Real captures from the KVM suite
+
+`tests/integration/kvm/suites/production-recovery.sh` saves real captures of
+the same host shapes into its evidence directory as
+`issue55-capture-<shape>-*` (the nft listing, the `iptables-save -c` /
+`ip6tables-save -c` dumps and their `--version`, active legacy table names
+and `*-legacy-save -c` dumps, and `ip -j address`). Shapes and file names are
+listed in [`docs/TEST-MATRIX.md`](../../../../../../docs/TEST-MATRIX.md). To
+turn one into a fixture, copy it here under the matching name (for example
+`issue55-capture-ufw-with-docker-iptables-ruleset.json` becomes a
+`ufw-docker-*` real capture), mark it **captured** with the run ID and
+candidate commit in the table above, set the fixture's host addresses
+(`local` in `conflict_fixtures.rs`) from `-addresses.json`, and keep the
+synthesized file only if it covers a shape the capture does not.

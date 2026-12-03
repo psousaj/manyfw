@@ -1681,16 +1681,18 @@ pub fn observe_iptables_nft_dumps() -> IptablesNftDumps {
 }
 
 fn iptables_nft_dumps(runner: &dyn ReadOnlyRunner) -> IptablesNftDumps {
-    let dump = |version: &'static str, save: &'static str| {
-        let variant = runner.run(version, &["--version"]).ok()?;
+    // The variant of the save command itself decides: `iptables` and
+    // `iptables-save` are separate alternatives on some distributions.
+    let dump = |save: &'static str| {
+        let variant = runner.run(save, &["--version"]).ok()?;
         if !String::from_utf8_lossy(&variant).contains("nf_tables") {
             return None;
         }
         String::from_utf8(runner.run(save, &["-c"]).ok()?).ok()
     };
     IptablesNftDumps {
-        ipv4: dump("iptables", "iptables-save"),
-        ipv6: dump("ip6tables", "ip6tables-save"),
+        ipv4: dump("iptables-save"),
+        ipv6: dump("ip6tables-save"),
     }
 }
 
@@ -1851,9 +1853,13 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
         Ok(bytes) => match parse_nftables(&bytes) {
             Some(mut value) => {
                 value.rules.extend(legacy_rules);
-                let mut ruleset = serde_json::from_slice::<serde_json::Value>(&bytes)
-                    .map(|document| nft_foreign_ruleset(&document, &dumps))
-                    .unwrap_or_default();
+                let mut ruleset = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    Ok(document) => nft_foreign_ruleset(&document, &dumps),
+                    Err(_) => manyfw_core::backend::ForeignRuleset {
+                        unanalysable: vec!["the nftables listing is not JSON".into()],
+                        ..Default::default()
+                    },
+                };
                 ruleset.chains.extend(legacy_chains);
                 value.ruleset = Some(ruleset);
                 value.version = nft_version.clone();

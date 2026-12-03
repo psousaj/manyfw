@@ -111,6 +111,7 @@ fn ruleset(chains: Vec<ForeignChain>) -> ForeignRuleset {
         statements_observed: true,
         chains,
         unanalysable: Vec::new(),
+        local_addresses: None,
     }
 }
 
@@ -318,6 +319,7 @@ fn destination_translation_of_the_allowed_port_is_a_conflict() {
                 with(
                     dport(8080),
                     vec![s(Statement::Translate {
+                        family: None,
                         kind: TranslationKind::Dnat,
                         address: Some("172.17.0.2".parse().unwrap()),
                         port: Some(80),
@@ -365,6 +367,7 @@ fn locally_generated_traffic_crosses_output_and_postrouting() {
                         networks: vec![source.parse().unwrap()],
                     }),
                     s(Statement::Translate {
+                        family: None,
                         kind: TranslationKind::Masquerade,
                         address: None,
                         port: None,
@@ -586,5 +589,456 @@ fn interface_matches_are_compared_generically() {
     assert_eq!(
         codes(&findings(scoped, chains(Hook::Prerouting))),
         BTreeSet::from(["foreign_drop_possible_conflict"])
+    );
+}
+
+fn ct_drop(hook: Hook, priority: i32, state: ConntrackState) -> ForeignChain {
+    base(
+        "ct",
+        hook,
+        priority,
+        vec![rule(
+            1,
+            vec![
+                m(Condition::ConntrackState {
+                    negated: false,
+                    states: vec![state],
+                }),
+                s(Statement::Drop),
+            ],
+        )],
+    )
+}
+
+#[test]
+fn non_literal_protocol_values_are_never_compared() {
+    // H1: `meta l4proto @set` names a set, not a protocol called "@set".
+    let chains = vec![base(
+        "in",
+        Hook::Input,
+        0,
+        vec![rule(
+            1,
+            vec![
+                m(Condition::Protocol {
+                    negated: true,
+                    protocols: vec!["@protocols".into()],
+                }),
+                s(Statement::Drop),
+            ],
+        )],
+    )];
+    assert_eq!(
+        codes(&findings(tcp(22), chains)),
+        BTreeSet::from(["foreign_drop_possible_conflict"])
+    );
+}
+
+#[test]
+fn transport_conntrack_scope_is_pinned_and_icmp_covers_every_state() {
+    // H2: the pending scope decision, in one place.
+    assert_eq!(
+        TRANSPORT_CONNTRACK_SCOPE,
+        CT_NEW | CT_ESTABLISHED | CT_RELATED
+    );
+    assert!(
+        findings(
+            tcp(22),
+            vec![ct_drop(Hook::Input, 0, ConntrackState::Invalid)]
+        )
+        .is_empty()
+    );
+    // An ICMP or ICMPv6 allow admits every message type; conntrack leaves
+    // neighbour discovery untracked and unmatched errors invalid.
+    for (operation, state) in [
+        (
+            allow(Protocol::Icmp, 0, "198.51.100.0/24", Some("192.0.2.10")),
+            ConntrackState::Invalid,
+        ),
+        (
+            allow(Protocol::Icmpv6, 0, "2001:db8:1::/64", Some("2001:db8::10")),
+            ConntrackState::Untracked,
+        ),
+    ] {
+        let mut chain = ct_drop(Hook::Input, 0, state);
+        chain.family = "inet".into();
+        assert_eq!(
+            codes(&findings(operation, vec![chain])),
+            BTreeSet::from(["foreign_drop_conflict"])
+        );
+    }
+}
+
+#[test]
+fn conntrack_state_is_unknown_before_conntrack_runs() {
+    // H3: at raw priority (and anything up to -200, an unknown priority, or
+    // an unplaced hook) conntrack has not classified the packet yet.
+    for (hook, priority) in [
+        (Hook::Prerouting, -300),
+        (Hook::Prerouting, -200),
+        (Hook::Output, -300),
+        (Hook::Unknown, 0),
+    ] {
+        assert_eq!(
+            codes(&findings(
+                tcp(22),
+                vec![ct_drop(hook, priority, ConntrackState::Invalid)]
+            )),
+            BTreeSet::from(["foreign_drop_possible_conflict"]),
+            "{hook:?} {priority}"
+        );
+    }
+    let mut unknown_priority = ct_drop(Hook::Prerouting, 0, ConntrackState::Invalid);
+    unknown_priority.base.as_mut().unwrap().priority = None;
+    assert!(!findings(tcp(22), vec![unknown_priority]).is_empty());
+    // After conntrack the state is known.
+    assert!(
+        findings(
+            tcp(22),
+            vec![ct_drop(Hook::Prerouting, -150, ConntrackState::Invalid)]
+        )
+        .is_empty()
+    );
+}
+
+fn set_port(to: u16) -> RuleItem {
+    s(Statement::Rewrite {
+        field: RewriteField::DestinationPort,
+        address: None,
+        port: Some(to),
+        detail: "tcp dport set".into(),
+    })
+}
+
+#[test]
+fn traffic_a_rewrite_converts_is_followed_within_its_chain() {
+    // H4: accept 443, then rewrite 8443 to 443, then drop 443, all before
+    // ManyFW's chain. The allowed traffic is accepted first, but traffic
+    // rewritten from 8443 reaches the drop.
+    let chain = vec![base(
+        "mangle",
+        Hook::Prerouting,
+        -150,
+        vec![
+            rule(1, with(dport(443), vec![s(Statement::Accept)])),
+            rule(2, with(dport(8443), vec![set_port(443)])),
+            rule(3, with(dport(443), vec![s(Statement::Drop)])),
+        ],
+    )];
+    let found = findings(tcp(443), chain);
+    assert!(
+        found
+            .iter()
+            .any(|finding| finding.detail.contains("handle 3")
+                && finding.detail.contains("earlier rewrite turned")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_chain_of_rewrites_into_the_allowed_traffic_is_relevant() {
+    // H4: 8443 -> 9000, then DNAT 9000 -> this host's 443; a drop on 8443
+    // before both defeats traffic that becomes the allowed traffic.
+    let chains = |with_drop: bool| {
+        let mut chains = vec![
+            base(
+                "mangle",
+                Hook::Prerouting,
+                -150,
+                vec![rule(2, with(dport(8443), vec![set_port(9000)]))],
+            ),
+            base(
+                "nat",
+                Hook::Prerouting,
+                -100,
+                vec![rule(
+                    3,
+                    with(
+                        dport(9000),
+                        vec![s(Statement::Translate {
+                            kind: TranslationKind::Dnat,
+                            family: None,
+                            address: Some("192.0.2.10".parse().unwrap()),
+                            port: Some(443),
+                            literal: true,
+                        })],
+                    ),
+                )],
+            ),
+        ];
+        if with_drop {
+            chains.push(base(
+                "raw",
+                Hook::Prerouting,
+                -300,
+                vec![rule(1, with(dport(8443), vec![s(Statement::Drop)]))],
+            ));
+        }
+        chains
+    };
+    let found = findings(tcp(443), chains(true));
+    assert!(
+        found
+            .iter()
+            .any(|finding| finding.detail.contains("chain raw")
+                && finding.detail.contains("chain mangle")),
+        "{found:?}"
+    );
+    assert!(findings(tcp(443), chains(false)).is_empty());
+}
+
+#[test]
+fn destination_then_source_translation_on_the_local_path() {
+    // H4: locally generated traffic from 192.0.2.99 to 203.0.113.5:9000 is
+    // DNATed (OUTPUT) to this host's 10.0.0.5:443, dropped by an OUTPUT
+    // filter on its original source, then SNATed (POSTROUTING) into the
+    // allow's 10.0.0.0/24.
+    let chains = |with_snat: bool| {
+        let mut chains = vec![
+            base(
+                "nat-out",
+                Hook::Output,
+                -100,
+                vec![rule(
+                    1,
+                    vec![
+                        m(Condition::DestinationAddress {
+                            negated: false,
+                            networks: vec!["203.0.113.5/32".parse().unwrap()],
+                        }),
+                        s(Statement::Translate {
+                            kind: TranslationKind::Dnat,
+                            family: None,
+                            address: Some("10.0.0.5".parse().unwrap()),
+                            port: Some(443),
+                            literal: true,
+                        }),
+                    ],
+                )],
+            ),
+            base(
+                "filter-out",
+                Hook::Output,
+                0,
+                vec![rule(
+                    2,
+                    with(
+                        vec![m(Condition::SourceAddress {
+                            negated: false,
+                            networks: vec!["192.0.2.99/32".parse().unwrap()],
+                        })],
+                        vec![s(Statement::Drop)],
+                    ),
+                )],
+            ),
+        ];
+        if with_snat {
+            chains.push(base(
+                "nat-post",
+                Hook::Postrouting,
+                100,
+                vec![rule(
+                    3,
+                    vec![
+                        m(Condition::SourceAddress {
+                            negated: false,
+                            networks: vec!["192.0.2.99/32".parse().unwrap()],
+                        }),
+                        s(Statement::Translate {
+                            kind: TranslationKind::Snat,
+                            family: None,
+                            address: Some("10.0.0.5".parse().unwrap()),
+                            port: None,
+                            literal: true,
+                        }),
+                    ],
+                )],
+            ));
+        }
+        let mut ruleset = ruleset(chains);
+        ruleset.local_addresses = Some(vec![
+            "10.0.0.5".parse().unwrap(),
+            "192.0.2.99".parse().unwrap(),
+        ]);
+        ruleset
+    };
+    let operation = allow(Protocol::Tcp, 443, "10.0.0.0/24", Some("10.0.0.5"));
+    let found = analyze_allows(std::slice::from_ref(&operation), &chains(true));
+    assert!(
+        found
+            .iter()
+            .any(|finding| finding.detail.contains("chain filter-out")
+                && finding.detail.contains("chain nat-post")),
+        "{found:?}"
+    );
+    // Without the SNAT the dropped traffic never carries an allowed source.
+    assert!(analyze_allows(&[operation], &chains(false)).is_empty());
+}
+
+#[test]
+fn a_rewrite_after_the_managed_chain_widens_every_chain_that_may_follow() {
+    // H5: two tables at input priority 0 run in an unspecified order, so
+    // the rewrite in either one reaches the drop in the other.
+    for (rewriting, dropping) in [("a", "b"), ("b", "a")] {
+        let mut rewrite = base(
+            "input",
+            Hook::Input,
+            0,
+            vec![rule(1, with(dport(443), vec![set_port(9999)]))],
+        );
+        rewrite.family = "inet".into();
+        rewrite.table = rewriting.into();
+        let mut drop = base(
+            "input",
+            Hook::Input,
+            0,
+            vec![rule(2, with(dport(9999), vec![s(Statement::Drop)]))],
+        );
+        drop.family = "inet".into();
+        drop.table = dropping.into();
+        let found = findings(tcp(443), vec![rewrite, drop]);
+        assert!(
+            found.iter().any(|finding| finding
+                .detail
+                .contains(&format!("table {dropping} chain input"))),
+            "{rewriting} -> {dropping}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn family_specific_translation_in_inet_applies_to_its_family_only() {
+    // H6: `snat ip6 to ...` in an inet chain leaves IPv4 packets untouched,
+    // so they reach the drop after it (previously missed), while IPv6
+    // packets are translated and end the chain there.
+    let chain = || {
+        let mut chain = base(
+            "post",
+            Hook::Postrouting,
+            100,
+            vec![
+                rule(
+                    1,
+                    vec![s(Statement::Translate {
+                        kind: TranslationKind::Snat,
+                        family: Some(AddressFamily::Ipv6),
+                        address: Some("2001:db8::1".parse().unwrap()),
+                        port: None,
+                        literal: true,
+                    })],
+                ),
+                rule(2, with(dport(443), vec![s(Statement::Drop)])),
+            ],
+        );
+        chain.family = "inet".into();
+        vec![chain]
+    };
+    let v4 = allow(Protocol::Tcp, 443, "0.0.0.0/0", Some("192.0.2.10"));
+    assert!(
+        findings(v4, chain())
+            .iter()
+            .any(|finding| finding.detail.contains("handle 2")),
+    );
+    let v6 = allow(Protocol::Tcp, 443, "::/0", Some("2001:db8::10"));
+    assert!(
+        !findings(v6, chain())
+            .iter()
+            .any(|finding| finding.detail.contains("handle 2"))
+    );
+    // `dnat ip to` never diverts IPv6 traffic.
+    let mut dnat = base(
+        "nat",
+        Hook::Prerouting,
+        -100,
+        vec![rule(
+            3,
+            with(
+                dport(8443),
+                vec![s(Statement::Translate {
+                    kind: TranslationKind::Dnat,
+                    family: Some(AddressFamily::Ipv4),
+                    address: Some("192.0.2.20".parse().unwrap()),
+                    port: Some(80),
+                    literal: true,
+                })],
+            ),
+        )],
+    );
+    dnat.family = "inet".into();
+    assert!(
+        findings(
+            allow(Protocol::Tcp, 8443, "2001:db8:1::/64", Some("2001:db8::10")),
+            vec![dnat.clone()]
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        codes(&findings(tcp(8443), vec![dnat])),
+        BTreeSet::from(["foreign_drop_conflict"])
+    );
+}
+
+#[test]
+fn goto_from_a_base_chain_falls_through_to_its_policy() {
+    let chains = |target_rules: Vec<ForeignRule>| {
+        let mut entry = base(
+            "in",
+            Hook::Input,
+            0,
+            vec![rule(
+                1,
+                vec![s(Statement::Goto {
+                    target: "dispatch".into(),
+                })],
+            )],
+        );
+        entry.base.as_mut().unwrap().policy_drop = true;
+        vec![entry, regular("dispatch", target_rules)]
+    };
+    let found = findings(tcp(22), chains(Vec::new()));
+    assert!(
+        found
+            .iter()
+            .any(|finding| finding.code == "foreign_drop_conflict"
+                && finding
+                    .detail
+                    .contains("foreign drop policy table t chain in")),
+        "{found:?}"
+    );
+    assert!(findings(tcp(22), chains(vec![rule(2, vec![s(Statement::Accept)])])).is_empty());
+}
+
+#[test]
+fn analysis_bounds_fail_closed() {
+    // Nesting deeper than the bound, without a cycle.
+    let mut chains = vec![base("in", Hook::Input, 0, vec![rule(1, vec![jump("c0")])])];
+    for depth in 0..40 {
+        chains.push(regular(
+            &format!("c{depth}"),
+            vec![rule(depth + 2, vec![jump(&format!("c{}", depth + 1))])],
+        ));
+    }
+    chains.push(regular("c40", vec![rule(99, vec![s(Statement::Accept)])]));
+    assert!(
+        findings(tcp(22), chains)
+            .iter()
+            .any(|finding| finding.detail.contains("deeper than the analysis bound"))
+    );
+    // More evaluations than the step bound.
+    let noop = (0..600)
+        .map(|index| rule(index, vec![s(Statement::Continue)]))
+        .collect::<Vec<_>>();
+    let jumps = (0..400)
+        .map(|index| rule(1000 + index, vec![jump("noop")]))
+        .collect::<Vec<_>>();
+    let found = findings(
+        tcp(22),
+        vec![base("in", Hook::Input, 0, jumps), regular("noop", noop)],
+    );
+    assert!(
+        found
+            .iter()
+            .any(|finding| finding.detail.contains("exceeded its bound")),
+        "{found:?}"
     );
 }

@@ -22,6 +22,10 @@ use std::net::IpAddr;
 
 /// Priority of ManyFW's own input base chain; it decides the allow.
 pub const MANAGED_INPUT_CHAIN_PRIORITY: i32 = -300;
+/// Netfilter's source NAT priority (NF_IP_PRI_NAT_SRC).
+const SRCNAT_PRIORITY: i32 = 100;
+/// Netfilter's conntrack priority (NF_IP_PRI_CONNTRACK).
+const CONNTRACK_PRIORITY: i32 = -200;
 /// Bound on nested `jump`/`goto` (the kernel's own stack holds 16 levels).
 const MAX_DEPTH: usize = 32;
 /// Bound on packet-class evaluations per allow and path.
@@ -40,7 +44,22 @@ pub struct ForeignRuleset {
     /// malformed listing, a table in a family this model does not read).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unanalysable: Vec<String>,
+    /// This host's addresses, when completely observed. Locally generated
+    /// traffic is then analysed only with these sources (see
+    /// [`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`]); `None` keeps every source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_addresses: Option<Vec<IpAddr>>,
 }
+
+/// SCOPE DECISION PENDING OWNER CONFIRMATION (issue #55, packet-verdicts
+/// run 47208229015): locally generated traffic carries a source address this
+/// host holds. A process can send from another address only by forging it
+/// (`IP_FREEBIND`, `IP_TRANSPARENT`, raw sockets, or the `ip_nonlocal_bind`
+/// sysctl); such traffic is not the traffic an allow scoped to another host's
+/// address admits. When the host's addresses are observed, the local-origin
+/// path is analysed only for allowed sources among them and loopback; set to
+/// `false` to analyse every allowed source there.
+pub const LOCAL_ORIGIN_SOURCES_ONLY_LOCAL: bool = true;
 
 /// One chain. A base chain carries its hook; a regular chain runs only when
 /// a rule transfers to it.
@@ -181,6 +200,10 @@ pub enum Statement {
     /// Network address translation; terminal for its base chain.
     Translate {
         kind: TranslationKind,
+        /// The one family it translates (`dnat ip to` in an inet table);
+        /// `None` for every family of its table.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        family: Option<AddressFamily>,
         address: Option<IpAddr>,
         port: Option<u16>,
         /// False when the target comes from a map or expression.
@@ -347,6 +370,7 @@ impl ForeignRuleset {
             statements_observed: false,
             chains,
             unanalysable: Vec::new(),
+            local_addresses: None,
         }
     }
 }
@@ -438,6 +462,25 @@ impl NameSet {
         }
     }
 
+    fn intersection(&self, other: &NameSet) -> Option<NameSet> {
+        let result = match (self, other) {
+            (NameSet::Only(left), NameSet::Only(right)) => {
+                NameSet::Only(left.intersection(right).cloned().collect())
+            }
+            (NameSet::Only(only), NameSet::AllExcept(excluded))
+            | (NameSet::AllExcept(excluded), NameSet::Only(only)) => {
+                NameSet::Only(only.difference(excluded).cloned().collect())
+            }
+            (NameSet::AllExcept(left), NameSet::AllExcept(right)) => {
+                NameSet::AllExcept(left.union(right).cloned().collect())
+            }
+        };
+        match &result {
+            NameSet::Only(names) if names.is_empty() => None,
+            _ => Some(result),
+        }
+    }
+
     fn intersects(&self, other: &NameSet) -> bool {
         match (self, other) {
             (NameSet::Only(left), NameSet::Only(right)) => !left.is_disjoint(right),
@@ -462,12 +505,36 @@ struct Class {
     /// Set once an unknown predicate or a widening narrowed this class: a
     /// finding it reaches is then a possible, not a proven, conflict.
     uncertain: bool,
+    /// Pre-image traffic a relevant rewrite has turned (possibly) into the
+    /// allowed traffic: any drop it reaches before ManyFW's chain matters.
+    converted: bool,
 }
 
 impl Class {
     fn uncertain(mut self) -> Self {
         self.uncertain = true;
         self
+    }
+
+    fn intersection(&self, other: &Class) -> Option<Class> {
+        let saddr = intersect_networks(&self.saddr, &other.saddr);
+        let daddr = intersect_networks(&self.daddr, &other.daddr);
+        let ports = intersect_ports(&self.ports, &other.ports);
+        let iif = self.iif.intersection(&other.iif)?;
+        let (ct, dtype) = (self.ct & other.ct, self.dtype & other.dtype);
+        if saddr.is_empty() || daddr.is_empty() || ports.is_empty() || ct == 0 || dtype == 0 {
+            return None;
+        }
+        Some(Class {
+            saddr,
+            daddr,
+            ports,
+            iif,
+            ct,
+            dtype,
+            uncertain: self.uncertain || other.uncertain,
+            converted: self.converted || other.converted,
+        })
     }
 
     fn intersects(&self, other: &Class) -> bool {
@@ -735,9 +802,10 @@ impl<'a> Allow<'a> {
                 iif,
                 // Connection-tracked traffic of the connections the allow
                 // admits; see the conntrack decision in the spec.
-                ct: CT_NEW | CT_ESTABLISHED | CT_RELATED,
+                ct: analysed_conntrack_states(*protocol),
                 dtype,
                 uncertain: false,
+                converted: false,
             },
         })
     }
@@ -750,6 +818,30 @@ impl<'a> Allow<'a> {
         let mut allowed = self.initial.clone();
         allowed.dtype = TYPE_ALL;
         allowed.intersects(class)
+    }
+}
+
+/// Conntrack states of the TCP/UDP traffic an allow is analysed for.
+///
+/// SCOPE DECISION PENDING OWNER CONFIRMATION (issue #55): a TCP or UDP allow
+/// is analysed for the packets of the connections it admits (`new`,
+/// `established`, `related`). A foreign drop of `invalid` packets (which
+/// conntrack could not attach to a valid connection) or of `untracked` ones
+/// (marked by a `notrack`/`CT --notrack` rule, which this analysis treats as
+/// a rewrite) is therefore not a conflict. To include them, set this to
+/// `ALL_CONNTRACK_STATES`; nothing else depends on the choice.
+pub const TRANSPORT_CONNTRACK_SCOPE: u8 = CT_NEW | CT_ESTABLISHED | CT_RELATED;
+/// Every conntrack state.
+const ALL_CONNTRACK_STATES: u8 = CT_NEW | CT_ESTABLISHED | CT_RELATED | CT_INVALID | CT_UNTRACKED;
+
+/// The conntrack states the allowed traffic may be in. An ICMP or ICMPv6
+/// allow admits every message type, and conntrack leaves neighbour discovery
+/// and multicast listener messages untracked and unmatched replies or errors
+/// invalid, so those allows are analysed for all five states.
+fn analysed_conntrack_states(protocol: Protocol) -> u8 {
+    match protocol {
+        Protocol::Tcp | Protocol::Udp => TRANSPORT_CONNTRACK_SCOPE,
+        Protocol::Icmp | Protocol::Icmpv6 => ALL_CONNTRACK_STATES,
     }
 }
 
@@ -805,6 +897,79 @@ struct Event {
     location: String,
 }
 
+/// A field rewrite reached by pre-image traffic.
+struct RewriteEvent {
+    /// The statement's identity (its address in the ruleset).
+    id: usize,
+    position: Position,
+    input: Class,
+    output: Class,
+    /// The fields it rewrites (source, destination and its type, port).
+    fields: (bool, bool, bool),
+    location: String,
+}
+
+impl RewriteEvent {
+    /// `class` (within this rewrite's input) after the rewrite.
+    fn apply(&self, class: &Class) -> Class {
+        let mut result = class.clone();
+        if self.fields.0 {
+            result.saddr = self.output.saddr.clone();
+        }
+        if self.fields.1 {
+            result.daddr = self.output.daddr.clone();
+            result.dtype = self.output.dtype;
+        }
+        if self.fields.2 {
+            result.ports = self.output.ports.clone();
+        }
+        result
+    }
+}
+
+/// Bound on how many later rewrites a rewritten class is followed through
+/// when deciding relevance; reaching it counts as relevant (fail closed).
+const MAX_REWRITE_CHAIN: usize = 6;
+
+/// Whether `class`, produced by event `from`, may become the allowed traffic
+/// through the rewrites that may follow `from`.
+fn may_become_allowed(
+    allow: &Allow,
+    events: &[RewriteEvent],
+    from: usize,
+    class: &Class,
+    depth: usize,
+) -> bool {
+    if allow.intersects(class) {
+        return true;
+    }
+    if depth == 0 {
+        return true;
+    }
+    events.iter().enumerate().any(|(next, event)| {
+        next != from
+            && events[from].position.may_precede(&event.position)
+            && class.intersection(&event.input).is_some_and(|input| {
+                may_become_allowed(allow, events, next, &event.apply(&input), depth - 1)
+            })
+    })
+}
+
+/// Per event: whether its result may become the allowed traffic.
+fn relevant_rewrites(allow: &Allow, events: &[RewriteEvent]) -> Vec<bool> {
+    (0..events.len())
+        .map(|index| {
+            may_become_allowed(
+                allow,
+                events,
+                index,
+                &events[index].output,
+                MAX_REWRITE_CHAIN,
+            )
+        })
+        .collect()
+}
+
 struct Exec<'a> {
     ruleset: &'a ForeignRuleset,
     chains: &'a BTreeMap<ChainKey, &'a ForeignChain>,
@@ -821,7 +986,9 @@ struct Exec<'a> {
     taint: Taint,
     findings: Vec<ConflictDiagnostic>,
     drops: Vec<Event>,
-    rewrites: Vec<Event>,
+    rewrites: Vec<RewriteEvent>,
+    /// Rewrites (by identity) whose result may become the allowed traffic.
+    relevant: &'a BTreeSet<usize>,
 }
 
 struct Outcome {
@@ -830,7 +997,7 @@ struct Outcome {
     taint: Taint,
     findings: Vec<ConflictDiagnostic>,
     drops: Vec<Event>,
-    rewrites: Vec<Event>,
+    rewrites: Vec<RewriteEvent>,
 }
 
 #[derive(Default)]
@@ -903,8 +1070,23 @@ impl<'a> Exec<'a> {
         });
     }
 
+    /// Pre-image traffic a relevant rewrite turned into the allowed traffic
+    /// reached a drop or unknown statement before ManyFW's chain.
+    fn report_converted(&mut self, location: &str) {
+        let id = self.allow.rule_id;
+        self.findings.push(ConflictDiagnostic {
+            code: "foreign_drop_possible_conflict".into(),
+            detail: format!(
+                "allow rule {id} may conflict with {location}: it may drop traffic an earlier rewrite turned into the allowed traffic; resolve it in its owning tool before applying"
+            ),
+        });
+    }
+
     fn report_drop(&mut self, class: &Class, location: String) {
         if self.mode == Mode::PreImage {
+            if class.converted && self.before_managed {
+                self.report_converted(&location);
+            }
             self.drops.push(Event {
                 position: self.position.clone(),
                 class: class.clone(),
@@ -930,16 +1112,34 @@ impl<'a> Exec<'a> {
         }
     }
 
-    fn report_unknown(&mut self, class: &Class, location: String, detail: &str) {
+    fn report_unknown(
+        &mut self,
+        statement: &Statement,
+        class: &Class,
+        location: String,
+        detail: &str,
+    ) {
         if self.mode == Mode::PreImage {
+            if class.converted && self.before_managed {
+                self.report_converted(&location);
+            }
             self.drops.push(Event {
                 position: self.position.clone(),
                 class: class.clone(),
                 location: location.clone(),
             });
-            self.rewrites.push(Event {
+            // Its effect is unknown: it may produce any traffic.
+            let mut output = class.clone();
+            output.saddr = vec![any_network(self.allow.family)];
+            output.daddr = vec![any_network(self.allow.family)];
+            output.ports = vec![(0, u16::MAX)];
+            output.dtype = TYPE_ALL;
+            self.rewrites.push(RewriteEvent {
+                id: std::ptr::from_ref(statement) as usize,
                 position: self.position.clone(),
-                class: class.clone(),
+                input: class.clone(),
+                output,
+                fields: (true, true, true),
                 location,
             });
             return;
@@ -951,6 +1151,20 @@ impl<'a> Exec<'a> {
                 "allow rule {id} may conflict with {location}: {detail} cannot be analyzed, so resolve it in its owning tool before applying"
             ),
         );
+    }
+
+    /// Whether this base chain may run before conntrack (priority -200 on
+    /// PREROUTING and OUTPUT) has classified the packet: the state is then
+    /// unknown to the chain.
+    fn before_conntrack(&self) -> bool {
+        match self.stage {
+            Stage::Unknown => true,
+            Stage::Prerouting | Stage::Output => self
+                .position
+                .priority
+                .is_none_or(|priority| priority <= CONNTRACK_PRIORITY),
+            _ => false,
+        }
     }
 
     fn split(&self, condition: &Condition, class: &Class) -> (Option<Class>, Option<Class>) {
@@ -981,7 +1195,10 @@ impl<'a> Exec<'a> {
             Condition::Opaque { .. } => opaque(),
             Condition::Family(family) => decided(*family == self.allow.family),
             Condition::Protocol { negated, protocols } => {
-                if protocols.is_empty() {
+                // A named set or variable is not a literal protocol.
+                if protocols.is_empty()
+                    || protocols.iter().any(|value| value.starts_with(['@', '$']))
+                {
                     return opaque();
                 }
                 let own = protocol_name(self.allow.protocol);
@@ -991,7 +1208,35 @@ impl<'a> Exec<'a> {
                 decided(member != *negated)
             }
             Condition::SourceAddress { negated, networks } => {
-                self.split_addresses(class, networks, *negated, true)
+                let (matching, other) = self.split_addresses(class, networks, *negated, true);
+                // A flat observation does not show source translations. Where
+                // the source this chain sees may differ from the one the
+                // deciding hook sees because of an unseen srcnat (priority
+                // 100), a source match proves no difference for an allow
+                // that restricts the source: OUTPUT and POSTROUTING up to
+                // srcnat before INPUT (locally generated traffic is
+                // translated later), POSTROUTING from srcnat on after
+                // FORWARD, the deciding hook after srcnat, and unplaced
+                // chains.
+                let priority = self.position.priority;
+                let after_hidden_snat = match (self.stage, self.decision) {
+                    (Stage::Unknown, _) => true,
+                    (Stage::Output, _) => true,
+                    (Stage::Postrouting, Stage::Forward) => {
+                        priority.is_none_or(|priority| priority >= SRCNAT_PRIORITY)
+                    }
+                    (Stage::Postrouting, _) => {
+                        priority.is_none_or(|priority| priority <= SRCNAT_PRIORITY)
+                    }
+                    (Stage::Input | Stage::Forward, _) => {
+                        priority.is_none_or(|priority| priority > SRCNAT_PRIORITY)
+                    }
+                    (Stage::Prerouting, _) => false,
+                };
+                if !observed && !self.allow.source_any && after_hidden_snat {
+                    return one_sided(matching.is_some(), other.is_some());
+                }
+                (matching, other)
             }
             Condition::DestinationAddress { negated, networks } => {
                 let (matching, other) = self.split_addresses(class, networks, *negated, false);
@@ -1063,7 +1308,7 @@ impl<'a> Exec<'a> {
                 (with(matching), with(other))
             }
             Condition::ConntrackState { negated, states } => {
-                if states.is_empty() {
+                if states.is_empty() || self.before_conntrack() {
                     return opaque();
                 }
                 let mask = states.iter().fold(0, |mask, state| mask | ct_bit(*state));
@@ -1268,12 +1513,18 @@ impl<'a> Exec<'a> {
                     .filter(|found| found.base.is_none());
                 let Some(target_chain) = found else {
                     let location = self.location(chain, rule.handle);
-                    self.report_unknown(&class, location, "a transfer to an unobserved chain");
+                    self.report_unknown(
+                        statement,
+                        &class,
+                        location,
+                        "a transfer to an unobserved chain",
+                    );
                     return None;
                 };
                 if depth >= MAX_DEPTH {
                     let location = self.location(chain, rule.handle);
                     self.report_unknown(
+                        statement,
                         &class,
                         location,
                         "a transfer chain deeper than the analysis bound",
@@ -1312,21 +1563,31 @@ impl<'a> Exec<'a> {
                 }
                 None
             }
+            // Another family's packet passes the statement unchanged.
+            Statement::Translate {
+                family: Some(family),
+                ..
+            } if *family != self.allow.family => Some(class),
             Statement::Translate {
                 kind,
                 address,
                 port,
                 literal,
-            } => self.run_translation(chain, rule, *kind, *address, *port, *literal, class),
+                ..
+            } => self.run_translation(
+                chain, rule, statement, *kind, *address, *port, *literal, class,
+            ),
             Statement::Rewrite {
                 field,
                 address,
                 port,
                 detail,
-            } => self.run_rewrite(chain, rule, *field, *address, *port, detail, class),
+            } => self.run_rewrite(
+                chain, rule, statement, *field, *address, *port, detail, class,
+            ),
             Statement::Unknown { detail } => {
                 let location = self.location(chain, rule.handle);
-                self.report_unknown(&class, location, detail);
+                self.report_unknown(statement, &class, location, detail);
                 None
             }
         }
@@ -1337,6 +1598,7 @@ impl<'a> Exec<'a> {
         &mut self,
         chain: &'a ForeignChain,
         rule: &'a ForeignRule,
+        statement: &'a Statement,
         kind: TranslationKind,
         address: Option<IpAddr>,
         port: Option<u16>,
@@ -1368,13 +1630,16 @@ impl<'a> Exec<'a> {
                     };
                 }
             }
-            if self.allow.intersects(&output) {
-                self.rewrites.push(Event {
-                    position: self.position.clone(),
-                    class,
-                    location,
-                });
-            }
+            // NAT ends the base chain for the translated traffic.
+            let destination = matches!(kind, TranslationKind::Dnat | TranslationKind::Redirect);
+            self.rewrites.push(RewriteEvent {
+                id: std::ptr::from_ref(statement) as usize,
+                position: self.position.clone(),
+                input: class,
+                output,
+                fields: (!destination, destination, destination),
+                location,
+            });
             return None;
         }
         let id = self.allow.rule_id;
@@ -1421,6 +1686,7 @@ impl<'a> Exec<'a> {
         &mut self,
         chain: &'a ForeignChain,
         rule: &'a ForeignRule,
+        statement: &'a Statement,
         field: RewriteField,
         address: Option<IpAddr>,
         port: Option<u16>,
@@ -1452,14 +1718,25 @@ impl<'a> Exec<'a> {
             }
             // Only a changed field can turn other traffic into the allowed
             // traffic; a changed mark or state leaves the fields as they are.
-            if field != RewriteField::Other && self.allow.intersects(&output) {
-                self.rewrites.push(Event {
-                    position: self.position.clone(),
-                    class: class.clone(),
-                    location,
-                });
+            if field == RewriteField::Other {
+                return Some(class.uncertain());
             }
-            return Some(output.uncertain());
+            let id = std::ptr::from_ref(statement) as usize;
+            self.rewrites.push(RewriteEvent {
+                id,
+                position: self.position.clone(),
+                input: class,
+                output: output.clone(),
+                fields: (
+                    field == RewriteField::SourceAddress,
+                    field == RewriteField::DestinationAddress,
+                    field == RewriteField::DestinationPort,
+                ),
+                location,
+            });
+            let mut next = output.uncertain();
+            next.converted |= self.relevant.contains(&id);
+            return Some(next);
         }
         let constrained = match field {
             RewriteField::SourceAddress => !self.allow.source_any,
@@ -1581,6 +1858,29 @@ fn analyze_allow(
         .map(|chain| (chain.key(), chain))
         .collect::<BTreeMap<_, _>>();
     for stages in paths_for(path) {
+        let local_origin = stages.contains(&Stage::Output);
+        // The allowed sources locally generated traffic can carry.
+        let local_sources = match (&ruleset.local_addresses, local_origin) {
+            (Some(addresses), true) if LOCAL_ORIGIN_SOURCES_ONLY_LOCAL => {
+                let mut held = addresses
+                    .iter()
+                    .map(|address| ipnet::IpNet::from(*address))
+                    .collect::<Vec<_>>();
+                held.push(match allow.family {
+                    AddressFamily::Ipv4 => "127.0.0.0/8".parse().expect("valid network"),
+                    AddressFamily::Ipv6 => "::1/128".parse().expect("valid network"),
+                });
+                Some(normalize_networks(held))
+            }
+            _ => None,
+        };
+        let restricted_sources = local_sources
+            .as_ref()
+            .map(|held| intersect_networks(&allow.initial.saddr, held));
+        if restricted_sources.as_ref().is_some_and(Vec::is_empty) {
+            // No allowed source is an address of this host.
+            continue;
+        }
         let mut ordered = ruleset
             .chains
             .iter()
@@ -1599,125 +1899,192 @@ fn analyze_allow(
                 right.3.key(),
             ))
         });
-        let exec = |mode: Mode,
-                    rank: usize,
-                    stage: Stage,
-                    priority: Option<i32>,
-                    chain: &ForeignChain,
-                    steps: usize,
-                    taint: Taint| {
-            let mut exec = Exec {
-                ruleset,
-                chains: &chains,
-                allow: &allow,
-                mode,
-                stage,
-                decision,
-                before_managed: before_managed(stage, decision, priority),
-                base: chain,
-                position: Position {
-                    rank,
-                    priority,
-                    base: chain.key(),
-                    step: 0,
-                },
-                steps,
-                exhausted: false,
-                taint,
-                findings: Vec::new(),
-                drops: Vec::new(),
-                rewrites: Vec::new(),
-            };
-            let start = match mode {
-                Mode::Main => {
-                    let mut class = allow.initial.clone();
-                    class.uncertain |= stage == Stage::Unknown;
-                    if exec.taint.saddr {
-                        class.saddr = vec![any_network(allow.family)];
-                        class.uncertain = true;
+        let exec =
+            |mode: Mode, index: usize, steps: usize, taint: Taint, relevant: &BTreeSet<usize>| {
+                let (rank, stage, priority, chain) = ordered[index];
+                let mut exec = Exec {
+                    ruleset,
+                    chains: &chains,
+                    allow: &allow,
+                    mode,
+                    stage,
+                    decision,
+                    before_managed: before_managed(stage, decision, priority),
+                    base: chain,
+                    position: Position {
+                        rank,
+                        priority,
+                        base: chain.key(),
+                        step: 0,
+                    },
+                    steps,
+                    exhausted: false,
+                    taint,
+                    findings: Vec::new(),
+                    drops: Vec::new(),
+                    rewrites: Vec::new(),
+                    relevant,
+                };
+                let start = match mode {
+                    Mode::Main => {
+                        let mut class = allow.initial.clone();
+                        if let Some(sources) = &restricted_sources {
+                            class.saddr = sources.clone();
+                        }
+                        class.uncertain |= stage == Stage::Unknown;
+                        if exec.taint.saddr {
+                            class.saddr = vec![any_network(allow.family)];
+                            class.uncertain = true;
+                        }
+                        if exec.taint.daddr {
+                            class.daddr = vec![any_network(allow.family)];
+                            class.uncertain = true;
+                        }
+                        if exec.taint.ports {
+                            class.ports = vec![(0, u16::MAX)];
+                            class.uncertain = true;
+                        }
+                        class
                     }
-                    if exec.taint.daddr {
+                    Mode::PreImage => {
+                        let mut class = allow.initial.clone();
+                        class.saddr = local_sources
+                            .clone()
+                            .unwrap_or_else(|| vec![any_network(allow.family)]);
                         class.daddr = vec![any_network(allow.family)];
-                        class.uncertain = true;
-                    }
-                    if exec.taint.ports {
                         class.ports = vec![(0, u16::MAX)];
-                        class.uncertain = true;
+                        class.dtype = TYPE_ALL;
+                        class.uncertain |= stage == Stage::Unknown;
+                        class
                     }
-                    class
+                };
+                let fallthrough = exec.run_chain(chain, vec![start], 0);
+                if chain.base.as_ref().is_some_and(|base| base.policy_drop) {
+                    for class in &fallthrough {
+                        let location = exec.policy_location();
+                        exec.report_drop(class, location);
+                    }
                 }
-                Mode::PreImage => {
-                    let mut class = allow.initial.clone();
-                    class.saddr = vec![any_network(allow.family)];
-                    class.daddr = vec![any_network(allow.family)];
-                    class.ports = vec![(0, u16::MAX)];
-                    class.dtype = TYPE_ALL;
-                    class.uncertain |= stage == Stage::Unknown;
-                    class
+                Outcome {
+                    steps: exec.steps,
+                    exhausted: exec.exhausted,
+                    taint: exec.taint,
+                    findings: exec.findings,
+                    drops: exec.drops,
+                    rewrites: exec.rewrites,
                 }
             };
-            let fallthrough = exec.run_chain(chain, vec![start], 0);
-            if chain.base.as_ref().is_some_and(|base| base.policy_drop) {
-                for class in &fallthrough {
-                    let location = exec.policy_location();
-                    exec.report_drop(class, location);
-                }
+        let none = BTreeSet::new();
+        // The allowed traffic itself. A rewrite after ManyFW's chain widens
+        // the rewritten field for every chain that may run after it: a later
+        // hook, a higher priority, or the same priority (unordered); a chain
+        // of unknown priority or hook receives every chain's widening. The
+        // widening only grows, so this reaches a fixpoint.
+        let count = ordered.len();
+        let may_follow = |from: usize, to: usize| {
+            let (rank_from, stage_from, priority_from, chain_from) = ordered[from];
+            let (rank_to, stage_to, priority_to, chain_to) = ordered[to];
+            if chain_from.key() == chain_to.key() {
+                return false;
             }
-            Outcome {
-                steps: exec.steps,
-                exhausted: exec.exhausted,
-                taint: exec.taint,
-                findings: exec.findings,
-                drops: exec.drops,
-                rewrites: exec.rewrites,
+            if priority_to.is_none() || stage_to == Stage::Unknown {
+                return true;
             }
+            if priority_from.is_none() || stage_from == Stage::Unknown {
+                return true;
+            }
+            rank_from < rank_to || (rank_from == rank_to && priority_from <= priority_to)
         };
-        // The allowed traffic itself.
-        let mut taint = Taint::default();
+        let mut produced = vec![Taint::default(); count];
         let mut exhausted = false;
+        let mut main_findings = Vec::new();
+        for _ in 0..=(3 * count + 1) {
+            let mut steps = 0;
+            let mut changed = false;
+            let mut round = Vec::new();
+            exhausted = false;
+            for index in 0..count {
+                let mut taint = Taint::default();
+                for (from, produced) in produced.iter().enumerate() {
+                    if may_follow(from, index) {
+                        taint.saddr |= produced.saddr;
+                        taint.daddr |= produced.daddr;
+                        taint.ports |= produced.ports;
+                    }
+                }
+                let done = exec(Mode::Main, index, steps, taint, &none);
+                steps = done.steps;
+                exhausted |= done.exhausted;
+                let grown = Taint {
+                    saddr: produced[index].saddr || done.taint.saddr,
+                    daddr: produced[index].daddr || done.taint.daddr,
+                    ports: produced[index].ports || done.taint.ports,
+                };
+                changed |= grown.saddr != produced[index].saddr
+                    || grown.daddr != produced[index].daddr
+                    || grown.ports != produced[index].ports;
+                produced[index] = grown;
+                round.extend(done.findings);
+            }
+            main_findings = round;
+            if !changed {
+                break;
+            }
+        }
+        findings.extend(main_findings);
+        // Traffic a rewrite before ManyFW's chain could turn into the allowed
+        // traffic. First every field rewrite pre-image traffic reaches is
+        // recorded; a rewrite is relevant when its result overlaps the
+        // allowed traffic, or the input of a relevant rewrite it may precede
+        // (a chain of rewrites). The pass is then repeated so traffic a
+        // relevant rewrite converted makes any later drop a finding, and a
+        // drop that may reach the input of a relevant rewrite before it is
+        // one too.
+        let before = (0..count)
+            .filter(|&index| {
+                let (_, stage, priority, _) = ordered[index];
+                before_managed(stage, decision, priority)
+            })
+            .collect::<Vec<_>>();
         let mut steps = 0;
-        for &(rank, stage, priority, chain) in &ordered {
-            let done = exec(
-                Mode::Main,
-                rank,
-                stage,
-                priority,
-                chain,
-                steps,
-                taint.clone(),
-            );
+        let mut first = Vec::new();
+        for &index in &before {
+            let done = exec(Mode::PreImage, index, steps, Taint::default(), &none);
             steps = done.steps;
             exhausted |= done.exhausted;
-            taint = done.taint;
-            findings.extend(done.findings);
+            first.extend(done.rewrites);
         }
-        // Traffic a rewrite before ManyFW's chain could turn into the allowed
-        // traffic: a drop that may reach it before the rewrite defeats
-        // packets the allow would admit.
+        let relevant_events = relevant_rewrites(&allow, &first);
+        let relevant = first
+            .iter()
+            .zip(&relevant_events)
+            .filter(|(_, relevant)| **relevant)
+            .map(|(event, _)| event.id)
+            .collect::<BTreeSet<_>>();
         let mut drops = Vec::new();
         let mut rewrites = Vec::new();
-        for &(rank, stage, priority, chain) in &ordered {
-            if !before_managed(stage, decision, priority) {
-                continue;
+        if !relevant.is_empty() {
+            for &index in &before {
+                let done = exec(Mode::PreImage, index, steps, Taint::default(), &relevant);
+                steps = done.steps;
+                exhausted |= done.exhausted;
+                findings.extend(done.findings);
+                drops.extend(done.drops);
+                rewrites.extend(done.rewrites);
             }
-            let done = exec(
-                Mode::PreImage,
-                rank,
-                stage,
-                priority,
-                chain,
-                steps,
-                Taint::default(),
-            );
-            steps = done.steps;
-            exhausted |= done.exhausted;
-            drops.extend(done.drops);
-            rewrites.extend(done.rewrites);
         }
+        // Relevance is decided per reached rewrite, not per statement: the
+        // same statement reached on another hook may not lead to the allow.
+        let relevant_now = relevant_rewrites(&allow, &rewrites);
+        let rewrites = rewrites
+            .into_iter()
+            .zip(relevant_now)
+            .filter_map(|(event, relevant)| relevant.then_some(event))
+            .collect::<Vec<_>>();
         for rewrite in &rewrites {
             for drop in &drops {
                 if drop.position.may_precede(&rewrite.position)
-                    && drop.class.intersects(&rewrite.class)
+                    && drop.class.intersects(&rewrite.input)
                     && drop.location != rewrite.location
                 {
                     findings.push(ConflictDiagnostic {

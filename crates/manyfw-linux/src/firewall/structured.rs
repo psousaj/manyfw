@@ -204,6 +204,11 @@ pub fn nft_foreign_ruleset(
                 };
                 chains[index].rules.push(ForeignRule { handle, items });
             }
+            // Elements listed on their own (not inside their set or map) are
+            // not read; a lookup could see them.
+            "element" => {
+                unreadable.insert("the listing holds standalone set or map elements".into());
+            }
             _ => {}
         }
     }
@@ -322,8 +327,12 @@ fn nft_rule_items(
     items
 }
 
+/// Literal string or number values. A named set (`@name`), a variable
+/// (`$name`), or any expression is not a literal: `None`, so the match stays
+/// opaque.
 fn json_strings(value: &serde_json::Value) -> Option<Vec<String>> {
     let single = |value: &serde_json::Value| match value {
+        serde_json::Value::String(text) if text.starts_with(['@', '$']) => None,
         serde_json::Value::String(text) => Some(text.clone()),
         serde_json::Value::Number(number) => Some(number.to_string()),
         _ => None,
@@ -394,14 +403,18 @@ fn conntrack_state(name: &str) -> Option<ConntrackState> {
     })
 }
 
-fn address_type(name: &str) -> AddressType {
-    match name.to_ascii_lowercase().as_str() {
+/// A route type name `fib ... type` or `addrtype` can match; `None` for a
+/// name that is not one (the match then stays opaque).
+fn address_type(name: &str) -> Option<AddressType> {
+    Some(match name.to_ascii_lowercase().as_str() {
         "local" => AddressType::Local,
         "broadcast" => AddressType::Broadcast,
         "multicast" => AddressType::Multicast,
         "unicast" => AddressType::Unicast,
-        _ => AddressType::Other,
-    }
+        "unspec" | "anycast" | "blackhole" | "unreachable" | "prohibit" | "throw" | "nat"
+        | "xresolve" => AddressType::Other,
+        _ => return None,
+    })
 }
 
 /// The key condition a match expression's left side and value describe.
@@ -460,10 +473,14 @@ fn nft_key_condition(
                 negated,
                 networks: json_networks(right)?,
             }]),
-            ("ip", "protocol") => Some(vec![Condition::Protocol {
-                negated,
-                protocols: json_strings(right)?,
-            }]),
+            // `ip protocol` carries an implied IPv4 dependency in inet.
+            ("ip", "protocol") => Some(vec![
+                Condition::Family(AddressFamily::Ipv4),
+                Condition::Protocol {
+                    negated,
+                    protocols: json_strings(right)?,
+                },
+            ]),
             (transport @ ("tcp" | "udp"), "dport") => Some(vec![
                 Condition::Protocol {
                     negated: false,
@@ -498,7 +515,7 @@ fn nft_key_condition(
                 types: json_strings(right)?
                     .iter()
                     .map(|name| address_type(name))
-                    .collect(),
+                    .collect::<Option<Vec<_>>>()?,
             }]);
         }
     }
@@ -589,9 +606,22 @@ fn nft_verdict_map(
     let elements = if let Some(name) = data.as_str().and_then(|name| name.strip_prefix('@')) {
         let map = maps.get(&(family.to_owned(), table.to_owned(), name.to_owned()))?;
         // Elements a rule or timeout can change are not a stable snapshot.
-        if map
-            .get("flags")
-            .is_some_and(|flags| !flags.as_array().is_some_and(|flags| flags.is_empty()))
+        // `constant` forbids changes after creation and `interval` changes
+        // only how keys are stored (ranges, which the key parser reads
+        // exactly or refuses); any other flag (`dynamic`, `timeout`) leaves
+        // the lookup unknown.
+        let flags = match map.get("flags") {
+            None => Vec::new(),
+            Some(serde_json::Value::String(flag)) => vec![flag.as_str()],
+            Some(serde_json::Value::Array(flags)) => flags
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect::<Option<Vec<_>>>()?,
+            Some(_) => return None,
+        };
+        if flags
+            .iter()
+            .any(|flag| !matches!(*flag, "constant" | "interval"))
         {
             return None;
         }
@@ -664,8 +694,22 @@ fn nft_translation(kind: &str, value: &serde_json::Value) -> Statement {
         .and_then(|port| u16::try_from(port).ok());
     let literal = address_value.is_none_or(|_| address.is_some())
         && port_value.is_none_or(|_| port.is_some());
+    // In an inet table `dnat ip to` / `snat ip6 to` translate only their own
+    // family; another family's packet passes the statement unchanged.
+    let family = match value.get("family").and_then(serde_json::Value::as_str) {
+        Some("ip") => Some(AddressFamily::Ipv4),
+        Some("ip6") => Some(AddressFamily::Ipv6),
+        _ => address.map(|address| {
+            if address.is_ipv4() {
+                AddressFamily::Ipv4
+            } else {
+                AddressFamily::Ipv6
+            }
+        }),
+    };
     Statement::Translate {
         kind,
+        family,
         address,
         port,
         literal,
@@ -914,10 +958,18 @@ fn save_rule_items(
                         None => opaque("a conntrack state outside the modelled set"),
                     })
                 }
-                ("addrtype", "--dst-type") => Some(RuleItem::Match(Condition::DestinationType {
-                    negated,
-                    types: single_arg(option)?.split(',').map(address_type).collect(),
-                })),
+                ("addrtype", "--dst-type") => Some(
+                    match single_arg(option)?
+                        .split(',')
+                        .map(address_type)
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        Some(types) => {
+                            RuleItem::Match(Condition::DestinationType { negated, types })
+                        }
+                        None => opaque("an address type outside the modelled set"),
+                    },
+                ),
                 ("addrtype", "--limit-iface-in" | "--limit-iface-out") => {
                     // The type is then looked up in the interface's table.
                     module_items.retain(|item| {
@@ -1030,18 +1082,21 @@ fn save_target(
         match (value, parsed) {
             (None, _) => Statement::Translate {
                 kind,
+                family: None,
                 address: None,
                 port: None,
                 literal: true,
             },
             (Some(_), Some((address, port))) => Statement::Translate {
                 kind,
+                family: None,
                 address,
                 port,
                 literal: true,
             },
             (Some(_), None) => Statement::Translate {
                 kind,
+                family: None,
                 address: None,
                 port: None,
                 literal: false,
@@ -1058,6 +1113,7 @@ fn save_target(
         "SNAT" => translation(TranslationKind::Snat, option(&["--to-source"])),
         "MASQUERADE" => Statement::Translate {
             kind: TranslationKind::Masquerade,
+            family: None,
             address: None,
             port: None,
             literal: options.is_empty(),
@@ -1066,6 +1122,7 @@ fn save_target(
             let port = option(&["--to-ports"]).and_then(|value| value.parse::<u16>().ok());
             Statement::Translate {
                 kind: TranslationKind::Redirect,
+                family: None,
                 address: None,
                 port,
                 literal: options.is_empty() || port.is_some(),
@@ -1309,7 +1366,21 @@ fn correlate_iptables_nft(
                     .iter()
                     .any(|expression| expression.get("xt").is_some())
                 {
-                    rule.items = saved_rule.items.clone();
+                    // Both describe the same rule: keep every native match
+                    // nft shows and add the dump's matches and target. A
+                    // match the dump omits still narrows the rule.
+                    let native = expressions
+                        .iter()
+                        .filter(|expression| {
+                            single_statement(expression).is_some_and(|(key, _)| {
+                                matches!(key, "match" | "limit" | "quota" | "meter" | "connlimit")
+                            })
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let mut items = nft_rule_items(&native, "", "", &BTreeMap::new());
+                    items.extend(saved_rule.items.iter().cloned());
+                    rule.items = items;
                 }
             }
         }
