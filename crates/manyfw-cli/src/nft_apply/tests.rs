@@ -487,6 +487,36 @@ fn docker_drift_at_apply_is_a_refusal_before_mutation_not_a_failed_apply() {
 }
 
 #[test]
+fn expired_deadline_after_revalidation_never_reaches_the_nft_batch() {
+    let plan = forward_target_plan();
+    let mut mutation_started = false;
+    let expired = || Err(TransactionError::Expired);
+    let error = run_after_forward_revalidation(
+        &plan,
+        || Ok(()),
+        || {
+            mutate_after_guard(&expired, || {
+                mutation_started = true;
+                Ok(())
+            })
+        },
+    )
+    .unwrap_err();
+    assert!(!mutation_started);
+    assert_eq!(
+        error,
+        TransactionError::RefusedBeforeMutation(Box::new(TransactionError::Expired))
+    );
+    // A passing guard lets the batch run, and its own failure is not marked.
+    let passing = || Ok(());
+    assert_eq!(mutate_after_guard(&passing, || Ok(7)), Ok(7));
+    assert_eq!(
+        mutate_after_guard(&passing, || Err::<(), _>(backend_error("nft batch failed"))),
+        Err(backend_error("nft batch failed"))
+    );
+}
+
+#[test]
 fn forward_revalidation_blocks_nft_mutation_when_container_address_changed() {
     let plan = forward_target_plan();
     let mut mutation_started = false;

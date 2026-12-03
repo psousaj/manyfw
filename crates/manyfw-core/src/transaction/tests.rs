@@ -127,6 +127,28 @@ impl Clock for TestClock {
     }
 }
 
+/// A clock a test backend can move forward while "working".
+#[derive(Clone)]
+struct SharedClock(Arc<std::sync::atomic::AtomicU64>);
+impl SharedClock {
+    fn at(seconds: u64) -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU64::new(seconds)))
+    }
+    fn advance(&self, seconds: u64) {
+        self.0.fetch_add(seconds, Ordering::Relaxed);
+    }
+}
+impl Clock for SharedClock {
+    fn now(&self) -> Result<ClockReading> {
+        let seconds = self.0.load(Ordering::Relaxed);
+        Ok(ClockReading {
+            wall_clock_seconds: seconds,
+            monotonic_seconds: seconds,
+            boot_id: "test-boot".into(),
+        })
+    }
+}
+
 struct AdvancingClock(Mutex<std::collections::VecDeque<Result<ClockReading>>>);
 impl Clock for AdvancingClock {
     fn now(&self) -> Result<ClockReading> {
@@ -270,6 +292,32 @@ fn backend_refusal_before_mutation_fails_without_rollback_or_a_stuck_domain() {
 }
 
 #[test]
+fn deadline_passing_during_backend_revalidation_refuses_before_mutation() {
+    let clock = SharedClock::at(100);
+    let mut backend = Backend::new();
+    backend.revalidation_advances = Some(clock.clone());
+    let store = Arc::new(MemoryStore::default());
+    let runner = TransactionRunner::new(backend.clone(), store.clone(), clock.clone(), TestTokens);
+    let mut short = plan("slow-revalidation");
+    short.deadline_seconds = 10;
+    // The runner's own checks pass at t=100; the backend then spends 11 s on
+    // read-only revalidation, past the 10 s deadline.
+    backend.revalidation_seconds.store(11, Ordering::Relaxed);
+    assert_eq!(runner.start(short), Err(TransactionError::Expired));
+    let record = store.load("slow-revalidation").unwrap().unwrap();
+    assert_eq!(record.state, TransactionState::Failure);
+    assert_eq!(record.post_apply_fingerprint, None);
+    assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 0);
+    // Revalidation that finishes inside the deadline still applies.
+    backend.revalidation_seconds.store(3, Ordering::Relaxed);
+    let mut in_time = plan("fast-revalidation");
+    in_time.deadline_seconds = 10;
+    runner.start(in_time).unwrap();
+    assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn backend_apply_error_of_unknown_extent_is_still_recovered() {
     // Contrast: an ordinary apply error may have changed something, so it
     // keeps going through recovery and is never downgraded to a refusal.
@@ -311,6 +359,10 @@ struct Backend {
     /// `apply_record` fails without saying whether anything changed.
     fail_apply: Arc<AtomicBool>,
     rollback_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// Clock moved forward by `revalidation_seconds` inside `apply_record`,
+    /// before the backend's last guard.
+    revalidation_advances: Option<SharedClock>,
+    revalidation_seconds: Arc<std::sync::atomic::AtomicU64>,
 }
 impl Backend {
     fn new() -> Self {
@@ -323,6 +375,8 @@ impl Backend {
             refuse_before_mutation: Arc::new(AtomicBool::new(false)),
             fail_apply: Arc::new(AtomicBool::new(false)),
             rollback_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            revalidation_advances: None,
+            revalidation_seconds: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 }
@@ -338,6 +392,7 @@ impl TransactionBackend for Backend {
         &self,
         record: &TransactionRecord,
         artifact: Option<&ChangeArtifact>,
+        before_mutation: &dyn Fn() -> Result<()>,
     ) -> Result<ApplyReport> {
         assert_eq!(
             artifact.as_ref().map(|artifact| artifact.document.as_str()),
@@ -353,6 +408,12 @@ impl TransactionBackend for Backend {
             *self.current.lock().unwrap() = "foreign-state-moved".into();
             return Err(TransactionError::Backend("batch outcome unknown".into()));
         }
+        // Slow read-only revalidation, modelled as time passing.
+        if let Some(clock) = &self.revalidation_advances {
+            clock.advance(self.revalidation_seconds.load(Ordering::Relaxed));
+        }
+        before_mutation()
+            .map_err(|error| TransactionError::RefusedBeforeMutation(Box::new(error)))?;
         self.apply(&record.plan)
     }
     fn restore_checkpoint_after_reboot(&self, record: &TransactionRecord) -> Result<bool> {

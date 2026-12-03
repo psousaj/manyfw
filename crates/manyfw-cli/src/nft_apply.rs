@@ -950,6 +950,17 @@ fn run_after_forward_revalidation<T>(
     mutate()
 }
 
+/// Runs the runner's last guard, then the mutation. The read-only
+/// revalidation before this point can take seconds (Docker, nft, ip), so the
+/// batch is never submitted once the confirmation deadline has passed.
+fn mutate_after_guard<T>(
+    before_mutation: &dyn Fn() -> TxResult<()>,
+    mutate: impl FnOnce() -> TxResult<T>,
+) -> TxResult<T> {
+    before_mutation().map_err(refused_before_mutation)?;
+    mutate()
+}
+
 /// Marks an error raised before the nft batch was submitted.
 fn refused_before_mutation(error: TransactionError) -> TransactionError {
     match error {
@@ -1270,6 +1281,7 @@ impl TransactionBackend for NftBackend {
         &self,
         record: &TransactionRecord,
         artifact: Option<&ChangeArtifact>,
+        before_mutation: &dyn Fn() -> TxResult<()>,
     ) -> TxResult<ApplyReport> {
         // Everything before the nft batch only reads state. A refusal here
         // changed nothing and must not be recovered as a possible mutation.
@@ -1279,7 +1291,7 @@ impl TransactionBackend for NftBackend {
         run_after_forward_revalidation(
             &record.plan,
             || validate_live_forward_targets(&record.plan).map_err(refused_before_mutation),
-            || run_nft_json(&artifact.document),
+            || mutate_after_guard(before_mutation, || run_nft_json(&artifact.document)),
         )?;
         Ok(ApplyReport {
             complete: true,
