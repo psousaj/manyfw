@@ -2877,12 +2877,20 @@ impl PreparedNftBatch {
     }
 
     fn submit(mut self) -> TxResult<()> {
-        self.child
-            .stdin
-            .take()
-            .ok_or_else(|| backend_error("nft stdin unavailable"))?
-            .write_all(self.document.as_bytes())
-            .map_err(|error| backend_error(&format!("cannot submit nft JSON batch: {error}")))?;
+        // Dropping the handle after the write closes nft's stdin.
+        let written = match self.child.stdin.take() {
+            Some(mut stdin) => stdin
+                .write_all(self.document.as_bytes())
+                .map_err(|error| backend_error(&format!("cannot submit nft JSON batch: {error}"))),
+            None => Err(backend_error("nft stdin unavailable")),
+        };
+        if let Err(error) = written {
+            // The outcome is unknown (nft may have read part or all of the
+            // batch), so the error is returned as is; the process is still
+            // reaped so a long-lived recovery worker does not collect zombies.
+            let _ = self.child.wait();
+            return Err(error);
+        }
         let output = self
             .child
             .wait_with_output()

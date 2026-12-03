@@ -915,9 +915,11 @@ pub trait TransactionBackend: Send + Sync {
     /// treated as a possible partial change and recovered.
     ///
     /// `before_mutation` is the runner's last guard (the confirmation
-    /// deadline). Call it after every read-only check and immediately before
-    /// the first change, and return its error as a refusal before mutation,
-    /// so nothing is committed once the deadline has passed.
+    /// deadline). Call it after every read-only check and preparation step,
+    /// immediately before submitting the first change, and return its error
+    /// as a refusal before mutation: do not begin submission after observing
+    /// expiry. This bounds when submission starts, not when a backend or the
+    /// kernel finishes committing.
     fn apply_record(
         &self,
         record: &TransactionRecord,
