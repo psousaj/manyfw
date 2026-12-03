@@ -2,6 +2,8 @@
 
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 import unittest
 
 
@@ -129,10 +131,26 @@ class WorkflowContractTests(unittest.TestCase):
         ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
         self.assertIn('      - ".github/workflows/**"', ci)
 
-    def test_release_is_manual_only_and_does_not_publish_on_merge(self) -> None:
+    def test_release_publishes_only_from_main_on_cargo_toml_version_change(self) -> None:
         release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
-        self.assertNotRegex(release, r"(?m)^  push:")
+        self.assertRegex(
+            release,
+            r"(?m)^  push:\n    branches: \[main\]\n    paths: \[Cargo\.toml\]\n",
+        )
         self.assertRegex(release, r"(?m)^  workflow_dispatch:")
+        self.assertNotRegex(release, r"(?m)^  (pull_request|pull_request_target|schedule):")
+        validate = "\n".join(workflow_job("release.yml", "validate"))
+        # A push publishes only when the version itself went up.
+        self.assertIn('git show "$EVENT_BEFORE:Cargo.toml"', validate)
+        self.assertIn('[[ "$push_bump" == unchanged ]]', validate)
+        self.assertIn("should_release=false", validate)
+        self.assertIn('[[ "$EVENT_REF" == refs/heads/main ]]', validate)
+        for job in ("build", "smoke", "publish"):
+            self.assertEqual(
+                top_level_job_condition("release.yml", job),
+                "needs.validate.outputs.should_release == 'true'",
+            )
+
 
     def test_workspace_candidate_version_is_040(self) -> None:
         cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
@@ -189,6 +207,59 @@ class WorkflowContractTests(unittest.TestCase):
                         )
         self.assertTrue(expected_publish_grant, "release publish must have contents: write")
 
+
+class ReleaseVersionTest(unittest.TestCase):
+    SCRIPT = ROOT / "scripts" / "release-version.sh"
+
+    def run_script(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(self.SCRIPT), *args], capture_output=True, text=True, check=False
+        )
+
+    def bump(self, previous: str, current: str) -> str:
+        result = self.run_script("bump", previous, current)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def test_classifies_major_minor_patch_and_unchanged(self) -> None:
+        self.assertEqual(self.bump("0.4.0", "1.0.0"), "major")
+        self.assertEqual(self.bump("0.4.0", "0.5.0"), "minor")
+        self.assertEqual(self.bump("0.4.0", "0.4.1"), "patch")
+        self.assertEqual(self.bump("0.4.9", "0.4.10"), "patch")
+        self.assertEqual(self.bump("0.9.0", "0.10.0"), "minor")
+        self.assertEqual(self.bump("0.4.0", "0.4.0"), "unchanged")
+        self.assertEqual(self.bump("", "0.1.0"), "major")
+
+    def test_refuses_lower_or_unstable_versions(self) -> None:
+        for previous, current in (
+            ("0.4.0", "0.3.9"),
+            ("1.0.0", "0.9.9"),
+            ("0.4.1", "0.4.0"),
+            ("0.4.0", "0.5.0-rc.1"),
+            ("0.4.0", "0.5"),
+            ("0.4.0", "0.05.0"),
+            ("garbage", "0.5.0"),
+        ):
+            with self.subTest(previous=previous, current=current):
+                self.assertNotEqual(self.run_script("bump", previous, current).returncode, 0)
+
+    def test_reads_the_workspace_package_version_only(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cargo = Path(directory) / "Cargo.toml"
+            cargo.write_text(
+                '[workspace]\nmembers = ["a"]\n\n[workspace.package]\nversion = "1.2.3"\n'
+                'edition = "2024"\n\n[workspace.dependencies]\nfoo = { version = "9.9.9" }\n',
+                encoding="utf-8",
+            )
+            result = self.run_script("cargo-version", str(cargo))
+            self.assertEqual((result.returncode, result.stdout.strip()), (0, "1.2.3"))
+            cargo.write_text('[package]\nversion = "1.2.3"\n', encoding="utf-8")
+            self.assertNotEqual(self.run_script("cargo-version", str(cargo)).returncode, 0)
+
+    def test_reads_this_repository_version(self) -> None:
+        result = self.run_script("cargo-version", str(ROOT / "Cargo.toml"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout.strip(), r"^\d+\.\d+\.\d+$")
 
 if __name__ == "__main__":
     unittest.main()

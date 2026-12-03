@@ -1,6 +1,13 @@
 name: Release
 
+# Publishes when a push to main raises [workspace.package].version in
+# Cargo.toml (major, minor, or patch). Any other push that touches Cargo.toml
+# (dependencies, lints) exits after the version check without publishing.
+# workflow_dispatch publishes the current version if it is still unreleased.
 on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml]
   workflow_dispatch:
 
 permissions:
@@ -16,6 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.release.outputs.version }}
+      bump: ${{ steps.release.outputs.bump }}
       tag: ${{ steps.release.outputs.tag }}
       should_release: ${{ steps.release.outputs.should_release }}
     steps:
@@ -29,6 +37,8 @@ jobs:
         env:
           EVENT_SHA: ${{ github.sha }}
           EVENT_REF: ${{ github.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -36,12 +46,31 @@ jobs:
             echo "Release workflow must run from main." >&2
             exit 1
           }
-          version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n1)"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-            echo "Cargo workspace version must be stable X.Y.Z, got: $version" >&2
-            exit 1
-          }
+          version="$(bash scripts/release-version.sh cargo-version Cargo.toml)"
           tag="v${version}"
+
+          if [[ "$EVENT_NAME" == push ]]; then
+            # Publish only when this push changed the workspace version.
+            [[ "$EVENT_BEFORE" =~ ^[0-9a-f]{40}$ && "$EVENT_BEFORE" != 0000000000000000000000000000000000000000 ]] || {
+              echo "Push has no previous main commit to compare; dispatch the release manually." >&2
+              exit 1
+            }
+            git fetch --no-tags --depth=1 origin "$EVENT_BEFORE"
+            git show "$EVENT_BEFORE:Cargo.toml" > "$RUNNER_TEMP/previous-Cargo.toml"
+            previous="$(bash scripts/release-version.sh cargo-version "$RUNNER_TEMP/previous-Cargo.toml")"
+            push_bump="$(bash scripts/release-version.sh bump "$previous" "$version")"
+            if [[ "$push_bump" == unchanged ]]; then
+              echo "Cargo.toml changed without a version change ($version); nothing to publish."
+              {
+                echo "version=$version"
+                echo "tag=$tag"
+                echo "bump=unchanged"
+                echo "should_release=false"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Workspace version raised $previous -> $version ($push_bump)."
+          fi
 
           metadata="$(cargo metadata --locked --no-deps --format-version 1)"
           jq -e --arg version "$version" '.packages | all(.[]; .version == $version)' <<<"$metadata" >/dev/null
@@ -58,13 +87,12 @@ jobs:
               | sort -V \
               | tail -n1
           )"
-          if [[ -n "$latest_version" && "$version" != "$latest_version" ]]; then
-            newer_version="$(printf '%s\n%s\n' "$latest_version" "$version" | sort -V | tail -n1)"
-            [[ "$newer_version" == "$version" ]] || {
-              echo "Cargo version $version is older than the latest release $latest_version." >&2
-              exit 1
-            }
-          fi
+          # Fails when the version is lower than the latest release tag.
+          bump="$(bash scripts/release-version.sh bump "$latest_version" "$version")" || {
+            echo "Cargo version $version is older than the latest release $latest_version." >&2
+            exit 1
+          }
+          echo "Release kind relative to ${latest_version:-no previous release}: $bump"
 
           if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null; then
             git fetch --no-tags origin "refs/tags/${tag}:refs/tags/${tag}"
@@ -90,6 +118,7 @@ jobs:
           {
             echo "version=$version"
             echo "tag=$tag"
+            echo "bump=$bump"
             echo "should_release=$should_release"
           } >> "$GITHUB_OUTPUT"
 
