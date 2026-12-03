@@ -78,9 +78,10 @@ required.
    `main` commit (`github.event.before`) and classifies the change as `major`,
    `minor`, or `patch` by numeric comparison, so a formatting-only edit is not
    a bump. A first push or a previous SHA GitHub can no longer serve (after a
-   force push) fails closed; publish that version by manual dispatch. A push that does not change the version (including dependency or
-   lint edits in `Cargo.toml`) stops after this check; a lower version fails. The
-   version must also not be lower than the latest `vX.Y.Z` tag.
+   force push) fails closed; publish that version by manual dispatch. A push
+   that does not change the version (including dependency or lint edits in
+   `Cargo.toml`) stops after this check; a lower version fails. The version
+   must also not be lower than the latest `vX.Y.Z` tag.
 4. For a raised version whose `vX.Y.Z` tag/release is absent, it validates the
    workspace and runs the full four-target Linux build and artifact smoke
    matrix.
