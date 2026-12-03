@@ -76,7 +76,9 @@ ManyFW never elevates itself: privilege is always the operator's explicit act
 (`sudo manyfw …`). The helper programs it runs (`nft`, `systemctl` or
 `rc-service`, the `iptables*-save` readers, `ip`) are found through `PATH`,
 so root must run it with a trusted `PATH` such as sudo's default
-`secure_path`; the executable check below covers only the `manyfw` binary. A command run without root reports that first, before any
+`secure_path`; the executable check below covers only the `manyfw` binary,
+and also refuses one on a FUSE filesystem, because a user process decides
+the ownership it reports. A command run without root reports that first, before any
 environment refusal, and says how to obtain it. Root must not run a ManyFW
 that an unprivileged user could replace, such as a `~/.local/bin` install run
 through sudo. Apply, `apply --dry-run`, and confirm therefore refuse unless the

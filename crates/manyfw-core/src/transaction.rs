@@ -913,16 +913,26 @@ pub trait TransactionBackend: Send + Sync {
     /// Return [`TransactionError::RefusedBeforeMutation`] only when the
     /// refusal provably happened before any change; every other error is
     /// treated as a possible partial change and recovered.
+    ///
+    /// `before_mutation` is the runner's last guard (the confirmation
+    /// deadline). Call it after every read-only check and preparation step,
+    /// immediately before submitting the first change, and return its error
+    /// as a refusal before mutation: do not begin submission after observing
+    /// expiry. This bounds when submission starts, not when a backend or the
+    /// kernel finishes committing.
     fn apply_record(
         &self,
         record: &TransactionRecord,
         artifact: Option<&ChangeArtifact>,
+        before_mutation: &dyn Fn() -> Result<()>,
     ) -> Result<ApplyReport> {
         if artifact.is_some() {
             return Err(TransactionError::Backend(
                 "backend does not consume change artifacts".into(),
             ));
         }
+        before_mutation()
+            .map_err(|error| TransactionError::RefusedBeforeMutation(Box::new(error)))?;
         self.apply(&record.plan)
     }
     /// Exceptional reboot recovery. Return true only after validating the full
@@ -1278,15 +1288,16 @@ where
         self.store.save(&record)?;
         // Durable persistence can itself stall. Recheck before handing over
         // to the backend, including boot/clock uncertainty. The backend's own
-        // read-only revalidation still runs after this check, so a commit can
-        // land after the deadline; the recovery supervisor then rolls it back.
+        // read-only revalidation takes time too, so it calls the same check
+        // again immediately before its first change.
         if let Err(error) = self.require_unexpired_deadline(&record) {
             return self.fail_before_mutation(record, error);
         }
         let report = match self
             .backend
-            .apply_record(&record, persisted_artifact.as_ref())
-        {
+            .apply_record(&record, persisted_artifact.as_ref(), &|| {
+                self.require_unexpired_deadline(&record)
+            }) {
             Ok(report) => report,
             // Nothing was changed: fail like any other pre-mutation refusal
             // instead of recording a post-apply state and rolling back a

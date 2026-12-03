@@ -182,6 +182,53 @@ fn forward_json_is_drop_only_post_dnat_and_preserves_established_flows() {
     verify_owned_table_json(&listed).unwrap();
     NftBackend::verify_interrupted_plan(&plan, &listed).unwrap();
     validate_reboot_checkpoint_json(&listed.to_string()).unwrap();
+
+    // A checkpoint never restores anything but drops in the forward chain.
+    let forward_drop = listed["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|object| {
+            object["rule"]["chain"] == "forward"
+                && object["rule"]["comment"]
+                    .as_str()
+                    .is_some_and(|comment| comment.starts_with("manyfw-rule-v1-"))
+        })
+        .unwrap();
+    for verdict in [
+        serde_json::json!({"accept":null}),
+        serde_json::json!({"reject":{"type":"icmp","expr":"port-unreachable"}}),
+    ] {
+        let mut tampered = listed.clone();
+        let expressions = tampered["nftables"][forward_drop]["rule"]["expr"]
+            .as_array_mut()
+            .unwrap();
+        *expressions.last_mut().unwrap() = verdict.clone();
+        assert_eq!(
+            validate_reboot_checkpoint_json(&tampered.to_string()),
+            Err(TransactionError::CorruptCheckpoint),
+            "{verdict}"
+        );
+        // The live owned table is held to the same rule.
+        assert_eq!(
+            verify_owned_table_json(&tampered),
+            Err(TransactionError::OwnershipChanged),
+            "{verdict}"
+        );
+    }
+    // Nor an INPUT default-deny exception or a managed default placed there.
+    for comment in [
+        "manyfw-exception-v1-loopback",
+        "manyfw-default-v1-0000000000000000000000000000000000000000000000000000000000000000",
+    ] {
+        let mut tampered = listed.clone();
+        tampered["nftables"][forward_drop]["rule"]["comment"] = serde_json::json!(comment);
+        assert_eq!(
+            validate_reboot_checkpoint_json(&tampered.to_string()),
+            Err(TransactionError::CorruptCheckpoint),
+            "{comment}"
+        );
+    }
 }
 
 #[test]
@@ -484,6 +531,74 @@ fn docker_drift_at_apply_is_a_refusal_before_mutation_not_a_failed_apply() {
     let failed_batch: TxResult<()> =
         run_after_forward_revalidation(&plan, || Ok(()), || Err(backend_error("nft batch failed")));
     assert_eq!(failed_batch, Err(backend_error("nft batch failed")));
+}
+
+#[test]
+fn expired_deadline_is_checked_last_and_abandons_the_prepared_batch() {
+    use std::cell::RefCell;
+    let events = RefCell::new(Vec::new());
+    let run = |prepare_fails: bool, expired: bool, submit_fails: bool| {
+        events.borrow_mut().clear();
+        let guard = || {
+            events.borrow_mut().push("guard");
+            if expired {
+                Err(TransactionError::Expired)
+            } else {
+                Ok(())
+            }
+        };
+        submit_after_guard(
+            || {
+                events.borrow_mut().push("prepare");
+                if prepare_fails {
+                    Err(backend_error("cannot start nft"))
+                } else {
+                    Ok(())
+                }
+            },
+            &guard,
+            |()| events.borrow_mut().push("abandon"),
+            |()| {
+                events.borrow_mut().push("submit");
+                if submit_fails {
+                    Err(backend_error("nft JSON batch failed"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    };
+    // The guard runs after preparation, immediately before submission.
+    assert_eq!(run(false, false, false), Ok(()));
+    assert_eq!(*events.borrow(), ["prepare", "guard", "submit"]);
+    // Expired: the batch is abandoned unsubmitted and nothing is recovered.
+    assert_eq!(
+        run(false, true, false),
+        Err(TransactionError::RefusedBeforeMutation(Box::new(
+            TransactionError::Expired
+        )))
+    );
+    assert_eq!(*events.borrow(), ["prepare", "guard", "abandon"]);
+    // Failing to prepare (for example nft cannot be started) changed nothing.
+    assert_eq!(
+        run(true, false, false),
+        Err(TransactionError::RefusedBeforeMutation(Box::new(
+            backend_error("cannot start nft")
+        )))
+    );
+    assert_eq!(*events.borrow(), ["prepare"]);
+    // A failed submission is of unknown extent: not marked, so it is recovered.
+    assert_eq!(
+        run(false, false, true),
+        Err(backend_error("nft JSON batch failed"))
+    );
+}
+
+#[test]
+fn prepared_nft_batch_rejects_a_malformed_document_before_starting_nft() {
+    for document in ["not json", r#"{"nftables":7}"#] {
+        assert!(PreparedNftBatch::prepare(document).is_err(), "{document}");
+    }
 }
 
 #[test]
@@ -963,6 +1078,65 @@ fn forward_apply_refuses_live_netdev_and_unknown_hook_base_chains() {
         {"chain":{"family":"inet","table":"filter","name":"output","handle":5,"type":"filter","hook":"output","prio":0,"policy":"accept"}}
     ]});
     refuse_forward_bypass_chains(&plan, &compatible).unwrap();
+}
+
+#[test]
+fn forward_apply_refuses_foreign_rules_that_divert_traffic_past_the_drop() {
+    let plan = forward_target_plan();
+    let input_only = interrupted_fixture().0;
+    let ruleset = |table: &str, family: &str, expressions: serde_json::Value| {
+        serde_json::json!({"nftables":[
+            {"chain":{"family":family,"table":table,"name":"pre","handle":1,"type":"filter","hook":"prerouting","prio":-150,"policy":"accept"}},
+            {"rule":{"family":family,"table":table,"chain":"pre","handle":2,"expr":expressions}}
+        ]})
+    };
+    for (expressions, named) in [
+        (serde_json::json!([{"tproxy":{"port":8080}}]), "tproxy"),
+        (
+            serde_json::json!([
+                {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":18080}},
+                {"queue":{"num":1,"flags":"bypass"}}
+            ]),
+            "queue",
+        ),
+        (
+            serde_json::json!([{"xt":{"type":"target","name":"TPROXY"}}]),
+            "TPROXY",
+        ),
+        (
+            serde_json::json!([{"xt":{"type":"target","name":"NFQUEUE"}}]),
+            "NFQUEUE",
+        ),
+        // Nested in a verdict map entry.
+        (
+            serde_json::json!([{"vmap":{"key":{"meta":{"key":"mark"}},"data":{"set":[[1,{"queue":{"num":2}}]]}}}]),
+            "queue",
+        ),
+    ] {
+        let foreign = ruleset("mangle", "ip", expressions.clone());
+        let error = refuse_forward_bypass_chains(&plan, &foreign).unwrap_err();
+        let message = backend_message(&error);
+        assert!(message.contains(named), "{message}");
+        assert!(message.contains("table mangle chain pre"), "{message}");
+        assert!(message.contains("FORWARD Apply refused"), "{message}");
+        // INPUT-only plans are not affected.
+        refuse_forward_bypass_chains(&input_only, &foreign).unwrap();
+    }
+    // Ordinary foreign rules, and ManyFW's own table, do not refuse.
+    refuse_forward_bypass_chains(
+        &plan,
+        &ruleset(
+            "mangle",
+            "ip",
+            serde_json::json!([{"xt":{"type":"match","name":"addrtype"}},{"counter":{"packets":0,"bytes":0}},{"accept":null}]),
+        ),
+    )
+    .unwrap();
+    refuse_forward_bypass_chains(
+        &plan,
+        &ruleset(TABLE, "inet", serde_json::json!([{"queue":{"num":1}}])),
+    )
+    .unwrap();
 }
 
 fn managed_default_deny_plan() -> TransactionPlan {

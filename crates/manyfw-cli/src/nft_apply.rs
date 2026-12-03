@@ -6,6 +6,7 @@ use manyfw_core::transaction::{
     TransactionError, TransactionPlan, TransactionRecord, TransactionStore,
 };
 use manyfw_core::{Action, PortScope, Protocol, Selector};
+use manyfw_linux::executable_trust_violation;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -174,7 +175,44 @@ fn refuse_forward_bypass_chains(
             ));
         }
     }
+    // A foreign rule can also carry published traffic past ManyFW's forward
+    // chain: `tproxy` delivers it to a local socket (the proxy's own
+    // connection then leaves through OUTPUT), and `queue` hands the verdict
+    // to a user-space program. Where such a rule sits is not analysed; any
+    // one of them refuses a FORWARD plan.
+    for rule in entries.iter().filter_map(|entry| entry.get("rule")) {
+        if rule["family"] == "inet" && rule["table"] == TABLE {
+            continue;
+        }
+        if let Some(statement) = forward_diverting_statement(rule) {
+            return Err(backend_error(&format!(
+                "foreign rule in table {} chain {} uses {statement}, which may divert traffic past the FORWARD drop; FORWARD Apply refused",
+                rule["table"].as_str().unwrap_or("unknown"),
+                rule["chain"].as_str().unwrap_or("unknown"),
+            )));
+        }
+    }
     Ok(())
+}
+
+/// The statement in `value`, searched at any depth, that can take a packet
+/// away from the forward hook: native `tproxy`/`queue`, or their xtables
+/// targets as listed for iptables-nft rules.
+fn forward_diverting_statement(value: &serde_json::Value) -> Option<&'static str> {
+    match value {
+        serde_json::Value::Object(map) => map.iter().find_map(|(key, nested)| match key.as_str() {
+            "tproxy" => Some("tproxy"),
+            "queue" => Some("queue"),
+            "xt" => match nested.get("name").and_then(serde_json::Value::as_str) {
+                Some("TPROXY") => Some("the TPROXY target"),
+                Some("NFQUEUE") => Some("the NFQUEUE target"),
+                _ => None,
+            },
+            _ => forward_diverting_statement(nested),
+        }),
+        serde_json::Value::Array(items) => items.iter().find_map(forward_diverting_statement),
+        _ => None,
+    }
 }
 
 impl NftBackend {
@@ -950,6 +988,28 @@ fn run_after_forward_revalidation<T>(
     mutate()
 }
 
+/// Prepares the batch, runs the runner's last guard, then submits.
+///
+/// Preparation (parsing, starting `nft`) and the read-only revalidation
+/// before it can take seconds, so the confirmation deadline is checked last,
+/// right before the batch is released to `nft`. A failure of preparation or
+/// of the guard changed nothing and is a refusal before mutation; a failure
+/// of submission is of unknown extent and is recovered. This bounds when
+/// user space hands the batch over, not when the kernel commits it.
+fn submit_after_guard<P>(
+    prepare: impl FnOnce() -> TxResult<P>,
+    before_mutation: &dyn Fn() -> TxResult<()>,
+    abandon: impl FnOnce(P),
+    submit: impl FnOnce(P) -> TxResult<()>,
+) -> TxResult<()> {
+    let prepared = prepare().map_err(refused_before_mutation)?;
+    if let Err(error) = before_mutation() {
+        abandon(prepared);
+        return Err(refused_before_mutation(error));
+    }
+    submit(prepared)
+}
+
 /// Marks an error raised before the nft batch was submitted.
 fn refused_before_mutation(error: TransactionError) -> TransactionError {
     match error {
@@ -1270,6 +1330,7 @@ impl TransactionBackend for NftBackend {
         &self,
         record: &TransactionRecord,
         artifact: Option<&ChangeArtifact>,
+        before_mutation: &dyn Fn() -> TxResult<()>,
     ) -> TxResult<ApplyReport> {
         // Everything before the nft batch only reads state. A refusal here
         // changed nothing and must not be recovered as a possible mutation.
@@ -1279,7 +1340,14 @@ impl TransactionBackend for NftBackend {
         run_after_forward_revalidation(
             &record.plan,
             || validate_live_forward_targets(&record.plan).map_err(refused_before_mutation),
-            || run_nft_json(&artifact.document),
+            || {
+                submit_after_guard(
+                    || PreparedNftBatch::prepare(&artifact.document),
+                    before_mutation,
+                    PreparedNftBatch::abandon,
+                    PreparedNftBatch::submit,
+                )
+            },
         )?;
         Ok(ApplyReport {
             complete: true,
@@ -1985,9 +2053,18 @@ fn verify_owned_table_json(value: &serde_json::Value) -> TxResult<()> {
             if rule["chain"] == "forward" {
                 forward_rule_count += 1;
             }
+            // FORWARD is drop-only: an owned forward rule ending in anything
+            // else is not state ManyFW wrote.
+            let forward_rule_drops = !comment.starts_with("manyfw-rule-v1-")
+                || rule["chain"] != "forward"
+                || rule["expr"]
+                    .as_array()
+                    .and_then(|expressions| expressions.last())
+                    .is_some_and(|verdict| *verdict == serde_json::json!({"drop": null}));
             if rule["family"] != "inet"
                 || rule["table"] != TABLE
                 || !(valid_input_comment || valid_forward_comment)
+                || !forward_rule_drops
                 || !only_object_fields(
                     rule,
                     &["family", "table", "chain", "comment", "expr", "handle"],
@@ -2287,7 +2364,13 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
             }
             continue;
         }
+        // The forward chain carries only its established/related exception
+        // and drops: a checkpoint must not restore anything else there.
+        let in_forward_chain = rule["chain"] == "forward";
         if comment.starts_with("manyfw-exception-v1-") {
+            if in_forward_chain {
+                return Err(invalid());
+            }
             exception_positions.push(position);
             let expected = default_deny_exception_rules(true)
                 .into_iter()
@@ -2322,6 +2405,11 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
         }
         let verdict = expressions.last().ok_or_else(invalid)?;
         let action = validate_checkpoint_verdict(verdict)?;
+        if in_forward_chain
+            && (action != CheckpointAction::Drop || comment.starts_with("manyfw-default-v1-"))
+        {
+            return Err(invalid());
+        }
         if comment.starts_with("manyfw-default-v1-") {
             default_positions.push(position);
             if expressions.len() != 2
@@ -2750,31 +2838,68 @@ fn nft_ports(ports: &PortScope) -> TxResult<String> {
 }
 
 fn run_nft_json(document: &str) -> TxResult<()> {
-    let value: serde_json::Value = serde_json::from_str(document)
-        .map_err(|_| backend_error("invalid nftables JSON change artifact"))?;
-    if value["nftables"].as_array().is_none() {
-        return Err(backend_error("nftables JSON artifact lacks commands"));
+    PreparedNftBatch::prepare(document)?.submit()
+}
+
+/// A validated batch with its `nft --json --file -` process started and
+/// nothing written to it yet. Preparing changes no firewall state, so a
+/// failure up to this point is a refusal before mutation; `submit` is the
+/// first step whose outcome may be a change.
+struct PreparedNftBatch {
+    child: std::process::Child,
+    document: String,
+}
+
+impl PreparedNftBatch {
+    fn prepare(document: &str) -> TxResult<Self> {
+        let value: serde_json::Value = serde_json::from_str(document)
+            .map_err(|_| backend_error("invalid nftables JSON change artifact"))?;
+        if value["nftables"].as_array().is_none() {
+            return Err(backend_error("nftables JSON artifact lacks commands"));
+        }
+        let child = Command::new("nft")
+            .args(["--json", "--file", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| backend_error(&format!("cannot start nft: {error}")))?;
+        Ok(Self {
+            child,
+            document: document.to_owned(),
+        })
     }
-    let mut child = Command::new("nft")
-        .args(["--json", "--file", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| backend_error(&format!("cannot start nft: {error}")))?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| backend_error("nft stdin unavailable"))?
-        .write_all(document.as_bytes())
-        .map_err(|error| backend_error(&format!("cannot submit nft JSON batch: {error}")))?;
-    let output = child
-        .wait_with_output()
-        .map_err(|error| backend_error(&format!("cannot wait for nft: {error}")))?;
-    if !output.status.success() {
-        return Err(backend_error("nft JSON batch failed"));
+
+    /// Ends the waiting process without giving it a batch.
+    fn abandon(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
-    Ok(())
+
+    fn submit(mut self) -> TxResult<()> {
+        // Dropping the handle after the write closes nft's stdin.
+        let written = match self.child.stdin.take() {
+            Some(mut stdin) => stdin
+                .write_all(self.document.as_bytes())
+                .map_err(|error| backend_error(&format!("cannot submit nft JSON batch: {error}"))),
+            None => Err(backend_error("nft stdin unavailable")),
+        };
+        if let Err(error) = written {
+            // The outcome is unknown (nft may have read part or all of the
+            // batch), so the error is returned as is; the process is still
+            // reaped so a long-lived recovery worker does not collect zombies.
+            let _ = self.child.wait();
+            return Err(error);
+        }
+        let output = self
+            .child
+            .wait_with_output()
+            .map_err(|error| backend_error(&format!("cannot wait for nft: {error}")))?;
+        if !output.status.success() {
+            return Err(backend_error("nft JSON batch failed"));
+        }
+        Ok(())
+    }
 }
 
 /// `nft` arguments for validating a JSON batch. `--check` makes nft validate
@@ -2929,54 +3054,6 @@ fn kvm_guest_detected() -> bool {
     }
 }
 const ROOT_REQUIRED: &str = "this command requires root and ManyFW never elevates itself: run it as `sudo manyfw <command>`. If sudo cannot find manyfw, install the root-owned system copy with `install.sh --system`";
-
-/// Why root must not run `executable`, if an unprivileged user could replace
-/// it: the file and every directory from its parent up to `boundary` must be
-/// owned by `trusted_uid` and not writable by group or others.
-fn executable_trust_violation(
-    executable: &std::path::Path,
-    boundary: &std::path::Path,
-    trusted_uid: u32,
-) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let inspect = |path: &std::path::Path, directory: bool| -> Option<String> {
-        let metadata = match std::fs::metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) => return Some(format!("cannot inspect {}: {error}", path.display())),
-        };
-        if directory != metadata.is_dir() || (!directory && !metadata.is_file()) {
-            return Some(format!("{} has an unexpected file type", path.display()));
-        }
-        if metadata.uid() != trusted_uid {
-            return Some(format!(
-                "{} is owned by uid {}, not root",
-                path.display(),
-                metadata.uid()
-            ));
-        }
-        if metadata.mode() & 0o022 != 0 {
-            return Some(format!(
-                "{} is writable by its group or by other users",
-                path.display()
-            ));
-        }
-        None
-    };
-    if let Some(violation) = inspect(executable, false) {
-        return Some(violation);
-    }
-    let mut reached_boundary = false;
-    for directory in executable.ancestors().skip(1) {
-        if let Some(violation) = inspect(directory, true) {
-            return Some(violation);
-        }
-        if directory == boundary {
-            reached_boundary = true;
-            break;
-        }
-    }
-    (!reached_boundary).then(|| format!("{} is not an absolute path", executable.display()))
-}
 
 fn running_executable_trust_violation() -> Option<String> {
     match std::env::current_exe() {
