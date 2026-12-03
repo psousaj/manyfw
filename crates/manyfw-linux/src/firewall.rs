@@ -11,7 +11,7 @@ use manyfw_core::{PortRange, Protocol};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
-use std::process::{Command, Output};
+use std::process::Output;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FirewallObservationError {
@@ -1109,7 +1109,10 @@ impl ReadOnlyRunner for ProcessRunner {
         program: &'static str,
         args: &[&str],
     ) -> Result<Vec<u8>, FirewallObservationError> {
-        let output = Command::new(program).args(args).output().map_err(|error| {
+        // As root, a helper another user could replace is not run at all.
+        let mut command = crate::trust::trusted_command(program)
+            .map_err(|_| FirewallObservationError::Unavailable { program })?;
+        let output = command.args(args).output().map_err(|error| {
             if error.kind() == std::io::ErrorKind::PermissionDenied {
                 FirewallObservationError::PermissionDenied
             } else {

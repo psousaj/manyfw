@@ -6,10 +6,11 @@ use manyfw_core::transaction::{
     TransactionError, TransactionPlan, TransactionRecord, TransactionStore,
 };
 use manyfw_core::{Action, PortScope, Protocol, Selector};
+use manyfw_linux::{executable_trust_violation, trusted_command};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 mod admission;
@@ -355,7 +356,7 @@ impl NftBackend {
     }
 
     fn ruleset(&self) -> TxResult<serde_json::Value> {
-        let output = Command::new("nft")
+        let output = nft_command()?
             .args(["--json", "list", "ruleset"])
             .output()
             .map_err(|error| backend_error(&format!("cannot inspect nftables: {error}")))?;
@@ -374,7 +375,7 @@ impl NftBackend {
     /// of that exact verified table so destructive commands address it by
     /// identity rather than by a name another manager could reuse.
     fn inspect_owned_table(&self) -> TxResult<Option<OwnedTable>> {
-        let output = Command::new("nft")
+        let output = nft_command()?
             .args(["--json", "list", "table", "inet", TABLE])
             .output()
             .map_err(|error| backend_error(&format!("cannot inspect ManyFW table: {error}")))?;
@@ -417,7 +418,7 @@ impl NftBackend {
     fn verify_owned_rules(&self, plan: &TransactionPlan) -> TxResult<()> {
         self.owned_table()?
             .ok_or_else(|| backend_error("ManyFW table missing after apply"))?;
-        let output = Command::new("nft")
+        let output = nft_command()?
             .args(["--json", "list", "table", "inet", TABLE])
             .output()
             .map_err(|error| backend_error(&format!("cannot verify applied table: {error}")))?;
@@ -2824,7 +2825,7 @@ fn run_nft_json(document: &str) -> TxResult<()> {
     if value["nftables"].as_array().is_none() {
         return Err(backend_error("nftables JSON artifact lacks commands"));
     }
-    let mut child = Command::new("nft")
+    let mut child = nft_command()?
         .args(["--json", "--file", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2857,7 +2858,7 @@ fn check_nft_json(document: &str) -> TxResult<()> {
     if value["nftables"].as_array().is_none() {
         return Err(backend_error("nftables JSON artifact lacks commands"));
     }
-    let mut child = Command::new("nft")
+    let mut child = nft_command()?
         .args(NFT_CHECK_ARGS)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2884,7 +2885,7 @@ fn check_nft_json(document: &str) -> TxResult<()> {
 }
 
 fn nft_runtime_ready() -> Result<(), String> {
-    let output = Command::new("nft")
+    let output = trusted_command("nft")?
         .arg("--version")
         .output()
         .map_err(|_| "nft executable is unavailable".to_string())?;
@@ -2902,7 +2903,7 @@ fn nft_runtime_ready() -> Result<(), String> {
     if let Some(reason) = capability.blocking_diagnostics().into_iter().next() {
         return Err(reason);
     }
-    let ruleset = Command::new("nft")
+    let ruleset = trusted_command("nft")?
         .args(["-j", "list", "ruleset"])
         .output()
         .map_err(|_| "nf_tables kernel capability could not be queried".to_string())?;
@@ -2941,10 +2942,17 @@ fn select_recovery_supervisor(
 }
 
 fn command_succeeds(program: &str, args: &[&str]) -> bool {
-    Command::new(program)
-        .args(args)
-        .status()
-        .is_ok_and(|status| status.success())
+    trusted_command(program).is_ok_and(|mut command| {
+        command
+            .args(args)
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
+
+/// `nft`, resolved and checked like every helper root runs.
+fn nft_command() -> TxResult<std::process::Command> {
+    trusted_command("nft").map_err(|reason| backend_error(&reason))
 }
 
 fn recovery_supervisor_ready() -> bool {
@@ -2998,54 +3006,6 @@ fn kvm_guest_detected() -> bool {
     }
 }
 const ROOT_REQUIRED: &str = "this command requires root and ManyFW never elevates itself: run it as `sudo manyfw <command>`. If sudo cannot find manyfw, install the root-owned system copy with `install.sh --system`";
-
-/// Why root must not run `executable`, if an unprivileged user could replace
-/// it: the file and every directory from its parent up to `boundary` must be
-/// owned by `trusted_uid` and not writable by group or others.
-fn executable_trust_violation(
-    executable: &std::path::Path,
-    boundary: &std::path::Path,
-    trusted_uid: u32,
-) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let inspect = |path: &std::path::Path, directory: bool| -> Option<String> {
-        let metadata = match std::fs::metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) => return Some(format!("cannot inspect {}: {error}", path.display())),
-        };
-        if directory != metadata.is_dir() || (!directory && !metadata.is_file()) {
-            return Some(format!("{} has an unexpected file type", path.display()));
-        }
-        if metadata.uid() != trusted_uid {
-            return Some(format!(
-                "{} is owned by uid {}, not root",
-                path.display(),
-                metadata.uid()
-            ));
-        }
-        if metadata.mode() & 0o022 != 0 {
-            return Some(format!(
-                "{} is writable by its group or by other users",
-                path.display()
-            ));
-        }
-        None
-    };
-    if let Some(violation) = inspect(executable, false) {
-        return Some(violation);
-    }
-    let mut reached_boundary = false;
-    for directory in executable.ancestors().skip(1) {
-        if let Some(violation) = inspect(directory, true) {
-            return Some(violation);
-        }
-        if directory == boundary {
-            reached_boundary = true;
-            break;
-        }
-    }
-    (!reached_boundary).then(|| format!("{} is not an absolute path", executable.display()))
-}
 
 fn running_executable_trust_violation() -> Option<String> {
     match std::env::current_exe() {

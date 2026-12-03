@@ -4,12 +4,14 @@
 mod firewall;
 mod netlink;
 mod procfs;
+mod trust;
 
 pub use firewall::{
     DockerNatEvidence, DockerNatMapping, FirewallObservationError, LegacyFirewallObservation,
     observe_firewall, observe_legacy_firewall, parse_nft_rule_observations,
     verify_docker_nat_mapping,
 };
+pub use trust::{executable_trust_violation, resolve_program, trusted_command};
 
 pub(crate) struct SourceDump<T> {
     pub records: Vec<T>,
