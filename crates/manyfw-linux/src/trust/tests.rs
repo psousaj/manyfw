@@ -11,11 +11,8 @@ fn fixture(name: &str) -> PathBuf {
         "manyfw-helper-trust-{name}-{}-{nonce}",
         std::process::id()
     ));
-    for directory in ["real"] {
-        std::fs::create_dir_all(root.join(directory)).unwrap();
-        std::fs::set_permissions(root.join(directory), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
-    }
+    std::fs::create_dir_all(root.join("real")).unwrap();
+    std::fs::set_permissions(root.join("real"), std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
     root
 }
