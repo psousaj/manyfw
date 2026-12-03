@@ -157,9 +157,9 @@ integration tests demonstrate:
 6. Tests for remote SSH, Docker legacy and native nftables, IPv6 and concurrent rule modifications, plus the generic packet-verdict contract in [issue #24](specs/issue-24-linux-enforcement.md).
 7. Under [ADR-0006](adr/0006-nftables-only-enforcement-backend.md): coexistence evidence for firewalld (nftables backend), UFW over iptables-nft, hosts with active iptables-legacy rules, and refusal of allows conflicting with foreign drops, before any support claim.
 
-The same contract separately retains real Tailscale change/interoperability
-coverage. External tailnet access is not mandatory for generic Linux acceptance;
-missing specialized evidence blocks Tailscale claims, not the generic contract.
+No interface-specific contract is kept: by owner decision (2026-12-03, #42
+closed) Tailscale and every other interface are treated alike, and ManyFW
+makes no Tailscale support claim.
 Historical reports keep their original false gate. The bounded experimental
 deny-authority and exact INPUT selector/composition scope passed fresh
 packet/recovery evidence and a dedicated review, as recorded in ADR-0005. This

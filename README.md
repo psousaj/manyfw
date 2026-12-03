@@ -136,7 +136,9 @@ Current limits:
   reports when the publication itself moves or disappears, and then you
   re-plan;
 - no OUTPUT rules, no FORWARD allows, no NAT;
-- Tailscale interoperability is not validated;
+- no interface gets its own validation: Tailscale, WireGuard, veth or any
+  other interface is treated like the rest, and its manager's rules like any
+  other foreign rules; there is no interface-specific support claim;
 - the conflict check that refuses an allow a foreign rule could defeat has
   known gaps: packet-field rewrites, local-origin paths and NAT statements can
   hide a conflict, and Docker published ports (iptables mode) or a UFW or
