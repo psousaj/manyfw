@@ -137,6 +137,11 @@ Current limits:
   re-plan;
 - no OUTPUT rules, no FORWARD allows, no NAT;
 - Tailscale interoperability is not validated;
+- the conflict check that refuses an allow a foreign rule could defeat has
+  known gaps: packet-field rewrites, local-origin paths and NAT statements can
+  hide a conflict, and Docker published ports (iptables mode) or a UFW or
+  firewalld INPUT chain can refuse an allow that would work
+  ([#55](https://github.com/psousaj/manyfw/issues/55));
 - planner inputs are produced by the integration harness today; there is no
   end-user command yet that builds one from a policy and a snapshot;
 - upgrade only with no pending transaction: Apply refuses a recovery worker
