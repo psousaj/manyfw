@@ -58,6 +58,7 @@ fn input(capability: CapabilityState) -> PlannerInput {
             },
         ],
         rules: Vec::new(),
+        ruleset: None,
         limitations: Vec::new(),
     };
     let capabilities = crate::fixtures::capabilities(capability);
@@ -235,15 +236,33 @@ fn prerouting_drop_conflicts_with_later_input_allow() {
 }
 
 #[test]
-fn postrouting_drop_is_relevant_only_after_forward_allows() {
+fn postrouting_drop_is_relevant_to_forward_and_locally_generated_input_allows() {
     let mut fixture = input(CapabilityState::Supported);
     fixture.policy.zones.get_mut("lan").unwrap().subnets = vec!["192.0.2.0/24".parse().unwrap()];
     let mut foreign = observed_drop_rule(AddressFamily::Ipv4, 100);
     foreign.hook = Hook::Postrouting;
     fixture.backend.observation.rules = vec![foreign.clone()];
 
+    // Issue #55 limit 2: locally generated traffic crosses POSTROUTING before
+    // it is looped back to INPUT, so the drop may defeat the INPUT allow.
     let input_plan = Planner::plan(&fixture);
-    assert_eq!(input_plan.applicability, PlanApplicability::Applicable);
+    assert!(matches!(
+        input_plan.applicability,
+        PlanApplicability::Blocked { .. }
+    ));
+    assert!(input_plan.operations.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::Diagnostic { code, detail }
+            if code == "foreign_drop_possible_conflict" && detail.contains("hook Postrouting")
+    )));
+    // The same drop on another source cannot reach the allowed traffic.
+    let mut disjoint = foreign.clone();
+    disjoint.source_subnets = vec!["198.51.100.0/24".parse().unwrap()];
+    fixture.backend.observation.rules = vec![disjoint];
+    assert_eq!(
+        Planner::plan(&fixture).applicability,
+        PlanApplicability::Applicable
+    );
 
     let mut operations = input_plan.operations;
     let forward_allow = operations
@@ -898,6 +917,7 @@ fn observation_set_conversion_carries_partial_coverage_and_conservative_states()
                 hook: Some(Hook::Input),
             }],
             rules: Vec::new(),
+            ruleset: None,
             limitations: vec![],
         }],
         complete: CapabilityState::Unknown,
@@ -991,6 +1011,7 @@ fn complete_observations_distinguish_supported_and_absent_hooks() {
                 hook: Some(Hook::Input),
             }],
             rules: Vec::new(),
+            ruleset: None,
             limitations: Vec::new(),
         }],
         complete: CapabilityState::Supported,

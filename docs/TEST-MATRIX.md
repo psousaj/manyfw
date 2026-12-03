@@ -496,3 +496,27 @@ supervisor diagnostics if it does.
 Scenario cleanup that removes a ManyFW forward chain between scenarios calls
 `/usr/sbin/nft` directly: the fault-injecting shim refuses every flush, by
 design (run 47146164435 at `7e13c60` failed there with exit 44).
+
+## Issue #55 conflict-analysis scenarios (pending evidence)
+
+`kvm/suites/production-recovery.sh` adds these critical scenarios (required
+by `kvm/evidence/issue24-acceptance.py` as `ISSUE55_RECOVERY`; the recovery
+contract label stays `issue24-linux-packets-v4`, and a report without them
+fails acceptance). They have not run yet: the KVM suites run in GitHub
+Actions. Each allow comes from the SSH peer to the guest's own address; the
+SSH-port allows use a ManyFW default deny, so a new SSH connection after
+Apply proves the allow is effective before it is confirmed.
+
+| Scenario | Proves | Status |
+| --- | --- | --- |
+| `issue55_docker_published_allow_applies` | Docker in iptables mode with a published port (`--publish 18081:8080`, DNAT verified in `iptables-save -t nat`): an INPUT allow on another port (tcp/22) applies, a new SSH connection passes it under default deny, and foreign nftables and Docker iptables state are unchanged | Pending |
+| `issue55_docker_published_port_allow_refused` | An allow for the published port itself is refused before mutation (`translates the allowed traffic to`), owned table unchanged | Pending |
+| `issue55_foreign_drop_refuses_allow` | With a foreign `inet` input chain dropping tcp/65436 the allow for it is refused before mutation (`conflicts with foreign rule table issue55_foreign chain input`), owned table unchanged; after the foreign table is removed the same allow applies | Pending |
+| `issue55_ufw_permitted_allow_applies` | UFW active over iptables-nft (`default deny incoming`, `allow 22/tcp`): an allow UFW also permits applies and a new SSH connection passes it under default deny | Pending |
+| `issue55_ufw_dropped_allow_refused` | On the same UFW host an allow for tcp/65436 is refused before mutation by UFW's INPUT drop policy, owned table unchanged | Pending |
+
+Local, unprivileged coverage of the same shapes is in
+`crates/manyfw-cli/src/nft_apply/conflict_fixtures.rs` (planner and Apply
+validation over the synthesized rulesets in `nft_apply/fixtures/conflicts/`)
+and `crates/manyfw-core/src/backend/paths/tests.rs`.
+

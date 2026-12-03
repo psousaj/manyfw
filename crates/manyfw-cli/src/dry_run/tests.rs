@@ -169,6 +169,7 @@ priority = 100
                 }],
                 resources: Vec::new(),
                 rules: Vec::new(),
+                ruleset: None,
                 limitations: Vec::new(),
             },
             capabilities: manyfw_core::fixtures::capabilities(CapabilityState::Supported),

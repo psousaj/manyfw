@@ -12,6 +12,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+mod paths;
+pub use paths::{
+    AddressType, BaseChainHook, Condition, ConntrackState, ForeignChain, ForeignRule,
+    ForeignRuleset, MANAGED_INPUT_CHAIN_PRIORITY, RewriteField, RuleItem, Statement,
+    TranslationKind, VerdictMapEntry, normalize_protocol,
+};
+
 pub const PLAN_VERSION: u32 = 1;
 pub const MINIMUM_NFT_VERSION: (u32, u32, u32) = (1, 0, 9);
 pub const MINIMUM_KERNEL_VERSION: (u32, u32, u32) = (5, 10, 0);
@@ -244,6 +251,10 @@ pub struct BackendObservation {
     pub resources: Vec<ResourceObservation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<ObservedFirewallRule>,
+    /// Ordered, structured foreign rules for path analysis. When absent
+    /// (older inputs), `rules` is lifted into it with rewrites unobserved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruleset: Option<ForeignRuleset>,
     pub limitations: Vec<String>,
 }
 
@@ -1211,7 +1222,11 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             }
         }
     }
-    let conflict_analysis = analyze_foreign_rules(&operations, &backend.observation.rules);
+    let conflict_analysis = analyze_foreign_state(
+        &operations,
+        &backend.observation.rules,
+        backend.observation.ruleset.as_ref(),
+    );
     for diagnostic in conflict_analysis.blocking {
         operations.push(PlanOperation::Diagnostic {
             code: diagnostic.code,
@@ -1386,7 +1401,43 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     }
 }
 
+/// Conflict analysis over flat rule observations only (lifted into a
+/// structured ruleset whose rewrites are unobserved).
 pub fn analyze_foreign_rules(
+    operations: &[PlanOperation],
+    foreign_rules: &[ObservedFirewallRule],
+) -> ConflictAnalysis {
+    analyze_foreign_state(operations, foreign_rules, None)
+}
+
+/// Blocking findings for planned allows come from the path analysis of
+/// `ruleset` (or of `foreign_rules` lifted when it is absent); informational
+/// notes for planned blocks come from the flat observations.
+pub fn analyze_foreign_state(
+    operations: &[PlanOperation],
+    foreign_rules: &[ObservedFirewallRule],
+    ruleset: Option<&ForeignRuleset>,
+) -> ConflictAnalysis {
+    let lifted;
+    let ruleset = match ruleset {
+        Some(ruleset) => ruleset,
+        None => {
+            lifted = ForeignRuleset::from_flat(foreign_rules);
+            &lifted
+        }
+    };
+    let mut analysis = block_rule_notes(operations, foreign_rules);
+    analysis.blocking = paths::analyze_allows(operations, ruleset);
+    analysis.blocking.sort_by(|left, right| {
+        left.code
+            .cmp(&right.code)
+            .then(left.detail.cmp(&right.detail))
+    });
+    analysis.blocking.dedup();
+    analysis
+}
+
+fn block_rule_notes(
     operations: &[PlanOperation],
     foreign_rules: &[ObservedFirewallRule],
 ) -> ConflictAnalysis {
@@ -1439,46 +1490,23 @@ pub fn analyze_foreign_rules(
                 continue;
             }
             let location = format_foreign_rule(foreign);
-            if *action == Action::Allow {
-                let (code, detail) = if foreign.analyzable
-                    && foreign.verdict != ObservedRuleVerdict::Unknown
-                    && overlap == RuleOverlap::Overlap
-                {
-                    (
-                        "foreign_drop_conflict",
-                        format!(
-                            "allow rule {rule_id} conflicts with {location}; resolve the foreign rule in its owning tool before applying"
-                        ),
-                    )
-                } else {
-                    (
-                        "foreign_drop_possible_conflict",
-                        format!(
-                            "allow rule {rule_id} may conflict with {location}; the foreign rule cannot be fully analyzed, so resolve it in its owning tool before applying"
-                        ),
-                    )
-                };
-                analysis.blocking.push(ConflictDiagnostic {
-                    code: code.into(),
-                    detail,
-                });
-            } else if *action == Action::Deny && foreign.verdict == ObservedRuleVerdict::PolicyDrop
-            {
+            if *action != Action::Deny {
+                continue;
+            }
+            if foreign.verdict == ObservedRuleVerdict::PolicyDrop {
                 analysis.informational.push(format!(
                     "block rule {rule_id} may overlap {location}; the drop policy applies only to packets that reach the end of the base chain"
                 ));
-            } else if *action == Action::Deny
-                && foreign.analyzable
+            } else if foreign.analyzable
                 && foreign.verdict != ObservedRuleVerdict::Unknown
                 && overlap == RuleOverlap::Overlap
             {
                 analysis.informational.push(format!(
                     "redundant block rule {rule_id}: {location} already drops matching traffic"
                 ));
-            } else if *action == Action::Deny
-                && (!foreign.analyzable
-                    || foreign.verdict == ObservedRuleVerdict::Unknown
-                    || overlap == RuleOverlap::Unknown)
+            } else if !foreign.analyzable
+                || foreign.verdict == ObservedRuleVerdict::Unknown
+                || overlap == RuleOverlap::Unknown
             {
                 analysis.informational.push(format!(
                     "block rule {rule_id} may overlap {location}; the foreign rule cannot be fully analyzed, but this uncertainty does not weaken the explicit ManyFW drop"
@@ -1486,12 +1514,6 @@ pub fn analyze_foreign_rules(
             }
         }
     }
-    analysis.blocking.sort_by(|left, right| {
-        left.code
-            .cmp(&right.code)
-            .then(left.detail.cmp(&right.detail))
-    });
-    analysis.blocking.dedup();
     analysis.informational.sort();
     analysis.informational.dedup();
     analysis

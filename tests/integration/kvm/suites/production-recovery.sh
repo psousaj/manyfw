@@ -171,6 +171,10 @@ critical = [
     "forward_check_detects_drift_iptables",
     "ufw_reload_preserves_manyfw", "firewalld_reload_preserves_manyfw",
     "legacy_readable_nonconflicting_apply",
+    # Issue #55 conflict-analysis scenarios.
+    "issue55_docker_published_allow_applies", "issue55_docker_published_port_allow_refused",
+    "issue55_foreign_drop_refuses_allow", "issue55_ufw_permitted_allow_applies",
+    "issue55_ufw_dropped_allow_refused",
 ]
 reported = {scenario: statuses.get(scenario, "NotRun") for scenario in critical}
 completed = len(sys.argv) > 3 and sys.argv[3] == "complete"
@@ -198,6 +202,8 @@ docker_native_forward_policy_v6=""
 guest_clock_skewed=no
 firewall_manager_test_started=no
 legacy_rule_inserted=no
+issue55_container_started=no
+issue55_foreign_table_added=no
 ssh_loss_observed=0
 issue51_diagnostic_name=""
 issue51_capture_log=""
@@ -267,6 +273,14 @@ cleanup() {
             # is intentionally retained for diagnostics until the guest is destroyed.
             vm_ssh sudo bash -c 'set -e; if command -v ufw >/dev/null; then ufw --force disable; fi; if systemctl cat firewalld.service >/dev/null 2>&1; then systemctl disable --now firewalld.service; fi' \
                 >/dev/null 2>&1 || record_cleanup_failure 'disable test-owned UFW/firewalld manager'
+        fi
+        if [[ "$issue55_container_started" == yes ]]; then
+            vm_ssh sudo docker rm --force issue55-published >/dev/null 2>&1 \
+                || record_cleanup_failure 'remove the issue #55 published container'
+        fi
+        if [[ "$issue55_foreign_table_added" == yes ]]; then
+            vm_ssh sudo /usr/sbin/nft delete table inet issue55_foreign >/dev/null 2>&1 \
+                || record_cleanup_failure 'remove the issue #55 foreign drop table'
         fi
         if [[ "$legacy_rule_inserted" == yes ]]; then
             vm_ssh sudo iptables-legacy -w -D INPUT -p tcp --dport 65499 -j DROP >/dev/null 2>&1 \
@@ -1437,6 +1451,144 @@ mark rollback_timeliness Passed
 seam3_forward_check_drift iptables
 mark forward_check_detects_drift Passed
 
+# Issue #55: Apply analyses each planned allow along its packet path through
+# the live foreign rules. The allows below come from SSH's own peer under a
+# ManyFW default deny, so a fresh SSH connection after Apply proves the allow
+# is effective; a refusal must leave the ManyFW table exactly as it was.
+issue55_guest_address=$(vm_ssh bash -c 'printf "%s\n" "$SSH_CONNECTION"' | awk 'NR == 1 {print $3}')
+python3 - "$issue55_guest_address" <<'PY'
+import ipaddress, sys
+address = ipaddress.ip_address(sys.argv[1])
+if address.version != 4 or address.is_unspecified or address.is_loopback:
+    raise SystemExit("issue #55 scenarios require the guest's own IPv4 SSH address")
+PY
+# The default action is deny only for SSH's own port, whose allow keeps the
+# harness connected; every other bundle keeps the default allow.
+issue55_bundle() {
+    local name=$1 port=$2 address=$3 interface=$4 default=allow
+    [[ "$port" == 22 ]] && default=deny
+    MANYFW_TEST_NFT_VERSION="$runtime_nft_version" \
+        MANYFW_TEST_KERNEL_VERSION="$runtime_kernel_version" \
+        TMPDIR="$VM_ROOT/tmp" cargo run --locked --quiet -p manyfw-test-harness \
+        --bin input-apply-bundle -- issue55-allow "$ssh_source/32" "$port" "$address" "$interface" "$default" \
+        >"$evidence/$name-bundle.json"
+    python3 - "$evidence/$name-bundle.json" "$evidence/$name-input.json" <<'PY'
+import json, sys
+bundle = json.load(open(sys.argv[1], encoding="utf-8"))
+with open(sys.argv[2], "w", encoding="utf-8") as target:
+    json.dump(bundle["input"], target, indent=2)
+    target.write("\n")
+PY
+    vm_scp_to "$evidence/$name-input.json" "/tmp/issue55-$name-input.json"
+    vm_ssh sudo manyfw plan --diagnostic-input "/tmp/issue55-$name-input.json" \
+        >"$evidence/$name-plan.json"
+    python3 - "$evidence/$name-bundle.json" "$evidence/$name-plan.json" <<'PY'
+import json, sys
+bundle = json.load(open(sys.argv[1], encoding="utf-8"))
+plan = json.load(open(sys.argv[2], encoding="utf-8"))["plan"]
+if plan.get("applicability") != "Applicable":
+    raise SystemExit(f"issue #55 plan is not applicable: {plan.get('applicability')}")
+rules = [op["EnsureRule"] for op in plan["operations"] if "EnsureRule" in op]
+if len(rules) != 1 or rules[0].get("action") != "Allow":
+    raise SystemExit("issue #55 plan must contain exactly one allow")
+bundle["plan"] = plan
+with open(sys.argv[1], "w", encoding="utf-8") as target:
+    json.dump(bundle, target, indent=2)
+    target.write("\n")
+PY
+    vm_scp_to "$evidence/$name-bundle.json" "/tmp/issue55-$name-bundle.json"
+}
+# Apply, then prove a new SSH connection reaches the guest before confirming.
+# Under a default deny that proves the allow is effective. Without the
+# confirmation the deadline restores the table.
+issue55_apply_and_probe() {
+    local name=$1 output transaction_id token
+    output=$(apply_plan "/tmp/issue55-$name-bundle.json" 60 2>"$evidence/$name-apply-error.txt") \
+        || die "Apply refused the issue #55 allow $name (see $name-apply-error.txt)"
+    save_apply "$name-apply" "$output"
+    transaction_id=$(APPLY_OUTPUT="$output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["transaction_id"])')
+    token=$(APPLY_OUTPUT="$output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["confirmation_token"])')
+    vm_ssh_probe 20 2>"$evidence/$name-ssh-probe.txt" \
+        || die "a new SSH connection did not pass the applied issue #55 allow $name"
+    confirm_apply "$transaction_id" "$token" >"$evidence/$name-confirm.json"
+    wait_state confirmed 10 "$transaction_id" >/dev/null
+}
+issue55_expect_refusal() {
+    local name=$1 expected=$2 status=0
+    seam3_owned_table_snapshot "$evidence/$name-owned-before.json"
+    apply_plan "/tmp/issue55-$name-bundle.json" 60 >"$evidence/$name-refusal.txt" 2>&1 \
+        || status=$?
+    [[ "$status" -ne 0 ]] || die "Apply accepted the issue #55 allow $name that must be refused"
+    grep -F -- "$expected" "$evidence/$name-refusal.txt" >/dev/null \
+        || die "issue #55 refusal of $name does not name: $expected"
+    seam3_owned_table_snapshot "$evidence/$name-owned-after.json"
+    assert_same_json_ignoring_counters "$evidence/$name-owned-before.json" \
+        "$evidence/$name-owned-after.json" \
+        || die "the refused issue #55 allow $name changed the ManyFW table"
+}
+issue55_docker_scenarios() {
+    current_stage=issue55_docker_published_allow_applies
+    vm_ssh sudo docker info --format '{{.FirewallBackend.Driver}}' \
+        >"$evidence/issue55-docker-firewall-backend.txt"
+    grep -qx iptables "$evidence/issue55-docker-firewall-backend.txt" \
+        || die 'issue #55 Docker scenarios require Docker in iptables mode'
+    issue55_container_started=yes
+    vm_ssh sudo docker run --detach --restart=no --name issue55-published \
+        --publish 18081:8080 python:3.12-alpine python3 -m http.server 8080 \
+        >"$evidence/issue55-container-id.txt"
+    vm_ssh sudo iptables-save -t nat >"$evidence/issue55-docker-nat.rules"
+    grep -E -- '--dport 18081 -j DNAT --to-destination [0-9.]+:8080' \
+        "$evidence/issue55-docker-nat.rules" >/dev/null \
+        || die 'Docker did not publish the issue #55 port through a DNAT rule'
+    vm_ssh sudo iptables-save -t raw >"$evidence/issue55-docker-raw.rules"
+    vm_ssh sudo nft --json list ruleset >"$evidence/issue55-docker-ruleset-before.json"
+    vm_ssh sudo iptables-save >"$evidence/issue55-docker-before-v4.rules"
+
+    # (a) An allow on another port applies and is effective.
+    issue55_bundle issue55-docker-ssh 22 "$issue55_guest_address" -
+    issue55_apply_and_probe issue55-docker-ssh
+    vm_ssh sudo nft --json list ruleset >"$evidence/issue55-docker-ruleset-after.json"
+    assert_foreign_rules_preserved "$evidence/issue55-docker-ruleset-before.json" \
+        "$evidence/issue55-docker-ruleset-after.json" \
+        || die 'the issue #55 allow changed foreign nftables state'
+    vm_ssh sudo iptables-save >"$evidence/issue55-docker-after-v4.rules"
+    compare_iptables_policy "$evidence/issue55-docker-before-v4.rules" \
+        "$evidence/issue55-docker-after-v4.rules" \
+        || die 'the issue #55 allow changed Docker iptables state'
+    manager_coexistence issue55-docker-baseline
+    mark issue55_docker_published_allow_applies Passed
+
+    # The published port itself is translated to the container, away from
+    # this host's INPUT: an allow for it is refused before mutation.
+    current_stage=issue55_docker_published_port_allow_refused
+    issue55_bundle issue55-docker-published 18081 "$issue55_guest_address" -
+    issue55_expect_refusal issue55-docker-published 'translates the allowed traffic to'
+    mark issue55_docker_published_port_allow_refused Passed
+
+    # (b) The same kind of allow is refused when a foreign rule really drops
+    # it, and applies once that rule is gone (default allow: the control
+    # shows the refusal came from that rule).
+    current_stage=issue55_foreign_drop_refuses_allow
+    issue55_bundle issue55-foreign-drop 65436 "$issue55_guest_address" -
+    issue55_foreign_table_added=yes
+    vm_ssh sudo /usr/sbin/nft -f - <<'NFT'
+add table inet issue55_foreign
+add chain inet issue55_foreign input { type filter hook input priority 0; policy accept; }
+add rule inet issue55_foreign input tcp dport 65436 drop
+NFT
+    issue55_expect_refusal issue55-foreign-drop \
+        'conflicts with foreign rule table issue55_foreign chain input hook Input priority 0'
+    vm_ssh sudo /usr/sbin/nft delete table inet issue55_foreign
+    issue55_foreign_table_added=no
+    issue55_apply_and_probe issue55-foreign-drop
+    manager_coexistence issue55-foreign-baseline
+    mark issue55_foreign_drop_refuses_allow Passed
+
+    vm_ssh sudo docker rm --force issue55-published >/dev/null
+    issue55_container_started=no
+}
+issue55_docker_scenarios
+
 # External manager mutation during the confirmation window must be preserved,
 # and must not stop the rollback: ManyFW restores only its own table. Only a
 # change to the ManyFW table itself refuses; after it is undone, the operator
@@ -1669,6 +1821,18 @@ firewall_manager_test_started=yes
 vm_ssh sudo DEBIAN_FRONTEND=noninteractive apt-get install --no-upgrade -y ufw firewalld
 vm_ssh sudo ufw allow 22/tcp
 vm_ssh sudo ufw --force enable
+# (c) Issue #55: UFW over iptables-nft owns INPUT with a drop policy. An allow
+# UFW also permits (tcp/22) applies and is effective; one UFW drops is refused.
+current_stage=issue55_ufw_permitted_allow_applies
+vm_ssh sudo iptables-save >"$evidence/issue55-ufw-v4.rules"
+issue55_bundle issue55-ufw-ssh 22 "$issue55_guest_address" -
+issue55_apply_and_probe issue55-ufw-ssh
+mark issue55_ufw_permitted_allow_applies Passed
+current_stage=issue55_ufw_dropped_allow_refused
+issue55_bundle issue55-ufw-dropped 65436 "$issue55_guest_address" -
+issue55_expect_refusal issue55-ufw-dropped \
+    'conflicts with foreign drop policy table filter chain INPUT hook Input priority 0'
+mark issue55_ufw_dropped_allow_refused Passed
 manager_coexistence ufw
 reload_listener_start || die 'reload test listener did not become ready'
 manager_reload_preserves ufw ufw reload

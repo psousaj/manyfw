@@ -126,6 +126,7 @@ fn planner_input() -> PlannerInput {
             hook: Some(Hook::Input),
         }],
         rules: Vec::new(),
+        ruleset: None,
         limitations: Vec::new(),
     };
     let capabilities = BackendCapabilities {

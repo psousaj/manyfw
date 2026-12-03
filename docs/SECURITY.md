@@ -13,33 +13,47 @@ development-host firewall mutation remain unauthorized.
 Backend observation is separate from `discover`. Linux firewall listings use
 fixed read-only argument vectors (`nft -j list ruleset`, `iptables-save -c`,
 `ip6tables-save -c`, and, only when kernel legacy table names are present,
-`iptables-legacy-save -c` / `ip6tables-legacy-save -c`); `/proc/net` legacy
+`iptables-legacy-save -c` / `ip6tables-legacy-save -c`, plus `iptables
+--version` / `ip6tables --version` to tell the nf_tables frontend apart);
+`/proc/net` legacy
 table-name reads are also read-only. No shell is invoked. Missing tools,
 permission failures, partial families, and unrecognized active state remain
 unknown and block applicability.
 Readable iptables-legacy rules are merged into foreign-rule conflict analysis;
 the adapter never writes through either iptables frontend.
 Chain names and comments alone do not establish ownership or Docker mode.
-Conflict analysis retains malformed nft rule records and rules from unsupported
-address families as unknown candidates, and uses the first terminal verdict in
-each rule. It considers prerouting drops before INPUT/FORWARD and postrouting
-drops after FORWARD; a known postrouting rule does not falsely block an INPUT
-allow. An nftables rule in a regular chain is analysed on the hooks of the
-input, forward, or prerouting base chains that provably reach it through
-`jump`/`goto`, and is never treated as fully analysable; if any way into the
-chain is unknown or passes through output or postrouting, or the listing is
-malformed or inconsistent, its hook is unknown and it stays relevant to every
-path. A transfer is a possible drop, except a rule of plain counters and the
-verified `addrtype` match ending in a `jump` (never a `goto`) to a chain that
-holds no rule in the observed listing, which changes neither the packet, nor
-its verdict, nor where evaluation continues. A destination
-address, destination port, or ingress interface never rules out a foreign rule
-that may run in prerouting, and an xtables extension is an unknown verdict at
-its position. This analysis judges a packet within one traversal of the hooks,
-and three limits remain: rules are compared against the field values they
-match even when another foreign rule rewrites that field; `dnat`, `snat`, and
-`masquerade` statements are skipped, not analysed; and output or postrouting base-chain rules are not
-considered for an INPUT allow although locally generated traffic crosses them.
+Conflict analysis follows each planned allow through every foreign base
+chain on its packet path (PREROUTING and INPUT for traffic from other hosts;
+OUTPUT, POSTROUTING, PREROUTING, and INPUT for locally generated traffic) in
+rule order, through `jump`, `goto`, `return`, and verdict maps, carrying the
+allowed traffic and splitting it exactly on the modelled matches. A drop
+some of the traffic reaches refuses the plan; anything the model cannot
+decide is followed both ways and makes the finding a possible conflict,
+never safety. A statement that can change the packet (NAT, field or mark
+rewrites) and that the allowed traffic reaches before ManyFW's chain refuses
+the plan, except a source translation for an allow that does not restrict
+the source; a rewrite that could turn other traffic into the allowed traffic
+refuses the plan when a drop may reach that traffic first; no rule is ever
+compared against a field's value from before a rewrite. Unknown statements,
+unverified xtables extensions, dynamic verdict maps, and a malformed or
+inconsistent listing refuse every allow they may affect. In iptables-nft
+tables, xtables parameters come from the `iptables-save -c` dump only when
+the whole table correlates with the nft listing. Readable iptables-legacy
+user chains are followed the same way. The model and its soundness
+arguments are in the [nftables-by-default spec](specs/nftables-by-default.md#conflict-analysis-path-model-and-decisions-issue-55).
+What remains: a packet is judged within one traversal of the hooks and the
+destination route type comes from the local routing table, so re-injection
+(veth pairs between VRFs), VRF devices, and local delivery through routes
+outside the local table are outside the model; undecided matches (`ct
+status`, `fib` reverse-path checks, marks, set lookups, output interfaces)
+and unverified extensions (`rt`, `recent`, `hashlimit`) leave a drop behind
+them a possible conflict, which refuses every IPv6 allow on a default UFW or
+firewalld host; without a correlating iptables-nft dump xtables rules are
+unknown; an allow that names no destination address may conflict with any
+foreign drop on a specific destination; and planner inputs that carry only
+flat rule observations are analysed without rewrites, so destinations,
+ports, and interfaces outside INPUT never rule a rule out there. Apply always
+analyses the structured live state.
 A FORWARD allow is rejected by pre-mutation validation even when
 presented in a stale or crafted plan.
 

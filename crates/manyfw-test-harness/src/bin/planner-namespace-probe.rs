@@ -142,6 +142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         ],
         rules: Vec::new(),
+        ruleset: None,
         limitations: Vec::new(),
     };
     let capabilities = manyfw_core::fixtures::capabilities(state);

@@ -7,8 +7,9 @@ mod procfs;
 mod trust;
 
 pub use firewall::{
-    DockerNatEvidence, DockerNatMapping, FirewallObservationError, LegacyFirewallObservation,
-    conflicting_port_translations, observe_firewall, observe_legacy_firewall,
+    DockerNatEvidence, DockerNatMapping, FirewallObservationError, IptablesNftDumps,
+    LegacyFirewallObservation, conflicting_port_translations, legacy_observation_from_dump,
+    nft_foreign_ruleset, observe_firewall, observe_iptables_nft_dumps, observe_legacy_firewall,
     parse_nft_rule_observations, verify_docker_nat_mapping,
 };
 pub use trust::executable_trust_violation;

@@ -649,7 +649,12 @@ impl NftBackend {
         refuse_forward_bypass_chains(plan, &ruleset)?;
         let legacy = manyfw_linux::observe_legacy_firewall();
         refuse_legacy_forward_diversion(plan, &legacy)?;
-        validate_foreign_rules(&ruleset, &planned_operations, &legacy)
+        validate_foreign_rules_with(
+            &ruleset,
+            &planned_operations,
+            &legacy,
+            &manyfw_linux::observe_iptables_nft_dumps(),
+        )
     }
 
     /// Structural and ownership checks only. Recovery paths use this: a
@@ -876,10 +881,28 @@ impl NftBackend {
     }
 }
 
+#[cfg(test)]
 fn validate_foreign_rules(
     ruleset: &serde_json::Value,
     planned_operations: &[PlanOperation],
     legacy: &manyfw_linux::LegacyFirewallObservation,
+) -> TxResult<()> {
+    validate_foreign_rules_with(
+        ruleset,
+        planned_operations,
+        legacy,
+        &manyfw_linux::IptablesNftDumps::default(),
+    )
+}
+
+/// Path analysis of every planned allow against the live foreign state: the
+/// nft listing (xtables parameters from the iptables-nft dumps when they
+/// correlate) and the readable iptables-legacy chains.
+fn validate_foreign_rules_with(
+    ruleset: &serde_json::Value,
+    planned_operations: &[PlanOperation],
+    legacy: &manyfw_linux::LegacyFirewallObservation,
+    dumps: &manyfw_linux::IptablesNftDumps,
 ) -> TxResult<()> {
     if !legacy.limitations.is_empty() {
         return Err(backend_error(&format!(
@@ -890,10 +913,23 @@ fn validate_foreign_rules(
     let serialized = serde_json::to_vec(ruleset).map_err(|error| {
         backend_error(&format!("cannot encode observed nftables state: {error}"))
     })?;
-    let mut foreign_rules = manyfw_linux::parse_nft_rule_observations(&serialized)
+    let mut flat_rules = manyfw_linux::parse_nft_rule_observations(&serialized)
         .ok_or_else(|| backend_error("cannot analyze current nftables rule state"))?;
-    foreign_rules.extend(legacy.rules.iter().cloned());
-    let conflicts = manyfw_core::backend::analyze_foreign_rules(planned_operations, &foreign_rules);
+    flat_rules.extend(legacy.rules.iter().cloned());
+    let mut structured = manyfw_linux::nft_foreign_ruleset(ruleset, dumps);
+    if legacy.chains.is_empty() {
+        // An observation that carries legacy rules only in flat form.
+        structured
+            .chains
+            .extend(manyfw_core::backend::ForeignRuleset::from_flat(&legacy.rules).chains);
+    } else {
+        structured.chains.extend(legacy.chains.iter().cloned());
+    }
+    let conflicts = manyfw_core::backend::analyze_foreign_state(
+        planned_operations,
+        &flat_rules,
+        Some(&structured),
+    );
     if let Some(conflict) = conflicts.blocking.first() {
         return Err(backend_error(&conflict.detail));
     }
@@ -3757,5 +3793,7 @@ fn reject_forward_allow(operation: &PlanOperation) -> TxResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod conflict_fixtures;
 #[cfg(test)]
 mod tests;

@@ -26,9 +26,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         65434
     };
     let (docker, mut host) = complete_empty_sources();
+    // Issue #55: `issue55-allow <source-cidr> <port> <host-address|-> <interface|-> <allow|deny>`
+    // plans one TCP allow under the given default action, to be applied next
+    // to a real foreign firewall manager (Docker, UFW) whose rules Apply
+    // analyses live.
+    let issue55 = if mode == "issue55-allow" {
+        let port: u16 = arguments.next().ok_or("missing port")?.parse()?;
+        let address = arguments.next().ok_or("missing host address (or -)")?;
+        let interface = arguments.next().ok_or("missing interface (or -)")?;
+        let default = match arguments.next().as_deref() {
+            Some("allow") => Action::Allow,
+            Some("deny") => Action::Deny,
+            _ => return Err("missing default action (allow or deny)".into()),
+        };
+        let address: Option<std::net::IpAddr> = if address == "-" {
+            None
+        } else {
+            Some(address.parse()?)
+        };
+        Some((port, address, interface, default))
+    } else {
+        None
+    };
     let host_binding: Option<std::net::IpAddr> = match mode.as_str() {
         "host-binding-v4" => Some("192.0.2.1".parse()?),
         "host-binding-v6" => Some("fd24:0::1".parse()?),
+        "issue55-allow" => issue55.as_ref().and_then(|(_, address, _, _)| *address),
         _ => None,
     };
     // Synthetic bundles declare the guest's nft runtime when the harness
@@ -128,6 +151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 ],
                 rules: Vec::new(),
+                ruleset: None,
                 limitations: Vec::new(),
             },
             family_limitations: Default::default(),
@@ -196,7 +220,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rule.action = action_value(&action)?;
         input.policy.default_action = action_value(&default)?;
     }
-    if let Some(address) = host_binding {
+    if let Some((port, address, interface, default)) = issue55 {
+        let zone = input.policy.zones.get_mut("loopback").unwrap();
+        zone.subnets = vec![ssh_source.parse()?];
+        zone.interfaces = if interface == "-" {
+            Vec::new()
+        } else {
+            vec![InterfaceSelector::Exact(interface)]
+        };
+        let rule = &mut input.policy.rules[0];
+        rule.id = "issue55-allow".into();
+        rule.action = Action::Allow;
+        rule.ports = PortScope::Specific(vec![PortRange {
+            start: port,
+            end: port,
+        }]);
+        if let Some(address) = address {
+            rule.destination = Selector::Host(format!("local-address:{address}"));
+        }
+        input.policy.default_action = default;
+    } else if let Some(address) = host_binding {
         input.policy.rules[0].destination = Selector::Host(format!("local-address:{address}"));
         input.policy.rules[0].source = Selector::Cidr(
             if address.is_ipv4() {
