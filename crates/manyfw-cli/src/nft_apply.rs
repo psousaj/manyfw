@@ -3047,7 +3047,7 @@ fn check_nft_json(document: &str) -> TxResult<()> {
     Ok(())
 }
 
-fn nft_runtime_ready() -> Result<(), String> {
+pub(crate) fn nft_runtime_ready() -> Result<(), String> {
     let output = Command::new("nft")
         .arg("--version")
         .output()

@@ -280,6 +280,10 @@ vm_ssh sudo install -m 0755 /tmp/manyfw-nft-test-shim /usr/local/sbin/nft
 vm_ssh sudo install -m 0755 /tmp/issue24-redacted-apply.py /usr/local/sbin/issue24-redacted-apply
 vm_ssh sudo install -m 0755 /tmp/issue24-wait-transaction.py /usr/local/sbin/issue24-wait-transaction
 vm_ssh sudo install -m 0755 /tmp/manyfw-recovery /etc/init.d/manyfw-recovery
+# TEST-ONLY hook: the packaged service restricts the supervisor's PATH to
+# distribution directories; widen it to /usr/local/sbin so its nft batches go
+# through the harness shim that injects faults and records every batch.
+vm_ssh sudo sh -c 'printf "%s\n" "supervise_daemon_args=\"--env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin\"" >/etc/conf.d/manyfw-recovery'
 vm_ssh sudo sh -c 'mkdir -p /run/manyfw-issue24 /var/log/manyfw-issue24; : > /run/manyfw-issue24/batches.log; : > /run/manyfw-issue24/manyfw-batches.log'
 
 # Fail closed when the OpenRC supervisor is disabled or inactive.

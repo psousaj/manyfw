@@ -364,6 +364,7 @@ vm_scp_to "$KVM_DIR/guest/docker-forward-packet.py" /tmp/issue51-forward-packet.
 vm_scp_to "$KVM_DIR/guest/docker-forward-probe.py" /tmp/issue51-forward-probe.py
 vm_scp_to "$KVM_DIR/lib/rollback-timeliness.py" /tmp/issue24-rollback-timeliness.py
 vm_scp_to "$REPO_ROOT/packaging/systemd/manyfw-recovery.service" /tmp/manyfw-recovery.service
+vm_scp_to "$KVM_DIR/lib/recovery-test-nft-path.conf" /tmp/manyfw-recovery-test-nft-path.conf
 vm_scp_to "$KVM_DIR/lib/nft-test-shim.sh" /tmp/issue24-nft-test-shim
 vm_scp_to "$KVM_DIR/lib/wait-transaction.py" /tmp/issue24-wait-transaction.py
 vm_scp_to "$KVM_DIR/lib/redacted-apply.py" /tmp/issue24-redacted-apply.py
@@ -376,6 +377,10 @@ installed_binary_sha256=$(vm_ssh sudo sha256sum /usr/bin/manyfw | awk '{print $1
 [[ "$installed_binary_sha256" == "$binary_sha256" ]] || die 'guest binary hash mismatch'
 printf '%s  /usr/bin/manyfw\n' "$installed_binary_sha256" >"$evidence/installed-binary.sha256"
 vm_ssh sudo install -m 0644 /tmp/manyfw-recovery.service /etc/systemd/system/manyfw-recovery.service
+# Test hook: route the supervisor's nft through the harness shim (see the file).
+vm_ssh sudo install -d -m 0755 /etc/systemd/system/manyfw-recovery.service.d
+vm_ssh sudo install -m 0644 /tmp/manyfw-recovery-test-nft-path.conf \
+    /etc/systemd/system/manyfw-recovery.service.d/test-nft-path.conf
 vm_ssh sudo install -m 0755 /tmp/issue24-nft-test-shim /usr/local/sbin/nft
 vm_ssh sudo install -m 0755 /tmp/issue24-wait-transaction.py /usr/local/sbin/issue24-wait-transaction
 vm_ssh sudo install -m 0755 /tmp/issue24-redacted-apply.py /usr/local/sbin/issue24-redacted-apply

@@ -1054,6 +1054,15 @@ fn run_recovery_worker(
             let deadline_wall = request["deadline_wall"].as_u64().unwrap_or_default();
             let ack_path = arm_dir.join(format!("{id}.armed"));
             if !ack_path.exists() {
+                // Acknowledge only a transaction this worker could roll back
+                // now, with its own environment's nft. Without the
+                // acknowledgement Apply refuses before changing anything.
+                if let Err(reason) = nft_apply::nft_runtime_ready() {
+                    eprintln!(
+                        "CRITICAL: not acknowledging transaction {id}: the recovery worker cannot run nft: {reason}"
+                    );
+                    continue;
+                }
                 let ack = serde_json::json!({
                     "transaction_id": id,
                     "ownership_domain": record.plan.ownership_domain,

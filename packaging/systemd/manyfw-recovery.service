@@ -6,6 +6,9 @@ ConditionPathExists=/etc/manyfw-disposable-vm
 [Service]
 Type=simple
 ExecStart=/usr/bin/manyfw recover --watch
+# Helpers (nft, systemctl) come only from distribution-managed directories;
+# an administrator's /usr/local copy never runs as the recovery supervisor.
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
 Restart=always
 RestartSec=1
 User=root
