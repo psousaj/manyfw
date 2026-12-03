@@ -38,7 +38,7 @@ as any user and privileged ones as 'sudo manyfw <command>'. Download and
 verification run as the invoking user; sudo is used only to copy the verified
 binary and to check which manyfw root resolves.
 
-  VERSION       Release to install, for example 0.3.0 (default: latest)
+  VERSION       Release to install, for example 0.4.0 (default: latest)
   --user        Install for the current user in ~/.local/bin without sudo.
                 Enough for the read-only commands; sudo will not find this
                 copy and the privileged experimental commands refuse it.

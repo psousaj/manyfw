@@ -1,14 +1,13 @@
 # Security model
 
-**The released v0.3.0 has no privileged enforcement.** This checkout adds only
-the opt-in experimental adapter documented in ADR-0005, restricted to
-disposable isolated QEMU/KVM guests; production deployment remains unauthorized.
+**v0.4.0 adds only the opt-in experimental adapter documented in ADR-0005,**
+restricted to disposable isolated QEMU/KVM guests; v0.3.0 and earlier have no
+privileged enforcement, and production deployment remains unauthorized.
 The ordinary CLI validates local policy and analyzes supplied observation
 snapshots. `discover` performs read-only Docker Engine and host-network
 collection; it does not inspect or modify firewall state.
 
-The v0.4.0 candidate is under review and is not published. A future release
-must not be interpreted as operational authorization; production and
+Publishing v0.4.0 is not operational authorization; production and
 development-host firewall mutation remain unauthorized.
 
 Backend observation is separate from `discover`. Linux firewall listings use

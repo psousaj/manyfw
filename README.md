@@ -6,12 +6,13 @@ ManyFW gives you one declarative policy, tells you what your host actually
 exposes and why (`audit`, `explain`), and is designed to coexist with Docker,
 UFW and firewalld instead of overwriting their rules.
 
-> **Status.** The latest published release,
-> [v0.3.0](https://github.com/psousaj/manyfw/releases/tag/v0.3.0), is
-> **read-only**: it never changes firewall rules. The unreleased v0.4.0 adds an
+> **Status.** The latest release,
+> [v0.4.0](https://github.com/psousaj/manyfw/releases/tag/v0.4.0), adds an
 > opt-in **experimental** Apply that only runs inside marked disposable
-> QEMU/KVM guests. Nothing here protects a host yet, and production use is
-> unauthorized. See [Experimental Apply](#experimental-apply-unreleased-v040).
+> QEMU/KVM guests; everywhere else it refuses, and the rest of ManyFW is
+> read-only (v0.3.0 and earlier never change firewall rules). Nothing here
+> protects a host yet, and production use is unauthorized. See
+> [Experimental Apply](#experimental-apply-v040).
 
 ## A policy
 
@@ -57,7 +58,7 @@ resolves (it warns if an older copy shadows the new one). It only replaces a
 previous ManyFW binary. Review the script before piping it to a shell.
 
 ```sh
-bash scripts/install.sh 0.3.0                  # a specific release
+bash scripts/install.sh 0.4.0                  # a specific release
 bash scripts/install.sh --uninstall            # remove only the binary
 bash scripts/install.sh --user                 # ~/.local/bin, no sudo
 bash scripts/install.sh --dir "$HOME/bin"      # another directory, no sudo
@@ -91,9 +92,9 @@ These reports describe **observed** state with explicit unknowns. They are
 not proof of external reachability, which also depends on IPv6, forwarding
 paths, upstream security groups and other firewall managers.
 
-## Experimental Apply (unreleased v0.4.0)
+## Experimental Apply (v0.4.0)
 
-Available only when building from source. It is opt-in (`--experimental`) and
+Included in the v0.4.0 release binaries. It is opt-in (`--experimental`) and
 refuses to run unless all of these hold:
 
 - root, inside a **marked disposable QEMU/KVM guest**. ManyFW never elevates
@@ -137,7 +138,10 @@ Current limits:
 - no OUTPUT rules, no FORWARD allows, no NAT;
 - Tailscale interoperability is not validated;
 - planner inputs are produced by the integration harness today; there is no
-  end-user command yet that builds one from a policy and a snapshot.
+  end-user command yet that builds one from a policy and a snapshot;
+- upgrade only with no pending transaction: Apply refuses a recovery worker
+  of another build, and a pending transaction from another build is not
+  rolled back automatically (`manyfw recover --rollback <id>` still works).
 
 The reasoning and evidence are in
 [ADR-0005](docs/adr/0005-scoped-experimental-nftables-apply.md),

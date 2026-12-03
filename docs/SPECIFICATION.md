@@ -5,9 +5,8 @@ opted-in experimental Apply below changes only verified ManyFW-owned nftables
 state in disposable KVM guests; it does not modify foreign managers' objects
 or prove internet reachability.
 
-The latest published version is v0.3.0 and is read-only. This branch prepares
-the v0.4.0 experimental candidate for review; it is not published. Its release
-requires a separate explicit workflow dispatch after merge and review. Version
+The latest published version is v0.4.0, whose Apply is experimental and limited
+to marked disposable KVM guests; v0.3.0 and earlier are read-only. Version
 distribution does not authorize applying firewall policy on production or
 development hosts.
 
@@ -20,11 +19,12 @@ inability to override external drop. The bounded experimental INPUT subset was
 validated with candidate-bound packet/recovery evidence and reviewed as
 recorded in ADR-0005; this does not authorize production or claim universal
 Linux path coverage.
-OUTPUT remains unsupported. FORWARD is not yet an accepted execution scope.
-The proposed #51 amendment and its candidate implementation cover only explicit
-deny rules for published Docker services: an owned accept-policy chain accepts
-established/related traffic first, then drops matching published flows using
-post-DNAT targets and conntrack original publication mappings. FORWARD allows,
+OUTPUT remains unsupported. FORWARD is an accepted experimental execution
+scope only for explicit deny rules for published Docker services (#51
+amendment, accepted 2026-12-03): an owned accept-policy chain accepts
+established/related traffic first, then drops matching published flows by
+their conntrack original publication (`ct status dnat`, original host address
+when named, host port, protocol). FORWARD allows,
 FORWARD default actions, and OUTPUT rules remain refused. The earlier
 `experimental-forward` build feature is gone: the default build applies these
 drops under the same guest, root, supervisor, and confirmation gates as INPUT
