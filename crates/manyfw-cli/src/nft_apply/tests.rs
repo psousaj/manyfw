@@ -995,6 +995,65 @@ fn forward_apply_refuses_live_netdev_and_unknown_hook_base_chains() {
     refuse_forward_bypass_chains(&plan, &compatible).unwrap();
 }
 
+#[test]
+fn forward_apply_refuses_foreign_rules_that_divert_traffic_past_the_drop() {
+    let plan = forward_target_plan();
+    let input_only = interrupted_fixture().0;
+    let ruleset = |table: &str, family: &str, expressions: serde_json::Value| {
+        serde_json::json!({"nftables":[
+            {"chain":{"family":family,"table":table,"name":"pre","handle":1,"type":"filter","hook":"prerouting","prio":-150,"policy":"accept"}},
+            {"rule":{"family":family,"table":table,"chain":"pre","handle":2,"expr":expressions}}
+        ]})
+    };
+    for (expressions, named) in [
+        (serde_json::json!([{"tproxy":{"port":8080}}]), "tproxy"),
+        (
+            serde_json::json!([
+                {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":18080}},
+                {"queue":{"num":1,"flags":"bypass"}}
+            ]),
+            "queue",
+        ),
+        (
+            serde_json::json!([{"xt":{"type":"target","name":"TPROXY"}}]),
+            "TPROXY",
+        ),
+        (
+            serde_json::json!([{"xt":{"type":"target","name":"NFQUEUE"}}]),
+            "NFQUEUE",
+        ),
+        // Nested in a verdict map entry.
+        (
+            serde_json::json!([{"vmap":{"key":{"meta":{"key":"mark"}},"data":{"set":[[1,{"queue":{"num":2}}]]}}}]),
+            "queue",
+        ),
+    ] {
+        let foreign = ruleset("mangle", "ip", expressions.clone());
+        let error = refuse_forward_bypass_chains(&plan, &foreign).unwrap_err();
+        let message = backend_message(&error);
+        assert!(message.contains(named), "{message}");
+        assert!(message.contains("table mangle chain pre"), "{message}");
+        assert!(message.contains("FORWARD Apply refused"), "{message}");
+        // INPUT-only plans are not affected.
+        refuse_forward_bypass_chains(&input_only, &foreign).unwrap();
+    }
+    // Ordinary foreign rules, and ManyFW's own table, do not refuse.
+    refuse_forward_bypass_chains(
+        &plan,
+        &ruleset(
+            "mangle",
+            "ip",
+            serde_json::json!([{"xt":{"type":"match","name":"addrtype"}},{"counter":{"packets":0,"bytes":0}},{"accept":null}]),
+        ),
+    )
+    .unwrap();
+    refuse_forward_bypass_chains(
+        &plan,
+        &ruleset(TABLE, "inet", serde_json::json!([{"queue":{"num":1}}])),
+    )
+    .unwrap();
+}
+
 fn managed_default_deny_plan() -> TransactionPlan {
     let (mut plan, _, _) = interrupted_fixture();
     let default = plan

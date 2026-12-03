@@ -393,7 +393,9 @@ there is no repository-relative default policy path.
   planner input after a newer transaction binds it to that newer state. Replacement and rollback delete the
   owned table only by the kernel handle of the verified, marked table in the
   same atomic batch. When the plan has FORWARD drops, Apply also refuses live
-  netdev or unknown-hook base chains, and its output states that the drops
+  netdev or unknown-hook base chains and any foreign nftables rule using
+  `tproxy`, `queue`, or the `TPROXY`/`NFQUEUE` targets, which can carry
+  traffic past the drop, and its output states that the drops
   match the container addresses observed at Apply: a container change needs
   re-plan, bind, and Apply (`manyfw forward-check` reports drift). Apply
   returns a one-time confirmation token and automatically rolls back

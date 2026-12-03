@@ -174,7 +174,44 @@ fn refuse_forward_bypass_chains(
             ));
         }
     }
+    // A foreign rule can also carry published traffic past ManyFW's forward
+    // chain: `tproxy` delivers it to a local socket (the proxy's own
+    // connection then leaves through OUTPUT), and `queue` lets a user-space
+    // program accept the packet past every later chain. Where such a rule
+    // sits is not analysed; any one of them refuses a FORWARD plan.
+    for rule in entries.iter().filter_map(|entry| entry.get("rule")) {
+        if rule["family"] == "inet" && rule["table"] == TABLE {
+            continue;
+        }
+        if let Some(statement) = forward_diverting_statement(rule) {
+            return Err(backend_error(&format!(
+                "foreign rule in table {} chain {} uses {statement}, which may divert traffic past the FORWARD drop; FORWARD Apply refused",
+                rule["table"].as_str().unwrap_or("unknown"),
+                rule["chain"].as_str().unwrap_or("unknown"),
+            )));
+        }
+    }
     Ok(())
+}
+
+/// The statement in `value`, searched at any depth, that can take a packet
+/// away from the forward hook: native `tproxy`/`queue`, or their xtables
+/// targets as listed for iptables-nft rules.
+fn forward_diverting_statement(value: &serde_json::Value) -> Option<&'static str> {
+    match value {
+        serde_json::Value::Object(map) => map.iter().find_map(|(key, nested)| match key.as_str() {
+            "tproxy" => Some("tproxy"),
+            "queue" => Some("queue"),
+            "xt" => match nested.get("name").and_then(serde_json::Value::as_str) {
+                Some("TPROXY") => Some("the TPROXY target"),
+                Some("NFQUEUE") => Some("the NFQUEUE target"),
+                _ => None,
+            },
+            _ => forward_diverting_statement(nested),
+        }),
+        serde_json::Value::Array(items) => items.iter().find_map(forward_diverting_statement),
+        _ => None,
+    }
 }
 
 impl NftBackend {
