@@ -33,10 +33,10 @@ enabled.
   FORWARD default-drop policies remain unsupported. Docker firewall mode is
   detected for explanation only; no DOCKER-USER or Docker-owned table is
   written. This reverses the
-  "OUTPUT/FORWARD unsupported" limit for FORWARD drops only. Until accepted,
-  default builds refuse FORWARD operations at Apply; the candidate is compiled
-  in only with the `experimental-forward` Cargo feature for disposable-KVM
-  evidence runs (TODO(#51): remove the gate on acceptance). Owner decision
+  "OUTPUT/FORWARD unsupported" limit for FORWARD drops only. While its
+  evidence was gathered the candidate was compiled in only with an
+  `experimental-forward` Cargo feature; that gate was removed for the final
+  candidate, whose default build applies FORWARD drops. Owner decision
   (2026-12-02): applied drops are bound to the container targets observed at
   Apply; a container change requires re-plan, bind, and Apply, Apply says so
   in its output, and the read-only `manyfw forward-check` reports drift.

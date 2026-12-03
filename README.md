@@ -129,10 +129,10 @@ you fix what blocked it.
 
 Current limits:
 
-- host INPUT rules only. Blocking a published Docker port (a drop-only
-  FORWARD rule) is implemented but compiled out of default builds until its
-  review is accepted; `manyfw forward-check` reports when such drops no longer
-  match the live containers;
+- host INPUT rules, plus drop-only FORWARD rules that block a published Docker
+  port. Those drops are bound to the container addresses seen at Apply;
+  `manyfw forward-check` reports when they no longer match the live
+  containers, and you re-plan after container changes;
 - no OUTPUT rules, no FORWARD allows, no NAT;
 - Tailscale interoperability is not validated;
 - planner inputs are produced by the integration harness today; there is no

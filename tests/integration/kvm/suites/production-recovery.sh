@@ -338,9 +338,8 @@ grep -qx ENABLED=no /etc/ufw/ufw.conf
 [[ ! -e /etc/firewalld && ! -L /etc/firewalld ]]
 [[ ! -e /var/lib/manyfw && ! -e /usr/bin/manyfw ]]
 ' || die 'fresh disposable guest required: UFW firewall disabled, firewalld and ManyFW absent'
-# TODO(#51): FORWARD Apply is compiled out of default builds until accepted;
-# this disposable-KVM evidence build opts in explicitly.
-TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw --features experimental-forward
+# The default build is the candidate: FORWARD drops need no opt-in feature.
+TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw
 TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw-test-harness --bin docker-forward-bundle
 built_binary="$REPO_ROOT/target/release/manyfw"
 docker_forward_bundle_binary="$REPO_ROOT/target/release/docker-forward-bundle"

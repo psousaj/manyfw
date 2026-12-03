@@ -183,7 +183,7 @@ fn forward_check_reads_latest_filestore_confirmation_without_repairing_permissio
 }
 
 #[test]
-fn forward_check_help_documents_read_only_and_apply_gate() {
+fn forward_check_help_documents_read_only_and_exit_status() {
     use clap::Parser;
     let error = match crate::Cli::try_parse_from(["manyfw", "forward-check", "--help"]) {
         Ok(_) => panic!("Clap returns help without running the command"),
@@ -192,5 +192,6 @@ fn forward_check_help_documents_read_only_and_apply_gate() {
     assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
     let help = error.to_string();
     assert!(help.contains("read-only"));
-    assert!(help.contains("experimental-forward"));
+    assert!(help.contains("Exits non-zero for drift or unknown"));
+    assert!(!help.contains("experimental-forward"));
 }

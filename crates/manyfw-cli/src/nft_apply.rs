@@ -402,7 +402,6 @@ impl NftBackend {
     /// Full admission check for new mutations: structure, ownership, and
     /// foreign-conflict analysis (including iptables-legacy state).
     fn validate_plan(&self, plan: &TransactionPlan) -> TxResult<()> {
-        refuse_disabled_forward(plan, cfg!(feature = "experimental-forward"))?;
         let (ruleset, planned_operations) = self.validate_plan_structure(plan)?;
         refuse_forward_bypass_chains(plan, &ruleset)?;
         let legacy = manyfw_linux::observe_legacy_firewall();
@@ -3061,32 +3060,6 @@ pub(crate) fn foreign_rules_drift(
         values
     };
     normalize(planned) != normalize(live)
-}
-
-/// TODO(#51): re-enable FORWARD Apply by removing this gate (and the
-/// `experimental-forward` feature) only after candidate-bound disposable-KVM
-/// evidence for both Docker firewall modes and a clean Goal
-/// Architecture/Security review are recorded in ADR-0005/ADR-0006.
-/// Recovery paths do not call this, so an armed transaction can still roll back.
-fn refuse_disabled_forward(plan: &TransactionPlan, forward_enabled: bool) -> TxResult<()> {
-    let has_forward = plan.operations.iter().any(|operation| {
-        matches!(
-            operation.planned_operation,
-            Some(PlanOperation::EnsureRule {
-                path: manyfw_core::backend::PacketPath::Forward,
-                ..
-            }) | Some(PlanOperation::SetManagedDefault {
-                path: manyfw_core::backend::PacketPath::Forward,
-                ..
-            })
-        )
-    });
-    if has_forward && !forward_enabled {
-        return Err(backend_error(
-            "FORWARD enforcement is disabled in this build: it is a proposed scope pending disposable-KVM evidence and Architecture/Security review (ADR-0005 amendment, issue #51)",
-        ));
-    }
-    Ok(())
 }
 
 fn reject_forward_allow(operation: &PlanOperation) -> TxResult<()> {

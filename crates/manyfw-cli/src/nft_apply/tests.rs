@@ -583,25 +583,6 @@ fn foreign_rule_drift_ignores_handles_and_order_but_not_new_rules() {
 }
 
 #[test]
-fn forward_apply_is_refused_unless_explicitly_enabled() {
-    let (mut plan, _, _) = interrupted_fixture();
-    assert!(refuse_disabled_forward(&plan, false).is_ok());
-    plan.operations.push(manyfw_core::transaction::Operation {
-        resource: "owned".into(),
-        description: "forward drop".into(),
-        planned_operation: Some(PlanOperation::SetManagedDefault {
-            action: Action::Deny,
-            path: manyfw_core::backend::PacketPath::Forward,
-            family: AddressFamily::Ipv4,
-            managed_resource: Some("owned".into()),
-        }),
-    });
-    let error = refuse_disabled_forward(&plan, false).unwrap_err();
-    assert!(backend_message(&error).contains("FORWARD enforcement is disabled"));
-    assert!(refuse_disabled_forward(&plan, true).is_ok());
-}
-
-#[test]
 fn recovery_structure_check_ignores_foreign_conflicts_that_block_apply() {
     // After a reboot a foreign manager may reload a conflicting drop or
     // legacy state may be unreadable. That must refuse new Apply, but not

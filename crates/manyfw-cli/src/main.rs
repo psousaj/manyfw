@@ -142,8 +142,7 @@ Needs root to list the owned table."
     #[command(
         after_help = "Compares the latest confirmed transaction's FORWARD drops with live Docker identity, \
 publication, and container targets. Requires root in a marked disposable KVM guest and \
-changes no rules. Exits non-zero for drift or unknown. FORWARD Apply remains gated by the \
-experimental-forward build feature."
+changes no rules. Exits non-zero for drift or unknown."
     )]
     ForwardCheck,
     /// Run the recovery supervisor (--watch) or retry one rollback (--rollback).

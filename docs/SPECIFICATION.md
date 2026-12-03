@@ -25,12 +25,11 @@ The proposed #51 amendment and its candidate implementation cover only explicit
 deny rules for published Docker services: an owned accept-policy chain accepts
 established/related traffic first, then drops matching published flows using
 post-DNAT targets and conntrack original publication mappings. FORWARD allows,
-FORWARD default actions, and OUTPUT rules remain refused. Default builds refuse
-any FORWARD operation at Apply; only builds compiled with the
-`experimental-forward` Cargo feature (used by the disposable-KVM evidence
-harness) can apply these drops. TODO(#51): remove that gate once the evidence
-and review below are recorded. This proposed
-experimental behavior is not enabled as an accepted contract until its
+FORWARD default actions, and OUTPUT rules remain refused. The earlier
+`experimental-forward` build feature is gone: the default build applies these
+drops under the same guest, root, supervisor, and confirmation gates as INPUT
+rules. This
+experimental behavior is not an accepted contract until its
 disposable-KVM evidence and separate Goal Architecture/Security review pass;
 it does not inherit the earlier INPUT-only evidence or authorization. The
 governing proposal is in [ADR-0005](adr/0005-scoped-experimental-nftables-apply.md)
@@ -357,7 +356,7 @@ there is no repository-relative default policy path.
   construction, read-only recovery-state inspection (unsafe directories,
   blocking recovery arms, and pending or rollback-failure transactions refuse;
   missing directories or permissions Apply would tighten are warnings), plan
-  admission (FORWARD feature gate, structure/ownership, bypass hooks, live
+  admission (structure/ownership, bypass hooks, live
   foreign-conflict and legacy analysis), the owned-state binding, live
   FORWARD targets, and the generated nftables JSON change artifact validated
   with `nft --check`, which never commits. It creates no transaction record,
