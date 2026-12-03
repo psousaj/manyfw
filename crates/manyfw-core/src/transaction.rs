@@ -910,6 +910,9 @@ pub trait TransactionBackend: Send + Sync {
     }
     /// Apply a transaction record so an adapter can submit the persisted
     /// artifact byte-for-byte. Backends without artifacts retain the plan API.
+    /// Return [`TransactionError::RefusedBeforeMutation`] only when the
+    /// refusal provably happened before any change; every other error is
+    /// treated as a possible partial change and recovered.
     fn apply_record(
         &self,
         record: &TransactionRecord,
@@ -998,6 +1001,11 @@ pub enum TransactionError {
     Token(String),
     #[error("clock source: {0}")]
     Clock(String),
+    /// A backend refused in `apply_record` before changing anything. The
+    /// runner unwraps it: the transaction fails with the inner error and no
+    /// rollback is attempted, because there is nothing to roll back.
+    #[error("{0}")]
+    RefusedBeforeMutation(Box<TransactionError>),
 }
 
 #[derive(Debug, Default)]
@@ -1268,8 +1276,10 @@ where
         record.state = TransactionState::Applying;
         record.progress.push("apply_started".into());
         self.store.save(&record)?;
-        // Durable persistence can itself stall. Recheck immediately before
-        // the first backend mutation, including boot/clock uncertainty.
+        // Durable persistence can itself stall. Recheck before handing over
+        // to the backend, including boot/clock uncertainty. The backend's own
+        // read-only revalidation still runs after this check, so a commit can
+        // land after the deadline; the recovery supervisor then rolls it back.
         if let Err(error) = self.require_unexpired_deadline(&record) {
             return self.fail_before_mutation(record, error);
         }
@@ -1278,6 +1288,12 @@ where
             .apply_record(&record, persisted_artifact.as_ref())
         {
             Ok(report) => report,
+            // Nothing was changed: fail like any other pre-mutation refusal
+            // instead of recording a post-apply state and rolling back a
+            // mutation that never happened.
+            Err(TransactionError::RefusedBeforeMutation(reason)) => {
+                return self.fail_before_mutation(record, *reason);
+            }
             Err(error) => {
                 if let Ok(fingerprint) = self
                     .backend

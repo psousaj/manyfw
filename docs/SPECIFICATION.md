@@ -385,8 +385,10 @@ there is no repository-relative default policy path.
   when that live analysis passes and adds a `warnings` entry saying the
   reviewed diagnostics may be outdated. ManyFW-owned state is stricter: under
   the transaction lock Apply refuses when the live `inet manyfw` table no
-  longer matches the bundle's `owned_state_binding`, so a stale bundle cannot
-  overwrite a newer ManyFW transaction. Replacement and rollback delete the
+  longer matches the bundle's `owned_state_binding`, so a bundle bound before a
+  newer ManyFW transaction cannot overwrite it. The binding records the owned
+  state at bind time, not when the planner input was observed: binding an old
+  planner input after a newer transaction binds it to that newer state. Replacement and rollback delete the
   owned table only by the kernel handle of the verified, marked table in the
   same atomic batch. When the plan has FORWARD drops, Apply also refuses live
   netdev or unknown-hook base chains, and its output states that the drops
@@ -472,6 +474,10 @@ there is no repository-relative default policy path.
   Docker container recreation, make the automatic rollback refuse and keep the
   transaction as a critical `rollback_failure`: remediate the foreign state
   back to its post-Apply state, then run `manyfw recover --rollback <id>`.
+  A refusal raised by Apply's last read-only revalidation, before the nft
+  batch is submitted (for example a container recreated since the bundle was
+  bound), is different: nothing was changed, so the transaction ends as
+  `failure` without a rollback attempt and the next Apply can start at once.
 
 Apply is not enabled by default and is not authorized on development/WSL or
 production hosts. The test harness must verify disposable VM identity from

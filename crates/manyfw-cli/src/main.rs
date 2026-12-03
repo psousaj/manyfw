@@ -856,13 +856,14 @@ fn run_confirm(transaction_id: &str) -> Result<(), Box<dyn std::error::Error>> {
     use manyfw_core::transaction::{
         ConfirmationToken, FileStore, LinuxClock, OsTokenSource, TransactionRunner,
     };
+    // Privilege and environment refusals come first, before any input is read.
+    nft_apply::NftBackend::require_isolated_guest()?;
     let mut token = String::new();
     std::io::stdin().read_line(&mut token)?;
     let token = token.trim_end_matches(['\r', '\n']);
     if token.is_empty() {
         return Err("confirmation token must be provided on stdin".into());
     }
-    nft_apply::NftBackend::require_isolated_guest()?;
     nft_apply::NftBackend::prepare_recovery_storage()?;
     let store = FileStore::new("/var/lib/manyfw/transactions");
     let runner = TransactionRunner::new(nft_apply::NftBackend, store, LinuxClock, OsTokenSource);

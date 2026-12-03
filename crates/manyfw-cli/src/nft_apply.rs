@@ -251,6 +251,31 @@ fn verify_recovery_arms(arm_dir: &std::path::Path, records: &[TransactionRecord]
 }
 
 impl NftBackend {
+    /// Read-only admission of the persisted artifact for `apply_record`:
+    /// full plan admission against live state, checkpoint binding, and an
+    /// exact match with the artifact recomputed now.
+    fn admit_persisted_artifact<'a>(
+        &self,
+        record: &TransactionRecord,
+        artifact: Option<&'a ChangeArtifact>,
+    ) -> TxResult<&'a ChangeArtifact> {
+        self.validate_plan(&record.plan)?;
+        let artifact = artifact
+            .ok_or_else(|| backend_error("transaction has no persisted nftables artifact"))?;
+        let checkpoint = record
+            .checkpoint
+            .as_ref()
+            .ok_or(TransactionError::CorruptCheckpoint)?;
+        verify_change_artifact_binding(checkpoint, &record.plan, artifact)?;
+        if artifact.format != "nftables-json" || artifact.version != 1 {
+            return Err(backend_error("unsupported nftables change artifact"));
+        }
+        if self.change_artifact_for(&record.plan)? != *artifact {
+            return Err(TransactionError::OwnershipChanged);
+        }
+        Ok(artifact)
+    }
+
     /// Gate for commands that can change the firewall on request (Apply and
     /// confirm, plus the read-only `apply --dry-run` that mirrors them).
     pub(crate) fn require_isolated_guest() -> TxResult<()> {
@@ -925,6 +950,14 @@ fn run_after_forward_revalidation<T>(
     mutate()
 }
 
+/// Marks an error raised before the nft batch was submitted.
+fn refused_before_mutation(error: TransactionError) -> TransactionError {
+    match error {
+        refused @ TransactionError::RefusedBeforeMutation(_) => refused,
+        error => TransactionError::RefusedBeforeMutation(Box::new(error)),
+    }
+}
+
 fn verify_forward_nat(mapping: &manyfw_linux::DockerNatMapping) -> TxResult<bool> {
     manyfw_linux::verify_docker_nat_mapping(mapping)
         .map(|evidence| evidence.is_some())
@@ -1238,24 +1271,14 @@ impl TransactionBackend for NftBackend {
         record: &TransactionRecord,
         artifact: Option<&ChangeArtifact>,
     ) -> TxResult<ApplyReport> {
-        self.validate_plan(&record.plan)?;
-        let artifact = artifact
-            .ok_or_else(|| backend_error("transaction has no persisted nftables artifact"))?;
-        let checkpoint = record
-            .checkpoint
-            .as_ref()
-            .ok_or(TransactionError::CorruptCheckpoint)?;
-        verify_change_artifact_binding(checkpoint, &record.plan, artifact)?;
-        if artifact.format != "nftables-json" || artifact.version != 1 {
-            return Err(backend_error("unsupported nftables change artifact"));
-        }
-        let current_artifact = self.change_artifact_for(&record.plan)?;
-        if current_artifact != *artifact {
-            return Err(TransactionError::OwnershipChanged);
-        }
+        // Everything before the nft batch only reads state. A refusal here
+        // changed nothing and must not be recovered as a possible mutation.
+        let artifact = self
+            .admit_persisted_artifact(record, artifact)
+            .map_err(refused_before_mutation)?;
         run_after_forward_revalidation(
             &record.plan,
-            || validate_live_forward_targets(&record.plan),
+            || validate_live_forward_targets(&record.plan).map_err(refused_before_mutation),
             || run_nft_json(&artifact.document),
         )?;
         Ok(ApplyReport {

@@ -451,6 +451,42 @@ fn forward_preflight_refuses_container_address_change_after_planning() {
 }
 
 #[test]
+fn docker_drift_at_apply_is_a_refusal_before_mutation_not_a_failed_apply() {
+    // The shape `apply_record` uses: a live-target refusal never reaches the
+    // nft batch and is marked so the runner does not start a rollback.
+    let plan = forward_target_plan();
+    let mut mutation_started = false;
+    let error = run_after_forward_revalidation(
+        &plan,
+        || {
+            validate_forward_docker_targets_with(
+                &plan,
+                &forward_target_observation("172.18.0.21", explicit_forward_host()),
+                |_| Ok(true),
+            )
+            .map_err(refused_before_mutation)
+        },
+        || {
+            mutation_started = true;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(!mutation_started);
+    let TransactionError::RefusedBeforeMutation(reason) = &error else {
+        panic!("a pre-mutation refusal must be marked: {error:?}");
+    };
+    assert!(backend_message(reason).contains("target addresses changed"));
+    // The message the operator sees is unchanged by the marker.
+    assert_eq!(error.to_string(), reason.to_string());
+    // Marking is idempotent, and a failure of the batch itself is not marked.
+    assert_eq!(refused_before_mutation(error.clone()), error);
+    let failed_batch: TxResult<()> =
+        run_after_forward_revalidation(&plan, || Ok(()), || Err(backend_error("nft batch failed")));
+    assert_eq!(failed_batch, Err(backend_error("nft batch failed")));
+}
+
+#[test]
 fn forward_revalidation_blocks_nft_mutation_when_container_address_changed() {
     let plan = forward_target_plan();
     let mut mutation_started = false;

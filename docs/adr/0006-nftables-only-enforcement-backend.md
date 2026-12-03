@@ -59,8 +59,9 @@ nftables lacks.
    since planning that does not create a conflict is reported as an Apply
    warning. ManyFW-owned state is stricter: a bundle is bound to the
    `inet manyfw` state it was reviewed against (`manyfw bind`), and Apply
-   refuses under the lock if that owned state changed, so a stale bundle
-   cannot overwrite a newer ManyFW transaction.
+   refuses under the lock if that owned state changed, so a bundle bound
+   before a newer ManyFW transaction cannot overwrite it. The binding is
+   taken at bind time; it does not date the planner input itself.
 6. **iptables-legacy.** Detected via kernel legacy table names and fixed
    read-only `*-legacy-save` invocations where present. Readable rules join
    the conflict analysis; unreadable or unparseable state is `unknown` and

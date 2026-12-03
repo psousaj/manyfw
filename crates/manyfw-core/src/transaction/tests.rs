@@ -236,6 +236,61 @@ fn zero_duration_deadline_refuses_before_mutation() {
     );
     runner.start(plan("after-zero-duration")).unwrap();
 }
+#[test]
+fn backend_refusal_before_mutation_fails_without_rollback_or_a_stuck_domain() {
+    let backend = Backend::new();
+    backend
+        .refuse_before_mutation
+        .store(true, Ordering::Relaxed);
+    let store = Arc::new(MemoryStore::default());
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        store.clone(),
+        TestClock::at(100),
+        TestTokens,
+    );
+    // The inner error is what the caller sees.
+    assert_eq!(
+        runner.start(plan("refused")),
+        Err(TransactionError::Backend("live target changed".into()))
+    );
+    let record = store.load("refused").unwrap().unwrap();
+    assert_eq!(record.state, TransactionState::Failure);
+    // Nothing was applied, so nothing may be recorded as applied or rolled
+    // back, even though the foreign fingerprint moved meanwhile.
+    assert_eq!(record.post_apply_fingerprint, None);
+    assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 0);
+    // The domain is free for the next transaction.
+    backend
+        .refuse_before_mutation
+        .store(false, Ordering::Relaxed);
+    *backend.current.lock().unwrap() = "before".into();
+    runner.start(plan("after-refusal")).unwrap();
+}
+
+#[test]
+fn backend_apply_error_of_unknown_extent_is_still_recovered() {
+    // Contrast: an ordinary apply error may have changed something, so it
+    // keeps going through recovery and is never downgraded to a refusal.
+    let backend = Backend::new();
+    backend.fail_apply.store(true, Ordering::Relaxed);
+    let store = Arc::new(MemoryStore::default());
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        store.clone(),
+        TestClock::at(100),
+        TestTokens,
+    );
+    assert!(runner.start(plan("unknown-extent")).is_err());
+    let record = store.load("unknown-extent").unwrap().unwrap();
+    assert_ne!(record.state, TransactionState::Failure);
+    assert_eq!(
+        record.post_apply_fingerprint.as_deref(),
+        Some("foreign-state-moved")
+    );
+}
+
 struct TestTokens;
 impl TokenSource for TestTokens {
     fn token(&self) -> Result<String> {
@@ -250,6 +305,12 @@ struct Backend {
     partial: Arc<AtomicBool>,
     fail_rollback: Arc<AtomicBool>,
     reboot_recovery: Arc<AtomicBool>,
+    /// `apply_record` refuses before changing anything, while foreign state
+    /// has moved since the checkpoint.
+    refuse_before_mutation: Arc<AtomicBool>,
+    /// `apply_record` fails without saying whether anything changed.
+    fail_apply: Arc<AtomicBool>,
+    rollback_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Backend {
     fn new() -> Self {
@@ -259,6 +320,9 @@ impl Backend {
             partial: Arc::new(AtomicBool::new(false)),
             fail_rollback: Arc::new(AtomicBool::new(false)),
             reboot_recovery: Arc::new(AtomicBool::new(false)),
+            refuse_before_mutation: Arc::new(AtomicBool::new(false)),
+            fail_apply: Arc::new(AtomicBool::new(false)),
+            rollback_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 }
@@ -279,6 +343,16 @@ impl TransactionBackend for Backend {
             artifact.as_ref().map(|artifact| artifact.document.as_str()),
             Some("{\"operation\":\"reviewed\"}")
         );
+        if self.refuse_before_mutation.load(Ordering::Relaxed) {
+            *self.current.lock().unwrap() = "foreign-state-moved".into();
+            return Err(TransactionError::RefusedBeforeMutation(Box::new(
+                TransactionError::Backend("live target changed".into()),
+            )));
+        }
+        if self.fail_apply.load(Ordering::Relaxed) {
+            *self.current.lock().unwrap() = "foreign-state-moved".into();
+            return Err(TransactionError::Backend("batch outcome unknown".into()));
+        }
         self.apply(&record.plan)
     }
     fn restore_checkpoint_after_reboot(&self, record: &TransactionRecord) -> Result<bool> {
@@ -315,6 +389,7 @@ impl TransactionBackend for Backend {
         Ok(())
     }
     fn rollback(&self, _: &Checkpoint) -> Result<()> {
+        self.rollback_calls.fetch_add(1, Ordering::Relaxed);
         if self.fail_rollback.load(Ordering::Relaxed) {
             return Err(TransactionError::Backend(
                 "rollback backend unavailable\nsecret".into(),
