@@ -261,8 +261,10 @@ fn fence_refers_to(fence: &SubmissionFence, path: &Path) -> bool {
 #[test]
 fn a_submitting_child_keeps_the_domain_lock_and_recovery_waits_for_it() {
     let _serial = fork_and_flock_guard();
+    // A domain no other test uses, so the fence holds exactly this lock.
+    let domain = "submission-fence-test";
     let directory = fresh_test_directory("submission-fence");
-    let lock = directory.join(format!("{}.lock", safe_file_component("host:manyfw")));
+    let lock = directory.join(format!("{}.lock", safe_file_component(domain)));
     let backend = Backend::new();
     let cli = TransactionRunner::new(
         backend.clone(),
@@ -270,38 +272,29 @@ fn a_submitting_child_keeps_the_domain_lock_and_recovery_waits_for_it() {
         TestClock::at(100),
         TestTokens,
     );
-    cli.start(plan("fenced")).unwrap();
+    let mut fenced = plan("fenced");
+    fenced.ownership_domain = domain.into();
+    cli.start(fenced).unwrap();
 
-    // The fence duplicates the lock the live transaction holds, close-on-exec
-    // in this process.
-    let fence = SubmissionFence::current().unwrap();
+    // The fence duplicates the lock this transaction holds, and only it,
+    // close-on-exec in this process.
+    let fence = SubmissionFence::for_domain(domain).unwrap();
     assert!(fence_refers_to(&fence, &lock));
-    // The fence covers every domain lock in the process. Tests run in
-    // parallel, so keep only this test's lock: a child holding another
-    // test's lock would make that test see `Busy`.
-    let fence = SubmissionFence {
-        files: fence
-            .files
-            .into_iter()
-            .filter(|file| {
-                use std::os::unix::fs::MetadataExt;
-                let (held, lock) = (file.metadata().unwrap(), fs::metadata(&lock).unwrap());
-                held.dev() == lock.dev() && held.ino() == lock.ino()
-            })
-            .collect(),
-    };
     assert_eq!(fence.raw_fds().len(), 1);
     for descriptor in fence.raw_fds() {
         // SAFETY: fcntl only reads the flags of a descriptor `fence` owns.
         let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
         assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
     }
+    // A domain this process holds no lock for has no fence.
+    assert!(SubmissionFence::for_domain("submission-fence-test-unheld").is_err());
 
-    // A submitting child inherits it, then the CLI dies with the child
-    // still running (a batch handed to nft that has not committed yet).
+    // A submitting child inherits it, then the CLI's own descriptors close
+    // with the child still running (a batch handed to nft that has not
+    // committed yet).
     let mut command = std::process::Command::new("sleep");
     command.arg("30");
-    fence.inherit_into(&mut command);
+    fence.configure_submitter(&mut command);
     let mut child = command.spawn().unwrap();
     drop(fence);
     drop(cli);
@@ -333,10 +326,42 @@ fn a_submitting_child_keeps_the_domain_lock_and_recovery_waits_for_it() {
     assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 1);
     // Released locks leave the fence.
     drop(recovery);
-    assert!(!fence_refers_to(
-        &SubmissionFence::current().unwrap(),
-        &lock
-    ));
+    assert!(SubmissionFence::for_domain(domain).is_err());
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn a_submitter_dies_with_the_thread_that_spawned_it() {
+    let _serial = fork_and_flock_guard();
+    let domain = "submission-pdeathsig-test";
+    let directory = fresh_test_directory("submission-pdeathsig");
+    let store = FileStore::new(&directory);
+    store.acquire_domain(domain, "tx").unwrap();
+    // Spawned from a short-lived thread: when that thread exits, the kernel
+    // kills the submitter (PR_SET_PDEATHSIG), as it would when the CLI dies.
+    let mut child = std::thread::spawn(move || {
+        let fence = SubmissionFence::for_domain(domain).unwrap();
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30");
+        fence.configure_submitter(&mut command);
+        command.spawn().unwrap()
+    })
+    .join()
+    .unwrap();
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("the submitter outlived the thread that spawned it");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    store.release_domain(domain, "tx");
     let _ = fs::remove_dir_all(directory);
 }
 
@@ -590,9 +615,129 @@ fn backend_apply_error_of_unknown_extent_is_still_recovered() {
     assert!(runner.start(plan("unknown-extent")).is_err());
     let record = store.load("unknown-extent").unwrap().unwrap();
     assert_ne!(record.state, TransactionState::Failure);
+    // What was live after the failure is kept for the operator, but it is
+    // never promoted to post-Apply proof.
+    assert_eq!(record.post_apply_fingerprint, None);
+    assert!(
+        record
+            .diagnostics
+            .contains(&format!("{FAILED_APPLY_OBSERVATION}foreign-state-moved"))
+    );
+}
+
+#[test]
+fn a_failed_submission_never_authorizes_deleting_what_is_live() {
+    // The submission failed while someone else's state (for the nftables
+    // backend: another marked table) was live. With no owned-scope view the
+    // runner has no post-Apply proof and refuses; with one, a state in the
+    // backend's own format that is not what was applied refuses too.
+    for owned in [None, Some(OwnedRollbackState::Changed)] {
+        let backend = Backend::new();
+        backend.fail_apply.store(true, Ordering::Relaxed);
+        *backend.owned_state.lock().unwrap() = owned;
+        let store = Arc::new(MemoryStore::default());
+        let runner = TransactionRunner::new(
+            backend.clone(),
+            store.clone(),
+            TestClock::at(100),
+            TestTokens,
+        );
+        assert!(runner.start(plan("failed-submission")).is_err());
+        let record = store.load("failed-submission").unwrap().unwrap();
+        assert_eq!(record.state, TransactionState::RollbackFailure, "{owned:?}");
+        assert_eq!(
+            backend.rollback_calls.load(Ordering::Relaxed),
+            0,
+            "{owned:?}"
+        );
+        assert_eq!(*backend.current.lock().unwrap(), "foreign-state-moved");
+        // A later automatic retry refuses the same way.
+        assert!(runner.rollback("failed-submission").is_err());
+        assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn unsupported_owned_state_needs_the_operator_and_a_success_path_fingerprint() {
+    // Automatic recovery never writes through an unverifiable owned state.
+    let (backend, store, runner) =
+        started_with_foreign_drift("historical", OwnedRollbackState::Unsupported);
+    *backend.current.lock().unwrap() = "after".into();
+    assert!(matches!(
+        runner.rollback("historical"),
+        Err(TransactionError::RecoveryBlocked(_))
+    ));
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 0);
     assert_eq!(
-        record.post_apply_fingerprint.as_deref(),
-        Some("foreign-state-moved")
+        store.load("historical").unwrap().unwrap().state,
+        TransactionState::RollbackFailure
+    );
+    // The operator path goes through the whole-state guards with the
+    // post-Apply fingerprint recorded on the success path.
+    *backend.owned_state.lock().unwrap() = Some(OwnedRollbackState::Unsupported);
+    runner.rollback_by_operator("historical").unwrap();
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        backend.fingerprint_rollback_calls.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        store.load("historical").unwrap().unwrap().state,
+        TransactionState::RolledBack
+    );
+
+    // ...and still refuses when the whole state moved on since Apply.
+    let (backend, _, runner) =
+        started_with_foreign_drift("historical-moved", OwnedRollbackState::Unsupported);
+    assert_eq!(
+        runner.rollback_by_operator("historical-moved"),
+        Err(TransactionError::OwnershipChanged)
+    );
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 0);
+
+    // Without a success-path post-Apply fingerprint there is nothing to
+    // authorize the write, even for the operator.
+    let (backend, store, runner) =
+        started_with_foreign_drift("historical-no-proof", OwnedRollbackState::Unsupported);
+    let mut record = store.load("historical-no-proof").unwrap().unwrap();
+    record.post_apply_fingerprint = None;
+    store.save(&record).unwrap();
+    assert_eq!(
+        runner.rollback_by_operator("historical-no-proof"),
+        Err(TransactionError::PostApplyFingerprintUnavailable)
+    );
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn records_from_other_recovery_semantics_need_the_operator() {
+    let (backend, store, runner) =
+        started_with_foreign_drift("pre-fence", OwnedRollbackState::AsApplied);
+    *backend.automatic_block.lock().unwrap() =
+        Some("created without the submission fence; check for an outstanding nft".into());
+    let error = runner.rollback("pre-fence").unwrap_err();
+    assert!(
+        matches!(&error, TransactionError::RecoveryBlocked(reason) if reason.contains("outstanding nft")),
+        "{error:?}"
+    );
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 0);
+    let blocked = store.load("pre-fence").unwrap().unwrap();
+    assert_eq!(blocked.state, TransactionState::RollbackFailure);
+    assert!(
+        blocked
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.contains("operator action required"))
+    );
+    // The supervisor's sweep is automatic too.
+    assert!(runner.recover().is_err());
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 0);
+    // After checking, the operator's rollback runs the ordinary guards.
+    runner.rollback_by_operator("pre-fence").unwrap();
+    assert_eq!(backend.rollback_owned_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        store.load("pre-fence").unwrap().unwrap().state,
+        TransactionState::RolledBack
     );
 }
 
@@ -626,8 +771,11 @@ struct Backend {
     owned_state: Arc<Mutex<Option<OwnedRollbackState>>>,
     rollback_leaves_owned_changed: Arc<AtomicBool>,
     rollback_owned_calls: Arc<std::sync::atomic::AtomicUsize>,
+    fingerprint_rollback_calls: Arc<std::sync::atomic::AtomicUsize>,
     /// Every read of the whole state fails with this backend error.
     read_error: Arc<Mutex<Option<String>>>,
+    /// Reason the backend blocks automatic recovery of every record.
+    automatic_block: Arc<Mutex<Option<String>>>,
 }
 impl Backend {
     fn new() -> Self {
@@ -645,7 +793,9 @@ impl Backend {
             owned_state: Arc::new(Mutex::new(None)),
             rollback_leaves_owned_changed: Arc::new(AtomicBool::new(false)),
             rollback_owned_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            fingerprint_rollback_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             read_error: Arc::new(Mutex::new(None)),
+            automatic_block: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -691,6 +841,29 @@ impl TransactionBackend for Backend {
     fn rollback_owned(&self, _: &TransactionRecord, checkpoint: &Checkpoint) -> Result<()> {
         self.rollback_owned_calls.fetch_add(1, Ordering::Relaxed);
         self.rollback(checkpoint)
+    }
+    fn rollback_if_fingerprint(
+        &self,
+        expected: &str,
+        record: &TransactionRecord,
+        checkpoint: &Checkpoint,
+    ) -> Result<()> {
+        self.fingerprint_rollback_calls
+            .fetch_add(1, Ordering::Relaxed);
+        if self.current_fingerprint(&record.plan.ownership_domain)? != expected {
+            return Err(TransactionError::OwnershipChanged);
+        }
+        if self.owned_state.lock().unwrap().is_none() {
+            return self.rollback(checkpoint);
+        }
+        // Operator path through an unverifiable owned state: the whole state
+        // returns to `before`, whatever the owned-scope view says.
+        self.rollback_calls.fetch_add(1, Ordering::Relaxed);
+        *self.current.lock().unwrap() = "before".into();
+        Ok(())
+    }
+    fn automatic_recovery_blocked(&self, _: &TransactionRecord) -> Option<String> {
+        self.automatic_block.lock().unwrap().clone()
     }
     fn restore_checkpoint_after_reboot(&self, record: &TransactionRecord) -> Result<bool> {
         if !self.reboot_recovery.load(Ordering::Relaxed) {

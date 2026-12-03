@@ -726,6 +726,7 @@ mark ambiguous_apply_commit_recovered Passed
 # real nft batch commits. The surviving nft child commits; the independent
 # worker must prove the complete plan and restore its checkpoint after timeout.
 killed_cli_plan=$(bind_plan /tmp/issue24-plan-v4.json)
+vm_ssh sudo rm -f /run/manyfw-issue24/apply-batch-committed
 vm_ssh sudo touch /run/manyfw-issue24/delay-apply
 vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout 24 --file "$1" >/tmp/issue24-killed-cli.log 2>&1 </dev/null & echo $! >/tmp/issue24-killed-cli.pid' \
     _ "$killed_cli_plan"
@@ -733,10 +734,17 @@ kill_id=$(wait_state applying 20)
 sleep 1
 vm_ssh sudo kill -KILL "$(vm_ssh sudo cat /tmp/issue24-killed-cli.pid)"
 save_status cli-kill-transaction-id "$kill_id"
-for _ in $(seq 1 "$(scaled 20)"); do
-    if vm_ssh sudo nft list table inet manyfw >/dev/null 2>&1; then break; fi
+# The shim marks the delayed batch's commit at its boundary.
+cli_kill_committed=no
+for _ in $(seq 1 "$(scaled 30)"); do
+    if vm_ssh sudo test -e /run/manyfw-issue24/apply-batch-committed; then
+        cli_kill_committed=yes
+        break
+    fi
     sleep 1
 done
+[[ "$cli_kill_committed" == yes ]] \
+    || die "killed CLI's batch never committed; scenario precondition not met"
 vm_ssh sudo nft list table inet manyfw >"$evidence/cli-kill-applied-state.txt"
 vm_ssh sudo rm -f /run/manyfw-issue24/delay-apply
 wait_state rolled_back 35 "$kill_id" >/dev/null

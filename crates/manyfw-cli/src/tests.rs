@@ -514,7 +514,7 @@ fn watcher_expires_a_dead_waiters_request_even_when_nft_is_not_ready() {
         &runner,
         "mfw-dead-waiter",
         &record,
-        false,
+        || false,
         false,
         not_ready,
         || panic!("a worker that cannot run nft must not acknowledge"),
@@ -526,7 +526,7 @@ fn watcher_expires_a_dead_waiters_request_even_when_nft_is_not_ready() {
         &runner,
         "mfw-dead-waiter",
         &record,
-        false,
+        || false,
         false,
         || Ok(()),
         || {
@@ -537,12 +537,49 @@ fn watcher_expires_a_dead_waiters_request_even_when_nft_is_not_ready() {
     .unwrap();
     assert!(acknowledged);
 
+    // Expired while the readiness check ran: the deadline is sampled again
+    // right before writing, and an expired request is never acknowledged.
+    let samples = std::cell::Cell::new(0);
+    let outcome = super::service_recovery_arm(
+        &runner,
+        "mfw-dead-waiter",
+        &record,
+        || {
+            samples.set(samples.get() + 1);
+            samples.get() > 1
+        },
+        false,
+        || Ok(()),
+        || panic!("a request that expired during the readiness check must not be acknowledged"),
+    )
+    .unwrap();
+    assert_eq!(outcome, super::ArmOutcome::Pending);
+    assert_eq!(samples.get(), 2);
+
+    // Expired while another holder keeps the transaction lock: `Busy`, so
+    // the watcher can say so instead of waiting silently.
+    store
+        .acquire_domain("nft:inet:input", "someone-else")
+        .unwrap();
+    let outcome = super::service_recovery_arm(
+        &runner,
+        "mfw-dead-waiter",
+        &record,
+        || true,
+        false,
+        not_ready,
+        || panic!("an expired request is never acknowledged"),
+    )
+    .unwrap();
+    assert_eq!(outcome, super::ArmOutcome::Busy);
+    store.release_domain("nft:inet:input", "someone-else");
+
     // Expired: aborted through the locked path despite failed readiness.
     let outcome = super::service_recovery_arm(
         &runner,
         "mfw-dead-waiter",
         &record,
-        true,
+        || true,
         false,
         not_ready,
         || panic!("an expired request is never acknowledged"),
@@ -552,5 +589,35 @@ fn watcher_expires_a_dead_waiters_request_even_when_nft_is_not_ready() {
     assert_eq!(
         store.load("mfw-dead-waiter").unwrap().unwrap().state,
         TransactionState::Abort
+    );
+}
+
+#[test]
+fn a_lock_held_past_the_bound_raises_one_critical_diagnostic() {
+    use super::{ArmOutcome, BUSY_ALARM_AFTER, BusyAlarms};
+    let start = std::time::Instant::now();
+    let mut alarms = BusyAlarms::default();
+    assert_eq!(alarms.observe("tx", ArmOutcome::Busy, start), None);
+    assert_eq!(
+        alarms.observe("tx", ArmOutcome::Busy, start + BUSY_ALARM_AFTER / 2),
+        None
+    );
+    let alarm = alarms
+        .observe("tx", ArmOutcome::Busy, start + BUSY_ALARM_AFTER)
+        .unwrap();
+    assert!(alarm.starts_with("CRITICAL: transaction tx"));
+    assert!(alarm.contains("nft process submitting its batch is still running"));
+    // Once per episode; a resolved pass resets it.
+    assert_eq!(
+        alarms.observe("tx", ArmOutcome::Busy, start + BUSY_ALARM_AFTER * 2),
+        None
+    );
+    assert_eq!(
+        alarms.observe("tx", ArmOutcome::Pending, start + BUSY_ALARM_AFTER * 2),
+        None
+    );
+    assert_eq!(
+        alarms.observe("tx", ArmOutcome::Busy, start + BUSY_ALARM_AFTER * 3),
+        None
     );
 }

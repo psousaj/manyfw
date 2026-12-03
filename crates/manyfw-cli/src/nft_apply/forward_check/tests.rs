@@ -207,10 +207,87 @@ fn forward_check_verifies_the_live_publication_not_the_planned_container() {
         assert!(
             drift
                 .unwrap()
-                .is_some_and(|detail| detail.contains("address the drop does not match")),
+                .is_some_and(|detail| detail.contains("address no planned drop matches")),
             "{moved:?}"
         );
     }
+}
+
+/// The forward target plan with a second drop for the same identity,
+/// protocol, and port on another host address.
+fn two_address_plan() -> TransactionPlan {
+    let mut plan = forward_target_plan();
+    let index = plan
+        .operations
+        .iter()
+        .position(|operation| {
+            matches!(
+                operation.planned_operation,
+                Some(PlanOperation::EnsureRule { .. })
+            )
+        })
+        .unwrap();
+    let mut sibling = plan.operations[index].clone();
+    if let Some(PlanOperation::EnsureRule {
+        rule_id,
+        host_address,
+        ..
+    }) = sibling.planned_operation.as_mut()
+    {
+        *rule_id = format!("{rule_id}-second-address");
+        **host_address = Some(second_address());
+    }
+    plan.operations.push(sibling);
+    plan
+}
+
+fn second_address() -> std::net::IpAddr {
+    "192.0.2.11".parse().unwrap()
+}
+
+/// The identity publishing container port 8080 on both planned addresses.
+fn two_address_observation() -> DockerDiscoveryResult {
+    let mut observation = forward_target_observation("172.18.0.20", explicit_forward_host());
+    let mut second = observation.containers[0].observed_endpoints[0].clone();
+    second.host.address = Some(second_address());
+    observation.containers[0].observed_endpoints.push(second);
+    observation
+}
+
+#[test]
+fn forward_check_matches_the_planned_publication_set() {
+    // Unchanged: both drops intact, each verified on its own address.
+    let (drift, checked) = publication_drift(&two_address_plan(), &two_address_observation());
+    assert_eq!(drift.unwrap(), None);
+    let mut verified = checked
+        .iter()
+        .map(|mapping| mapping.host_address)
+        .collect::<Vec<_>>();
+    verified.sort();
+    assert_eq!(verified, [explicit_forward_host(), Some(second_address())]);
+
+    // Loss: the publication on one planned address is gone.
+    let mut lost = two_address_observation();
+    lost.containers[0].observed_endpoints.pop();
+    let detail = publication_drift(&two_address_plan(), &lost)
+        .0
+        .unwrap()
+        .unwrap();
+    assert!(
+        detail.contains("no longer publishes host port 18080 on 192.0.2.11"),
+        "{detail}"
+    );
+
+    // Widening: a third address no planned drop matches.
+    let mut widened = two_address_observation();
+    let mut third = widened.containers[0].observed_endpoints[0].clone();
+    third.host.address = Some("192.0.2.12".parse().unwrap());
+    widened.containers[0].observed_endpoints.push(third);
+    let detail = publication_drift(&two_address_plan(), &widened)
+        .0
+        .unwrap()
+        .unwrap();
+    assert!(detail.contains("no planned drop matches"), "{detail}");
 }
 
 #[test]

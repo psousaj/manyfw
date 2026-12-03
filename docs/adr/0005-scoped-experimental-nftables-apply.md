@@ -67,9 +67,14 @@ production nor development/WSL host mutation.
   alone. When it is exactly what the transaction applied it is restored to
   the checkpoint whatever other managers changed during the window, and
   their state is left as they made it; only a change to the ManyFW table
-  itself refuses. An unproven owned state (a changed table, a record from an
-  older rule shape, or an unreadable table) keeps the whole-ruleset guards,
-  which still refuse a changed table.
+  itself refuses, as does an unreadable table. Only a record whose owned
+  state this build cannot reconstruct (created by an earlier ManyFW) may use
+  the whole-ruleset fallback, only on the operator's manual rollback, and
+  only with a post-Apply fingerprint recorded on the success path. Owner
+  decision (2026-12-03, #58 re-audit): this scope was never published, so no
+  cross-version recovery is built; upgrades must be quiescent. Apply refuses
+  a recovery worker of another build, and automatic recovery does not touch
+  a pending record created under other recovery semantics.
 - **Exclusive creation and JSON.** First Apply creates the table exclusively;
   apply, checkpoint, and restore move to nftables JSON. Replacement and
   rollback delete the owned table only by its verified kernel handle.
@@ -884,6 +889,40 @@ changes above. The remediations, all within the experimental scope:
   refuses to checkpoint; both now run the same restorable-table check.
 - The recovery worker skipped an expired request while its own nft was not
   ready; expiry is now handled before the readiness-gated acknowledgement.
+
+A second, cross-family audit of those remediations was not clean. Its
+findings and remediations:
+
+- A failed or ambiguous submission recorded the live whole-ruleset
+  fingerprint as post-Apply proof, so the fallback could delete another
+  manager's marked table. That observation is now a diagnostic only; a
+  table in this build's format that is not what was applied refuses, and
+  the fallback is limited to unsupported historical records, on the
+  operator's path, with a success-path fingerprint.
+- The fallback compared one listing and deleted the handle of another. It
+  now compares and builds the restore from one listing.
+- The DNAT scanner treated `ip6 nexthdr` as the transport, scanned xtables
+  tokens as overlapping pairs (so quoted comments and values could read as
+  options), read an unbracketed IPv6 target as address and port, assumed
+  every nft-visible xtables target was in the iptables-save dump, and
+  rejected Docker targets with fields the verifier accepts. All fixed: only
+  transport-naming matches exclude, options consume their arguments and
+  quotes are data, IPv6 needs brackets for a port, an xt target counts
+  unless it correlates with the dump, and the own-target exemption reads
+  the verifier's fields.
+- Mixed versions: the worker's acknowledgement carries its recovery
+  semantics, version, and executable digest, which Apply requires to match;
+  records carry their semantics, and automatic recovery leaves a record
+  without them to the operator.
+- A hung submitter could outlive its CLI. The `nft` child is now killed
+  with the spawning thread (`PR_SET_PDEATHSIG`); the worker reports an
+  expired transaction whose lock stays held over 60 s.
+- `forward-check` reported drift for an identity planned on two host
+  addresses; it now checks each drop against the planned publication set.
+- The KVM CLI-kill delay could hit rollback batches and was observed by
+  polling. It is now one-shot for the CLI's apply batch, which the shim
+  commits from a subshell the death signal does not reach and marks at its
+  boundary.
 
 These change the recovery path, so they need the post-remediation review and
 fresh candidate-bound KVM evidence the [security gate](../SECURITY.md#applyrollback-design-gate)

@@ -631,7 +631,10 @@ fn expired_deadline_is_checked_last_and_abandons_the_prepared_batch() {
 #[test]
 fn prepared_nft_batch_rejects_a_malformed_document_before_starting_nft() {
     for document in ["not json", r#"{"nftables":7}"#] {
-        assert!(PreparedNftBatch::prepare(document).is_err(), "{document}");
+        assert!(
+            PreparedNftBatch::prepare(document, OWNERSHIP_DOMAIN).is_err(),
+            "{document}"
+        );
     }
 }
 
@@ -1005,7 +1008,9 @@ fn applied_listing(plan: &TransactionPlan, handle: u64) -> serde_json::Value {
     serde_json::json!({ "nftables": objects })
 }
 
-fn pending_record(plan: TransactionPlan, checkpoint: Checkpoint) -> TransactionRecord {
+/// A pending record created by an older build: no recovery-semantics
+/// marker in its plan.
+fn historical_record(plan: TransactionPlan, checkpoint: Checkpoint) -> TransactionRecord {
     TransactionRecord {
         plan,
         state: manyfw_core::transaction::TransactionState::Rollback,
@@ -1018,6 +1023,15 @@ fn pending_record(plan: TransactionPlan, checkpoint: Checkpoint) -> TransactionR
     }
 }
 
+/// A pending record created by this build.
+fn pending_record(plan: TransactionPlan, checkpoint: Checkpoint) -> TransactionRecord {
+    let mut record = historical_record(plan, checkpoint);
+    record.plan.preconditions.push(format!(
+        "{RECOVERY_SEMANTICS_PRECONDITION_PREFIX}{RECOVERY_SEMANTICS}"
+    ));
+    record
+}
+
 #[test]
 fn owned_rollback_deletes_only_the_table_that_proved_as_applied() {
     use manyfw_core::transaction::OwnedRollbackState;
@@ -1027,7 +1041,7 @@ fn owned_rollback_deletes_only_the_table_that_proved_as_applied() {
     let applied = inspect_owned_table_json(applied_listing(&plan, OWNED_HANDLE)).unwrap();
     assert_eq!(
         classify_owned_table(&record, Some(&applied)).unwrap(),
-        Some(OwnedRollbackState::AsApplied)
+        OwnedRollbackState::AsApplied
     );
     let document: serde_json::Value = serde_json::from_str(
         &as_applied_rollback_document(&record, Some(&applied), &checkpoint).unwrap(),
@@ -1045,7 +1059,7 @@ fn owned_rollback_deletes_only_the_table_that_proved_as_applied() {
         inspect_owned_table_json(applied_listing(&other_plan, OWNED_HANDLE + 2)).unwrap();
     assert_eq!(
         classify_owned_table(&record, Some(&replacement)).unwrap(),
-        None
+        OwnedRollbackState::Changed
     );
     assert_eq!(
         as_applied_rollback_document(&record, Some(&replacement), &checkpoint),
@@ -1059,13 +1073,43 @@ fn owned_rollback_deletes_only_the_table_that_proved_as_applied() {
 }
 
 #[test]
-fn unproven_owned_tables_fall_back_to_the_whole_ruleset_guards() {
+fn a_failed_submission_with_another_marked_table_present_refuses() {
+    use manyfw_core::transaction::OwnedRollbackState;
+    // The batch failed because another marked inet manyfw table was already
+    // live. A failed apply records no post-Apply fingerprint, and the table
+    // is in this build's format but is not what was applied: `Changed`,
+    // which the runner refuses outright, never the whole-ruleset fallback.
     let plan = forward_target_plan();
     let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
-    let record = pending_record(plan.clone(), checkpoint);
+    let mut record = pending_record(plan, checkpoint);
+    record.post_apply_fingerprint = None;
+    let (other_plan, _, _) = interrupted_fixture();
+    let foreign_marked =
+        inspect_owned_table_json(applied_listing(&other_plan, OWNED_HANDLE + 5)).unwrap();
+    assert_eq!(
+        classify_owned_table(&record, Some(&foreign_marked)).unwrap(),
+        OwnedRollbackState::Changed
+    );
+    assert_eq!(NftBackend.automatic_recovery_blocked(&record), None);
+}
 
-    // A record made by an older build: its forward drop also matched the
-    // container address, a shape this build no longer reconstructs.
+#[test]
+fn records_without_this_builds_recovery_semantics_are_unsupported_and_blocked() {
+    use manyfw_core::transaction::OwnedRollbackState;
+    let plan = forward_target_plan();
+    let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
+    let record = historical_record(plan.clone(), checkpoint);
+
+    // Automatic recovery never acts on it, and says what the operator does.
+    let reason = NftBackend.automatic_recovery_blocked(&record).unwrap();
+    assert!(reason.contains("quiescent"), "{reason}");
+    assert!(
+        reason.contains("manyfw recover --rollback interrupted"),
+        "{reason}"
+    );
+
+    // Its forward drop also matched the container address, a shape this
+    // build no longer reconstructs.
     let mut old_shape = applied_listing(&plan, OWNED_HANDLE);
     let drop_rule = old_shape["nftables"]
         .as_array_mut()
@@ -1085,27 +1129,190 @@ fn unproven_owned_tables_fall_back_to_the_whole_ruleset_guards() {
     let old_shape = inspect_owned_table_json(old_shape).unwrap();
     assert_eq!(
         classify_owned_table(&record, Some(&old_shape)).unwrap(),
-        None
+        OwnedRollbackState::Unsupported
+    );
+    // The same shape under a record of this build is a changed table.
+    assert_eq!(
+        classify_owned_table(
+            &pending_record(plan.clone(), record.checkpoint.clone().unwrap()),
+            Some(&old_shape)
+        )
+        .unwrap(),
+        OwnedRollbackState::Changed
     );
 
-    // A legacy record without typed operations cannot prove anything either.
-    let mut legacy = record.clone();
-    for operation in &mut legacy.plan.operations {
+    // A record without typed operations cannot prove anything either, even
+    // with the marker.
+    let mut untyped = pending_record(plan.clone(), record.checkpoint.clone().unwrap());
+    for operation in &mut untyped.plan.operations {
         operation.planned_operation = None;
     }
     let applied = inspect_owned_table_json(applied_listing(&plan, OWNED_HANDLE)).unwrap();
-    assert_eq!(classify_owned_table(&legacy, Some(&applied)).unwrap(), None);
+    assert_eq!(
+        classify_owned_table(&untyped, Some(&applied)).unwrap(),
+        OwnedRollbackState::Unsupported
+    );
+    assert!(NftBackend.automatic_recovery_blocked(&untyped).is_some());
 
-    // A table missing while the checkpoint had one is not proven either:
-    // the whole-ruleset guards refuse it (the ruleset differs from both).
+    // A table missing while the checkpoint had one: changed for this
+    // build's records, unsupported for older ones.
     let populated = Checkpoint::new(
         BTreeMap::from([(format!("inet {TABLE}"), applied.canonical.clone())]),
         BTreeSet::new(),
         "before".into(),
     );
     assert_eq!(
-        classify_owned_table(&pending_record(plan, populated), None).unwrap(),
-        None
+        classify_owned_table(&pending_record(plan.clone(), populated.clone()), None).unwrap(),
+        OwnedRollbackState::Changed
+    );
+    assert_eq!(
+        classify_owned_table(&historical_record(plan, populated), None).unwrap(),
+        OwnedRollbackState::Unsupported
+    );
+}
+
+#[test]
+fn apply_accepts_only_an_acknowledgement_from_the_same_recovery_build() {
+    let (plan, checkpoint, _) = interrupted_fixture();
+    let request = serde_json::json!({"boot_id":"boot-1","deadline_wall":160});
+    let this = RecoveryIdentity {
+        semantics: RECOVERY_SEMANTICS.into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        build: "sha256:cli".into(),
+    };
+    let acknowledgement = |identity: &RecoveryIdentity| {
+        let mut ack = serde_json::json!({
+            "transaction_id": plan.transaction_id,
+            "ownership_domain": plan.ownership_domain,
+            "checkpoint_digest": checkpoint.integrity,
+            "boot_id": "boot-1",
+            "deadline_wall": 160,
+            "armed": true,
+            "worker_pid": 1
+        });
+        ack.as_object_mut().unwrap().extend(
+            identity
+                .acknowledgement_fields()
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        ack
+    };
+    check_recovery_acknowledgement(&acknowledgement(&this), &plan, &checkpoint, &request, &this)
+        .unwrap();
+    // A worker of another build, version, or recovery semantics (an
+    // upgrade that was not quiescent), or one that does not say: refused
+    // before anything is changed.
+    let mut older_worker = acknowledgement(&this);
+    older_worker
+        .as_object_mut()
+        .unwrap()
+        .remove("recovery_semantics");
+    for worker in [
+        acknowledgement(&RecoveryIdentity {
+            build: "sha256:old-worker".into(),
+            ..this.clone()
+        }),
+        acknowledgement(&RecoveryIdentity {
+            version: "0.3.0".into(),
+            ..this.clone()
+        }),
+        acknowledgement(&RecoveryIdentity {
+            semantics: "containers-v0".into(),
+            ..this.clone()
+        }),
+        older_worker,
+    ] {
+        let error = check_recovery_acknowledgement(&worker, &plan, &checkpoint, &request, &this)
+            .unwrap_err();
+        assert!(backend_message(&error).contains("quiescent"), "{worker}");
+    }
+    // The comparison is equality, not "at least": a CLI of other semantics
+    // refuses this worker too. (An older CLI does not run this check; the
+    // records it creates lack the semantics marker, so this worker blocks
+    // their automatic recovery instead.)
+    let older_cli = RecoveryIdentity {
+        semantics: "containers-v0".into(),
+        ..this.clone()
+    };
+    assert!(
+        check_recovery_acknowledgement(
+            &acknowledgement(&this),
+            &plan,
+            &checkpoint,
+            &request,
+            &older_cli
+        )
+        .is_err()
+    );
+    let identity = RecoveryIdentity::this_build().unwrap();
+    assert_eq!(identity.semantics, RECOVERY_SEMANTICS);
+    assert!(identity.build.starts_with("sha256:"));
+}
+
+#[test]
+fn the_whole_ruleset_fallback_compares_and_deletes_from_one_listing() {
+    let plan = forward_target_plan();
+    let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
+    let with_foreign = |mut listing: serde_json::Value| {
+        let objects = listing["nftables"].as_array_mut().unwrap();
+        objects.push(serde_json::json!({"table":{"family":"ip","name":"foreign","handle":3}}));
+        listing
+    };
+    let applied = with_foreign(applied_listing(&plan, OWNED_HANDLE));
+    let expected = ruleset_fingerprint(&applied).unwrap();
+
+    // The listing that matched the post-Apply fingerprint is the one whose
+    // handle the batch deletes; nothing else is listed.
+    let mut submitted = None;
+    fingerprint_guarded_rollback(
+        &expected,
+        &checkpoint,
+        || Ok(applied.clone()),
+        |document| {
+            submitted = Some(document.to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    let submitted: serde_json::Value = serde_json::from_str(&submitted.unwrap()).unwrap();
+    assert_eq!(
+        submitted["nftables"],
+        serde_json::json!([{"delete":{"table":{"family":"inet","handle":OWNED_HANDLE}}}])
+    );
+
+    // Replaced after the post-Apply fingerprint was recorded: the single
+    // listing no longer matches it, so nothing is submitted.
+    let (other_plan, _, _) = interrupted_fixture();
+    let replaced = with_foreign(applied_listing(&other_plan, OWNED_HANDLE + 9));
+    assert_eq!(
+        fingerprint_guarded_rollback(
+            &expected,
+            &checkpoint,
+            || Ok(replaced),
+            |_| panic!("a replaced table must not be deleted"),
+        ),
+        Err(TransactionError::OwnershipChanged)
+    );
+    // Recreated identically under a new handle: the fingerprint ignores
+    // handles, and the batch addresses the handle of this same listing.
+    let recreated = with_foreign(applied_listing(&plan, OWNED_HANDLE + 1));
+    let mut submitted = None;
+    fingerprint_guarded_rollback(
+        &expected,
+        &checkpoint,
+        || Ok(recreated),
+        |document| {
+            submitted = Some(document.to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(
+        submitted
+            .unwrap()
+            .contains(&format!("\"handle\":{}", OWNED_HANDLE + 1))
     );
 }
 
@@ -1142,9 +1349,9 @@ fn checkpoint_and_dry_run_share_the_restorable_table_check() {
 fn nft_batches_are_submitted_only_under_the_transaction_lock() {
     // This test binary never takes a FileStore domain lock, so no fence
     // exists: submission refuses before starting nft.
-    let error = nft_submission_fence().unwrap_err();
+    let error = nft_submission_fence(OWNERSHIP_DOMAIN).unwrap_err();
     assert!(backend_message(&error).contains("transaction lock"));
-    let Err(error) = PreparedNftBatch::prepare(r#"{"nftables":[]}"#) else {
+    let Err(error) = PreparedNftBatch::prepare(r#"{"nftables":[]}"#, OWNERSHIP_DOMAIN) else {
         panic!("a batch must not start without the transaction lock");
     };
     assert!(backend_message(&error).contains("transaction lock"));

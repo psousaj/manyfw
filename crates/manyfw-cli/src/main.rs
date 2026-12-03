@@ -712,9 +712,8 @@ fn run_apply(
     Ok(())
 }
 
-/// Lock key for the owned inet table. Keep the established key: pending
-/// transactions created before FORWARD support protect the same table.
-const APPLY_OWNERSHIP_DOMAIN: &str = "nft:inet:input";
+/// Lock key for the owned inet table (see `nft_apply::OWNERSHIP_DOMAIN`).
+const APPLY_OWNERSHIP_DOMAIN: &str = nft_apply::OWNERSHIP_DOMAIN;
 
 fn check_apply_opt_in(experimental: bool, timeout: u64) -> Result<(), String> {
     if !experimental {
@@ -788,16 +787,18 @@ fn apply_warnings(
     }
     if has_forward_rules {
         warnings.push(
-            "FORWARD drops match forwarded connections whose original destination was translated (DNAT) to the published host port and protocol (and host address, when the publication names one), whichever manager translated them, not container addresses, so they keep covering a recreated or readdressed container. Apply refused any other translation for that port it could see, but one added later is matched as well, and the drops stop covering the service if it moves to another host port or address: run `manyfw forward-check` to report either, then re-plan, bind, and Apply."
+            "FORWARD drops match forwarded connections whose original destination was translated (DNAT) to the published host port and protocol (and host address, when the publication names one), whichever manager translated them, not container addresses, so they keep covering a recreated or readdressed container. Apply refused the other translations for that port and protocol it could read, except those to the publication's own container address and port (Docker's mapping, or the same translation made by another manager), which the drops match too. A translation added later is matched as well, and the drops stop covering the service if it moves to another host port or address: run `manyfw forward-check` to report either, then re-plan, bind, and Apply."
                 .to_owned(),
         );
     }
     warnings
 }
 
-/// Transaction plan carrying the bundle's owned-state binding. The backend
-/// compares this binding with the live owned table under the transaction lock
-/// (preflight and checkpoint) and refuses on mismatch.
+/// Transaction plan carrying the bundle's owned-state binding and this
+/// build's recovery semantics. The backend compares the binding with the
+/// live owned table under the transaction lock (preflight and checkpoint)
+/// and refuses on mismatch; recovery refuses to act automatically on a
+/// record without the same semantics.
 fn bound_transaction_plan(
     bundle: &ApplyBundle,
     owned_state_binding: &str,
@@ -815,6 +816,11 @@ fn bound_transaction_plan(
     plan.preconditions.push(format!(
         "{}{owned_state_binding}",
         nft_apply::OWNED_STATE_PRECONDITION_PREFIX
+    ));
+    plan.preconditions.push(format!(
+        "{}{}",
+        nft_apply::RECOVERY_SEMANTICS_PRECONDITION_PREFIX,
+        nft_apply::RECOVERY_SEMANTICS
     ));
     Ok(plan)
 }
@@ -922,7 +928,9 @@ fn run_recovery_worker(
             LinuxClock,
             OsTokenSource,
         );
-        runner.rollback(transaction_id)?;
+        // The operator's explicit retry: it may also resolve a record that
+        // automatic recovery leaves blocked (see the diagnostic it records).
+        runner.rollback_by_operator(transaction_id)?;
         println!(
             "{}",
             serde_json::json!({"status":"rollback_retried", "transaction_id":transaction_id})
@@ -932,7 +940,11 @@ fn run_recovery_worker(
     if !watch {
         return Err("the independent recovery service must run with --watch".into());
     }
-    nft_apply::NftBackend::require_guest()?;
+    // Only the guest and privilege gate at startup: a worker whose nft does
+    // not run yet must still expire (abort) waiters that never mutated.
+    // Acknowledging a new transaction is what requires a working nft.
+    nft_apply::NftBackend::require_guest_environment()?;
+    let identity = nft_apply::RecoveryIdentity::this_build();
     let root = std::path::Path::new("/var/lib/manyfw");
     nft_apply::NftBackend::prepare_recovery_storage()?;
     let arm_dir = root.join("arm");
@@ -945,6 +957,7 @@ fn run_recovery_worker(
     );
     let mut reported_orphans = std::collections::BTreeSet::new();
     let mut rollback_retry_after = std::collections::BTreeMap::new();
+    let mut busy_alarms = BusyAlarms::default();
     loop {
         let records = match store.list() {
             Ok(records) => records,
@@ -1039,9 +1052,9 @@ fn run_recovery_worker(
                                         "INFO: independent recovery supervisor completed rollback retry for transaction {id}"
                                     );
                                 }
-                                Err(_) => {
+                                Err(error) => {
                                     eprintln!(
-                                        "CRITICAL: automatic rollback retry failed for transaction {id}; durable recovery record retained"
+                                        "CRITICAL: automatic rollback retry failed for transaction {id}; durable recovery record retained: {error}"
                                     );
                                 }
                             }
@@ -1054,9 +1067,10 @@ fn run_recovery_worker(
                 continue;
             }
             let checkpoint = record.checkpoint.as_ref();
-            let clock_reading = LinuxClock.now();
-            let request_expired = match (record.confirmed_deadline.as_ref(), clock_reading.as_ref())
-            {
+            let request_expired = || match (
+                record.confirmed_deadline.as_ref(),
+                LinuxClock.now().as_ref(),
+            ) {
                 (Some(deadline), Ok(reading)) => deadline.is_expired_at(reading),
                 _ => {
                     eprintln!("recovery clock/deadline unavailable; expiring conservatively");
@@ -1084,9 +1098,12 @@ fn run_recovery_worker(
                 record,
                 request_expired,
                 ack_path.exists(),
-                nft_apply::nft_runtime_ready,
                 || {
-                    let ack = serde_json::json!({
+                    nft_apply::nft_runtime_ready()?;
+                    identity.as_ref().map(|_| ()).map_err(ToString::to_string)
+                },
+                || {
+                    let mut ack = serde_json::json!({
                         "transaction_id": id,
                         "ownership_domain": record.plan.ownership_domain,
                         "checkpoint_digest": checkpoint.integrity,
@@ -1095,12 +1112,20 @@ fn run_recovery_worker(
                         "armed": true,
                         "worker_pid": std::process::id()
                     });
+                    if let (Ok(identity), Some(fields)) = (identity.as_ref(), ack.as_object_mut()) {
+                        if let Some(extra) = identity.acknowledgement_fields().as_object() {
+                            fields.extend(extra.clone());
+                        }
+                    }
                     write_worker_file(&ack_path, serde_json::to_vec(&ack)?)
                 },
             )?;
             if outcome == ArmOutcome::Resolved {
                 let _ = std::fs::remove_file(&ack_path);
                 let _ = std::fs::remove_file(&path);
+            }
+            if let Some(alarm) = busy_alarms.observe(id, outcome, std::time::Instant::now()) {
+                eprintln!("{alarm}");
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1111,8 +1136,47 @@ fn run_recovery_worker(
 enum ArmOutcome {
     /// The transaction reached a final state; its arm can be removed.
     Resolved,
-    /// Still pending (or busy); look again on the next pass.
+    /// Still pending; look again on the next pass.
     Pending,
+    /// Expired, but its transaction lock is held by someone else (an nft
+    /// submitter that is still running, or another ManyFW process).
+    Busy,
+}
+
+/// How long an expired transaction may stay `Busy` before the worker
+/// raises a critical diagnostic about whoever holds its lock.
+const BUSY_ALARM_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Tracks expired transactions whose lock stays held, so the worker says so
+/// once instead of waiting silently.
+#[derive(Debug, Default)]
+struct BusyAlarms {
+    since: std::collections::BTreeMap<String, (std::time::Instant, bool)>,
+}
+
+impl BusyAlarms {
+    /// Records this pass' outcome; returns the critical diagnostic once the
+    /// lock has stayed held for [`BUSY_ALARM_AFTER`].
+    fn observe(
+        &mut self,
+        id: &str,
+        outcome: ArmOutcome,
+        now: std::time::Instant,
+    ) -> Option<String> {
+        if outcome != ArmOutcome::Busy {
+            self.since.remove(id);
+            return None;
+        }
+        let (first, reported) = self.since.entry(id.to_owned()).or_insert((now, false));
+        if *reported || now.duration_since(*first) < BUSY_ALARM_AFTER {
+            return None;
+        }
+        *reported = true;
+        Some(format!(
+            "CRITICAL: transaction {id} expired more than {} s ago but its transaction lock is still held, so it cannot be rolled back: an nft process submitting its batch is still running, or another ManyFW process holds the lock. Recovery keeps waiting; find the holder (for example `fuser -v /var/lib/manyfw/transactions/*.lock`) and let it finish or stop it",
+            BUSY_ALARM_AFTER.as_secs()
+        ))
+    }
 }
 
 /// One watcher pass over a valid recovery arm that matches its record.
@@ -1120,16 +1184,18 @@ enum ArmOutcome {
 /// An expired request is resolved first, through the runner's locked
 /// rollback (state that may have changed) or abort (state that cannot
 /// have), whether or not it was ever acknowledged and whatever the worker's
-/// nft readiness: a waiter that died, or a worker that cannot run nft, must
-/// not strand it. Only a new acknowledgement is gated on readiness, so
-/// Apply never proceeds on a transaction this worker could not roll back.
+/// readiness: a waiter that died, or a worker that cannot run nft, must not
+/// strand it. Only a new acknowledgement is gated on readiness (the worker's
+/// nft runs and its recovery identity is known), and the deadline is
+/// sampled again after that check, right before the acknowledgement is
+/// written, so a request that expired meanwhile is never acknowledged.
 fn service_recovery_arm<B, S, C, T>(
     runner: &manyfw_core::transaction::TransactionRunner<B, S, C, T>,
     id: &str,
     record: &manyfw_core::transaction::TransactionRecord,
-    request_expired: bool,
+    request_expired: impl Fn() -> bool,
     acknowledged: bool,
-    nft_ready: impl FnOnce() -> Result<(), String>,
+    ready: impl FnOnce() -> Result<(), String>,
     acknowledge: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<ArmOutcome>
 where
@@ -1138,23 +1204,31 @@ where
     C: manyfw_core::transaction::Clock,
     T: manyfw_core::transaction::TokenSource,
 {
-    if request_expired {
+    if request_expired() {
         let result = if record.state.may_have_mutated() {
             runner.rollback(id)
         } else {
             runner.abort(id)
         };
-        return Ok(if result.is_ok() {
-            ArmOutcome::Resolved
-        } else {
-            ArmOutcome::Pending
+        return Ok(match result {
+            Ok(()) => ArmOutcome::Resolved,
+            Err(manyfw_core::transaction::TransactionError::Busy) => ArmOutcome::Busy,
+            Err(error) => {
+                eprintln!("CRITICAL: expired transaction {id} is not resolved: {error}");
+                ArmOutcome::Pending
+            }
         });
     }
     if !acknowledged {
-        if let Err(reason) = nft_ready() {
+        if let Err(reason) = ready() {
             eprintln!(
-                "CRITICAL: not acknowledging transaction {id}: the recovery worker cannot run nft: {reason}"
+                "CRITICAL: not acknowledging transaction {id}: the recovery worker cannot run nft or identify its build: {reason}"
             );
+            return Ok(ArmOutcome::Pending);
+        }
+        if request_expired() {
+            // Expired during the readiness check: never acknowledge it; the
+            // next pass resolves it.
             return Ok(ArmOutcome::Pending);
         }
         acknowledge()?;

@@ -273,8 +273,10 @@ seam3_forward_cli_kill_rollback() {
     issue51_snapshot_iptables "$name" before
     bound=$(bind_plan "/tmp/issue51-plan-$name.json")
     # The shim holds the batch this long before handing it to the real nft;
-    # it outlives the deadline below by a wide margin.
+    # it outlives the deadline below by a wide margin. The delay is one-shot
+    # and applies only to this CLI's apply batch, never to a rollback.
     child_delay=$(scaled 60)
+    vm_ssh sudo rm -f /run/manyfw-issue24/apply-batch-committed
     vm_ssh sudo bash -c 'printf "%s\n" "$1" >/run/manyfw-issue24/delay-apply' _ "$child_delay"
     vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout "$3" --file "$1" >"$2.log" 2>&1 </dev/null & echo $! >"$2.pid"' \
         _ "$bound" "/tmp/$name-cli" "$deadline"
@@ -284,23 +286,24 @@ seam3_forward_cli_kill_rollback() {
     save_status "$name-transaction-id" "$kill_id"
     # Recovery before the child commits: the deadline (armed before the
     # Applying state, so before the kill) has passed and the worker is
-    # trying to roll back, but the nft child still holds the lock.
+    # trying to roll back, but the outstanding submission still holds the
+    # transaction lock.
     sleep "$((deadline + 6))"
     state=$(seam3_transaction_state "$kill_id")
     seam3_capture_record "$kill_id" "$evidence/$name-record-before-child-commit.json"
     seam3_owned_table_snapshot "$evidence/$name-before-child-commit.json"
     printf 'state_after_deadline=%s\nexpected_state=applying\nchild_delay_seconds=%s\n' \
         "$state" "$child_delay" >"$evidence/$name-before-child-commit-state.txt"
+    vm_ssh sudo test ! -e /run/manyfw-issue24/apply-batch-committed \
+        || die "the delayed nft child committed before the deadline; recovery-before-commit was not exercised: $name"
     assert_same_json_ignoring_counters "$evidence/$name-checkpoint-before.json" \
         "$evidence/$name-before-child-commit.json" \
-        || die "the delayed nft child committed before the deadline; recovery-before-commit was not exercised: $name"
+        || die "the owned table changed before the delayed batch committed: $name"
     [[ "$state" == applying ]] \
         || die "recovery decided the transaction ($state) while its nft child could still commit: $name"
-    # The surviving child commits the FORWARD batch, then exits.
+    # The surviving submission commits the FORWARD batch; the shim marks it.
     for _ in $(seq 1 "$(scaled 90)"); do
-        seam3_owned_table_snapshot "$evidence/$name-applied-state.json"
-        if ! assert_same_json_ignoring_counters "$evidence/$name-checkpoint-before.json" \
-            "$evidence/$name-applied-state.json" 2>/dev/null; then
+        if vm_ssh sudo test -e /run/manyfw-issue24/apply-batch-committed; then
             committed=yes
             break
         fi

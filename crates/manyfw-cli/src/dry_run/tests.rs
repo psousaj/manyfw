@@ -81,6 +81,14 @@ impl AdmissionProbe for RecordingProbe {
                 .contains(&format!("manyfw-owned-state-v1:{BOUND_DIGEST}")),
             "the dry-run plan must carry the bundle's binding"
         );
+        assert!(
+            plan.preconditions.contains(&format!(
+                "{}{}",
+                crate::nft_apply::RECOVERY_SEMANTICS_PRECONDITION_PREFIX,
+                crate::nft_apply::RECOVERY_SEMANTICS
+            )),
+            "Apply's plan must record the recovery semantics it is created under"
+        );
         self.step("check_owned_state_binding")
     }
     fn check_restorable_owned_table(&self) -> TxResult<()> {

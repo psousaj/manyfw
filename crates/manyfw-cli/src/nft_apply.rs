@@ -169,38 +169,115 @@ fn rollback_document(
         .map_err(|_| TransactionError::CorruptCheckpoint)
 }
 
+/// Recovery semantics of this build: FORWARD drops match the translated
+/// publication, and every nft batch runs in a child that holds the
+/// transaction lock. Recorded in each transaction plan and in the worker's
+/// acknowledgement; Apply and recovery require them to match.
+pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1";
+/// Transaction-plan precondition recording [`RECOVERY_SEMANTICS`].
+pub(crate) const RECOVERY_SEMANTICS_PRECONDITION_PREFIX: &str = "manyfw-recovery-semantics:";
+/// The one ownership domain this backend manages (`inet manyfw`). Keep the
+/// established key: older records protect the same table.
+pub(crate) const OWNERSHIP_DOMAIN: &str = "nft:inet:input";
+
+/// True when `record` was created under this build's recovery semantics,
+/// with typed operations throughout.
+fn record_has_current_recovery_semantics(record: &TransactionRecord) -> bool {
+    let marker = format!("{RECOVERY_SEMANTICS_PRECONDITION_PREFIX}{RECOVERY_SEMANTICS}");
+    record.plan.preconditions.contains(&marker)
+        && record
+            .plan
+            .operations
+            .iter()
+            .all(|operation| operation.planned_operation.is_some())
+}
+
 /// Where the owned table stands for `record`, judged from one listing.
 ///
 /// `AtCheckpoint` and `AsApplied` are proven by exact comparison. Anything
-/// else is `None`: a changed table, but also one this build cannot
-/// reconstruct (a record written with an older rule shape, or without typed
-/// operations). The runner then applies its whole-ruleset guards, which
-/// still refuse a changed owned table because the full ruleset no longer
-/// equals the post-Apply fingerprint.
+/// else is `Changed` for a record of this build's format, and `Unsupported`
+/// for one this build cannot reconstruct (created under other recovery
+/// semantics, for example when FORWARD drops matched container addresses,
+/// or without typed operations); the runner then needs an operator.
 fn classify_owned_table(
     record: &TransactionRecord,
     current: Option<&OwnedTable>,
-) -> TxResult<Option<manyfw_core::transaction::OwnedRollbackState>> {
+) -> TxResult<manyfw_core::transaction::OwnedRollbackState> {
     use manyfw_core::transaction::OwnedRollbackState;
     let checkpoint = record
         .checkpoint
         .as_ref()
         .ok_or(TransactionError::CorruptCheckpoint)?;
     let saved = checkpoint.owned_resources.get(&format!("inet {TABLE}"));
+    let unproven = if record_has_current_recovery_semantics(record) {
+        OwnedRollbackState::Changed
+    } else {
+        OwnedRollbackState::Unsupported
+    };
     let current = match (current, saved) {
-        (None, None) => return Ok(Some(OwnedRollbackState::AtCheckpoint)),
-        (None, Some(_)) => return Ok(None),
+        (None, None) => return Ok(OwnedRollbackState::AtCheckpoint),
+        (None, Some(_)) => return Ok(unproven),
         (Some(current), Some(saved)) if owned_table_json_equal(&current.canonical, saved)? => {
-            return Ok(Some(OwnedRollbackState::AtCheckpoint));
+            return Ok(OwnedRollbackState::AtCheckpoint);
         }
         (Some(current), _) => current,
     };
     let Ok(listed) = serde_json::from_str::<serde_json::Value>(&current.canonical) else {
-        return Ok(None);
+        return Ok(unproven);
     };
-    Ok(NftBackend::verify_interrupted_plan(&record.plan, &listed)
-        .is_ok()
-        .then_some(OwnedRollbackState::AsApplied))
+    Ok(
+        if NftBackend::verify_interrupted_plan(&record.plan, &listed).is_ok() {
+            OwnedRollbackState::AsApplied
+        } else {
+            unproven
+        },
+    )
+}
+
+/// The verified owned table inside a whole-ruleset listing, with the handle
+/// that listing reports for it; `None` when the listing has no ManyFW table.
+fn owned_table_in_ruleset(ruleset: &serde_json::Value) -> TxResult<Option<OwnedTable>> {
+    let owned = ruleset["nftables"]
+        .as_array()
+        .ok_or_else(|| backend_error("nftables ruleset lacks object list"))?
+        .iter()
+        .filter(|entry| is_owned_object(entry))
+        .cloned()
+        .collect::<Vec<_>>();
+    if owned.is_empty() {
+        return Ok(None);
+    }
+    inspect_owned_table_json(serde_json::json!({ "nftables": owned })).map(Some)
+}
+
+/// The whole-ruleset fingerprint Apply binds a transaction to: counters and
+/// handles removed, independent objects in a stable order.
+fn ruleset_fingerprint(ruleset: &serde_json::Value) -> TxResult<String> {
+    let mut normalized = ruleset.clone();
+    strip_volatile_counters(&mut normalized);
+    normalize_ruleset_object_order(&mut normalized);
+    let serialized = serde_json::to_string(&normalized)
+        .map_err(|error| backend_error(&format!("cannot canonicalize nftables state: {error}")))?;
+    Ok(fingerprint(&serialized))
+}
+
+/// The whole-ruleset fallback: from one listing, refuse unless its
+/// fingerprint is the `expected` post-Apply one, then restore the checkpoint
+/// by deleting the owned table's handle in that same listing.
+fn fingerprint_guarded_rollback(
+    expected: &str,
+    checkpoint: &Checkpoint,
+    list_ruleset: impl FnOnce() -> TxResult<serde_json::Value>,
+    submit: impl FnOnce(&str) -> TxResult<()>,
+) -> TxResult<()> {
+    let ruleset = list_ruleset()?;
+    if ruleset_fingerprint(&ruleset)? != expected {
+        return Err(TransactionError::OwnershipChanged);
+    }
+    match rollback_document(owned_table_in_ruleset(&ruleset)?.as_ref(), checkpoint)? {
+        Some(document) => submit(&document),
+        None => Ok(()),
+    }
 }
 
 /// The owned-scope rollback batch, built only from a listing that itself
@@ -212,7 +289,7 @@ fn as_applied_rollback_document(
     checkpoint: &Checkpoint,
 ) -> TxResult<String> {
     if classify_owned_table(record, current)?
-        != Some(manyfw_core::transaction::OwnedRollbackState::AsApplied)
+        != manyfw_core::transaction::OwnedRollbackState::AsApplied
     {
         return Err(TransactionError::OwnershipChanged);
     }
@@ -432,10 +509,11 @@ impl NftBackend {
         Ok(())
     }
 
-    /// Gate shared with recovery and read-only inspection. It deliberately
-    /// does not check the executable's ownership: recovery must stay
-    /// available, so those commands only warn (`warn_if_untrusted_executable`).
-    pub(crate) fn require_guest() -> TxResult<()> {
+    /// Root in a marked KVM guest, without the nft readiness check. The
+    /// recovery worker starts with this alone, so it can still expire waiters
+    /// that never mutated while its nft does not run; every path that reads
+    /// or writes nftables state checks nft on its own.
+    pub(crate) fn require_guest_environment() -> TxResult<()> {
         Self::require_root()?;
         if !std::path::Path::new("/etc/manyfw-disposable-vm").is_file() {
             return Err(backend_error("not a marked ManyFW disposable guest"));
@@ -443,6 +521,14 @@ impl NftBackend {
         if !kvm_guest_detected() {
             return Err(backend_error("target is not a verified KVM guest"));
         }
+        Ok(())
+    }
+
+    /// Gate shared with recovery and read-only inspection. It deliberately
+    /// does not check the executable's ownership: recovery must stay
+    /// available, so those commands only warn (`warn_if_untrusted_executable`).
+    pub(crate) fn require_guest() -> TxResult<()> {
+        Self::require_guest_environment()?;
         if let Err(reason) = nft_runtime_ready() {
             return Err(backend_error(&reason));
         }
@@ -724,13 +810,7 @@ fn validate_plan_structure_against(
 
 impl NftBackend {
     pub(crate) fn transaction_fingerprint(&self) -> TxResult<String> {
-        let mut ruleset = self.ruleset()?;
-        strip_volatile_counters(&mut ruleset);
-        normalize_ruleset_object_order(&mut ruleset);
-        let serialized = serde_json::to_string(&ruleset).map_err(|error| {
-            backend_error(&format!("cannot canonicalize nftables state: {error}"))
-        })?;
-        Ok(fingerprint(&serialized))
+        ruleset_fingerprint(&self.ruleset()?)
     }
 
     fn arm_recovery(
@@ -766,16 +846,13 @@ impl NftBackend {
                     .map_err(|error| TransactionError::Store(error.to_string()))?;
                 let value: serde_json::Value = serde_json::from_slice(&data)
                     .map_err(|_| backend_error("invalid recovery arm acknowledgement"))?;
-                if value["transaction_id"] == plan.transaction_id
-                    && value["ownership_domain"] == plan.ownership_domain
-                    && value["armed"] == true
-                    && value["checkpoint_digest"] == checkpoint.integrity
-                    && value["boot_id"] == request["boot_id"]
-                    && value["deadline_wall"] == request["deadline_wall"]
-                {
-                    return Ok(());
-                }
-                return Err(backend_error("recovery arm acknowledgement mismatch"));
+                return check_recovery_acknowledgement(
+                    &value,
+                    plan,
+                    checkpoint,
+                    &request,
+                    &RecoveryIdentity::this_build()?,
+                );
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -1258,7 +1335,7 @@ fn check_forward_docker_targets_with(
         return Err(backend_error("live Docker observation is incomplete"));
     }
 
-    for operation in forward_rules {
+    for operation in forward_rules.iter().copied() {
         let PlanOperation::EnsureRule {
             destination: Selector::Docker(selector),
             action: Action::Deny,
@@ -1402,20 +1479,62 @@ fn check_forward_docker_targets_with(
                         "{selector} no longer publishes host port {host_port}; the drop now matches nothing of it. Rediscover, re-plan, bind, and Apply"
                     )));
                 }
-                // The drop matches the planned host address (every address
-                // of the family when it named none). A publication now on
-                // an address outside it has moved or widened.
+                // Each drop matches its planned host address (every address
+                // of the family when it named none). The plan may drop the
+                // same identity, protocol, and port on several addresses:
+                // a publication covered by a sibling drop is not drift, but
+                // one no planned drop covers has moved or widened.
+                let covers = |planned: Option<std::net::IpAddr>,
+                              observed: Option<std::net::IpAddr>| {
+                    planned.is_none() || observed == planned
+                };
+                let planned_publications = forward_rules
+                    .iter()
+                    .filter_map(|other| match other {
+                        PlanOperation::EnsureRule {
+                            destination: Selector::Docker(other_selector),
+                            family: other_family,
+                            protocol: other_protocol,
+                            host_port: Some(other_port),
+                            host_address: other_address,
+                            ..
+                        } if other_selector == selector
+                            && other_family == family
+                            && other_protocol == protocol
+                            && other_port == host_port =>
+                        {
+                            Some((**other_address).filter(|address| !address.is_unspecified()))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
                 if selector_endpoints.iter().any(|endpoint| {
-                    planned_address.is_some_and(|planned| endpoint.host.address != Some(planned))
+                    !planned_publications
+                        .iter()
+                        .any(|planned| covers(*planned, endpoint.host.address))
                 }) {
                     return Ok(Some(format!(
-                        "{selector} now publishes host port {host_port} on an address the drop does not match; the drop no longer covers that publication. Rediscover, re-plan, bind, and Apply"
+                        "{selector} now publishes host port {host_port} on an address no planned drop matches; the drops no longer cover that publication. Rediscover, re-plan, bind, and Apply"
                     )));
                 }
-                // Verify each live publication as it is now: its observed
-                // address, container port, and container addresses.
+                let own_endpoints = selector_endpoints
+                    .iter()
+                    .filter(|endpoint| covers(planned_address, endpoint.host.address))
+                    .collect::<Vec<_>>();
+                if own_endpoints.is_empty() {
+                    return Ok(Some(format!(
+                        "{selector} no longer publishes host port {host_port} on {}; that drop now matches nothing of it. Rediscover, re-plan, bind, and Apply",
+                        planned_address.map_or_else(
+                            || "any address".to_owned(),
+                            |address| address.to_string()
+                        )
+                    )));
+                }
+                // Verify each live publication this drop covers as it is
+                // now: its observed address, container port, and container
+                // addresses (siblings are verified by their own drops).
                 let mut mappings = Vec::new();
-                for endpoint in &selector_endpoints {
+                for endpoint in own_endpoints {
                     let targets = family_addresses(endpoint);
                     if targets.is_empty() {
                         return Err(backend_error(&format!(
@@ -1503,7 +1622,10 @@ impl TransactionBackend for NftBackend {
         if absent_reboot_fingerprint(self.ruleset()?)? != before {
             return Err(TransactionError::OwnershipChanged);
         }
-        run_nft_json(&reboot_restore_script(saved)?)?;
+        run_nft_json(
+            &reboot_restore_script(saved)?,
+            &record.plan.ownership_domain,
+        )?;
         let restored = self
             .owned_table()?
             .ok_or(TransactionError::OwnershipChanged)?;
@@ -1580,13 +1702,45 @@ impl TransactionBackend for NftBackend {
         &self,
         record: &TransactionRecord,
     ) -> TxResult<Option<manyfw_core::transaction::OwnedRollbackState>> {
-        // An unreadable or unverifiable table is not proof of anything: the
-        // runner's whole-ruleset guards decide, and their own read of the
-        // same table reports the underlying error.
-        match self.inspect_owned_table() {
-            Ok(current) => classify_owned_table(record, current.as_ref()),
-            Err(_) => Ok(None),
-        }
+        // A read failure is reported as itself and refuses; a marked table
+        // that fails verification is a changed owned state.
+        let current = match self.inspect_owned_table() {
+            Err(TransactionError::OwnershipChanged) => {
+                return Ok(Some(if record_has_current_recovery_semantics(record) {
+                    manyfw_core::transaction::OwnedRollbackState::Changed
+                } else {
+                    manyfw_core::transaction::OwnedRollbackState::Unsupported
+                }));
+            }
+            other => other?,
+        };
+        classify_owned_table(record, current.as_ref()).map(Some)
+    }
+
+    fn automatic_recovery_blocked(&self, record: &TransactionRecord) -> Option<String> {
+        (!record_has_current_recovery_semantics(record)).then(|| {
+            let id = &record.plan.transaction_id;
+            format!(
+                "transaction {id} was created by a ManyFW without the current recovery semantics ({RECOVERY_SEMANTICS}); an nft batch it submitted may still be running without holding the transaction lock, and its owned state may be in a format this build cannot verify. Upgrades must be quiescent. Make sure no nft process of that transaction is still running (wait for it or kill it), check the inet manyfw table, then run `manyfw recover --rollback {id}`"
+            )
+        })
+    }
+
+    fn rollback_if_fingerprint(
+        &self,
+        expected: &str,
+        record: &TransactionRecord,
+        checkpoint: &Checkpoint,
+    ) -> TxResult<()> {
+        // One listing decides both: the whole-ruleset comparison, and the
+        // handle the restore deletes. A table replaced after this listing no
+        // longer has that handle, so the atomic batch fails.
+        fingerprint_guarded_rollback(
+            expected,
+            checkpoint,
+            || self.ruleset(),
+            |document| run_nft_json(document, &record.plan.ownership_domain),
+        )
     }
 
     fn rollback_owned(&self, record: &TransactionRecord, checkpoint: &Checkpoint) -> TxResult<()> {
@@ -1595,11 +1749,10 @@ impl TransactionBackend for NftBackend {
         // runner's classification refuses here; one replaced after this
         // listing no longer has the handle, so the atomic batch fails.
         let current = self.inspect_owned_table()?;
-        run_nft_json(&as_applied_rollback_document(
-            record,
-            current.as_ref(),
-            checkpoint,
-        )?)
+        run_nft_json(
+            &as_applied_rollback_document(record, current.as_ref(), checkpoint)?,
+            &record.plan.ownership_domain,
+        )
     }
 
     fn is_checkpoint_restored(
@@ -1623,7 +1776,7 @@ impl TransactionBackend for NftBackend {
         run_after_forward_revalidation(
             plan,
             || validate_live_forward_targets(plan),
-            || run_nft_json(&artifact.document),
+            || run_nft_json(&artifact.document, &plan.ownership_domain),
         )?;
         Ok(ApplyReport {
             complete: true,
@@ -1647,7 +1800,7 @@ impl TransactionBackend for NftBackend {
             || validate_live_forward_targets(&record.plan).map_err(refused_before_mutation),
             || {
                 submit_after_guard(
-                    || PreparedNftBatch::prepare(&artifact.document),
+                    || PreparedNftBatch::prepare(&artifact.document, &record.plan.ownership_domain),
                     before_mutation,
                     PreparedNftBatch::abandon,
                     PreparedNftBatch::submit,
@@ -1668,7 +1821,7 @@ impl TransactionBackend for NftBackend {
     fn rollback(&self, checkpoint: &Checkpoint) -> TxResult<()> {
         let current = self.inspect_owned_table()?;
         match rollback_document(current.as_ref(), checkpoint)? {
-            Some(document) => run_nft_json(&document),
+            Some(document) => run_nft_json(&document, OWNERSHIP_DOMAIN),
             None => Ok(()),
         }
     }
@@ -1686,9 +1839,93 @@ impl TransactionBackend for NftBackend {
         // foreign drop added after commit cannot block restoring the checkpoint.
         self.validate_plan_structure(plan)?;
         self.verify_owned_rules(plan)?;
+        // The guard and the delete handle come from the same listing.
         let state = self.ruleset()?;
-        guarded_interrupted_rollback(plan, checkpoint, &state, || self.rollback(checkpoint))
+        guarded_interrupted_rollback(plan, checkpoint, &state, || {
+            match rollback_document(owned_table_in_ruleset(&state)?.as_ref(), checkpoint)? {
+                Some(document) => run_nft_json(&document, &plan.ownership_domain),
+                None => Ok(()),
+            }
+        })
     }
+}
+
+/// What a recovery worker runs: the recovery semantics, the package
+/// version, and the SHA-256 of its executable image. Apply refuses, before
+/// any change, to proceed on an acknowledgement from a worker whose identity
+/// differs from its own: upgrades must be quiescent (no pending transaction,
+/// worker restarted on the new binary), and no cross-version recovery is
+/// attempted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecoveryIdentity {
+    pub(crate) semantics: String,
+    pub(crate) version: String,
+    pub(crate) build: String,
+}
+
+impl RecoveryIdentity {
+    /// The identity of the running executable (`/proc/self/exe`, which is
+    /// the image this process runs even if the file was replaced since).
+    pub(crate) fn this_build() -> TxResult<Self> {
+        static BUILD: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+        let build = BUILD
+            .get_or_init(|| {
+                std::fs::read("/proc/self/exe")
+                    .map(|image| format!("sha256:{:x}", Sha256::digest(&image)))
+                    .map_err(|error| format!("cannot read the running executable: {error}"))
+            })
+            .clone()
+            .map_err(|error| backend_error(&error))?;
+        Ok(Self {
+            semantics: RECOVERY_SEMANTICS.to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            build,
+        })
+    }
+
+    /// Fields the worker adds to its acknowledgement.
+    pub(crate) fn acknowledgement_fields(&self) -> serde_json::Value {
+        serde_json::json!({
+            "recovery_semantics": self.semantics,
+            "manyfw_version": self.version,
+            "manyfw_build": self.build,
+        })
+    }
+}
+
+/// Accepts a worker acknowledgement only for this exact arm request, from a
+/// worker with the same recovery identity as this CLI.
+fn check_recovery_acknowledgement(
+    value: &serde_json::Value,
+    plan: &TransactionPlan,
+    checkpoint: &Checkpoint,
+    request: &serde_json::Value,
+    identity: &RecoveryIdentity,
+) -> TxResult<()> {
+    if value["transaction_id"] != plan.transaction_id
+        || value["ownership_domain"] != plan.ownership_domain
+        || value["armed"] != true
+        || value["checkpoint_digest"] != checkpoint.integrity
+        || value["boot_id"] != request["boot_id"]
+        || value["deadline_wall"] != request["deadline_wall"]
+    {
+        return Err(backend_error("recovery arm acknowledgement mismatch"));
+    }
+    if value["recovery_semantics"] != identity.semantics.as_str()
+        || value["manyfw_version"] != identity.version.as_str()
+        || value["manyfw_build"] != identity.build.as_str()
+    {
+        return Err(backend_error(&format!(
+            "the recovery supervisor runs a different ManyFW build (semantics {}, version {}, build {}) than this CLI (semantics {}, version {}, build {}); upgrades must be quiescent: with no pending transaction, restart the recovery supervisor on the installed binary, then Apply again",
+            value["recovery_semantics"].as_str().unwrap_or("unknown"),
+            value["manyfw_version"].as_str().unwrap_or("unknown"),
+            value["manyfw_build"].as_str().unwrap_or("unknown"),
+            identity.semantics,
+            identity.version,
+            identity.build,
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn recovery_arm_path(
@@ -3145,22 +3382,20 @@ fn nft_ports(ports: &PortScope) -> TxResult<String> {
     }
 }
 
-fn run_nft_json(document: &str) -> TxResult<()> {
-    PreparedNftBatch::prepare(document)?.submit()
+fn run_nft_json(document: &str, domain: &str) -> TxResult<()> {
+    PreparedNftBatch::prepare(document, domain)?.submit()
 }
 
-/// The transaction lock this process holds, for the `nft` child to inherit.
-/// A batch is only ever submitted under that lock; without it there is
-/// nothing to keep recovery from judging the state while the batch can still
-/// commit, so submission refuses.
-fn nft_submission_fence() -> TxResult<manyfw_core::transaction::SubmissionFence> {
-    let fence = manyfw_core::transaction::SubmissionFence::current()?;
-    if fence.is_empty() {
-        return Err(backend_error(
-            "an nft batch is submitted only under the ManyFW transaction lock, and this process holds none",
-        ));
-    }
-    Ok(fence)
+/// The lock this process holds for the transaction's `domain`, for the
+/// `nft` child to inherit. A batch is only ever submitted under that lock;
+/// without it there is nothing to keep recovery from judging the state
+/// while the batch can still commit, so submission refuses.
+fn nft_submission_fence(domain: &str) -> TxResult<manyfw_core::transaction::SubmissionFence> {
+    manyfw_core::transaction::SubmissionFence::for_domain(domain).map_err(|_| {
+        backend_error(&format!(
+            "an nft batch is submitted only under the ManyFW transaction lock, and this process holds none for {domain}"
+        ))
+    })
 }
 
 /// A validated batch with its `nft --json --file -` process started and
@@ -3171,27 +3406,30 @@ fn nft_submission_fence() -> TxResult<manyfw_core::transaction::SubmissionFence>
 /// The `nft` child inherits the transaction lock (the submission fence) and
 /// holds it until it exits. If this process dies after handing over the
 /// batch, recovery cannot take the lock, and so cannot record a rollback,
-/// until the batch has committed or failed.
+/// until the batch has committed or failed. The child is also killed when
+/// the thread that spawned it exits (`PR_SET_PDEATHSIG`); ManyFW runs every
+/// transaction, and so every submission, on the process' main thread, which
+/// lives for the whole transaction.
 struct PreparedNftBatch {
     child: std::process::Child,
     document: String,
 }
 
 impl PreparedNftBatch {
-    fn prepare(document: &str) -> TxResult<Self> {
+    fn prepare(document: &str, domain: &str) -> TxResult<Self> {
         let value: serde_json::Value = serde_json::from_str(document)
             .map_err(|_| backend_error("invalid nftables JSON change artifact"))?;
         if value["nftables"].as_array().is_none() {
             return Err(backend_error("nftables JSON artifact lacks commands"));
         }
-        let fence = nft_submission_fence()?;
+        let fence = nft_submission_fence(domain)?;
         let mut command = Command::new("nft");
         command
             .args(["--json", "--file", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        fence.inherit_into(&mut command);
+        fence.configure_submitter(&mut command);
         let child = command
             .spawn()
             .map_err(|error| backend_error(&format!("cannot start nft: {error}")))?;

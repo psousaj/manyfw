@@ -117,12 +117,19 @@ if [[ "$batch_file" == - ]]; then
         printf 'issue24 test shim refused an nftables flush command\n' >&2
         exit 44
     fi
-    if batch_has_apply "$batch" \
-        && [[ -e /run/manyfw-issue24/delay-apply ]]; then
-        # The file may hold the delay in seconds; empty (touch) means 8.
-        delay=$(cat /run/manyfw-issue24/delay-apply 2>/dev/null || true)
+    # One-shot delay for the designated submission only: the first apply
+    # batch of a `manyfw apply` CLI after a scenario created the delay file.
+    # The rename consumes the file atomically, so a later batch (the CLI's or
+    # the worker's rollback, which can also create the table) is never
+    # delayed. The file may hold the delay in seconds; empty (touch) means 8.
+    delayed_apply=no
+    if [[ "$manyfw_caller" == yes && "$caller_cmd" == *" apply "* ]] \
+        && batch_has_apply "$batch" \
+        && mv -f /run/manyfw-issue24/delay-apply "/run/manyfw-issue24/delay-apply.consumed.$$" 2>/dev/null; then
+        delay=$(cat "/run/manyfw-issue24/delay-apply.consumed.$$" 2>/dev/null || true)
+        rm -f "/run/manyfw-issue24/delay-apply.consumed.$$"
         [[ "$delay" =~ ^[0-9]+$ ]] || delay=8
-        sleep "$delay"
+        delayed_apply=yes
     fi
     if batch_has_apply "$batch" \
         && [[ -e /run/manyfw-issue24/pause-verification ]]; then
@@ -170,8 +177,29 @@ if [[ "$batch_file" == - ]]; then
             [[ "$arg" == -f || "$arg" == --file ]] && replace_next=yes
         fi
     done
-    "$real_nft" "${real_args[@]}"
-    result=$?
+    if [[ "$delayed_apply" == yes ]]; then
+        # ManyFW binds this shim to the CLI's life (PR_SET_PDEATHSIG), so a
+        # killed CLI kills it. The delayed batch is handed to the real nft
+        # from this subshell, which the signal does not reach and which
+        # inherited the transaction lock: it emulates a submitter that
+        # outlives the CLI, so recovery must wait for it. The marker is
+        # written at this boundary once the real nft has committed.
+        rm -f /run/manyfw-issue24/apply-batch-committed
+        (
+            sleep "$delay"
+            "$real_nft" "${real_args[@]}"
+            status=$?
+            if [[ $status -eq 0 ]]; then
+                : >/run/manyfw-issue24/apply-batch-committed
+            fi
+            exit "$status"
+        ) &
+        wait "$!"
+        result=$?
+    else
+        "$real_nft" "${real_args[@]}"
+        result=$?
+    fi
     if batch_has_apply "$batch" \
         && [[ $result -eq 0 && -e /run/manyfw-issue24/pause-after-commit ]]; then
         touch /run/manyfw-issue24/apply-committed
