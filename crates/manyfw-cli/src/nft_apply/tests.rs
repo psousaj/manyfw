@@ -216,6 +216,23 @@ fn forward_json_is_drop_only_post_dnat_and_preserves_established_flows() {
             "{verdict}"
         );
     }
+    // A forward exception whose expression is not established/related is
+    // refused by the live ownership check, not only at restore.
+    let exception = listed["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|object| {
+            object["rule"]["comment"] == "manyfw-forward-exception-v1-established-related"
+        })
+        .unwrap();
+    let mut widened = listed.clone();
+    widened["nftables"][exception]["rule"]["expr"] = serde_json::json!([{"accept":null}]);
+    assert_eq!(
+        verify_owned_table_json(&widened),
+        Err(TransactionError::OwnershipChanged)
+    );
+    assert!(restore_document(&widened.to_string()).is_err());
     // Nor an INPUT default-deny exception or a managed default placed there.
     for comment in [
         "manyfw-exception-v1-loopback",

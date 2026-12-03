@@ -1260,6 +1260,17 @@ impl TransactionBackend for NftBackend {
         // lock; the whole-ruleset fingerprint check before apply covers any
         // later change.
         check_owned_state_binding(plan, table.as_deref())?;
+        // A checkpoint must be restorable before anything replaces it: the
+        // live ownership check is looser than the restore grammar, and a
+        // marked table that passes one but not the other would make every
+        // later rollback of this transaction fail.
+        if let Some(table) = table.as_deref() {
+            restore_document(table).map_err(|_| {
+                backend_error(
+                    "the current ManyFW table is not one rollback could restore; refusing to replace it",
+                )
+            })?;
+        }
         let mut owned_resources = BTreeMap::new();
         if let Some(table) = table {
             owned_resources.insert(format!("inet {TABLE}"), table);
@@ -2049,7 +2060,8 @@ fn verify_owned_table_json(value: &serde_json::Value) -> TxResult<()> {
                     || comment.starts_with("manyfw-exception-v1-"));
             let valid_forward_comment = rule["chain"] == "forward"
                 && (comment.starts_with("manyfw-rule-v1-")
-                    || comment == "manyfw-forward-exception-v1-established-related");
+                    || (comment == "manyfw-forward-exception-v1-established-related"
+                        && verified_established_related_expression(&rule["expr"])));
             if rule["chain"] == "forward" {
                 forward_rule_count += 1;
             }
