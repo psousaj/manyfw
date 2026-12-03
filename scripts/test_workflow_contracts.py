@@ -2,11 +2,16 @@
 
 from pathlib import Path
 import re
+import subprocess
+import sys
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
+
+sys.path.insert(0, str(ROOT / "scripts"))
+import release_version  # noqa: E402
 
 
 def workflow_job(workflow: str, name: str) -> list[str]:
@@ -129,20 +134,41 @@ class WorkflowContractTests(unittest.TestCase):
         ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
         self.assertIn('      - ".github/workflows/**"', ci)
 
-    def test_release_is_manual_only_and_does_not_publish_on_merge(self) -> None:
+    def test_release_publishes_only_from_main_when_the_version_rises(self) -> None:
         release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
-        self.assertNotRegex(release, r"(?m)^  push:")
-        self.assertRegex(release, r"(?m)^  workflow_dispatch:")
-
-    def test_workspace_candidate_version_is_040(self) -> None:
-        cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-        lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
-        self.assertRegex(cargo, r'(?m)^version = "0\.4\.0"$')
-        for package in ("manyfw", "manyfw-core", "manyfw-linux"):
-            self.assertRegex(
-                lock,
-                rf'(?ms)^name = "{re.escape(package)}"\nversion = "0\.4\.0"',
+        self.assertRegex(release, r"(?m)^  push:\n    branches: \[main\]\n  workflow_dispatch:\n")
+        # No paths filter: GitHub skips path filters past 300 changed files.
+        self.assertNotRegex(release, r"(?m)^    paths")
+        self.assertNotRegex(release, r"(?m)^  (pull_request|pull_request_target|schedule):")
+        validate = "\n".join(workflow_job("release.yml", "validate"))
+        self.assertIn('[[ "$EVENT_REF" == refs/heads/main ]]', validate)
+        self.assertIn('git show "$EVENT_BEFORE:Cargo.toml" > "$previous_manifest"', validate)
+        self.assertIn(
+            'python3 scripts/release_version.py decide "$EVENT_NAME" "$previous_manifest" '
+            'Cargo.toml "$latest_version"',
+            validate,
+        )
+        self.assertIn('if [[ "$proceed" != true ]]; then', validate)
+        self.assertIn('python3 scripts/release_version.py latest-tag', validate)
+        early_exit = validate[validate.index('if [[ "$proceed" != true ]]; then') :]
+        early_exit = early_exit[: early_exit.index("exit 0")]
+        self.assertIn('echo "should_release=false"', early_exit)
+        for key in ("version", "bump", "proceed"):
+            self.assertIn(f"sed -n 's/^{key}=//p' <<<\"$decision\"", validate)
+        for job in ("build", "smoke", "publish"):
+            self.assertEqual(
+                top_level_job_condition("release.yml", job),
+                "needs.validate.outputs.should_release == 'true'",
             )
+
+    def test_locked_workspace_packages_match_the_manifest_version(self) -> None:
+        version = release_version.tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))[
+            "workspace"
+        ]["package"]["version"]
+        lock = release_version.tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
+        locked = {package["name"]: package["version"] for package in lock["package"]}
+        for package in ("manyfw", "manyfw-core", "manyfw-linux"):
+            self.assertEqual(locked.get(package), version, package)
 
     def test_actions_are_pinned_to_full_commit_shas(self) -> None:
         reference = re.compile(r"^[^\s@]+@[0-9a-f]{40}(?:\s+#.*)?$")
@@ -189,6 +215,120 @@ class WorkflowContractTests(unittest.TestCase):
                         )
         self.assertTrue(expected_publish_grant, "release publish must have contents: write")
 
+
+def manifest(version_line: str, extra: str = "") -> str:
+    return f'[workspace]\nmembers = ["a"]\n\n[workspace.package]\n{version_line}\nedition = "2024"\n{extra}'
+
+
+class ReleaseVersionTest(unittest.TestCase):
+    def test_classifies_major_minor_patch_and_unchanged(self) -> None:
+        for previous, current, kind in (
+            ("0.4.0", "1.0.0", "major"),
+            ("0.4.0", "0.5.0", "minor"),
+            ("0.4.0", "0.4.1", "patch"),
+            ("0.4.9", "0.4.10", "patch"),
+            ("0.9.0", "0.10.0", "minor"),
+            ("0.4.9223372036854775807", "0.4.9223372036854775808", "patch"),
+            ("0.4.0", "0.4.0", "unchanged"),
+            ("", "0.1.0", "major"),
+        ):
+            with self.subTest(previous=previous, current=current):
+                self.assertEqual(release_version.bump(previous, current), kind)
+
+    def test_refuses_lower_or_unstable_versions(self) -> None:
+        for previous, current in (
+            ("0.4.0", "0.3.9"),
+            ("1.0.0", "0.9.9"),
+            ("0.4.1", "0.4.0"),
+            ("0.4.0", "0.5.0-rc.1"),
+            ("0.4.0", "0.5"),
+            ("0.4.0", "0.05.0"),
+            ("garbage", "0.5.0"),
+        ):
+            with self.subTest(previous=previous, current=current):
+                with self.assertRaises(release_version.ReleaseError):
+                    release_version.bump(previous, current)
+
+    def test_reads_the_exact_workspace_package_version_key(self) -> None:
+        cases = (
+            'version = "1.2.3"',
+            "version = '1.2.3'",
+            'version = "1.2.3" # release',
+        )
+        for line in cases:
+            with self.subTest(line=line):
+                text = manifest(line, '  [workspace.metadata]\n  version = "0.3.0"\n')
+                self.assertEqual(release_version.cargo_version(text), "1.2.3")
+        with self.assertRaises(release_version.ReleaseError):
+            release_version.cargo_version('[package]\nversion = "1.2.3"\n')
+
+    def test_push_publishes_only_a_raised_version(self) -> None:
+        old = manifest('version = "0.4.0"')
+        decide = release_version.decide
+        # A formatting-only edit is not a bump.
+        unchanged = decide("push", old, manifest("version = '0.4.0' # same"), "0.3.0")
+        self.assertEqual((unchanged["proceed"], unchanged["bump"]), ("false", "unchanged"))
+        for new, kind in (("0.4.1", "patch"), ("0.5.0", "minor"), ("1.0.0", "major")):
+            with self.subTest(new=new):
+                result = decide("push", old, manifest(f'version = "{new}"'), "0.4.0")
+                self.assertEqual(result, {"version": new, "bump": kind, "proceed": "true"})
+        with self.assertRaises(release_version.ReleaseError):
+            decide("push", manifest('version = "0.5.0"'), old, "0.3.0")
+        with self.assertRaises(release_version.ReleaseError):
+            decide("push", None, old, "0.3.0")
+
+    def test_dispatch_publishes_the_current_version_not_below_the_latest_tag(self) -> None:
+        current = manifest('version = "0.4.0"')
+        result = release_version.decide("workflow_dispatch", None, current, "0.3.0")
+        self.assertEqual(result, {"version": "0.4.0", "bump": "minor", "proceed": "true"})
+        with self.assertRaises(release_version.ReleaseError):
+            release_version.decide("workflow_dispatch", None, current, "0.5.0")
+        with self.assertRaises(release_version.ReleaseError):
+            release_version.decide("pull_request", None, current, "0.3.0")
+
+    def test_latest_tag_survives_non_utf8_tag_names(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "release_version.py"), "latest-tag"],
+            input=b"v0.3.0\nv-note-\xff\nv0.9.0\xc2\xa0\n",
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual((result.returncode, result.stdout), (0, b"0.3.0\n"), result.stderr)
+
+    def run_cli(self, *args: str, stdin: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "release_version.py"), *args],
+            input=stdin,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_cli_prints_the_lines_the_workflow_reads(self) -> None:
+        result = self.run_cli("decide", "workflow_dispatch", "", "-", "0.3.0", stdin=manifest('version = "0.4.0"'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["version=0.4.0", "bump=minor", "proceed=true"])
+        refused = self.run_cli("decide", "workflow_dispatch", "", "-", "0.5.0", stdin=manifest('version = "0.4.0"'))
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stdout, "")
+        result = self.run_cli("cargo-version", "-", stdin=manifest('version = "2.0.1"'))
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "2.0.1"), result.stderr)
+
+    def test_latest_tag_ignores_noncanonical_tags(self) -> None:
+        tags = ["v0.3.0", "v0.3.01", "v0.10.0-rc.1", "v0.2.0", "release-9.9.9", "v0.9.0"]
+        self.assertEqual(release_version.latest_tag(tags), "0.9.0")
+        self.assertEqual(release_version.latest_tag(["v0.3.01"]), "")
+        result = self.run_cli("latest-tag", stdin="v0.3.0\nv0.3.01\nv0.10.0\n")
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "0.10.0"), result.stderr)
+        # Unicode whitespace and line separators are part of the tag name.
+        for noise in ("v0.9.0\u00a0", " v0.9.0", "v0.9.0\r", "v0.9.0\u2028v0.8.0", "v0.9.0\x85"):
+            with self.subTest(noise=noise):
+                result = self.run_cli("latest-tag", stdin=f"v0.3.0\n{noise}\n")
+                self.assertEqual((result.returncode, result.stdout), (0, "0.3.0\n"), result.stderr)
+        # A noncanonical tag no longer blocks dispatching v0.4.0.
+        latest = release_version.latest_tag(["v0.3.0", "v0.3.01"])
+        current = manifest('version = "0.4.0"')
+        self.assertEqual(release_version.decide("workflow_dispatch", None, current, latest)["proceed"], "true")
 
 if __name__ == "__main__":
     unittest.main()

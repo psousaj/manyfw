@@ -7,7 +7,7 @@ workflows:
 | --- | --- | --- |
 | `ci.yml` | fmt, clippy, workspace tests, docs, fixtures, line-coverage gate, dependency audit | Yes |
 | `compatibility.yml` | GNU/musl builds, Linux architecture matrix, distro/binary smoke tests, disposable host-namespace discovery | Main, scheduled, manual, relevant PRs |
-| `release.yml` | Detect unpublished Cargo workspace versions, package/checksum/smoke artifacts, create an annotated tag and GitHub Release | Explicit manual dispatch from `main` only |
+| `release.yml` | Detect a raised Cargo workspace version, package/checksum/smoke artifacts, create an annotated tag and GitHub Release | Runs on every push to `main` and publishes only when the push raised the `Cargo.toml` workspace version; manual dispatch from `main` |
 
 Privileged packet and recovery evidence comes only from the disposable-KVM
 suites in `compatibility.yml`, run by manual dispatch with the `kvm_suites`
@@ -69,22 +69,35 @@ required.
 
 1. Change `[workspace.package].version` in the root `Cargo.toml`; both crates
    inherit this version. Update and commit `Cargo.lock` with the change.
-2. Open and merge the version bump through normal PR checks. CI and compatibility
-   workflows validate PRs and `main`; merging a version bump does not publish.
-3. An operator must explicitly dispatch `release.yml` from `main`.
-   `release.yml` reads the workspace version. If its
-   matching `vX.Y.Z` tag/release is absent, it validates the workspace and runs
-   the full four-target Linux build and artifact smoke matrix.
-4. Only after all builds, checksums, and native-runner smoke tests pass does the
+2. Open and merge the version bump through normal PR checks. **Merging it
+   publishes**: complete the evidence gate described at the end of this section before
+   merging.
+3. `release.yml` runs on every push to `main` (no path filter, which GitHub
+   skips past 300 changed files). `scripts/release_version.py` reads the TOML
+   key `workspace.package.version` from `Cargo.toml` and from the previous
+   `main` commit (`github.event.before`) and classifies the change as `major`,
+   `minor`, or `patch` by numeric comparison, so a formatting-only edit is not
+   a bump. A first push or a previous SHA GitHub can no longer serve (after a
+   force push) fails closed; publish that version by manual dispatch. A push
+   that does not change the version (including dependency or lint edits in
+   `Cargo.toml`) stops after this check; a lower version fails. The version
+   must also not be lower than the latest stable `vX.Y.Z` tag (noncanonical
+   tags such as `v0.3.01` are ignored).
+4. For a raised version whose `vX.Y.Z` tag/release is absent, it validates the
+   workspace and runs the full four-target Linux build and artifact smoke
+   matrix.
+5. Only after all builds, checksums, and native-runner smoke tests pass does the
    workflow create an annotated `vX.Y.Z` tag at that exact commit and publish
    the GitHub Release with the archives and SHA-256 files.
 
 The first successful run published `v0.2.0` from commit `07cbf3e`; see the
 [release](https://github.com/psousaj/manyfw/releases/tag/v0.2.0) and its
 [successful workflow run](https://github.com/psousaj/manyfw/actions/runs/42066292818).
-Subsequent releases require a version bump merged to `main` and an explicit
-manual workflow dispatch. A push at an already released version is not a
-publication trigger. The tag and release are
+A manual dispatch from `main` publishes the current version when it is still
+unreleased, for example a version merged before this trigger existed or a
+push that was no longer the `main` tip when its run started (the workflow
+refuses stale commits rather than publishing them). A push at an already
+released version is not a publication trigger. The tag and release are
 created in the same workflow run so publication does not depend on a tag-push
 event from `GITHUB_TOKEN` (which would not trigger another workflow). The
 workflow rejects stale main-branch commits, non-increasing versions, and
@@ -115,8 +128,7 @@ download executes nothing, and performs no firewall operations (it only asks
 `nft` for its version). Offline installer contract tests run with
 `python3 -m unittest scripts.test_install`.
 
-The v0.4.0 candidate is not published by this PR or by merging it. The release
-workflow has `contents: write` only on its publish job. It does
+The release workflow has `contents: write` only on its publish job. It does
 not publish an artifact if a build, checksum, or final smoke test fails.
 
 Conventional CI and compatibility jobs do not execute privileged firewall
@@ -126,14 +138,14 @@ pending in #42. Each KVM suite uploads candidate-SHA-bound evidence, and the
 recovery suite's own release gate fails closed on any critical scenario that
 is not `Passed`. `release.yml` does not itself run the
 privileged packet/recovery suites or infer release eligibility from ordinary
-build/smoke success. Before manually dispatching a v0.4.0 publication, the
-operator must review the candidate-bound packet and recovery evidence and
-complete the separate gates. A published experimental binary still does not
+build/smoke success. Before merging a version bump (or dispatching a
+publication), the owner must review the candidate-bound packet and recovery
+evidence and complete the separate gates. A published experimental binary still does not
 authorize production or development-host operation.
 
 ## Local verification
 
-Run `bash scripts/verify.sh` with Bash, Python 3 and a preinstalled Rust
+Run `bash scripts/verify.sh` with Bash, Python 3.11 or newer and a preinstalled Rust
 toolchain (including rustfmt and Clippy) with the locked dependencies already
 cached. The script fails on the first failing check. It checks shell syntax,
 formatting and workflow contracts, runs the installer and recovery-validator
@@ -143,7 +155,7 @@ builds and fixtures write generated artifacts and temporary files, not source
 or the lockfile. No Docker, VM, live firewall, or credentials are needed.
 
 Run `bash scripts/verify.sh --static` when compilation or fixture writes are
-out of scope. It still needs Bash, Python 3, and Cargo with rustfmt. It checks
+out of scope. It still needs Bash, Python 3.11 or newer, and Cargo with rustfmt. It checks
 the wrapper script syntax, workflow contracts, and workspace formatting; it does not satisfy the full local gate. The workflows
 remain the source of truth for hosted checks:
 
