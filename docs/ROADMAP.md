@@ -72,12 +72,12 @@ enforcement or authorize production enforcement.
 - [ ] Separately complete the local Tailscale compatibility contract before claiming Tailscale support; external tailnet access is not a generic acceptance prerequisite
 - [x] Issue #8 bounded generic Linux guarded-apply acceptance; systemd packet/recovery/Docker IP-change evidence and OpenRC recovery evidence are recorded in [ADR-0005](adr/0005-scoped-experimental-nftables-apply.md#parent-8-openrc-supervisor-follow-up-2026-11-09) and the [test matrix](TEST-MATRIX.md#parent-8-openrc-supervisor-acceptance-2026-11-09). Verified systemd and OpenRC are supported experimental integrations; unknown service managers refuse Apply. This does not authorize production or expand support to unknown supervisors.
 
-The 0.4.0 version merged before the release workflow published on version
-bumps, so v0.4.0 was published by an owner-approved manual dispatch. Later
-version bumps publish when merged to `main` (see
-[CI-CD](CI-CD.md#release-process)). Normal CI and compatibility jobs build/smoke
-results are not privileged packet or recovery evidence; the candidate-bound KVM
-evidence is recorded in the [test matrix](TEST-MATRIX.md).
+v0.4.0 is published by a manual dispatch, since its version merged before the
+release workflow published on version bumps; later version bumps publish when
+merged to `main` (see [CI-CD](CI-CD.md#release-process)). Normal CI and
+compatibility build/smoke results are not privileged packet or recovery
+evidence; the candidate-bound KVM evidence for the release source is in the
+[test matrix](TEST-MATRIX.md#behavior-after-the-56-decisions-proved-on-9ae15a3).
 
 Final generic #24 evidence (2026-11-08) uses candidate HEAD
 `a002a08fa512fe7248c6913e123d97b478974c07` and CLI SHA-256

@@ -71,8 +71,8 @@ production nor development/WSL host mutation.
   state this build cannot reconstruct (created by an earlier ManyFW) may use
   the whole-ruleset fallback, only on the operator's manual rollback, and
   only with a post-Apply fingerprint recorded on the success path. Owner
-  decision (2026-12-03, #58 re-audit): this scope was never published, so no
-  cross-version recovery is built; upgrades must be quiescent. Apply refuses
+  decision (2026-12-03, #58 re-audit): no cross-version recovery is built;
+  upgrades, including from v0.4.0 to any later build, must be quiescent. Apply refuses
   a recovery worker of another build, and automatic recovery does not touch
   a pending record created under other recovery semantics.
 - **Exclusive creation and JSON.** First Apply creates the table exclusively;
@@ -737,7 +737,7 @@ post-remediation review were clean.
 
 **Candidate.** Commit `6fffc212c220089ed8cc38f09417bb96602f13bf`, default build. The
 `experimental-forward` Cargo feature that gated FORWARD Apply while evidence
-was gathered was removed in `3c3195a`, in this unreleased candidate, so that
+was gathered was removed in `3c3195a`, before the v0.4.0 release, so that
 the evidence below comes from the build that would ship. Guests: Ubuntu
 24.04.5 LTS (nftables 1.0.9, kernel 6.8.0-147, Docker 29.10.1) and Alpine for
 OpenRC.
@@ -927,8 +927,15 @@ findings and remediations:
   commits from a subshell the death signal does not reach and marks at its
   boundary.
 
-These change the recovery path, so they need the post-remediation review and
+These change the recovery path, so they needed the post-remediation review and
 fresh candidate-bound KVM evidence the [security gate](../SECURITY.md#applyrollback-design-gate)
-requires before the changed behavior counts as accepted. The expected
-scenario outcomes are listed in the [test matrix](../TEST-MATRIX.md).
+requires. Both were met on candidate `9ae15a3` (merged as `1a36da4`): all six
+KVM suites passed (run 47164894662, openrc-recovery repeated in 47168918365;
+results in the [test matrix](../TEST-MATRIX.md)). Two cross-family audits
+(OpenAI) found the defects fixed above; the final pass was a same-family
+audit (Claude) with no product defects, its harness findings fixed in
+`9ae15a3`. **Owner exception (2026-12-03):** a cross-family pass on the
+final head could not run (provider usage limit), and the owner accepted the
+same-family audit as this change's independent-audit gate. The behavior is
+accepted within the experimental scope and published in v0.4.0.
 

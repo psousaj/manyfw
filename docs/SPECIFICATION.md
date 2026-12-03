@@ -19,11 +19,12 @@ inability to override external drop. The bounded experimental INPUT subset was
 validated with candidate-bound packet/recovery evidence and reviewed as
 recorded in ADR-0005; this does not authorize production or claim universal
 Linux path coverage.
-OUTPUT remains unsupported. FORWARD is not yet an accepted execution scope.
-The proposed #51 amendment and its candidate implementation cover only explicit
-deny rules for published Docker services: an owned accept-policy chain accepts
-established/related traffic first, then drops matching published flows using
-post-DNAT targets and conntrack original publication mappings. FORWARD allows,
+OUTPUT remains unsupported. FORWARD is an accepted experimental execution
+scope only for explicit deny rules for published Docker services (#51
+amendment, accepted 2026-12-03): an owned accept-policy chain accepts
+established/related traffic first, then drops matching published flows by
+their conntrack original publication (`ct status dnat`, original host address
+when named, host port, protocol). FORWARD allows,
 FORWARD default actions, and OUTPUT rules remain refused. The earlier
 `experimental-forward` build feature is gone: the default build applies these
 drops under the same guest, root, supervisor, and confirmation gates as INPUT

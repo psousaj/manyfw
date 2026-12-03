@@ -152,4 +152,4 @@ evidence and review gates above passed.
 - All enforcement stays opt-in, experimental, and restricted to verified
   disposable KVM guests. Follow the [security gate](../SECURITY.md#applyrollback-design-gate)
   for the separate architecture/security review.
-- Housekeeping on the same PR: remove the accidentally committed graph output directory and ignore it; re-run the full packet suite on the final candidate; align README/AGENTS version wording with the experimental v0.4.0 candidate.
+- Housekeeping on the same PR: remove the accidentally committed graph output directory and ignore it; re-run the full packet suite on the final candidate. README/AGENTS version wording was aligned with the published v0.4.0 in the release-preparation PR.

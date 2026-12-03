@@ -454,8 +454,8 @@ coexistence evidence before the ADR-0005 amendment and ADR-0006 could be
 accepted. `kvm/suites/production-recovery.sh` (recovery contract
 `issue24-linux-packets-v4`; older `v2`/`v3` reports no longer validate) adds
 these critical scenarios. All passed on the final candidate above, with the
-behavior recorded in this table; the expectations that changed afterwards
-are listed separately below and have not yet run on a candidate.
+behavior recorded in this table; the behavior that changed afterwards is
+recorded separately below, with its own candidate evidence.
 
 | Scenario | Docker mode | Proved on `6fffc21` |
 | --- | --- | --- |
@@ -468,12 +468,20 @@ are listed separately below and have not yet run on a candidate.
 | `ufw_reload_preserves_manyfw`, `firewalld_reload_preserves_manyfw` | n/a | Manager reload leaves `inet manyfw` unchanged and a ManyFW deny still holds |
 | `legacy_readable_nonconflicting_apply` | n/a | Readable, non-conflicting iptables-legacy rules allow Apply |
 
-### Expectations after the #56 decisions (pending candidate evidence)
+### Behavior after the #56 decisions (proved on `9ae15a3`)
 
 The owner decisions of 2026-12-03 (#56: drops match the publication;
 rollback decided from the ManyFW table alone) and the hardening that
-followed change what these scenarios assert. No candidate has passed them
-yet; they are expectations, not results.
+followed (#57, #58) change what these scenarios assert. All passed on
+candidate `9ae15a3` (squash-merged to `main` as `1a36da4`, the v0.4.0
+release source): six-suite run
+[47164894662](https://github.com/psousaj/manyfw/actions/runs/47164894662)
+and a repeated openrc-recovery run
+[47168918365](https://github.com/psousaj/manyfw/actions/runs/47168918365).
+An earlier run on `5b18ed8` saw the OpenRC worker crash-loop once after the
+reboot with an empty log; the cause was not identified, it did not recur on
+`bf0bf8d` or `9ae15a3`, and the reboot check below now fails with full
+supervisor diagnostics if it does.
 
 | Scenario | Docker mode | Expects |
 | --- | --- | --- |

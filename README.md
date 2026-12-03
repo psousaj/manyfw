@@ -58,7 +58,7 @@ resolves (it warns if an older copy shadows the new one). It only replaces a
 previous ManyFW binary. Review the script before piping it to a shell.
 
 ```sh
-bash scripts/install.sh 0.3.0                  # a specific release
+bash scripts/install.sh 0.4.0                  # a specific release
 bash scripts/install.sh --uninstall            # remove only the binary
 bash scripts/install.sh --user                 # ~/.local/bin, no sudo
 bash scripts/install.sh --dir "$HOME/bin"      # another directory, no sudo
@@ -138,7 +138,10 @@ Current limits:
 - no OUTPUT rules, no FORWARD allows, no NAT;
 - Tailscale interoperability is not validated;
 - planner inputs are produced by the integration harness today; there is no
-  end-user command yet that builds one from a policy and a snapshot.
+  end-user command yet that builds one from a policy and a snapshot;
+- upgrade only with no pending transaction: Apply refuses a recovery worker
+  of another build, and a pending transaction from another build is not
+  rolled back automatically (`manyfw recover --rollback <id>` still works).
 
 The reasoning and evidence are in
 [ADR-0005](docs/adr/0005-scoped-experimental-nftables-apply.md),
