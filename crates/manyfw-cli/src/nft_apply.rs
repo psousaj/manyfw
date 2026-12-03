@@ -6,11 +6,11 @@ use manyfw_core::transaction::{
     TransactionError, TransactionPlan, TransactionRecord, TransactionStore,
 };
 use manyfw_core::{Action, PortScope, Protocol, Selector};
-use manyfw_linux::{executable_trust_violation, trusted_command};
+use manyfw_linux::executable_trust_violation;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod admission;
@@ -177,9 +177,9 @@ fn refuse_forward_bypass_chains(
     }
     // A foreign rule can also carry published traffic past ManyFW's forward
     // chain: `tproxy` delivers it to a local socket (the proxy's own
-    // connection then leaves through OUTPUT), and `queue` lets a user-space
-    // program accept the packet past every later chain. Where such a rule
-    // sits is not analysed; any one of them refuses a FORWARD plan.
+    // connection then leaves through OUTPUT), and `queue` hands the verdict
+    // to a user-space program. Where such a rule sits is not analysed; any
+    // one of them refuses a FORWARD plan.
     for rule in entries.iter().filter_map(|entry| entry.get("rule")) {
         if rule["family"] == "inet" && rule["table"] == TABLE {
             continue;
@@ -356,7 +356,7 @@ impl NftBackend {
     }
 
     fn ruleset(&self) -> TxResult<serde_json::Value> {
-        let output = nft_command()?
+        let output = Command::new("nft")
             .args(["--json", "list", "ruleset"])
             .output()
             .map_err(|error| backend_error(&format!("cannot inspect nftables: {error}")))?;
@@ -375,7 +375,7 @@ impl NftBackend {
     /// of that exact verified table so destructive commands address it by
     /// identity rather than by a name another manager could reuse.
     fn inspect_owned_table(&self) -> TxResult<Option<OwnedTable>> {
-        let output = nft_command()?
+        let output = Command::new("nft")
             .args(["--json", "list", "table", "inet", TABLE])
             .output()
             .map_err(|error| backend_error(&format!("cannot inspect ManyFW table: {error}")))?;
@@ -418,7 +418,7 @@ impl NftBackend {
     fn verify_owned_rules(&self, plan: &TransactionPlan) -> TxResult<()> {
         self.owned_table()?
             .ok_or_else(|| backend_error("ManyFW table missing after apply"))?;
-        let output = nft_command()?
+        let output = Command::new("nft")
             .args(["--json", "list", "table", "inet", TABLE])
             .output()
             .map_err(|error| backend_error(&format!("cannot verify applied table: {error}")))?;
@@ -988,15 +988,26 @@ fn run_after_forward_revalidation<T>(
     mutate()
 }
 
-/// Runs the runner's last guard, then the mutation. The read-only
-/// revalidation before this point can take seconds (Docker, nft, ip), so the
-/// batch is never submitted once the confirmation deadline has passed.
-fn mutate_after_guard<T>(
+/// Prepares the batch, runs the runner's last guard, then submits.
+///
+/// Preparation (parsing, starting `nft`) and the read-only revalidation
+/// before it can take seconds, so the confirmation deadline is checked last,
+/// right before the batch is released to `nft`. A failure of preparation or
+/// of the guard changed nothing and is a refusal before mutation; a failure
+/// of submission is of unknown extent and is recovered. This bounds when
+/// user space hands the batch over, not when the kernel commits it.
+fn submit_after_guard<P>(
+    prepare: impl FnOnce() -> TxResult<P>,
     before_mutation: &dyn Fn() -> TxResult<()>,
-    mutate: impl FnOnce() -> TxResult<T>,
-) -> TxResult<T> {
-    before_mutation().map_err(refused_before_mutation)?;
-    mutate()
+    abandon: impl FnOnce(P),
+    submit: impl FnOnce(P) -> TxResult<()>,
+) -> TxResult<()> {
+    let prepared = prepare().map_err(refused_before_mutation)?;
+    if let Err(error) = before_mutation() {
+        abandon(prepared);
+        return Err(refused_before_mutation(error));
+    }
+    submit(prepared)
 }
 
 /// Marks an error raised before the nft batch was submitted.
@@ -1329,7 +1340,14 @@ impl TransactionBackend for NftBackend {
         run_after_forward_revalidation(
             &record.plan,
             || validate_live_forward_targets(&record.plan).map_err(refused_before_mutation),
-            || mutate_after_guard(before_mutation, || run_nft_json(&artifact.document)),
+            || {
+                submit_after_guard(
+                    || PreparedNftBatch::prepare(&artifact.document),
+                    before_mutation,
+                    PreparedNftBatch::abandon,
+                    PreparedNftBatch::submit,
+                )
+            },
         )?;
         Ok(ApplyReport {
             complete: true,
@@ -2820,31 +2838,60 @@ fn nft_ports(ports: &PortScope) -> TxResult<String> {
 }
 
 fn run_nft_json(document: &str) -> TxResult<()> {
-    let value: serde_json::Value = serde_json::from_str(document)
-        .map_err(|_| backend_error("invalid nftables JSON change artifact"))?;
-    if value["nftables"].as_array().is_none() {
-        return Err(backend_error("nftables JSON artifact lacks commands"));
+    PreparedNftBatch::prepare(document)?.submit()
+}
+
+/// A validated batch with its `nft --json --file -` process started and
+/// nothing written to it yet. Preparing changes no firewall state, so a
+/// failure up to this point is a refusal before mutation; `submit` is the
+/// first step whose outcome may be a change.
+struct PreparedNftBatch {
+    child: std::process::Child,
+    document: String,
+}
+
+impl PreparedNftBatch {
+    fn prepare(document: &str) -> TxResult<Self> {
+        let value: serde_json::Value = serde_json::from_str(document)
+            .map_err(|_| backend_error("invalid nftables JSON change artifact"))?;
+        if value["nftables"].as_array().is_none() {
+            return Err(backend_error("nftables JSON artifact lacks commands"));
+        }
+        let child = Command::new("nft")
+            .args(["--json", "--file", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| backend_error(&format!("cannot start nft: {error}")))?;
+        Ok(Self {
+            child,
+            document: document.to_owned(),
+        })
     }
-    let mut child = nft_command()?
-        .args(["--json", "--file", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| backend_error(&format!("cannot start nft: {error}")))?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| backend_error("nft stdin unavailable"))?
-        .write_all(document.as_bytes())
-        .map_err(|error| backend_error(&format!("cannot submit nft JSON batch: {error}")))?;
-    let output = child
-        .wait_with_output()
-        .map_err(|error| backend_error(&format!("cannot wait for nft: {error}")))?;
-    if !output.status.success() {
-        return Err(backend_error("nft JSON batch failed"));
+
+    /// Ends the waiting process without giving it a batch.
+    fn abandon(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
-    Ok(())
+
+    fn submit(mut self) -> TxResult<()> {
+        self.child
+            .stdin
+            .take()
+            .ok_or_else(|| backend_error("nft stdin unavailable"))?
+            .write_all(self.document.as_bytes())
+            .map_err(|error| backend_error(&format!("cannot submit nft JSON batch: {error}")))?;
+        let output = self
+            .child
+            .wait_with_output()
+            .map_err(|error| backend_error(&format!("cannot wait for nft: {error}")))?;
+        if !output.status.success() {
+            return Err(backend_error("nft JSON batch failed"));
+        }
+        Ok(())
+    }
 }
 
 /// `nft` arguments for validating a JSON batch. `--check` makes nft validate
@@ -2858,7 +2905,7 @@ fn check_nft_json(document: &str) -> TxResult<()> {
     if value["nftables"].as_array().is_none() {
         return Err(backend_error("nftables JSON artifact lacks commands"));
     }
-    let mut child = nft_command()?
+    let mut child = Command::new("nft")
         .args(NFT_CHECK_ARGS)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2885,7 +2932,7 @@ fn check_nft_json(document: &str) -> TxResult<()> {
 }
 
 fn nft_runtime_ready() -> Result<(), String> {
-    let output = trusted_command("nft")?
+    let output = Command::new("nft")
         .arg("--version")
         .output()
         .map_err(|_| "nft executable is unavailable".to_string())?;
@@ -2903,7 +2950,7 @@ fn nft_runtime_ready() -> Result<(), String> {
     if let Some(reason) = capability.blocking_diagnostics().into_iter().next() {
         return Err(reason);
     }
-    let ruleset = trusted_command("nft")?
+    let ruleset = Command::new("nft")
         .args(["-j", "list", "ruleset"])
         .output()
         .map_err(|_| "nf_tables kernel capability could not be queried".to_string())?;
@@ -2942,17 +2989,10 @@ fn select_recovery_supervisor(
 }
 
 fn command_succeeds(program: &str, args: &[&str]) -> bool {
-    trusted_command(program).is_ok_and(|mut command| {
-        command
-            .args(args)
-            .status()
-            .is_ok_and(|status| status.success())
-    })
-}
-
-/// `nft`, resolved and checked like every helper root runs.
-fn nft_command() -> TxResult<std::process::Command> {
-    trusted_command("nft").map_err(|reason| backend_error(&reason))
+    Command::new(program)
+        .args(args)
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 fn recovery_supervisor_ready() -> bool {

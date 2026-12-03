@@ -534,33 +534,71 @@ fn docker_drift_at_apply_is_a_refusal_before_mutation_not_a_failed_apply() {
 }
 
 #[test]
-fn expired_deadline_after_revalidation_never_reaches_the_nft_batch() {
-    let plan = forward_target_plan();
-    let mut mutation_started = false;
-    let expired = || Err(TransactionError::Expired);
-    let error = run_after_forward_revalidation(
-        &plan,
-        || Ok(()),
-        || {
-            mutate_after_guard(&expired, || {
-                mutation_started = true;
+fn expired_deadline_is_checked_last_and_abandons_the_prepared_batch() {
+    use std::cell::RefCell;
+    let events = RefCell::new(Vec::new());
+    let run = |prepare_fails: bool, expired: bool, submit_fails: bool| {
+        events.borrow_mut().clear();
+        let guard = || {
+            events.borrow_mut().push("guard");
+            if expired {
+                Err(TransactionError::Expired)
+            } else {
                 Ok(())
-            })
-        },
-    )
-    .unwrap_err();
-    assert!(!mutation_started);
+            }
+        };
+        submit_after_guard(
+            || {
+                events.borrow_mut().push("prepare");
+                if prepare_fails {
+                    Err(backend_error("cannot start nft"))
+                } else {
+                    Ok(())
+                }
+            },
+            &guard,
+            |()| events.borrow_mut().push("abandon"),
+            |()| {
+                events.borrow_mut().push("submit");
+                if submit_fails {
+                    Err(backend_error("nft JSON batch failed"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    };
+    // The guard runs after preparation, immediately before submission.
+    assert_eq!(run(false, false, false), Ok(()));
+    assert_eq!(*events.borrow(), ["prepare", "guard", "submit"]);
+    // Expired: the batch is abandoned unsubmitted and nothing is recovered.
     assert_eq!(
-        error,
-        TransactionError::RefusedBeforeMutation(Box::new(TransactionError::Expired))
+        run(false, true, false),
+        Err(TransactionError::RefusedBeforeMutation(Box::new(
+            TransactionError::Expired
+        )))
     );
-    // A passing guard lets the batch run, and its own failure is not marked.
-    let passing = || Ok(());
-    assert_eq!(mutate_after_guard(&passing, || Ok(7)), Ok(7));
+    assert_eq!(*events.borrow(), ["prepare", "guard", "abandon"]);
+    // Failing to prepare (for example nft cannot be started) changed nothing.
     assert_eq!(
-        mutate_after_guard(&passing, || Err::<(), _>(backend_error("nft batch failed"))),
-        Err(backend_error("nft batch failed"))
+        run(true, false, false),
+        Err(TransactionError::RefusedBeforeMutation(Box::new(
+            backend_error("cannot start nft")
+        )))
     );
+    assert_eq!(*events.borrow(), ["prepare"]);
+    // A failed submission is of unknown extent: not marked, so it is recovered.
+    assert_eq!(
+        run(false, false, true),
+        Err(backend_error("nft JSON batch failed"))
+    );
+}
+
+#[test]
+fn prepared_nft_batch_rejects_a_malformed_document_before_starting_nft() {
+    for document in ["not json", r#"{"nftables":7}"#] {
+        assert!(PreparedNftBatch::prepare(document).is_err(), "{document}");
+    }
 }
 
 #[test]

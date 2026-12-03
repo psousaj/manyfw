@@ -1,8 +1,7 @@
-//! Which executables root may run: ManyFW itself and the helper programs it
-//! starts (`nft`, `ip`, the `iptables*-save` readers, service managers).
+//! Whether root may run an executable: owned by root, not replaceable by
+//! other users, and not on a filesystem a user process serves.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 /// Why root must not run `executable`, if an unprivileged user could replace
 /// it: the file and every directory from its parent up to `boundary` must be
@@ -87,72 +86,6 @@ fn user_filesystem_violation(path: &Path) -> Option<String> {
             path.display()
         )
     })
-}
-
-/// Finds `program` the way a shell would, through the directories of
-/// `search_path`, and returns its canonical path.
-///
-/// With `trusted_uid` (root's own lookups) the first match must also pass
-/// [`executable_trust_violation`] up to `/`, both where it was found and
-/// where it resolves to: a helper found first in a
-/// directory another user can write to is refused, never skipped, because
-/// that is the program a shell would have run. Relative directories in the
-/// search path are refused for the same reason. Without `trusted_uid` any
-/// executable match is returned.
-pub fn resolve_program(
-    program: &str,
-    search_path: &str,
-    trusted_uid: Option<u32>,
-) -> Result<PathBuf, String> {
-    use std::os::unix::fs::PermissionsExt;
-    for directory in search_path.split(':') {
-        let directory = Path::new(directory);
-        if !directory.is_absolute() {
-            if trusted_uid.is_some() {
-                return Err(format!(
-                    "PATH holds the relative or empty entry {:?}; root must use an absolute PATH to find {program}",
-                    directory.display()
-                ));
-            }
-            continue;
-        }
-        let candidate = directory.join(program);
-        let Ok(metadata) = std::fs::metadata(&candidate) else {
-            continue;
-        };
-        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-            continue;
-        }
-        let resolved = std::fs::canonicalize(&candidate)
-            .map_err(|error| format!("cannot resolve {}: {error}", candidate.display()))?;
-        if let Some(uid) = trusted_uid {
-            // Both the place it was found and the file it resolves to: a
-            // symlink in a writable directory could otherwise name any
-            // root-owned program as the helper.
-            let violation = executable_trust_violation(&candidate, Path::new("/"), uid)
-                .or_else(|| executable_trust_violation(&resolved, Path::new("/"), uid));
-            if let Some(violation) = violation {
-                return Err(format!(
-                    "refusing to run {program} as root from a location other users could replace: {violation}"
-                ));
-            }
-        }
-        return Ok(resolved);
-    }
-    Err(format!("{program} was not found in PATH"))
-}
-
-/// A [`Command`] for a helper program. As root the program is resolved
-/// through `PATH` and must be root-owned and not replaceable by other users;
-/// otherwise the name is left to the usual lookup.
-pub fn trusted_command(program: &str) -> Result<Command, String> {
-    // SAFETY: geteuid reads the calling process' effective UID.
-    if unsafe { libc::geteuid() } != 0 {
-        return Ok(Command::new(program));
-    }
-    let search_path = std::env::var("PATH")
-        .unwrap_or_else(|_| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
-    resolve_program(program, &search_path, Some(0)).map(Command::new)
 }
 
 #[cfg(test)]

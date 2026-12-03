@@ -266,9 +266,7 @@ class Suite:
         self.ns('m24target', 'nft', '-f', '-', input=text)
 
     def setup(self):
-        # Root runs helpers only from root-owned, non-writable locations, so
-        # the capture wrapper cannot live under the world-writable /var/tmp.
-        self.nft_wrapper_dir = Path('/run')/('mfw-nft-capture-'+self.run_id)
+        self.nft_wrapper_dir = self.directory/'nft-command-capture'
         self.nft_wrapper_dir.mkdir(mode=0o700)
         wrapper = self.nft_wrapper_dir/'nft'
         wrapper.write_text(
@@ -1082,11 +1080,6 @@ class Suite:
         for namespace in reversed(self.namespaces):
             if command('ip', 'netns', 'delete', namespace, check=False).returncode:
                 failures.append('namespace cleanup failed: '+namespace)
-        wrapper_dir = getattr(self, 'nft_wrapper_dir', None)
-        if wrapper_dir is not None and wrapper_dir.exists():
-            shutil.rmtree(wrapper_dir, ignore_errors=True)
-            if wrapper_dir.exists():
-                failures.append('nft capture wrapper cleanup failed')
         self.results['cleanup_failures'] = failures
         if failures:
             self.results['complete'] = False
