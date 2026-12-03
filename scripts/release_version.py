@@ -74,7 +74,8 @@ def bump(previous: str, current: str) -> str:
 def latest_tag(tags: list[str]) -> str:
     versions = []
     for tag in tags:
-        tag = tag.strip()
+        # Validate the name as-is: a tag with any extra character, including
+        # Unicode whitespace, is noncanonical and ignored.
         if tag.startswith("v") and SEMVER.fullmatch(tag[1:]):
             versions.append(tag[1:])
     return max(versions, key=parse, default="")
@@ -106,7 +107,11 @@ def main(argv: list[str]) -> int:
             case ["cargo-version", path]:
                 print(cargo_version(read(path)))
             case ["latest-tag"]:
-                latest = latest_tag(sys.stdin.read().splitlines())
+                # Split on "\n" only; str.splitlines() also splits on Unicode
+                # separators that are valid inside a Git ref name.
+                latest = latest_tag(
+                    sys.stdin.buffer.read().decode("utf-8").removesuffix("\n").split("\n")
+                )
                 if latest:
                     print(latest)
             case ["bump", previous, current]:

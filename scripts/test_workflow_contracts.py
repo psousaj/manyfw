@@ -311,6 +311,11 @@ class ReleaseVersionTest(unittest.TestCase):
         self.assertEqual(release_version.latest_tag(["v0.3.01"]), "")
         result = self.run_cli("latest-tag", stdin="v0.3.0\nv0.3.01\nv0.10.0\n")
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "0.10.0"), result.stderr)
+        # Unicode whitespace and line separators are part of the tag name.
+        for noise in ("v0.9.0\u00a0", " v0.9.0", "v0.9.0\r", "v0.9.0\u2028v0.8.0", "v0.9.0\x85"):
+            with self.subTest(noise=noise):
+                result = self.run_cli("latest-tag", stdin=f"v0.3.0\n{noise}\n")
+                self.assertEqual((result.returncode, result.stdout), (0, "0.3.0\n"), result.stderr)
         # A noncanonical tag no longer blocks dispatching v0.4.0.
         latest = release_version.latest_tag(["v0.3.0", "v0.3.01"])
         current = manifest('version = "0.4.0"')
