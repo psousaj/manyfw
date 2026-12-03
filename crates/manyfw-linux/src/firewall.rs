@@ -29,6 +29,9 @@ pub enum FirewallObservationError {
 pub struct LegacyFirewallObservation {
     pub rules: Vec<ObservedFirewallRule>,
     pub limitations: Vec<String>,
+    /// Readable legacy rules whose target can take a packet away from the
+    /// forward hook (`TPROXY`, `NFQUEUE`, `QUEUE`), as `table chain TARGET`.
+    pub diverting_targets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1081,8 +1084,12 @@ fn parse_nat_target(value: &str) -> Option<(IpAddr, u16)> {
 /// Observe active xtables-legacy state using kernel table names and fixed
 /// read-only save commands. Unknown active state is returned as a limitation.
 pub fn observe_legacy_firewall() -> LegacyFirewallObservation {
-    let (rules, limitations) = collect_iptables_legacy(&ProcessRunner);
-    LegacyFirewallObservation { rules, limitations }
+    let (rules, limitations, diverting_targets) = collect_iptables_legacy(&ProcessRunner);
+    LegacyFirewallObservation {
+        rules,
+        limitations,
+        diverting_targets,
+    }
 }
 
 trait ReadOnlyRunner {
@@ -1213,7 +1220,7 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
         .run("ip6tables", &["--version"])
         .ok()
         .and_then(|value| parse_version(&value));
-    let (legacy_rules, mut limitations) = collect_iptables_legacy(runner);
+    let (legacy_rules, mut limitations, _) = collect_iptables_legacy(runner);
     let mut iptables_material = Vec::new();
     if let Ok(bytes) = &ip4 {
         iptables_material.extend_from_slice(b"ipv4\0");
@@ -1359,9 +1366,10 @@ fn ruleset_generation(bytes: &[u8]) -> u64 {
 
 fn collect_iptables_legacy(
     runner: &dyn ReadOnlyRunner,
-) -> (Vec<ObservedFirewallRule>, Vec<String>) {
+) -> (Vec<ObservedFirewallRule>, Vec<String>, Vec<String>) {
     let mut rules = Vec::new();
     let mut limitations = Vec::new();
+    let mut diverting = Vec::new();
     for (family, program) in [
         (AddressFamily::Ipv4, "iptables-legacy-save"),
         (AddressFamily::Ipv6, "ip6tables-legacy-save"),
@@ -1381,7 +1389,10 @@ fn collect_iptables_legacy(
         };
         match runner.run(program, &["-c"]) {
             Ok(bytes) => match parse_iptables_legacy(&bytes, family, &table_names) {
-                Some(mut observed) => rules.append(&mut observed),
+                Some(mut observed) => {
+                    rules.append(&mut observed);
+                    diverting.extend(legacy_diverting_targets(&bytes));
+                }
                 None => limitations.push(format!(
                     "{program} state is active but unreadable or unparseable"
                 )),
@@ -1393,7 +1404,43 @@ fn collect_iptables_legacy(
             )),
         }
     }
-    (rules, limitations)
+    (rules, limitations, diverting)
+}
+
+/// `table chain TARGET` for every rule in an `iptables-save` dump whose
+/// target can take a packet away from the forward hook.
+fn legacy_diverting_targets(bytes: &[u8]) -> Vec<String> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let mut table = "unknown";
+    let mut found = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix('*') {
+            table = name;
+            continue;
+        }
+        let Some(tokens) = tokenize_iptables_save_line(line) else {
+            continue;
+        };
+        let tokens: Vec<&str> = tokens.iter().map(|(token, _)| token.as_str()).collect();
+        let Some(chain) = tokens
+            .iter()
+            .position(|token| matches!(*token, "-A" | "--append"))
+            .and_then(|index| tokens.get(index + 1))
+        else {
+            continue;
+        };
+        for pair in tokens.windows(2) {
+            if matches!(pair[0], "-j" | "--jump") {
+                let target = pair[1].to_ascii_uppercase();
+                if matches!(target.as_str(), "TPROXY" | "NFQUEUE" | "QUEUE") {
+                    found.push(format!("iptables-legacy/{table} {chain} {target}"));
+                }
+            }
+        }
+    }
+    found
 }
 
 fn family_label(family: AddressFamily) -> &'static str {

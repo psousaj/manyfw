@@ -711,6 +711,7 @@ fn live_preflight_conflicts_with_normalized_legacy_rules() {
             analyzable: true,
         }],
         limitations: Vec::new(),
+        diverting_targets: Vec::new(),
     };
     let error = validate_foreign_rules(&serde_json::json!({"nftables":[]}), &operations, &legacy)
         .unwrap_err();
@@ -761,6 +762,7 @@ fn recovery_structure_check_ignores_foreign_conflicts_that_block_apply() {
     let legacy = manyfw_linux::LegacyFirewallObservation {
         rules: Vec::new(),
         limitations: vec!["active legacy IPv4 rules could not be read".into()],
+        diverting_targets: Vec::new(),
     };
     assert!(matches!(
         validate_foreign_rules(&state, &operations, &legacy),
@@ -788,6 +790,7 @@ fn unknown_legacy_state_blocks_live_preflight() {
     let legacy = manyfw_linux::LegacyFirewallObservation {
         rules: Vec::new(),
         limitations: vec!["active legacy IPv4 rules could not be read".into()],
+        diverting_targets: Vec::new(),
     };
     let error = validate_foreign_rules(&serde_json::json!({"nftables":[]}), &operations, &legacy)
         .unwrap_err();
@@ -1154,6 +1157,26 @@ fn forward_apply_refuses_foreign_rules_that_divert_traffic_past_the_drop() {
         &ruleset(TABLE, "inet", serde_json::json!([{"queue":{"num":1}}])),
     )
     .unwrap();
+}
+
+#[test]
+fn forward_apply_refuses_legacy_rules_that_divert_traffic() {
+    let plan = forward_target_plan();
+    let input_only = interrupted_fixture().0;
+    let legacy = manyfw_linux::LegacyFirewallObservation {
+        rules: Vec::new(),
+        limitations: Vec::new(),
+        diverting_targets: vec!["iptables-legacy/mangle PREROUTING TPROXY".into()],
+    };
+    let error = refuse_legacy_forward_diversion(&plan, &legacy).unwrap_err();
+    let message = backend_message(&error);
+    assert!(
+        message.contains("iptables-legacy/mangle PREROUTING TPROXY"),
+        "{message}"
+    );
+    assert!(message.contains("FORWARD Apply refused"), "{message}");
+    refuse_legacy_forward_diversion(&input_only, &legacy).unwrap();
+    refuse_legacy_forward_diversion(&plan, &no_legacy()).unwrap();
 }
 
 fn managed_default_deny_plan() -> TransactionPlan {
@@ -2699,6 +2722,7 @@ fn input_allow_is_not_blocked_by_docker_drops_reachable_only_from_forward() {
     let legacy = manyfw_linux::LegacyFirewallObservation {
         rules: Vec::new(),
         limitations: Vec::new(),
+        diverting_targets: Vec::new(),
     };
     let input_allow = fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
     validate_foreign_rules(&ruleset, &input_allow, &legacy)
@@ -2728,6 +2752,7 @@ fn input_allow_is_not_blocked_by_docker_drops_reachable_only_from_forward() {
             analyzable: true,
         }],
         limitations: Vec::new(),
+        diverting_targets: Vec::new(),
     };
     validate_foreign_rules(&ruleset, &input_allow, &legacy_drop(65499))
         .expect("a legacy drop on another port must not refuse the allow");
@@ -2747,6 +2772,7 @@ fn jump_refuses_an_allow_unless_its_target_chain_is_empty() {
     let legacy = manyfw_linux::LegacyFirewallObservation {
         rules: Vec::new(),
         limitations: Vec::new(),
+        diverting_targets: Vec::new(),
     };
     let input_allow = fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
     let ruleset = |target_rules: Vec<serde_json::Value>| {
@@ -2834,6 +2860,7 @@ fn allow_is_still_refused_when_a_drop_behind_jumps_is_on_its_own_hook() {
     let legacy = manyfw_linux::LegacyFirewallObservation {
         rules: Vec::new(),
         limitations: Vec::new(),
+        diverting_targets: Vec::new(),
     };
     let input_allow = fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
     // Unreferenced: provenance unknown, still blocks.
@@ -2892,6 +2919,7 @@ fn no_legacy() -> manyfw_linux::LegacyFirewallObservation {
     manyfw_linux::LegacyFirewallObservation {
         rules: Vec::new(),
         limitations: Vec::new(),
+        diverting_targets: Vec::new(),
     }
 }
 

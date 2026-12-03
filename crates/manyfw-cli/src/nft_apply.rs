@@ -195,6 +195,24 @@ fn refuse_forward_bypass_chains(
     Ok(())
 }
 
+/// The iptables-legacy counterpart of the diversion refusal above: a
+/// readable legacy rule with a `TPROXY`, `NFQUEUE`, or `QUEUE` target refuses
+/// a plan with FORWARD drops. Unreadable legacy state already refuses Apply.
+fn refuse_legacy_forward_diversion(
+    plan: &TransactionPlan,
+    legacy: &manyfw_linux::LegacyFirewallObservation,
+) -> TxResult<()> {
+    if !plan_has_forward_rules(plan) {
+        return Ok(());
+    }
+    match legacy.diverting_targets.first() {
+        Some(rule) => Err(backend_error(&format!(
+            "foreign rule {rule} may divert traffic past the FORWARD drop; FORWARD Apply refused"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The statement in `value`, searched at any depth, that can take a packet
 /// away from the forward hook: native `tproxy`/`queue`, or their xtables
 /// targets as listed for iptables-nft rules.
@@ -468,6 +486,7 @@ impl NftBackend {
         let (ruleset, planned_operations) = self.validate_plan_structure(plan)?;
         refuse_forward_bypass_chains(plan, &ruleset)?;
         let legacy = manyfw_linux::observe_legacy_firewall();
+        refuse_legacy_forward_diversion(plan, &legacy)?;
         validate_foreign_rules(&ruleset, &planned_operations, &legacy)
     }
 

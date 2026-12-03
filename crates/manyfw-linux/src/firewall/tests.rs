@@ -2056,3 +2056,20 @@ fn listing_entry_that_is_not_a_listing_object_disables_all_narrowing() {
     );
     assert_eq!(verdicts, vec![]);
 }
+
+#[test]
+fn legacy_diverting_targets_are_listed_with_table_and_chain() {
+    let dump = b"*mangle\n:PREROUTING ACCEPT [0:0]\n\
+[1:60] -A PREROUTING -p tcp -m tcp --dport 18080 -j TPROXY --on-port 8080 --tproxy-mark 0x1/0x1\n\
+-A PREROUTING -m comment --comment \"-j NFQUEUE in a comment\" -j ACCEPT\n\
+COMMIT\n*filter\n:FORWARD ACCEPT [0:0]\n-A FORWARD -j nfqueue --queue-num 1\n-A FORWARD -j QUEUE\n-A FORWARD -j DROP\nCOMMIT\n";
+    assert_eq!(
+        legacy_diverting_targets(dump),
+        vec![
+            "iptables-legacy/mangle PREROUTING TPROXY",
+            "iptables-legacy/filter FORWARD NFQUEUE",
+            "iptables-legacy/filter FORWARD QUEUE",
+        ]
+    );
+    assert!(legacy_diverting_targets(b"*filter\n-A INPUT -j DROP\nCOMMIT\n").is_empty());
+}
