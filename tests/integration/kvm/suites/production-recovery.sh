@@ -142,7 +142,8 @@ for row in source.read_text(encoding="utf-8").splitlines():
         name, status = row.split("\t", 1)
         statuses[name] = status
 critical = [
-    "partial_apply", "ambiguous_apply_commit_recovered", "cli_kill_after_batch", "ssh_loss_and_recovery",
+    "partial_apply", "ambiguous_apply_commit_recovered", "cli_kill_after_batch",
+    "cli_kill_before_commit_kills_submitter", "ssh_loss_and_recovery",
     "successful_confirmation",
     "rollback_failure_and_retry", "ambiguous_rollback_commit_retry",
     "corrupt_checkpoint_refusal_and_retry", "supervisor_loss_and_restart",
@@ -610,6 +611,68 @@ wait_state() {
         vm_ssh sudo issue24-wait-transaction "$1" "$(scaled "$2")"
     fi
 }
+# Markers the nft shim writes for a designated (delayed) apply batch.
+clear_submission_markers() {
+    vm_ssh sudo rm -f /run/manyfw-issue24/apply-batch-committed \
+        /run/manyfw-issue24/apply-batch-handed-off /run/manyfw-issue24/apply-batch-shim \
+        /run/manyfw-issue24/delay-apply /run/manyfw-issue24/delay-apply-inline
+}
+# Wait (bounded, scaled seconds) for a non-empty guest file.
+wait_guest_file() {
+    local path=$1 timeout=$2
+    for _ in $(seq 1 "$(scaled "$timeout")"); do
+        vm_ssh sudo test -s "$path" && return 0
+        sleep 1
+    done
+    return 1
+}
+# A PID recorded by the shim, validated as a number.
+guest_marker_pid() {
+    local pid
+    pid=$(vm_ssh sudo cat "/run/manyfw-issue24/$1")
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die "shim marker $1 holds no PID: '$pid'"
+    printf '%s\n' "$pid"
+}
+# True while the guest PID runs (a zombie counts as gone).
+guest_pid_alive() {
+    vm_ssh sudo bash -c 'state=$(ps -o stat= -p "$1" 2>/dev/null || true); [[ -n "$state" && "$state" != Z* ]]' _ "$1"
+}
+# The CLI's direct nft child (the shim) must die with the CLI
+# (PR_SET_PDEATHSIG): assert it is gone within a few seconds of the kill.
+assert_submitter_died() {
+    local name=$1 shim_pid=$2
+    for _ in $(seq 1 "$(scaled 10)"); do
+        if ! guest_pid_alive "$shim_pid"; then
+            printf 'shim_pid=%s\nshim_alive_after_cli_kill=no\n' "$shim_pid" \
+                >>"$evidence/$name-submitter.txt"
+            return 0
+        fi
+        sleep 1
+    done
+    vm_ssh sudo ps -o pid,ppid,stat,args -e >"$evidence/$name-ps-on-failure.txt" 2>&1 || true
+    die "the CLI's direct nft child (shim PID $shim_pid) outlived the killed CLI: $name"
+}
+# Kill the CLI once the shim handed its delayed batch to the surviving
+# subshell; then the shim must die with the CLI while the subshell lives on
+# (or has already committed).
+kill_cli_after_handoff() {
+    local name=$1 cli_pid_file=$2 shim_pid handoff_pid
+    wait_guest_file /run/manyfw-issue24/apply-batch-handed-off 30 \
+        || die "the delayed batch was never handed off; cannot kill the CLI at that point: $name"
+    shim_pid=$(guest_marker_pid apply-batch-shim)
+    handoff_pid=$(guest_marker_pid apply-batch-handed-off)
+    vm_ssh sudo kill -KILL "$(vm_ssh sudo cat "$cli_pid_file")"
+    printf 'handoff_pid=%s\n' "$handoff_pid" >"$evidence/$name-submitter.txt"
+    assert_submitter_died "$name" "$shim_pid"
+    if guest_pid_alive "$handoff_pid"; then
+        printf 'handoff_alive_after_cli_kill=yes\n' >>"$evidence/$name-submitter.txt"
+    elif vm_ssh sudo test -e /run/manyfw-issue24/apply-batch-committed; then
+        printf 'handoff_alive_after_cli_kill=no\nhandoff_committed=yes\n' \
+            >>"$evidence/$name-submitter.txt"
+    else
+        die "the hand-off subshell (PID $handoff_pid) died with the CLI without committing: $name"
+    fi
+}
 wait_table_absent() {
     local attempt result
     for attempt in $(seq 1 "$(scaled "$2")"); do
@@ -726,13 +789,12 @@ mark ambiguous_apply_commit_recovered Passed
 # real nft batch commits. The surviving nft child commits; the independent
 # worker must prove the complete plan and restore its checkpoint after timeout.
 killed_cli_plan=$(bind_plan /tmp/issue24-plan-v4.json)
-vm_ssh sudo rm -f /run/manyfw-issue24/apply-batch-committed
+clear_submission_markers
 vm_ssh sudo touch /run/manyfw-issue24/delay-apply
 vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout 24 --file "$1" >/tmp/issue24-killed-cli.log 2>&1 </dev/null & echo $! >/tmp/issue24-killed-cli.pid' \
     _ "$killed_cli_plan"
 kill_id=$(wait_state applying 20)
-sleep 1
-vm_ssh sudo kill -KILL "$(vm_ssh sudo cat /tmp/issue24-killed-cli.pid)"
+kill_cli_after_handoff cli-kill /tmp/issue24-killed-cli.pid
 save_status cli-kill-transaction-id "$kill_id"
 # The shim marks the delayed batch's commit at its boundary.
 cli_kill_committed=no
@@ -750,6 +812,42 @@ vm_ssh sudo rm -f /run/manyfw-issue24/delay-apply
 wait_state rolled_back 35 "$kill_id" >/dev/null
 wait_table_absent "$kill_id" 5 || die 'recovery did not restore state after CLI SIGKILL'
 mark cli_kill_after_batch Passed
+
+# The CLI's direct submitter dies with it (PR_SET_PDEATHSIG). Kill the CLI
+# while the shim holds the batch in-process, with no hand-off: the shim must
+# die, the batch must never commit, the owned table must stay at the
+# checkpoint, and the worker must roll back soon after the deadline, because
+# nothing holds the transaction lock any more.
+clear_submission_markers
+seam3_owned_table_snapshot "$evidence/inline-kill-checkpoint-before.json"
+vm_ssh sudo touch /run/manyfw-issue24/apply-commits.log
+inline_commits_before=$(vm_ssh sudo wc -l </dev/null /run/manyfw-issue24/apply-commits.log | awk '{print $1}')
+inline_kill_plan=$(bind_plan /tmp/issue24-plan-v4.json)
+vm_ssh sudo bash -c 'printf "%s\n" "$1" >/run/manyfw-issue24/delay-apply-inline' _ "$(scaled 120)"
+vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout 24 --file "$1" >/tmp/issue24-inline-kill-cli.log 2>&1 </dev/null & echo $! >/tmp/issue24-inline-kill-cli.pid' \
+    _ "$inline_kill_plan"
+inline_kill_id=$(wait_state applying 20)
+wait_guest_file /run/manyfw-issue24/apply-batch-shim 30 \
+    || die 'the shim never received the inline-delayed batch'
+inline_shim_pid=$(guest_marker_pid apply-batch-shim)
+vm_ssh sudo kill -KILL "$(vm_ssh sudo cat /tmp/issue24-inline-kill-cli.pid)"
+save_status inline-kill-transaction-id "$inline_kill_id"
+assert_submitter_died inline-kill "$inline_shim_pid"
+wait_state rolled_back 40 "$inline_kill_id" >/dev/null \
+    || die 'killed submitter: the transaction was not rolled back soon after its deadline'
+seam3_capture_record "$inline_kill_id" "$evidence/inline-kill-record.json"
+vm_ssh sudo test ! -e /run/manyfw-issue24/apply-batch-committed \
+    || die 'the killed submitter batch committed'
+vm_ssh sudo cat /run/manyfw-issue24/apply-commits.log >"$evidence/inline-kill-apply-commits.log"
+[[ "$(wc -l <"$evidence/inline-kill-apply-commits.log")" == "$inline_commits_before" ]] \
+    && ! grep -Fx "shim=$inline_shim_pid committed" "$evidence/inline-kill-apply-commits.log" >/dev/null \
+    || die 'the commit log shows a commit by the killed submitter'
+seam3_owned_table_snapshot "$evidence/inline-kill-checkpoint-after.json"
+assert_same_json_ignoring_counters "$evidence/inline-kill-checkpoint-before.json" \
+    "$evidence/inline-kill-checkpoint-after.json" \
+    || die 'the owned table left the checkpoint although the batch never committed'
+clear_submission_markers
+mark cli_kill_before_commit_kills_submitter Passed
 
 # Apply a narrowly scoped drop for the actual SSH peer address and port. The
 # harness observes the firewall-induced SSH loss externally; the armed worker

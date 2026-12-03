@@ -574,7 +574,10 @@ static NEXT_FENCE_KEY: AtomicU64 = AtomicU64::new(0);
 /// life with `PR_SET_PDEATHSIG` (`SIGKILL`), so it cannot outlive the
 /// submitting process by more than the kill delivery; spawn it from a thread
 /// that lives for the whole transaction (ManyFW runs transactions on the
-/// main thread), because the signal fires when that *thread* exits.
+/// main thread), because the signal fires when that *thread* exits. The
+/// signal reaches only that direct child: processes it starts in turn (for
+/// example an `nft` wrapper's children) inherit the lock without the signal,
+/// so recovery keeps waiting until the last of them has exited.
 #[derive(Debug)]
 pub struct SubmissionFence {
     files: Vec<File>,

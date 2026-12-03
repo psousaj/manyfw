@@ -583,7 +583,10 @@ there is no repository-relative default policy path.
   commit. The child is also killed with the thread that spawned it
   (`PR_SET_PDEATHSIG`, re-checked against a parent that already died), and
   ManyFW submits from the main thread, which lives for the whole
-  transaction, so the child outlives the CLI by at most the kill delivery.
+  transaction, so that direct child outlives the CLI by at most the kill
+  delivery. The signal does not reach processes the child itself starts (for
+  example the children of an `nft` wrapper); they inherit the transaction
+  lock, so recovery keeps waiting until the last of them exits.
   If an expired transaction's lock stays held for more than 60 seconds, the
   worker reports it as critical, naming the likely holder, and keeps
   waiting. The worker starts with only the root and guest checks, so it can

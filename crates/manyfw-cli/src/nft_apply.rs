@@ -824,6 +824,9 @@ impl NftBackend {
         if !checkpoint.is_intact() {
             return Err(TransactionError::CorruptCheckpoint);
         }
+        // Hash the running executable before writing the request, so the
+        // acknowledgement wait below is not spent reading it.
+        let identity = RecoveryIdentity::this_build()?;
         let request_dir = format!("{STORE}/arm");
         let request = serde_json::json!({
             "transaction_id": plan.transaction_id,
@@ -847,11 +850,7 @@ impl NftBackend {
                 let value: serde_json::Value = serde_json::from_slice(&data)
                     .map_err(|_| backend_error("invalid recovery arm acknowledgement"))?;
                 return check_recovery_acknowledgement(
-                    &value,
-                    plan,
-                    checkpoint,
-                    &request,
-                    &RecoveryIdentity::this_build()?,
+                    &value, plan, checkpoint, &request, &identity,
                 );
             }
             std::thread::sleep(Duration::from_millis(100));

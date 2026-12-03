@@ -1067,13 +1067,20 @@ fn run_recovery_worker(
                 continue;
             }
             let checkpoint = record.checkpoint.as_ref();
+            // Sampled up to twice per pass; the conservative-expiry notice
+            // is printed once per pass.
+            let clock_notice_printed = std::cell::Cell::new(false);
             let request_expired = || match (
                 record.confirmed_deadline.as_ref(),
                 LinuxClock.now().as_ref(),
             ) {
                 (Some(deadline), Ok(reading)) => deadline.is_expired_at(reading),
                 _ => {
-                    eprintln!("recovery clock/deadline unavailable; expiring conservatively");
+                    if !clock_notice_printed.replace(true) {
+                        eprintln!(
+                            "recovery clock/deadline unavailable for transaction {id}; expiring conservatively"
+                        );
+                    }
                     true
                 }
             };

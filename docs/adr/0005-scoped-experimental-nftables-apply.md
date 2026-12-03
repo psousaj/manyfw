@@ -915,7 +915,10 @@ findings and remediations:
   records carry their semantics, and automatic recovery leaves a record
   without them to the operator.
 - A hung submitter could outlive its CLI. The `nft` child is now killed
-  with the spawning thread (`PR_SET_PDEATHSIG`); the worker reports an
+  with the spawning thread (`PR_SET_PDEATHSIG`). That bounds only the
+  direct child; descendants it starts (an `nft` wrapper's children) are not
+  signalled but inherit the transaction lock, so recovery waits for them.
+  The worker reports an
   expired transaction whose lock stays held over 60 s.
 - `forward-check` reported drift for an identity planned on two host
   addresses; it now checks each drop against the planned publication set.

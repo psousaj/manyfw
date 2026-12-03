@@ -276,13 +276,14 @@ seam3_forward_cli_kill_rollback() {
     # it outlives the deadline below by a wide margin. The delay is one-shot
     # and applies only to this CLI's apply batch, never to a rollback.
     child_delay=$(scaled 60)
-    vm_ssh sudo rm -f /run/manyfw-issue24/apply-batch-committed
+    clear_submission_markers
     vm_ssh sudo bash -c 'printf "%s\n" "$1" >/run/manyfw-issue24/delay-apply' _ "$child_delay"
     vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout "$3" --file "$1" >"$2.log" 2>&1 </dev/null & echo $! >"$2.pid"' \
         _ "$bound" "/tmp/$name-cli" "$deadline"
     kill_id=$(wait_state applying 20)
-    sleep 1
-    vm_ssh sudo kill -KILL "$(vm_ssh sudo cat "/tmp/$name-cli.pid")"
+    # Kill only once the batch was handed off, and show the CLI's direct
+    # nft child died with it while the hand-off lives on.
+    kill_cli_after_handoff "$name" "/tmp/$name-cli.pid"
     save_status "$name-transaction-id" "$kill_id"
     # Recovery before the child commits: the deadline (armed before the
     # Applying state, so before the kill) has passed and the worker is
@@ -309,9 +310,9 @@ seam3_forward_cli_kill_rollback() {
         fi
         sleep 1
     done
-    vm_ssh sudo rm -f /run/manyfw-issue24/delay-apply
     [[ "$committed" == yes ]] \
         || die "killed CLI's FORWARD batch never committed; scenario precondition not met: $name"
+    clear_submission_markers
     wait_state rolled_back 35 "$kill_id" >/dev/null
     seam3_capture_record "$kill_id" "$evidence/$name-record.json"
     seam3_owned_table_snapshot "$evidence/$name-checkpoint-after.json"

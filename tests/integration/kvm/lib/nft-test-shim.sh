@@ -51,6 +51,29 @@ def matches(value):
 raise SystemExit(0 if matches(document) else 1)
 PY
 }
+# Atomically publish a one-line marker under /run/manyfw-issue24.
+write_marker() {
+    local temp
+    temp=$(mktemp "/run/manyfw-issue24/.$1.XXXXXX") || return 1
+    printf '%s\n' "$2" >"$temp" && mv -f "$temp" "/run/manyfw-issue24/$1"
+}
+# Wait without starting a child process: a child would inherit the
+# transaction lock this shim holds and outlive it, so it must not exist
+# while the CLI may be killed. A FIFO opened read-write never delivers data.
+inline_delay() {
+    local fifo delay_fd
+    fifo=$(mktemp -u /run/manyfw-issue24/inline-delay.XXXXXX)
+    mkfifo -m 0600 "$fifo"
+    exec {delay_fd}<>"$fifo"
+    rm -f "$fifo"
+    read -r -t "$1" -u "$delay_fd" _ || true
+    exec {delay_fd}>&-
+}
+# Record that the designated batch committed, for the scenario to check.
+record_apply_commit() {
+    : >/run/manyfw-issue24/apply-batch-committed
+    printf 'shim=%s committed\n' "$1" >>/run/manyfw-issue24/apply-commits.log
+}
 batch_has_apply() {
     batch_has_table_action "$1" create || batch_has_table_action "$1" add
 }
@@ -118,18 +141,30 @@ if [[ "$batch_file" == - ]]; then
         exit 44
     fi
     # One-shot delay for the designated submission only: the first apply
-    # batch of a `manyfw apply` CLI after a scenario created the delay file.
+    # batch of a `manyfw apply` CLI after a scenario created a delay file.
     # The rename consumes the file atomically, so a later batch (the CLI's or
     # the worker's rollback, which can also create the table) is never
     # delayed. The file may hold the delay in seconds; empty (touch) means 8.
+    # `delay-apply` hands the batch off to a subshell that outlives the CLI;
+    # `delay-apply-inline` waits in this shim, which dies with the CLI.
     delayed_apply=no
     if [[ "$manyfw_caller" == yes && "$caller_cmd" == *" apply "* ]] \
-        && batch_has_apply "$batch" \
-        && mv -f /run/manyfw-issue24/delay-apply "/run/manyfw-issue24/delay-apply.consumed.$$" 2>/dev/null; then
-        delay=$(cat "/run/manyfw-issue24/delay-apply.consumed.$$" 2>/dev/null || true)
-        rm -f "/run/manyfw-issue24/delay-apply.consumed.$$"
-        [[ "$delay" =~ ^[0-9]+$ ]] || delay=8
-        delayed_apply=yes
+        && batch_has_apply "$batch"; then
+        for mode in delay-apply delay-apply-inline; do
+            if mv -f "/run/manyfw-issue24/$mode" "/run/manyfw-issue24/$mode.consumed.$$" 2>/dev/null; then
+                delay=$(cat "/run/manyfw-issue24/$mode.consumed.$$" 2>/dev/null || true)
+                rm -f "/run/manyfw-issue24/$mode.consumed.$$"
+                [[ "$delay" =~ ^[0-9]+$ ]] || delay=8
+                case "$mode" in
+                    delay-apply) delayed_apply=handoff ;;
+                    *) delayed_apply=inline ;;
+                esac
+                # This shim is the CLI's direct child: scenarios check that
+                # it dies with the CLI (PR_SET_PDEATHSIG).
+                write_marker apply-batch-shim "$$"
+                break
+            fi
+        done
     fi
     if batch_has_apply "$batch" \
         && [[ -e /run/manyfw-issue24/pause-verification ]]; then
@@ -177,28 +212,39 @@ if [[ "$batch_file" == - ]]; then
             [[ "$arg" == -f || "$arg" == --file ]] && replace_next=yes
         fi
     done
-    if [[ "$delayed_apply" == yes ]]; then
+    shim_pid=$$
+    if [[ "$delayed_apply" == handoff ]]; then
         # ManyFW binds this shim to the CLI's life (PR_SET_PDEATHSIG), so a
         # killed CLI kills it. The delayed batch is handed to the real nft
         # from this subshell, which the signal does not reach and which
         # inherited the transaction lock: it emulates a submitter that
-        # outlives the CLI, so recovery must wait for it. The marker is
-        # written at this boundary once the real nft has committed.
+        # outlives the CLI, so recovery must wait for it. Its output goes to
+        # a file, not the dead CLI's pipes, so SIGPIPE cannot end it. The
+        # marker is written at this boundary once the real nft has committed.
         rm -f /run/manyfw-issue24/apply-batch-committed
         (
             sleep "$delay"
             "$real_nft" "${real_args[@]}"
             status=$?
             if [[ $status -eq 0 ]]; then
-                : >/run/manyfw-issue24/apply-batch-committed
+                record_apply_commit "$shim_pid"
             fi
             exit "$status"
-        ) &
-        wait "$!"
+        ) </dev/null >>/run/manyfw-issue24/handoff-nft.log 2>&1 &
+        handoff_pid=$!
+        write_marker apply-batch-handed-off "$handoff_pid"
+        wait "$handoff_pid"
         result=$?
     else
+        if [[ "$delayed_apply" == inline ]]; then
+            rm -f /run/manyfw-issue24/apply-batch-committed
+            inline_delay "$delay"
+        fi
         "$real_nft" "${real_args[@]}"
         result=$?
+        if [[ "$delayed_apply" == inline && $result -eq 0 ]]; then
+            record_apply_commit "$shim_pid"
+        fi
     fi
     if batch_has_apply "$batch" \
         && [[ $result -eq 0 && -e /run/manyfw-issue24/pause-after-commit ]]; then
