@@ -1326,9 +1326,10 @@ mark rollback_timeliness Passed
 seam3_forward_check_drift iptables
 mark forward_check_detects_drift Passed
 
-# External manager mutation during the confirmation window must be preserved;
-# ManyFW records critical divergence and refuses destructive rollback. Once the
-# test-owned foreign chain is removed, the operator can retry safely.
+# External manager mutation during the confirmation window must be preserved,
+# and must not stop the rollback: ManyFW restores only its own table. Only a
+# change to the ManyFW table itself refuses; after it is undone, the operator
+# retry restores the checkpoint.
 vm_ssh sudo nft --json list table inet manyfw \
     >"$evidence/concurrent-manager-checkpoint-before.json"
 concurrent_manager_output=$(apply_plan /tmp/issue24-plan-v4.json 8)
@@ -1338,24 +1339,59 @@ vm_ssh sudo nft -f - <<'NFT'
 add table inet issue24_external
 add chain inet issue24_external input { type filter hook input priority -200; policy accept; }
 NFT
-for _ in $(seq 1 20); do
-    manager_state=$(vm_ssh sudo python3 -c 'import glob,json; r=[json.load(open(p)) for p in glob.glob("/var/lib/manyfw/transactions/*.json")]; print(next((x["state"] for x in r if x.get("plan",{}).get("transaction_id")=="'"$manager_id"'"),"missing"))')
-    [[ "$manager_state" == rollback_failure ]] && break
-    sleep 1
-done
-[[ "$manager_state" == rollback_failure ]] || die "external-manager divergence was not retained: $manager_state"
-vm_ssh sudo nft list table inet manyfw >"$evidence/concurrent-manager-manyfw-preserved.txt"
-vm_ssh sudo nft list table inet issue24_external >"$evidence/concurrent-manager-foreign-preserved.txt"
-vm_ssh sudo nft delete table inet issue24_external
-vm_ssh sudo manyfw recover --rollback "$manager_id" \
-    >"$evidence/concurrent-manager-recovery-retry.json"
-wait_state rolled_back 10 "$manager_id" >/dev/null
+vm_ssh sudo nft --json list table inet issue24_external \
+    >"$evidence/concurrent-manager-foreign-before-rollback.json"
+wait_state rolled_back "$(scaled 25)" "$manager_id" >/dev/null \
+    || die 'a foreign change during the window stopped the owned-scope rollback'
 vm_ssh sudo nft --json list table inet manyfw \
     >"$evidence/concurrent-manager-checkpoint-after.json"
 assert_same_json_ignoring_counters \
     "$evidence/concurrent-manager-checkpoint-before.json" \
     "$evidence/concurrent-manager-checkpoint-after.json" \
-    || die 'manager-divergence retry did not exactly restore the ManyFW checkpoint'
+    || die 'owned-scope rollback did not exactly restore the ManyFW checkpoint'
+vm_ssh sudo nft --json list table inet issue24_external \
+    >"$evidence/concurrent-manager-foreign-after-rollback.json"
+assert_same_json_ignoring_counters \
+    "$evidence/concurrent-manager-foreign-before-rollback.json" \
+    "$evidence/concurrent-manager-foreign-after-rollback.json" \
+    || die 'owned-scope rollback changed the external manager table'
+vm_ssh sudo nft delete table inet issue24_external
+
+# A change to the ManyFW table itself during the window refuses the rollback
+# and leaves that table as found.
+tamper_output=$(apply_plan /tmp/issue24-plan-v4.json 8)
+save_apply owned-tamper-apply "$tamper_output"
+tamper_id=$(APPLY_OUTPUT="$tamper_output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["transaction_id"])')
+vm_ssh sudo nft add rule inet manyfw input tcp dport 65111 drop comment issue24-owned-tamper
+for _ in $(seq 1 "$(scaled 25)"); do
+    tamper_state=$(seam3_transaction_state "$tamper_id")
+    [[ "$tamper_state" == rollback_failure || "$tamper_state" == rolled_back ]] && break
+    sleep 1
+done
+[[ "$tamper_state" == rollback_failure ]] \
+    || die "a changed ManyFW table did not refuse the rollback: $tamper_state"
+vm_ssh sudo nft --json list table inet manyfw >"$evidence/owned-tamper-at-refusal.json"
+grep -F issue24-owned-tamper "$evidence/owned-tamper-at-refusal.json" >/dev/null \
+    || die 'refused rollback changed the tampered ManyFW table'
+tamper_handle=$(python3 - "$evidence/owned-tamper-at-refusal.json" <<'PY'
+import json, sys
+for entry in json.load(open(sys.argv[1], encoding="utf-8"))["nftables"]:
+    rule = entry.get("rule")
+    if rule and rule.get("comment") == "issue24-owned-tamper":
+        print(rule["handle"])
+        break
+else:
+    raise SystemExit("tamper rule not found")
+PY
+)
+vm_ssh sudo nft delete rule inet manyfw input handle "$tamper_handle"
+vm_ssh sudo manyfw recover --rollback "$tamper_id" >"$evidence/owned-tamper-recovery-retry.json"
+wait_state rolled_back 10 "$tamper_id" >/dev/null
+vm_ssh sudo nft --json list table inet manyfw >"$evidence/owned-tamper-checkpoint-after.json"
+assert_same_json_ignoring_counters \
+    "$evidence/concurrent-manager-checkpoint-before.json" \
+    "$evidence/owned-tamper-checkpoint-after.json" \
+    || die 'operator retry after undoing the owned change did not restore the checkpoint'
 mark concurrent_external_manager_divergence Passed
 
 # Readable iptables-legacy rules are foreign state that ManyFW analyses. A

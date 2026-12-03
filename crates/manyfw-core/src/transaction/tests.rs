@@ -83,6 +83,85 @@ fn default_reboot_refusal_retains_whole_ruleset_divergence_guard() {
     );
 }
 
+type TestRunner = TransactionRunner<Backend, Arc<MemoryStore>, TestClock, TestTokens>;
+
+fn started_with_foreign_drift(
+    id: &str,
+    owned: OwnedRollbackState,
+) -> (Backend, Arc<MemoryStore>, TestRunner) {
+    let backend = Backend::new();
+    let store = Arc::new(MemoryStore::default());
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        store.clone(),
+        TestClock::at(100),
+        TestTokens,
+    );
+    runner.start(plan(id)).unwrap();
+    // Another manager changed its own state during the window.
+    *backend.current.lock().unwrap() = "after-with-foreign-change".into();
+    *backend.owned_state.lock().unwrap() = Some(owned);
+    (backend, store, runner)
+}
+
+#[test]
+fn owned_scope_rollback_proceeds_despite_foreign_change() {
+    let (backend, store, runner) =
+        started_with_foreign_drift("foreign-churn", OwnedRollbackState::AsApplied);
+    runner.rollback("foreign-churn").unwrap();
+    assert_eq!(
+        store.load("foreign-churn").unwrap().unwrap().state,
+        TransactionState::RolledBack
+    );
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 1);
+    // Foreign state is left exactly as the other manager made it.
+    assert_eq!(
+        *backend.current.lock().unwrap(),
+        "after-with-foreign-change"
+    );
+}
+
+#[test]
+fn owned_scope_rollback_refuses_only_when_the_owned_state_changed() {
+    let (backend, store, runner) =
+        started_with_foreign_drift("owned-tampered", OwnedRollbackState::Changed);
+    assert_eq!(
+        runner.rollback("owned-tampered"),
+        Err(TransactionError::OwnershipChanged)
+    );
+    assert_eq!(
+        store.load("owned-tampered").unwrap().unwrap().state,
+        TransactionState::RollbackFailure
+    );
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn owned_scope_rollback_needs_no_write_at_the_checkpoint_and_verifies_after_one() {
+    let (backend, store, runner) =
+        started_with_foreign_drift("already-restored", OwnedRollbackState::AtCheckpoint);
+    runner.rollback("already-restored").unwrap();
+    assert_eq!(
+        store.load("already-restored").unwrap().unwrap().state,
+        TransactionState::RolledBack
+    );
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 0);
+
+    let (backend, store, runner) =
+        started_with_foreign_drift("not-restored", OwnedRollbackState::AsApplied);
+    backend
+        .rollback_leaves_owned_changed
+        .store(true, Ordering::Relaxed);
+    assert_eq!(
+        runner.rollback("not-restored"),
+        Err(TransactionError::OwnershipChanged)
+    );
+    assert_eq!(
+        store.load("not-restored").unwrap().unwrap().state,
+        TransactionState::RollbackFailure
+    );
+}
+
 #[test]
 fn corrupt_checkpoint_cannot_reach_authorized_reboot_hook() {
     let backend = Backend::new();
@@ -363,6 +442,11 @@ struct Backend {
     /// before the backend's last guard.
     revalidation_advances: Option<SharedClock>,
     revalidation_seconds: Arc<std::sync::atomic::AtomicU64>,
+    /// Owned-scope rollback state reported by the backend; `None` keeps the
+    /// runner's whole-state guards. A rollback moves it to `AtCheckpoint`
+    /// unless `rollback_leaves_owned_changed` is set.
+    owned_state: Arc<Mutex<Option<OwnedRollbackState>>>,
+    rollback_leaves_owned_changed: Arc<AtomicBool>,
 }
 impl Backend {
     fn new() -> Self {
@@ -377,6 +461,8 @@ impl Backend {
             rollback_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             revalidation_advances: None,
             revalidation_seconds: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            owned_state: Arc::new(Mutex::new(None)),
+            rollback_leaves_owned_changed: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -415,6 +501,9 @@ impl TransactionBackend for Backend {
         before_mutation()
             .map_err(|error| TransactionError::RefusedBeforeMutation(Box::new(error)))?;
         self.apply(&record.plan)
+    }
+    fn owned_rollback_state(&self, _: &TransactionRecord) -> Result<Option<OwnedRollbackState>> {
+        Ok(*self.owned_state.lock().unwrap())
     }
     fn restore_checkpoint_after_reboot(&self, record: &TransactionRecord) -> Result<bool> {
         if !self.reboot_recovery.load(Ordering::Relaxed) {
@@ -455,6 +544,19 @@ impl TransactionBackend for Backend {
             return Err(TransactionError::Backend(
                 "rollback backend unavailable\nsecret".into(),
             ));
+        }
+        let mut owned = self.owned_state.lock().unwrap();
+        if owned.is_some() {
+            // Owned-scope rollback restores only the owned state; the
+            // foreign part of `current` is left as it is.
+            *owned = Some(
+                if self.rollback_leaves_owned_changed.load(Ordering::Relaxed) {
+                    OwnedRollbackState::Changed
+                } else {
+                    OwnedRollbackState::AtCheckpoint
+                },
+            );
+            return Ok(());
         }
         *self.current.lock().unwrap() = "before".into();
         Ok(())

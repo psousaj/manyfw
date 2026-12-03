@@ -274,8 +274,16 @@ issue51_restore_native_docker_forward_baseline() {
     [[ "$status" == 0 ]] || return 1
     docker_native_forward_policy_saved=no
 }
+# FORWARD drops match the publication, so a drop confirmed by an earlier
+# scenario would still cover this scenario's published port. Start every
+# FORWARD scenario without a ManyFW forward chain. This touches only the
+# disposable guest's ManyFW table, outside any pending transaction.
+issue51_clear_owned_forward_drops() {
+    vm_ssh sudo bash -c 'if nft list chain inet manyfw forward >/dev/null 2>&1; then nft delete table inet manyfw; fi'
+}
 issue51_run_docker_packet_scenario() {
     local mode=$1 name=$2 network=$3 family=${4:-ipv4}
+    issue51_clear_owned_forward_drops
     set -E
     issue51_diagnostic_name=$name
     issue51_capture_log="/run/manyfw-issue24/$name-packet-capture.log"
@@ -300,6 +308,7 @@ issue51_run_ip_change_scenario() {
     local mode=$1 name=$2 network_a=issue24-ip-a network_b=issue24-ip-b
     local docker_ip_a docker_ip_b stale_apply_output stale_apply_status
     current_stage=$name
+    issue51_clear_owned_forward_drops
     set -E
     issue51_diagnostic_name=$name
     vm_ssh sudo docker network create "$network_a" >"$evidence/$name-network-a.txt"
@@ -349,6 +358,13 @@ while True:
     vm_ssh sudo docker inspect --format '{{.State.Running}}' issue51-forward \
         | grep -Fx true >"$evidence/$name-container-running-after-ip-change.txt" \
         || die "Docker container stopped during IP change: $name"
+    # The confirmed drop matches the publication, not the old address, so it
+    # still covers the container after the IP change, for the planned source
+    # only.
+    seam3_probe "$name-after-ip-change-dropped" dropped 198.18.51.2 \
+        || die "confirmed FORWARD drop stopped covering the readdressed container: $name"
+    seam3_probe "$name-after-ip-change-outside-reachable" reachable 198.18.51.3 \
+        || die "confirmed FORWARD drop broadened after the IP change: $name"
     vm_ssh sudo nft --json list ruleset >"$evidence/$name-stale-before.json"
     issue51_snapshot_iptables "$name-stale-plan" before
     # Bind against the current owned table so the refusal under test is the
@@ -378,6 +394,9 @@ while True:
         "$evidence/$name-stale-after.json" \
         || die "stale Docker plan refusal mutated nftables state: $name"
     issue51_plan_from_live_docker "$mode" "$name-after"
+    # The refreshed Apply below starts from a live flow, which the still
+    # effective drop would refuse to open.
+    issue51_clear_owned_forward_drops
     issue51_snapshot_iptables "$name-refresh" before
     vm_ssh sudo nft --json list ruleset \
         >"$evidence/$name-ruleset-before-refresh.json"

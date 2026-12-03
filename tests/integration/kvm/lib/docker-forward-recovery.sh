@@ -28,6 +28,7 @@ while True:
 
 seam3_begin() {
     current_stage=$1
+    issue51_clear_owned_forward_drops
     set -E
     issue51_diagnostic_name=$2
 }
@@ -401,63 +402,33 @@ seam3_forward_container_churn() {
     vm_ssh sudo docker rm --force issue51-forward >/dev/null
     seam3_run_container "$network" "$churn_address" "$name-churned"
     vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-after-churn.json"
-    # Address-bound drops no longer match the recreated container; record only.
-    seam3_observe_probe "$name-after-churn-observed" "$seam3_planned_source"
+    # The drop matches the publication, so it still covers the recreated
+    # container at its new address.
+    seam3_probe "$name-after-churn-dropped" dropped "$seam3_planned_source" \
+        || die "pending FORWARD drop stopped covering the recreated container: $name"
+    # Docker's own state changed during the window; the rollback restores
+    # only the ManyFW table and must not be stopped by that.
     for _ in $(seq 1 "$(scaled 90)"); do
         state=$(seam3_transaction_state "$transaction_id")
         [[ "$state" == rolled_back || "$state" == rollback_failure ]] && break
         sleep 1
     done
     seam3_capture_record "$transaction_id" "$evidence/$name-record-after-deadline.json"
-    printf 'observed_state=%s\nexpected_state=rollback_failure\nreason=whole-ruleset divergence (review N1)\n' \
+    printf 'observed_state=%s\nexpected_state=rolled_back\nreason=owned-scope rollback\n' \
         "$state" >"$evidence/$name-observed-state.txt"
-    [[ "$state" == rollback_failure ]] \
-        || die "container churn: expected rollback_failure (review N1), observed '$state'; see $name-record-after-deadline.json"
-    seam3_owned_table_snapshot "$evidence/$name-at-rollback-failure.json"
-    assert_same_json_ignoring_counters "$evidence/$name-post-apply.json" \
-        "$evidence/$name-at-rollback-failure.json" \
-        || die "refused rollback still changed the owned table: $name"
-    vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-at-rollback-failure.json"
-    assert_foreign_rules_preserved "$evidence/$name-ruleset-after-churn.json" \
-        "$evidence/$name-ruleset-at-rollback-failure.json" \
-        || die "refused rollback changed foreign Docker state: $name"
-    # Operator path, with the supervisor stopped so only the explicit retry acts.
-    vm_ssh sudo systemctl stop manyfw-recovery.service
-    recover_output=$(vm_ssh sudo manyfw recover --rollback "$transaction_id" 2>&1) || recover_rc=$?
-    save_status "$name-recover-while-diverged" "exit_status=$recover_rc
-$recover_output"
-    state=$(seam3_transaction_state "$transaction_id")
-    [[ "$recover_rc" -ne 0 && "$state" == rollback_failure ]] \
-        || die "manual retry while Docker state diverged: exit=$recover_rc state=$state (expected refusal); $name"
-    seam3_owned_table_snapshot "$evidence/$name-after-refused-retry.json"
-    assert_same_json_ignoring_counters "$evidence/$name-post-apply.json" \
-        "$evidence/$name-after-refused-retry.json" \
-        || die "refused manual retry changed the owned table: $name"
-    # Remediate: return the container to its planned address so foreign state
-    # matches the reviewed post-apply state, then retry.
-    vm_ssh sudo docker rm --force issue51-forward >/dev/null
-    seam3_run_container "$network" "$address" "$name-remediated"
-    vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-after-remediation.json"
-    assert_foreign_rules_preserved "$evidence/$name-ruleset-before.json" \
-        "$evidence/$name-ruleset-after-remediation.json" \
-        || die "Docker did not reproduce the pre-churn foreign ruleset; operator retry cannot be validated: $name"
-    vm_ssh sudo manyfw recover --rollback "$transaction_id" \
-        >"$evidence/$name-recover-after-remediation.json"
-    wait_state rolled_back 10 "$transaction_id" >/dev/null
+    [[ "$state" == rolled_back ]] \
+        || die "container churn: expected rolled_back, observed '$state'; see $name-record-after-deadline.json"
     seam3_owned_table_snapshot "$evidence/$name-checkpoint-after.json"
     assert_same_json_ignoring_counters "$evidence/$name-checkpoint-before.json" \
         "$evidence/$name-checkpoint-after.json" \
-        || die "operator retry did not restore the owned checkpoint: $name"
+        || die "rollback did not restore the owned checkpoint after churn: $name"
     vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-after-recovery.json"
-    assert_foreign_rules_preserved "$evidence/$name-ruleset-after-remediation.json" \
+    assert_foreign_rules_preserved "$evidence/$name-ruleset-after-churn.json" \
         "$evidence/$name-ruleset-after-recovery.json" \
-        || die "operator retry changed foreign Docker state: $name"
+        || die "rollback changed foreign Docker state: $name"
     issue51_snapshot_iptables "$name" after
-    issue51_assert_iptables_unchanged "$name"
-    vm_ssh sudo systemctl start manyfw-recovery.service
-    vm_ssh sudo systemctl is-active --quiet manyfw-recovery.service
     seam3_probe "$name-after-recovery-reachable" reachable "$seam3_planned_source" \
-        || die "published port not reachable after operator recovery: $name"
+        || die "published port not reachable after rollback: $name"
     seam3_remove_container "$network"
     mark "docker_forward_container_churn_$mode" Passed
     seam3_end

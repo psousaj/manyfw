@@ -48,6 +48,11 @@ production nor development/WSL host mutation.
   recreation and readdressing. Apply still requires the planned container
   targets to match live Docker; the read-only `manyfw forward-check` reports
   a publication that moved, disappeared, or now serves another identity.
+  Owner decision (2026-12-03, #56): rollback is decided from the ManyFW table
+  alone. When it is exactly what the transaction applied it is restored to
+  the checkpoint whatever other managers changed during the window, and
+  their state is left as they made it; only a change to the ManyFW table
+  itself refuses. An unproven owned state keeps the whole-ruleset guards.
 - **Exclusive creation and JSON.** First Apply creates the table exclusively;
   apply, checkpoint, and restore move to nftables JSON. Replacement and
   rollback delete the owned table only by its verified kernel handle.
@@ -777,7 +782,9 @@ executed by the implementer, not by the reviewers.
   transaction stays a critical `rollback_failure` with the unconfirmed
   ruleset in place until the foreign state is restored by hand or the guest
   is rebuilt. With FORWARD drops this is the most likely way to strand a
-  machine.
+  machine. (Addressed after this acceptance by owner decision 2026-12-03,
+  #56: rollback is decided from the ManyFW table alone, and only a change to
+  that table refuses.)
 - FORWARD drops match the container addresses seen at Apply. Recreating a
   container or changing its address leaves the published port unprotected
   until re-plan, bind, and Apply; `forward-check` reports it but cannot detect

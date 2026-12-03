@@ -1370,6 +1370,42 @@ impl TransactionBackend for NftBackend {
         self.transaction_fingerprint()
     }
 
+    fn owned_rollback_state(
+        &self,
+        record: &TransactionRecord,
+    ) -> TxResult<Option<manyfw_core::transaction::OwnedRollbackState>> {
+        use manyfw_core::transaction::OwnedRollbackState;
+        let checkpoint = record
+            .checkpoint
+            .as_ref()
+            .ok_or(TransactionError::CorruptCheckpoint)?;
+        // A marked table that fails verification is a changed owned state.
+        let Ok(current) = self.inspect_owned_table() else {
+            return Ok(Some(OwnedRollbackState::Changed));
+        };
+        let saved = checkpoint.owned_resources.get(&format!("inet {TABLE}"));
+        let at_checkpoint = match (current.as_ref(), saved) {
+            (None, None) => true,
+            (Some(current), Some(saved)) => owned_table_json_equal(&current.canonical, saved)?,
+            _ => false,
+        };
+        if at_checkpoint {
+            return Ok(Some(OwnedRollbackState::AtCheckpoint));
+        }
+        let Some(current) = current else {
+            return Ok(Some(OwnedRollbackState::Changed));
+        };
+        let listed: serde_json::Value = serde_json::from_str(&current.canonical)
+            .map_err(|_| TransactionError::OwnershipChanged)?;
+        Ok(Some(
+            if Self::verify_interrupted_plan(&record.plan, &listed).is_ok() {
+                OwnedRollbackState::AsApplied
+            } else {
+                OwnedRollbackState::Changed
+            },
+        ))
+    }
+
     fn is_checkpoint_restored(
         &self,
         _plan: &TransactionPlan,

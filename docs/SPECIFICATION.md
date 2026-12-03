@@ -481,10 +481,13 @@ there is no repository-relative default policy path.
   checkpoint integrity, ownership/fingerprint checks, scoped restoration, and
   actual resource verification. It does not relax Apply's active-supervisor
   prerequisite or replace independent recovery for unattended interrupted
-  transactions. Foreign changes during the confirmation window, such as
-  Docker container recreation, make the automatic rollback refuse and keep the
-  transaction as a critical `rollback_failure`: remediate the foreign state
-  back to its post-Apply state, then run `manyfw recover --rollback <id>`.
+  transactions. Rollback is decided from the ManyFW table alone (owner
+  decision 2026-12-03, #56): when that table is exactly what the transaction
+  applied, it is restored to the checkpoint whatever other managers changed
+  meanwhile (a recreated container, a firewalld reload), and their state is
+  left as they made it. Only a change to the ManyFW table itself refuses and
+  keeps the transaction as a critical `rollback_failure`: undo that change,
+  then run `manyfw recover --rollback <id>`.
   A refusal raised by Apply's last read-only revalidation, before the nft
   batch is submitted (for example a container recreated since the bundle was
   bound), is different: nothing was changed, so the transaction ends as

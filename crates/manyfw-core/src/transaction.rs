@@ -935,6 +935,18 @@ pub trait TransactionBackend: Send + Sync {
             .map_err(|error| TransactionError::RefusedBeforeMutation(Box::new(error)))?;
         self.apply(&record.plan)
     }
+    /// Where the state this backend owns stands, judged from that state
+    /// alone. `None` (the default) means the backend cannot tell, and the
+    /// runner keeps its whole-state guards. When `Some`, foreign state plays
+    /// no part in rolling back: the owned state is restored from the
+    /// checkpoint whatever other managers did meanwhile, and only a change
+    /// to the owned state itself refuses.
+    fn owned_rollback_state(
+        &self,
+        _record: &TransactionRecord,
+    ) -> Result<Option<OwnedRollbackState>> {
+        Ok(None)
+    }
     /// Exceptional reboot recovery. Return true only after validating the full
     /// record, persisted deadline/arm and a real boot change, restoring only
     /// absent owned resources, and verifying the scoped restored state. Foreign
@@ -985,6 +997,18 @@ pub trait TransactionBackend: Send + Sync {
 pub struct ApplyReport {
     pub complete: bool,
     pub ownership_fingerprint: String,
+}
+
+/// Where a backend's owned state stands for a rollback; see
+/// [`TransactionBackend::owned_rollback_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnedRollbackState {
+    /// Exactly the checkpoint: nothing to undo.
+    AtCheckpoint,
+    /// Exactly what this transaction applied: safe to restore.
+    AsApplied,
+    /// Anything else: someone changed the owned state; refuse.
+    Changed,
 }
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -1790,6 +1814,24 @@ where
         return Err(TransactionError::CorruptCheckpoint);
     }
     if backend.restore_checkpoint_after_reboot(record)? {
+        record.state = TransactionState::RolledBack;
+        store.save(record)?;
+        return Ok(());
+    }
+    // Owned-scope rollback: decided from the backend's own state, so a
+    // foreign change during the window (a container recreated, a manager
+    // reload) no longer strands the unconfirmed change.
+    if let Some(state) = backend.owned_rollback_state(record)? {
+        match state {
+            OwnedRollbackState::AtCheckpoint => {}
+            OwnedRollbackState::AsApplied => {
+                backend.rollback(checkpoint)?;
+                if backend.owned_rollback_state(record)? != Some(OwnedRollbackState::AtCheckpoint) {
+                    return Err(TransactionError::OwnershipChanged);
+                }
+            }
+            OwnedRollbackState::Changed => return Err(TransactionError::OwnershipChanged),
+        }
         record.state = TransactionState::RolledBack;
         store.save(record)?;
         return Ok(());
