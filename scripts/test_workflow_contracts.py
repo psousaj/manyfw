@@ -286,6 +286,15 @@ class ReleaseVersionTest(unittest.TestCase):
         with self.assertRaises(release_version.ReleaseError):
             release_version.decide("pull_request", None, current, "0.3.0")
 
+    def test_latest_tag_survives_non_utf8_tag_names(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "release_version.py"), "latest-tag"],
+            input=b"v0.3.0\nv-note-\xff\nv0.9.0\xc2\xa0\n",
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual((result.returncode, result.stdout), (0, b"0.3.0\n"), result.stderr)
+
     def run_cli(self, *args: str, stdin: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(ROOT / "scripts" / "release_version.py"), *args],

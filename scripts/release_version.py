@@ -109,9 +109,10 @@ def main(argv: list[str]) -> int:
             case ["latest-tag"]:
                 # Split on "\n" only; str.splitlines() also splits on Unicode
                 # separators that are valid inside a Git ref name.
-                latest = latest_tag(
-                    sys.stdin.buffer.read().decode("utf-8").removesuffix("\n").split("\n")
-                )
+                # Git ref names need not be UTF-8: split raw bytes on LF and
+                # keep only ASCII names; anything else cannot be canonical.
+                names = sys.stdin.buffer.read().removesuffix(b"\n").split(b"\n")
+                latest = latest_tag([name.decode("ascii") for name in names if name.isascii()])
                 if latest:
                     print(latest)
             case ["bump", previous, current]:
