@@ -8,13 +8,16 @@ disposition are recorded below. This is not independent review, production
 authorization, or authorization to mutate the development/WSL host. ADR-0004
 remains in force.
 
-## Amendment — nftables-only backend and conflict refusal (2026-11-21, proposed)
+## Amendment — nftables-only backend and conflict refusal (2026-11-21; accepted 2026-12-03)
 
 Owner decisions recorded in [ADR-0006](0006-nftables-only-enforcement-backend.md)
 and the [nftables-by-default spec](../specs/nftables-by-default.md) amend this
-ADR. Until that work has KVM evidence and a clean Goal Architecture/Security
-review, the accepted scope below is unchanged and the items here are not
-enabled.
+ADR. The items below are enabled in the experimental disposable-KVM scope:
+candidate-bound KVM evidence and the post-remediation Architecture/Security
+review are recorded under
+[Amendment acceptance](#amendment-acceptance-2026-12-03). This remains
+technical self-review, not independent review, and authorizes neither
+production nor development/WSL host mutation.
 
 - **Shared input hook is the target.** Foreign filter base chains on the input
   hook are compatible; the historical clean-hook-only decision stays
@@ -685,7 +688,120 @@ suite creates and destroys.
 This changes the execution environment, so under the
 [security gate](../SECURITY.md#applyrollback-design-gate) evidence produced
 there counts only after it passes the existing candidate-bound evidence gates
-and review; until such a run passes, no acceptance in this ADR rests on hosted
-runners. Nested-virtualization timing may differ from the WSL KVM runner. It
+and review. The 2026-12-03 amendment acceptance below is the first acceptance
+that rests on hosted-runner evidence. Nested-virtualization timing may differ from the WSL KVM runner. It
 does not authorize development/WSL host or production mutation, and the
 self-hosted `privileged-recovery` path is unchanged.
+
+## Amendment acceptance (2026-12-03)
+
+**Owner authorization.** The project owner approved the direction on
+2026-11-21 (ADR-0006), decided on 2026-12-02 that FORWARD drops are bound to
+the container targets observed at Apply and that bundles are bound to the
+reviewed owned state, authorized GitHub-hosted runners as the KVM execution
+environment, and directed that this amendment and ADR-0006 be marked Accepted
+for the experimental scope once the final evidence run and the
+post-remediation review were clean.
+
+**Candidate.** Commit `6fffc212c220089ed8cc38f09417bb96602f13bf`, default build. The
+`experimental-forward` Cargo feature that gated FORWARD Apply while evidence
+was gathered was removed in `3c3195a`, in this unreleased candidate, so that
+the evidence below comes from the build that would ship. Guests: Ubuntu
+24.04.5 LTS (nftables 1.0.9, kernel 6.8.0-147, Docker 29.10.1) and Alpine for
+OpenRC.
+
+**Evidence.** Hosted-runner run [47027899729](https://github.com/psousaj/manyfw/actions/runs/47027899729), manual dispatch with
+`kvm_suites=all`, every firewall mutation inside a nested disposable KVM
+guest:
+
+| Suite | Result | Artifact digest (SHA-256) |
+| --- | --- | --- |
+| `planner` | Passed | `88feab0b170d96e6303ab17e845042ce5312127e6711c36673805ccfe4862e71` |
+| `docker-discovery` | Passed, 14 scenarios, Docker 29.10.1 | `b35ec0d21c04e1e450091a84bb40a5efc181897536c3492bfe12f22c27da14df` |
+| `apply-confirmation` | Passed: confirmation, timeout rollback, stale-plan refusal, stale owned-state binding refusal, recovery-unavailable refusal | `15f76ad9988affb4230b0012c2198c0b435e79302e15e81ab7852dbb50405cfd` |
+| `packet-verdicts` | 108/108 cases, `packet_eligible: true`, contract `issue24-linux-packets-v5`, no missing coverage | `a593e2c79722011edcf750b7212645b4189f97eca9c62d1b06c268eeeb615393` |
+| `production-recovery` | 54 Passed, 1 NotApplicable (Tailscale), `recovery_eligible: true`, no blocking scenario, contract `issue24-linux-packets-v4` | `08df60c9cadd8eb129154703cd623369b509be32007a8cf48df3e68aef195ef8` |
+| `openrc-recovery` | `RUN_OK` (Alpine guest) | `f0e40e64f7ef398e06feff439cb6443e4195c6fb12cc66ef1925a42273f21056` |
+
+The recovery suite covers, for a bound FORWARD drop in both Docker firewall
+modes: effective drop for the planned source only, deadline rollback with the
+published port reachable again, CLI SIGKILL after the batch, reboot restoring
+a checkpoint that contains the forward chain, container recreation during the
+confirmation window, and `forward-check` in sync, drifted, in sync. It also
+covers UFW and firewalld reloads leaving `inet manyfw` and its verdict intact,
+and Apply with readable non-conflicting iptables-legacy rules. The packet
+suite covers default-deny exceptions (return traffic, loopback, ICMPv6
+neighbor discovery), allow against foreign drop refused before mutation,
+iptables-nft and iptables-legacy coexistence, and flowtable refusal. Earlier
+runs on intermediate commits are not acceptance evidence.
+
+**Review record.**
+
+1. 2026-12-02, at `c08271c`: Architecture/Security review by two reviewer
+   agents (Claude Opus and OpenAI). Findings remediated in `b8cfec4`
+   (fail closed on unparsed or cross-backend NAT predecessors), `8c9e9a3`
+   (owned-state binding, delete by verified kernel handle, live bypass-hook
+   refusal), `d442f6f` (`forward-check`), `71e7daa` (KVM scenarios), and
+   `5fcb149` (bind at review time, `apply --dry-run`).
+2. Conflict analysis change `ef78fc5`: audited by an OpenAI reviewer agent, a
+   different model family from the implementer, in six rounds. Five rounds
+   were not approved, each with a concrete counter-example; the change was
+   narrowed until the sixth round signed off for rule-local soundness within
+   the limits listed in [SECURITY.md](../SECURITY.md).
+3. 2026-12-03, at `3c3195a`: post-remediation review by a Claude Opus reviewer
+   agent. Verdict not clean: a refusal raised by Apply's read-only
+   revalidation was recorded as a possible mutation and could leave the
+   domain in a retried `rollback_failure`; and these documents still said
+   FORWARD was not enabled. Remediated in `6fffc21` and in this record.
+4. 2026-12-03, at `6fffc21`: re-check by the same reviewer. Verdict clean for
+   the experimental disposable-KVM scope, conditional on the six-suite run
+   above passing and on this wording; both hold.
+
+The final post-remediation review (items 3 and 4) was performed by an agent of
+the same model family as the implementer. The OpenAI reviewer was unavailable
+for that round because of a provider usage limit, so there is no cross-family
+confirmation of the final candidate as a whole. All of this is technical
+self-review under the [security gate](../SECURITY.md#applyrollback-design-gate),
+not independent review. The reviews were static; the tests and KVM runs were
+executed by the implementer, not by the reviewers.
+
+**Residual risks accepted for the experimental scope.**
+
+- Foreign changes during the confirmation window (Docker container churn,
+  fail2ban, a firewalld reload) make automatic rollback refuse. The
+  transaction stays a critical `rollback_failure` with the unconfirmed
+  ruleset in place until the foreign state is restored by hand or the guest
+  is rebuilt. With FORWARD drops this is the most likely way to strand a
+  machine.
+- FORWARD drops match the container addresses seen at Apply. Recreating a
+  container or changing its address leaves the published port unprotected
+  until re-plan, bind, and Apply; `forward-check` reports it but cannot detect
+  a container recreated with an identical mapping.
+- Some traffic to a published port never reaches ManyFW's forward chain:
+  userland-proxy publications (INPUT), a foreign `tproxy` in prerouting, a
+  foreign `queue` in an earlier forward chain, and connections established
+  before Apply.
+- A commit can land after the confirmation deadline, because the backend's
+  read-only revalidation runs after the last deadline check; the supervisor
+  rolls back once the CLI releases the lock.
+- If saving the `failure` record itself fails, recovery takes the
+  conservative interrupted-apply path and can end in a spurious
+  `rollback_failure`.
+- The owned-state binding is taken at bind time, not when the planner input
+  was observed.
+- Helper programs are found through `PATH`; the executable trust check reads
+  path metadata and covers only the `manyfw` binary. Both are setup hygiene,
+  not tamper defence.
+- The conflict-analysis limits in [SECURITY.md](../SECURITY.md): one
+  traversal of the hooks, field rewrites, skipped NAT statements,
+  output/postrouting base chains, snapshot emptiness, and the `addrtype`
+  kernel-source check covering Linux 5.10 to 6.8.
+- Tailscale interoperability is not validated
+  ([#42](https://github.com/psousaj/manyfw/issues/42)).
+
+Follow-ups are tracked in
+[#55](https://github.com/psousaj/manyfw/issues/55) (conflict-analysis limits)
+and [#56](https://github.com/psousaj/manyfw/issues/56) (Apply hardening). Host
+enforcement outside disposable guests is a separate decision
+([#54](https://github.com/psousaj/manyfw/issues/54)) that needs its own ADR,
+evidence, and independent review.

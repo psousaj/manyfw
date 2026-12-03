@@ -106,17 +106,23 @@ matrix. Verified systemd and OpenRC are supported experimental integrations;
 unknown supervisors remain unsupported. Tailscale remains separate in #42, and
 production authorization remains false.
 
-### nftables-only backend (ADR-0006; proposed)
+### nftables-only backend (ADR-0006; accepted 2026-12-03, experimental scope)
 
-- [ ] Record minimum `nft`/kernel versions with sources and accept ADR-0006
-- [ ] Mandatory nftables capability detection; install-time "nftables required" warning; no fallback
-- [ ] Allow-vs-foreign-drop conflict analysis in `plan`, whole-plan refusal in `apply`
-- [ ] Legacy (xtables) rule detection: analyse readable rules, otherwise `unknown` and refuse
-- [ ] Managed default-deny exceptions (established/related, loopback, ICMPv6 ND/RA)
-- [ ] Exclusive table creation and nftables JSON apply/checkpoint/restore artifacts
-- [ ] FORWARD drop-only rules for published Docker destinations with Docker firewall-mode explanation
-- [ ] Disposable-KVM coexistence evidence for UFW, firewalld, legacy-active hosts, and both Docker modes
-- [ ] Re-run the full packet suite on the final candidate and complete the Goal Architecture/Security review
+- [x] Record minimum `nft`/kernel versions with sources and accept ADR-0006
+- [x] Mandatory nftables capability detection; install-time "nftables required" warning; no fallback
+- [x] Allow-vs-foreign-drop conflict analysis in `plan`, whole-plan refusal in `apply`
+- [x] Legacy (xtables) rule detection: analyse readable rules, otherwise `unknown` and refuse
+- [x] Managed default-deny exceptions (established/related, loopback, ICMPv6 ND/RA)
+- [x] Exclusive table creation and nftables JSON apply/checkpoint/restore artifacts
+- [x] FORWARD drop-only rules for published Docker destinations with Docker firewall-mode explanation
+- [x] Disposable-KVM coexistence evidence for UFW, firewalld, legacy-active hosts, and both Docker modes ([evidence](TEST-MATRIX.md#nftables-only-backend-final-candidate-evidence-2026-12-03))
+- [x] Re-run the full packet suite on the final candidate and complete the Goal Architecture/Security review ([record](adr/0005-scoped-experimental-nftables-apply.md#amendment-acceptance-2026-12-03))
+
+Accepted for disposable KVM guests only, as technical self-review. Open
+follow-ups: conflict-analysis limits
+([#55](https://github.com/psousaj/manyfw/issues/55)), Apply hardening
+([#56](https://github.com/psousaj/manyfw/issues/56)), and host enforcement
+with ufw-like quick rules ([#54](https://github.com/psousaj/manyfw/issues/54)).
 
 Implementation contract: [nftables-by-default spec](specs/nftables-by-default.md).
 Keep Apply experimental and opt-in; no global host-firewall mutation is

@@ -29,12 +29,14 @@ FORWARD default actions, and OUTPUT rules remain refused. The earlier
 `experimental-forward` build feature is gone: the default build applies these
 drops under the same guest, root, supervisor, and confirmation gates as INPUT
 rules. This
-experimental behavior is not an accepted contract until its
-disposable-KVM evidence and separate Goal Architecture/Security review pass;
-it does not inherit the earlier INPUT-only evidence or authorization. The
-governing proposal is in [ADR-0005](adr/0005-scoped-experimental-nftables-apply.md)
-and [nftables-by-default spec](specs/nftables-by-default.md). Current schema
-details below describe the candidate shape, not broader acceptance. CIDR
+experimental behavior was accepted on 2026-12-03 for disposable KVM guests
+only, on its own disposable-KVM evidence and Architecture/Security review; it
+did not inherit the earlier INPUT-only evidence or authorization. The
+governing decision and its residual risks are in
+[ADR-0005](adr/0005-scoped-experimental-nftables-apply.md#amendment-acceptance-2026-12-03)
+and the [nftables-by-default spec](specs/nftables-by-default.md). Schema
+details below describe that accepted experimental shape, not broader
+acceptance. CIDR
 selectors remain source-only; arbitrary destination CIDRs are unsupported and
 refused, with no destination-CIDR schema expansion.
 

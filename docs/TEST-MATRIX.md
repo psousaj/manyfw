@@ -440,14 +440,44 @@ fail closed when any critical scenario is `Failed`, `Skipped`, or
 `NotApplicable`. No workflow in this repository applies host firewall rules by
 default.
 
-## Review-driven recovery scenarios (added 2026-12-02; pending KVM evidence)
+## nftables-only backend final candidate evidence (2026-12-03)
+
+Candidate `6fffc212c220089ed8cc38f09417bb96602f13bf`, default build, hosted-runner run
+[47027899729](https://github.com/psousaj/manyfw/actions/runs/47027899729) (`kvm_suites=all`). Every firewall mutation happened inside a nested
+disposable KVM guest. This is the acceptance evidence for the ADR-0005
+amendment and ADR-0006; it is not production authorization.
+
+| Suite | Result | Artifact digest (SHA-256) |
+| --- | --- | --- |
+| `planner` | Passed | `88feab0b170d96e6303ab17e845042ce5312127e6711c36673805ccfe4862e71` |
+| `docker-discovery` | Passed, 14 scenarios, Docker 29.10.1 | `b35ec0d21c04e1e450091a84bb40a5efc181897536c3492bfe12f22c27da14df` |
+| `apply-confirmation` | Passed: confirmation, timeout rollback, stale-plan refusal, stale owned-state binding refusal, recovery-unavailable refusal | `15f76ad9988affb4230b0012c2198c0b435e79302e15e81ab7852dbb50405cfd` |
+| `packet-verdicts` | 108/108 cases, `packet_eligible: true`, contract `issue24-linux-packets-v5`, no missing coverage | `a593e2c79722011edcf750b7212645b4189f97eca9c62d1b06c268eeeb615393` |
+| `production-recovery` | 54 Passed, 1 NotApplicable (Tailscale), `recovery_eligible: true`, no blocking scenario, contract `issue24-linux-packets-v4` | `08df60c9cadd8eb129154703cd623369b509be32007a8cf48df3e68aef195ef8` |
+| `openrc-recovery` | `RUN_OK` (Alpine guest) | `f0e40e64f7ef398e06feff439cb6443e4195c6fb12cc66ef1925a42273f21056` |
+
+Coexistence covered by these suites, per manager:
+
+| Manager | Evidence |
+| --- | --- |
+| UFW over iptables-nft | `ufw_coexistence`, `ufw_reload_preserves_manyfw` (recovery); `iptables-nft-v4-*`, `iptables-nft-v6-*` (packet) |
+| firewalld, nftables backend | `firewalld_coexistence`, `firewalld_reload_preserves_manyfw` (recovery), with ManyFW's input chain at priority -300 |
+| iptables-legacy active | `iptables-legacy-active-refusal` (packet: conflicting drop refused before mutation); `legacy_readable_nonconflicting_apply` (recovery: non-conflicting rules allow Apply) |
+| Docker, iptables mode | `docker_iptables`, `docker_forward_drop_iptables`, `docker_forward_timeout_rollback_iptables`, `docker_forward_ip_change_iptables`, `forward_check_detects_drift_iptables` |
+| Docker, native nftables mode | `docker_native_nftables`, `docker_forward_drop_native_nftables`, `docker_forward_timeout_rollback_nftables`, `docker_forward_cli_kill_rollback_nftables`, `docker_forward_reboot_restore_nftables`, `docker_forward_container_churn_nftables`, `docker_forward_ip_change_nftables`, `forward_check_detects_drift_nftables` |
+| Tailscale | `NotApplicable`; tracked in [#42](https://github.com/psousaj/manyfw/issues/42) |
+
+Manager state preservation does not prove vendor packet-path compatibility or
+reachability. The intermediate run 47023482810 (`ef78fc5`, recovery suite
+only, feature-gated build) is not acceptance evidence.
+
+## Review-driven recovery scenarios (added 2026-12-02)
 
 The 2026-12-02 Architecture/Security review required FORWARD recovery and
-coexistence evidence before the ADR-0005 amendment and ADR-0006 can be
+coexistence evidence before the ADR-0005 amendment and ADR-0006 could be
 accepted. `kvm/suites/production-recovery.sh` (recovery contract
-`issue24-linux-packets-v4`; older `v2`/`v3` reports no longer validate) now
-adds these critical scenarios. None has passed yet; this table is updated with
-candidate-bound run IDs once they do.
+`issue24-linux-packets-v4`; older `v2`/`v3` reports no longer validate) adds
+these critical scenarios. All passed on the final candidate above.
 
 | Scenario | Docker mode | Proves |
 | --- | --- | --- |
