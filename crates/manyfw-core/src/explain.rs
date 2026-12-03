@@ -4,7 +4,7 @@ use crate::{Action, NormalizedPolicy, docker, snapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-pub const EXPLANATION_VERSION: u32 = 3;
+pub const EXPLANATION_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Explanation {
@@ -79,6 +79,7 @@ pub struct PathStep {
 #[serde(rename_all = "snake_case")]
 pub enum PathStepKind {
     DockerPublication,
+    DockerFirewallPath,
     HostListener,
     NatProxy,
     Interface,
@@ -374,6 +375,23 @@ pub fn explain(
                         evidence: vec![id],
                     });
                 }
+                if matches!(
+                    endpoint.mechanism,
+                    docker::PublicationMechanism::Nat | docker::PublicationMechanism::UserlandProxy
+                ) {
+                    steps.push(PathStep {
+                        kind: PathStepKind::DockerFirewallPath,
+                        status: match docker.firewall_mode {
+                            docker::DockerFirewallMode::Unknown => StepStatus::Unknown,
+                            _ => StepStatus::Observed,
+                        },
+                        detail: docker_firewall_path_detail(
+                            docker.firewall_mode,
+                            endpoint.mechanism.clone(),
+                        ),
+                        evidence: vec![docker_id.clone()],
+                    });
+                }
                 for edge in &edges {
                     let (kind, detail) = match &edge.target {
                         Some(snapshot::CorrelationNode::HostListener { address, port, .. }) => (
@@ -508,8 +526,24 @@ pub fn explain(
     {
         unknowns.push("runtime path is not fully observed".into());
     }
-    unknowns
-        .push("external reachability and effective firewall enforcement were not probed".into());
+    if selected.is_some_and(|identity| {
+        docker.containers.iter().any(|container| {
+            container
+                .logical_identity
+                .as_ref()
+                .is_some_and(|observed| observed.value == identity)
+                && container.network_mode == docker::NetworkMode::Host
+                && container.observed_endpoints.is_empty()
+        })
+    }) {
+        unknowns.push(
+            "service uses host networking without Docker publication mappings; observed host listeners cannot be attributed to this service because process ownership correlation is unavailable".into(),
+        );
+    }
+    unknowns.push(
+        "host firewall state and external reachability are unknown: upstream NAT, cloud security groups, host proxies, and effective firewall enforcement were not inspected"
+            .into(),
+    );
     let mut limitations = observation
         .limitations()
         .iter()
@@ -645,6 +679,17 @@ fn endpoint_key(endpoint: &docker::ObservedPublishedEndpoint) -> String {
         endpoint.family,
         endpoint.mechanism,
         endpoint.container_addresses
+    )
+}
+
+fn docker_firewall_path_detail(
+    mode: docker::DockerFirewallMode,
+    mechanism: docker::PublicationMechanism,
+) -> String {
+    docker::firewall_path_explanation(
+        mode,
+        &mechanism,
+        "unknown because this snapshot contains no firewall-chain observation",
     )
 }
 
@@ -859,8 +904,20 @@ fn evaluate_policy(
                     "udp" => Some(docker::TransportProtocol::Udp),
                     _ => None,
                 }?;
+                let family = match path.family.as_str() {
+                    "ipv4" => docker::IpFamily::Ipv4,
+                    "ipv6" => docker::IpFamily::Ipv6,
+                    _ => docker::IpFamily::Unspecified,
+                };
                 Some(
-                    crate::audit::matching_rules(policy, identity, protocol, path.container_port).0,
+                    crate::audit::matching_rules(
+                        policy,
+                        identity,
+                        protocol,
+                        family,
+                        path.container_port,
+                    )
+                    .0,
                 )
             })
             .flatten()
@@ -940,6 +997,7 @@ fn evaluate_policy_for_endpoint(
                 policy,
                 identity,
                 endpoint.protocol,
+                endpoint.family,
                 endpoint.container_port,
             )
         },
@@ -1025,13 +1083,14 @@ fn container_is_running(container: &docker::ContainerObservation) -> bool {
 
 fn path_conclusion(steps: &[PathStep], container: &docker::ContainerObservation) -> PathConclusion {
     if !container_is_running(container)
-        || steps.iter().any(|step| step.status == StepStatus::Unknown)
+        || steps.iter().any(|step| {
+            step.kind != PathStepKind::DockerFirewallPath && step.status == StepStatus::Unknown
+        })
     {
         PathConclusion::Unknown
-    } else if steps
-        .iter()
-        .any(|step| step.status == StepStatus::Potential)
-    {
+    } else if steps.iter().any(|step| {
+        step.kind != PathStepKind::DockerFirewallPath && step.status == StepStatus::Potential
+    }) {
         PathConclusion::PotentialPath
     } else {
         PathConclusion::ObservedPath
@@ -1039,326 +1098,4 @@ fn path_conclusion(steps: &[PathStep], container: &docker::ContainerObservation)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn explanation_fixture() -> Explanation {
-        Explanation {
-            version: EXPLANATION_VERSION,
-            snapshot_version: snapshot::OBSERVATION_SNAPSHOT_VERSION,
-            subject: Subject {
-                selector: "demo".into(),
-            },
-            identity: IdentityResolution::UnresolvedIdentity {
-                candidates: Vec::new(),
-            },
-            identity_evidence: vec!["evidence-1".into()],
-            paths: vec![ObservedPath {
-                id: "path-1".into(),
-                instance_id: "replica-1".into(),
-                family: "ipv4".into(),
-                protocol: "tcp".into(),
-                host_binding: docker::HostBinding {
-                    address: Some("192.0.2.1".parse().unwrap()),
-                    port: 8080,
-                },
-                container_addresses: Vec::new(),
-                host_port: 8080,
-                container_port: 80,
-                lifecycle: "running".into(),
-                operational_status: "running".into(),
-                steps: Vec::new(),
-                evidence: vec!["evidence-1".into()],
-                policy: PolicyEvaluation {
-                    matching_rule_count: 1,
-                    declared_action: "allow".into(),
-                    precedence: vec![100],
-                    static_conclusion: "policy_match_only".into(),
-                    runtime_enforcement: "unverified".into(),
-                    evidence: vec!["policy-evidence".into()],
-                },
-                conclusion: PathConclusion::PotentialPath,
-            }],
-            policy: PolicyEvaluation {
-                matching_rule_count: 0,
-                declared_action: "default_deny".into(),
-                precedence: Vec::new(),
-                static_conclusion: "identity_unresolved".into(),
-                runtime_enforcement: "unverified".into(),
-                evidence: vec!["policy-evidence".into()],
-            },
-            runtime: RuntimeConclusion {
-                status: RuntimeStatus::Unknown,
-                statement: "the runtime path remains unknown".into(),
-                evidence: Vec::new(),
-            },
-            evidence: vec![
-                ExplanationEvidence {
-                    id: "evidence-1".into(),
-                    source: "docker_identity".into(),
-                    resource: "service selector (redacted)".into(),
-                    interval: Some(snapshot::ObservationInterval {
-                        started_at: 1,
-                        finished_at: 2,
-                    }),
-                    limitations: Vec::new(),
-                },
-                ExplanationEvidence {
-                    id: "policy-evidence".into(),
-                    source: "policy_evaluation".into(),
-                    resource: "declared policy outcome".into(),
-                    interval: None,
-                    limitations: vec!["static policy".into()],
-                },
-            ],
-            unknowns: vec!["service identity could not be uniquely resolved".into()],
-            limitations: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn sensitive_identifiers_are_redacted_before_rendering() {
-        assert_eq!(display_identity("docker:team/api"), "docker:team/api");
-        assert_eq!(
-            display_identity("arbitrary-secret-value-not-keyword"),
-            "[redacted]"
-        );
-        assert_eq!(
-            display_identity("docker:prod-api-password123"),
-            "[redacted]"
-        );
-        assert_eq!(
-            display_identity("docker:team/0123456789abcdef0123456789abcdef"),
-            "[redacted]"
-        );
-        assert_eq!(
-            display_identity("docker:team/abcdefghijklmnopqrstuvwxyz0123456789"),
-            "[redacted]"
-        );
-    }
-
-    #[test]
-    fn ipv6_host_bindings_are_bracketed_in_terminal_details() {
-        assert_eq!(
-            format_host_binding_parts(Some("2001:db8::1".parse().unwrap()), "ipv6", 8080),
-            "[2001:db8::1]:8080"
-        );
-        assert_eq!(format_host_binding_parts(None, "ipv6", 8080), "[::]:8080");
-        assert_eq!(format_ip_port("::1".parse().unwrap(), 5432), "[::1]:5432");
-    }
-
-    #[test]
-    fn non_running_container_never_produces_an_observed_runtime_path() {
-        let container_for = |lifecycle, operational_status| docker::ContainerObservation {
-            logical_identity: None,
-            instance: docker::ContainerInstance {
-                id: "instance-id".into(),
-                replica_key: "replica".into(),
-            },
-            lifecycle,
-            operational_status,
-            network_mode: docker::NetworkMode::Bridge,
-            configured_publications: Vec::new(),
-            observed_endpoints: Vec::new(),
-        };
-        let confirmed_steps = [PathStep {
-            kind: PathStepKind::DockerPublication,
-            status: StepStatus::Observed,
-            detail: "published endpoint".into(),
-            evidence: vec!["evidence-1".into()],
-        }];
-
-        let running = container_for(
-            docker::LifecycleState::Running,
-            docker::OperationalStatus::Running,
-        );
-        assert_eq!(
-            path_conclusion(&confirmed_steps, &running),
-            PathConclusion::ObservedPath
-        );
-
-        for (lifecycle, operational_status) in [
-            (
-                docker::LifecycleState::Exited,
-                docker::OperationalStatus::Stopped,
-            ),
-            (
-                docker::LifecycleState::Restarting,
-                docker::OperationalStatus::Restarting,
-            ),
-            (
-                docker::LifecycleState::Running,
-                docker::OperationalStatus::Unknown,
-            ),
-        ] {
-            let container = container_for(lifecycle, operational_status);
-            let conclusion = path_conclusion(&confirmed_steps, &container);
-            assert_eq!(conclusion, PathConclusion::Unknown);
-            let mut path = explanation_fixture().paths.remove(0);
-            path.conclusion = conclusion;
-            path.lifecycle = format!("{lifecycle:?}").to_lowercase();
-            path.operational_status = format!("{operational_status:?}").to_lowercase();
-            let runtime = runtime_conclusion(&[path]);
-            assert_eq!(runtime.status, RuntimeStatus::Unknown);
-        }
-    }
-
-    #[test]
-    fn endpoint_policy_uses_container_port_not_host_binding_port() {
-        let endpoint = docker::ObservedPublishedEndpoint {
-            instance_id: "instance".into(),
-            host: docker::HostBinding {
-                address: Some("192.0.2.10".parse().unwrap()),
-                port: 8080,
-            },
-            container_port: 80,
-            container_addresses: Vec::new(),
-            protocol: docker::TransportProtocol::Tcp,
-            family: docker::IpFamily::Ipv4,
-            network_mode: docker::NetworkMode::Bridge,
-            mechanism: docker::PublicationMechanism::Nat,
-            provenance: docker::FieldProvenance::PortBinding,
-        };
-        let policy_for = |port| {
-            crate::parse_and_normalize(&format!(
-                "version = 1\ndefault_action = \"deny\"\n[[rules]]\nid = \"container-rule\"\nsource = \"cidr:192.0.2.0/24\"\ndestination = \"docker:demo/api\"\nports = [{port}]\nprotocol = \"tcp\"\naction = \"allow\"\npriority = 10\n"
-            ))
-            .unwrap()
-            .policy
-        };
-
-        let container_port_policy = policy_for(80);
-        let container_match = evaluate_policy_for_endpoint(
-            &container_port_policy,
-            Some("docker:demo/api"),
-            &endpoint,
-        );
-        assert_eq!(container_match.declared_action, "allow");
-        assert_eq!(container_match.matching_rule_count, 1);
-
-        let host_port_policy = policy_for(8080);
-        let host_only_match =
-            evaluate_policy_for_endpoint(&host_port_policy, Some("docker:demo/api"), &endpoint);
-        assert_eq!(host_only_match.declared_action, "default_deny");
-        assert_eq!(host_only_match.matching_rule_count, 0);
-    }
-
-    #[test]
-    fn endpoint_correlations_require_matching_container_targets_and_provenance() {
-        let endpoint = docker::ObservedPublishedEndpoint {
-            instance_id: "instance".into(),
-            host: docker::HostBinding {
-                address: Some("192.0.2.10".parse().unwrap()),
-                port: 8080,
-            },
-            container_port: 80,
-            container_addresses: vec![docker::ContainerAddress {
-                network: "bridge".into(),
-                address: "172.17.0.2".parse().unwrap(),
-                provenance: docker::FieldProvenance::DockerInspection,
-            }],
-            protocol: docker::TransportProtocol::Tcp,
-            family: docker::IpFamily::Ipv4,
-            network_mode: docker::NetworkMode::Bridge,
-            mechanism: docker::PublicationMechanism::Nat,
-            provenance: docker::FieldProvenance::PortBinding,
-        };
-        let node_for = |endpoint: &docker::ObservedPublishedEndpoint| {
-            snapshot::CorrelationNode::DockerEndpoint {
-                instance_id: endpoint.instance_id.clone(),
-                host_address: endpoint.host.address,
-                host_port: endpoint.host.port,
-                container_port: endpoint.container_port,
-                container_addresses: endpoint.container_addresses.clone(),
-                protocol: endpoint.protocol,
-                family: endpoint.family,
-                network_mode: endpoint.network_mode.clone(),
-                mechanism: endpoint.mechanism.clone(),
-                provenance: endpoint.provenance.clone(),
-            }
-        };
-
-        let matching = node_for(&endpoint);
-        assert!(same_endpoint(&matching, &endpoint));
-
-        let mut different_target = endpoint.clone();
-        different_target.container_addresses[0].address = "172.17.0.3".parse().unwrap();
-        assert!(!same_endpoint(&matching, &different_target));
-
-        let mut different_provenance = endpoint.clone();
-        different_provenance.provenance = docker::FieldProvenance::DockerInspection;
-        assert!(!same_endpoint(&matching, &different_provenance));
-    }
-
-    #[test]
-    fn human_and_json_render_policy_evidence_and_validate_references() {
-        let explanation = explanation_fixture();
-        validate_explanation(&explanation).unwrap();
-        let human = explanation.human();
-        let json = explanation.json().unwrap();
-        assert!(human.contains("runtime=unverified evidence=policy-evidence"));
-        assert!(human.contains("policy: allow (matching rules: 1) precedence=[100]"));
-        let json_value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(json_value["policy"]["evidence"][0], "policy-evidence");
-        assert_eq!(json_value["paths"][0]["policy"]["declared_action"], "allow");
-        assert!(human.contains("interval=not timestamped"));
-        assert!(human.contains("unknowns:"));
-
-        let mut broken = explanation;
-        broken.evidence.clear();
-        assert!(matches!(
-            validate_explanation(&broken),
-            Err(ExplainError::InvalidExplanation(_))
-        ));
-    }
-
-    #[test]
-    fn policy_summary_reports_distinct_endpoint_actions_instead_of_one_action() {
-        let make_path = |action: &str, rule: &str| ObservedPath {
-            id: format!("path-{rule}"),
-            instance_id: "instance-1".into(),
-            family: "ipv4".into(),
-            protocol: "tcp".into(),
-            host_binding: docker::HostBinding {
-                address: Some("192.0.2.1".parse().unwrap()),
-                port: 8080,
-            },
-            container_addresses: Vec::new(),
-            host_port: 8080,
-            container_port: 80,
-            lifecycle: "running".into(),
-            operational_status: "running".into(),
-            steps: Vec::new(),
-            evidence: Vec::new(),
-            policy: PolicyEvaluation {
-                matching_rule_count: 1,
-                declared_action: action.into(),
-                precedence: vec![if rule == "allow-rule" { 100 } else { 200 }],
-                static_conclusion: "policy_match_only".into(),
-                runtime_enforcement: "unverified".into(),
-                evidence: vec!["evidence-1".into()],
-            },
-            conclusion: PathConclusion::Unknown,
-        };
-        let paths = vec![
-            make_path("allow", "allow-rule"),
-            make_path("deny", "deny-rule"),
-        ];
-        let summary = evaluate_policy(
-            &NormalizedPolicy {
-                version: 1,
-                default_action: Action::Deny,
-                zones: Default::default(),
-                rules: Vec::new(),
-            },
-            Some("docker:demo/api"),
-            &paths,
-            "evidence-1".into(),
-        );
-
-        assert_eq!(summary.declared_action, "varies_by_path");
-        assert_eq!(summary.matching_rule_count, 0);
-        assert!(summary.precedence.is_empty());
-        assert_eq!(summary.static_conclusion, "per_path_evaluation");
-    }
-}
+mod tests;

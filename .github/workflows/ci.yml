@@ -12,9 +12,7 @@ on:
       - "scripts/**"
       - "tests/**"
       - "docs/**"
-      - ".github/workflows/ci.yml"
-      - ".github/workflows/compatibility.yml"
-      - ".github/workflows/release.yml"
+      - ".github/workflows/**"
       - ".github/actionlint.yaml"
   workflow_dispatch:
 
@@ -102,8 +100,36 @@ jobs:
           done
       - name: Validate warning fixtures remain non-fatal
         run: cargo run -p manyfw -- check --file examples/warnings/broad-ports.toml
-      - name: Validate recovery evidence contract
-        run: python3 -m unittest scripts/test_validate_recovery_report.py
+      - name: Validate workflow policy contracts
+        run: python3 -m unittest scripts/test_workflow_contracts.py
+      - name: Validate release installer contracts
+        run: python3 -m unittest scripts/test_install.py
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - run: cargo install cargo-llvm-cov --locked --version 0.9.2
+      - name: Measure coverage and enforce the line minimum
+        run: bash scripts/coverage.sh
+      - name: Publish coverage summary
+        if: always()
+        run: |
+          if [[ -f target/coverage/summary.txt ]]; then
+            { echo '### Coverage'; echo '```'; cat target/coverage/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+        if: always()
+        with:
+          name: coverage
+          path: target/coverage/
+          if-no-files-found: warn
 
   dependency-audit:
     name: dependency audit

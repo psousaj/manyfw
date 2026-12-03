@@ -1,0 +1,3114 @@
+//! Fail-closed nftables transaction backend for the isolated experimental Apply path.
+
+use manyfw_core::backend::{AddressFamily, PlanOperation};
+use manyfw_core::transaction::{
+    ApplyReport, ChangeArtifact, Checkpoint, FileStore, Result as TxResult, TransactionBackend,
+    TransactionError, TransactionPlan, TransactionRecord, TransactionStore,
+};
+use manyfw_core::{Action, PortScope, Protocol, Selector};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+mod admission;
+mod forward_check;
+pub(crate) use forward_check::forward_check;
+
+const TABLE: &str = "manyfw";
+const TABLE_MARKER: &str = "manyfw-owner-v1";
+const CHAIN_PRIORITY: i32 = -300;
+const FORWARD_CHAIN_PRIORITY: i32 = manyfw_core::backend::MANAGED_FORWARD_CHAIN_PRIORITY;
+const STORE: &str = "/var/lib/manyfw";
+/// Transaction-plan precondition carrying the bundle's owned-state binding.
+pub(crate) const OWNED_STATE_PRECONDITION_PREFIX: &str = "manyfw-owned-state-v1:";
+/// Binding value for a host where `inet manyfw` does not exist.
+pub(crate) const OWNED_STATE_ABSENT: &str = "absent";
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NftBackend;
+
+/// A verified ManyFW-owned table listing: the canonical (counter- and
+/// handle-free) JSON and the kernel handle of the verified marked table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnedTable {
+    canonical: String,
+    handle: Option<u64>,
+}
+
+/// Verifies a `nft --json list table inet manyfw` document and extracts the
+/// kernel handle from the same marked table object that passed verification.
+fn inspect_owned_table_json(mut value: serde_json::Value) -> TxResult<OwnedTable> {
+    verify_owned_table_json(&value)?;
+    let handle = value["nftables"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|object| object.get("table"))
+        .and_then(|table| table.get("handle"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|handle| *handle > 0);
+    strip_volatile_counters(&mut value);
+    let canonical = serde_json::to_string(&value)
+        .map_err(|_| backend_error("cannot canonicalize ManyFW table JSON"))?;
+    Ok(OwnedTable { canonical, handle })
+}
+
+/// Canonical binding of the ManyFW-owned state: `absent`, or the SHA-256 of
+/// the verified owned table with counters, handles, and listing metadata
+/// removed. Rule order within each owned chain is preserved.
+pub(crate) fn owned_state_binding(owned_canonical: Option<&str>) -> TxResult<String> {
+    let Some(owned) = owned_canonical else {
+        return Ok(OWNED_STATE_ABSENT.to_owned());
+    };
+    let mut value: serde_json::Value = serde_json::from_str(owned)
+        .map_err(|_| backend_error("cannot canonicalize ManyFW-owned state"))?;
+    verify_owned_table_json(&value)?;
+    strip_volatile_counters(&mut value);
+    value["nftables"]
+        .as_array_mut()
+        .ok_or_else(|| backend_error("ManyFW JSON lacks nftables objects"))?
+        .retain(|object| object.get("metainfo").is_none());
+    normalize_ruleset_object_order(&mut value);
+    let serialized = serde_json::to_string(&value)
+        .map_err(|_| backend_error("cannot canonicalize ManyFW-owned state"))?;
+    Ok(format!("sha256:{}", fingerprint(&serialized)))
+}
+
+/// Refuses a transaction whose bundle was bound to a different ManyFW-owned
+/// state than the one present now. This runs under the transaction lock, so a
+/// stale bundle cannot replace a newer confirmed ManyFW transaction.
+fn check_owned_state_binding(
+    plan: &TransactionPlan,
+    owned_canonical: Option<&str>,
+) -> TxResult<()> {
+    let bindings = plan
+        .preconditions
+        .iter()
+        .filter_map(|entry| entry.strip_prefix(OWNED_STATE_PRECONDITION_PREFIX))
+        .collect::<Vec<_>>();
+    let [expected] = bindings.as_slice() else {
+        return Err(backend_error(
+            "transaction plan lacks exactly one ManyFW-owned state binding; bind the bundle when the plan is produced and reviewed (`manyfw plan --input <planner-input> --bind`, or `manyfw bind` right after planning)",
+        ));
+    };
+    if *expected != owned_state_binding(owned_canonical)? {
+        return Err(backend_error(
+            "ManyFW-owned state (inet manyfw) changed since this bundle was bound at review, for example by a later ManyFW transaction; refusing to overwrite it: re-plan with `manyfw plan --input <planner-input> --bind` and review it again",
+        ));
+    }
+    Ok(())
+}
+
+/// Delete command addressing the verified owned table by kernel handle only.
+/// nft resolves a table delete by name when a name is present, so the name is
+/// deliberately omitted: if the table was replaced after inspection, the
+/// handle no longer exists and the whole atomic batch fails.
+fn delete_owned_table_command(handle: Option<u64>) -> TxResult<serde_json::Value> {
+    let handle = handle.filter(|handle| *handle > 0).ok_or_else(|| {
+        backend_error(
+            "verified ManyFW table has no kernel handle; refusing to delete inet manyfw by name",
+        )
+    })?;
+    Ok(serde_json::json!({"delete":{"table":{"family":"inet","handle":handle}}}))
+}
+
+/// Rollback batch for the current owned table. `Ok(None)` means the scoped
+/// state is already the empty checkpoint and no write is needed.
+fn rollback_document(
+    current: Option<&OwnedTable>,
+    checkpoint: &Checkpoint,
+) -> TxResult<Option<String>> {
+    let Some(current) = current else {
+        if checkpoint.owned_resources.is_empty() {
+            return Ok(None);
+        }
+        return Err(TransactionError::OwnershipChanged);
+    };
+    let mut commands = vec![delete_owned_table_command(current.handle)?];
+    if let Some(saved) = checkpoint.owned_resources.get(&format!("inet {TABLE}")) {
+        let restore = restore_document(saved)?;
+        commands.extend(
+            restore["nftables"]
+                .as_array()
+                .ok_or(TransactionError::CorruptCheckpoint)?
+                .iter()
+                .cloned(),
+        );
+    }
+    serde_json::to_string(&serde_json::json!({"nftables":commands}))
+        .map(Some)
+        .map_err(|_| TransactionError::CorruptCheckpoint)
+}
+
+/// FORWARD drops do not protect packets that leave the stack before the
+/// forward hook. Refuse live netdev-family base chains (ingress/egress can
+/// redirect or forward packets around FORWARD) and base chains on hooks this
+/// adapter has no reviewed semantics for. Not used by recovery paths.
+fn refuse_forward_bypass_chains(
+    plan: &TransactionPlan,
+    ruleset: &serde_json::Value,
+) -> TxResult<()> {
+    if !plan_has_forward_rules(plan) {
+        return Ok(());
+    }
+    let entries = ruleset["nftables"]
+        .as_array()
+        .ok_or_else(|| backend_error("nftables ruleset lacks object list"))?;
+    for chain in entries.iter().filter_map(|entry| entry.get("chain")) {
+        let Some(hook) = chain.get("hook") else {
+            continue;
+        };
+        if chain["family"] == "netdev" {
+            return Err(backend_error(
+                "unsupported netdev base chain may bypass the FORWARD hook; FORWARD Apply refused",
+            ));
+        }
+        if !matches!(
+            hook.as_str(),
+            Some("prerouting" | "input" | "forward" | "output" | "postrouting")
+        ) {
+            return Err(backend_error(
+                "unsupported base chain on an unknown hook may bypass the FORWARD hook; FORWARD Apply refused",
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl NftBackend {
+    pub(crate) fn prepare_recovery_storage() -> TxResult<()> {
+        Self::prepare_recovery_storage_at(std::path::Path::new(STORE), 0)
+    }
+
+    fn prepare_recovery_storage_at(root: &std::path::Path, expected_uid: u32) -> TxResult<()> {
+        std::fs::create_dir_all(root)
+            .map_err(|error| TransactionError::Store(error.to_string()))?;
+        secure_directory_owned_by(root, expected_uid)?;
+        let arm_dir = root.join("arm");
+        std::fs::create_dir_all(&arm_dir)
+            .map_err(|error| TransactionError::Store(error.to_string()))?;
+        secure_directory_owned_by(&arm_dir, expected_uid)?;
+        let transaction_dir = root.join("transactions");
+        std::fs::create_dir_all(&transaction_dir)
+            .map_err(|error| TransactionError::Store(error.to_string()))?;
+        secure_directory_owned_by(&transaction_dir, expected_uid)
+    }
+
+    fn verify_recovery_arm_directory() -> TxResult<()> {
+        let arm_dir = std::path::Path::new(STORE).join("arm");
+        let store = FileStore::new(std::path::Path::new(STORE).join("transactions"));
+        let records = store.list()?;
+        verify_recovery_arms(&arm_dir, &records)
+    }
+}
+
+/// Refuses orphaned, malformed, unsafe, or mismatched recovery arms. Reads only.
+fn verify_recovery_arms(arm_dir: &std::path::Path, records: &[TransactionRecord]) -> TxResult<()> {
+    for entry in
+        std::fs::read_dir(arm_dir).map_err(|error| TransactionError::Store(error.to_string()))?
+    {
+        let path = entry
+            .map_err(|error| TransactionError::Store(error.to_string()))?
+            .path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            return Err(TransactionError::Store(
+                "critical recovery arm has an invalid filename".into(),
+            ));
+        };
+        if recovery_arm_path(arm_dir, id).as_deref() != Some(path.as_path()) {
+            return Err(TransactionError::Store(
+                "critical recovery arm has an unsafe transaction identity".into(),
+            ));
+        }
+        let record = records
+            .iter()
+            .find(|record| record.plan.transaction_id == id)
+            .ok_or_else(|| {
+                TransactionError::Store(
+                    "critical orphaned recovery arm blocks new firewall transactions".into(),
+                )
+            })?;
+        let request: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&path).map_err(|error| TransactionError::Store(error.to_string()))?,
+        )
+        .map_err(|_| {
+            TransactionError::Store(
+                "critical malformed recovery arm blocks new firewall transactions".into(),
+            )
+        })?;
+        if !recovery_arm_matches_record(&request, record) {
+            return Err(TransactionError::Store(
+                "critical mismatched recovery arm blocks new firewall transactions".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl NftBackend {
+    /// Read-only admission of the persisted artifact for `apply_record`:
+    /// full plan admission against live state, checkpoint binding, and an
+    /// exact match with the artifact recomputed now.
+    fn admit_persisted_artifact<'a>(
+        &self,
+        record: &TransactionRecord,
+        artifact: Option<&'a ChangeArtifact>,
+    ) -> TxResult<&'a ChangeArtifact> {
+        self.validate_plan(&record.plan)?;
+        let artifact = artifact
+            .ok_or_else(|| backend_error("transaction has no persisted nftables artifact"))?;
+        let checkpoint = record
+            .checkpoint
+            .as_ref()
+            .ok_or(TransactionError::CorruptCheckpoint)?;
+        verify_change_artifact_binding(checkpoint, &record.plan, artifact)?;
+        if artifact.format != "nftables-json" || artifact.version != 1 {
+            return Err(backend_error("unsupported nftables change artifact"));
+        }
+        if self.change_artifact_for(&record.plan)? != *artifact {
+            return Err(TransactionError::OwnershipChanged);
+        }
+        Ok(artifact)
+    }
+
+    /// Gate for commands that can change the firewall on request (Apply and
+    /// confirm, plus the read-only `apply --dry-run` that mirrors them).
+    pub(crate) fn require_isolated_guest() -> TxResult<()> {
+        Self::require_root()?;
+        require_trusted_executable()?;
+        Self::require_guest()?;
+        if !recovery_supervisor_ready() {
+            return Err(backend_error(
+                "an enabled and active ManyFW recovery supervisor is required",
+            ));
+        }
+        Ok(())
+    }
+
+    /// ManyFW never elevates itself. A missing privilege is reported first,
+    /// with the way to obtain it, before any environment refusal.
+    fn require_root() -> TxResult<()> {
+        // SAFETY: geteuid reads the calling process' effective UID.
+        if unsafe { libc::geteuid() } != 0 {
+            return Err(backend_error(ROOT_REQUIRED));
+        }
+        Ok(())
+    }
+
+    /// Gate shared with recovery and read-only inspection. It deliberately
+    /// does not check the executable's ownership: recovery must stay
+    /// available, so those commands only warn (`warn_if_untrusted_executable`).
+    pub(crate) fn require_guest() -> TxResult<()> {
+        Self::require_root()?;
+        if !std::path::Path::new("/etc/manyfw-disposable-vm").is_file() {
+            return Err(backend_error("not a marked ManyFW disposable guest"));
+        }
+        if !kvm_guest_detected() {
+            return Err(backend_error("target is not a verified KVM guest"));
+        }
+        if let Err(reason) = nft_runtime_ready() {
+            return Err(backend_error(&reason));
+        }
+        Ok(())
+    }
+
+    fn ruleset(&self) -> TxResult<serde_json::Value> {
+        let output = Command::new("nft")
+            .args(["--json", "list", "ruleset"])
+            .output()
+            .map_err(|error| backend_error(&format!("cannot inspect nftables: {error}")))?;
+        if !output.status.success() {
+            return Err(backend_error("nftables ruleset inspection failed"));
+        }
+        serde_json::from_slice(&output.stdout)
+            .map_err(|_| backend_error("nftables returned invalid JSON state"))
+    }
+
+    fn owned_table(&self) -> TxResult<Option<String>> {
+        Ok(self.inspect_owned_table()?.map(|table| table.canonical))
+    }
+
+    /// Lists and verifies the marked ManyFW table, retaining the kernel handle
+    /// of that exact verified table so destructive commands address it by
+    /// identity rather than by a name another manager could reuse.
+    fn inspect_owned_table(&self) -> TxResult<Option<OwnedTable>> {
+        let output = Command::new("nft")
+            .args(["--json", "list", "table", "inet", TABLE])
+            .output()
+            .map_err(|error| backend_error(&format!("cannot inspect ManyFW table: {error}")))?;
+        if !output.status.success() {
+            let ruleset = self.ruleset()?;
+            let table_exists = ruleset["nftables"].as_array().is_some_and(|objects| {
+                objects.iter().any(|entry| {
+                    entry
+                        .get("table")
+                        .is_some_and(|table| table["family"] == "inet" && table["name"] == TABLE)
+                })
+            });
+            if !table_exists {
+                return Ok(None);
+            }
+            return Err(backend_error("ManyFW table inspection failed"));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|_| backend_error("invalid ManyFW table JSON"))?;
+        inspect_owned_table_json(value).map(Some)
+    }
+
+    /// Read-only digest of the live ManyFW-owned table used to bind a bundle
+    /// to the owned state it was reviewed against.
+    pub(crate) fn live_owned_state_binding(&self) -> TxResult<String> {
+        let table = self.owned_table().map_err(|error| {
+            // Listing `inet manyfw` normally needs root; say how to get it.
+            // SAFETY: geteuid reads the calling process' effective UID.
+            match error {
+                TransactionError::Backend(reason) if unsafe { libc::geteuid() } != 0 => {
+                    backend_error(&format!("{reason}; {ROOT_REQUIRED}"))
+                }
+                error => error,
+            }
+        })?;
+        owned_state_binding(table.as_deref())
+    }
+
+    /// Confirms the live ManyFW table holds exactly the plan's owned rules.
+    fn verify_owned_rules(&self, plan: &TransactionPlan) -> TxResult<()> {
+        self.owned_table()?
+            .ok_or_else(|| backend_error("ManyFW table missing after apply"))?;
+        let output = Command::new("nft")
+            .args(["--json", "list", "table", "inet", TABLE])
+            .output()
+            .map_err(|error| backend_error(&format!("cannot verify applied table: {error}")))?;
+        if !output.status.success() {
+            return Err(backend_error("cannot verify applied ManyFW table"));
+        }
+        let state: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|_| backend_error("invalid ManyFW table JSON after apply"))?;
+        let actual = state["nftables"]
+            .as_array()
+            .ok_or_else(|| backend_error("ManyFW JSON lacks nftables objects"))?
+            .iter()
+            .filter_map(|object| object.get("rule"))
+            .map(|rule| rule["comment"].as_str().unwrap_or_default().to_owned())
+            .collect::<BTreeSet<_>>();
+        let expected = expected_owned_comments(plan);
+        if actual != expected {
+            return Err(backend_error(
+                "applied ManyFW rules differ from the reviewed plan",
+            ));
+        }
+        Self::verify_interrupted_plan(plan, &state)?;
+        Ok(())
+    }
+
+    /// Current foreign nftables and readable iptables-legacy rules, in the
+    /// same normalized form the planner observes (ManyFW's table excluded).
+    pub(crate) fn live_foreign_rules(
+        &self,
+    ) -> TxResult<Vec<manyfw_core::backend::ObservedFirewallRule>> {
+        let ruleset = self.ruleset()?;
+        let serialized = serde_json::to_vec(&ruleset)
+            .map_err(|_| backend_error("cannot encode observed nftables state"))?;
+        let mut rules = manyfw_linux::parse_nft_rule_observations(&serialized)
+            .ok_or_else(|| backend_error("cannot analyze current nftables rule state"))?;
+        let legacy = manyfw_linux::observe_legacy_firewall();
+        if !legacy.limitations.is_empty() {
+            return Err(backend_error("legacy firewall state is unknown"));
+        }
+        rules.extend(legacy.rules);
+        Ok(rules)
+    }
+
+    /// Full admission check for new mutations: structure, ownership, and
+    /// foreign-conflict analysis (including iptables-legacy state).
+    fn validate_plan(&self, plan: &TransactionPlan) -> TxResult<()> {
+        let (ruleset, planned_operations) = self.validate_plan_structure(plan)?;
+        refuse_forward_bypass_chains(plan, &ruleset)?;
+        let legacy = manyfw_linux::observe_legacy_firewall();
+        validate_foreign_rules(&ruleset, &planned_operations, &legacy)
+    }
+
+    /// Structural and ownership checks only. Recovery paths use this: a
+    /// checkpoint restore removes the plan's changes, so a foreign drop that
+    /// appeared later (for example after reboot) or unreadable legacy state
+    /// must not prevent returning ManyFW's table to its checkpoint.
+    fn validate_plan_structure(
+        &self,
+        plan: &TransactionPlan,
+    ) -> TxResult<(serde_json::Value, Vec<PlanOperation>)> {
+        let ruleset = self.ruleset()?;
+        let owned_present = self.owned_table()?.is_some();
+        let planned_operations = validate_plan_structure_against(plan, &ruleset, owned_present)?;
+        Ok((ruleset, planned_operations))
+    }
+}
+
+/// Pure structural/ownership validation of a plan against an observed ruleset.
+/// Deliberately excludes foreign-conflict analysis; see `validate_plan`.
+fn validate_plan_structure_against(
+    plan: &TransactionPlan,
+    ruleset: &serde_json::Value,
+    owned_present: bool,
+) -> TxResult<Vec<PlanOperation>> {
+    if plan.operations.is_empty() {
+        return Err(backend_error("empty operation list"));
+    }
+    let has_own_input = compatible_input_hook(ruleset)?;
+    let has_own_forward = compatible_forward_hook(ruleset)?;
+    if (has_own_input || has_own_forward) && !owned_present {
+        return Err(TransactionError::OwnershipChanged);
+    }
+    let mut defaults = BTreeMap::new();
+    for operation in &plan.operations {
+        let typed = operation
+            .planned_operation
+            .as_ref()
+            .ok_or(TransactionError::OwnershipChanged)?;
+        if operation.resource.is_empty() {
+            return Err(TransactionError::OwnershipChanged);
+        }
+        reject_forward_allow(typed)?;
+        match typed {
+                PlanOperation::SetManagedDefault {
+                    action,
+                    path: manyfw_core::backend::PacketPath::Input,
+                    family,
+                    managed_resource: Some(resource),
+                } if resource == &operation.resource
+                    && matches!(action, Action::Allow | Action::Deny) =>
+                {
+                    if defaults.insert(*family, *action).is_some() {
+                        return Err(backend_error("duplicate input default operation"));
+                    }
+                }
+                PlanOperation::SetManagedDefault {
+                    path: manyfw_core::backend::PacketPath::Forward,
+                    ..
+                } => {
+                    return Err(backend_error(
+                        "FORWARD default-drop policies are unsupported; use an explicit published-Docker drop rule",
+                    ));
+                }
+                PlanOperation::EnsureRule {
+                    source,
+                    source_subnets,
+                    destination,
+                    path: manyfw_core::backend::PacketPath::Input,
+                    family,
+                    action,
+                    protocol,
+                    ports,
+                    source_interfaces,
+                    host_port,
+                    container_port,
+                    host_address,
+                    requires_dnat_original_destination: false,
+                    requires_conntrack: false,
+                    publication: None,
+                    container_targets,
+                    managed_resource: Some(resource),
+                    ..
+                } if resource == &operation.resource
+                    && matches!(source, Selector::Cidr(_) | Selector::Zone(_))
+                    && (!source_subnets.is_empty() || !source_interfaces.is_empty())
+                    && matches!(destination, Selector::Host(_))
+                    && source_interfaces.iter().all(|interface| matches!(interface, manyfw_core::InterfaceSelector::Exact(name) if valid_interface_name(name)))
+                    && host_port.is_none()
+                    && container_port.is_none()
+                    && source_subnets.iter().all(|network| match family {
+                        AddressFamily::Ipv4 => network.addr().is_ipv4(),
+                        AddressFamily::Ipv6 => network.addr().is_ipv6(),
+                    })
+                    && host_address.as_ref().is_none_or(|address| match family {
+                        AddressFamily::Ipv4 => address.is_ipv4(),
+                        AddressFamily::Ipv6 => address.is_ipv6(),
+                    })
+                    && container_targets.is_empty()
+                    && valid_protocol_ports(*protocol, ports, *family) =>
+                {
+                    let _ = action;
+                }
+                PlanOperation::EnsureRule {
+                    source,
+                    source_subnets,
+                    destination,
+                    path: manyfw_core::backend::PacketPath::Forward,
+                    family,
+                    action: Action::Deny,
+                    protocol,
+                    ports,
+                    source_interfaces,
+                    host_port: Some(host_port),
+                    container_port: Some(container_port),
+                    host_address,
+                    requires_dnat_original_destination: false,
+                    requires_conntrack: true,
+                    publication: Some(manyfw_core::docker::PublicationMechanism::Nat),
+                    container_targets,
+                    managed_resource: Some(resource),
+                    ..
+                } if resource == &operation.resource
+                    && matches!(source, Selector::Cidr(_) | Selector::Zone(_))
+                    && (!source_subnets.is_empty() || !source_interfaces.is_empty())
+                    && matches!(destination, Selector::Docker(_))
+                    && matches!(protocol, Protocol::Tcp | Protocol::Udp)
+                    && *host_port > 0
+                    && *container_port > 0
+                    && !container_targets.is_empty()
+                    && container_targets.iter().all(|target| match family {
+                        AddressFamily::Ipv4 => target.address.is_ipv4(),
+                        AddressFamily::Ipv6 => target.address.is_ipv6(),
+                    })
+                    && source_interfaces.iter().all(|interface| matches!(interface, manyfw_core::InterfaceSelector::Exact(name) if valid_interface_name(name)))
+                    && source_subnets.iter().all(|network| match family {
+                        AddressFamily::Ipv4 => network.addr().is_ipv4(),
+                        AddressFamily::Ipv6 => network.addr().is_ipv6(),
+                    })
+                    && host_address.as_ref().is_none_or(|address| match family {
+                        AddressFamily::Ipv4 => address.is_ipv4(),
+                        AddressFamily::Ipv6 => address.is_ipv6(),
+                    })
+                    && valid_protocol_ports(*protocol, ports, *family) =>
+                {}
+                _ => return Err(backend_error("unsupported typed operation")),
+            }
+    }
+    if defaults.is_empty() {
+        return Err(backend_error("plan must define an explicit input default"));
+    }
+    let planned_operations = plan
+        .operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.clone())
+        .collect::<Vec<_>>();
+    Ok(planned_operations)
+}
+
+impl NftBackend {
+    pub(crate) fn transaction_fingerprint(&self) -> TxResult<String> {
+        let mut ruleset = self.ruleset()?;
+        strip_volatile_counters(&mut ruleset);
+        normalize_ruleset_object_order(&mut ruleset);
+        let serialized = serde_json::to_string(&ruleset).map_err(|error| {
+            backend_error(&format!("cannot canonicalize nftables state: {error}"))
+        })?;
+        Ok(fingerprint(&serialized))
+    }
+
+    fn arm_recovery(
+        &self,
+        plan: &TransactionPlan,
+        checkpoint: &Checkpoint,
+        deadline: &manyfw_core::transaction::ConfirmationDeadline,
+    ) -> TxResult<()> {
+        Self::require_isolated_guest()?;
+        Self::prepare_recovery_storage()?;
+        if !checkpoint.is_intact() {
+            return Err(TransactionError::CorruptCheckpoint);
+        }
+        let request_dir = format!("{STORE}/arm");
+        let request = serde_json::json!({
+            "transaction_id": plan.transaction_id,
+            "ownership_domain": plan.ownership_domain,
+            "deadline_seconds": plan.deadline_seconds.clamp(1, 300),
+            "deadline_wall": deadline.wall_clock_deadline_seconds,
+            "checkpoint_digest": checkpoint.integrity,
+            "boot_id": deadline.boot_id,
+        });
+        let path = format!("{request_dir}/{}.json", plan.transaction_id);
+        write_atomic(
+            &path,
+            serde_json::to_vec(&request).map_err(|e| backend_error(&e.to_string()))?,
+        )?;
+        let ack = format!("{request_dir}/{}.armed", plan.transaction_id);
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(5) {
+            if std::path::Path::new(&ack).is_file() {
+                let data = std::fs::read(&ack)
+                    .map_err(|error| TransactionError::Store(error.to_string()))?;
+                let value: serde_json::Value = serde_json::from_slice(&data)
+                    .map_err(|_| backend_error("invalid recovery arm acknowledgement"))?;
+                if value["transaction_id"] == plan.transaction_id
+                    && value["ownership_domain"] == plan.ownership_domain
+                    && value["armed"] == true
+                    && value["checkpoint_digest"] == checkpoint.integrity
+                    && value["boot_id"] == request["boot_id"]
+                    && value["deadline_wall"] == request["deadline_wall"]
+                {
+                    return Ok(());
+                }
+                return Err(backend_error("recovery arm acknowledgement mismatch"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err(backend_error("recovery supervisor did not arm transaction"))
+    }
+
+    fn change_artifact_for(&self, plan: &TransactionPlan) -> TxResult<ChangeArtifact> {
+        self.validate_plan(plan)?;
+        let replaced_owned_table = match self.inspect_owned_table()? {
+            Some(table) => Some(table.handle.ok_or_else(|| {
+                backend_error(
+                    "verified ManyFW table has no kernel handle; refusing to replace inet manyfw by name",
+                )
+            })?),
+            None => None,
+        };
+        Ok(ChangeArtifact {
+            format: "nftables-json".into(),
+            version: 1,
+            document: build_apply_document(plan, replaced_owned_table)?,
+        })
+    }
+}
+
+fn validate_foreign_rules(
+    ruleset: &serde_json::Value,
+    planned_operations: &[PlanOperation],
+    legacy: &manyfw_linux::LegacyFirewallObservation,
+) -> TxResult<()> {
+    if !legacy.limitations.is_empty() {
+        return Err(backend_error(&format!(
+            "legacy firewall state is unknown: {}",
+            legacy.limitations.join("; ")
+        )));
+    }
+    let serialized = serde_json::to_vec(ruleset).map_err(|error| {
+        backend_error(&format!("cannot encode observed nftables state: {error}"))
+    })?;
+    let mut foreign_rules = manyfw_linux::parse_nft_rule_observations(&serialized)
+        .ok_or_else(|| backend_error("cannot analyze current nftables rule state"))?;
+    foreign_rules.extend(legacy.rules.iter().cloned());
+    let conflicts = manyfw_core::backend::analyze_foreign_rules(planned_operations, &foreign_rules);
+    if let Some(conflict) = conflicts.blocking.first() {
+        return Err(backend_error(&conflict.detail));
+    }
+    Ok(())
+}
+
+/// Builds the atomic apply batch. `replaced_owned_table` is the kernel handle
+/// of the verified owned table to replace, or `None` for exclusive creation.
+fn build_apply_document(
+    plan: &TransactionPlan,
+    replaced_owned_table: Option<u64>,
+) -> TxResult<String> {
+    use serde_json::json;
+
+    let mut commands = Vec::new();
+    if let Some(handle) = replaced_owned_table {
+        commands.push(delete_owned_table_command(Some(handle))?);
+    }
+    commands.push(json!({"create":{"table":{
+        "family":"inet", "name":TABLE, "comment":TABLE_MARKER
+    }}}));
+    commands.push(json!({"add":{"chain":{
+        "family":"inet",
+        "table":TABLE,
+        "name":"input",
+        "type":"filter",
+        "hook":"input",
+        "prio":CHAIN_PRIORITY,
+        "policy":"accept"
+    }}}));
+    let has_forward_rules = plan.operations.iter().any(|operation| {
+        matches!(
+            operation.planned_operation.as_ref(),
+            Some(PlanOperation::EnsureRule {
+                path: manyfw_core::backend::PacketPath::Forward,
+                ..
+            })
+        )
+    });
+    if has_forward_rules {
+        commands.push(json!({"add":{"chain":{
+            "family":"inet",
+            "table":TABLE,
+            "name":"forward",
+            "type":"filter",
+            "hook":"forward",
+            "prio":FORWARD_CHAIN_PRIORITY,
+            "policy":"accept"
+        }}}));
+    }
+
+    let default_denied_families = managed_input_default_denied_families(plan);
+    let mut defaults = Vec::new();
+    let mut forward_rules = Vec::new();
+    for operation in &plan.operations {
+        let Some(typed) = operation.planned_operation.as_ref() else {
+            return Err(backend_error("missing typed planner operation"));
+        };
+        match typed {
+            PlanOperation::EnsureRule { .. } => {
+                let comment = format!(
+                    "manyfw-rule-v1-{}",
+                    fingerprint(&serde_json::to_string(typed).unwrap_or_default())
+                );
+                let expressions = expected_rule_expression(typed)?;
+                let chain = match typed {
+                    PlanOperation::EnsureRule {
+                        path: manyfw_core::backend::PacketPath::Input,
+                        ..
+                    } => "input",
+                    PlanOperation::EnsureRule {
+                        path: manyfw_core::backend::PacketPath::Forward,
+                        action: Action::Deny,
+                        ..
+                    } => "forward",
+                    _ => return Err(backend_error("unsupported typed rule path or action")),
+                };
+                let rule = json!({"add":{"rule":{
+                    "family":"inet",
+                    "table":TABLE,
+                    "chain":chain,
+                    "expr":expressions,
+                    "comment":comment
+                }}});
+                if chain == "forward" {
+                    forward_rules.push(rule);
+                } else {
+                    commands.push(rule);
+                }
+            }
+            PlanOperation::SetManagedDefault { action, family, .. } => {
+                if default_rule(*family, *action)?.is_some() {
+                    let nfproto = if *family == AddressFamily::Ipv4 {
+                        "ipv4"
+                    } else {
+                        "ipv6"
+                    };
+                    let expressions = json!([
+                        {"match":{
+                            "op":"==",
+                            "left":{"meta":{"key":"nfproto"}},
+                            "right":nfproto
+                        }},
+                        {"drop":null}
+                    ]);
+                    let comment = format!(
+                        "manyfw-default-v1-{}",
+                        fingerprint(&serde_json::to_string(typed).unwrap_or_default())
+                    );
+                    defaults.push(json!({"add":{"rule":{
+                        "family":"inet",
+                        "table":TABLE,
+                        "chain":"input",
+                        "expr":expressions,
+                        "comment":comment
+                    }}}));
+                }
+            }
+            PlanOperation::Diagnostic { .. } => {
+                return Err(backend_error("diagnostic operation cannot be applied"));
+            }
+        }
+    }
+    if !default_denied_families.is_empty() {
+        for (comment, expression) in
+            default_deny_exception_rules(default_denied_families.contains(&AddressFamily::Ipv6))
+        {
+            commands.push(json!({"add":{"rule":{
+                "family":"inet",
+                "table":TABLE,
+                "chain":"input",
+                "expr":expression,
+                "comment":comment
+            }}}));
+        }
+    }
+    commands.extend(defaults);
+    if has_forward_rules {
+        commands.push(serde_json::json!({"add":{"rule":{
+            "family":"inet",
+            "table":TABLE,
+            "chain":"forward",
+            "expr":forward_established_related_expression(),
+            "comment":"manyfw-forward-exception-v1-established-related"
+        }}}));
+        commands.extend(forward_rules);
+    }
+
+    serde_json::to_string(&json!({"nftables":commands}))
+        .map_err(|error| backend_error(&format!("cannot serialize nftables JSON: {error}")))
+}
+
+fn forward_established_related_expression() -> serde_json::Value {
+    serde_json::json!([
+        {"match":{
+            "op":"in",
+            "left":{"ct":{"key":"state"}},
+            "right":{"set":["established","related"]}
+        }},
+        {"accept":null}
+    ])
+}
+
+fn default_rule(family: AddressFamily, action: Action) -> TxResult<Option<&'static str>> {
+    match (family, action) {
+        (_, Action::Allow) => Ok(None),
+        (AddressFamily::Ipv4, Action::Deny) => Ok(Some("meta nfproto ipv4 drop")),
+        (AddressFamily::Ipv6, Action::Deny) => Ok(Some("meta nfproto ipv6 drop")),
+        (_, Action::Reject) => Err(backend_error("reject is not a valid input default")),
+    }
+}
+
+fn default_deny_exception_rules(
+    include_ipv6_control: bool,
+) -> Vec<(&'static str, serde_json::Value)> {
+    use serde_json::json;
+
+    let mut rules = vec![
+        (
+            "manyfw-exception-v1-established-related",
+            json!([
+                {"match":{
+                    "op":"in",
+                    "left":{"ct":{"key":"state"}},
+                    "right":{"set":["established","related"]}
+                }},
+                {"accept":null}
+            ]),
+        ),
+        (
+            "manyfw-exception-v1-loopback",
+            json!([
+                {"match":{
+                    "op":"==",
+                    "left":{"meta":{"key":"iifname"}},
+                    "right":"lo"
+                }},
+                {"accept":null}
+            ]),
+        ),
+    ];
+    if include_ipv6_control {
+        rules.push((
+            "manyfw-exception-v1-icmpv6-control",
+            json!([
+                {"match":{
+                    "op":"==",
+                    "left":{"meta":{"key":"l4proto"}},
+                    "right":"ipv6-icmp"
+                }},
+                {"match":{
+                    "op":"in",
+                    "left":{"payload":{"protocol":"icmpv6","field":"type"}},
+                    "right":{"set":[
+                        "nd-neighbor-solicit",
+                        "nd-neighbor-advert",
+                        "nd-router-solicit",
+                        "nd-router-advert"
+                    ]}
+                }},
+                {"accept":null}
+            ]),
+        ));
+    }
+    rules
+}
+
+fn plan_has_forward_rules(plan: &TransactionPlan) -> bool {
+    plan.operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.as_ref())
+        .any(|operation| {
+            matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    path: manyfw_core::backend::PacketPath::Forward,
+                    ..
+                }
+            )
+        })
+}
+
+fn discover_live_docker() -> manyfw_core::docker::DockerDiscoveryResult {
+    manyfw_core::docker::DockerDiscovery::new(
+        super::docker_engine::local_docker_transport(),
+        super::DiscoveryClock,
+    )
+    .collect()
+}
+
+fn validate_live_forward_targets(plan: &TransactionPlan) -> TxResult<()> {
+    validate_forward_docker_targets_with(plan, &discover_live_docker(), verify_forward_nat)
+}
+
+fn run_after_forward_revalidation<T>(
+    plan: &TransactionPlan,
+    revalidate: impl FnOnce() -> TxResult<()>,
+    mutate: impl FnOnce() -> TxResult<T>,
+) -> TxResult<T> {
+    if plan_has_forward_rules(plan) {
+        revalidate()?;
+    }
+    mutate()
+}
+
+/// Marks an error raised before the nft batch was submitted.
+fn refused_before_mutation(error: TransactionError) -> TransactionError {
+    match error {
+        refused @ TransactionError::RefusedBeforeMutation(_) => refused,
+        error => TransactionError::RefusedBeforeMutation(Box::new(error)),
+    }
+}
+
+fn verify_forward_nat(mapping: &manyfw_linux::DockerNatMapping) -> TxResult<bool> {
+    manyfw_linux::verify_docker_nat_mapping(mapping)
+        .map(|evidence| evidence.is_some())
+        .map_err(|error| backend_error(&format!("live Docker DNAT verification failed: {error:?}")))
+}
+
+fn validate_forward_docker_targets_with(
+    plan: &TransactionPlan,
+    observed: &manyfw_core::docker::DockerDiscoveryResult,
+    verify_nat: impl Fn(&manyfw_linux::DockerNatMapping) -> TxResult<bool>,
+) -> TxResult<()> {
+    match check_forward_docker_targets_with(plan, observed, verify_nat)? {
+        Some(detail) => Err(backend_error(&detail)),
+        None => Ok(()),
+    }
+}
+
+/// `Some` means definite Docker mapping drift. An error means the mapping
+/// could not be verified; Apply refuses both, but forward-check distinguishes them.
+fn check_forward_docker_targets_with(
+    plan: &TransactionPlan,
+    observed: &manyfw_core::docker::DockerDiscoveryResult,
+    verify_nat: impl Fn(&manyfw_linux::DockerNatMapping) -> TxResult<bool>,
+) -> TxResult<Option<String>> {
+    let forward_rules = plan
+        .operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.as_ref())
+        .filter(|operation| {
+            matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    path: manyfw_core::backend::PacketPath::Forward,
+                    ..
+                }
+            )
+        })
+        .collect::<Vec<_>>();
+    if forward_rules.is_empty() {
+        return Ok(None);
+    }
+
+    if observed.completeness != manyfw_core::docker::Completeness::Complete
+        || observed.outcome != manyfw_core::docker::CollectionOutcome::Complete
+    {
+        return Err(backend_error("live Docker observation is incomplete"));
+    }
+
+    for operation in forward_rules {
+        let PlanOperation::EnsureRule {
+            destination: Selector::Docker(selector),
+            action: Action::Deny,
+            family,
+            path: manyfw_core::backend::PacketPath::Forward,
+            host_port: Some(host_port),
+            container_port: Some(container_port),
+            publication: Some(manyfw_core::docker::PublicationMechanism::Nat),
+            protocol,
+            container_targets,
+            host_address,
+            source_subnets,
+            ..
+        } = operation
+        else {
+            return Err(backend_error(
+                "FORWARD operation is not bound to a supported published Docker mapping",
+            ));
+        };
+        let expected_protocol = match protocol {
+            Protocol::Tcp => manyfw_core::docker::TransportProtocol::Tcp,
+            Protocol::Udp => manyfw_core::docker::TransportProtocol::Udp,
+            _ => {
+                return Err(backend_error(
+                    "FORWARD operation has an unsupported Docker transport protocol",
+                ));
+            }
+        };
+        let observed_targets = observed
+            .containers
+            .iter()
+            .filter(|container| {
+                container.operational_status == manyfw_core::docker::OperationalStatus::Running
+                    && container.lifecycle == manyfw_core::docker::LifecycleState::Running
+                    && container.logical_identity.as_ref().is_some_and(|identity| {
+                        identity.value == *selector
+                            || identity.value == format!("docker:{selector}")
+                    })
+            })
+            .flat_map(|container| {
+                container
+                    .observed_endpoints
+                    .iter()
+                    .filter(move |endpoint| {
+                        endpoint.instance_id == container.instance.id
+                            && matches!(
+                                endpoint.mechanism,
+                                manyfw_core::docker::PublicationMechanism::Nat
+                                    | manyfw_core::docker::PublicationMechanism::Unknown(_)
+                            )
+                            && matches!(
+                                endpoint.network_mode,
+                                manyfw_core::docker::NetworkMode::Bridge
+                                    | manyfw_core::docker::NetworkMode::Custom(_)
+                            )
+                            && endpoint.protocol == expected_protocol
+                            && endpoint.host.port == *host_port
+                            && endpoint.container_port == *container_port
+                            && endpoint.host.address.as_ref() == host_address.as_ref().as_ref()
+                            && match family {
+                                AddressFamily::Ipv4 => {
+                                    endpoint.family == manyfw_core::docker::IpFamily::Ipv4
+                                }
+                                AddressFamily::Ipv6 => {
+                                    endpoint.family == manyfw_core::docker::IpFamily::Ipv6
+                                }
+                            }
+                    })
+                    .flat_map(|endpoint| endpoint.container_addresses.iter())
+                    .filter(move |target| match family {
+                        AddressFamily::Ipv4 => target.address.is_ipv4(),
+                        AddressFamily::Ipv6 => target.address.is_ipv6(),
+                    })
+                    .map(|target| target.address)
+            })
+            .collect::<BTreeSet<_>>();
+        let planned_targets = container_targets
+            .iter()
+            .map(|target| target.address)
+            .collect::<BTreeSet<_>>();
+        if planned_targets.is_empty() {
+            return Err(backend_error(
+                "FORWARD operation has no planned Docker target addresses",
+            ));
+        }
+        if observed_targets != planned_targets {
+            return Ok(Some(format!(
+                "Docker identity, publication, or target addresses changed for {selector} on host port {host_port}; rediscover, re-plan, bind, and Apply"
+            )));
+        }
+        let mapping = manyfw_linux::DockerNatMapping {
+            host_address: **host_address,
+            host_port: *host_port,
+            protocol: expected_protocol,
+            container_port: *container_port,
+            source_subnets: source_subnets.clone(),
+            targets: planned_targets.iter().copied().collect(),
+        };
+        if !verify_nat(&mapping)? {
+            return Err(backend_error(
+                "live firewall state does not verify the planned Docker DNAT mapping",
+            ));
+        }
+    }
+    Ok(None)
+}
+
+impl TransactionBackend for NftBackend {
+    fn change_artifact(&self, plan: &TransactionPlan) -> TxResult<Option<ChangeArtifact>> {
+        self.change_artifact_for(plan).map(Some)
+    }
+
+    fn restore_checkpoint_after_reboot(&self, record: &TransactionRecord) -> TxResult<bool> {
+        use manyfw_core::transaction::{Clock, LinuxClock};
+        let Some(deadline) = record.confirmed_deadline.as_ref() else {
+            return Ok(false);
+        };
+        let now = LinuxClock.now()?;
+        if deadline.boot_id.is_empty() || now.boot_id.is_empty() || deadline.boot_id == now.boot_id
+        {
+            return Ok(false);
+        }
+        let checkpoint = record
+            .checkpoint
+            .as_ref()
+            .ok_or(TransactionError::CorruptCheckpoint)?;
+        if checkpoint.owned_resources.is_empty() {
+            return Ok(false);
+        }
+        Self::require_guest()?;
+        let arm_path = recovery_arm_path(
+            &std::path::Path::new(STORE).join("arm"),
+            &record.plan.transaction_id,
+        )
+        .ok_or(TransactionError::OwnershipChanged)?;
+        let request: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(arm_path).map_err(|error| TransactionError::Store(error.to_string()))?,
+        )
+        .map_err(|_| TransactionError::CorruptCheckpoint)?;
+        let Some(saved) = authorized_reboot_script(record, &request, &now.boot_id)? else {
+            return Ok(false);
+        };
+        self.validate_plan_structure(&record.plan)?;
+        // An exact checkpoint may already be restored after a crash between
+        // kernel commit and durable success. Never rewrite a present table.
+        if let Some(current) = self.owned_table()? {
+            return if owned_table_json_equal(&current, saved)? {
+                Ok(true)
+            } else {
+                Err(TransactionError::OwnershipChanged)
+            };
+        }
+        let before = absent_reboot_fingerprint(self.ruleset()?)?;
+        // Recheck absence and full current state immediately before the atomic,
+        // create-only scoped batch. nft's create refuses a racing table creator.
+        if absent_reboot_fingerprint(self.ruleset()?)? != before {
+            return Err(TransactionError::OwnershipChanged);
+        }
+        run_nft_json(&reboot_restore_script(saved)?)?;
+        let restored = self
+            .owned_table()?
+            .ok_or(TransactionError::OwnershipChanged)?;
+        if !owned_table_json_equal(&restored, saved)? {
+            return Err(TransactionError::OwnershipChanged);
+        }
+        Ok(true)
+    }
+
+    fn preflight(&self, plan: &TransactionPlan) -> TxResult<()> {
+        Self::require_isolated_guest()?;
+        Self::verify_recovery_arm_directory()?;
+        self.validate_plan(plan)?;
+        check_owned_state_binding(plan, self.owned_table()?.as_deref())?;
+        validate_live_forward_targets(plan)?;
+        Ok(())
+    }
+
+    fn arm_recovery(
+        &self,
+        plan: &TransactionPlan,
+        checkpoint: &Checkpoint,
+        deadline: &manyfw_core::transaction::ConfirmationDeadline,
+    ) -> TxResult<()> {
+        NftBackend::arm_recovery(self, plan, checkpoint, deadline)
+    }
+
+    fn checkpoint(&self, plan: &TransactionPlan) -> TxResult<Checkpoint> {
+        self.validate_plan(plan)?;
+        let table = self.owned_table()?;
+        // Last pre-mutation read of the owned table under the transaction
+        // lock; the whole-ruleset fingerprint check before apply covers any
+        // later change.
+        check_owned_state_binding(plan, table.as_deref())?;
+        let mut owned_resources = BTreeMap::new();
+        if let Some(table) = table {
+            owned_resources.insert(format!("inet {TABLE}"), table);
+        }
+        let ruleset = self.ruleset()?;
+        let mut normalized = ruleset.clone();
+        strip_volatile_counters(&mut normalized);
+        normalize_ruleset_object_order(&mut normalized);
+        let owner_fingerprint = fingerprint(
+            &serde_json::to_string(&normalized)
+                .map_err(|_| backend_error("cannot canonicalize checkpoint state"))?,
+        );
+        if owner_fingerprint != plan.ownership_fingerprint {
+            return Err(TransactionError::OwnershipChanged);
+        }
+        let foreign_resources = BTreeSet::from([
+            format!("ruleset-fingerprint:{owner_fingerprint}"),
+            format!(
+                "foreign-ruleset-v1:{}",
+                foreign_ruleset_fingerprint(&ruleset)?
+            ),
+            format!(
+                "change-artifact-v1:{}",
+                fingerprint(&self.change_artifact_for(plan)?.document)
+            ),
+        ]);
+        Ok(Checkpoint::new(
+            owned_resources,
+            foreign_resources,
+            owner_fingerprint,
+        ))
+    }
+
+    fn current_fingerprint(&self, _domain: &str) -> TxResult<String> {
+        self.transaction_fingerprint()
+    }
+
+    fn is_checkpoint_restored(
+        &self,
+        _plan: &TransactionPlan,
+        checkpoint: &Checkpoint,
+    ) -> TxResult<bool> {
+        // A kernel reboot can erase the ManyFW table while other managers
+        // independently rebuild foreign tables. If the checkpoint contained
+        // no ManyFW table, absence is already the requested scoped state and
+        // requires no potentially destructive restoration.
+        if checkpoint_is_restored(checkpoint, self.owned_table()?.is_some()) {
+            return Ok(true);
+        }
+        Ok(self.transaction_fingerprint()? == checkpoint.owner_fingerprint)
+    }
+
+    fn apply(&self, plan: &TransactionPlan) -> TxResult<ApplyReport> {
+        self.validate_plan(plan)?;
+        let artifact = self.change_artifact_for(plan)?;
+        run_after_forward_revalidation(
+            plan,
+            || validate_live_forward_targets(plan),
+            || run_nft_json(&artifact.document),
+        )?;
+        Ok(ApplyReport {
+            complete: true,
+            ownership_fingerprint: self.transaction_fingerprint()?,
+        })
+    }
+
+    fn apply_record(
+        &self,
+        record: &TransactionRecord,
+        artifact: Option<&ChangeArtifact>,
+    ) -> TxResult<ApplyReport> {
+        // Everything before the nft batch only reads state. A refusal here
+        // changed nothing and must not be recovered as a possible mutation.
+        let artifact = self
+            .admit_persisted_artifact(record, artifact)
+            .map_err(refused_before_mutation)?;
+        run_after_forward_revalidation(
+            &record.plan,
+            || validate_live_forward_targets(&record.plan).map_err(refused_before_mutation),
+            || run_nft_json(&artifact.document),
+        )?;
+        Ok(ApplyReport {
+            complete: true,
+            ownership_fingerprint: self.transaction_fingerprint()?,
+        })
+    }
+
+    fn verify(&self, plan: &TransactionPlan) -> TxResult<()> {
+        self.validate_plan(plan)?;
+        self.verify_owned_rules(plan)
+    }
+
+    fn rollback(&self, checkpoint: &Checkpoint) -> TxResult<()> {
+        let current = self.inspect_owned_table()?;
+        match rollback_document(current.as_ref(), checkpoint)? {
+            Some(document) => run_nft_json(&document),
+            None => Ok(()),
+        }
+    }
+
+    fn rollback_interrupted(
+        &self,
+        plan: &TransactionPlan,
+        checkpoint: &Checkpoint,
+    ) -> TxResult<()> {
+        // The apply batch is atomic, but a crash can occur after kernel commit
+        // and before the post-apply fingerprint is durable. In that narrow gap,
+        // recover only for the simple operation subset whose full nft JSON
+        // expressions can be independently reconstructed and compared below.
+        // Recovery must not depend on the plan still being admissible: a
+        // foreign drop added after commit cannot block restoring the checkpoint.
+        self.validate_plan_structure(plan)?;
+        self.verify_owned_rules(plan)?;
+        let state = self.ruleset()?;
+        guarded_interrupted_rollback(plan, checkpoint, &state, || self.rollback(checkpoint))
+    }
+}
+
+pub(crate) fn recovery_arm_path(
+    arm_dir: &std::path::Path,
+    transaction_id: &str,
+) -> Option<std::path::PathBuf> {
+    if transaction_id.is_empty()
+        || !transaction_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    Some(arm_dir.join(format!("{transaction_id}.json")))
+}
+
+pub(crate) fn recovery_arm_matches_record(
+    request: &serde_json::Value,
+    record: &TransactionRecord,
+) -> bool {
+    let Some(checkpoint) = record.checkpoint.as_ref() else {
+        return false;
+    };
+    let Some(request_boot) = request["boot_id"].as_str().filter(|boot| !boot.is_empty()) else {
+        return false;
+    };
+    let Some(persisted_deadline) = record.confirmed_deadline.as_ref() else {
+        return false;
+    };
+    request["transaction_id"].as_str() == Some(record.plan.transaction_id.as_str())
+        && request["checkpoint_digest"].as_str() == Some(checkpoint.integrity.as_str())
+        && request["deadline_seconds"].as_u64() == Some(record.plan.deadline_seconds.clamp(1, 300))
+        && request["ownership_domain"].as_str() == Some(record.plan.ownership_domain.as_str())
+        && request_boot == persisted_deadline.boot_id
+        && request["deadline_wall"].as_u64() == Some(persisted_deadline.wall_clock_deadline_seconds)
+}
+
+impl NftBackend {
+    fn verify_interrupted_plan(plan: &TransactionPlan, state: &serde_json::Value) -> TxResult<()> {
+        verify_owned_table_json(state)?;
+        let mut expected = Vec::new();
+        let mut forward_expected = Vec::new();
+        let mut defaults = Vec::new();
+        let default_denied_families = managed_input_default_denied_families(plan);
+        for operation in &plan.operations {
+            match operation.planned_operation.as_ref() {
+                Some(PlanOperation::SetManagedDefault {
+                    action: Action::Allow,
+                    path: manyfw_core::backend::PacketPath::Input,
+                    ..
+                }) => {}
+                Some(PlanOperation::EnsureRule {
+                    source_subnets,
+                    path: manyfw_core::backend::PacketPath::Input,
+                    family,
+                    action: Action::Deny,
+                    protocol: Protocol::Tcp,
+                    ports: PortScope::Specific(ranges),
+                    host_address,
+                    source_interfaces,
+                    ..
+                }) if source_subnets.len() == 1
+                    && source_interfaces.len() <= 1
+                    && source_interfaces.iter().all(|interface| matches!(interface, manyfw_core::InterfaceSelector::Exact(name) if valid_interface_name(name)))
+                    && ranges.len() == 1
+                    && host_address.as_ref().is_none()
+                    && ranges[0].start == ranges[0].end
+                    && source_subnets[0].prefix_len()
+                        == if *family == AddressFamily::Ipv4 {
+                            32
+                        } else {
+                            128
+                        }
+                    && source_subnets[0].addr().is_ipv4() == (*family == AddressFamily::Ipv4) =>
+                {
+                    let address_protocol = if *family == AddressFamily::Ipv4 {
+                        "ip"
+                    } else {
+                        "ip6"
+                    };
+                    let (comment_prefix, mut expression) = (
+                        "manyfw-rule-v1-",
+                        serde_json::json!([
+                            {"match": {
+                                "op": "==",
+                                "left": {"payload": {"protocol": address_protocol, "field": "saddr"}},
+                                "right": source_subnets[0].addr().to_string()
+                            }},
+                            {"match": {
+                                "op": "==",
+                                "left": {"payload": {"protocol": "tcp", "field": "dport"}},
+                                "right": ranges[0].start
+                            }},
+                            {"drop": null}
+                        ]),
+                    );
+                    if let Some(manyfw_core::InterfaceSelector::Exact(name)) = source_interfaces.first() {
+                        expression.as_array_mut().unwrap().insert(1, serde_json::json!({"match": {
+                            "op": "==", "left": {"meta": {"key": "iifname"}}, "right": name
+                        }}));
+                    }
+                    let marker = fingerprint(
+                        &serde_json::to_string(operation.planned_operation.as_ref().unwrap())
+                            .unwrap_or_default(),
+                    );
+                    expected.push((format!("{comment_prefix}{marker}"), expression));
+                }
+                Some(
+                    typed @ PlanOperation::EnsureRule {
+                        path: manyfw_core::backend::PacketPath::Input,
+                        ..
+                    },
+                ) => {
+                    let marker = fingerprint(&serde_json::to_string(typed).unwrap_or_default());
+                    expected.push((format!("manyfw-rule-v1-{marker}"), expected_rule_expression(typed)?));
+                }
+                Some(
+                    typed @ PlanOperation::EnsureRule {
+                        path: manyfw_core::backend::PacketPath::Forward,
+                        action: Action::Deny,
+                        ..
+                    },
+                ) => {
+                    let marker = fingerprint(&serde_json::to_string(typed).unwrap_or_default());
+                    forward_expected
+                        .push((format!("manyfw-rule-v1-{marker}"), expected_rule_expression(typed)?));
+                }
+                Some(typed @ PlanOperation::SetManagedDefault {
+                    action: Action::Deny,
+                    path: manyfw_core::backend::PacketPath::Input,
+                    family,
+                    ..
+                }) => {
+                    let marker = fingerprint(&serde_json::to_string(typed).unwrap_or_default());
+                    defaults.push((format!("manyfw-default-v1-{marker}"), serde_json::json!([
+                        {"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":if *family == AddressFamily::Ipv4 {"ipv4"} else {"ipv6"}}},
+                        {"drop":null}
+                    ])));
+                }
+                _ => return Err(TransactionError::PostApplyFingerprintUnavailable),
+            }
+        }
+        if !default_denied_families.is_empty() {
+            expected.extend(
+                default_deny_exception_rules(
+                    default_denied_families.contains(&AddressFamily::Ipv6),
+                )
+                .into_iter()
+                .map(|(comment, expression)| (comment.to_owned(), expression)),
+            );
+        }
+        expected.extend(defaults);
+        let input_rule_count = expected.len();
+        let expects_forward_chain = !forward_expected.is_empty();
+        if expects_forward_chain {
+            expected.push((
+                "manyfw-forward-exception-v1-established-related".into(),
+                forward_established_related_expression(),
+            ));
+            expected.extend(forward_expected);
+        }
+        let has_forward_chain = state["nftables"].as_array().is_some_and(|objects| {
+            objects
+                .iter()
+                .any(|object| object["chain"]["name"] == "forward")
+        });
+        if has_forward_chain != expects_forward_chain {
+            return Err(TransactionError::OwnershipChanged);
+        }
+        let mut actual = Vec::new();
+        let mut comments = BTreeSet::new();
+        for rule in state["nftables"].as_array().into_iter().flatten() {
+            let Some(rule) = rule.get("rule") else {
+                continue;
+            };
+            let comment = rule["comment"]
+                .as_str()
+                .ok_or(TransactionError::OwnershipChanged)?;
+            let expected_chain = if actual.len() < input_rule_count {
+                "input"
+            } else {
+                "forward"
+            };
+            if rule["chain"] != expected_chain || !comments.insert(comment.to_owned()) {
+                return Err(TransactionError::OwnershipChanged);
+            }
+            actual.push((comment.to_owned(), rule["expr"].clone()));
+        }
+        if actual.len() != expected.len()
+            || actual.iter().zip(&expected).any(
+                |((actual_comment, actual_expr), (expected_comment, expected_expr))| {
+                    actual_comment != expected_comment
+                        || if actual_comment == "manyfw-exception-v1-icmpv6-control" {
+                            !verified_icmpv6_control_expression(actual_expr)
+                        } else if matches!(
+                            actual_comment.as_str(),
+                            "manyfw-exception-v1-established-related"
+                                | "manyfw-forward-exception-v1-established-related"
+                        ) {
+                            !verified_established_related_expression(actual_expr)
+                        } else {
+                            actual_expr != expected_expr
+                        }
+                },
+            )
+        {
+            return Err(TransactionError::OwnershipChanged);
+        }
+        Ok(())
+    }
+}
+
+fn verified_icmpv6_control_expression(expression: &serde_json::Value) -> bool {
+    let Some(expressions) = expression.as_array() else {
+        return false;
+    };
+    if expressions.len() != 2 || expressions[1] != serde_json::json!({"accept":null}) {
+        return false;
+    }
+    let predicate = &expressions[0]["match"];
+    predicate["op"] == "=="
+        && predicate["left"] == serde_json::json!({"payload":{"protocol":"icmpv6","field":"type"}})
+        && predicate["right"]["set"].as_array().is_some_and(|types| {
+            let actual = types
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<BTreeSet<_>>();
+            let expected = [
+                "nd-neighbor-solicit",
+                "nd-neighbor-advert",
+                "nd-router-solicit",
+                "nd-router-advert",
+            ]
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+            actual.len() == types.len() && actual == expected
+        })
+}
+
+fn verified_established_related_expression(expression: &serde_json::Value) -> bool {
+    // `nft --json list` canonicalizes the emitted `in`-set match to `==` with
+    // the same set. Accept that listed representation only with the exact
+    // established/related set and terminal accept; live packet evidence covers
+    // the kernel semantics of this canonical form.
+    let Some(expressions) = expression.as_array() else {
+        return false;
+    };
+    if expressions.len() != 2 || expressions[1] != serde_json::json!({"accept":null}) {
+        return false;
+    }
+    let predicate = &expressions[0]["match"];
+    if predicate["left"] != serde_json::json!({"ct":{"key":"state"}})
+        || !matches!(predicate["op"].as_str(), Some("in" | "=="))
+    {
+        return false;
+    }
+    let Some(states) = predicate["right"]["set"].as_array() else {
+        return false;
+    };
+    let actual = states
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<BTreeSet<_>>();
+    let expected = ["established", "related"]
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    actual.len() == states.len() && actual == expected
+}
+
+fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::Value> {
+    use serde_json::{Value, json};
+    let PlanOperation::EnsureRule {
+        source_subnets,
+        source_interfaces,
+        family,
+        path,
+        host_address,
+        host_port,
+        container_targets,
+        container_port,
+        protocol,
+        ports,
+        action,
+        ..
+    } = operation
+    else {
+        return Err(TransactionError::PostApplyFingerprintUnavailable);
+    };
+    fn collection(mut values: Vec<Value>) -> Value {
+        if values.len() == 1 {
+            values.remove(0)
+        } else {
+            json!({"set":values})
+        }
+    }
+    fn condition(left: Value, right: Value) -> Value {
+        json!({"match":{"op":"==","left":left,"right":right}})
+    }
+    let address_protocol = if *family == AddressFamily::Ipv4 {
+        "ip"
+    } else {
+        "ip6"
+    };
+    let mut expressions = Vec::new();
+    if source_subnets.is_empty() {
+        // nft 1.0.9 removes this redundant family dependency when an
+        // ICMP protocol or family-specific reject already establishes it.
+        if !matches!(protocol, Protocol::Icmp | Protocol::Icmpv6) && *action != Action::Reject {
+            expressions.push(condition(
+                json!({"meta":{"key":"nfproto"}}),
+                json!(if *family == AddressFamily::Ipv4 {
+                    "ipv4"
+                } else {
+                    "ipv6"
+                }),
+            ));
+        }
+    } else {
+        let values = source_subnets.iter().map(|network| {
+            if network.prefix_len() == if network.addr().is_ipv4() {32} else {128} {
+                json!(network.addr().to_string())
+            } else {
+                json!({"prefix":{"addr":network.network().to_string(),"len":network.prefix_len()}})
+            }
+        }).collect();
+        expressions.push(condition(
+            json!({"payload":{"protocol":address_protocol,"field":"saddr"}}),
+            collection(values),
+        ));
+    }
+    if !source_interfaces.is_empty() {
+        let names = source_interfaces
+            .iter()
+            .map(|interface| match interface {
+                manyfw_core::InterfaceSelector::Exact(name) if valid_interface_name(name) => {
+                    Ok(json!(name))
+                }
+                _ => Err(TransactionError::PostApplyFingerprintUnavailable),
+            })
+            .collect::<TxResult<Vec<_>>>()?;
+        expressions.push(condition(
+            json!({"meta":{"key":"iifname"}}),
+            collection(names),
+        ));
+    }
+    if *path == manyfw_core::backend::PacketPath::Forward {
+        if *action != Action::Deny || container_targets.is_empty() || host_port.is_none() {
+            return Err(TransactionError::PostApplyFingerprintUnavailable);
+        }
+        let host_port = host_port.ok_or(TransactionError::PostApplyFingerprintUnavailable)?;
+        if let Some(host_address) = (**host_address).filter(|address| !address.is_unspecified()) {
+            expressions.push(condition(
+                json!({"ct":{"dir":"original","key":format!("{address_protocol} daddr")}}),
+                json!(host_address.to_string()),
+            ));
+        }
+        let targets = container_targets
+            .iter()
+            .map(|target| {
+                if target.address.is_ipv4() != (*family == AddressFamily::Ipv4) {
+                    return Err(TransactionError::PostApplyFingerprintUnavailable);
+                }
+                Ok(json!(target.address.to_string()))
+            })
+            .collect::<TxResult<Vec<_>>>()?;
+        expressions.push(condition(
+            json!({"payload":{"protocol":address_protocol,"field":"daddr"}}),
+            collection(targets),
+        ));
+        expressions.push(json!({"match":{
+            "op":"in",
+            "left":{"ct":{"key":"status"}},
+            "right":"dnat"
+        }}));
+        expressions.push(condition(
+            json!({"ct":{"dir":"original","key":"proto-dst"}}),
+            json!(host_port),
+        ));
+    } else if let Some(address) = host_address.as_ref() {
+        expressions.push(condition(
+            json!({"payload":{"protocol":address_protocol,"field":"daddr"}}),
+            json!(address.to_string()),
+        ));
+    }
+    match protocol {
+        Protocol::Tcp | Protocol::Udp if *path == manyfw_core::backend::PacketPath::Forward => {
+            let port = container_port.ok_or(TransactionError::PostApplyFingerprintUnavailable)?;
+            expressions.push(condition(
+                json!({"payload":{
+                    "protocol":if *protocol == Protocol::Tcp {"tcp"} else {"udp"},
+                    "field":"dport"
+                }}),
+                json!(port),
+            ));
+        }
+        Protocol::Tcp | Protocol::Udp if matches!(ports, PortScope::Any) => {
+            expressions.push(condition(
+                json!({"meta":{"key":"l4proto"}}),
+                json!(if *protocol == Protocol::Tcp {
+                    "tcp"
+                } else {
+                    "udp"
+                }),
+            ));
+        }
+        Protocol::Tcp | Protocol::Udp => {
+            let PortScope::Specific(ranges) = ports else {
+                return Err(TransactionError::PostApplyFingerprintUnavailable);
+            };
+            let values = ranges
+                .iter()
+                .map(|range| {
+                    if range.start == range.end {
+                        json!(range.start)
+                    } else {
+                        json!({"range":[range.start,range.end]})
+                    }
+                })
+                .collect();
+            expressions.push(condition(json!({"payload":{"protocol":if *protocol == Protocol::Tcp {"tcp"} else {"udp"},"field":"dport"}}), collection(values)));
+        }
+        Protocol::Icmp => expressions.push(condition(
+            json!({"payload":{"protocol":"ip","field":"protocol"}}),
+            json!("icmp"),
+        )),
+        Protocol::Icmpv6 => expressions.push(condition(
+            json!({"meta":{"key":"l4proto"}}),
+            json!("ipv6-icmp"),
+        )),
+    }
+    expressions.push(match action {
+        Action::Allow => json!({"accept":null}),
+        Action::Deny => json!({"drop":null}),
+        Action::Reject => json!({"reject":{"type":if *family == AddressFamily::Ipv4 {"icmp"} else {"icmpv6"},"expr":"port-unreachable"}}),
+    });
+    Ok(json!(expressions))
+}
+
+fn is_owned_object(entry: &serde_json::Value) -> bool {
+    entry.as_object().is_some_and(|objects| {
+        objects.iter().any(|(kind, object)| {
+            object["family"] == "inet"
+                && (object["table"] == TABLE || (kind == "table" && object["name"] == TABLE))
+        })
+    })
+}
+
+fn foreign_ruleset_fingerprint(state: &serde_json::Value) -> TxResult<String> {
+    let mut foreign = state.clone();
+    foreign["nftables"]
+        .as_array_mut()
+        .ok_or(TransactionError::OwnershipChanged)?
+        .retain(|entry| !is_owned_object(entry));
+    strip_volatile_counters(&mut foreign);
+    normalize_ruleset_object_order(&mut foreign);
+    let serialized = serde_json::to_string(&foreign)
+        .map_err(|_| backend_error("cannot canonicalize foreign ruleset"))?;
+    Ok(fingerprint(&serialized))
+}
+
+fn guarded_interrupted_rollback(
+    plan: &TransactionPlan,
+    checkpoint: &Checkpoint,
+    state: &serde_json::Value,
+    rollback: impl FnOnce() -> TxResult<()>,
+) -> TxResult<()> {
+    if !checkpoint.is_intact() {
+        return Err(TransactionError::CorruptCheckpoint);
+    }
+    if checkpoint.owner_fingerprint != plan.ownership_fingerprint {
+        return Err(TransactionError::OwnershipChanged);
+    }
+    let expected = format!("foreign-ruleset-v1:{}", foreign_ruleset_fingerprint(state)?);
+    let recorded = checkpoint
+        .foreign_resources
+        .iter()
+        .filter(|entry| entry.starts_with("foreign-ruleset-v1:"))
+        .collect::<Vec<_>>();
+    if recorded != vec![&expected] {
+        // Old checkpoints without a separately bound foreign snapshot cannot
+        // authorize interrupted rollback. Never discover divergence after write.
+        return Err(TransactionError::OwnershipChanged);
+    }
+    let entries = state["nftables"]
+        .as_array()
+        .ok_or(TransactionError::OwnershipChanged)?;
+    let owned = serde_json::json!({"nftables": entries.iter()
+        .filter(|entry| is_owned_object(entry)).collect::<Vec<_>>()});
+    NftBackend::verify_interrupted_plan(plan, &owned)?;
+    rollback()
+}
+
+fn valid_protocol_ports(protocol: Protocol, ports: &PortScope, family: AddressFamily) -> bool {
+    match protocol {
+        Protocol::Tcp | Protocol::Udp => {
+            matches!(ports, PortScope::Any)
+                || matches!(ports, PortScope::Specific(ranges) if !ranges.is_empty() && ranges.iter().all(|r| r.start > 0 && r.start <= r.end))
+        }
+        Protocol::Icmp => {
+            family == AddressFamily::Ipv4 && matches!(ports, PortScope::NotApplicable)
+        }
+        Protocol::Icmpv6 => {
+            family == AddressFamily::Ipv6 && matches!(ports, PortScope::NotApplicable)
+        }
+    }
+}
+
+#[cfg(test)]
+fn nft_transport(protocol: Protocol, ports: &PortScope) -> TxResult<String> {
+    let proto = match protocol {
+        Protocol::Tcp => "tcp",
+        Protocol::Udp => "udp",
+        _ => return Err(backend_error("port expression requires TCP or UDP")),
+    };
+    match ports {
+        PortScope::Any => Ok(format!("meta l4proto {proto}")),
+        PortScope::Specific(_) => Ok(format!("{proto} dport {}", nft_ports(ports)?)),
+        PortScope::NotApplicable => Err(backend_error("TCP/UDP require an explicit port scope")),
+    }
+}
+
+fn compatible_input_hook(ruleset: &serde_json::Value) -> TxResult<bool> {
+    let entries = ruleset["nftables"]
+        .as_array()
+        .ok_or_else(|| backend_error("nftables ruleset lacks object list"))?;
+    let mut has_own_input = false;
+    for entry in entries {
+        if entry.get("flowtable").is_some() {
+            return Err(backend_error(
+                "unsupported nftables flowtable/offload composition",
+            ));
+        }
+        let Some(chain) = entry.get("chain") else {
+            continue;
+        };
+        if chain["hook"] != "input" {
+            continue;
+        }
+        if chain["family"] == "inet" && chain["table"] == TABLE {
+            has_own_input = true;
+        } else if !matches!(chain["family"].as_str(), Some("ip" | "ip6" | "inet"))
+            || chain["type"] != "filter"
+            || chain["prio"].as_i64().is_none()
+            || !matches!(chain["policy"].as_str(), Some("accept" | "drop"))
+        {
+            return Err(backend_error("unsupported foreign input chain structure"));
+        }
+    }
+    Ok(has_own_input)
+}
+
+fn compatible_forward_hook(ruleset: &serde_json::Value) -> TxResult<bool> {
+    let entries = ruleset["nftables"]
+        .as_array()
+        .ok_or_else(|| backend_error("nftables ruleset lacks object list"))?;
+    let mut has_own_forward = false;
+    for entry in entries {
+        if entry.get("flowtable").is_some() {
+            return Err(backend_error(
+                "unsupported nftables flowtable/offload composition",
+            ));
+        }
+        let Some(chain) = entry.get("chain") else {
+            continue;
+        };
+        if chain["hook"] != "forward" {
+            continue;
+        }
+        if chain["family"] == "inet" && chain["table"] == TABLE {
+            has_own_forward = true;
+        } else if !matches!(chain["family"].as_str(), Some("ip" | "ip6" | "inet"))
+            || chain["type"] != "filter"
+            || chain["prio"].as_i64().is_none()
+            || !matches!(chain["policy"].as_str(), Some("accept" | "drop"))
+        {
+            return Err(backend_error("unsupported foreign forward chain structure"));
+        }
+    }
+    Ok(has_own_forward)
+}
+
+fn valid_interface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < 16
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
+}
+
+fn absent_reboot_fingerprint(mut ruleset: serde_json::Value) -> TxResult<String> {
+    compatible_input_hook(&ruleset)?;
+    let entries = ruleset["nftables"]
+        .as_array()
+        .ok_or(TransactionError::OwnershipChanged)?;
+    if entries.iter().any(|entry| {
+        entry.as_object().is_some_and(|objects| {
+            objects.values().any(|object| {
+                object["family"] == "inet" && (object["table"] == TABLE || object["name"] == TABLE)
+            })
+        })
+    }) {
+        return Err(TransactionError::OwnershipChanged);
+    }
+    strip_volatile_counters(&mut ruleset);
+    normalize_ruleset_object_order(&mut ruleset);
+    let serialized = serde_json::to_string(&ruleset)
+        .map_err(|_| backend_error("cannot canonicalize reboot state"))?;
+    Ok(fingerprint(&serialized))
+}
+
+fn verify_owned_table_json(value: &serde_json::Value) -> TxResult<()> {
+    let objects = value["nftables"]
+        .as_array()
+        .ok_or_else(|| backend_error("ManyFW JSON lacks nftables objects"))?;
+    let mut table_count = 0;
+    let mut input_chain_count = 0;
+    let mut forward_chain_count = 0;
+    let mut forward_rule_count = 0;
+    for object in objects {
+        if object.as_object().is_none_or(|fields| fields.len() != 1) {
+            return Err(TransactionError::OwnershipChanged);
+        }
+        if let Some(table) = object.get("table") {
+            table_count += 1;
+            if table["family"] != "inet"
+                || table["name"] != TABLE
+                || table["comment"] != TABLE_MARKER
+                || !only_object_fields(table, &["family", "name", "comment", "handle"])
+            {
+                return Err(TransactionError::OwnershipChanged);
+            }
+        } else if let Some(chain) = object.get("chain") {
+            let (name, hook, priority) = if chain["name"] == "input" {
+                input_chain_count += 1;
+                ("input", "input", CHAIN_PRIORITY)
+            } else if chain["name"] == "forward" {
+                forward_chain_count += 1;
+                ("forward", "forward", FORWARD_CHAIN_PRIORITY)
+            } else {
+                return Err(TransactionError::OwnershipChanged);
+            };
+            if chain["family"] != "inet"
+                || chain["table"] != TABLE
+                || chain["name"] != name
+                || chain["hook"] != hook
+                || chain["type"] != "filter"
+                || chain["prio"].as_i64() != Some(i64::from(priority))
+                || chain["policy"] != "accept"
+                || !only_object_fields(
+                    chain,
+                    &[
+                        "family", "table", "name", "type", "hook", "prio", "policy", "handle",
+                    ],
+                )
+            {
+                return Err(TransactionError::OwnershipChanged);
+            }
+        } else if let Some(rule) = object.get("rule") {
+            let comment = rule["comment"].as_str().unwrap_or_default();
+            let valid_input_comment = rule["chain"] == "input"
+                && (comment.starts_with("manyfw-rule-v1-")
+                    || comment.starts_with("manyfw-default-v1-")
+                    || comment.starts_with("manyfw-exception-v1-"));
+            let valid_forward_comment = rule["chain"] == "forward"
+                && (comment.starts_with("manyfw-rule-v1-")
+                    || comment == "manyfw-forward-exception-v1-established-related");
+            if rule["chain"] == "forward" {
+                forward_rule_count += 1;
+            }
+            if rule["family"] != "inet"
+                || rule["table"] != TABLE
+                || !(valid_input_comment || valid_forward_comment)
+                || !only_object_fields(
+                    rule,
+                    &["family", "table", "chain", "comment", "expr", "handle"],
+                )
+            {
+                return Err(TransactionError::OwnershipChanged);
+            }
+        } else if object.get("metainfo").is_none() {
+            // Sets, maps, counters, flowtables, and unknown object types have
+            // no reviewed ownership semantics in this experimental scope.
+            return Err(TransactionError::OwnershipChanged);
+        }
+    }
+    if table_count != 1
+        || input_chain_count != 1
+        || forward_chain_count > 1
+        || (forward_rule_count > 0 && forward_chain_count != 1)
+    {
+        return Err(TransactionError::OwnershipChanged);
+    }
+    Ok(())
+}
+
+fn only_object_fields(value: &serde_json::Value, allowed: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|fields| fields.keys().all(|key| allowed.contains(&key.as_str())))
+}
+
+fn verify_change_artifact_binding(
+    checkpoint: &Checkpoint,
+    plan: &TransactionPlan,
+    artifact: &ChangeArtifact,
+) -> TxResult<()> {
+    let binding = format!("change-artifact-v1:{}", fingerprint(&artifact.document));
+    if !checkpoint.is_intact()
+        || checkpoint.owner_fingerprint != plan.ownership_fingerprint
+        || checkpoint
+            .foreign_resources
+            .iter()
+            .filter(|entry| entry.starts_with("change-artifact-v1:"))
+            .count()
+            != 1
+        || !checkpoint.foreign_resources.contains(&binding)
+    {
+        return Err(TransactionError::CorruptCheckpoint);
+    }
+    Ok(())
+}
+
+fn expected_owned_comments(plan: &TransactionPlan) -> BTreeSet<String> {
+    let mut comments = plan
+        .operations
+        .iter()
+        .filter_map(|operation| {
+            let typed = operation.planned_operation.as_ref()?;
+            let prefix = match typed {
+                PlanOperation::EnsureRule { .. } => "manyfw-rule-v1-",
+                PlanOperation::SetManagedDefault { action, family, .. }
+                    if default_rule(*family, *action).ok().flatten().is_some() =>
+                {
+                    "manyfw-default-v1-"
+                }
+                _ => return None,
+            };
+            let encoded = serde_json::to_string(typed).unwrap_or_default();
+            Some(format!("{prefix}{}", fingerprint(&encoded)))
+        })
+        .collect::<BTreeSet<_>>();
+    let default_denied_families = managed_input_default_denied_families(plan);
+    if !default_denied_families.is_empty() {
+        comments.extend(
+            default_deny_exception_rules(default_denied_families.contains(&AddressFamily::Ipv6))
+                .into_iter()
+                .map(|(comment, _)| comment.to_owned()),
+        );
+    }
+    if plan.operations.iter().any(|operation| {
+        matches!(
+            operation.planned_operation.as_ref(),
+            Some(PlanOperation::EnsureRule {
+                path: manyfw_core::backend::PacketPath::Forward,
+                action: Action::Deny,
+                ..
+            })
+        )
+    }) {
+        comments.insert("manyfw-forward-exception-v1-established-related".into());
+    }
+    comments
+}
+
+fn managed_input_default_denied_families(plan: &TransactionPlan) -> BTreeSet<AddressFamily> {
+    plan.operations
+        .iter()
+        .filter_map(|operation| match operation.planned_operation.as_ref() {
+            Some(PlanOperation::SetManagedDefault {
+                action: Action::Deny,
+                path: manyfw_core::backend::PacketPath::Input,
+                family,
+                ..
+            }) => Some(*family),
+            _ => None,
+        })
+        .collect()
+}
+
+fn strip_volatile_counters(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            object.remove("packets");
+            object.remove("bytes");
+            object.remove("handle");
+            for child in object.values_mut() {
+                strip_volatile_counters(child);
+            }
+        }
+        serde_json::Value::Array(array) => {
+            for child in array {
+                strip_volatile_counters(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// nft list ruleset may move an otherwise unchanged table when an owned table
+/// is deleted and recreated. Canonicalize independent objects while preserving
+/// the order of rules within each chain, where order changes packet semantics.
+fn normalize_ruleset_object_order(value: &mut serde_json::Value) {
+    let Some(entries) = value
+        .get_mut("nftables")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    let mut base_chain_order = BTreeMap::new();
+    let mut next_base_chain_order = BTreeMap::<(String, i64), usize>::new();
+    for entry in entries.iter() {
+        let Some(chain) = entry.get("chain") else {
+            continue;
+        };
+        let (Some(family), Some(hook), Some(priority)) = (
+            chain.get("family").and_then(serde_json::Value::as_str),
+            chain.get("hook").and_then(serde_json::Value::as_str),
+            chain.get("prio").and_then(serde_json::Value::as_i64),
+        ) else {
+            continue;
+        };
+        // Preserve ordering across families too: an inet chain and an ip/ip6
+        // chain at the same hook and priority can both see the same packets.
+        let group = (hook.to_owned(), priority);
+        let order = next_base_chain_order.entry(group.clone()).or_default();
+        let key = (
+            family.to_owned(),
+            chain
+                .get("table")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            chain
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        base_chain_order.insert(key, (group, *order));
+        *order += 1;
+    }
+
+    entries.sort_by_key(|entry| {
+        let Some(objects) = entry.as_object() else {
+            return (u8::MAX, String::new(), String::new(), String::new());
+        };
+        if objects.len() != 1 {
+            return (u8::MAX, String::new(), String::new(), entry.to_string());
+        }
+        let (kind, object) = objects.iter().next().expect("one nft object");
+        if kind == "metainfo" {
+            return (0, String::new(), String::new(), object.to_string());
+        }
+        let family = object
+            .get("family")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let table = object
+            .get("table")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                (kind == "table")
+                    .then(|| object.get("name").and_then(serde_json::Value::as_str))
+                    .flatten()
+            })
+            .unwrap_or_default()
+            .to_owned();
+        let name = object
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let chain = object
+            .get("chain")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if kind == "chain" {
+            if let Some((group, order)) =
+                base_chain_order.get(&(family.clone(), table.clone(), name.clone()))
+            {
+                return (
+                    1,
+                    format!("base:{}:{}", group.0, group.1),
+                    format!("{order:020}"),
+                    format!("{family}\0{table}\0{name}"),
+                );
+            }
+        }
+        let category = match kind.as_str() {
+            "table" => 0,
+            "chain" => 1,
+            "set" | "map" | "flowtable" | "counter" | "quota" | "ct helper" => 2,
+            "element" => 3,
+            "rule" => 4,
+            _ => 5,
+        };
+        let stable_group = format!("{family}\0{table}\0{category}\0{name}\0{chain}");
+        let tie_breaker = if kind == "rule" && !chain.is_empty() {
+            String::new()
+        } else {
+            object.to_string()
+        };
+        (2, stable_group, String::new(), tie_breaker)
+    });
+}
+
+fn checkpoint_is_restored(checkpoint: &Checkpoint, owned_table_present: bool) -> bool {
+    checkpoint.owned_resources.is_empty() && !owned_table_present
+}
+
+fn authorized_reboot_script<'a>(
+    record: &'a TransactionRecord,
+    request: &serde_json::Value,
+    current_boot: &str,
+) -> TxResult<Option<&'a str>> {
+    let Some(deadline) = record.confirmed_deadline.as_ref() else {
+        return Ok(None);
+    };
+    if deadline.boot_id.is_empty() || current_boot.is_empty() || deadline.boot_id == current_boot {
+        return Ok(None);
+    }
+    let checkpoint = record
+        .checkpoint
+        .as_ref()
+        .ok_or(TransactionError::CorruptCheckpoint)?;
+    if !checkpoint.is_intact()
+        || checkpoint.owner_fingerprint != record.plan.ownership_fingerprint
+        || !recovery_arm_matches_record(request, record)
+        || !record.state.may_have_mutated()
+        || checkpoint.owned_resources.len() != 1
+    {
+        return Err(TransactionError::OwnershipChanged);
+    }
+    let saved = checkpoint
+        .owned_resources
+        .get("inet manyfw")
+        .ok_or(TransactionError::OwnershipChanged)?;
+    validate_reboot_checkpoint_json(saved)?;
+    Ok(Some(saved))
+}
+
+fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
+    use serde_json::Value;
+    let invalid = || TransactionError::CorruptCheckpoint;
+    let value: Value = serde_json::from_str(saved).map_err(|_| invalid())?;
+    verify_owned_table_json(&value).map_err(|_| invalid())?;
+    let objects = value["nftables"].as_array().ok_or_else(invalid)?;
+    let mut exception_positions = Vec::new();
+    let mut forward_exception_positions = Vec::new();
+    let mut default_positions = Vec::new();
+    let mut forward_rule_positions = Vec::new();
+    for (position, object) in objects.iter().enumerate() {
+        if let Some(chain) = object.get("chain") {
+            if chain["prio"].as_i64() != Some(i64::from(CHAIN_PRIORITY)) {
+                return Err(invalid());
+            }
+        }
+        let Some(rule) = object.get("rule") else {
+            continue;
+        };
+        let comment = rule["comment"].as_str().ok_or_else(invalid)?;
+        if comment == "manyfw-forward-exception-v1-established-related" {
+            forward_exception_positions.push(position);
+            if rule["chain"] != "forward" || !verified_established_related_expression(&rule["expr"])
+            {
+                return Err(invalid());
+            }
+            continue;
+        }
+        if comment.starts_with("manyfw-exception-v1-") {
+            exception_positions.push(position);
+            let expected = default_deny_exception_rules(true)
+                .into_iter()
+                .find_map(|(expected_comment, expression)| {
+                    (expected_comment == comment).then_some(expression)
+                })
+                .ok_or_else(invalid)?;
+            let valid = match comment {
+                "manyfw-exception-v1-icmpv6-control" => {
+                    verified_icmpv6_control_expression(&rule["expr"])
+                }
+                "manyfw-exception-v1-established-related" => {
+                    verified_established_related_expression(&rule["expr"])
+                }
+                _ => rule["expr"] == expected,
+            };
+            if !valid {
+                return Err(invalid());
+            }
+            continue;
+        }
+        let digest = comment
+            .strip_prefix("manyfw-rule-v1-")
+            .or_else(|| comment.strip_prefix("manyfw-default-v1-"))
+            .ok_or_else(invalid)?;
+        if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+        let expressions = rule["expr"].as_array().ok_or_else(invalid)?;
+        if expressions.is_empty() {
+            return Err(invalid());
+        }
+        let verdict = expressions.last().ok_or_else(invalid)?;
+        let action = validate_checkpoint_verdict(verdict)?;
+        if comment.starts_with("manyfw-default-v1-") {
+            default_positions.push(position);
+            if expressions.len() != 2
+                || validate_checkpoint_match(&expressions[0])? != CheckpointMatch::Family4
+                    && validate_checkpoint_match(&expressions[0])? != CheckpointMatch::Family6
+                || action != CheckpointAction::Drop
+            {
+                return Err(invalid());
+            }
+        } else {
+            if rule["chain"] == "forward" {
+                forward_rule_positions.push(position);
+            }
+            let mut ranks = Vec::new();
+            let mut family = None;
+            let mut has_transport = false;
+            for expression in &expressions[..expressions.len() - 1] {
+                let matched = validate_checkpoint_match(expression)?;
+                let (rank, observed_family, transport) = matched.details();
+                if ranks.last().is_some_and(|last| *last >= rank)
+                    || observed_family.is_some_and(|value| family.is_some_and(|old| old != value))
+                {
+                    return Err(invalid());
+                }
+                ranks.push(rank);
+                family = family.or(observed_family);
+                has_transport |= transport;
+            }
+            if !has_transport
+                || (action != CheckpointAction::Reject && family.is_none())
+                || (action == CheckpointAction::Reject && !reject_family_matches(verdict, family))
+            {
+                return Err(invalid());
+            }
+        }
+    }
+    if !exception_positions.is_empty()
+        && !default_positions.is_empty()
+        && exception_positions.iter().max() >= default_positions.iter().min()
+    {
+        return Err(invalid());
+    }
+    if !forward_rule_positions.is_empty()
+        && (forward_exception_positions.len() != 1
+            || forward_exception_positions[0] >= *forward_rule_positions.iter().min().unwrap())
+    {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckpointMatch {
+    Family4,
+    Family6,
+    Source4,
+    Source6,
+    Interface,
+    OriginalDestination4,
+    OriginalDestination6,
+    Destination4,
+    Destination6,
+    DnatStatus,
+    OriginalPort,
+    Transport4,
+    Transport6,
+    TransportEither,
+}
+
+impl CheckpointMatch {
+    fn details(self) -> (u8, Option<u8>, bool) {
+        match self {
+            Self::Family4 => (0, Some(4), false),
+            Self::Family6 => (0, Some(6), false),
+            Self::Source4 => (1, Some(4), false),
+            Self::Source6 => (1, Some(6), false),
+            Self::Interface => (2, None, false),
+            Self::OriginalDestination4 => (3, Some(4), false),
+            Self::OriginalDestination6 => (3, Some(6), false),
+            Self::Destination4 => (4, Some(4), false),
+            Self::Destination6 => (4, Some(6), false),
+            Self::DnatStatus => (5, None, false),
+            Self::OriginalPort => (6, None, true),
+            Self::Transport4 => (7, Some(4), true),
+            Self::Transport6 => (7, Some(6), true),
+            Self::TransportEither => (7, None, true),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckpointAction {
+    Accept,
+    Drop,
+    Reject,
+}
+
+fn validate_checkpoint_verdict(expression: &serde_json::Value) -> TxResult<CheckpointAction> {
+    let verdict = expression
+        .as_object()
+        .ok_or(TransactionError::CorruptCheckpoint)?;
+    if verdict.len() != 1 {
+        return Err(TransactionError::CorruptCheckpoint);
+    }
+    match verdict
+        .iter()
+        .next()
+        .map(|(key, value)| (key.as_str(), value))
+    {
+        Some(("accept", value)) if value.is_null() => Ok(CheckpointAction::Accept),
+        Some(("drop", value)) if value.is_null() => Ok(CheckpointAction::Drop),
+        Some(("reject", value))
+            if value["expr"] == "port-unreachable"
+                && matches!(value["type"].as_str(), Some("icmp" | "icmpv6"))
+                && value.as_object().is_some_and(|fields| {
+                    fields
+                        .keys()
+                        .all(|key| ["type", "expr"].contains(&key.as_str()))
+                        && fields.len() == 2
+                }) =>
+        {
+            Ok(CheckpointAction::Reject)
+        }
+        _ => Err(TransactionError::CorruptCheckpoint),
+    }
+}
+
+fn reject_family_matches(expression: &serde_json::Value, family: Option<u8>) -> bool {
+    let reject_type = expression["reject"]["type"].as_str();
+    matches!(
+        (family, reject_type),
+        (Some(4), Some("icmp")) | (Some(6), Some("icmpv6"))
+    ) || matches!((family, reject_type), (None, Some("icmp" | "icmpv6")))
+}
+
+fn validate_checkpoint_match(expression: &serde_json::Value) -> TxResult<CheckpointMatch> {
+    let invalid = || TransactionError::CorruptCheckpoint;
+    let matcher = expression
+        .get("match")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(invalid)?;
+    if matcher.len() != 3 {
+        return Err(invalid());
+    }
+    let left = matcher
+        .get("left")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(invalid)?;
+    if left.len() != 1 {
+        return Err(invalid());
+    }
+    let right = matcher.get("right").ok_or_else(invalid)?;
+    if matcher.get("op").and_then(serde_json::Value::as_str) == Some("in")
+        && left.get("ct") == Some(&serde_json::json!({"key":"status"}))
+        && right == "dnat"
+    {
+        return Ok(CheckpointMatch::DnatStatus);
+    }
+    if matcher.get("op").and_then(serde_json::Value::as_str) != Some("==") {
+        return Err(invalid());
+    }
+    if let Some(ct) = left.get("ct").and_then(serde_json::Value::as_object) {
+        if left.len() != 1 || ct.len() != 2 {
+            return Err(invalid());
+        }
+        if ct.get("dir").and_then(serde_json::Value::as_str) != Some("original") {
+            return Err(invalid());
+        }
+        return match ct.get("key").and_then(serde_json::Value::as_str) {
+            Some("ip daddr") => {
+                let address = right.as_str().ok_or_else(invalid)?;
+                let parsed = address.parse::<std::net::IpAddr>().map_err(|_| invalid())?;
+                match parsed {
+                    std::net::IpAddr::V4(_) => Ok(CheckpointMatch::OriginalDestination4),
+                    std::net::IpAddr::V6(_) => Ok(CheckpointMatch::OriginalDestination6),
+                }
+            }
+            Some("ip6 daddr") => {
+                validate_checkpoint_address(right, 6)?;
+                Ok(CheckpointMatch::OriginalDestination6)
+            }
+            Some("proto-dst") => {
+                validate_checkpoint_ports(right)?;
+                Ok(CheckpointMatch::OriginalPort)
+            }
+            _ => Err(invalid()),
+        };
+    }
+    let Some(meta) = left.get("meta").and_then(serde_json::Value::as_object) else {
+        let payload = left
+            .get("payload")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(invalid)?;
+        if payload.len() != 2 {
+            return Err(invalid());
+        }
+        let protocol = payload.get("protocol").and_then(serde_json::Value::as_str);
+        let field = payload.get("field").and_then(serde_json::Value::as_str);
+        return match (protocol, field) {
+            (Some("ip"), Some("saddr")) => {
+                validate_checkpoint_address(right, 4)?;
+                Ok(CheckpointMatch::Source4)
+            }
+            (Some("ip6"), Some("saddr")) => {
+                validate_checkpoint_address(right, 6)?;
+                Ok(CheckpointMatch::Source6)
+            }
+            (Some("ip"), Some("daddr")) => {
+                validate_checkpoint_address(right, 4)?;
+                Ok(CheckpointMatch::Destination4)
+            }
+            (Some("ip6"), Some("daddr")) => {
+                validate_checkpoint_address(right, 6)?;
+                Ok(CheckpointMatch::Destination6)
+            }
+            (Some("ip"), Some("protocol")) if right == "icmp" => Ok(CheckpointMatch::Transport4),
+            (Some("tcp" | "udp"), Some("dport")) => {
+                validate_checkpoint_ports(right)?;
+                Ok(CheckpointMatch::TransportEither)
+            }
+            _ => Err(invalid()),
+        };
+    };
+    if meta.len() != 1 {
+        return Err(invalid());
+    }
+    match meta.get("key").and_then(serde_json::Value::as_str) {
+        Some("nfproto") if right == "ipv4" => Ok(CheckpointMatch::Family4),
+        Some("nfproto") if right == "ipv6" => Ok(CheckpointMatch::Family6),
+        Some("iifname") => {
+            validate_checkpoint_interfaces(right)?;
+            Ok(CheckpointMatch::Interface)
+        }
+        Some("l4proto") if right == "ipv6-icmp" => Ok(CheckpointMatch::Transport6),
+        Some("l4proto") if matches!(right.as_str(), Some("tcp" | "udp")) => {
+            Ok(CheckpointMatch::TransportEither)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn validate_checkpoint_address(value: &serde_json::Value, family: u8) -> TxResult<()> {
+    use serde_json::Value;
+    let invalid = || TransactionError::CorruptCheckpoint;
+    let valid_address = |address: &str| {
+        address
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| (family == 4 && ip.is_ipv4()) || (family == 6 && ip.is_ipv6()))
+    };
+    match value {
+        Value::String(address) if valid_address(address) => Ok(()),
+        Value::Object(object) if object.len() == 1 => {
+            if let Some(set) = object.get("set").and_then(Value::as_array) {
+                if set.is_empty()
+                    || set.iter().any(|member| {
+                        if let Some(address) = member.as_str() {
+                            return !valid_address(address);
+                        }
+                        let Some(prefix) = member.get("prefix").and_then(Value::as_object) else {
+                            return true;
+                        };
+                        let Some(address) = prefix.get("addr").and_then(Value::as_str) else {
+                            return true;
+                        };
+                        let maximum = if family == 4 { 32 } else { 128 };
+                        prefix.len() != 2
+                            || !valid_address(address)
+                            || prefix
+                                .get("len")
+                                .and_then(Value::as_u64)
+                                .is_none_or(|length| length > maximum)
+                    })
+                {
+                    return Err(invalid());
+                }
+                return Ok(());
+            }
+            let prefix = object
+                .get("prefix")
+                .and_then(Value::as_object)
+                .ok_or_else(invalid)?;
+            let address = prefix
+                .get("addr")
+                .and_then(Value::as_str)
+                .ok_or_else(invalid)?;
+            let maximum = if family == 4 { 32 } else { 128 };
+            if prefix.len() == 2
+                && valid_address(address)
+                && prefix
+                    .get("len")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|length| length <= maximum)
+            {
+                Ok(())
+            } else {
+                Err(invalid())
+            }
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn validate_checkpoint_interfaces(value: &serde_json::Value) -> TxResult<()> {
+    let invalid = || TransactionError::CorruptCheckpoint;
+    let names = if let Some(name) = value.as_str() {
+        vec![name]
+    } else {
+        value["set"]
+            .as_array()
+            .ok_or_else(invalid)?
+            .iter()
+            .map(|item| item.as_str().ok_or_else(invalid))
+            .collect::<TxResult<Vec<_>>>()?
+    };
+    if names.is_empty() || !names.iter().all(|name| valid_interface_name(name)) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn validate_checkpoint_ports(value: &serde_json::Value) -> TxResult<()> {
+    use serde_json::Value;
+    let invalid = || TransactionError::CorruptCheckpoint;
+    let valid_port = |value: &Value| {
+        value
+            .as_u64()
+            .is_some_and(|port| (1..=u16::MAX as u64).contains(&port))
+    };
+    let valid = match value {
+        Value::Number(_) => valid_port(value),
+        Value::Object(object) if object.len() == 1 => {
+            if let Some(set) = object.get("set").and_then(Value::as_array) {
+                !set.is_empty()
+                    && set.iter().all(|item| {
+                        if let Some(range) = item.get("range").and_then(Value::as_array) {
+                            range.len() == 2
+                                && valid_port(&range[0])
+                                && valid_port(&range[1])
+                                && range[0].as_u64() <= range[1].as_u64()
+                        } else {
+                            valid_port(item)
+                        }
+                    })
+            } else if let Some(range) = object.get("range").and_then(Value::as_array) {
+                range.len() == 2
+                    && valid_port(&range[0])
+                    && valid_port(&range[1])
+                    && range[0].as_u64() <= range[1].as_u64()
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if valid { Ok(()) } else { Err(invalid()) }
+}
+
+fn restore_document(saved: &str) -> TxResult<serde_json::Value> {
+    use serde_json::json;
+    let value = validate_reboot_checkpoint_json(saved)?;
+    let mut commands = Vec::new();
+    for entry in value["nftables"]
+        .as_array()
+        .ok_or(TransactionError::CorruptCheckpoint)?
+    {
+        if let Some(table) = entry.get("table") {
+            commands.push(json!({"create":{"table":{
+                "family":table["family"],
+                "name":table["name"],
+                "comment":table["comment"]
+            }}}));
+        } else if let Some(chain) = entry.get("chain") {
+            let mut chain = chain.clone();
+            if let Some(fields) = chain.as_object_mut() {
+                fields.remove("handle");
+            }
+            commands.push(json!({"add":{"chain":chain}}));
+        } else if let Some(rule) = entry.get("rule") {
+            let mut rule = rule.clone();
+            if let Some(fields) = rule.as_object_mut() {
+                fields.remove("handle");
+            }
+            commands.push(json!({"add":{"rule":rule}}));
+        }
+    }
+    Ok(json!({"nftables":commands}))
+}
+
+fn reboot_restore_script(saved: &str) -> TxResult<String> {
+    serde_json::to_string(&restore_document(saved)?)
+        .map_err(|_| TransactionError::CorruptCheckpoint)
+}
+
+fn owned_table_json_equal(left: &str, right: &str) -> TxResult<bool> {
+    let mut left: serde_json::Value =
+        serde_json::from_str(left).map_err(|_| TransactionError::CorruptCheckpoint)?;
+    let mut right: serde_json::Value =
+        serde_json::from_str(right).map_err(|_| TransactionError::CorruptCheckpoint)?;
+    strip_volatile_counters(&mut left);
+    strip_volatile_counters(&mut right);
+    Ok(left == right)
+}
+
+#[cfg(test)]
+fn nft_ports(ports: &PortScope) -> TxResult<String> {
+    match ports {
+        PortScope::Specific(ranges) if ranges.len() == 1 && ranges[0].start == ranges[0].end => {
+            Ok(ranges[0].start.to_string())
+        }
+        PortScope::Specific(ranges) if !ranges.is_empty() => {
+            let values = ranges
+                .iter()
+                .map(|range| {
+                    if range.start == range.end {
+                        range.start.to_string()
+                    } else {
+                        format!("{}-{}", range.start, range.end)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Ok(format!("{{ {values} }}"))
+        }
+        _ => Err(backend_error("unsupported port scope")),
+    }
+}
+
+fn run_nft_json(document: &str) -> TxResult<()> {
+    let value: serde_json::Value = serde_json::from_str(document)
+        .map_err(|_| backend_error("invalid nftables JSON change artifact"))?;
+    if value["nftables"].as_array().is_none() {
+        return Err(backend_error("nftables JSON artifact lacks commands"));
+    }
+    let mut child = Command::new("nft")
+        .args(["--json", "--file", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| backend_error(&format!("cannot start nft: {error}")))?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| backend_error("nft stdin unavailable"))?
+        .write_all(document.as_bytes())
+        .map_err(|error| backend_error(&format!("cannot submit nft JSON batch: {error}")))?;
+    let output = child
+        .wait_with_output()
+        .map_err(|error| backend_error(&format!("cannot wait for nft: {error}")))?;
+    if !output.status.success() {
+        return Err(backend_error("nft JSON batch failed"));
+    }
+    Ok(())
+}
+
+/// `nft` arguments for validating a JSON batch. `--check` makes nft validate
+/// the batch without committing it, so the ruleset is never changed.
+const NFT_CHECK_ARGS: [&str; 4] = ["--check", "--json", "--file", "-"];
+
+/// Validates an nftables JSON change artifact with `nft --check`; never commits.
+fn check_nft_json(document: &str) -> TxResult<()> {
+    let value: serde_json::Value = serde_json::from_str(document)
+        .map_err(|_| backend_error("invalid nftables JSON change artifact"))?;
+    if value["nftables"].as_array().is_none() {
+        return Err(backend_error("nftables JSON artifact lacks commands"));
+    }
+    let mut child = Command::new("nft")
+        .args(NFT_CHECK_ARGS)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| backend_error(&format!("cannot start nft --check: {error}")))?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| backend_error("nft stdin unavailable"))?
+        .write_all(document.as_bytes())
+        .map_err(|error| backend_error(&format!("cannot submit nft JSON batch: {error}")))?;
+    let output = child
+        .wait_with_output()
+        .map_err(|error| backend_error(&format!("cannot wait for nft --check: {error}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.lines().next().unwrap_or_default();
+        return Err(backend_error(&format!(
+            "nft --check rejected the change artifact: {detail}"
+        )));
+    }
+    Ok(())
+}
+
+fn nft_runtime_ready() -> Result<(), String> {
+    let output = Command::new("nft")
+        .arg("--version")
+        .output()
+        .map_err(|_| "nft executable is unavailable".to_string())?;
+    if !output.status.success() {
+        return Err("nft executable is unavailable".into());
+    }
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map_err(|_| "kernel version is unavailable".to_string())?;
+    let capability = manyfw_core::backend::NftRuntimeCapability {
+        nf_tables: manyfw_core::backend::CapabilityState::Supported,
+        nft_binary: manyfw_core::backend::CapabilityState::Supported,
+        nft_version: Some(String::from_utf8_lossy(&output.stdout).into_owned()),
+        kernel_version: Some(kernel.trim().to_string()),
+    };
+    if let Some(reason) = capability.blocking_diagnostics().into_iter().next() {
+        return Err(reason);
+    }
+    let ruleset = Command::new("nft")
+        .args(["-j", "list", "ruleset"])
+        .output()
+        .map_err(|_| "nf_tables kernel capability could not be queried".to_string())?;
+    if !ruleset.status.success() {
+        let stderr = String::from_utf8_lossy(&ruleset.stderr).to_ascii_lowercase();
+        if stderr.contains("operation not supported")
+            || stderr.contains("not supported")
+            || stderr.contains("unknown family")
+        {
+            return Err("nf_tables kernel support is unavailable".into());
+        }
+        return Err("nf_tables kernel support could not be verified".into());
+    }
+    if serde_json::from_slice::<serde_json::Value>(&ruleset.stdout).is_err() {
+        return Err("nft JSON ruleset listing is unsupported or malformed".into());
+    }
+    Ok(())
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecoverySupervisor {
+    Systemd,
+    OpenRc,
+}
+
+fn select_recovery_supervisor(
+    systemd_runtime: bool,
+    openrc_runtime: bool,
+) -> Option<RecoverySupervisor> {
+    if systemd_runtime {
+        Some(RecoverySupervisor::Systemd)
+    } else if openrc_runtime {
+        Some(RecoverySupervisor::OpenRc)
+    } else {
+        None
+    }
+}
+
+fn command_succeeds(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn recovery_supervisor_ready() -> bool {
+    match select_recovery_supervisor(
+        std::path::Path::new("/run/systemd/system").is_dir(),
+        std::path::Path::new("/run/openrc/softlevel").is_file(),
+    ) {
+        Some(RecoverySupervisor::Systemd) => {
+            command_succeeds(
+                "systemctl",
+                &["is-active", "--quiet", "manyfw-recovery.service"],
+            ) && command_succeeds(
+                "systemctl",
+                &["is-enabled", "--quiet", "manyfw-recovery.service"],
+            )
+        }
+        Some(RecoverySupervisor::OpenRc) => {
+            std::path::Path::new("/etc/runlevels/default/manyfw-recovery").exists()
+                && command_succeeds("rc-service", &["manyfw-recovery", "status"])
+        }
+        None => false,
+    }
+}
+
+// Rust 1.85 exposes these intrinsics as unsafe, while newer toolchains have
+// made them safe. Keep the explicit blocks for the declared MSRV.
+#[allow(unused_unsafe)]
+fn kvm_guest_detected() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: CPUID is available on every x86_64 CPU and reads no memory.
+        let features = unsafe { std::arch::x86_64::__cpuid(1) };
+        if features.ecx & (1 << 31) == 0 {
+            return false;
+        }
+        // SAFETY: CPUID is available on every x86_64 CPU and reads no memory.
+        let leaf = unsafe { std::arch::x86_64::__cpuid(0x4000_0000) };
+        let mut vendor = Vec::with_capacity(12);
+        vendor.extend_from_slice(&leaf.ebx.to_le_bytes());
+        vendor.extend_from_slice(&leaf.ecx.to_le_bytes());
+        vendor.extend_from_slice(&leaf.edx.to_le_bytes());
+        vendor == b"KVMKVMKVM\0\0\0"
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::fs::read_to_string("/sys/hypervisor/type").is_ok_and(|value| value.trim() == "kvm")
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+const ROOT_REQUIRED: &str = "this command requires root and ManyFW never elevates itself: run it as `sudo manyfw <command>`. If sudo cannot find manyfw, install the root-owned system copy with `install.sh --system`";
+
+/// Why root must not run `executable`, if an unprivileged user could replace
+/// it: the file and every directory from its parent up to `boundary` must be
+/// owned by `trusted_uid` and not writable by group or others.
+fn executable_trust_violation(
+    executable: &std::path::Path,
+    boundary: &std::path::Path,
+    trusted_uid: u32,
+) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let inspect = |path: &std::path::Path, directory: bool| -> Option<String> {
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) => return Some(format!("cannot inspect {}: {error}", path.display())),
+        };
+        if directory != metadata.is_dir() || (!directory && !metadata.is_file()) {
+            return Some(format!("{} has an unexpected file type", path.display()));
+        }
+        if metadata.uid() != trusted_uid {
+            return Some(format!(
+                "{} is owned by uid {}, not root",
+                path.display(),
+                metadata.uid()
+            ));
+        }
+        if metadata.mode() & 0o022 != 0 {
+            return Some(format!(
+                "{} is writable by its group or by other users",
+                path.display()
+            ));
+        }
+        None
+    };
+    if let Some(violation) = inspect(executable, false) {
+        return Some(violation);
+    }
+    let mut reached_boundary = false;
+    for directory in executable.ancestors().skip(1) {
+        if let Some(violation) = inspect(directory, true) {
+            return Some(violation);
+        }
+        if directory == boundary {
+            reached_boundary = true;
+            break;
+        }
+    }
+    (!reached_boundary).then(|| format!("{} is not an absolute path", executable.display()))
+}
+
+fn running_executable_trust_violation() -> Option<String> {
+    match std::env::current_exe() {
+        Ok(executable) => executable_trust_violation(&executable, std::path::Path::new("/"), 0),
+        Err(error) => Some(format!("cannot determine the running executable: {error}")),
+    }
+}
+
+/// Root must not run firewall-changing commands from a ManyFW that an
+/// unprivileged user could replace (for example a `~/.local/bin` install run
+/// through sudo). This is setup hygiene, not a defence against a binary that
+/// was already tampered with.
+fn require_trusted_executable() -> TxResult<()> {
+    match running_executable_trust_violation() {
+        None => Ok(()),
+        Some(violation) => Err(backend_error(&format!(
+            "refusing to run as root from an executable other users could replace: {violation}. Install the root-owned system copy with `install.sh --system` and run `sudo manyfw <command>`"
+        ))),
+    }
+}
+
+/// Recovery and read-only root commands keep working from such an executable
+/// so that a rollback is never withheld, but say so.
+pub(crate) fn warn_if_untrusted_executable() {
+    // SAFETY: geteuid reads the calling process' effective UID.
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    if let Some(violation) = running_executable_trust_violation() {
+        eprintln!(
+            "WARNING: running as root from an executable other users could replace: {violation}. Install the root-owned system copy with `install.sh --system`; Apply and confirm refuse to run from this one."
+        );
+    }
+}
+fn fingerprint(value: &str) -> String {
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+fn backend_error(message: &str) -> TransactionError {
+    TransactionError::Backend(message.to_owned())
+}
+fn write_atomic(path: &str, data: Vec<u8>) -> TxResult<()> {
+    let temp = format!("{path}.tmp.{}", std::process::id());
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .map_err(|error| TransactionError::Store(error.to_string()))?;
+    file.write_all(&data)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| TransactionError::Store(error.to_string()))?;
+    std::fs::rename(&temp, path).map_err(|error| TransactionError::Store(error.to_string()))?;
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        std::fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| TransactionError::Store(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn recovery_directory_metadata(
+    path: &std::path::Path,
+    expected_uid: u32,
+) -> TxResult<std::fs::Metadata> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| TransactionError::Store(error.to_string()))?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() || metadata.uid() != expected_uid {
+        return Err(TransactionError::Store(
+            "unsafe recovery-state directory".into(),
+        ));
+    }
+    Ok(metadata)
+}
+
+fn secure_directory_owned_by(path: &std::path::Path, expected_uid: u32) -> TxResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    recovery_directory_metadata(path, expected_uid)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| TransactionError::Store(error.to_string()))
+}
+
+/// Reports whether foreign firewall rules differ from those the reviewed plan
+/// observed. Kernel handles are ignored, so a reload of identical rules is not
+/// drift. This is informational: Apply re-runs conflict analysis against the
+/// live state at preflight and again under the transaction lock, and that
+/// analysis is what refuses unsafe allows.
+pub(crate) fn foreign_rules_drift(
+    planned: &[manyfw_core::backend::ObservedFirewallRule],
+    live: &[manyfw_core::backend::ObservedFirewallRule],
+) -> bool {
+    let normalize = |rules: &[manyfw_core::backend::ObservedFirewallRule]| {
+        let mut values = rules
+            .iter()
+            .map(|rule| {
+                let mut rule = rule.clone();
+                rule.handle = None;
+                serde_json::to_string(&rule).unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
+        values.sort();
+        values
+    };
+    normalize(planned) != normalize(live)
+}
+
+fn reject_forward_allow(operation: &PlanOperation) -> TxResult<()> {
+    if matches!(
+        operation,
+        PlanOperation::EnsureRule {
+            path: manyfw_core::backend::PacketPath::Forward,
+            action: Action::Allow,
+            ..
+        }
+    ) {
+        return Err(backend_error("FORWARD allows are unsupported"));
+    }
+    if matches!(
+        operation,
+        PlanOperation::SetManagedDefault {
+            path: manyfw_core::backend::PacketPath::Forward,
+            ..
+        }
+    ) {
+        return Err(backend_error(
+            "FORWARD base-chain policies are unsupported; only published-Docker drop rules are supported",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,15 +1,48 @@
 # Security model
 
-**No privileged enforcement exists in v0.3.0.** The CLI validates local policy
-and analyzes supplied observation snapshots. `discover` performs read-only
-Docker Engine and host-network collection; firewall observation is a separate
-read-only Linux library API. Neither path modifies firewall state.
+**The released v0.3.0 has no privileged enforcement.** This checkout adds only
+the opt-in experimental adapter documented in ADR-0005, restricted to
+disposable isolated QEMU/KVM guests; production deployment remains unauthorized.
+The ordinary CLI validates local policy and analyzes supplied observation
+snapshots. `discover` performs read-only Docker Engine and host-network
+collection; it does not inspect or modify firewall state.
+
+The v0.4.0 candidate is under review and is not published. A future release
+must not be interpreted as operational authorization; production and
+development-host firewall mutation remain unauthorized.
 
 Backend observation is separate from `discover`. Linux firewall listings use
 fixed read-only argument vectors (`nft -j list ruleset`, `iptables-save -c`,
-and `ip6tables-save -c`); no shell is invoked. Missing tools, permission failures,
-partial families, and unrecognized state remain unknown and block applicability.
+`ip6tables-save -c`, and, only when kernel legacy table names are present,
+`iptables-legacy-save -c` / `ip6tables-legacy-save -c`); `/proc/net` legacy
+table-name reads are also read-only. No shell is invoked. Missing tools,
+permission failures, partial families, and unrecognized active state remain
+unknown and block applicability.
+Readable iptables-legacy rules are merged into foreign-rule conflict analysis;
+the adapter never writes through either iptables frontend.
 Chain names and comments alone do not establish ownership or Docker mode.
+Conflict analysis retains malformed nft rule records and rules from unsupported
+address families as unknown candidates, and uses the first terminal verdict in
+each rule. It considers prerouting drops before INPUT/FORWARD and postrouting
+drops after FORWARD; a known postrouting rule does not falsely block an INPUT
+allow. An nftables rule in a regular chain is analysed on the hooks of the
+input, forward, or prerouting base chains that provably reach it through
+`jump`/`goto`, and is never treated as fully analysable; if any way into the
+chain is unknown or passes through output or postrouting, or the listing is
+malformed or inconsistent, its hook is unknown and it stays relevant to every
+path. A transfer is a possible drop, except a rule of plain counters and the
+verified `addrtype` match ending in a `jump` (never a `goto`) to a chain that
+holds no rule in the observed listing, which changes neither the packet, nor
+its verdict, nor where evaluation continues. A destination
+address, destination port, or ingress interface never rules out a foreign rule
+that may run in prerouting, and an xtables extension is an unknown verdict at
+its position. This analysis judges a packet within one traversal of the hooks,
+and three limits remain: rules are compared against the field values they
+match even when another foreign rule rewrites that field; `dnat`, `snat`, and
+`masquerade` statements are skipped, not analysed; and output or postrouting base-chain rules are not
+considered for an INPUT allow although locally generated traffic crosses them.
+A FORWARD allow is rejected by pre-mutation validation even when
+presented in a stale or crafted plan.
 
 ## Threat boundaries
 
@@ -19,16 +52,119 @@ Chain names and comments alone do not establish ownership or Docker mode.
 - IPv4 and IPv6, host-network containers, routed traffic, NAT and proxies must be accounted for.
 - An audit finding describes observable policy and potential exposure, not a guaranteed internet reachability test.
 
+### Experimental supervisor trust boundary
+
+For the experimental v0.4.0 scope, the operating system's unrestricted root
+authority is part of the trusted computing base. A process already possessing
+unrestricted root privileges is not treated as an untrusted adversary; this
+threat model does not promise protection from hostile root processes. A unique
+cryptographic identity for every supervisor invocation is not required. The
+absence of that identity is an owner-accepted architectural limitation, not an
+unresolved security finding. Do not add per-invocation identity infrastructure
+solely to address this accepted boundary.
+
+This acceptance does not weaken non-root authorization or transaction
+protection. Apply remains gated on effective root, a marked disposable KVM
+guest, an active explicitly installed recovery supervisor, and the existing
+durable transaction/arm protocol. OS-enforced ownership, restrictive file
+permissions, process privileges, and applicable service authorization remain
+the controls. Transaction identity and recovery-arm binding continue to scope
+each transaction; they are not represented as cryptographic supervisor-process
+identity.
+
+ManyFW never elevates itself: privilege is always the operator's explicit act
+(`sudo manyfw …`). The helper programs it runs (`nft`, `systemctl` or
+`rc-service`, the `iptables*-save` readers, `ip`) are found through `PATH`,
+so root must run it with a trusted `PATH` such as sudo's default
+`secure_path`; the executable check below covers only the `manyfw` binary. A command run without root reports that first, before any
+environment refusal, and says how to obtain it. Root must not run a ManyFW
+that an unprivileged user could replace, such as a `~/.local/bin` install run
+through sudo. Apply, `apply --dry-run`, and confirm therefore refuse unless the
+running executable and every directory from its parent up to `/` are
+root-owned and not writable by group or others (no sticky-bit exception); the
+installer's default system install produces such a copy in `/usr/bin`. Recovery
+(`recover --watch`, `recover --rollback`) and the read-only root commands
+(`bind`, `plan --bind`, `forward-check`) only print a warning in that
+situation, so a rollback is never withheld. This is setup hygiene: it prevents
+establishing a privileged workflow on a replaceable binary. It is not a
+defence against an executable that was already tampered with, which would not
+check itself.
+
+An authorized root operator may invoke `recover --rollback` while the recovery
+supervisor is inactive. That path still requires the marked KVM guest and root,
+prepares/validates protected recovery storage, serializes transaction access,
+verifies transaction/checkpoint integrity and ownership/fingerprint guards,
+restores only ManyFW-owned resources, and verifies the resulting state. This
+manual recovery path does not replace independent supervisor recovery: Apply
+still requires the active supervisor, and unattended interrupted-Apply,
+timeout, and reboot recovery retain their existing supervisor requirements.
+
 ## Apply/rollback design gate
 
-Privileged implementation must only ship after network namespace/VM integration tests demonstrate:
+Experimental architecture/security approval for implementations developed and
+verified exclusively in disposable isolated QEMU/KVM guests may be performed
+by the Goal agent through a dedicated review phase, as explicitly authorized
+by the project owner. The phase must be separate from implementation and cover
+ownership and trust boundaries, privileges, failure and recovery, concurrency,
+interoperability, unsupported cases, and real isolated testing appropriate to
+the change. Document evidence, findings, remediation, and a clean
+post-remediation review before marking an experimental ADR Accepted. It is
+technical self-review, not independent review. The project owner is the
+project's architecture and experimental-scope approval authority; record both
+the owner's authorization and the review evidence in the applicable ADR.
+
+This approval path is limited to the explicitly approved experiment and its
+verified disposable test environments. It does not permit mutation on the
+WSL/development host, production deployment, unrestricted operations, or
+bypassing mandatory security/integration tests. Production deployment or
+operation outside the explicitly authorized isolated scope requires separate
+project-owner operational authorization and independent architecture/security review.
+Material changes to the reviewed operation subset, resource ownership,
+privileges, recovery supervisor, or environment invalidate the experimental
+approval. Reassess material architecture changes and complete the new review
+before enabling changed behavior. Test-only recovery is not production-code
+recovery validation.
+
+No production mutation adapter is approved or enabled. ADR-0005 records
+approval only for the bounded isolated experimental implementation.
+
+The transaction `FileStore` opens record and lock files without following
+symlinks, verifies that they are regular files owned by the effective user,
+and creates or tightens their permissions to owner-only. Callers must still
+provide a trusted transaction directory; the experimental CLI additionally
+requires the fixed recovery directories to be root-owned and mode `0700` before
+the supervisor or apply path accesses them. The generic core store is not an
+authorization mechanism and must not be pointed at an attacker-writable
+directory.
+
+Privileged changes require explicit permission for isolated integration testing.
+Never run firewall mutation tests on the development host. Do not merge a
+privileged backend PR without reviewed isolated integration evidence.
+Privileged implementation must only ship after authorized network namespace/VM
+integration tests demonstrate:
 
 1. `validate` and deterministic `plan` with capability detection.
 2. Immutable checkpoint and durable rollback supervisor **outside the applying CLI process**; not merely an in-memory snapshot.
 3. Automatic rollback on expired confirmation deadline, process crash or lost SSH without relying on a foreground shell.
 4. Atomic updates within backend guarantees; no promise of global atomicity across managers.
 5. No unapproved opening of new ingress; reject partial backend support.
-6. Tests for remote SSH, Docker legacy and native nftables, Tailscale changes, IPv6 and concurrent rule modifications.
+6. Tests for remote SSH, Docker legacy and native nftables, IPv6 and concurrent rule modifications, plus the generic packet-verdict contract in [issue #24](specs/issue-24-linux-enforcement.md).
+7. Under [ADR-0006](adr/0006-nftables-only-enforcement-backend.md): coexistence evidence for firewalld (nftables backend), UFW over iptables-nft, hosts with active iptables-legacy rules, and refusal of allows conflicting with foreign drops, before any support claim.
+
+The same contract separately retains real Tailscale change/interoperability
+coverage. External tailnet access is not mandatory for generic Linux acceptance;
+missing specialized evidence blocks Tailscale claims, not the generic contract.
+Historical reports keep their original false gate. The bounded experimental
+deny-authority and exact INPUT selector/composition scope passed fresh
+packet/recovery evidence and a dedicated review, as recorded in ADR-0005. This
+approval is limited to the bounded experimental scope; allow never overrides
+foreign drop, and unsupported/bypassed paths cannot be claimed protected. The
+bounded experimental integrations verify systemd or OpenRC; unknown supervisors
+refuse Apply. This is not universal Linux portability. Production remains
+unauthorized.
+Observed nftables flowtables are rejected before mutation because they may
+bypass INPUT; other kernel/device offload or unobservable paths remain unknown
+unless independently excluded or measured.
 
 The recovery matrix is tracked in [`TEST-MATRIX.md`](TEST-MATRIX.md). Local
 fixture coverage may proceed without privileges, but missing VM or privileged

@@ -7,12 +7,16 @@ use bollard::{
     errors::Error as BollardError,
     models::{ContainerInspectResponse, ContainerSummary},
 };
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Bytes;
+use hyper_util::client::legacy::Client;
+use hyperlocal::{UnixClientExt, UnixConnector, Uri as UnixUri};
 use manyfw_core::docker::{
     self, BindingRecord, ConfiguredHostBindingRecord, ConfiguredPortRecord, ContainerAddressRecord,
-    ContainerList, ContainerRecord, DockerTransport, IdentityLabels, InspectionFailure,
-    TransportError,
+    ContainerList, ContainerRecord, DockerFirewallMode, DockerTransport, IdentityLabels,
+    InspectionFailure, TransportError,
 };
-use std::{io, time::SystemTime};
+use std::{io, path::PathBuf, time::SystemTime};
 use tokio::runtime::{Builder, Runtime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,12 +29,15 @@ enum DockerApiError {
     Other,
 }
 
-/// Injectable boundary around the two read-only Docker Engine operations used
+/// Injectable boundary around the read-only Docker Engine operations used
 /// by discovery. Raw Bollard responses remain inside this adapter; only
 /// allowlisted records are projected into `manyfw-core`.
 trait DockerEngineApi: Send + Sync {
     fn list_containers(&self) -> Result<Vec<ContainerSummary>, DockerApiError>;
     fn inspect_container(&self, id: &str) -> Result<ContainerInspectResponse, DockerApiError>;
+    fn firewall_mode(&self) -> Result<DockerFirewallMode, DockerApiError> {
+        Ok(DockerFirewallMode::Unknown)
+    }
 }
 
 struct DockerEngineTransport<A> {
@@ -83,24 +90,40 @@ impl<A: DockerEngineApi> DockerTransport for DockerEngineTransport<A> {
             inspected_at: Some(inspected_at),
         })
     }
+
+    fn firewall_mode(&self) -> DockerFirewallMode {
+        self.api
+            .firewall_mode()
+            .unwrap_or(DockerFirewallMode::Unknown)
+    }
 }
 
 struct LocalDockerEngine {
     client: Result<(Docker, Runtime), DockerApiError>,
+    socket_path: Option<PathBuf>,
 }
 
 impl LocalDockerEngine {
     fn connect() -> Self {
-        let docker = match std::env::var_os("DOCKER_HOST") {
-            None => Docker::connect_with_unix_defaults(),
+        let (docker, socket_path) = match std::env::var_os("DOCKER_HOST") {
+            None => (
+                Docker::connect_with_unix_defaults(),
+                Some(PathBuf::from("/var/run/docker.sock")),
+            ),
             Some(host) => {
                 let host = host.to_string_lossy();
-                if host.starts_with("unix://") {
-                    Docker::connect_with_unix(&host, 120, API_DEFAULT_VERSION)
+                if let Some(path) = host.strip_prefix("unix://") {
+                    (
+                        Docker::connect_with_unix(&host, 120, API_DEFAULT_VERSION),
+                        Some(PathBuf::from(path)),
+                    )
                 } else {
-                    Err(BollardError::UnsupportedURISchemeError {
-                        uri: "non-local Docker endpoint".into(),
-                    })
+                    (
+                        Err(BollardError::UnsupportedURISchemeError {
+                            uri: "non-local Docker endpoint".into(),
+                        }),
+                        None,
+                    )
                 }
             }
         };
@@ -115,7 +138,38 @@ impl LocalDockerEngine {
                     _ => DockerApiError::Unavailable,
                 })
         });
-        Self { client }
+        Self {
+            client,
+            socket_path,
+        }
+    }
+
+    fn read_firewall_info(&self) -> Result<Vec<u8>, DockerApiError> {
+        let socket_path = self
+            .socket_path
+            .as_ref()
+            .and_then(|path| path.to_str())
+            .ok_or(DockerApiError::Unavailable)?;
+        let (docker, runtime) = self.client.as_ref().map_err(|error| *error)?;
+        let daemon_api_version = runtime
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), docker.version()).await
+            })
+            .map_err(|_| DockerApiError::Timeout)?
+            .map_err(classify_bollard_error)?
+            .api_version
+            .ok_or(DockerApiError::Malformed)?;
+        let endpoint =
+            versioned_info_endpoint(&daemon_api_version).ok_or(DockerApiError::Malformed)?;
+        runtime
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    request_firewall_info(socket_path, &endpoint),
+                )
+                .await
+            })
+            .map_err(|_| DockerApiError::Timeout)?
     }
 }
 
@@ -137,6 +191,66 @@ impl DockerEngineApi for LocalDockerEngine {
         runtime
             .block_on(docker.inspect_container(id, None))
             .map_err(classify_bollard_error)
+    }
+
+    fn firewall_mode(&self) -> Result<DockerFirewallMode, DockerApiError> {
+        let bytes = self.read_firewall_info()?;
+        Ok(parse_firewall_mode(&bytes))
+    }
+}
+
+async fn request_firewall_info(
+    socket_path: &str,
+    endpoint: &str,
+) -> Result<Vec<u8>, DockerApiError> {
+    let client: Client<UnixConnector, Empty<Bytes>> = Client::unix();
+    let uri = UnixUri::new(socket_path, endpoint).into();
+    let response = client
+        .get(uri)
+        .await
+        .map_err(|_| DockerApiError::Unavailable)?;
+    if !response.status().is_success() {
+        return Err(DockerApiError::Unavailable);
+    }
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|_| DockerApiError::Malformed)?
+        .to_bytes();
+    Ok(body.to_vec())
+}
+
+fn versioned_info_endpoint(api_version: &str) -> Option<String> {
+    let mut parts = api_version.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    if parts.next().is_some()
+        || major.is_empty()
+        || minor.is_empty()
+        || !major.bytes().all(|byte| byte.is_ascii_digit())
+        || !minor.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("/v{major}.{minor}/info"))
+}
+
+fn parse_firewall_mode(bytes: &[u8]) -> DockerFirewallMode {
+    let Ok(info) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return DockerFirewallMode::Unknown;
+    };
+    match info
+        .get("FirewallBackend")
+        .and_then(|value| value.get("Driver"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("iptables") => DockerFirewallMode::Iptables,
+        Some("nftables") => DockerFirewallMode::NativeNftables,
+        _ => DockerFirewallMode::Unknown,
     }
 }
 
@@ -378,12 +492,57 @@ fn classify_bollard_error(error: BollardError) -> DockerApiError {
             io::ErrorKind::TimedOut => DockerApiError::Timeout,
             _ => DockerApiError::Other,
         },
+        BollardError::HyperResponseError { err } => {
+            classify_io_source(&err).unwrap_or_else(|| {
+                // Hyper does not expose every connect-time OS error through
+                // `source()`. Preserve actionable Unix socket permission
+                // failures without retaining the raw transport error.
+                if err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("permission denied")
+                {
+                    DockerApiError::PermissionDenied
+                } else {
+                    DockerApiError::Other
+                }
+            })
+        }
+        BollardError::HyperLegacyError { err } => classify_io_source(&err).unwrap_or_else(|| {
+            let message = format!("{err:?}").to_ascii_lowercase();
+            if message.contains("permissiondenied") || message.contains("permission denied") {
+                DockerApiError::PermissionDenied
+            } else if message.contains("connectionrefused") {
+                DockerApiError::Unavailable
+            } else {
+                DockerApiError::Other
+            }
+        }),
         BollardError::RequestTimeoutError => DockerApiError::Timeout,
         BollardError::JsonDataError { .. } | BollardError::JsonSerdeError { .. } => {
             DockerApiError::Malformed
         }
         _ => DockerApiError::Other,
     }
+}
+
+fn classify_io_source(error: &(dyn std::error::Error + 'static)) -> Option<DockerApiError> {
+    let mut source = Some(error);
+    while let Some(error) = source {
+        if let Some(io_error) = error.downcast_ref::<io::Error>() {
+            return Some(match io_error.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+                    DockerApiError::Unavailable
+                }
+                io::ErrorKind::PermissionDenied => DockerApiError::PermissionDenied,
+                io::ErrorKind::Interrupted => DockerApiError::Interrupted,
+                io::ErrorKind::TimedOut => DockerApiError::Timeout,
+                _ => DockerApiError::Other,
+            });
+        }
+        source = error.source();
+    }
+    None
 }
 
 fn to_transport_error(error: DockerApiError) -> TransportError {
@@ -420,525 +579,4 @@ fn now_millis() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use manyfw_core::docker::{
-        CollectionOutcome, DockerDiscovery, IdentitySource, NetworkMode, ObservedPublishedEndpoint,
-    };
-    use serde_json::json;
-    use std::collections::HashMap;
-
-    struct SystemClock;
-
-    impl manyfw_core::docker::Clock for SystemClock {
-        fn now(&self) -> u64 {
-            now_millis()
-        }
-    }
-
-    #[derive(Default)]
-    struct FakeApi {
-        summaries: Vec<ContainerSummary>,
-        inspections: HashMap<String, Result<ContainerInspectResponse, DockerApiError>>,
-        list_error: Option<DockerApiError>,
-    }
-
-    impl DockerEngineApi for FakeApi {
-        fn list_containers(&self) -> Result<Vec<ContainerSummary>, DockerApiError> {
-            self.list_error
-                .map_or_else(|| Ok(self.summaries.clone()), Err)
-        }
-
-        fn inspect_container(&self, id: &str) -> Result<ContainerInspectResponse, DockerApiError> {
-            self.inspections
-                .get(id)
-                .cloned()
-                .unwrap_or(Err(DockerApiError::Unavailable))
-        }
-    }
-
-    fn summary(id: &str) -> ContainerSummary {
-        serde_json::from_value(json!({
-            "Id": id,
-            "Labels": {
-                "com.manyfw.service-id": "inventory/postgres",
-                "com.docker.compose.project": "inventory",
-                "com.docker.compose.service": "postgres",
-                "com.example.secret": "not-allowlisted"
-            },
-            "State": "running",
-            "HostConfig": {"NetworkMode": "bridge"}
-        }))
-        .unwrap()
-    }
-
-    fn inspection(id: &str) -> ContainerInspectResponse {
-        serde_json::from_value(json!({
-            "Id": id,
-            "State": {"Status": "running"},
-            "HostConfig": {
-                "NetworkMode": "bridge",
-                "PortBindings": {
-                    "5432/tcp": [{"HostIp": "127.0.0.1", "HostPort": "5432"}]
-                }
-            },
-            "Config": {
-                "Labels": {
-                    "com.manyfw.service-id": "inventory/postgres",
-                    "com.docker.compose.project": "inventory",
-                    "com.docker.compose.service": "postgres",
-                    "com.example.secret": "not-allowlisted"
-                },
-                "ExposedPorts": {"5432/tcp": {}}
-            },
-            "NetworkSettings": {
-                "Networks": {
-                    "bridge": {"IPAddress": "172.17.0.2", "GlobalIPv6Address": ""}
-                },
-                "Ports": {
-                    "5432/tcp": [
-                        {"HostIp": "0.0.0.0", "HostPort": "15432"},
-                        {"HostIp": "::", "HostPort": "15432"}
-                    ]
-                }
-            }
-        }))
-        .unwrap()
-    }
-
-    fn protocol_inspection(id: &str, network_mode: &str) -> ContainerInspectResponse {
-        serde_json::from_value(json!({
-            "Id": id,
-            "State": {"Status": "running"},
-            "HostConfig": {
-                "NetworkMode": network_mode,
-                "PortBindings": {
-                    "5432/tcp": [{"HostIp": "127.0.0.1", "HostPort": "25432"}],
-                    "5434/tcp": [{"HostIp": "0.0.0.0", "HostPort": "25434"}]
-                }
-            },
-            "Config": {
-                "Labels": {"com.manyfw.service-id": "inventory/postgres"},
-                "ExposedPorts": {
-                    "5432/tcp": {},
-                    "5432/udp": {},
-                    "5433/udp": {}
-                }
-            },
-            "NetworkSettings": {
-                "Networks": {
-                    "custom-overlay": {
-                        "IPAddress": "172.20.0.3",
-                        "GlobalIPv6Address": "2001:db8::3"
-                    }
-                },
-                "Ports": {
-                    "5432/tcp": [
-                        {"HostIp": "127.0.0.1", "HostPort": "15432"}
-                    ],
-                    "5432/udp": [
-                        {"HostIp": "::", "HostPort": "15433"}
-                    ],
-                    "5433/udp": null
-                }
-            }
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn discovery_projects_allowlisted_engine_data_and_preserves_dual_stack_bindings() {
-        let api = FakeApi {
-            summaries: vec![summary("container-1")],
-            inspections: HashMap::from([("container-1".into(), Ok(inspection("container-1")))]),
-            ..Default::default()
-        };
-        let result = DockerDiscovery::new(DockerEngineTransport::new(api), SystemClock).collect();
-
-        assert_eq!(result.outcome, CollectionOutcome::Complete);
-        let container = &result.containers[0];
-        assert_eq!(
-            container.logical_identity.as_ref().unwrap().value,
-            "docker:inventory/postgres"
-        );
-        assert_eq!(
-            container.logical_identity.as_ref().unwrap().source,
-            IdentitySource::ManyfwLabel
-        );
-        assert_eq!(container.network_mode, NetworkMode::Bridge);
-        assert_eq!(container.configured_publications.len(), 1);
-        assert_eq!(container.configured_publications[0].host_bindings.len(), 1);
-        assert_eq!(
-            container.configured_publications[0].host_bindings[0].port,
-            docker::ConfiguredHostPort::Port(5432)
-        );
-        assert_eq!(
-            container.configured_publications[0].host_bindings[0].address,
-            docker::ConfiguredHostAddress::Address("127.0.0.1".parse().unwrap())
-        );
-        assert_eq!(container.observed_endpoints.len(), 2);
-        assert!(container.observed_endpoints.iter().any(|endpoint| matches!(
-            endpoint,
-            ObservedPublishedEndpoint {
-                family: manyfw_core::docker::IpFamily::Ipv4,
-                ..
-            }
-        )));
-        assert!(container.observed_endpoints.iter().any(|endpoint| matches!(
-            endpoint,
-            ObservedPublishedEndpoint {
-                family: manyfw_core::docker::IpFamily::Ipv6,
-                ..
-            }
-        )));
-        let serialized = serde_json::to_string(&result).unwrap();
-        assert!(!serialized.contains("not-allowlisted"));
-    }
-
-    #[test]
-    fn configured_ports_and_observed_tcp_udp_endpoints_remain_distinct() {
-        let api = FakeApi {
-            summaries: vec![summary("container-1")],
-            inspections: HashMap::from([(
-                "container-1".into(),
-                Ok(protocol_inspection("container-1", "custom-overlay")),
-            )]),
-            ..Default::default()
-        };
-        let result = DockerDiscovery::new(DockerEngineTransport::new(api), SystemClock).collect();
-        let container = &result.containers[0];
-
-        assert_eq!(container.configured_publications.len(), 4);
-        assert_eq!(container.observed_endpoints.len(), 2);
-        assert_eq!(
-            container.network_mode,
-            NetworkMode::Custom("custom-overlay".into())
-        );
-        assert!(
-            container
-                .configured_publications
-                .iter()
-                .any(|configured| configured.container_port == 5433)
-        );
-        let configured_tcp = container
-            .configured_publications
-            .iter()
-            .find(|configured| {
-                configured.container_port == 5432
-                    && configured.protocol == docker::TransportProtocol::Tcp
-            })
-            .unwrap();
-        assert_eq!(configured_tcp.host_bindings.len(), 1);
-        assert_eq!(
-            configured_tcp.host_bindings[0].port,
-            docker::ConfiguredHostPort::Port(25432)
-        );
-        let configured_only = container
-            .configured_publications
-            .iter()
-            .find(|configured| configured.container_port == 5434)
-            .unwrap();
-        assert_eq!(
-            configured_only.host_bindings[0].port,
-            docker::ConfiguredHostPort::Port(25434)
-        );
-        assert!(
-            !container
-                .observed_endpoints
-                .iter()
-                .any(|endpoint| endpoint.container_port == 5433)
-        );
-        assert!(
-            !container
-                .observed_endpoints
-                .iter()
-                .any(|endpoint| endpoint.container_port == 5434)
-        );
-
-        let tcp = container
-            .observed_endpoints
-            .iter()
-            .find(|endpoint| endpoint.protocol == docker::TransportProtocol::Tcp)
-            .unwrap();
-        assert_eq!(tcp.family, docker::IpFamily::Ipv4);
-        assert_eq!(tcp.host.address, Some("127.0.0.1".parse().unwrap()));
-        assert_eq!(tcp.host.port, 15432);
-        assert_eq!(
-            tcp.mechanism,
-            docker::PublicationMechanism::Unknown("unknown".into())
-        );
-        assert_eq!(tcp.provenance, docker::FieldProvenance::PortBinding);
-
-        let udp = container
-            .observed_endpoints
-            .iter()
-            .find(|endpoint| endpoint.protocol == docker::TransportProtocol::Udp)
-            .unwrap();
-        assert_eq!(udp.family, docker::IpFamily::Ipv6);
-        assert_eq!(udp.host.address, None);
-        assert_eq!(udp.host.port, 15433);
-        assert_eq!(
-            udp.mechanism,
-            docker::PublicationMechanism::Unknown("unknown".into())
-        );
-        assert_eq!(udp.provenance, docker::FieldProvenance::PortBinding);
-        assert_eq!(tcp.container_port, 5432);
-        assert_eq!(tcp.host.port, 15432);
-        assert_eq!(tcp.container_addresses.len(), 2);
-        assert!(tcp.container_addresses.iter().any(|address| {
-            address.network == "custom-overlay"
-                && address.address == "172.20.0.3".parse::<std::net::IpAddr>().unwrap()
-        }));
-        assert!(tcp.container_addresses.iter().any(|address| {
-            address.network == "custom-overlay"
-                && address.address == "2001:db8::3".parse::<std::net::IpAddr>().unwrap()
-        }));
-        assert_eq!(udp.container_port, 5432);
-    }
-
-    #[test]
-    fn malformed_observed_host_address_or_port_marks_collection_partial() {
-        for (host_ip, host_port) in [("0.0.0.0", "not-a-port"), ("not-an-address", "15432")] {
-            let inspection: ContainerInspectResponse = serde_json::from_value(json!({
-                "Id": "container-1",
-                "State": {"Status": "running"},
-                "HostConfig": {"NetworkMode": "bridge"},
-                "Config": {
-                    "Labels": {"com.manyfw.service-id": "inventory/postgres"},
-                    "ExposedPorts": {"5432/tcp": {}}
-                },
-                "NetworkSettings": {
-                    "Networks": {"bridge": {"IPAddress": "172.17.0.2"}},
-                    "Ports": {
-                        "5432/tcp": [{"HostIp": host_ip, "HostPort": host_port}]
-                    }
-                }
-            }))
-            .unwrap();
-            let api = FakeApi {
-                summaries: vec![summary("container-1")],
-                inspections: HashMap::from([("container-1".into(), Ok(inspection))]),
-                ..Default::default()
-            };
-
-            let result =
-                DockerDiscovery::new(DockerEngineTransport::new(api), SystemClock).collect();
-            assert_eq!(result.outcome, CollectionOutcome::Malformed);
-            assert_eq!(result.completeness, docker::Completeness::Partial);
-            assert!(
-                result
-                    .limitations
-                    .contains(&docker::Limitation::MalformedContainer)
-            );
-            assert!(result
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == docker::DiagnosticCode::MalformedContainer));
-            assert!(result.containers[0].observed_endpoints.is_empty());
-        }
-    }
-
-    #[test]
-    fn malformed_configured_host_binding_is_unknown_and_reported_partial() {
-        let inspection: ContainerInspectResponse = serde_json::from_value(json!({
-            "Id": "container-1",
-            "State": {"Status": "running"},
-            "HostConfig": {
-                "NetworkMode": "bridge",
-                "PortBindings": {
-                    "5432/tcp": [
-                        {"HostIp": "", "HostPort": ""},
-                        {"HostIp": "not-an-address", "HostPort": "not-a-port"}
-                    ]
-                }
-            },
-            "Config": {
-                "Labels": {"com.manyfw.service-id": "inventory/postgres"},
-                "ExposedPorts": {"5432/tcp": {}}
-            },
-            "NetworkSettings": {
-                "Networks": {"bridge": {"IPAddress": "not-an-address"}},
-                "Ports": {
-                    "5432/tcp": [{"HostIp": "0.0.0.0", "HostPort": "15432"}]
-                }
-            }
-        }))
-        .unwrap();
-        let api = FakeApi {
-            summaries: vec![summary("container-1")],
-            inspections: HashMap::from([("container-1".into(), Ok(inspection))]),
-            ..Default::default()
-        };
-
-        let result = DockerDiscovery::new(DockerEngineTransport::new(api), SystemClock).collect();
-        let configured = &result.containers[0].configured_publications[0].host_bindings;
-
-        assert_eq!(result.outcome, CollectionOutcome::Malformed);
-        assert!(
-            result
-                .limitations
-                .contains(&docker::Limitation::MalformedContainer)
-        );
-        assert!(
-            result.diagnostics.iter().any(|diagnostic| {
-                diagnostic.code == docker::DiagnosticCode::MalformedContainer
-            })
-        );
-        assert!(configured.iter().any(|binding| {
-            binding.address == docker::ConfiguredHostAddress::Unspecified
-                && binding.port == docker::ConfiguredHostPort::Dynamic
-        }));
-        assert!(configured.iter().any(|binding| {
-            binding.address == docker::ConfiguredHostAddress::Unknown
-                && binding.port == docker::ConfiguredHostPort::Unknown
-        }));
-        assert_eq!(result.containers[0].observed_endpoints.len(), 1);
-        assert!(
-            result.containers[0].observed_endpoints[0]
-                .container_addresses
-                .is_empty()
-        );
-        assert!(
-            result
-                .diagnostics
-                .iter()
-                .any(|diagnostic| { diagnostic.message.contains("container network endpoint") })
-        );
-    }
-
-    #[test]
-    fn host_network_configuration_does_not_invent_published_endpoints() {
-        let inspection: ContainerInspectResponse = serde_json::from_value(json!({
-            "Id": "container-1",
-            "State": {"Status": "running"},
-            "HostConfig": {"NetworkMode": "host"},
-            "Config": {
-                "Labels": {"com.manyfw.service-id": "inventory/postgres"},
-                "ExposedPorts": {"5432/tcp": {}}
-            },
-            "NetworkSettings": {"Ports": {}}
-        }))
-        .unwrap();
-        let api = FakeApi {
-            summaries: vec![summary("container-1")],
-            inspections: HashMap::from([("container-1".into(), Ok(inspection))]),
-            ..Default::default()
-        };
-        let result = DockerDiscovery::new(DockerEngineTransport::new(api), SystemClock).collect();
-        let container = &result.containers[0];
-
-        assert_eq!(container.network_mode, NetworkMode::Host);
-        assert_eq!(container.configured_publications.len(), 1);
-        assert!(container.observed_endpoints.is_empty());
-        assert!(
-            result
-                .limitations
-                .contains(&docker::Limitation::HostNetworkRequiresHostDiscovery)
-        );
-    }
-
-    #[test]
-    fn docker_permission_failure_is_explicit_and_partial_inspection_keeps_valid_records() {
-        let unavailable = DockerDiscovery::new(
-            DockerEngineTransport::new(FakeApi {
-                list_error: Some(DockerApiError::PermissionDenied),
-                ..Default::default()
-            }),
-            SystemClock,
-        )
-        .collect();
-        assert_eq!(unavailable.outcome, CollectionOutcome::PermissionDenied);
-
-        let partial = DockerDiscovery::new(
-            DockerEngineTransport::new(FakeApi {
-                summaries: vec![summary("container-1"), summary("container-2")],
-                inspections: HashMap::from([
-                    ("container-1".into(), Ok(inspection("container-1"))),
-                    ("container-2".into(), Err(DockerApiError::PermissionDenied)),
-                ]),
-                ..Default::default()
-            }),
-            SystemClock,
-        )
-        .collect();
-        assert_eq!(partial.outcome, CollectionOutcome::Partial);
-        assert_eq!(partial.containers.len(), 1);
-        assert_eq!(partial.diagnostics.len(), 1);
-        assert!(partial.diagnostics[0].message.contains("permission denied"));
-    }
-
-    #[test]
-    fn unavailable_socket_and_malformed_api_response_have_distinct_statuses() {
-        for (error, expected) in [
-            (DockerApiError::Unavailable, CollectionOutcome::Unavailable),
-            (DockerApiError::Malformed, CollectionOutcome::Malformed),
-        ] {
-            let result = DockerDiscovery::new(
-                DockerEngineTransport::new(FakeApi {
-                    list_error: Some(error),
-                    ..Default::default()
-                }),
-                SystemClock,
-            )
-            .collect();
-            assert_eq!(result.outcome, expected);
-            assert!(!result.diagnostics.is_empty());
-        }
-
-        let malformed_inspection = DockerDiscovery::new(
-            DockerEngineTransport::new(FakeApi {
-                summaries: vec![summary("container-1")],
-                inspections: HashMap::from([(
-                    "container-1".into(),
-                    Err(DockerApiError::Malformed),
-                )]),
-                ..Default::default()
-            }),
-            SystemClock,
-        )
-        .collect();
-        assert_eq!(malformed_inspection.outcome, CollectionOutcome::Malformed);
-
-        let incomplete_payload: ContainerInspectResponse =
-            serde_json::from_value(json!({"Id": "container-1", "Config": {}})).unwrap();
-        let malformed_payload = DockerDiscovery::new(
-            DockerEngineTransport::new(FakeApi {
-                summaries: vec![summary("container-1")],
-                inspections: HashMap::from([("container-1".into(), Ok(incomplete_payload))]),
-                ..Default::default()
-            }),
-            SystemClock,
-        )
-        .collect();
-        assert_eq!(malformed_payload.outcome, CollectionOutcome::Malformed);
-    }
-
-    #[test]
-    fn bollard_errors_are_reduced_to_safe_categories() {
-        assert_eq!(
-            classify_bollard_error(BollardError::DockerResponseServerError {
-                status_code: 403,
-                message: "secret-bearing daemon response".into(),
-            }),
-            DockerApiError::PermissionDenied
-        );
-        assert_eq!(
-            classify_bollard_error(BollardError::IOError {
-                err: io::Error::new(io::ErrorKind::PermissionDenied, "sensitive path"),
-            }),
-            DockerApiError::PermissionDenied
-        );
-        assert_eq!(
-            classify_bollard_error(BollardError::SocketNotFoundError(
-                "/var/run/docker.sock".into()
-            )),
-            DockerApiError::Unavailable
-        );
-        assert_eq!(
-            classify_bollard_error(BollardError::UnsupportedURISchemeError {
-                uri: "secret remote endpoint".into(),
-            }),
-            DockerApiError::Unavailable
-        );
-    }
-}
+mod tests;

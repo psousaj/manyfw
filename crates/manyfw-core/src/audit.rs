@@ -15,6 +15,17 @@ pub enum Assessment {
     Unknown,
 }
 
+impl std::fmt::Display for Assessment {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::ObservedExposure => "observed exposure",
+            Self::PotentialExposure => "potential exposure",
+            Self::NoObservedExposure => "no observed exposure",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditSeverity {
@@ -23,6 +34,18 @@ pub enum AuditSeverity {
     Medium,
     High,
     Critical,
+}
+
+impl std::fmt::Display for AuditSeverity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Informational => "informational",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,16 +139,16 @@ impl AuditReport {
         );
         for finding in &self.findings {
             out.push_str(&format!(
-                "{} [{}] {} — {:?} ({:?})\n",
+                "{} [{}] {} — {} ({})\n",
                 finding.id, finding.category, finding.subject, finding.assessment, finding.severity
             ));
             out.push_str(&format!("  policy: {}\n", finding.policy.declared));
-            if !finding.limitations.is_empty() {
-                out.push_str(&format!(
-                    "  limitations: {}\n",
-                    finding.limitations.join(", ")
-                ));
-            }
+            out.push_str(&format!("  assessment: {}\n", finding.assessment));
+            out.push_str(&format!("  severity: {}\n", finding.severity));
+            out.push_str(&format!(
+                "  limitations: {}\n",
+                finding.limitations.join(", ")
+            ));
             out.push_str(&format!(
                 "  severity factors: exposure={}, coverage={}, policy={}\n",
                 finding.severity_factors.exposure,
@@ -133,6 +156,21 @@ impl AuditReport {
                 finding.severity_factors.policy
             ));
             out.push_str(&format!("  evidence: {}\n", finding.evidence.join(", ")));
+            for evidence in self
+                .evidence
+                .iter()
+                .filter(|evidence| finding.evidence.contains(&evidence.id))
+            {
+                out.push_str(&format!(
+                    "  evidence detail: {} source={} resource={} interval={}..{} limitations={}\n",
+                    evidence.id,
+                    evidence.source,
+                    evidence.resource,
+                    evidence.interval.started_at,
+                    evidence.interval.finished_at,
+                    evidence.limitations.join(", ")
+                ));
+            }
             out.push_str(&format!(
                 "  coverage: {}\n",
                 finding
@@ -279,6 +317,7 @@ pub fn evaluate(
                 policy,
                 &identity,
                 endpoint.protocol,
+                endpoint.family,
                 endpoint.container_port,
             );
             let subject = resource.clone();
@@ -517,6 +556,7 @@ pub(crate) fn matching_rules(
     policy: &NormalizedPolicy,
     identity: &str,
     protocol: crate::docker::TransportProtocol,
+    family: crate::docker::IpFamily,
     port: u16,
 ) -> (Vec<String>, String) {
     let wanted = match protocol {
@@ -537,7 +577,13 @@ pub(crate) fn matching_rules(
             &rule.source,
             Selector::Host(_) | Selector::Cidr(_) | Selector::Zone(_)
         );
+        let source_family_matches = match (&rule.source, family) {
+            (Selector::Cidr(network), crate::docker::IpFamily::Ipv4) => network.addr().is_ipv4(),
+            (Selector::Cidr(network), crate::docker::IpFamily::Ipv6) => network.addr().is_ipv6(),
+            _ => true,
+        };
         if source_is_observable_for_publication
+            && source_family_matches
             && destination_matches
             && rule.protocol == wanted
             && port_matches
@@ -919,523 +965,4 @@ fn validate_report(report: &AuditReport) -> Result<(), AuditError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Action, docker, host};
-    use std::net::{IpAddr, Ipv4Addr};
-
-    fn docker(outcome: docker::CollectionOutcome) -> docker::DockerDiscoveryResult {
-        docker::DockerDiscoveryResult {
-            collected_at: docker::CollectionInterval {
-                started_at: 10,
-                finished_at: 20,
-            },
-            outcome,
-            completeness: if outcome == docker::CollectionOutcome::Complete {
-                docker::Completeness::Complete
-            } else {
-                docker::Completeness::Unavailable
-            },
-            containers: Vec::new(),
-            diagnostics: Vec::new(),
-            provenance: docker::Provenance {
-                source: "fixture".into(),
-                operation: "test".into(),
-            },
-            limitations: Vec::new(),
-        }
-    }
-
-    fn dimension<T>(records: Vec<T>) -> host::DimensionObservation<T> {
-        host::DimensionObservation {
-            records,
-            alternative_records: Vec::new(),
-            completeness: host::Completeness::Complete,
-            outcome: host::CollectionOutcome::Complete,
-            interval: host::CollectionInterval {
-                started_at: 10,
-                finished_at: 20,
-            },
-            provenance: vec![host::Provenance {
-                source: "fixture".into(),
-                operation: "test".into(),
-            }],
-            alternative_provenance: Vec::new(),
-            limitations: Vec::new(),
-        }
-    }
-
-    fn host(listeners: Vec<host::SocketListener>) -> host::HostNetworkObservation {
-        host::HostNetworkObservation {
-            namespace: host::NamespaceScope {
-                kind: host::NamespaceKind::CurrentNetworkNamespace,
-                description: "fixture".into(),
-            },
-            collected_at: host::CollectionInterval {
-                started_at: 10,
-                finished_at: 20,
-            },
-            interfaces: dimension(Vec::<host::NetworkInterface>::new()),
-            addresses: dimension(Vec::<host::InterfaceAddress>::new()),
-            listeners: dimension(listeners),
-            routes: dimension(Vec::<host::NetworkRoute>::new()),
-            tailscale: dimension(Vec::<host::TailscaleObservation>::new()),
-            diagnostics: Vec::new(),
-        }
-    }
-
-    fn policy() -> NormalizedPolicy {
-        NormalizedPolicy {
-            version: 1,
-            default_action: Action::Deny,
-            zones: Default::default(),
-            rules: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn complete_empty_snapshot_is_a_valid_report_and_never_safe() {
-        let report = evaluate(
-            &policy(),
-            &snapshot::ObservationSnapshot::compose(
-                docker(docker::CollectionOutcome::Complete),
-                host(Vec::new()),
-            ),
-        )
-        .expect("report");
-        assert_eq!(report.version, AUDIT_REPORT_VERSION);
-        assert!(report.findings.is_empty());
-        assert!(!report.json().unwrap().contains("Safe"));
-        assert_eq!(report.json().unwrap(), report.json().unwrap());
-    }
-
-    #[test]
-    fn unavailable_source_emits_unknown_incomplete_finding() {
-        let report = evaluate(
-            &policy(),
-            &snapshot::ObservationSnapshot::compose(
-                docker(docker::CollectionOutcome::Unavailable),
-                host(Vec::new()),
-            ),
-        )
-        .expect("partial reports remain valid");
-        let finding = report
-            .findings
-            .iter()
-            .find(|finding| finding.category == "IncompleteObservation")
-            .expect("incomplete finding");
-        assert_eq!(finding.assessment, Assessment::Unknown);
-        assert_eq!(finding.severity, AuditSeverity::Medium);
-    }
-
-    #[test]
-    fn incomplete_non_listener_host_sources_emit_findings_without_endpoints() {
-        let mut host_observation = host(Vec::new());
-        host_observation.addresses.completeness = host::Completeness::Unavailable;
-        host_observation.addresses.outcome = host::CollectionOutcome::Unavailable;
-        host_observation.addresses.limitations = vec![host::Limitation::ProcfsUnavailable];
-        let report = evaluate(
-            &policy(),
-            &snapshot::ObservationSnapshot::compose(
-                docker(docker::CollectionOutcome::Complete),
-                host_observation,
-            ),
-        )
-        .unwrap();
-        let finding = report
-            .findings
-            .iter()
-            .find(|finding| {
-                finding.category == "IncompleteObservation" && finding.subject == "host_addresses"
-            })
-            .unwrap();
-
-        assert_eq!(finding.assessment, Assessment::Unknown);
-        assert_eq!(finding.coverage[0].status, "unavailable");
-        assert!(
-            finding
-                .limitations
-                .contains(&"ProcfsUnavailable".to_owned())
-        );
-    }
-
-    #[test]
-    fn standalone_host_listener_is_not_reported_as_observed_exposure() {
-        let listener = host::SocketListener {
-            protocol: host::TransportProtocol::Tcp,
-            family: host::IpFamily::Ipv4,
-            address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            wildcard: true,
-            port: 8080,
-            interface_index: None,
-            interface_name: None,
-            owner: host::SocketOwner::Unknown,
-        };
-        let report = evaluate(
-            &policy(),
-            &snapshot::ObservationSnapshot::compose(
-                docker(docker::CollectionOutcome::Complete),
-                host(vec![listener]),
-            ),
-        )
-        .unwrap();
-        let finding = report
-            .findings
-            .iter()
-            .find(|finding| finding.category == "HostListener")
-            .unwrap();
-
-        assert_eq!(finding.assessment, Assessment::Unknown);
-        assert!(
-            finding
-                .severity_factors
-                .justification
-                .contains("not proof of external reachability")
-        );
-    }
-
-    #[test]
-    fn docker_policy_uses_container_port_and_target_addresses_remain_distinct() {
-        let endpoint = docker::ObservedPublishedEndpoint {
-            instance_id: "instance-1".into(),
-            host: docker::HostBinding {
-                address: Some("192.0.2.10".parse().unwrap()),
-                port: 8080,
-            },
-            container_port: 80,
-            container_addresses: vec![docker::ContainerAddress {
-                network: "bridge".into(),
-                address: "172.20.0.3".parse().unwrap(),
-                provenance: docker::FieldProvenance::DockerInspection,
-            }],
-            protocol: docker::TransportProtocol::Tcp,
-            family: docker::IpFamily::Ipv4,
-            network_mode: docker::NetworkMode::Bridge,
-            mechanism: docker::PublicationMechanism::Nat,
-            provenance: docker::FieldProvenance::PortBinding,
-        };
-        let mut second_target = endpoint.clone();
-        second_target.container_addresses = vec![docker::ContainerAddress {
-            network: "custom".into(),
-            address: "10.20.0.4".parse().unwrap(),
-            provenance: docker::FieldProvenance::DockerInspection,
-        }];
-        let mut provenance_variant = endpoint.clone();
-        provenance_variant.provenance = docker::FieldProvenance::DockerInspection;
-        let mut docker_observation = docker(docker::CollectionOutcome::Complete);
-        docker_observation
-            .containers
-            .push(docker::ContainerObservation {
-                logical_identity: Some(docker::LogicalIdentity {
-                    value: "docker:demo/api".into(),
-                    source: docker::IdentitySource::ComposeLabels,
-                }),
-                instance: docker::ContainerInstance {
-                    id: "instance-1".into(),
-                    replica_key: "api".into(),
-                },
-                lifecycle: docker::LifecycleState::Running,
-                operational_status: docker::OperationalStatus::Running,
-                network_mode: docker::NetworkMode::Bridge,
-                configured_publications: Vec::new(),
-                observed_endpoints: vec![endpoint, second_target, provenance_variant],
-            });
-        let listener = host::SocketListener {
-            protocol: host::TransportProtocol::Tcp,
-            family: host::IpFamily::Ipv4,
-            address: "192.0.2.10".parse().unwrap(),
-            wildcard: false,
-            port: 8080,
-            interface_index: Some(2),
-            interface_name: Some("eth0".into()),
-            owner: host::SocketOwner::Unknown,
-        };
-        let mut host_observation = host(vec![listener]);
-        host_observation
-            .addresses
-            .records
-            .push(host::InterfaceAddress {
-                interface_index: Some(2),
-                interface_name: Some("eth0".into()),
-                address: "192.0.2.10".parse().unwrap(),
-                prefix_length: Some(24),
-                scope: host::AddressScope::Global,
-            });
-        host_observation.routes.records.push(host::NetworkRoute {
-            family: host::IpFamily::Ipv4,
-            destination: "192.0.2.0".parse().unwrap(),
-            prefix_length: 24,
-            gateway: None,
-            interface_index: Some(2),
-            interface_name: Some("eth0".into()),
-            table: Some(254),
-            metric: Some(10),
-            route_type: host::RouteType::Unicast,
-        });
-        let snapshot = snapshot::ObservationSnapshot::compose(docker_observation, host_observation);
-        let policy = crate::parse_and_normalize(
-            r#"
-version = 1
-default_action = "deny"
-[[rules]]
-id = "service-port-80"
-source = "cidr:192.0.2.0/24"
-destination = "docker:demo/api"
-ports = [80]
-protocol = "tcp"
-action = "allow"
-priority = 10
-"#,
-        )
-        .unwrap()
-        .policy;
-        let report = evaluate(&policy, &snapshot).unwrap();
-        let published = report
-            .findings
-            .iter()
-            .filter(|finding| finding.category == "PublishedPort")
-            .collect::<Vec<_>>();
-
-        assert_eq!(published.len(), 3);
-        assert!(published.iter().all(|finding| {
-            finding.policy.matching_rule_ids == vec!["service-port-80".to_owned()]
-                && finding.policy.declared == "allow"
-                && finding.assessment == Assessment::PotentialExposure
-        }));
-        let explanation = crate::explain::explain(&policy, &snapshot, "demo/api").unwrap();
-        assert_eq!(explanation.paths.len(), 3);
-        assert!(explanation.paths.iter().all(|path| {
-            path.host_port == 8080
-                && path.container_port == 80
-                && path.policy.matching_rule_count == 1
-                && path.policy.declared_action == "allow"
-                && path.conclusion == crate::explain::PathConclusion::PotentialPath
-        }));
-        assert!(explanation.human().contains("gateway=None"));
-        assert!(explanation.human().contains("type=Unicast"));
-
-        let mut uncertain_host = snapshot.host();
-        uncertain_host.listeners.completeness = host::Completeness::Partial;
-        uncertain_host.listeners.outcome = host::CollectionOutcome::Partial;
-        uncertain_host.listeners.limitations = vec![host::Limitation::PermissionDenied];
-        let uncertain_snapshot =
-            snapshot::ObservationSnapshot::compose(snapshot.docker(), uncertain_host);
-        let uncertain_report = evaluate(&policy, &uncertain_snapshot).unwrap();
-        assert!(
-            uncertain_report
-                .findings
-                .iter()
-                .filter(|finding| finding.category == "PublishedPort")
-                .all(|finding| finding.assessment == Assessment::Unknown)
-        );
-        let mut uncertain_route_host = snapshot.host();
-        uncertain_route_host.routes.completeness = host::Completeness::Partial;
-        uncertain_route_host.routes.outcome = host::CollectionOutcome::Partial;
-        uncertain_route_host.routes.limitations = vec![host::Limitation::PolicyRoutingIncomplete];
-        let uncertain_route_snapshot =
-            snapshot::ObservationSnapshot::compose(snapshot.docker(), uncertain_route_host);
-        let edge_statuses = uncertain_route_snapshot
-            .correlations()
-            .edges
-            .iter()
-            .map(|edge| edge.status)
-            .collect::<Vec<_>>();
-        assert!(edge_statuses.contains(&snapshot::CorrelationEdgeStatus::Confirmed));
-        assert!(edge_statuses.contains(&snapshot::CorrelationEdgeStatus::Potential));
-        assert!(edge_statuses.contains(&snapshot::CorrelationEdgeStatus::Unknown));
-        let uncertain_route_report = evaluate(&policy, &uncertain_route_snapshot).unwrap();
-        assert!(
-            uncertain_route_report
-                .findings
-                .iter()
-                .filter(|finding| finding.category == "PublishedPort")
-                .all(|finding| finding.assessment == Assessment::Unknown)
-        );
-        assert_eq!(
-            published
-                .iter()
-                .map(|finding| finding.id.as_str())
-                .collect::<BTreeSet<_>>()
-                .len(),
-            3
-        );
-        let mut duplicate_finding_report = report.clone();
-        duplicate_finding_report.findings.push(published[0].clone());
-        assert!(matches!(
-            validate_report(&duplicate_finding_report),
-            Err(AuditError::InvalidReport(_))
-        ));
-        let json = report.json().unwrap();
-        assert!(json.contains("bridge:172.20.0.3"));
-        assert!(json.contains("custom:10.20.0.4"));
-
-        let mut host_port_policy = policy.clone();
-        host_port_policy.rules[0].ports = crate::PortScope::Specific(vec![crate::PortRange {
-            start: 8080,
-            end: 8080,
-        }]);
-        let host_port_report = evaluate(&host_port_policy, &snapshot).unwrap();
-        assert!(
-            host_port_report
-                .findings
-                .iter()
-                .filter(|finding| { finding.category == "PublishedPort" })
-                .all(|finding| finding.policy.matching_rule_ids.is_empty())
-        );
-
-        let mut reversed_docker = snapshot.docker();
-        reversed_docker.containers[0].observed_endpoints.reverse();
-        let reversed_snapshot =
-            snapshot::ObservationSnapshot::compose(reversed_docker, snapshot.host());
-        assert_eq!(
-            json,
-            evaluate(&policy, &reversed_snapshot)
-                .unwrap()
-                .json()
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn host_listener_findings_are_stable_across_input_order() {
-        let listener = |address: &str, port| host::SocketListener {
-            protocol: host::TransportProtocol::Tcp,
-            family: host::IpFamily::Ipv4,
-            address: address.parse().unwrap(),
-            wildcard: false,
-            port,
-            interface_index: Some(2),
-            interface_name: Some("eth0".into()),
-            owner: host::SocketOwner::Unknown,
-        };
-        let first = listener("192.0.2.10", 8080);
-        let second = listener("192.0.2.11", 8081);
-        let mut wildcard_variant = first.clone();
-        wildcard_variant.wildcard = true;
-        let mut reindexed = first.clone();
-        reindexed.interface_index = Some(99);
-
-        let snapshot = snapshot::ObservationSnapshot::compose(
-            docker(docker::CollectionOutcome::Complete),
-            host(vec![
-                first.clone(),
-                second,
-                first,
-                wildcard_variant,
-                reindexed,
-            ]),
-        );
-        let report = evaluate(&policy(), &snapshot).unwrap();
-        let listener_findings = report
-            .findings
-            .iter()
-            .filter(|finding| finding.category == "HostListener")
-            .collect::<Vec<_>>();
-        assert_eq!(listener_findings.len(), 3);
-        assert_eq!(
-            listener_findings
-                .iter()
-                .map(|finding| finding.id.as_str())
-                .collect::<BTreeSet<_>>()
-                .len(),
-            3
-        );
-
-        let mut reordered_host = snapshot.host();
-        reordered_host.listeners.records.reverse();
-        let reordered_snapshot =
-            snapshot::ObservationSnapshot::compose(snapshot.docker(), reordered_host);
-        assert_eq!(
-            report.json().unwrap(),
-            evaluate(&policy(), &reordered_snapshot)
-                .unwrap()
-                .json()
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn failed_collection_outcome_cannot_be_reported_as_complete_coverage() {
-        let mut host_observation = host(Vec::new());
-        host_observation.listeners.outcome = host::CollectionOutcome::Unavailable;
-        let mut docker_observation = docker(docker::CollectionOutcome::Complete);
-        docker_observation.outcome = docker::CollectionOutcome::PermissionDenied;
-        docker_observation
-            .containers
-            .push(docker::ContainerObservation {
-                logical_identity: None,
-                instance: docker::ContainerInstance {
-                    id: "retained-instance".into(),
-                    replica_key: "retained-instance".into(),
-                },
-                lifecycle: docker::LifecycleState::Running,
-                operational_status: docker::OperationalStatus::Running,
-                network_mode: docker::NetworkMode::Bridge,
-                configured_publications: Vec::new(),
-                observed_endpoints: Vec::new(),
-            });
-
-        let report = evaluate(
-            &policy(),
-            &snapshot::ObservationSnapshot::compose(docker_observation, host_observation),
-        )
-        .unwrap();
-
-        let coverage = report
-            .findings
-            .iter()
-            .find(|finding| {
-                finding.category == "IncompleteObservation" && finding.subject == "host_listeners"
-            })
-            .unwrap();
-        assert_eq!(coverage.coverage[0].status, "unavailable");
-        assert!(report.findings.iter().any(|finding| {
-            finding.category == "IncompleteObservation"
-                && finding.subject == "docker"
-                && finding.coverage[0].status == "unavailable"
-        }));
-    }
-
-    #[test]
-    fn endpoint_assessment_is_deterministic_and_sanitized() {
-        let mut d = docker(docker::CollectionOutcome::Complete);
-        d.containers.push(docker::ContainerObservation {
-            logical_identity: Some(docker::LogicalIdentity {
-                value: "docker:public/service secret".into(),
-                source: docker::IdentitySource::ManyfwLabel,
-            }),
-            instance: docker::ContainerInstance {
-                id: "opaque-instance".into(),
-                replica_key: "replica".into(),
-            },
-            lifecycle: docker::LifecycleState::Running,
-            operational_status: docker::OperationalStatus::Running,
-            network_mode: docker::NetworkMode::Bridge,
-            configured_publications: Vec::new(),
-            observed_endpoints: vec![docker::ObservedPublishedEndpoint {
-                instance_id: "opaque-instance".into(),
-                host: docker::HostBinding {
-                    address: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-                    port: 8080,
-                },
-                container_port: 80,
-                container_addresses: Vec::new(),
-                protocol: docker::TransportProtocol::Tcp,
-                family: docker::IpFamily::Ipv4,
-                network_mode: docker::NetworkMode::Bridge,
-                mechanism: docker::PublicationMechanism::Nat,
-                provenance: docker::FieldProvenance::PortBinding,
-            }],
-        });
-        let report = evaluate(
-            &policy(),
-            &snapshot::ObservationSnapshot::compose(d, host(Vec::new())),
-        )
-        .expect("report");
-        assert_eq!(
-            report.findings[0].assessment,
-            Assessment::NoObservedExposure
-        );
-        assert!(!report.human().contains("secret"));
-    }
-}
+mod tests;

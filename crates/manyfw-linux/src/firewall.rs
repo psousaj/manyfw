@@ -3,10 +3,14 @@
 
 use manyfw_core::backend::{
     AddressFamily, BackendKind, BackendMode, BackendObservation, BackendObservationSet,
-    CapabilityState, Hook, HookObservation, Ownership, PacketPath, ResourceObservation,
+    CapabilityState, Hook, HookObservation, NFTABLES_OWNERSHIP_LIMITATION, NftRuntimeCapability,
+    ObservedFirewallRule, ObservedRuleVerdict, Ownership, PacketPath, ResourceObservation,
 };
+use manyfw_core::docker::TransportProtocol;
+use manyfw_core::{PortRange, Protocol};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::process::{Command, Output};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,12 +25,1080 @@ pub enum FirewallObservationError {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LegacyFirewallObservation {
+    pub rules: Vec<ObservedFirewallRule>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockerNatMapping {
+    pub host_address: Option<IpAddr>,
+    pub host_port: u16,
+    pub protocol: TransportProtocol,
+    pub container_port: u16,
+    pub source_subnets: Vec<ipnet::IpNet>,
+    pub targets: Vec<IpAddr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DockerNatEvidence {
+    NftRules(Vec<serde_json::Value>),
+    IptablesSaveRules { program: String, rules: Vec<String> },
+}
+
+/// Verify a published Docker mapping against the active read-only ruleset.
+/// nft JSON is authoritative for native nftables DNAT; iptables-save supplies
+/// the target tuple for iptables-nft compatibility rules, whose nft JSON only
+/// exposes an opaque xt target name.
+/// A mapping is accepted only when each distinct planned target has a verified
+/// active DNAT rule in the same backend's ruleset.
+pub fn verify_docker_nat_mapping(
+    mapping: &DockerNatMapping,
+) -> Result<Option<DockerNatEvidence>, FirewallObservationError> {
+    verify_docker_nat_mapping_with(mapping, &ProcessRunner)
+}
+
+fn verify_docker_nat_mapping_with(
+    mapping: &DockerNatMapping,
+    runner: &impl ReadOnlyRunner,
+) -> Result<Option<DockerNatEvidence>, FirewallObservationError> {
+    let Some(target) = mapping.targets.first() else {
+        return Ok(None);
+    };
+    let is_ipv4 = target.is_ipv4();
+    if mapping.host_port == 0
+        || mapping.container_port == 0
+        || mapping
+            .targets
+            .iter()
+            .any(|target| target.is_ipv4() != is_ipv4)
+        || mapping
+            .source_subnets
+            .iter()
+            .any(|source| source.addr().is_ipv4() != is_ipv4)
+        || mapping
+            .host_address
+            .is_some_and(|address| address.is_ipv4() != is_ipv4)
+    {
+        return Ok(None);
+    }
+
+    let nft = runner.run("nft", &["-j", "list", "ruleset"])?;
+    let nft_document: serde_json::Value =
+        serde_json::from_slice(&nft).map_err(|_| FirewallObservationError::Failed {
+            program: "nft",
+            code: None,
+        })?;
+    let Some(nft_entries) = nft_document
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(None);
+    };
+    let (family, nft_family) = if is_ipv4 {
+        (AddressFamily::Ipv4, "ip")
+    } else {
+        (AddressFamily::Ipv6, "ip6")
+    };
+    // The selected iptables frontend need not see legacy hooks. An active
+    // legacy NAT table makes this packet's ordering ambiguous.
+    if runner
+        .legacy_table_names(family)?
+        .is_some_and(|tables| tables.iter().any(|table| table == "nat"))
+    {
+        return Ok(None);
+    }
+    let save_program = if is_ipv4 {
+        "iptables-save"
+    } else {
+        "ip6tables-save"
+    };
+    let saved = runner.run(save_program, &["-t", "nat"])?;
+    let saved = std::str::from_utf8(&saved).map_err(|_| FirewallObservationError::Failed {
+        program: save_program,
+        code: None,
+    })?;
+    let targets = mapping
+        .targets
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    let ingress_interfaces = docker_ingress_interfaces(mapping, runner).unwrap_or_default();
+    if nft_has_native_docker_state(nft_entries, nft_family) {
+        // Never fall back from unresolved native Docker state, and do not
+        // certify native evidence if xtables NAT is active or unreadable.
+        // Only the nat table can reorder DNAT; xtables filter leftovers (for
+        // example after switching Docker from its iptables backend) cannot.
+        if !parse_iptables_legacy(saved.as_bytes(), family, &[])
+            .is_some_and(|rules| rules.iter().all(|rule| !rule.table.ends_with("/nat")))
+        {
+            return Ok(None);
+        }
+        let nft_rules = targets
+            .iter()
+            .map(|target| {
+                let mut target_mapping = mapping.clone();
+                target_mapping.targets = vec![*target];
+                nft_json_docker_dnat(&nft_document, &target_mapping, &ingress_interfaces)
+            })
+            .collect::<Option<Vec<_>>>();
+        return Ok(nft_rules.map(DockerNatEvidence::NftRules));
+    }
+
+    if nft_has_competing_prerouting_nat(nft_entries, nft_family) {
+        return Ok(None);
+    }
+    let local_destination = iptables_local_destination_exists(runner, mapping)?;
+    let iptables_rules = targets
+        .iter()
+        .map(|target| {
+            let mut target_mapping = mapping.clone();
+            target_mapping.targets = vec![*target];
+            iptables_save_docker_dnat(
+                saved,
+                &target_mapping,
+                local_destination,
+                &ingress_interfaces,
+            )
+        })
+        .collect::<Option<Vec<_>>>();
+    Ok(
+        iptables_rules.map(|rules| DockerNatEvidence::IptablesSaveRules {
+            program: save_program.into(),
+            rules,
+        }),
+    )
+}
+
+fn nft_has_native_docker_state(entries: &[serde_json::Value], family: &str) -> bool {
+    let is_docker_table = |object: &serde_json::Value, field: &str| {
+        nft_may_apply_to_nat_family(object, family)
+            && object.get(field).and_then(serde_json::Value::as_str) == Some("docker-bridges")
+    };
+    entries.iter().any(|entry| {
+        entry
+            .get("table")
+            .is_some_and(|table| is_docker_table(table, "name"))
+            || ["chain", "rule"].iter().any(|kind| {
+                entry
+                    .get(kind)
+                    .is_some_and(|object| is_docker_table(object, "table"))
+            })
+    })
+}
+
+fn nft_has_competing_prerouting_nat(entries: &[serde_json::Value], family: &str) -> bool {
+    // xtables NAT PREROUTING runs at the kernel's dstnat priority. At equal
+    // priority registration order is not a reliable cross-backend proof.
+    const IPTABLES_DSTNAT_PRIORITY: i64 = -100;
+    entries
+        .iter()
+        .filter_map(|entry| entry.get("chain"))
+        .any(|chain| {
+            let field = |name| chain.get(name).and_then(serde_json::Value::as_str);
+            field("hook") == Some("prerouting")
+            && nft_may_apply_to_nat_family(chain, family)
+            && matches!(field("type"), Some("nat") | None)
+            && chain.get("prio").and_then(nft_priority)
+                .is_none_or(|priority| priority <= IPTABLES_DSTNAT_PRIORITY)
+            // The conventional iptables-nft base chain is observed through
+            // iptables-save; don't count the same chain as a second backend.
+            && !(field("family") == Some(family)
+                && field("table") == Some("nat")
+                && field("name") == Some("PREROUTING")
+                && field("type") == Some("nat")
+                && chain.get("prio").and_then(nft_priority) == Some(IPTABLES_DSTNAT_PRIORITY))
+        })
+}
+
+fn nft_may_apply_to_nat_family(object: &serde_json::Value, family: &str) -> bool {
+    match object.get("family").and_then(serde_json::Value::as_str) {
+        Some(observed @ ("ip" | "ip6")) => observed == family,
+        Some("bridge" | "arp" | "netdev") => false,
+        _ => true,
+    }
+}
+
+fn iptables_local_destination_exists(
+    runner: &impl ReadOnlyRunner,
+    mapping: &DockerNatMapping,
+) -> Result<bool, FirewallObservationError> {
+    let output = match mapping.host_address {
+        Some(address) => runner.run("ip", &["-j", "route", "get", &address.to_string()])?,
+        None => runner.run("ip", &["-j", "address", "show"])?,
+    };
+    let document: serde_json::Value =
+        serde_json::from_slice(&output).map_err(|_| FirewallObservationError::Failed {
+            program: "ip",
+            code: None,
+        })?;
+    match mapping.host_address {
+        Some(expected) => Ok(document.as_array().into_iter().flatten().any(|route| {
+            route.get("type").and_then(serde_json::Value::as_str) == Some("local")
+                && route
+                    .get("dst")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|destination| destination.parse::<IpAddr>().ok())
+                    == Some(expected)
+        })),
+        None => {
+            let expected_family = if mapping.targets[0].is_ipv4() {
+                "inet"
+            } else {
+                "inet6"
+            };
+            Ok(document
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|link| link.get("addr_info").and_then(serde_json::Value::as_array))
+                .flatten()
+                .any(|address| {
+                    address.get("family").and_then(serde_json::Value::as_str)
+                        == Some(expected_family)
+                        && address
+                            .get("local")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|local| local.parse::<IpAddr>().ok())
+                            .is_some_and(|local| {
+                                local.is_ipv4() == mapping.targets[0].is_ipv4()
+                                    && !local.is_unspecified()
+                            })
+                }))
+        }
+    }
+}
+
+fn docker_ingress_interfaces(
+    mapping: &DockerNatMapping,
+    runner: &impl ReadOnlyRunner,
+) -> Result<std::collections::BTreeSet<String>, FirewallObservationError> {
+    let output = runner.run("ip", &["-j", "address", "show"])?;
+    let document: serde_json::Value =
+        serde_json::from_slice(&output).map_err(|_| FirewallObservationError::Failed {
+            program: "ip",
+            code: None,
+        })?;
+    let mut interfaces = std::collections::BTreeSet::new();
+    for link in document.as_array().into_iter().flatten() {
+        let Some(name) = link.get("ifname").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if name == "lo" {
+            continue;
+        }
+        for address in link
+            .get("addr_info")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(local) = address
+                .get("local")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|local| local.parse::<IpAddr>().ok())
+            else {
+                continue;
+            };
+            let matches = match mapping.host_address {
+                Some(expected) => local == expected,
+                None => local.is_ipv4() == mapping.targets[0].is_ipv4(),
+            };
+            if matches {
+                interfaces.insert(name.to_owned());
+            }
+        }
+    }
+    Ok(interfaces)
+}
+
+/// A predecessor is harmless only if fully understood and either inert or
+/// proven disjoint before its terminal statement.
+fn nft_predecessor_cannot_shadow(
+    expressions: &[serde_json::Value],
+    expected_family: &str,
+    expected_protocol: &str,
+    mapping: &DockerNatMapping,
+) -> bool {
+    let mut disjoint = false;
+    for (index, expression) in expressions.iter().enumerate() {
+        if expression
+            .as_object()
+            .is_none_or(|object| object.len() != 1)
+        {
+            return false;
+        }
+        if expression.get("counter").is_some() {
+            continue;
+        }
+        let Some(matcher) = expression.get("match") else {
+            let known_terminal = expression.get("dnat").is_some_and(|dnat| {
+                dnat.get("addr")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|addr| addr.parse::<IpAddr>().is_ok())
+                    && dnat
+                        .get("port")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some_and(|port| u16::try_from(port).is_ok())
+            }) || ["accept", "drop", "return"].iter().any(|verdict| {
+                expression
+                    .get(verdict)
+                    .is_some_and(serde_json::Value::is_null)
+            }) || ["jump", "goto"].iter().any(|transfer| {
+                expression
+                    .get(transfer)
+                    .and_then(|value| value.get("target"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|target| !target.is_empty())
+            });
+            return disjoint && known_terminal && index + 1 == expressions.len();
+        };
+        let op = matcher.get("op").and_then(serde_json::Value::as_str);
+        let right = matcher.get("right");
+        let field = matcher
+            .pointer("/left/payload/field")
+            .and_then(serde_json::Value::as_str);
+        let protocol = matcher
+            .pointer("/left/payload/protocol")
+            .and_then(serde_json::Value::as_str);
+        let meta = matcher
+            .pointer("/left/meta/key")
+            .and_then(serde_json::Value::as_str);
+        let port = right
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok());
+        if op == Some("!=")
+            && (meta == Some("iifname")
+                && right
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| !name.is_empty() && !name.contains('*'))
+                || matches!(protocol, Some("ip" | "ip6"))
+                    && field == Some("saddr")
+                    && right.and_then(parse_ip_network).is_some())
+        {
+            continue;
+        }
+        if op == Some("==") && protocol == Some("th") && field == Some("dport") {
+            let Some(port) = port else { return false };
+            disjoint |= port != mapping.host_port;
+            continue;
+        }
+        let mut parsed = NftMatchState::default();
+        if !parse_nft_match(matcher, &mut parsed) {
+            return false;
+        }
+        disjoint |= match (protocol, field, meta) {
+            (Some(protocol @ ("tcp" | "udp")), Some("dport"), _) => {
+                protocol != expected_protocol || port.is_some_and(|port| port != mapping.host_port)
+            }
+            (Some(family), Some("daddr"), _) if family == expected_family => {
+                mapping.host_address.is_some_and(|addr| {
+                    parsed
+                        .destination_subnets
+                        .iter()
+                        .all(|net| !net.contains(&addr))
+                })
+            }
+            (_, _, Some("l4proto")) => right
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|protocol| protocol != expected_protocol),
+            _ => false,
+        };
+    }
+    true
+}
+
+/// Proof of disjointness for an iptables-save rule whose every token was
+/// understood by the parser.
+fn iptables_rule_provably_disjoint(
+    destination: Option<&str>,
+    protocol: Option<&str>,
+    host_port: Option<u16>,
+    expected_protocol: &str,
+    mapping: &DockerNatMapping,
+) -> bool {
+    if protocol
+        .is_some_and(|protocol| matches!(protocol, "tcp" | "udp") && protocol != expected_protocol)
+    {
+        return true;
+    }
+    if protocol == Some(expected_protocol)
+        && host_port.is_some_and(|port| port != mapping.host_port)
+    {
+        return true;
+    }
+    match (destination, mapping.host_address) {
+        (Some(value), Some(expected)) => value
+            .parse::<ipnet::IpNet>()
+            .ok()
+            .or_else(|| value.parse::<IpAddr>().ok().map(ipnet::IpNet::from))
+            .is_some_and(|network| !network.contains(&expected)),
+        _ => false,
+    }
+}
+
+fn planned_sources_disjoint_from(mapping: &DockerNatMapping, excluded: ipnet::IpNet) -> bool {
+    let Some(target) = mapping.targets.first() else {
+        return false;
+    };
+    !mapping.source_subnets.is_empty()
+        && excluded.addr().is_ipv4() == target.is_ipv4()
+        && mapping.source_subnets.iter().all(|source| {
+            source.addr().is_ipv4() == target.is_ipv4()
+                && !excluded.contains(&source.addr())
+                && !source.contains(&excluded.addr())
+        })
+}
+
+fn earlier_prerouting_chains_cannot_drop(
+    document: &serde_json::Value,
+    family: &str,
+    mapping: &DockerNatMapping,
+    docker_chain: &str,
+) -> bool {
+    let Some(entries) = document
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    let chains = entries
+        .iter()
+        .filter_map(|entry| entry.get("chain"))
+        .filter(|chain| {
+            matches!(
+                chain.get("family").and_then(serde_json::Value::as_str),
+                Some(observed) if observed == family || observed == "inet"
+            ) && chain.get("hook").and_then(serde_json::Value::as_str) == Some("prerouting")
+        })
+        .collect::<Vec<_>>();
+    let Some(docker_priority) = chains
+        .iter()
+        .filter(|chain| {
+            chain.get("family").and_then(serde_json::Value::as_str) == Some(family)
+                && chain.get("table").and_then(serde_json::Value::as_str) == Some("docker-bridges")
+                && chain.get("name").and_then(serde_json::Value::as_str) == Some(docker_chain)
+        })
+        .filter_map(|chain| nft_priority(chain.get("prio")?))
+        .next()
+    else {
+        return false;
+    };
+
+    for chain in chains {
+        if chain.get("family").and_then(serde_json::Value::as_str) == Some(family)
+            && chain.get("table").and_then(serde_json::Value::as_str) == Some("docker-bridges")
+            && chain.get("name").and_then(serde_json::Value::as_str) == Some(docker_chain)
+        {
+            continue;
+        }
+        let Some(priority) = chain.get("prio").and_then(nft_priority) else {
+            return false;
+        };
+        if priority > docker_priority {
+            continue;
+        }
+        if chain.get("policy").and_then(serde_json::Value::as_str) != Some("accept") {
+            return false;
+        }
+        let Some(chain_name) = chain.get("name").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        for rule in entries
+            .iter()
+            .filter_map(|entry| entry.get("rule"))
+            .filter(|rule| {
+                matches!(
+                    rule.get("family").and_then(serde_json::Value::as_str),
+                    Some(observed) if observed == family || observed == "inet"
+                ) && rule.get("table").and_then(serde_json::Value::as_str)
+                    == chain.get("table").and_then(serde_json::Value::as_str)
+                    && rule.get("chain").and_then(serde_json::Value::as_str) == Some(chain_name)
+            })
+        {
+            let Some(expressions) = rule.get("expr").and_then(serde_json::Value::as_array) else {
+                return false;
+            };
+            let has_drop = expressions.iter().any(|expression| {
+                expression.get("drop").is_some() || expression.get("reject").is_some()
+            });
+            if has_drop {
+                let host_destination_is_disjoint = mapping.host_address.is_some_and(|host| {
+                    expressions.iter().any(|expression| {
+                        let Some(matcher) = expression.get("match") else {
+                            return false;
+                        };
+                        matcher.get("op").and_then(serde_json::Value::as_str) == Some("==")
+                            && matcher
+                                .pointer("/left/payload/protocol")
+                                .and_then(serde_json::Value::as_str)
+                                == Some(if family == "ip" { "ip" } else { "ip6" })
+                            && matcher
+                                .pointer("/left/payload/field")
+                                .and_then(serde_json::Value::as_str)
+                                == Some("daddr")
+                            && matcher
+                                .get("right")
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(|value| value.parse::<IpAddr>().ok())
+                                .is_some_and(|destination| destination != host)
+                    })
+                });
+                if !host_destination_is_disjoint {
+                    return false;
+                }
+            } else if expressions.iter().any(|expression| {
+                expression.get("jump").is_some()
+                    || expression.get("goto").is_some()
+                    || expression.get("vmap").is_some()
+                    || expression.get("dnat").is_some()
+                    || expression.get("redirect").is_some()
+                    || (expression.get("match").is_none()
+                        && expression.get("counter").is_none()
+                        && expression.get("accept").is_none())
+            }) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn nft_priority(value: &serde_json::Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
+}
+
+fn nft_json_docker_dnat(
+    document: &serde_json::Value,
+    mapping: &DockerNatMapping,
+    ingress_interfaces: &std::collections::BTreeSet<String>,
+) -> Option<serde_json::Value> {
+    let expected_family = if mapping.targets[0].is_ipv4() {
+        "ip"
+    } else {
+        "ip6"
+    };
+    let expected_protocol = match mapping.protocol {
+        TransportProtocol::Tcp => "tcp",
+        TransportProtocol::Udp => "udp",
+    };
+    let observed_hooked_chains = document
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("chain"))
+        .filter(|chain| {
+            chain.get("family").and_then(serde_json::Value::as_str) == Some(expected_family)
+                && chain.get("table").and_then(serde_json::Value::as_str) == Some("docker-bridges")
+                && chain.get("hook").and_then(serde_json::Value::as_str) == Some("prerouting")
+                && chain.get("type").and_then(serde_json::Value::as_str) == Some("nat")
+        })
+        .filter_map(|chain| chain.get("name").and_then(serde_json::Value::as_str))
+        .collect::<std::collections::BTreeSet<_>>();
+    let hooked_chains = observed_hooked_chains
+        .into_iter()
+        .filter(|chain| {
+            earlier_prerouting_chains_cannot_drop(document, expected_family, mapping, chain)
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    if hooked_chains.is_empty() {
+        return None;
+    }
+    let nft_entries = document
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)?;
+    let mut reachable_chains = hooked_chains.clone();
+    for (index, entry) in nft_entries.iter().enumerate() {
+        let Some(rule) = entry.get("rule") else {
+            continue;
+        };
+        if rule.get("family").and_then(serde_json::Value::as_str) != Some(expected_family)
+            || rule.get("table").and_then(serde_json::Value::as_str) != Some("docker-bridges")
+            || !hooked_chains.contains(rule.get("chain").and_then(serde_json::Value::as_str)?)
+        {
+            continue;
+        }
+        let chain = rule.get("chain").and_then(serde_json::Value::as_str)?;
+        if nft_entries[..index]
+            .iter()
+            .filter_map(|previous| previous.get("rule"))
+            .any(|previous| {
+                previous.get("family").and_then(serde_json::Value::as_str) == Some(expected_family)
+                    && previous.get("table").and_then(serde_json::Value::as_str)
+                        == Some("docker-bridges")
+                    && previous.get("chain").and_then(serde_json::Value::as_str) == Some(chain)
+                    && previous
+                        .get("expr")
+                        .and_then(serde_json::Value::as_array)
+                        .is_none_or(|expressions| {
+                            !nft_predecessor_cannot_shadow(
+                                expressions,
+                                expected_family,
+                                expected_protocol,
+                                mapping,
+                            )
+                        })
+            })
+        {
+            continue;
+        }
+        let expressions = rule.get("expr").and_then(serde_json::Value::as_array)?;
+        let mut local_destination = false;
+        let mut jump_target = None;
+        let mut supported = true;
+        for expression in expressions {
+            if let Some(matcher) = expression.get("match") {
+                if matcher
+                    .pointer("/left/fib/result")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("type")
+                    && matcher
+                        .pointer("/left/fib/flags")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|flags| {
+                            flags.iter().any(|flag| flag.as_str() == Some("daddr"))
+                        })
+                    && matcher.get("right").and_then(serde_json::Value::as_str) == Some("local")
+                    && matcher.get("op").and_then(serde_json::Value::as_str) == Some("==")
+                {
+                    local_destination = true;
+                } else {
+                    supported = false;
+                }
+            } else if let Some(jump) = expression.get("jump") {
+                jump_target = jump.get("target").and_then(serde_json::Value::as_str);
+            } else if expression.get("counter").is_none() {
+                supported = false;
+            }
+        }
+        if supported && local_destination {
+            if let Some(target) = jump_target {
+                reachable_chains.insert(target);
+            }
+        }
+    }
+    let entries = nft_entries;
+    entries.iter().enumerate().find_map(|(index, entry)| {
+        let rule = entry.get("rule")?;
+        if rule.get("family").and_then(serde_json::Value::as_str) != Some(expected_family) {
+            return None;
+        }
+        if rule.get("table").and_then(serde_json::Value::as_str) != Some("docker-bridges")
+            || !reachable_chains.contains(rule.get("chain").and_then(serde_json::Value::as_str)?)
+        {
+            return None;
+        }
+        let chain = rule.get("chain").and_then(serde_json::Value::as_str)?;
+        if entries[..index]
+            .iter()
+            .filter_map(|previous| previous.get("rule"))
+            .any(|previous| {
+                previous.get("family").and_then(serde_json::Value::as_str) == Some(expected_family)
+                    && previous.get("table").and_then(serde_json::Value::as_str)
+                        == Some("docker-bridges")
+                    && previous.get("chain").and_then(serde_json::Value::as_str) == Some(chain)
+                    && previous
+                        .get("expr")
+                        .and_then(serde_json::Value::as_array)
+                        .is_none_or(|expressions| {
+                            !nft_predecessor_cannot_shadow(
+                                expressions,
+                                expected_family,
+                                expected_protocol,
+                                mapping,
+                            )
+                        })
+            })
+        {
+            return None;
+        }
+        let expressions = rule.get("expr").and_then(serde_json::Value::as_array)?;
+        let mut host_match = true;
+        let mut host_predicate_seen = mapping.host_address.is_none();
+        let mut protocol_match = false;
+        let mut host_port_match = true;
+        let mut host_port_predicate_seen = false;
+        let mut target_match = true;
+        let mut target_predicate_seen = false;
+        let mut supported_predicates = true;
+        for expression in expressions {
+            if let Some(matcher) = expression.get("match") {
+                let operator = matcher.get("op").and_then(serde_json::Value::as_str);
+                if matcher
+                    .pointer("/left/meta/key")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("iifname")
+                    && operator == Some("!=")
+                    && matcher
+                        .get("right")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|interface| {
+                            !interface.is_empty()
+                                && !interface.contains('*')
+                                && !ingress_interfaces.is_empty()
+                                && ingress_interfaces
+                                    .iter()
+                                    .all(|candidate| candidate != interface)
+                        })
+                {
+                    continue;
+                }
+                if matcher
+                    .pointer("/left/payload/protocol")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("ip6")
+                    && matcher
+                        .pointer("/left/payload/field")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("saddr")
+                    && operator == Some("!=")
+                    && matcher
+                        .pointer("/right/prefix/addr")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("fe80::")
+                    && matcher
+                        .pointer("/right/prefix/len")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(10)
+                {
+                    if !planned_sources_disjoint_from(mapping, "fe80::/10".parse().ok()?) {
+                        supported_predicates = false;
+                    }
+                    continue;
+                }
+                if operator != Some("==") {
+                    supported_predicates = false;
+                    continue;
+                }
+                let Some(payload) = matcher.pointer("/left/payload") else {
+                    supported_predicates = false;
+                    continue;
+                };
+                let field = payload.get("field").and_then(serde_json::Value::as_str);
+                let payload_protocol = payload.get("protocol").and_then(serde_json::Value::as_str);
+                match (payload_protocol, field) {
+                    (Some(family), Some("daddr")) if family == expected_family => {
+                        let observed = matcher
+                            .get("right")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|value| value.parse::<IpAddr>().ok());
+                        host_match &= match mapping.host_address {
+                            Some(expected) => observed == Some(expected),
+                            None => observed.is_some_and(|address| address.is_unspecified()),
+                        };
+                        host_predicate_seen = true;
+                    }
+                    (Some(family), Some("dport")) if family == expected_protocol => {
+                        host_port_match &= matcher.get("right").and_then(serde_json::Value::as_u64)
+                            == Some(u64::from(mapping.host_port));
+                        protocol_match = true;
+                        host_port_predicate_seen = true;
+                    }
+                    _ => supported_predicates = false,
+                }
+                continue;
+            }
+            if let Some(dnat) = expression.get("dnat") {
+                target_match &= dnat
+                    .get("addr")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|value| value.parse::<IpAddr>().ok())
+                    .is_some_and(|address| mapping.targets.contains(&address))
+                    && dnat.get("port").and_then(serde_json::Value::as_u64)
+                        == Some(u64::from(mapping.container_port));
+                target_predicate_seen = true;
+                continue;
+            }
+            if expression.get("counter").is_none() {
+                supported_predicates = false;
+            }
+        }
+        (supported_predicates
+            && host_match
+            && host_predicate_seen
+            && host_port_match
+            && host_port_predicate_seen
+            && target_match
+            && target_predicate_seen
+            && protocol_match)
+            .then(|| rule.clone())
+    })
+}
+
+fn iptables_save_docker_dnat(
+    contents: &str,
+    mapping: &DockerNatMapping,
+    local_destination_verified: bool,
+    ingress_interfaces: &std::collections::BTreeSet<String>,
+) -> Option<String> {
+    let expected_protocol = match mapping.protocol {
+        TransportProtocol::Tcp => "tcp",
+        TransportProtocol::Udp => "udp",
+    };
+    let mut declared_chains = std::collections::BTreeSet::new();
+    for line in contents.lines() {
+        if let Some(chain) = line
+            .strip_prefix(':')
+            .and_then(|line| line.split_whitespace().next())
+        {
+            declared_chains.insert(chain);
+        }
+    }
+    if !declared_chains.contains("PREROUTING")
+        || !declared_chains.contains("DOCKER")
+        || !iptables_prerouting_path_admits(contents, mapping, local_destination_verified)
+    {
+        return None;
+    }
+
+    let mut shadowed = false;
+    contents.lines().find_map(|line| {
+        let tokens = line.split_whitespace().collect::<Vec<_>>();
+        if tokens.first() != Some(&"-A") || tokens.get(1) != Some(&"DOCKER") {
+            return None;
+        }
+        let mut destination = None;
+        let mut protocol = None;
+        let mut host_port = None;
+        let mut target = None;
+        let mut jump = None;
+        let mut predicates_supported = true;
+        let mut index = 2;
+        while index < tokens.len() {
+            if tokens[index] == "!" {
+                match tokens.get(index + 1).copied() {
+                    Some("-i") => {
+                        let Some(interface) = tokens.get(index + 2) else {
+                            predicates_supported = false;
+                            break;
+                        };
+                        if interface.contains(['+', '*'])
+                            || ingress_interfaces.is_empty()
+                            || ingress_interfaces
+                                .iter()
+                                .any(|candidate| candidate == interface)
+                        {
+                            predicates_supported = false;
+                            break;
+                        }
+                    }
+                    Some("-s" | "--source") => {
+                        let Some(excluded_source) = tokens
+                            .get(index + 2)
+                            .and_then(|value| value.parse::<ipnet::IpNet>().ok())
+                        else {
+                            predicates_supported = false;
+                            break;
+                        };
+                        if !planned_sources_disjoint_from(mapping, excluded_source) {
+                            predicates_supported = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        predicates_supported = false;
+                        break;
+                    }
+                }
+                index += 3;
+                continue;
+            }
+            let Some(value) = tokens.get(index + 1).copied() else {
+                predicates_supported = false;
+                break;
+            };
+            match tokens[index] {
+                "-d" | "--destination" if destination.is_none() => destination = Some(value),
+                "-p" | "--protocol" if protocol.is_none() => protocol = Some(value),
+                "--dport" if host_port.is_none() => match value.parse::<u16>() {
+                    Ok(port) => host_port = Some(port),
+                    Err(_) => predicates_supported = false,
+                },
+                "-j" | "--jump" | "-g" | "--goto" if jump.is_none() => jump = Some(value),
+                "--to-destination" if target.is_none() => target = Some(value),
+                "-m" | "--match" if value == "tcp" || value == "udp" => {}
+                "-i" | "--in-interface"
+                    if !value.contains(['+', '*'])
+                        && !ingress_interfaces.is_empty()
+                        && ingress_interfaces
+                            .iter()
+                            .all(|candidate| candidate == value) => {}
+                _ => predicates_supported = false,
+            }
+            index += 2;
+        }
+        let destination_matches = match (mapping.host_address, destination) {
+            (Some(expected), Some(value)) => {
+                value.parse::<IpAddr>().ok() == Some(expected)
+                    || value.parse::<ipnet::IpNet>().is_ok_and(|network| {
+                        network.addr() == expected
+                            && network.prefix_len() == if expected.is_ipv4() { 32 } else { 128 }
+                    })
+            }
+            (None, None) => true,
+            (None, Some(value)) => value
+                .parse::<ipnet::IpNet>()
+                .is_ok_and(|network| network.addr().is_unspecified() && network.prefix_len() == 0),
+            (Some(_), None) => false,
+        };
+        let target_matches = target
+            .and_then(parse_nat_target)
+            .is_some_and(|(address, port)| {
+                mapping.targets.contains(&address) && port == mapping.container_port
+            });
+        let matches_mapping = predicates_supported
+            && destination_matches
+            && protocol == Some(expected_protocol)
+            && host_port == Some(mapping.host_port)
+            && jump == Some("DNAT")
+            && target_matches;
+        if matches_mapping {
+            return (!shadowed).then(|| line.to_owned());
+        }
+        if !predicates_supported
+            || (jump.is_some()
+                && !iptables_rule_provably_disjoint(
+                    destination,
+                    protocol,
+                    host_port,
+                    expected_protocol,
+                    mapping,
+                ))
+        {
+            // Any earlier jump, return, or verdict in the user chain may
+            // shadow the matching DNAT entry for this packet, unless every
+            // token parsed and a predicate proves it cannot match.
+            shadowed = true;
+        }
+        None
+    })
+}
+
+fn iptables_prerouting_path_admits(
+    contents: &str,
+    mapping: &DockerNatMapping,
+    local_destination_verified: bool,
+) -> bool {
+    let mut saw_prior_rule = false;
+    for line in contents.lines() {
+        let tokens = line.split_whitespace().collect::<Vec<_>>();
+        if tokens.first() != Some(&"-A") || tokens.get(1) != Some(&"PREROUTING") {
+            continue;
+        }
+        if iptables_prerouting_jump_admits(&tokens, mapping, local_destination_verified) {
+            return !saw_prior_rule;
+        }
+        // Any preceding PREROUTING rule may have a terminal target or a
+        // conditional transfer we cannot prove harmless for this publication.
+        saw_prior_rule = true;
+    }
+    false
+}
+
+fn iptables_prerouting_jump_admits(
+    tokens: &[&str],
+    mapping: &DockerNatMapping,
+    local_destination_verified: bool,
+) -> bool {
+    let expected_protocol = match mapping.protocol {
+        TransportProtocol::Tcp => "tcp",
+        TransportProtocol::Udp => "udp",
+    };
+    let mut jump_is_docker = false;
+    let mut addrtype_module = false;
+    let mut local_type_match = false;
+    let mut index = 2;
+    while index < tokens.len() {
+        let token = tokens[index];
+        if token == "!" {
+            return false;
+        }
+        let Some(value) = tokens.get(index + 1).copied() else {
+            return false;
+        };
+        match token {
+            "-j" | "--jump" => jump_is_docker = value == "DOCKER",
+            "-d" | "--destination" => {
+                if !iptables_destination_matches(value, mapping) {
+                    return false;
+                }
+            }
+            "-p" | "--protocol" => {
+                if value != expected_protocol {
+                    return false;
+                }
+            }
+            "--dport" => {
+                if value.parse::<u16>().ok() != Some(mapping.host_port) {
+                    return false;
+                }
+            }
+            "-m" | "--match" => {
+                if value == "addrtype" {
+                    addrtype_module = true;
+                } else if value != "tcp" && value != "udp" {
+                    return false;
+                }
+            }
+            "--dst-type" => {
+                if !addrtype_module || value != "LOCAL" || !local_destination_verified {
+                    return false;
+                }
+                local_type_match = true;
+            }
+            _ => return false,
+        }
+        index += 2;
+    }
+    jump_is_docker && (!addrtype_module || local_type_match)
+}
+
+fn iptables_destination_matches(value: &str, mapping: &DockerNatMapping) -> bool {
+    let network = value
+        .parse::<ipnet::IpNet>()
+        .ok()
+        .or_else(|| value.parse::<IpAddr>().ok().map(ipnet::IpNet::from));
+    match (mapping.host_address, network) {
+        (Some(address), Some(network)) => network.contains(&address),
+        (None, Some(network)) => network.addr().is_unspecified() && network.prefix_len() == 0,
+        _ => false,
+    }
+}
+
+fn parse_nat_target(value: &str) -> Option<(IpAddr, u16)> {
+    if let Some(bracketed) = value.strip_prefix('[') {
+        let (address, port) = bracketed.split_once("]:")?;
+        return Some((address.parse().ok()?, port.parse().ok()?));
+    }
+    let (address, port) = value.rsplit_once(':')?;
+    Some((address.parse().ok()?, port.parse().ok()?))
+}
+
+/// Observe active xtables-legacy state using kernel table names and fixed
+/// read-only save commands. Unknown active state is returned as a limitation.
+pub fn observe_legacy_firewall() -> LegacyFirewallObservation {
+    let (rules, limitations) = collect_iptables_legacy(&ProcessRunner);
+    LegacyFirewallObservation { rules, limitations }
+}
+
 trait ReadOnlyRunner {
     fn run(
         &self,
         program: &'static str,
         args: &[&str],
     ) -> Result<Vec<u8>, FirewallObservationError>;
+    fn kernel_release(&self) -> Result<String, FirewallObservationError>;
+    fn legacy_table_names(
+        &self,
+        family: AddressFamily,
+    ) -> Result<Option<Vec<String>>, FirewallObservationError> {
+        let _ = family;
+        Ok(None)
+    }
 }
 
 struct ProcessRunner;
@@ -45,6 +1117,39 @@ impl ReadOnlyRunner for ProcessRunner {
             }
         })?;
         checked_output(program, output)
+    }
+
+    fn kernel_release(&self) -> Result<String, FirewallObservationError> {
+        std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map(|release| release.trim().to_string())
+            .map_err(|_| FirewallObservationError::Unavailable {
+                program: "/proc/sys/kernel/osrelease",
+            })
+    }
+
+    fn legacy_table_names(
+        &self,
+        family: AddressFamily,
+    ) -> Result<Option<Vec<String>>, FirewallObservationError> {
+        let path = match family {
+            AddressFamily::Ipv4 => "/proc/net/ip_tables_names",
+            AddressFamily::Ipv6 => "/proc/net/ip6_tables_names",
+        };
+        match std::fs::read_to_string(path) {
+            Ok(contents) => Ok(Some(
+                contents
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                Err(FirewallObservationError::PermissionDenied)
+            }
+            Err(_) => Err(FirewallObservationError::Unavailable { program: path }),
+        }
     }
 }
 
@@ -79,10 +1184,27 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
     let nft = runner.run("nft", &["-j", "list", "ruleset"]);
     let ip4 = runner.run("iptables-save", &["-c"]);
     let ip6 = runner.run("ip6tables-save", &["-c"]);
-    let nft_version = runner
-        .run("nft", &["--version"])
+    let nft_version_result = runner.run("nft", &["--version"]);
+    let nft_version = nft_version_result
+        .as_ref()
         .ok()
-        .and_then(|value| parse_version(&value));
+        .and_then(|value| parse_version(value));
+    let nft_binary = match nft_version_result {
+        Ok(_) if nft_version.is_some() => CapabilityState::Supported,
+        Err(FirewallObservationError::Unavailable { .. }) => CapabilityState::Unsupported,
+        _ => CapabilityState::Unknown,
+    };
+    let kernel_version = runner.kernel_release().ok();
+    let nft_runtime = Some(NftRuntimeCapability {
+        nf_tables: if nft.is_ok() {
+            CapabilityState::Supported
+        } else {
+            CapabilityState::Unknown
+        },
+        nft_binary,
+        nft_version: nft_version.clone(),
+        kernel_version,
+    });
     let ip4_version = runner
         .run("iptables", &["--version"])
         .ok()
@@ -91,6 +1213,7 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
         .run("ip6tables", &["--version"])
         .ok()
         .and_then(|value| parse_version(&value));
+    let (legacy_rules, mut limitations) = collect_iptables_legacy(runner);
     let mut iptables_material = Vec::new();
     if let Ok(bytes) = &ip4 {
         iptables_material.extend_from_slice(b"ipv4\0");
@@ -101,8 +1224,7 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
         iptables_material.extend_from_slice(bytes);
     }
     let mut observations = Vec::new();
-    let mut limitations = Vec::new();
-    let mut collection_complete = true;
+    let mut collection_complete = limitations.is_empty();
     let mut family_completeness = BTreeMap::from([
         (
             (BackendKind::Iptables, AddressFamily::Ipv4),
@@ -118,6 +1240,7 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
     match nft {
         Ok(bytes) => match parse_nftables(&bytes) {
             Some(mut value) => {
+                value.rules.extend(legacy_rules);
                 value.version = nft_version.clone();
                 value.generation = ruleset_generation(&bytes);
                 limitations.extend(value.limitations.iter().cloned());
@@ -175,7 +1298,6 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
                         .entry((BackendKind::Iptables, family))
                         .or_insert_with(Vec::new)
                         .push(format!("{program} response was malformed"));
-                    limitations.push(format!("{program} response was malformed"));
                 }
             },
             Err(error) => {
@@ -186,10 +1308,6 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
                         "{program} observation failed: {}",
                         error_label(error.clone())
                     ));
-                limitations.push(format!(
-                    "{program} observation failed: {}",
-                    error_label(error)
-                ));
             }
         }
     }
@@ -218,6 +1336,7 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
     observations.sort_by_key(|value| (value.backend, value.mode));
     BackendObservationSet {
         observations,
+        nft_runtime,
         complete: if collection_complete {
             CapabilityState::Supported
         } else {
@@ -236,6 +1355,393 @@ fn ruleset_generation(bytes: &[u8]) -> u64 {
             .try_into()
             .expect("SHA-256 digest has at least 8 bytes"),
     )
+}
+
+fn collect_iptables_legacy(
+    runner: &dyn ReadOnlyRunner,
+) -> (Vec<ObservedFirewallRule>, Vec<String>) {
+    let mut rules = Vec::new();
+    let mut limitations = Vec::new();
+    for (family, program) in [
+        (AddressFamily::Ipv4, "iptables-legacy-save"),
+        (AddressFamily::Ipv6, "ip6tables-legacy-save"),
+    ] {
+        let table_names = match runner.legacy_table_names(family) {
+            Ok(None) => continue,
+            Ok(Some(names)) if names.is_empty() => continue,
+            Ok(Some(names)) => names,
+            Err(error) => {
+                limitations.push(format!(
+                    "legacy {} table activity is unknown: {}",
+                    family_label(family),
+                    error_label(error)
+                ));
+                continue;
+            }
+        };
+        match runner.run(program, &["-c"]) {
+            Ok(bytes) => match parse_iptables_legacy(&bytes, family, &table_names) {
+                Some(mut observed) => rules.append(&mut observed),
+                None => limitations.push(format!(
+                    "{program} state is active but unreadable or unparseable"
+                )),
+            },
+            Err(error) => limitations.push(format!(
+                "active legacy {} rules could not be read: {}",
+                family_label(family),
+                error_label(error)
+            )),
+        }
+    }
+    (rules, limitations)
+}
+
+fn family_label(family: AddressFamily) -> &'static str {
+    match family {
+        AddressFamily::Ipv4 => "IPv4",
+        AddressFamily::Ipv6 => "IPv6",
+    }
+}
+
+fn parse_iptables_legacy(
+    bytes: &[u8],
+    family: AddressFamily,
+    active_tables: &[String],
+) -> Option<Vec<ObservedFirewallRule>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut current_table: Option<&str> = None;
+    let mut seen_tables = std::collections::BTreeSet::new();
+    let mut committed_tables = std::collections::BTreeSet::new();
+    let mut rules = Vec::new();
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(table) = line.strip_prefix('*') {
+            if table.is_empty() || current_table.is_some() {
+                return None;
+            }
+            current_table = Some(table);
+            seen_tables.insert(table.to_owned());
+            continue;
+        }
+        if line == "COMMIT" {
+            let table = current_table.take()?;
+            committed_tables.insert(table.to_owned());
+            continue;
+        }
+        if let Some(chain) = line.strip_prefix(':') {
+            let mut fields = chain.split_whitespace();
+            let name = fields.next()?;
+            let policy = fields.next()?;
+            let table = current_table?;
+            if policy == "DROP" {
+                let hook = legacy_hook(name);
+                rules.push(ObservedFirewallRule {
+                    family,
+                    table: format!("iptables-legacy/{table}"),
+                    chain: name.to_owned(),
+                    hook,
+                    priority: None,
+                    handle: None,
+                    owner: Ownership::Unknown,
+                    verdict: ObservedRuleVerdict::PolicyDrop,
+                    source_subnets: Vec::new(),
+                    destination_subnets: Vec::new(),
+                    protocol: None,
+                    destination_ports: Vec::new(),
+                    input_interfaces: Vec::new(),
+                    address_family: Some(family),
+                    analyzable: hook != Hook::Unknown,
+                });
+            } else if !matches!(policy, "ACCEPT" | "-") {
+                return None;
+            }
+            continue;
+        }
+        if line.starts_with('[') || line.starts_with("-A ") || line.starts_with("--append ") {
+            let table = current_table?;
+            // Quoted arguments (for example `--comment "a -s 10.0.0.0/8"`)
+            // are single tokens; splitting them would invent predicates.
+            let tokens = tokenize_iptables_save_line(line)?
+                .into_iter()
+                .filter(|(token, quoted)| {
+                    *quoted
+                        || !(token.starts_with('[') && token.ends_with(']') && token.contains(':'))
+                })
+                .map(|(token, _)| token)
+                .collect::<Vec<_>>();
+            let tokens = tokens.iter().map(String::as_str).collect::<Vec<_>>();
+            rules.push(parse_iptables_legacy_rule(&tokens, table, family)?);
+            continue;
+        }
+        return None;
+    }
+    if current_table.is_some()
+        || active_tables
+            .iter()
+            .any(|table| !seen_tables.contains(table) || !committed_tables.contains(table))
+    {
+        return None;
+    }
+    Some(rules)
+}
+
+/// Splits an `iptables-save` rule line the way iptables-save quotes it:
+/// double-quoted arguments may contain whitespace and `\"`/`\\` escapes.
+/// Returns `None` for an unterminated quote so the dump fails closed.
+fn tokenize_iptables_save_line(line: &str) -> Option<Vec<(String, bool)>> {
+    let mut tokens = Vec::new();
+    let mut chars = line.chars().peekable();
+    loop {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        let Some(&first) = chars.peek() else {
+            return Some(tokens);
+        };
+        let mut token = String::new();
+        let mut quoted = false;
+        if first == '"' {
+            quoted = true;
+            chars.next();
+            loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => token.push(chars.next()?),
+                    other => token.push(other),
+                }
+            }
+            if chars.peek().is_some_and(|c| !c.is_whitespace()) {
+                return None;
+            }
+        } else {
+            while let Some(c) = chars.next_if(|c| !c.is_whitespace()) {
+                if c == '"' {
+                    return None;
+                }
+                token.push(c);
+            }
+        }
+        tokens.push((token, quoted));
+    }
+}
+
+fn parse_iptables_legacy_rule(
+    tokens: &[&str],
+    table: &str,
+    family: AddressFamily,
+) -> Option<ObservedFirewallRule> {
+    let append = tokens
+        .iter()
+        .position(|token| *token == "-A" || *token == "--append")?;
+    let chain = *tokens.get(append + 1)?;
+    let hook = legacy_hook(chain);
+    let mut source_subnets = Vec::new();
+    let mut destination_subnets = Vec::new();
+    let mut protocol = None;
+    let mut destination_ports = Vec::new();
+    let mut input_interfaces = Vec::new();
+    let mut verdict = ObservedRuleVerdict::Unknown;
+    let mut analyzable = hook != Hook::Unknown;
+    let mut saw_target = false;
+    let mut negated = false;
+    let mut comment_match = false;
+    let mut saw_source = false;
+    let mut saw_destination = false;
+    let mut saw_protocol = false;
+    let mut saw_destination_port = false;
+    let mut saw_input_interface = false;
+    let mut index = append + 2;
+
+    while index < tokens.len() {
+        let token = tokens[index];
+        if token == "!" {
+            negated = true;
+            analyzable = false;
+            index += 1;
+            continue;
+        }
+        let next = tokens.get(index + 1).copied();
+        match token {
+            "-j" | "--jump" => {
+                if saw_target {
+                    return None;
+                }
+                let target = next?;
+                verdict = match target.to_ascii_uppercase().as_str() {
+                    "DROP" => ObservedRuleVerdict::Drop,
+                    "REJECT" => ObservedRuleVerdict::Reject,
+                    "ACCEPT" => ObservedRuleVerdict::Accept,
+                    _ => ObservedRuleVerdict::Unknown,
+                };
+                if verdict == ObservedRuleVerdict::Unknown {
+                    analyzable = false;
+                }
+                saw_target = true;
+                index += 2;
+            }
+            "-s" | "--source" | "-d" | "--destination" => {
+                let value = next?;
+                let is_source = token == "-s" || token == "--source";
+                let seen = if is_source {
+                    &mut saw_source
+                } else {
+                    &mut saw_destination
+                };
+                if *seen {
+                    analyzable = false;
+                }
+                *seen = true;
+                let network = parse_legacy_network(value);
+                if let Some(network) = network.filter(|network| {
+                    matches!(
+                        (family, network),
+                        (AddressFamily::Ipv4, ipnet::IpNet::V4(_))
+                            | (AddressFamily::Ipv6, ipnet::IpNet::V6(_))
+                    )
+                }) {
+                    if !negated {
+                        if is_source {
+                            source_subnets.push(network);
+                        } else {
+                            destination_subnets.push(network);
+                        }
+                    }
+                } else {
+                    analyzable = false;
+                }
+                negated = false;
+                index += 2;
+            }
+            "-p" | "--protocol" => {
+                let value = next?;
+                if saw_protocol {
+                    analyzable = false;
+                }
+                saw_protocol = true;
+                if !negated {
+                    protocol = match value.to_ascii_lowercase().as_str() {
+                        "tcp" | "6" => Some(Protocol::Tcp),
+                        "udp" | "17" => Some(Protocol::Udp),
+                        "icmp" | "1" if family == AddressFamily::Ipv4 => Some(Protocol::Icmp),
+                        "icmpv6" | "ipv6-icmp" | "58" if family == AddressFamily::Ipv6 => {
+                            Some(Protocol::Icmpv6)
+                        }
+                        "all" | "0" => None,
+                        _ => {
+                            analyzable = false;
+                            None
+                        }
+                    };
+                }
+                negated = false;
+                index += 2;
+            }
+            "--dport" | "--destination-port" => {
+                let value = next?;
+                if saw_destination_port {
+                    analyzable = false;
+                }
+                saw_destination_port = true;
+                if !negated {
+                    if let Some(range) = parse_legacy_port_range(value) {
+                        destination_ports.push(range);
+                    } else {
+                        analyzable = false;
+                    }
+                }
+                negated = false;
+                index += 2;
+            }
+            "-i" | "--in-interface" => {
+                let value = next?;
+                if saw_input_interface {
+                    analyzable = false;
+                }
+                saw_input_interface = true;
+                if !negated && !value.contains(['+', '*']) {
+                    input_interfaces.push(value.to_owned());
+                } else {
+                    analyzable = false;
+                }
+                negated = false;
+                index += 2;
+            }
+            "-m" | "--match" => {
+                let module = next?;
+                comment_match = module == "comment";
+                if !matches!(
+                    (module, protocol),
+                    ("tcp", Some(Protocol::Tcp))
+                        | ("udp", Some(Protocol::Udp))
+                        | ("icmp", Some(Protocol::Icmp))
+                        | ("icmp6", Some(Protocol::Icmpv6))
+                        | ("comment", _)
+                ) {
+                    analyzable = false;
+                }
+                index += 2;
+            }
+            "--comment" if comment_match => {
+                let _ = next?;
+                index += 2;
+            }
+            _ => {
+                // Extensions, inversion, and options outside the proven
+                // predicate subset stay possible conflicts, never exact rules.
+                analyzable = false;
+                index += 1;
+            }
+        }
+    }
+    if !saw_target {
+        return None;
+    }
+    Some(ObservedFirewallRule {
+        family,
+        table: format!("iptables-legacy/{table}"),
+        chain: chain.to_owned(),
+        hook,
+        priority: None,
+        handle: None,
+        owner: Ownership::Unknown,
+        verdict,
+        source_subnets,
+        destination_subnets,
+        protocol,
+        destination_ports,
+        input_interfaces,
+        address_family: Some(family),
+        analyzable,
+    })
+}
+
+fn legacy_hook(chain: &str) -> Hook {
+    match chain {
+        "PREROUTING" => Hook::Prerouting,
+        "INPUT" => Hook::Input,
+        "FORWARD" => Hook::Forward,
+        "POSTROUTING" => Hook::Postrouting,
+        _ => Hook::Unknown,
+    }
+}
+
+fn parse_legacy_network(value: &str) -> Option<ipnet::IpNet> {
+    value
+        .parse()
+        .ok()
+        .or_else(|| value.parse::<IpAddr>().ok().map(ipnet::IpNet::from))
+}
+
+fn parse_legacy_port_range(value: &str) -> Option<PortRange> {
+    let (start, end) = value
+        .split_once(':')
+        .or_else(|| value.split_once('-'))
+        .unwrap_or((value, value));
+    let start = start.parse().ok()?;
+    let end = end.parse().ok()?;
+    (start <= end).then_some(PortRange { start, end })
 }
 
 fn parse_version(bytes: &[u8]) -> Option<String> {
@@ -269,7 +1775,8 @@ fn parse_nftables(bytes: &[u8]) -> Option<BackendObservation> {
     let entries = document.get("nftables")?.as_array()?;
     let mut hooks = Vec::new();
     let mut resources = Vec::new();
-    let mut limitations = vec!["unrecognized expressions and ownership remain unknown".into()];
+    let rules = parse_nftables_rules(entries);
+    let mut limitations = vec![NFTABLES_OWNERSHIP_LIMITATION.into()];
     for entry in entries {
         let Some(chain) = entry.get("chain") else {
             continue;
@@ -284,6 +1791,7 @@ fn parse_nftables(bytes: &[u8]) -> Option<BackendObservation> {
                 "input" => Hook::Input,
                 "forward" => Hook::Forward,
                 "prerouting" => Hook::Prerouting,
+                "postrouting" => Hook::Postrouting,
                 "output" => Hook::Output,
                 _ => {
                     limitations.push(format!("unrecognized nftables hook {hook_name}"));
@@ -345,8 +1853,819 @@ fn parse_nftables(bytes: &[u8]) -> Option<BackendObservation> {
         generation: 0,
         hooks,
         resources,
+        rules,
         limitations,
     })
+}
+
+/// Parses the conflict-relevant, conservative subset of an nftables listing.
+/// Unknown expressions remain marked unanalyzable rather than being discarded.
+pub fn parse_nft_rule_observations(bytes: &[u8]) -> Option<Vec<ObservedFirewallRule>> {
+    let document: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let entries = document.get("nftables")?.as_array()?;
+    Some(parse_nftables_rules(entries))
+}
+
+#[derive(Clone, Copy)]
+struct ChainContext {
+    hook: Hook,
+    priority: Option<i32>,
+}
+
+fn nft_family(value: &str) -> Vec<AddressFamily> {
+    match value {
+        "ip" => vec![AddressFamily::Ipv4],
+        "ip6" => vec![AddressFamily::Ipv6],
+        "inet" => vec![AddressFamily::Ipv4, AddressFamily::Ipv6],
+        _ => Vec::new(),
+    }
+}
+
+fn parse_nftables_rules(entries: &[serde_json::Value]) -> Vec<ObservedFirewallRule> {
+    let mut chains = BTreeMap::new();
+    for entry in entries {
+        let Some(chain) = entry.get("chain") else {
+            continue;
+        };
+        let (Some(family), Some(table), Some(name), Some(hook)) = (
+            chain.get("family").and_then(serde_json::Value::as_str),
+            chain.get("table").and_then(serde_json::Value::as_str),
+            chain.get("name").and_then(serde_json::Value::as_str),
+            chain.get("hook").and_then(serde_json::Value::as_str),
+        ) else {
+            continue;
+        };
+        let hook = nft_hook(hook);
+        let priority = chain
+            .get("prio")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok());
+        chains.insert(
+            (family.to_owned(), table.to_owned(), name.to_owned()),
+            ChainContext { hook, priority },
+        );
+    }
+    let regular_chains = observe_regular_chains(entries, &chains);
+
+    let mut rules = Vec::new();
+    for entry in entries {
+        if let Some(chain) = entry.get("chain") {
+            if chain.get("policy").and_then(serde_json::Value::as_str) == Some("drop") {
+                let family = chain.get("family").and_then(serde_json::Value::as_str);
+                let table = chain
+                    .get("table")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                let name = chain
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                let hook = chain
+                    .get("hook")
+                    .and_then(serde_json::Value::as_str)
+                    .map(nft_hook)
+                    .unwrap_or(Hook::Unknown);
+                if table == "manyfw" && family == Some("inet") {
+                    continue;
+                }
+                let mut families = family.map(nft_family).unwrap_or_default();
+                if families.is_empty() {
+                    // A malformed or unsupported family is not evidence that
+                    // the base-chain drop cannot affect IP traffic.
+                    families.extend([AddressFamily::Ipv4, AddressFamily::Ipv6]);
+                }
+                let identifying_state_known = family.is_some()
+                    && chain
+                        .get("table")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some()
+                    && chain
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some()
+                    && hook != Hook::Unknown;
+                for address_family in families {
+                    rules.push(ObservedFirewallRule {
+                        family: address_family,
+                        table: table.into(),
+                        chain: name.into(),
+                        hook,
+                        priority: chain
+                            .get("prio")
+                            .and_then(serde_json::Value::as_i64)
+                            .and_then(|value| i32::try_from(value).ok()),
+                        handle: None,
+                        owner: Ownership::Unknown,
+                        verdict: ObservedRuleVerdict::PolicyDrop,
+                        source_subnets: Vec::new(),
+                        destination_subnets: Vec::new(),
+                        protocol: None,
+                        destination_ports: Vec::new(),
+                        input_interfaces: Vec::new(),
+                        address_family: None,
+                        analyzable: identifying_state_known,
+                    });
+                }
+            }
+            continue;
+        }
+        let Some(rule) = entry.get("rule") else {
+            continue;
+        };
+        let family = rule.get("family").and_then(serde_json::Value::as_str);
+        let table = rule.get("table").and_then(serde_json::Value::as_str);
+        let chain = rule.get("chain").and_then(serde_json::Value::as_str);
+        if family == Some("inet") && table == Some("manyfw") {
+            continue;
+        }
+        let (Some(family), Some(table), Some(chain)) = (family, table, chain) else {
+            rules.extend(unclassified_nft_rule(rule, family, table, chain));
+            continue;
+        };
+        let key = (family.to_owned(), table.to_owned(), chain.to_owned());
+        if let Some(context) = chains.get(&key) {
+            let mut parsed = parse_nft_rule(
+                rule,
+                family,
+                table,
+                chain,
+                context.hook,
+                context.priority,
+                &regular_chains.empty,
+            );
+            rules.append(&mut parsed);
+            continue;
+        }
+        // A regular chain runs only when a base chain jumps into it. When
+        // every way in is known, its rules belong to those hooks; anything
+        // else keeps an unknown hook. The conditions on the way in are not
+        // modelled, so a rule in a regular chain is never fully analyzable.
+        let Some(entry_points) = regular_chains.entry_points.get(&key) else {
+            let mut parsed = parse_nft_rule(
+                rule,
+                family,
+                table,
+                chain,
+                Hook::Unknown,
+                None,
+                &regular_chains.empty,
+            );
+            for observed in &mut parsed {
+                observed.analyzable = false;
+            }
+            rules.append(&mut parsed);
+            continue;
+        };
+        for context in entry_points {
+            let mut parsed = parse_nft_rule(
+                rule,
+                family,
+                table,
+                chain,
+                context.hook,
+                context.priority,
+                &regular_chains.empty,
+            );
+            for observed in &mut parsed {
+                observed.analyzable = false;
+            }
+            rules.append(&mut parsed);
+        }
+    }
+    rules.sort_by(|left, right| {
+        (
+            left.family,
+            &left.table,
+            &left.chain,
+            left.handle,
+            left.verdict,
+        )
+            .cmp(&(
+                right.family,
+                &right.table,
+                &right.chain,
+                right.handle,
+                right.verdict,
+            ))
+    });
+    rules
+}
+
+type NftChainKey = (String, String, String);
+
+/// Object kinds `nft --json list ruleset` emits as flat listing entries.
+const NFT_LISTING_OBJECTS: &[&str] = &[
+    "metainfo",
+    "table",
+    "chain",
+    "rule",
+    "set",
+    "map",
+    "element",
+    "flowtable",
+    "counter",
+    "quota",
+    "limit",
+    "secmark",
+    "synproxy",
+    "ct helper",
+    "ct timeout",
+    "ct expectation",
+];
+
+#[derive(Default)]
+struct RegularChains {
+    /// Declared regular chains that hold no rule at all. Nothing is listed
+    /// for a malformed or inconsistent listing.
+    empty: BTreeSet<NftChainKey>,
+    /// The hooks each regular chain provably runs on; see
+    /// [`observe_regular_chains`]. Chains left out keep an unknown hook.
+    entry_points: BTreeMap<NftChainKey, Vec<ChainContext>>,
+}
+
+/// Resolves, for each regular chain whose every entry is provably a jump or
+/// goto path starting at base chains with known hooks, the distinct hooks it
+/// runs on (priority kept only when all base chains of that hook agree).
+///
+/// A chain is left out, and so keeps an unknown hook, when no base chain
+/// reaches it, when it can be entered from a chain whose own hook is unknown
+/// (a base chain on an unrecognized hook, or an unreached chain), or when a
+/// verdict held in a named set or map targets it (the lookup site is not
+/// resolved). Nothing is resolved at all (the default value) when the listing
+/// is malformed or inconsistent: a listing entry that is not a single
+/// known listing object, a chain, rule, or transfer that cannot be placed, a rule whose
+/// expression list is missing or holds anything but single-statement objects, a chain declared twice, a rule in an undeclared
+/// chain, or a transfer to anything but a declared regular chain.
+///
+/// A chain reached from an output or postrouting base chain also keeps an
+/// unknown hook: locally generated traffic crosses those hooks before it is
+/// delivered to INPUT, which the per-path hook model does not represent.
+fn observe_regular_chains(
+    entries: &[serde_json::Value],
+    base_chains: &BTreeMap<NftChainKey, ChainContext>,
+) -> RegularChains {
+    let text = |value: &serde_json::Value, key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let mut edges: BTreeMap<NftChainKey, BTreeSet<String>> = BTreeMap::new();
+    let mut unknown_entry: BTreeSet<NftChainKey> = BTreeSet::new();
+    let mut declared: BTreeSet<NftChainKey> = BTreeSet::new();
+    let mut all_chains: BTreeSet<NftChainKey> = BTreeSet::new();
+    let mut rules_in_chain: BTreeSet<NftChainKey> = BTreeSet::new();
+    for entry in entries {
+        // One known listing object per entry: an entry holding several would
+        // let one hide another, and anything else (a command envelope such
+        // as `add`, an object kind this parser does not know) may carry
+        // rules or chains it would not see.
+        let listed = entry
+            .as_object()
+            .filter(|object| object.len() == 1)
+            .and_then(|object| object.keys().next())
+            .is_some_and(|kind| NFT_LISTING_OBJECTS.contains(&kind.as_str()));
+        if !listed {
+            return RegularChains::default();
+        }
+        if let Some(chain) = entry.get("chain") {
+            let identified = text(chain, "family").is_some()
+                && text(chain, "table").is_some()
+                && text(chain, "name").is_some();
+            let hook_readable = chain
+                .get("hook")
+                .is_none_or(|hook| hook.is_null() || hook.is_string());
+            if !identified || !hook_readable {
+                return RegularChains::default();
+            }
+            if let (Some(family), Some(table), Some(name)) = (
+                text(chain, "family"),
+                text(chain, "table"),
+                text(chain, "name"),
+            ) {
+                let key = (family, table, name);
+                if !all_chains.insert(key.clone()) {
+                    // Declared twice: which declaration holds is unknown.
+                    return RegularChains::default();
+                }
+                if !base_chains.contains_key(&key) {
+                    declared.insert(key);
+                }
+            }
+            continue;
+        }
+        if let Some(rule) = entry.get("rule") {
+            let (Some(family), Some(table), Some(chain)) = (
+                text(rule, "family"),
+                text(rule, "table"),
+                text(rule, "chain"),
+            ) else {
+                return RegularChains::default();
+            };
+            let mut targets = BTreeSet::new();
+            // Every statement must be a single-key object: anything else is
+            // not a listing this parser can read unambiguously.
+            let well_formed = rule
+                .get("expr")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|expressions| {
+                    expressions.iter().all(|expression| {
+                        expression
+                            .as_object()
+                            .is_some_and(|statement| statement.len() == 1)
+                    })
+                });
+            if !well_formed || !collect_nft_transfer_targets(rule, &mut targets) {
+                return RegularChains::default();
+            }
+            let key = (family, table, chain);
+            rules_in_chain.insert(key.clone());
+            edges.entry(key).or_default().extend(targets);
+            continue;
+        }
+        // Sets, maps, and any other object may hold verdicts whose lookup
+        // site this parser does not resolve.
+        for object in entry.as_object().into_iter().flat_map(|map| map.values()) {
+            let mut targets = BTreeSet::new();
+            if !collect_nft_transfer_targets(object, &mut targets) {
+                return RegularChains::default();
+            }
+            if targets.is_empty() {
+                continue;
+            }
+            let (Some(family), Some(table)) = (text(object, "family"), text(object, "table"))
+            else {
+                return RegularChains::default();
+            };
+            unknown_entry.extend(
+                targets
+                    .into_iter()
+                    .map(|target| (family.clone(), table.clone(), target)),
+            );
+        }
+    }
+
+    // Narrowing needs a self-consistent listing: every rule sits in a
+    // declared chain and every transfer targets a declared regular chain
+    // (the kernel never lets a rule jump to a base chain).
+    let consistent = edges.iter().all(|(source, targets)| {
+        all_chains.contains(source)
+            && targets.iter().all(|target| {
+                declared.contains(&(source.0.clone(), source.1.clone(), target.clone()))
+            })
+    }) && unknown_entry.iter().all(|chain| declared.contains(chain));
+    if !consistent {
+        return RegularChains::default();
+    }
+
+    let reachable_from = |start: &NftChainKey| {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![start.clone()];
+        while let Some(current) = pending.pop() {
+            for target in edges.get(&current).into_iter().flatten() {
+                let next = (current.0.clone(), current.1.clone(), target.clone());
+                if !base_chains.contains_key(&next) && seen.insert(next.clone()) {
+                    pending.push(next);
+                }
+            }
+        }
+        seen
+    };
+    let mut contexts: BTreeMap<NftChainKey, Vec<ChainContext>> = BTreeMap::new();
+    for (base, context) in base_chains {
+        for chain in reachable_from(base) {
+            if matches!(
+                context.hook,
+                Hook::Unknown | Hook::Output | Hook::Postrouting
+            ) {
+                unknown_entry.insert(chain);
+            } else {
+                contexts.entry(chain).or_default().push(*context);
+            }
+        }
+    }
+    // A chain no base chain reaches has an unknown hook, and so does
+    // everything it transfers to.
+    unknown_entry.extend(
+        declared
+            .iter()
+            .chain(edges.keys())
+            .filter(|chain| !base_chains.contains_key(*chain) && !contexts.contains_key(*chain))
+            .cloned(),
+    );
+    for start in unknown_entry.clone() {
+        unknown_entry.extend(reachable_from(&start));
+    }
+    let entry_points = contexts
+        .into_iter()
+        .filter(|(chain, _)| !unknown_entry.contains(chain))
+        .map(|(chain, reaching)| {
+            let mut by_hook: BTreeMap<Hook, BTreeSet<Option<i32>>> = BTreeMap::new();
+            for context in reaching {
+                by_hook
+                    .entry(context.hook)
+                    .or_default()
+                    .insert(context.priority);
+            }
+            let entry_points = by_hook
+                .into_iter()
+                .map(|(hook, priorities)| ChainContext {
+                    hook,
+                    priority: if priorities.len() == 1 {
+                        priorities.into_iter().next().flatten()
+                    } else {
+                        None
+                    },
+                })
+                .collect();
+            (chain, entry_points)
+        })
+        .collect();
+    let empty = declared
+        .iter()
+        .filter(|chain| !rules_in_chain.contains(*chain))
+        .cloned()
+        .collect();
+    RegularChains {
+        empty,
+        entry_points,
+    }
+}
+
+/// Collects every `jump`/`goto` target nested anywhere in `value` (including
+/// inline verdict maps). Returns false when a transfer has no readable target.
+fn collect_nft_transfer_targets(value: &serde_json::Value, targets: &mut BTreeSet<String>) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().all(|(key, nested)| {
+            if key == "jump" || key == "goto" {
+                let Some(target) = nested.get("target").and_then(serde_json::Value::as_str) else {
+                    return false;
+                };
+                targets.insert(target.to_owned());
+                true
+            } else {
+                collect_nft_transfer_targets(nested, targets)
+            }
+        }),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .all(|nested| collect_nft_transfer_targets(nested, targets)),
+        _ => true,
+    }
+}
+
+fn unclassified_nft_rule(
+    rule: &serde_json::Value,
+    family: Option<&str>,
+    table: Option<&str>,
+    chain: Option<&str>,
+) -> Vec<ObservedFirewallRule> {
+    let mut families = family.map(nft_family).unwrap_or_default();
+    if families.is_empty() {
+        families.extend([AddressFamily::Ipv4, AddressFamily::Ipv6]);
+    }
+    families
+        .into_iter()
+        .map(|address_family| ObservedFirewallRule {
+            family: address_family,
+            table: table.unwrap_or("unknown").into(),
+            chain: chain.unwrap_or("unknown").into(),
+            hook: Hook::Unknown,
+            priority: None,
+            handle: rule.get("handle").and_then(serde_json::Value::as_u64),
+            owner: Ownership::Unknown,
+            verdict: ObservedRuleVerdict::Unknown,
+            source_subnets: Vec::new(),
+            destination_subnets: Vec::new(),
+            protocol: None,
+            destination_ports: Vec::new(),
+            input_interfaces: Vec::new(),
+            address_family: None,
+            analyzable: false,
+        })
+        .collect()
+}
+
+fn nft_hook(value: &str) -> Hook {
+    match value {
+        "input" => Hook::Input,
+        "forward" => Hook::Forward,
+        "prerouting" => Hook::Prerouting,
+        "postrouting" => Hook::Postrouting,
+        "output" => Hook::Output,
+        _ => Hook::Unknown,
+    }
+}
+
+fn parse_nft_rule(
+    rule: &serde_json::Value,
+    family: &str,
+    table: &str,
+    chain: &str,
+    hook: Hook,
+    priority: Option<i32>,
+    empty_chains: &BTreeSet<NftChainKey>,
+) -> Vec<ObservedFirewallRule> {
+    if nft_family(family).is_empty() {
+        return unclassified_nft_rule(rule, Some(family), Some(table), Some(chain));
+    }
+    if is_transfer_to_empty_chain(rule, family, table, empty_chains) {
+        return Vec::new();
+    }
+    let Some(expressions) = rule.get("expr").and_then(serde_json::Value::as_array) else {
+        return nft_family(family)
+            .into_iter()
+            .map(|address_family| ObservedFirewallRule {
+                family: address_family,
+                table: table.into(),
+                chain: chain.into(),
+                hook,
+                priority,
+                handle: rule.get("handle").and_then(serde_json::Value::as_u64),
+                owner: Ownership::Unknown,
+                verdict: ObservedRuleVerdict::Unknown,
+                source_subnets: Vec::new(),
+                destination_subnets: Vec::new(),
+                protocol: None,
+                destination_ports: Vec::new(),
+                input_interfaces: Vec::new(),
+                address_family: None,
+                analyzable: false,
+            })
+            .collect();
+    };
+    let mut verdict = ObservedRuleVerdict::Other;
+    let mut matches = NftMatchState::default();
+    let mut analyzable = true;
+    for expression in expressions {
+        if expression.get("counter").is_some() {
+            continue;
+        }
+        if expression.get("masquerade").is_some()
+            || expression.get("snat").is_some()
+            || expression.get("dnat").is_some()
+        {
+            continue;
+        }
+        if let Some(value) = expression.get("drop") {
+            if !value.is_null() {
+                analyzable = false;
+            }
+            verdict = ObservedRuleVerdict::Drop;
+            break;
+        }
+        if let Some(value) = expression.get("reject") {
+            let _ = value;
+            verdict = ObservedRuleVerdict::Reject;
+            break;
+        }
+        if expression.get("accept").is_some() {
+            verdict = ObservedRuleVerdict::Accept;
+            break;
+        }
+        if expression.get("jump").is_some() || expression.get("goto").is_some() {
+            verdict = ObservedRuleVerdict::Unknown;
+            analyzable = false;
+            break;
+        }
+        if let Some(matcher) = expression.get("match") {
+            if !parse_nft_match(matcher, &mut matches) {
+                analyzable = false;
+            }
+            continue;
+        }
+        analyzable = false;
+        verdict = ObservedRuleVerdict::Unknown;
+        break;
+    }
+    if verdict == ObservedRuleVerdict::Other && !analyzable {
+        // Unsupported terminal statements (for example a verdict map) can
+        // hide a drop even when no literal drop expression was recognized.
+        verdict = ObservedRuleVerdict::Unknown;
+    }
+    if !matches!(
+        verdict,
+        ObservedRuleVerdict::Drop | ObservedRuleVerdict::Reject | ObservedRuleVerdict::Unknown
+    ) {
+        return Vec::new();
+    }
+    let families = nft_family(family);
+    let handle = rule.get("handle").and_then(serde_json::Value::as_u64);
+    families
+        .into_iter()
+        .map(|family| ObservedFirewallRule {
+            family,
+            table: table.into(),
+            chain: chain.into(),
+            hook,
+            priority,
+            handle,
+            owner: Ownership::Unknown,
+            verdict,
+            source_subnets: matches.source_subnets.clone(),
+            destination_subnets: matches.destination_subnets.clone(),
+            protocol: matches.protocol,
+            destination_ports: matches.destination_ports.clone(),
+            input_interfaces: matches.input_interfaces.clone(),
+            address_family: matches.address_family,
+            analyzable,
+        })
+        .collect()
+}
+
+/// xtables match extensions verified never to drop a packet themselves.
+/// An xtables match can set `hotdrop` (for example `hashlimit` when it cannot
+/// allocate an entry), and nft_compat turns that into a drop. `addrtype` has
+/// no hotdrop path in Linux 5.10 through 6.8 (net/netfilter/xt_addrtype.c).
+const NON_DROPPING_XT_MATCHES: &[&str] = &["addrtype"];
+
+/// True for a rule that does nothing to any packet: only plain counters and
+/// the verified xtables match, ending in a `jump` to a chain that holds no
+/// rule in the observed listing. Entering an empty chain by `jump` returns to
+/// the next rule at once, so the rule changes neither the packet's contents,
+/// nor its verdict, nor where evaluation continues, whatever it matches.
+/// A `goto` is different (it returns to the caller's caller, skipping the
+/// rest of the chain), and a native match may consult stateful objects, so
+/// neither qualifies. Any other statement, extension, or target leaves the
+/// rule to the ordinary analysis, where a transfer is a possible drop.
+fn is_transfer_to_empty_chain(
+    rule: &serde_json::Value,
+    family: &str,
+    table: &str,
+    empty_chains: &BTreeSet<NftChainKey>,
+) -> bool {
+    let Some((transfer, predicates)) = rule
+        .get("expr")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|expressions| expressions.split_last())
+    else {
+        return false;
+    };
+    // The single `(name, value)` of a well-formed statement object.
+    fn statement(expression: &serde_json::Value) -> Option<(&str, &serde_json::Value)> {
+        expression
+            .as_object()
+            .filter(|object| object.len() == 1)
+            .and_then(|object| object.iter().next())
+            .map(|(key, value)| (key.as_str(), value))
+    }
+    let targets_empty_chain = statement(transfer).is_some_and(|(key, value)| {
+        key == "jump"
+            && value
+                .as_object()
+                .filter(|object| object.len() == 1)
+                .and_then(|object| object.get("target"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|target| {
+                    empty_chains.contains(&(family.to_owned(), table.to_owned(), target.to_owned()))
+                })
+    });
+    targets_empty_chain
+        && predicates.iter().all(|expression| {
+            statement(expression).is_some_and(|(key, value)| match key {
+                // A bare counter; a named counter or quota reference is not.
+                "counter" => value.as_object().is_some_and(|counter| {
+                    counter
+                        .keys()
+                        .all(|field| field == "packets" || field == "bytes")
+                }),
+                "xt" => {
+                    value.get("type").and_then(serde_json::Value::as_str) == Some("match")
+                        && value
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|name| NON_DROPPING_XT_MATCHES.contains(&name))
+                }
+                _ => false,
+            })
+        })
+}
+
+#[derive(Default)]
+struct NftMatchState {
+    source_subnets: Vec<ipnet::IpNet>,
+    destination_subnets: Vec<ipnet::IpNet>,
+    protocol: Option<Protocol>,
+    destination_ports: Vec<PortRange>,
+    input_interfaces: Vec<String>,
+    address_family: Option<AddressFamily>,
+}
+
+fn parse_nft_match(matcher: &serde_json::Value, state: &mut NftMatchState) -> bool {
+    let (Some(operator), Some(left), Some(right)) = (
+        matcher.get("op").and_then(serde_json::Value::as_str),
+        matcher.get("left"),
+        matcher.get("right"),
+    ) else {
+        return false;
+    };
+    if operator != "==" {
+        return false;
+    }
+    if left
+        .get("meta")
+        .and_then(|value| value.get("key"))
+        .and_then(serde_json::Value::as_str)
+        == Some("iifname")
+    {
+        // `@name` is a set reference, not an interface called "@name": it is
+        // kept so a change of set is still observed, but the core never reads
+        // it as an exact name and the rule is not fully analyzable.
+        return right
+            .as_str()
+            .filter(|value| !value.contains('*'))
+            .is_some_and(|value| {
+                state.input_interfaces.push(value.into());
+                !value.starts_with('@')
+            });
+    }
+    if left
+        .get("meta")
+        .and_then(|value| value.get("key"))
+        .and_then(serde_json::Value::as_str)
+        == Some("nfproto")
+    {
+        state.address_family = match right.as_str() {
+            Some("ipv4") => Some(AddressFamily::Ipv4),
+            Some("ipv6") => Some(AddressFamily::Ipv6),
+            _ => return false,
+        };
+        return true;
+    }
+    if left
+        .get("meta")
+        .and_then(|value| value.get("key"))
+        .and_then(serde_json::Value::as_str)
+        == Some("l4proto")
+    {
+        state.protocol = match right.as_str() {
+            Some("tcp") => Some(Protocol::Tcp),
+            Some("udp") => Some(Protocol::Udp),
+            Some("icmp") => Some(Protocol::Icmp),
+            Some("ipv6-icmp") => Some(Protocol::Icmpv6),
+            _ => return false,
+        };
+        return true;
+    }
+    let Some(payload) = left.get("payload") else {
+        return false;
+    };
+    let (Some(payload_protocol), Some(field)) = (
+        payload.get("protocol").and_then(serde_json::Value::as_str),
+        payload.get("field").and_then(serde_json::Value::as_str),
+    ) else {
+        return false;
+    };
+    match (payload_protocol, field) {
+        ("ip", "saddr") | ("ip6", "saddr") => {
+            let Some(network) = parse_ip_network(right) else {
+                return false;
+            };
+            state.source_subnets.push(network);
+            true
+        }
+        ("ip", "daddr") | ("ip6", "daddr") => {
+            let Some(network) = parse_ip_network(right) else {
+                return false;
+            };
+            state.destination_subnets.push(network);
+            true
+        }
+        ("tcp", "dport") | ("udp", "dport") => {
+            let Some(port) = right.as_u64().and_then(|value| u16::try_from(value).ok()) else {
+                return false;
+            };
+            state.destination_ports.push(PortRange {
+                start: port,
+                end: port,
+            });
+            let observed = if payload_protocol == "tcp" {
+                Protocol::Tcp
+            } else {
+                Protocol::Udp
+            };
+            if state.protocol.is_some_and(|value| value != observed) {
+                return false;
+            }
+            state.protocol = Some(observed);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn parse_ip_network(value: &serde_json::Value) -> Option<ipnet::IpNet> {
+    if let Some(address) = value.as_str() {
+        if let Ok(network) = address.parse() {
+            return Some(network);
+        }
+        let address: IpAddr = address.parse().ok()?;
+        return Some(ipnet::IpNet::from(address));
+    }
+    let prefix = value.get("prefix")?;
+    let address: IpAddr = prefix.get("addr")?.as_str()?.parse().ok()?;
+    let length: u8 = prefix.get("len")?.as_u64()?.try_into().ok()?;
+    ipnet::IpNet::new(address, length).ok()
 }
 
 fn parse_iptables(bytes: &[u8], family: AddressFamily) -> Option<BackendObservation> {
@@ -396,6 +2715,7 @@ fn parse_iptables(bytes: &[u8], family: AddressFamily) -> Option<BackendObservat
         generation: 0,
         hooks,
         resources,
+        rules: Vec::new(),
         limitations: vec![
             "iptables-save does not expose reliable hook priority or chain ownership metadata"
                 .into(),
@@ -404,199 +2724,4 @@ fn parse_iptables(bytes: &[u8], family: AddressFamily) -> Option<BackendObservat
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeMap;
-
-    struct FixtureRunner(BTreeMap<&'static str, Result<Vec<u8>, FirewallObservationError>>);
-    impl ReadOnlyRunner for FixtureRunner {
-        fn run(
-            &self,
-            program: &'static str,
-            _: &[&str],
-        ) -> Result<Vec<u8>, FirewallObservationError> {
-            self.0
-                .get(program)
-                .cloned()
-                .unwrap_or(Err(FirewallObservationError::Unavailable { program }))
-        }
-    }
-
-    struct VersionRunner {
-        hook: &'static str,
-        fail_ipv6: bool,
-    }
-    impl ReadOnlyRunner for VersionRunner {
-        fn run(
-            &self,
-            program: &'static str,
-            args: &[&str],
-        ) -> Result<Vec<u8>, FirewallObservationError> {
-            let output = match (program, args.first().copied()) {
-                ("nft", Some("-j")) => format!(r#"{{"nftables":[{{"chain":{{"family":"ip","table":"filter","name":"input","hook":"{}","prio":0}}}}]}}"#, self.hook).into_bytes(),
-                ("nft", Some("--version")) => b"nftables v1.1.3".to_vec(),
-                ("iptables-save", _) => b"# generated\n:INPUT ACCEPT [0:0]\nCOMMIT\n".to_vec(),
-                ("ip6tables-save", _) if self.fail_ipv6 => return Err(FirewallObservationError::PermissionDenied),
-                ("ip6tables-save", _) => b"# generated\n:INPUT ACCEPT [0:0]\nCOMMIT\n".to_vec(),
-                ("iptables", _) => b"iptables v1.8.11".to_vec(),
-                ("ip6tables", _) => b"ip6tables v1.8.11".to_vec(),
-                _ => return Err(FirewallObservationError::Unavailable { program }),
-            };
-            Ok(output)
-        }
-    }
-
-    #[test]
-    fn nftables_observation_keeps_unlabelled_ownership_unknown_and_reads_hook_priority() {
-        let data = br#"{"nftables":[{"chain":{"family":"inet","table":"filter","name":"input","type":"filter","hook":"input","prio":0,"policy":"accept"}},{"chain":{"family":"inet","table":"filter","name":"forward","type":"filter","hook":"forward","prio":10,"policy":"accept"}}]}"#;
-        let value = parse_nftables(data).unwrap();
-        assert_eq!(value.hooks.len(), 2);
-        assert_eq!(value.hooks[0].priority, Some(0));
-        assert_eq!(value.mode, BackendMode::Unknown);
-        assert_eq!(value.resources[0].ownership, Ownership::Unknown);
-        assert_eq!(value.resources.len(), 4);
-    }
-
-    #[test]
-    fn docker_user_presence_does_not_prove_mode_or_ownership() {
-        let value = parse_iptables(b"# generated\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:DOCKER-USER - [0:0]\nCOMMIT\n", AddressFamily::Ipv4).unwrap();
-        assert_eq!(value.mode, BackendMode::Unknown);
-        assert!(
-            value
-                .resources
-                .iter()
-                .all(|r| r.ownership == Ownership::Unknown)
-        );
-        assert!(
-            value
-                .resources
-                .iter()
-                .any(|r| r.name == "INPUT" && r.ownership == Ownership::Unknown)
-        );
-    }
-
-    #[test]
-    fn unavailable_managers_produce_incomplete_observation_not_empty_success() {
-        let runner = FixtureRunner(BTreeMap::new());
-        let observed = observe_with(&runner);
-        assert_eq!(observed.complete, CapabilityState::Unknown);
-        assert!(observed.observations.is_empty());
-        assert_eq!(observed.limitations.len(), 4);
-    }
-
-    #[test]
-    fn permission_failures_are_reported_as_unknown_not_empty_rulesets() {
-        let runner = FixtureRunner(BTreeMap::from([
-            ("nft", Err(FirewallObservationError::PermissionDenied)),
-            (
-                "iptables-save",
-                Err(FirewallObservationError::PermissionDenied),
-            ),
-            (
-                "ip6tables-save",
-                Err(FirewallObservationError::PermissionDenied),
-            ),
-        ]));
-        let observed = observe_with(&runner);
-        assert_eq!(observed.complete, CapabilityState::Unknown);
-        assert!(observed.observations.is_empty());
-        assert!(
-            observed
-                .limitations
-                .iter()
-                .any(|value| value.contains("permission denied"))
-        );
-    }
-
-    #[test]
-    fn simultaneous_nftables_and_iptables_are_preserved_in_stable_order() {
-        let observed = observe_with(&VersionRunner {
-            hook: "input",
-            fail_ipv6: false,
-        });
-        assert_eq!(observed.observations.len(), 2);
-        assert_eq!(observed.observations[0].backend, BackendKind::Nftables);
-        assert_eq!(observed.observations[1].backend, BackendKind::Iptables);
-        assert_eq!(observed.complete, CapabilityState::Supported);
-    }
-
-    #[test]
-    fn one_failed_ip_family_preserves_other_family_coverage() {
-        let observed = observe_with(&VersionRunner {
-            hook: "input",
-            fail_ipv6: true,
-        });
-        assert_eq!(observed.complete, CapabilityState::Supported);
-        let iptables = observed
-            .observations
-            .iter()
-            .find(|value| value.backend == BackendKind::Iptables)
-            .unwrap();
-        assert!(
-            iptables
-                .resources
-                .iter()
-                .any(|value| value.family == AddressFamily::Ipv4)
-        );
-        assert_eq!(
-            observed.family_completeness[&(BackendKind::Iptables, AddressFamily::Ipv4)],
-            CapabilityState::Supported
-        );
-        assert_eq!(
-            observed.family_completeness[&(BackendKind::Iptables, AddressFamily::Ipv6)],
-            CapabilityState::Unknown
-        );
-        assert!(
-            !iptables
-                .resources
-                .iter()
-                .any(|value| value.family == AddressFamily::Ipv6)
-        );
-    }
-
-    #[test]
-    fn unrecognized_nft_hook_marks_the_observation_incomplete() {
-        let observed = observe_with(&VersionRunner {
-            hook: "ingress",
-            fail_ipv6: false,
-        });
-        assert_eq!(observed.complete, CapabilityState::Supported);
-        assert!(
-            observed
-                .observations
-                .iter()
-                .find(|value| value.backend == BackendKind::Nftables)
-                .unwrap()
-                .hooks
-                .iter()
-                .any(|hook| hook.hook == Hook::Unknown)
-        );
-        assert!(
-            observed
-                .limitations
-                .iter()
-                .any(|value| value.contains("unrecognized nftables hook"))
-        );
-    }
-
-    #[test]
-    fn comment_only_iptables_dump_is_not_mistaken_for_empty_complete_state() {
-        assert!(parse_iptables(b"# generated\n", AddressFamily::Ipv4).is_none());
-        assert!(
-            parse_iptables(b"# generated\n:INPUT ACCEPT [0:0]\n", AddressFamily::Ipv4).is_none()
-        );
-    }
-
-    #[test]
-    fn backend_version_output_is_parsed_without_conflating_manager_modes() {
-        assert_eq!(
-            parse_version(b"nftables v1.1.3 (Lester)").as_deref(),
-            Some("v1.1.3")
-        );
-        assert_eq!(
-            parse_version(b"iptables v1.8.11 (nf_tables)").as_deref(),
-            Some("v1.8.11")
-        );
-        assert_eq!(parse_version(b"version unknown"), None);
-    }
-}
+mod tests;

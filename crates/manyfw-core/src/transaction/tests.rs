@@ -1,0 +1,1098 @@
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn fresh_test_directory(label: &str) -> PathBuf {
+    for attempt in 0..100 {
+        let candidate = std::env::temp_dir().join(format!(
+            "manyfw-{label}-{}-{}-{attempt}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return candidate,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("failed to create test directory: {error}"),
+        }
+    }
+    panic!("could not allocate unique test directory")
+}
+
+#[test]
+fn confirmation_token_debug_output_is_redacted() {
+    let token = ConfirmationToken::from_secret("sensitive-test-token".into());
+    let debug = format!("{token:?}");
+    assert!(debug.contains("REDACTED"));
+    assert!(!debug.contains("sensitive-test-token"));
+}
+
+#[test]
+fn authorized_reboot_restoration_does_not_require_old_foreign_ruleset() {
+    let backend = Backend::new();
+    let store = Arc::new(MemoryStore::default());
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        store.clone(),
+        TestClock::at(100),
+        TestTokens,
+    );
+    runner.start(plan("reboot-scoped")).unwrap();
+    assert_eq!(
+        store
+            .load_change_artifact("reboot-scoped")
+            .unwrap()
+            .unwrap()
+            .document,
+        "{\"operation\":\"reviewed\"}"
+    );
+    *backend.current.lock().unwrap() = "new-boot-foreign-state".into();
+    backend.reboot_recovery.store(true, Ordering::Relaxed);
+    runner.rollback("reboot-scoped").unwrap();
+    assert_eq!(
+        store.load("reboot-scoped").unwrap().unwrap().state,
+        TransactionState::RolledBack
+    );
+    assert_eq!(
+        *backend.current.lock().unwrap(),
+        "restored-owned-with-new-foreign-state"
+    );
+}
+
+#[test]
+fn default_reboot_refusal_retains_whole_ruleset_divergence_guard() {
+    let backend = Backend::new();
+    let store = Arc::new(MemoryStore::default());
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        store.clone(),
+        TestClock::at(100),
+        TestTokens,
+    );
+    runner.start(plan("divergent")).unwrap();
+    *backend.current.lock().unwrap() = "missing-owned-or-divergent-foreign".into();
+    assert!(matches!(
+        runner.rollback("divergent"),
+        Err(TransactionError::OwnershipChanged)
+    ));
+    assert_eq!(
+        store.load("divergent").unwrap().unwrap().state,
+        TransactionState::RollbackFailure
+    );
+    assert_eq!(
+        *backend.current.lock().unwrap(),
+        "missing-owned-or-divergent-foreign"
+    );
+}
+
+#[test]
+fn corrupt_checkpoint_cannot_reach_authorized_reboot_hook() {
+    let backend = Backend::new();
+    let store = Arc::new(MemoryStore::default());
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        store.clone(),
+        TestClock::at(100),
+        TestTokens,
+    );
+    runner.start(plan("corrupt-reboot")).unwrap();
+    let mut record = store.load("corrupt-reboot").unwrap().unwrap();
+    record.checkpoint.as_mut().unwrap().integrity = "corrupt".into();
+    store.save(&record).unwrap();
+    backend.reboot_recovery.store(true, Ordering::Relaxed);
+    *backend.current.lock().unwrap() = "new-boot".into();
+    assert!(matches!(
+        runner.rollback("corrupt-reboot"),
+        Err(TransactionError::CorruptCheckpoint)
+    ));
+    assert_eq!(*backend.current.lock().unwrap(), "new-boot");
+}
+
+#[derive(Clone)]
+struct TestClock(ClockReading);
+impl TestClock {
+    fn at(seconds: u64) -> Self {
+        Self::with_boot(seconds, seconds, "test-boot")
+    }
+
+    fn with_boot(wall_clock_seconds: u64, monotonic_seconds: u64, boot_id: &str) -> Self {
+        Self(ClockReading {
+            wall_clock_seconds,
+            monotonic_seconds,
+            boot_id: boot_id.into(),
+        })
+    }
+}
+impl Clock for TestClock {
+    fn now(&self) -> Result<ClockReading> {
+        Ok(self.0.clone())
+    }
+}
+
+struct AdvancingClock(Mutex<std::collections::VecDeque<Result<ClockReading>>>);
+impl Clock for AdvancingClock {
+    fn now(&self) -> Result<ClockReading> {
+        let mut readings = self.0.lock().unwrap();
+        if readings.len() > 1 {
+            readings.pop_front().unwrap()
+        } else {
+            readings.front().unwrap().clone()
+        }
+    }
+}
+
+#[test]
+fn deadline_expiring_after_arm_or_applying_persistence_never_mutates() {
+    for readings in [vec![100, 101], vec![100, 100, 101]] {
+        let backend = Backend::new();
+        let store = Arc::new(MemoryStore::default());
+        let clock = AdvancingClock(Mutex::new(
+            readings
+                .into_iter()
+                .map(|seconds| Ok(TestClock::at(seconds).0))
+                .collect(),
+        ));
+        let runner = TransactionRunner::new(backend.clone(), store.clone(), clock, TestTokens);
+        let mut short = plan("expired-before-mutation");
+        short.deadline_seconds = 1;
+        assert!(matches!(
+            runner.start(short),
+            Err(TransactionError::Expired)
+        ));
+        assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(*backend.current.lock().unwrap(), "before");
+        let failed = store.load("expired-before-mutation").unwrap().unwrap();
+        assert_eq!(failed.state, TransactionState::Failure);
+        assert!(failed.confirmation_token_hash.is_none());
+        assert!(failed.post_apply_fingerprint.is_none());
+        assert_eq!(
+            failed
+                .confirmed_deadline
+                .unwrap()
+                .wall_clock_deadline_seconds,
+            101
+        );
+        // Failure is terminal: the worker can discard its arm without
+        // rollback, and another transaction can acquire the same domain.
+        runner.start(plan("next-after-expired-arm")).unwrap();
+        assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn uncertain_clock_after_arming_never_mutates() {
+    for final_reading in [
+        Err(TransactionError::Backend("clock unavailable".into())),
+        Ok(TestClock::with_boot(100, 100, "new-boot").0),
+    ] {
+        for after_persistence in [false, true] {
+            let backend = Backend::new();
+            let store = Arc::new(MemoryStore::default());
+            let mut readings = std::collections::VecDeque::from([Ok(TestClock::at(100).0)]);
+            if after_persistence {
+                readings.push_back(Ok(TestClock::at(100).0));
+            }
+            readings.push_back(final_reading.clone());
+            let runner = TransactionRunner::new(
+                backend.clone(),
+                store.clone(),
+                AdvancingClock(Mutex::new(readings)),
+                TestTokens,
+            );
+            assert!(
+                runner
+                    .start(plan("clock-uncertain-before-mutation"))
+                    .is_err()
+            );
+            assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(*backend.current.lock().unwrap(), "before");
+            assert_eq!(
+                store
+                    .load("clock-uncertain-before-mutation")
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                TransactionState::Failure
+            );
+        }
+    }
+}
+
+#[test]
+fn zero_duration_deadline_refuses_before_mutation() {
+    let backend = Backend::new();
+    let store = Arc::new(MemoryStore::default());
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        store.clone(),
+        TestClock::at(100),
+        TestTokens,
+    );
+    let mut immediate = plan("zero-duration");
+    immediate.deadline_seconds = 0;
+    assert_eq!(runner.start(immediate), Err(TransactionError::Expired));
+    assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        store.load("zero-duration").unwrap().unwrap().state,
+        TransactionState::Failure
+    );
+    runner.start(plan("after-zero-duration")).unwrap();
+}
+#[test]
+fn backend_refusal_before_mutation_fails_without_rollback_or_a_stuck_domain() {
+    let backend = Backend::new();
+    backend
+        .refuse_before_mutation
+        .store(true, Ordering::Relaxed);
+    let store = Arc::new(MemoryStore::default());
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        store.clone(),
+        TestClock::at(100),
+        TestTokens,
+    );
+    // The inner error is what the caller sees.
+    assert_eq!(
+        runner.start(plan("refused")),
+        Err(TransactionError::Backend("live target changed".into()))
+    );
+    let record = store.load("refused").unwrap().unwrap();
+    assert_eq!(record.state, TransactionState::Failure);
+    // Nothing was applied, so nothing may be recorded as applied or rolled
+    // back, even though the foreign fingerprint moved meanwhile.
+    assert_eq!(record.post_apply_fingerprint, None);
+    assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 0);
+    // The domain is free for the next transaction.
+    backend
+        .refuse_before_mutation
+        .store(false, Ordering::Relaxed);
+    *backend.current.lock().unwrap() = "before".into();
+    runner.start(plan("after-refusal")).unwrap();
+}
+
+#[test]
+fn backend_apply_error_of_unknown_extent_is_still_recovered() {
+    // Contrast: an ordinary apply error may have changed something, so it
+    // keeps going through recovery and is never downgraded to a refusal.
+    let backend = Backend::new();
+    backend.fail_apply.store(true, Ordering::Relaxed);
+    let store = Arc::new(MemoryStore::default());
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        store.clone(),
+        TestClock::at(100),
+        TestTokens,
+    );
+    assert!(runner.start(plan("unknown-extent")).is_err());
+    let record = store.load("unknown-extent").unwrap().unwrap();
+    assert_ne!(record.state, TransactionState::Failure);
+    assert_eq!(
+        record.post_apply_fingerprint.as_deref(),
+        Some("foreign-state-moved")
+    );
+}
+
+struct TestTokens;
+impl TokenSource for TestTokens {
+    fn token(&self) -> Result<String> {
+        Ok("test-token-never-persisted".into())
+    }
+}
+
+#[derive(Clone)]
+struct Backend {
+    apply_calls: Arc<std::sync::atomic::AtomicUsize>,
+    current: Arc<Mutex<String>>,
+    partial: Arc<AtomicBool>,
+    fail_rollback: Arc<AtomicBool>,
+    reboot_recovery: Arc<AtomicBool>,
+    /// `apply_record` refuses before changing anything, while foreign state
+    /// has moved since the checkpoint.
+    refuse_before_mutation: Arc<AtomicBool>,
+    /// `apply_record` fails without saying whether anything changed.
+    fail_apply: Arc<AtomicBool>,
+    rollback_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl Backend {
+    fn new() -> Self {
+        Self {
+            apply_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            current: Arc::new(Mutex::new("before".into())),
+            partial: Arc::new(AtomicBool::new(false)),
+            fail_rollback: Arc::new(AtomicBool::new(false)),
+            reboot_recovery: Arc::new(AtomicBool::new(false)),
+            refuse_before_mutation: Arc::new(AtomicBool::new(false)),
+            fail_apply: Arc::new(AtomicBool::new(false)),
+            rollback_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+}
+impl TransactionBackend for Backend {
+    fn change_artifact(&self, _: &TransactionPlan) -> Result<Option<ChangeArtifact>> {
+        Ok(Some(ChangeArtifact {
+            format: "test-document".into(),
+            version: 1,
+            document: "{\"operation\":\"reviewed\"}".into(),
+        }))
+    }
+    fn apply_record(
+        &self,
+        record: &TransactionRecord,
+        artifact: Option<&ChangeArtifact>,
+    ) -> Result<ApplyReport> {
+        assert_eq!(
+            artifact.as_ref().map(|artifact| artifact.document.as_str()),
+            Some("{\"operation\":\"reviewed\"}")
+        );
+        if self.refuse_before_mutation.load(Ordering::Relaxed) {
+            *self.current.lock().unwrap() = "foreign-state-moved".into();
+            return Err(TransactionError::RefusedBeforeMutation(Box::new(
+                TransactionError::Backend("live target changed".into()),
+            )));
+        }
+        if self.fail_apply.load(Ordering::Relaxed) {
+            *self.current.lock().unwrap() = "foreign-state-moved".into();
+            return Err(TransactionError::Backend("batch outcome unknown".into()));
+        }
+        self.apply(&record.plan)
+    }
+    fn restore_checkpoint_after_reboot(&self, record: &TransactionRecord) -> Result<bool> {
+        if !self.reboot_recovery.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        assert!(record.checkpoint.as_ref().unwrap().is_intact());
+        assert!(record.confirmed_deadline.is_some());
+        *self.current.lock().unwrap() = "restored-owned-with-new-foreign-state".into();
+        Ok(true)
+    }
+    fn preflight(&self, _: &TransactionPlan) -> Result<()> {
+        Ok(())
+    }
+    fn checkpoint(&self, _: &TransactionPlan) -> Result<Checkpoint> {
+        Ok(Checkpoint::new(
+            BTreeMap::from([("owned".into(), "old".into())]),
+            BTreeSet::from(["foreign".into()]),
+            "before".into(),
+        ))
+    }
+    fn current_fingerprint(&self, _: &str) -> Result<String> {
+        Ok(self.current.lock().unwrap().clone())
+    }
+    fn apply(&self, _: &TransactionPlan) -> Result<ApplyReport> {
+        self.apply_calls.fetch_add(1, Ordering::Relaxed);
+        *self.current.lock().unwrap() = "after".into();
+        Ok(ApplyReport {
+            complete: !self.partial.load(Ordering::Relaxed),
+            ownership_fingerprint: "after".into(),
+        })
+    }
+    fn verify(&self, _: &TransactionPlan) -> Result<()> {
+        Ok(())
+    }
+    fn rollback(&self, _: &Checkpoint) -> Result<()> {
+        self.rollback_calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail_rollback.load(Ordering::Relaxed) {
+            return Err(TransactionError::Backend(
+                "rollback backend unavailable\nsecret".into(),
+            ));
+        }
+        *self.current.lock().unwrap() = "before".into();
+        Ok(())
+    }
+}
+
+fn plan(id: &str) -> TransactionPlan {
+    TransactionPlan {
+        transaction_id: id.into(),
+        ownership_domain: "host:manyfw".into(),
+        operations: vec![Operation {
+            resource: "owned".into(),
+            description: "change".into(),
+            planned_operation: Some(PlanOperation::SetManagedDefault {
+                action: crate::Action::Deny,
+                path: crate::backend::PacketPath::Input,
+                family: crate::backend::AddressFamily::Ipv4,
+                managed_resource: Some("owned".into()),
+            }),
+        }],
+        preconditions: vec!["capability".into()],
+        ownership_fingerprint: "before".into(),
+        deadline_seconds: 100,
+    }
+}
+
+#[test]
+fn repeated_rollback_diagnostics_are_deduplicated_and_bounded() {
+    let mut record = TransactionRecord {
+        plan: plan("bounded-diagnostics"),
+        state: TransactionState::RollbackFailure,
+        checkpoint: None,
+        confirmation_token_hash: None,
+        confirmed_deadline: None,
+        post_apply_fingerprint: None,
+        progress: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    let repeated = TransactionError::Backend("backend unavailable".into());
+    for _ in 0..100 {
+        push_rollback_diagnostic(&mut record, &repeated);
+    }
+    assert_eq!(record.diagnostics.len(), 1);
+    for index in 0..(MAX_ROLLBACK_DIAGNOSTICS + 4) {
+        push_rollback_diagnostic(
+            &mut record,
+            &TransactionError::Backend(format!("failure {index}")),
+        );
+    }
+    assert_eq!(record.diagnostics.len(), MAX_ROLLBACK_DIAGNOSTICS);
+    assert_eq!(record.diagnostics.first().unwrap(), "backend: failure 4");
+    assert_eq!(record.diagnostics.last().unwrap(), "backend: failure 19");
+    record.diagnostics = (0..(MAX_ROLLBACK_DIAGNOSTICS + 5))
+        .map(|index| format!("legacy diagnostic {index}"))
+        .collect();
+    push_rollback_diagnostic(&mut record, &repeated);
+    assert_eq!(record.diagnostics.len(), MAX_ROLLBACK_DIAGNOSTICS);
+    assert_eq!(record.diagnostics.first().unwrap(), "legacy diagnostic 6");
+    assert_eq!(
+        record.diagnostics.last().unwrap(),
+        "backend: backend unavailable"
+    );
+}
+
+#[test]
+fn planner_conversion_refuses_blocked_or_foreign_plans() {
+    let preconditions = crate::backend::Preconditions {
+        input_fingerprint: "fnv1a64:test".into(),
+        observation_generation: 1,
+        backend_identity: "test".into(),
+        backend_version: None,
+        required_hooks: Vec::new(),
+        required_priorities: Vec::new(),
+        policy_priorities: Vec::new(),
+        backend: crate::backend::BackendKind::Nftables,
+        mode: crate::backend::BackendMode::NativeNftables,
+    };
+    let blocked = DiagnosticPlan {
+        version: 1,
+        applicability: PlanApplicability::Blocked {
+            reasons: Vec::new(),
+        },
+        operations: Vec::new(),
+        preconditions: preconditions.clone(),
+        ownership: Vec::new(),
+        unknowns: Vec::new(),
+        explanations: Vec::new(),
+    };
+    assert!(matches!(
+        TransactionPlan::from_diagnostic_plan(
+            &blocked,
+            "tx".into(),
+            "domain".into(),
+            "fingerprint".into(),
+            10,
+        ),
+        Err(TransactionError::InvalidState)
+    ));
+    let operation = PlanOperation::EnsureRule {
+        rule_id: "allow-web".into(),
+        source: crate::Selector::Cidr("192.0.2.0/24".parse().unwrap()),
+        source_interfaces: Vec::new(),
+        source_subnets: vec!["192.0.2.0/24".parse().unwrap()],
+        destination: crate::Selector::Host("web".into()),
+        priority: 10,
+        requires_dnat_original_destination: false,
+        requires_conntrack: false,
+        path: crate::backend::PacketPath::Input,
+        family: crate::backend::AddressFamily::Ipv4,
+        action: crate::Action::Allow,
+        protocol: crate::Protocol::Tcp,
+        ports: crate::PortScope::Specific(vec![crate::PortRange {
+            start: 443,
+            end: 443,
+        }]),
+        host_port: None,
+        container_port: None,
+        host_address: Box::new(None),
+        publication: None,
+        container_targets: Box::default(),
+        managed_resource: Some("manyfw-input-v4".into()),
+    };
+    let applicable = DiagnosticPlan {
+        applicability: PlanApplicability::Applicable,
+        ownership: vec![crate::backend::OwnershipBoundary {
+            resource: "manyfw-input-v4".into(),
+            owner: Ownership::Manyfw,
+            reason: "observed managed resource".into(),
+        }],
+        operations: vec![operation.clone()],
+        ..blocked.clone()
+    };
+    let converted = TransactionPlan::from_diagnostic_plan(
+        &applicable,
+        "tx".into(),
+        "domain".into(),
+        "fingerprint".into(),
+        10,
+    )
+    .unwrap();
+    assert_eq!(converted.operations[0].resource, "manyfw-input-v4");
+    assert!(converted.operations[0].description.contains("allow-web"));
+    assert_eq!(
+        converted.operations[0].planned_operation.as_ref(),
+        Some(&operation)
+    );
+    let persisted = serde_json::to_vec(&converted).unwrap();
+    let restored: TransactionPlan = serde_json::from_slice(&persisted).unwrap();
+    assert_eq!(
+        restored.operations[0].planned_operation.as_ref(),
+        Some(&operation)
+    );
+    let legacy_operation: Operation =
+        serde_json::from_str(r#"{"resource":"owned","description":"legacy"}"#).unwrap();
+    assert!(legacy_operation.planned_operation.is_none());
+
+    let foreign = DiagnosticPlan {
+        ownership: vec![crate::backend::OwnershipBoundary {
+            resource: "manyfw-input-v4".into(),
+            owner: Ownership::Docker,
+            reason: "foreign owner".into(),
+        }],
+        ..applicable
+    };
+    assert!(matches!(
+        TransactionPlan::from_diagnostic_plan(
+            &foreign,
+            "tx".into(),
+            "domain".into(),
+            "fingerprint".into(),
+            10,
+        ),
+        Err(TransactionError::OwnershipChanged)
+    ));
+}
+
+fn forward_drop_plan(action: crate::Action) -> DiagnosticPlan {
+    DiagnosticPlan {
+        version: 1,
+        applicability: PlanApplicability::Applicable,
+        operations: vec![
+            PlanOperation::EnsureRule {
+                rule_id: "deny-published-web".into(),
+                source: crate::Selector::Cidr("198.18.51.2/32".parse().unwrap()),
+                source_interfaces: Vec::new(),
+                source_subnets: vec!["198.18.51.2/32".parse().unwrap()],
+                destination: crate::Selector::Docker("web".into()),
+                priority: 10,
+                requires_dnat_original_destination: false,
+                requires_conntrack: true,
+                path: crate::backend::PacketPath::Forward,
+                family: crate::backend::AddressFamily::Ipv4,
+                action,
+                protocol: crate::Protocol::Tcp,
+                ports: crate::PortScope::Specific(vec![crate::PortRange {
+                    start: 8080,
+                    end: 8080,
+                }]),
+                host_port: Some(18080),
+                container_port: Some(8080),
+                publication: Some(crate::docker::PublicationMechanism::Nat),
+                container_targets: Box::new(vec![crate::docker::ContainerAddress {
+                    network: "bridge".into(),
+                    address: "172.18.0.20".parse().unwrap(),
+                    provenance: crate::docker::FieldProvenance::DockerInspection,
+                }]),
+                host_address: Box::new(Some("198.18.51.1".parse().unwrap())),
+                managed_resource: Some("manyfw-forward-v4".into()),
+            },
+            PlanOperation::SetManagedDefault {
+                action: crate::Action::Allow,
+                path: crate::backend::PacketPath::Input,
+                family: crate::backend::AddressFamily::Ipv4,
+                managed_resource: Some("manyfw/input".into()),
+            },
+            PlanOperation::SetManagedDefault {
+                action: crate::Action::Allow,
+                path: crate::backend::PacketPath::Input,
+                family: crate::backend::AddressFamily::Ipv6,
+                managed_resource: Some("manyfw/input".into()),
+            },
+        ],
+        preconditions: crate::backend::Preconditions {
+            input_fingerprint: "fnv1a64:forward-drop".into(),
+            observation_generation: 1,
+            backend_identity: "nftables".into(),
+            backend_version: Some("1.0.9".into()),
+            required_hooks: vec![
+                crate::backend::Hook::Forward,
+                crate::backend::Hook::Prerouting,
+            ],
+            required_priorities: vec![crate::backend::MANAGED_FORWARD_CHAIN_PRIORITY],
+            policy_priorities: vec![10],
+            backend: crate::backend::BackendKind::Nftables,
+            mode: crate::backend::BackendMode::NativeNftables,
+        },
+        ownership: vec![
+            crate::backend::OwnershipBoundary {
+                resource: "manyfw-forward-v4".into(),
+                owner: Ownership::Manyfw,
+                reason: "ManyFW-owned forward chain".into(),
+            },
+            crate::backend::OwnershipBoundary {
+                resource: "manyfw/input".into(),
+                owner: Ownership::Manyfw,
+                reason: "ManyFW-owned input scope".into(),
+            },
+        ],
+        unknowns: vec![
+            crate::backend::IPTABLES_OBSERVATION_METADATA_LIMITATION.into(),
+            crate::backend::NFTABLES_OWNERSHIP_LIMITATION.into(),
+            crate::backend::FORWARD_DROP_HOST_ROUTES_LIMITATION.into(),
+        ],
+        explanations: Vec::new(),
+    }
+}
+
+fn convert_forward_plan(
+    plan: &DiagnosticPlan,
+    id: &str,
+) -> std::result::Result<TransactionPlan, TransactionError> {
+    TransactionPlan::from_diagnostic_plan(
+        plan,
+        id.into(),
+        "nft:inet:manyfw".into(),
+        "fingerprint".into(),
+        60,
+    )
+}
+
+#[test]
+fn planner_conversion_accepts_verified_docker_nat_forward_drop_with_known_limitations() {
+    let plan = forward_drop_plan(crate::Action::Deny);
+    assert!(
+        convert_forward_plan(&plan, "forward-deny").is_ok(),
+        "verified Docker NAT FORWARD drops tolerate only the known scoped limitations"
+    );
+}
+
+#[test]
+fn planner_conversion_rejects_forward_drop_missing_input_allow_defaults() {
+    let mut missing_input_defaults = forward_drop_plan(crate::Action::Deny);
+    missing_input_defaults.operations.retain(|operation| {
+        !matches!(
+            operation,
+            PlanOperation::SetManagedDefault {
+                path: crate::backend::PacketPath::Input,
+                ..
+            }
+        )
+    });
+    assert!(
+        convert_forward_plan(&missing_input_defaults, "forward-deny").is_err(),
+        "exceptional unknowns require the planner's IPv4 and IPv6 INPUT Allow companions"
+    );
+}
+
+#[test]
+fn planner_conversion_rejects_forward_drop_missing_ipv6_input_default() {
+    let mut missing_ipv6_input_default = forward_drop_plan(crate::Action::Deny);
+    missing_ipv6_input_default.operations.retain(|operation| {
+        !matches!(
+            operation,
+            PlanOperation::SetManagedDefault {
+                path: crate::backend::PacketPath::Input,
+                family: crate::backend::AddressFamily::Ipv6,
+                ..
+            }
+        )
+    });
+    assert!(
+        convert_forward_plan(&missing_ipv6_input_default, "forward-deny").is_err(),
+        "exceptional unknowns require both expected INPUT families"
+    );
+}
+
+#[test]
+fn planner_conversion_rejects_unclassified_unknowns_on_forward_drop() {
+    let mut unclassified = forward_drop_plan(crate::Action::Deny);
+    unclassified
+        .unknowns
+        .push("unclassified observation limitation".into());
+    assert!(matches!(
+        convert_forward_plan(&unclassified, "forward-deny"),
+        Err(TransactionError::InvalidState)
+    ));
+}
+
+#[test]
+fn planner_conversion_rejects_metadata_exceptions_for_forward_allows() {
+    let allow = forward_drop_plan(crate::Action::Allow);
+    assert!(
+        convert_forward_plan(&allow, "forward-allow").is_err(),
+        "metadata exceptions must not enable FORWARD allows"
+    );
+}
+
+#[test]
+fn planner_conversion_rejects_metadata_exceptions_with_forward_default_policy() {
+    let mut wrong_scope_default = forward_drop_plan(crate::Action::Deny);
+    wrong_scope_default
+        .operations
+        .push(PlanOperation::SetManagedDefault {
+            action: crate::Action::Deny,
+            path: crate::backend::PacketPath::Forward,
+            family: crate::backend::AddressFamily::Ipv4,
+            managed_resource: Some("manyfw-forward-v4".into()),
+        });
+    assert!(
+        convert_forward_plan(&wrong_scope_default, "forward-deny").is_err(),
+        "metadata exceptions must not admit a FORWARD default policy"
+    );
+}
+
+#[test]
+fn planner_conversion_rejects_metadata_exceptions_with_input_default_deny() {
+    let mut input_deny_default = forward_drop_plan(crate::Action::Deny);
+    input_deny_default
+        .operations
+        .push(PlanOperation::SetManagedDefault {
+            action: crate::Action::Deny,
+            path: crate::backend::PacketPath::Input,
+            family: crate::backend::AddressFamily::Ipv4,
+            managed_resource: Some("manyfw/input".into()),
+        });
+    input_deny_default
+        .ownership
+        .push(crate::backend::OwnershipBoundary {
+            resource: "manyfw/input".into(),
+            owner: Ownership::Manyfw,
+            reason: "ManyFW-owned input scope".into(),
+        });
+    assert!(
+        convert_forward_plan(&input_deny_default, "forward-deny").is_err(),
+        "metadata exceptions must not admit unrelated INPUT default-deny operations"
+    );
+}
+
+#[test]
+fn runner_rejects_legacy_or_mismatched_typed_operations_before_side_effects() {
+    let store = Arc::new(MemoryStore::default());
+    let backend = Backend::new();
+    let runner =
+        TransactionRunner::new(backend.clone(), store.clone(), TestClock::at(1), TestTokens);
+
+    let mut legacy = plan("legacy-operation");
+    legacy.operations[0].planned_operation = None;
+    assert_eq!(
+        runner.start(legacy),
+        Err(TransactionError::OwnershipChanged)
+    );
+    assert!(store.load("legacy-operation").unwrap().is_none());
+
+    let mut mismatched = plan("mismatched-operation");
+    mismatched.operations[0].resource = "foreign-resource".into();
+    assert_eq!(
+        runner.start(mismatched),
+        Err(TransactionError::OwnershipChanged)
+    );
+    assert!(store.load("mismatched-operation").unwrap().is_none());
+    assert_eq!(*backend.current.lock().unwrap(), "before");
+}
+
+#[test]
+fn successful_transaction_requires_bound_confirmation_and_is_idempotent() {
+    let store = Arc::new(MemoryStore::default());
+    let backend = Backend::new();
+    let runner = TransactionRunner::new(backend, store.clone(), TestClock::at(1), TestTokens);
+    let token = runner.start(plan("one")).unwrap();
+    assert_eq!(
+        store.load("one").unwrap().unwrap().state,
+        TransactionState::Confirmation
+    );
+    assert!(matches!(
+        runner.confirm("one", &ConfirmationToken("wrong".into())),
+        Err(TransactionError::InvalidToken)
+    ));
+    runner.confirm("one", &token).unwrap();
+    runner.confirm("one", &token).unwrap();
+    assert_eq!(
+        store.load("one").unwrap().unwrap().state,
+        TransactionState::Confirmed
+    );
+    assert!(
+        store
+            .load("one")
+            .unwrap()
+            .unwrap()
+            .confirmation_token_hash
+            .is_none()
+    );
+}
+
+#[test]
+fn checkpoint_tampering_is_rejected_before_rollback() {
+    let store = Arc::new(MemoryStore::default());
+    let backend = Backend::new();
+    let runner =
+        TransactionRunner::new(backend.clone(), store.clone(), TestClock::at(1), TestTokens);
+    let _ = runner.start(plan("two")).unwrap();
+    let mut record = store.load("two").unwrap().unwrap();
+    record
+        .checkpoint
+        .as_mut()
+        .unwrap()
+        .owned_resources
+        .insert("owned".into(), "tampered".into());
+    store.save(&record).unwrap();
+    let supervisor = TransactionRunner::new(backend, store.clone(), TestClock::at(200), TestTokens);
+    assert!(matches!(
+        supervisor.recover(),
+        Err(TransactionError::CorruptCheckpoint)
+    ));
+    assert_eq!(
+        store.load("two").unwrap().unwrap().state,
+        TransactionState::RollbackFailure
+    );
+}
+
+#[test]
+fn partial_apply_rolls_back_and_is_not_success() {
+    let store = Arc::new(MemoryStore::default());
+    let backend = Backend::new();
+    backend.partial.store(true, Ordering::Relaxed);
+    let runner = TransactionRunner::new(backend, store.clone(), TestClock::at(1), TestTokens);
+    assert!(matches!(
+        runner.start(plan("three")),
+        Err(TransactionError::Backend(_))
+    ));
+    assert_eq!(
+        store.load("three").unwrap().unwrap().state,
+        TransactionState::RolledBack
+    );
+    runner.rollback("three").unwrap();
+}
+
+#[test]
+fn rollback_failure_is_critical_and_sanitizes_diagnostics() {
+    let store = Arc::new(MemoryStore::default());
+    let backend = Backend::new();
+    backend.fail_rollback.store(true, Ordering::Relaxed);
+    backend.partial.store(true, Ordering::Relaxed);
+    let runner = TransactionRunner::new(backend, store.clone(), TestClock::at(1), TestTokens);
+    assert!(matches!(
+        runner.start(plan("four")),
+        Err(TransactionError::Backend(_))
+    ));
+    let record = store.load("four").unwrap().unwrap();
+    assert_eq!(record.state, TransactionState::RollbackFailure);
+    assert!(record.diagnostics.iter().all(|d| !d.contains('\n')));
+}
+
+#[test]
+fn expired_confirmation_is_recovered_after_restart() {
+    let store = Arc::new(MemoryStore::default());
+    let backend = Backend::new();
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        store.clone(),
+        TestClock::at(100),
+        TestTokens,
+    );
+    let _ = runner.start(plan("five")).unwrap();
+    let restarted = TransactionRunner::new(backend, store.clone(), TestClock::at(201), TestTokens);
+    restarted.recover().unwrap();
+    assert_eq!(
+        store.load("five").unwrap().unwrap().state,
+        TransactionState::RolledBack
+    );
+}
+
+#[test]
+fn concurrent_domains_are_serialized_without_blocking_unrelated_domain() {
+    let store = Arc::new(MemoryStore::default());
+    let runner =
+        TransactionRunner::new(Backend::new(), store.clone(), TestClock::at(1), TestTokens);
+    let _token = runner.start(plan("six")).unwrap();
+    assert!(matches!(
+        runner.start(plan("seven")),
+        Err(TransactionError::Busy)
+    ));
+    *runner.backend.current.lock().unwrap() = "before".into();
+    let mut other = plan("eight");
+    other.ownership_domain = "other".into();
+    assert!(runner.start(other).is_ok());
+}
+
+#[test]
+fn file_store_round_trips_durable_record() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = fresh_test_directory("transaction");
+    let store = FileStore::new(&directory);
+    let record = TransactionRecord {
+        plan: plan("nine"),
+        state: TransactionState::Preflight,
+        checkpoint: None,
+        confirmation_token_hash: None,
+        confirmed_deadline: None,
+        post_apply_fingerprint: None,
+        progress: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    store.save(&record).unwrap();
+    let loaded = store.load("nine").unwrap().unwrap();
+    assert_eq!(loaded, record);
+    let artifact = ChangeArtifact {
+        format: "nftables-json".into(),
+        version: 1,
+        document: "{\"nftables\":[]}".into(),
+    };
+    store.save_change_artifact("nine", &artifact).unwrap();
+    assert_eq!(
+        store
+            .load_change_artifact("nine")
+            .unwrap()
+            .as_ref()
+            .map(|artifact| artifact.document.as_str()),
+        Some("{\"nftables\":[]}")
+    );
+    assert_eq!(store.list().unwrap().len(), 1);
+    let artifact_path = store.change_artifact_path("nine");
+    fs::set_permissions(&artifact_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(store.load_change_artifact("nine").unwrap().is_some());
+    assert_eq!(
+        fs::metadata(&artifact_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::set_permissions(store.path("nine"), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(store.load("nine").unwrap().is_some());
+    assert_eq!(
+        fs::metadata(store.path("nine"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_store_rejects_symlinked_records_and_lock_files() {
+    use std::os::unix::fs::symlink;
+
+    let directory = fresh_test_directory("symlink-store");
+    let outside = directory.with_extension("outside");
+    fs::write(&outside, b"must not be read or modified").unwrap();
+    symlink(&outside, directory.join("7265636f7264.json")).unwrap();
+    symlink(&outside, directory.join("646f6d61696e.lock")).unwrap();
+    fs::hard_link(&outside, directory.join("6c696e6b6564.json")).unwrap();
+    let store = FileStore::new(&directory);
+
+    assert!(matches!(
+        store.load("record"),
+        Err(TransactionError::Store(_))
+    ));
+    assert!(matches!(
+        store.load("linked"),
+        Err(TransactionError::Store(_))
+    ));
+    assert!(matches!(store.list(), Err(TransactionError::Store(_))));
+    assert!(matches!(
+        store.acquire_domain_exclusive("domain", "owner"),
+        Err(TransactionError::Store(_))
+    ));
+    assert_eq!(fs::read(&outside).unwrap(), b"must not be read or modified");
+
+    let _ = fs::remove_dir_all(&directory);
+    let _ = fs::remove_file(outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_store_creates_private_locks_and_tightens_existing_lock_modes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = fresh_test_directory("lock-mode");
+    let store = FileStore::new(&directory);
+    let lock_path = directory.join("646f6d61696e.lock");
+    fs::write(&lock_path, b"").unwrap();
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    store.acquire_domain_exclusive("domain", "owner").unwrap();
+    assert_eq!(
+        fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    store.release_domain("domain", "owner");
+
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn file_store_domain_locks_are_kernel_exclusive_across_store_instances() {
+    let directory = fresh_test_directory("domain-lock");
+    let first = FileStore::new(&directory);
+    let second = FileStore::new(&directory);
+
+    first
+        .acquire_domain_exclusive("shared-domain", "first")
+        .unwrap();
+    assert_eq!(
+        second.acquire_domain_exclusive("shared-domain", "second"),
+        Err(TransactionError::Busy)
+    );
+    first.release_domain("shared-domain", "first");
+    second
+        .acquire_domain_exclusive("shared-domain", "second")
+        .unwrap();
+    second.release_domain("shared-domain", "second");
+
+    first
+        .acquire_domain("reentrant-domain", "same-owner")
+        .unwrap();
+    first
+        .acquire_domain("reentrant-domain", "same-owner")
+        .unwrap();
+    first.release_domain("reentrant-domain", "same-owner");
+    assert_eq!(
+        second.acquire_domain_exclusive("reentrant-domain", "other-owner"),
+        Err(TransactionError::Busy)
+    );
+    first.release_domain("reentrant-domain", "same-owner");
+    second
+        .acquire_domain_exclusive("reentrant-domain", "other-owner")
+        .unwrap();
+    second.release_domain("reentrant-domain", "other-owner");
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn legacy_wall_only_deadline_deserializes_as_expired() {
+    let mut record = TransactionRecord {
+        plan: plan("legacy-deadline"),
+        state: TransactionState::Confirmation,
+        checkpoint: None,
+        confirmation_token_hash: Some("hashed-token".into()),
+        confirmed_deadline: None,
+        post_apply_fingerprint: Some("after".into()),
+        progress: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    let mut value = serde_json::to_value(&record).unwrap();
+    value["confirmed_deadline"] = serde_json::json!(1234);
+    record = serde_json::from_value(value).unwrap();
+    let deadline = record.confirmed_deadline.unwrap();
+    assert_eq!(deadline.wall_clock_deadline_seconds, 1234);
+    assert!(deadline.is_expired_at(&ClockReading {
+        wall_clock_seconds: 100,
+        monotonic_seconds: 1,
+        boot_id: "new-boot".into(),
+    }));
+}
+
+#[test]
+fn linux_clock_reads_boot_scoped_monotonic_time() {
+    let reading = LinuxClock.now().unwrap();
+    assert!(!reading.boot_id.is_empty());
+    assert!(reading.wall_clock_seconds > 0);
+    assert!(reading.monotonic_seconds > 0);
+}

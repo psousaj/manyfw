@@ -10,13 +10,98 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fs::File, os::fd::AsRawFd};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub type Result<T> = std::result::Result<T, TransactionError>;
+
+fn unknowns_are_limited_to_verified_forward_drop_exceptions(plan: &DiagnosticPlan) -> bool {
+    if plan.unknowns.is_empty() {
+        return true;
+    }
+    if !plan.unknowns.iter().all(|limitation| {
+        matches!(
+            limitation.as_str(),
+            crate::backend::IPTABLES_OBSERVATION_METADATA_LIMITATION
+                | crate::backend::NFTABLES_OWNERSHIP_LIMITATION
+                | crate::backend::FORWARD_DROP_HOST_ROUTES_LIMITATION
+        )
+    }) || plan.preconditions.backend != crate::backend::BackendKind::Nftables
+        || plan.preconditions.mode != crate::backend::BackendMode::NativeNftables
+        || !plan
+            .preconditions
+            .required_hooks
+            .contains(&crate::backend::Hook::Forward)
+        || !plan
+            .preconditions
+            .required_hooks
+            .contains(&crate::backend::Hook::Prerouting)
+        || !plan
+            .preconditions
+            .required_priorities
+            .contains(&crate::backend::MANAGED_FORWARD_CHAIN_PRIORITY)
+    {
+        return false;
+    }
+
+    let mut forward_families = BTreeSet::new();
+    for operation in &plan.operations {
+        match operation {
+            PlanOperation::EnsureRule {
+                source_subnets,
+                destination: crate::Selector::Docker(_),
+                requires_dnat_original_destination: false,
+                requires_conntrack: true,
+                path: crate::backend::PacketPath::Forward,
+                family,
+                action: crate::Action::Deny,
+                host_port: Some(_),
+                container_port: Some(_),
+                publication: Some(crate::docker::PublicationMechanism::Nat),
+                container_targets,
+                managed_resource: Some(_),
+                ..
+            } if !source_subnets.is_empty() && !container_targets.is_empty() => {
+                forward_families.insert(*family);
+            }
+            PlanOperation::SetManagedDefault { .. } => {}
+            _ => return false,
+        }
+    }
+
+    let mut input_default_families = BTreeSet::new();
+    let mut input_default_count = 0;
+    let operations_are_scoped = plan.operations.iter().all(|operation| match operation {
+        PlanOperation::EnsureRule { .. } => true,
+        PlanOperation::SetManagedDefault {
+            action: crate::Action::Allow,
+            path: crate::backend::PacketPath::Input,
+            family,
+            managed_resource: Some(resource),
+        } if plan.ownership.iter().any(|boundary| {
+            boundary.resource == *resource && boundary.owner == Ownership::Manyfw
+        }) =>
+        {
+            input_default_count += 1;
+            input_default_families.insert(*family)
+        }
+        PlanOperation::SetManagedDefault { .. } | PlanOperation::Diagnostic { .. } => false,
+    });
+
+    !forward_families.is_empty()
+        && operations_are_scoped
+        && input_default_count == 2
+        && input_default_families
+            == BTreeSet::from([
+                crate::backend::AddressFamily::Ipv4,
+                crate::backend::AddressFamily::Ipv6,
+            ])
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransactionPlan {
@@ -42,30 +127,59 @@ impl TransactionPlan {
         if !matches!(plan.applicability, PlanApplicability::Applicable)
             || ownership_domain.is_empty()
             || ownership_fingerprint.is_empty()
-            || !plan.unknowns.is_empty()
+            || !unknowns_are_limited_to_verified_forward_drop_exceptions(plan)
             || plan.ownership.is_empty()
         {
             return Err(TransactionError::InvalidState);
         }
         for operation in &plan.operations {
-            if let PlanOperation::EnsureRule { rule_id, .. } = operation {
-                let matching = plan
-                    .ownership
-                    .iter()
-                    .filter(|boundary| boundary.resource == *rule_id)
-                    .collect::<Vec<_>>();
-                if matching.len() != 1 || matching[0].owner != Ownership::Manyfw {
-                    return Err(TransactionError::OwnershipChanged);
-                }
+            let resource = match operation {
+                PlanOperation::EnsureRule {
+                    managed_resource, ..
+                } => managed_resource
+                    .clone()
+                    .ok_or(TransactionError::OwnershipChanged)?,
+                PlanOperation::SetManagedDefault {
+                    managed_resource, ..
+                } => managed_resource
+                    .clone()
+                    .ok_or(TransactionError::OwnershipChanged)?,
+                PlanOperation::Diagnostic { .. } => continue,
+            };
+            let matching = plan
+                .ownership
+                .iter()
+                .filter(|boundary| boundary.resource == resource)
+                .collect::<Vec<_>>();
+            if matching.len() != 1 || matching[0].owner != Ownership::Manyfw {
+                return Err(TransactionError::OwnershipChanged);
             }
         }
         let operations = plan
             .operations
             .iter()
             .map(|operation| match operation {
-                PlanOperation::EnsureRule { rule_id, .. } => Ok(Operation {
-                    resource: rule_id.clone(),
-                    description: "ensure planned ManyFW-owned rule".into(),
+                PlanOperation::EnsureRule {
+                    rule_id,
+                    managed_resource,
+                    ..
+                } => Ok(Operation {
+                    resource: managed_resource
+                        .clone()
+                        .ok_or(TransactionError::OwnershipChanged)?,
+                    description: format!("ensure planned ManyFW-owned rule {rule_id}"),
+                    planned_operation: Some(operation.clone()),
+                }),
+                PlanOperation::SetManagedDefault {
+                    action,
+                    managed_resource,
+                    ..
+                } => Ok(Operation {
+                    resource: managed_resource
+                        .clone()
+                        .ok_or(TransactionError::OwnershipChanged)?,
+                    description: format!("set ManyFW-managed default action to {action:?}"),
+                    planned_operation: Some(operation.clone()),
                 }),
                 PlanOperation::Diagnostic { detail, .. } => {
                     Err(TransactionError::Backend(detail.clone()))
@@ -85,12 +199,44 @@ impl TransactionPlan {
             deadline_seconds,
         })
     }
+
+    /// Validate that a new execution plan carries canonical typed planner
+    /// operations and that each operation remains bound to the same
+    /// ManyFW-owned resource. Legacy records remain readable for recovery, but
+    /// cannot be started as new mutations.
+    pub fn validate_for_execution(&self) -> Result<()> {
+        if self.operations.is_empty() {
+            return Err(TransactionError::InvalidState);
+        }
+        for operation in &self.operations {
+            let resource = match operation.planned_operation.as_ref() {
+                Some(PlanOperation::EnsureRule {
+                    managed_resource: Some(resource),
+                    ..
+                })
+                | Some(PlanOperation::SetManagedDefault {
+                    managed_resource: Some(resource),
+                    ..
+                }) => resource,
+                _ => return Err(TransactionError::OwnershipChanged),
+            };
+            if resource != &operation.resource {
+                return Err(TransactionError::OwnershipChanged);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operation {
     pub resource: String,
     pub description: String,
+    /// Exact canonical planner operation. Older durable transaction records
+    /// did not persist typed operations; they remain readable for recovery,
+    /// but a production apply backend must reject them for new mutation.
+    #[serde(default)]
+    pub planned_operation: Option<PlanOperation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,14 +329,38 @@ pub struct TransactionRecord {
     pub state: TransactionState,
     pub checkpoint: Option<Checkpoint>,
     pub confirmation_token_hash: Option<String>,
-    pub confirmed_deadline: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_confirmation_deadline")]
+    pub confirmed_deadline: Option<ConfirmationDeadline>,
     pub post_apply_fingerprint: Option<String>,
     pub progress: Vec<String>,
     pub diagnostics: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeArtifact {
+    pub format: String,
+    pub version: u32,
+    pub document: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConfirmationToken(String);
+
+impl std::fmt::Debug for ConfirmationToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ConfirmationToken([REDACTED])")
+    }
+}
+
+impl ConfirmationToken {
+    pub fn from_secret(token: String) -> Self {
+        Self(token)
+    }
+
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
 
 impl ConfirmationToken {
     pub fn expose(&self) -> &str {
@@ -202,6 +372,18 @@ pub trait TransactionStore: Send + Sync {
     fn save(&self, record: &TransactionRecord) -> Result<()>;
     fn load(&self, id: &str) -> Result<Option<TransactionRecord>>;
     fn list(&self) -> Result<Vec<TransactionRecord>>;
+    /// Persist an adapter artifact adjacent to its durable transaction record.
+    /// Stores that do not support artifacts fail closed when one is requested.
+    fn save_change_artifact(&self, _id: &str, _artifact: &ChangeArtifact) -> Result<()> {
+        Err(TransactionError::Store(
+            "store does not support durable change artifacts".into(),
+        ))
+    }
+    fn load_change_artifact(&self, _id: &str) -> Result<Option<ChangeArtifact>> {
+        Err(TransactionError::Store(
+            "store does not support durable change artifacts".into(),
+        ))
+    }
     fn save_if_state(&self, record: &TransactionRecord, expected: TransactionState) -> Result<()> {
         let current = self
             .load(&record.plan.transaction_id)?
@@ -214,6 +396,11 @@ pub trait TransactionStore: Send + Sync {
     fn acquire_domain(&self, _domain: &str, _owner: &str) -> Result<()> {
         Err(TransactionError::Store(
             "store does not provide domain locking".into(),
+        ))
+    }
+    fn acquire_domain_exclusive(&self, _domain: &str, _owner: &str) -> Result<()> {
+        Err(TransactionError::Store(
+            "store does not provide exclusive domain locking".into(),
         ))
     }
     fn release_domain(&self, _domain: &str, _owner: &str) {}
@@ -229,11 +416,20 @@ impl<T: TransactionStore + ?Sized> TransactionStore for Arc<T> {
     fn list(&self) -> Result<Vec<TransactionRecord>> {
         (**self).list()
     }
+    fn save_change_artifact(&self, id: &str, artifact: &ChangeArtifact) -> Result<()> {
+        (**self).save_change_artifact(id, artifact)
+    }
+    fn load_change_artifact(&self, id: &str) -> Result<Option<ChangeArtifact>> {
+        (**self).load_change_artifact(id)
+    }
     fn save_if_state(&self, record: &TransactionRecord, expected: TransactionState) -> Result<()> {
         (**self).save_if_state(record, expected)
     }
     fn acquire_domain(&self, domain: &str, owner: &str) -> Result<()> {
         (**self).acquire_domain(domain, owner)
+    }
+    fn acquire_domain_exclusive(&self, domain: &str, owner: &str) -> Result<()> {
+        (**self).acquire_domain_exclusive(domain, owner)
     }
     fn release_domain(&self, domain: &str, owner: &str) {
         (**self).release_domain(domain, owner)
@@ -243,6 +439,7 @@ impl<T: TransactionStore + ?Sized> TransactionStore for Arc<T> {
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     records: Mutex<BTreeMap<String, TransactionRecord>>,
+    change_artifacts: Mutex<BTreeMap<String, ChangeArtifact>>,
     domains: Mutex<BTreeMap<String, String>>,
 }
 
@@ -271,6 +468,21 @@ impl TransactionStore for MemoryStore {
             .cloned()
             .collect())
     }
+    fn save_change_artifact(&self, id: &str, artifact: &ChangeArtifact) -> Result<()> {
+        self.change_artifacts
+            .lock()
+            .map_err(|_| TransactionError::Store("store lock poisoned".into()))?
+            .insert(id.into(), artifact.clone());
+        Ok(())
+    }
+    fn load_change_artifact(&self, id: &str) -> Result<Option<ChangeArtifact>> {
+        Ok(self
+            .change_artifacts
+            .lock()
+            .map_err(|_| TransactionError::Store("store lock poisoned".into()))?
+            .get(id)
+            .cloned())
+    }
     fn acquire_domain(&self, domain: &str, owner: &str) -> Result<()> {
         let mut domains = self
             .domains
@@ -284,6 +496,17 @@ impl TransactionStore for MemoryStore {
                 Ok(())
             }
         }
+    }
+    fn acquire_domain_exclusive(&self, domain: &str, owner: &str) -> Result<()> {
+        let mut domains = self
+            .domains
+            .lock()
+            .map_err(|_| TransactionError::Store("store lock poisoned".into()))?;
+        if domains.contains_key(domain) {
+            return Err(TransactionError::Busy);
+        }
+        domains.insert(domain.into(), owner.into());
+        Ok(())
     }
     fn save_if_state(&self, record: &TransactionRecord, expected: TransactionState) -> Result<()> {
         let mut records = self
@@ -313,12 +536,21 @@ impl TransactionStore for MemoryStore {
 #[derive(Debug)]
 pub struct FileStore {
     directory: PathBuf,
+    domain_locks: Arc<Mutex<BTreeMap<String, HeldDomainLock>>>,
+}
+
+#[derive(Debug)]
+struct HeldDomainLock {
+    owner: String,
+    acquisitions: usize,
+    _file: File,
 }
 
 impl Clone for FileStore {
     fn clone(&self) -> Self {
         Self {
             directory: self.directory.clone(),
+            domain_locks: Arc::clone(&self.domain_locks),
         }
     }
 }
@@ -327,61 +559,105 @@ impl FileStore {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
             directory: directory.into(),
+            domain_locks: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
     fn path(&self, id: &str) -> PathBuf {
         self.directory
             .join(format!("{}.json", safe_file_component(id)))
     }
+    fn change_artifact_path(&self, id: &str) -> PathBuf {
+        self.directory
+            .join(format!("{}.artifact.json", safe_file_component(id)))
+    }
+
+    fn acquire_domain_lock(&self, domain: &str, owner: &str, reentrant: bool) -> Result<()> {
+        let mut held_locks = self
+            .domain_locks
+            .lock()
+            .map_err(|_| TransactionError::Store("domain lock table poisoned".into()))?;
+        if let Some(held) = held_locks.get(domain) {
+            if reentrant && held.owner == owner {
+                let held = held_locks.get_mut(domain).expect("lock was just observed");
+                held.acquisitions += 1;
+                return Ok(());
+            }
+            return Err(TransactionError::Busy);
+        }
+
+        let lock = self
+            .directory
+            .join(format!("{}.lock", safe_file_component(domain)));
+        fs::create_dir_all(&self.directory).map_err(|e| TransactionError::Store(e.to_string()))?;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock)
+            .map_err(|error| TransactionError::Store(error.to_string()))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| TransactionError::Store(error.to_string()))?;
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.nlink() != 1
+        {
+            return Err(TransactionError::Store(
+                "unsafe transaction lock file".into(),
+            ));
+        }
+        if metadata.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|error| TransactionError::Store(error.to_string()))?;
+        }
+        // SAFETY: flock only reads the valid descriptor owned by `file`; the
+        // lock is released automatically when that descriptor closes/process exits.
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                return Err(TransactionError::Busy);
+            }
+            return Err(TransactionError::Store(error.to_string()));
+        }
+        file.set_len(0)
+            .and_then(|()| std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0)))
+            .map_err(|error| TransactionError::Store(error.to_string()))?;
+        std::io::Write::write_all(
+            &mut file,
+            format!("{}:{}", std::process::id(), owner).as_bytes(),
+        )
+        .and_then(|()| file.sync_all())
+        .map_err(|error| TransactionError::Store(error.to_string()))?;
+        held_locks.insert(
+            domain.into(),
+            HeldDomainLock {
+                owner: owner.into(),
+                acquisitions: 1,
+                _file: file,
+            },
+        );
+        Ok(())
+    }
 }
 
 impl TransactionStore for FileStore {
     fn save(&self, record: &TransactionRecord) -> Result<()> {
-        fs::create_dir_all(&self.directory).map_err(|e| TransactionError::Store(e.to_string()))?;
         let path = self.path(&record.plan.transaction_id);
         let bytes = serde_json::to_vec_pretty(record)
             .map_err(|e| TransactionError::Store(e.to_string()))?;
-        let (temp, mut file) = loop {
-            let suffix = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = path.with_file_name(format!(
-                ".{}.{}.tmp",
-                safe_file_component(&record.plan.transaction_id),
-                suffix
-            ));
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => break (candidate, file),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(TransactionError::Store(error.to_string())),
-            }
-        };
-        if let Err(error) = std::io::Write::write_all(&mut file, &bytes) {
-            let _ = fs::remove_file(&temp);
-            return Err(TransactionError::Store(error.to_string()));
-        }
-        if let Err(error) = file.sync_all() {
-            let _ = fs::remove_file(&temp);
-            return Err(TransactionError::Store(error.to_string()));
-        }
-        if let Err(error) = fs::rename(&temp, &path) {
-            let _ = fs::remove_file(&temp);
-            return Err(TransactionError::Store(error.to_string()));
-        }
-        fs::File::open(&self.directory)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|e| TransactionError::Store(e.to_string()))
+        write_secure_file(&self.directory, &path, &record.plan.transaction_id, &bytes)
     }
     fn load(&self, id: &str) -> Result<Option<TransactionRecord>> {
-        match fs::read(self.path(id)) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| TransactionError::Store(e.to_string())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(TransactionError::Store(e.to_string())),
-        }
+        read_secure_record(&self.path(id))?
+            .map(|bytes| {
+                serde_json::from_slice(&bytes).map_err(|e| TransactionError::Store(e.to_string()))
+            })
+            .transpose()
     }
     fn list(&self) -> Result<Vec<TransactionRecord>> {
         let entries = match fs::read_dir(&self.directory) {
@@ -389,79 +665,222 @@ impl TransactionStore for FileStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(TransactionError::Store(e.to_string())),
         };
-        entries
-            .filter_map(|entry| entry.ok())
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .map(|entry| {
-                fs::read(entry.path())
-                    .map_err(|e| TransactionError::Store(e.to_string()))
-                    .and_then(|b| {
-                        serde_json::from_slice(&b)
-                            .map_err(|e| TransactionError::Store(e.to_string()))
-                    })
+        let mut records = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| TransactionError::Store(error.to_string()))?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".artifact.json")
+                || entry
+                    .path()
+                    .extension()
+                    .is_none_or(|extension| extension != "json")
+            {
+                continue;
+            }
+            let bytes = read_secure_record(&entry.path())?.ok_or_else(|| {
+                TransactionError::Store("transaction record disappeared during listing".into())
+            })?;
+            let record = serde_json::from_slice(&bytes)
+                .map_err(|error| TransactionError::Store(error.to_string()))?;
+            records.push(record);
+        }
+        Ok(records)
+    }
+    fn save_change_artifact(&self, id: &str, artifact: &ChangeArtifact) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(artifact)
+            .map_err(|error| TransactionError::Store(error.to_string()))?;
+        write_secure_file(&self.directory, &self.change_artifact_path(id), id, &bytes)
+    }
+    fn load_change_artifact(&self, id: &str) -> Result<Option<ChangeArtifact>> {
+        read_secure_record(&self.change_artifact_path(id))?
+            .map(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|error| TransactionError::Store(error.to_string()))
             })
-            .collect()
+            .transpose()
     }
     fn acquire_domain(&self, domain: &str, owner: &str) -> Result<()> {
-        let lock = self
-            .directory
-            .join(format!("{}.lock", safe_file_component(domain)));
-        fs::create_dir_all(&self.directory).map_err(|e| TransactionError::Store(e.to_string()))?;
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock)
-        {
-            Ok(mut file) => {
-                if let Err(error) = std::io::Write::write_all(
-                    &mut file,
-                    format!("{}:{}", std::process::id(), owner).as_bytes(),
-                ) {
-                    let _ = fs::remove_file(&lock);
-                    return Err(TransactionError::Store(error.to_string()));
-                }
-                if let Err(error) = file.sync_all() {
-                    let _ = fs::remove_file(&lock);
-                    return Err(TransactionError::Store(error.to_string()));
-                }
-                Ok(())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let path = self
-                    .directory
-                    .join(format!("{}.lock", safe_file_component(domain)));
-                let existing = fs::read_to_string(&path).unwrap_or_default();
-                if existing == format!("{}:{}", std::process::id(), owner) {
-                    return Ok(());
-                }
-                let stale = existing
-                    .split_once(':')
-                    .and_then(|(pid, _)| pid.parse::<u32>().ok())
-                    .is_some_and(|pid| !PathBuf::from(format!("/proc/{pid}")).exists());
-                if stale {
-                    let _ = fs::remove_file(path);
-                    return self.acquire_domain(domain, owner);
-                }
-                Err(TransactionError::Busy)
-            }
-            Err(e) => Err(TransactionError::Store(e.to_string())),
-        }
+        self.acquire_domain_lock(domain, owner, true)
+    }
+    fn acquire_domain_exclusive(&self, domain: &str, owner: &str) -> Result<()> {
+        self.acquire_domain_lock(domain, owner, false)
     }
     fn release_domain(&self, domain: &str, owner: &str) {
-        let path = self
-            .directory
-            .join(format!("{}.lock", safe_file_component(domain)));
-        if fs::read_to_string(&path)
-            .ok()
-            .is_some_and(|value| value == format!("{}:{}", std::process::id(), owner))
-        {
-            let _ = fs::remove_file(path);
+        if let Ok(mut held_locks) = self.domain_locks.lock() {
+            if let Some(held) = held_locks
+                .get_mut(domain)
+                .filter(|held| held.owner == owner)
+            {
+                held.acquisitions = held.acquisitions.saturating_sub(1);
+                if held.acquisitions == 0 {
+                    held_locks.remove(domain);
+                }
+            }
         }
     }
 }
 
+fn write_secure_file(directory: &Path, path: &Path, id: &str, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::create_dir_all(directory).map_err(|error| TransactionError::Store(error.to_string()))?;
+    let (temp, mut file) = loop {
+        let suffix = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{}.{}.tmp", safe_file_component(id), suffix));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(TransactionError::Store(error.to_string())),
+        }
+    };
+    if let Err(error) = std::io::Write::write_all(&mut file, bytes) {
+        let _ = fs::remove_file(&temp);
+        return Err(TransactionError::Store(error.to_string()));
+    }
+    if let Err(error) = file.sync_all() {
+        let _ = fs::remove_file(&temp);
+        return Err(TransactionError::Store(error.to_string()));
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(TransactionError::Store(error.to_string()));
+    }
+    fs::File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| TransactionError::Store(error.to_string()))
+}
+
+fn read_secure_record(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(TransactionError::Store(error.to_string())),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| TransactionError::Store(error.to_string()))?;
+    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } || metadata.nlink() != 1
+    {
+        return Err(TransactionError::Store(
+            "unsafe transaction record file".into(),
+        ));
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| TransactionError::Store(error.to_string()))?;
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)
+        .map_err(|error| TransactionError::Store(error.to_string()))?;
+    Ok(Some(bytes))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationDeadline {
+    /// Persisted for audit and cross-boot diagnosis, not used for same-boot expiry.
+    pub wall_clock_deadline_seconds: u64,
+    /// Compared only when `boot_id` matches, avoiding wall-clock adjustments.
+    pub monotonic_deadline_seconds: u64,
+    pub boot_id: String,
+}
+
+impl ConfirmationDeadline {
+    fn after(reading: &ClockReading, duration_seconds: u64) -> Self {
+        Self {
+            wall_clock_deadline_seconds: reading
+                .wall_clock_seconds
+                .saturating_add(duration_seconds),
+            monotonic_deadline_seconds: reading.monotonic_seconds.saturating_add(duration_seconds),
+            boot_id: reading.boot_id.clone(),
+        }
+    }
+
+    pub fn is_expired_at(&self, reading: &ClockReading) -> bool {
+        self.boot_id.is_empty()
+            || self.boot_id != reading.boot_id
+            || reading.monotonic_seconds >= self.monotonic_deadline_seconds
+    }
+}
+
+fn deserialize_confirmation_deadline<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<ConfirmationDeadline>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredDeadline {
+        Current(ConfirmationDeadline),
+        LegacyWallClock(u64),
+    }
+
+    Option::<StoredDeadline>::deserialize(deserializer).map(|stored| {
+        stored.map(|deadline| match deadline {
+            StoredDeadline::Current(deadline) => deadline,
+            // Old records have no boot/monotonic identity. Expire them on recovery.
+            StoredDeadline::LegacyWallClock(wall_clock_deadline_seconds) => ConfirmationDeadline {
+                wall_clock_deadline_seconds,
+                monotonic_deadline_seconds: 0,
+                boot_id: String::new(),
+            },
+        })
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockReading {
+    pub wall_clock_seconds: u64,
+    pub monotonic_seconds: u64,
+    pub boot_id: String,
+}
+
 pub trait Clock: Send + Sync {
-    fn now_seconds(&self) -> u64;
+    fn now(&self) -> Result<ClockReading>;
+}
+
+/// Read-only Linux clock source. The boot identifier scopes monotonic values
+/// across reboots; if any source is unavailable, callers fail closed.
+pub struct LinuxClock;
+
+impl Clock for LinuxClock {
+    fn now(&self) -> Result<ClockReading> {
+        let wall_clock_seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| TransactionError::Clock(error.to_string()))?
+            .as_secs();
+        let uptime = fs::read_to_string("/proc/uptime")
+            .map_err(|error| TransactionError::Clock(error.to_string()))?;
+        let monotonic_seconds = uptime
+            .split_whitespace()
+            .next()
+            .and_then(|value| value.split('.').next())
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .ok_or_else(|| TransactionError::Clock("invalid /proc/uptime".into()))?;
+        let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map_err(|error| TransactionError::Clock(error.to_string()))?
+            .trim()
+            .to_owned();
+        if boot_id.is_empty() {
+            return Err(TransactionError::Clock("empty Linux boot ID".into()));
+        }
+        Ok(ClockReading {
+            wall_clock_seconds,
+            monotonic_seconds,
+            boot_id,
+        })
+    }
 }
 pub trait TokenSource: Send + Sync {
     fn token(&self) -> Result<String>;
@@ -484,12 +903,72 @@ impl TokenSource for OsTokenSource {
 }
 
 pub trait TransactionBackend: Send + Sync {
+    /// Build the exact deterministic change artifact before a transaction can
+    /// cross its mutation boundary. Read-only backends may return `None`.
+    fn change_artifact(&self, _plan: &TransactionPlan) -> Result<Option<ChangeArtifact>> {
+        Ok(None)
+    }
+    /// Apply a transaction record so an adapter can submit the persisted
+    /// artifact byte-for-byte. Backends without artifacts retain the plan API.
+    /// Return [`TransactionError::RefusedBeforeMutation`] only when the
+    /// refusal provably happened before any change; every other error is
+    /// treated as a possible partial change and recovered.
+    fn apply_record(
+        &self,
+        record: &TransactionRecord,
+        artifact: Option<&ChangeArtifact>,
+    ) -> Result<ApplyReport> {
+        if artifact.is_some() {
+            return Err(TransactionError::Backend(
+                "backend does not consume change artifacts".into(),
+            ));
+        }
+        self.apply(&record.plan)
+    }
+    /// Exceptional reboot recovery. Return true only after validating the full
+    /// record, persisted deadline/arm and a real boot change, restoring only
+    /// absent owned resources, and verifying the scoped restored state. Foreign
+    /// whole-ruleset equality is deliberately not required on this path.
+    /// Unsupported backends must refuse authorization without mutation.
+    fn restore_checkpoint_after_reboot(&self, _record: &TransactionRecord) -> Result<bool> {
+        Ok(false)
+    }
     fn preflight(&self, plan: &TransactionPlan) -> Result<()>;
     fn checkpoint(&self, plan: &TransactionPlan) -> Result<Checkpoint>;
+    /// Arm independent recovery only after the durable checkpoint exists.
+    fn arm_recovery(
+        &self,
+        _plan: &TransactionPlan,
+        _checkpoint: &Checkpoint,
+        _deadline: &ConfirmationDeadline,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn current_fingerprint(&self, domain: &str) -> Result<String>;
+    /// Whether the backend's owned state is already exactly at the checkpoint.
+    /// Backends may recognize a safe no-op restoration even when unrelated
+    /// foreign state changed, but must never mutate that foreign state.
+    fn is_checkpoint_restored(
+        &self,
+        plan: &TransactionPlan,
+        _checkpoint: &Checkpoint,
+    ) -> Result<bool> {
+        Ok(self.current_fingerprint(&plan.ownership_domain)? == plan.ownership_fingerprint)
+    }
     fn apply(&self, plan: &TransactionPlan) -> Result<ApplyReport>;
     fn verify(&self, plan: &TransactionPlan) -> Result<()>;
     fn rollback(&self, checkpoint: &Checkpoint) -> Result<()>;
+    /// Recover an interrupted apply only when the backend can prove that the
+    /// current owned state is the complete state described by `plan`.
+    /// Before any mutation, also validate checkpoint-bound foreign state;
+    /// missing post-apply metadata does not waive concurrency preconditions.
+    fn rollback_interrupted(
+        &self,
+        _plan: &TransactionPlan,
+        _checkpoint: &Checkpoint,
+    ) -> Result<()> {
+        Err(TransactionError::PostApplyFingerprintUnavailable)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -520,6 +999,13 @@ pub enum TransactionError {
     Store(String),
     #[error("token source: {0}")]
     Token(String),
+    #[error("clock source: {0}")]
+    Clock(String),
+    /// A backend refused in `apply_record` before changing anything. The
+    /// runner unwraps it: the transaction fails with the inner error and no
+    /// rollback is attempted, because there is nothing to roll back.
+    #[error("{0}")]
+    RefusedBeforeMutation(Box<TransactionError>),
 }
 
 #[derive(Debug, Default)]
@@ -555,6 +1041,40 @@ pub struct TransactionRunner<B, S, C, T> {
     tokens: T,
     locks: Arc<DomainLocks>,
 }
+
+/// A recovery-only process boundary. It owns the durable store and backend
+/// capabilities needed to resume transactions, but has no token source and
+/// exposes no apply or confirmation operations. A host may launch this
+/// component independently; this type does not install or supervise an OS
+/// process itself.
+pub struct RecoverySupervisor<B, S, C> {
+    backend: B,
+    store: S,
+    clock: C,
+    locks: Arc<DomainLocks>,
+}
+
+impl<B, S, C> RecoverySupervisor<B, S, C>
+where
+    B: TransactionBackend,
+    S: TransactionStore,
+    C: Clock,
+{
+    pub fn new(backend: B, store: S, clock: C) -> Self {
+        Self {
+            backend,
+            store,
+            clock,
+            locks: Arc::new(DomainLocks::default()),
+        }
+    }
+
+    /// Recover durable transactions that were interrupted before confirmation.
+    pub fn recover(&self) -> Result<Vec<String>> {
+        recover_pending(&self.backend, &self.store, &self.clock, &self.locks, true)
+    }
+}
+
 impl<B, S, C, T> TransactionRunner<B, S, C, T>
 where
     B: TransactionBackend,
@@ -580,9 +1100,13 @@ where
         {
             return Err(TransactionError::InvalidState);
         }
+        plan.validate_for_execution()?;
         let domain = plan.ownership_domain.clone();
         let transaction_id = plan.transaction_id.clone();
-        self.locks.acquire(&domain, &plan.transaction_id)?;
+        let newly_acquired = self.locks.acquire(&domain, &plan.transaction_id)?;
+        if !newly_acquired {
+            return Err(TransactionError::Busy);
+        }
         if let Err(error) = self.store.acquire_domain(&domain, &plan.transaction_id) {
             self.locks.release(&domain, &plan.transaction_id);
             return Err(error);
@@ -600,6 +1124,25 @@ where
                 return Err(error);
             }
         }
+        match self.store.list() {
+            Ok(records)
+                if records.iter().any(|record| {
+                    record.plan.ownership_domain == domain
+                        && (!record.state.is_terminal()
+                            || record.state == TransactionState::RollbackFailure)
+                }) =>
+            {
+                self.locks.release(&domain, &transaction_id);
+                self.store.release_domain(&domain, &transaction_id);
+                return Err(TransactionError::Busy);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.locks.release(&domain, &transaction_id);
+                self.store.release_domain(&domain, &transaction_id);
+                return Err(error);
+            }
+        }
         let result = self.start_locked(plan);
         if result.is_err() {
             self.locks.release(&domain, &transaction_id);
@@ -608,7 +1151,8 @@ where
         result
     }
 
-    fn start_locked(&self, plan: TransactionPlan) -> Result<ConfirmationToken> {
+    fn start_locked(&self, mut plan: TransactionPlan) -> Result<ConfirmationToken> {
+        plan.deadline_seconds = plan.deadline_seconds.min(300);
         let mut record = TransactionRecord {
             plan,
             state: TransactionState::Preflight,
@@ -632,6 +1176,27 @@ where
             self.store.save(&record)?;
             return Err(error);
         }
+        let change_artifact = match self.backend.change_artifact(&record.plan) {
+            Ok(artifact) => artifact,
+            Err(error) => {
+                record.state = TransactionState::Failure;
+                record.diagnostics.push(sanitize(&error.to_string()));
+                self.store.save(&record)?;
+                return Err(error);
+            }
+        };
+        if let Some(artifact) = change_artifact.as_ref() {
+            if let Err(error) = self
+                .store
+                .save_change_artifact(&record.plan.transaction_id, artifact)
+            {
+                record.state = TransactionState::Failure;
+                record.diagnostics.push(sanitize(&error.to_string()));
+                self.store.save(&record)?;
+                return Err(error);
+            }
+        }
+        self.store.save(&record)?;
         record.state = TransactionState::Checkpoint;
         record.checkpoint = Some(match self.backend.checkpoint(&record.plan) {
             Ok(checkpoint) => checkpoint,
@@ -657,7 +1222,26 @@ where
         }) {
             return self.fail_before_mutation(record, TransactionError::OwnershipChanged);
         }
+        let reading = match self.clock.now() {
+            Ok(reading) => reading,
+            Err(error) => return self.fail_before_mutation(record, error),
+        };
+        let deadline = ConfirmationDeadline::after(&reading, record.plan.deadline_seconds);
+        record.confirmed_deadline = Some(deadline.clone());
         self.store.save(&record)?;
+        if let Err(error) = self.backend.arm_recovery(
+            &record.plan,
+            record
+                .checkpoint
+                .as_ref()
+                .ok_or(TransactionError::CorruptCheckpoint)?,
+            &deadline,
+        ) {
+            record.state = TransactionState::Failure;
+            record.diagnostics.push(sanitize(&error.to_string()));
+            self.store.save(&record)?;
+            return Err(error);
+        }
         let current = match self
             .backend
             .current_fingerprint(&record.plan.ownership_domain)
@@ -668,11 +1252,48 @@ where
         if current != record.plan.ownership_fingerprint {
             return self.fail_before_mutation(record, TransactionError::OwnershipChanged);
         }
+        let persisted_artifact = if change_artifact.is_some() {
+            match self.store.load_change_artifact(&record.plan.transaction_id) {
+                Ok(Some(artifact)) => Some(artifact),
+                Ok(None) => {
+                    return self.fail_before_mutation(
+                        record,
+                        TransactionError::Store(
+                            "durable change artifact disappeared before apply".into(),
+                        ),
+                    );
+                }
+                Err(error) => return self.fail_before_mutation(record, error),
+            }
+        } else {
+            None
+        };
+        // Arming and live inspection consume the already persisted deadline.
+        // Never extend that deadline or enter Applying with an expired arm.
+        if let Err(error) = self.require_unexpired_deadline(&record) {
+            return self.fail_before_mutation(record, error);
+        }
         record.state = TransactionState::Applying;
         record.progress.push("apply_started".into());
         self.store.save(&record)?;
-        let report = match self.backend.apply(&record.plan) {
+        // Durable persistence can itself stall. Recheck before handing over
+        // to the backend, including boot/clock uncertainty. The backend's own
+        // read-only revalidation still runs after this check, so a commit can
+        // land after the deadline; the recovery supervisor then rolls it back.
+        if let Err(error) = self.require_unexpired_deadline(&record) {
+            return self.fail_before_mutation(record, error);
+        }
+        let report = match self
+            .backend
+            .apply_record(&record, persisted_artifact.as_ref())
+        {
             Ok(report) => report,
+            // Nothing was changed: fail like any other pre-mutation refusal
+            // instead of recording a post-apply state and rolling back a
+            // mutation that never happened.
+            Err(TransactionError::RefusedBeforeMutation(reason)) => {
+                return self.fail_before_mutation(record, *reason);
+            }
             Err(error) => {
                 if let Ok(fingerprint) = self
                     .backend
@@ -726,16 +1347,23 @@ where
             Err(error) => return self.recover_record(record, error),
         };
         record.confirmation_token_hash = Some(token_hash(&record.plan.transaction_id, &token));
-        record.confirmed_deadline = Some(
-            self.clock
-                .now_seconds()
-                .saturating_add(record.plan.deadline_seconds),
-        );
         record.state = TransactionState::Confirmation;
         if let Err(error) = self.store.save(&record) {
             return self.recover_record(record, error);
         }
         Ok(ConfirmationToken(token))
+    }
+
+    fn require_unexpired_deadline(&self, record: &TransactionRecord) -> Result<()> {
+        let deadline = record
+            .confirmed_deadline
+            .as_ref()
+            .ok_or(TransactionError::Expired)?;
+        let reading = self.clock.now()?;
+        if deadline.is_expired_at(&reading) {
+            return Err(TransactionError::Expired);
+        }
+        Ok(())
     }
 
     fn fail_before_mutation(
@@ -756,8 +1384,10 @@ where
         record.state = TransactionState::Rollback;
         record.diagnostics.push(sanitize(&error.to_string()));
         let persistence_error = self.store.save(&record).err();
-        match self.rollback_record(&mut record) {
+        match rollback_record(&self.backend, &self.store, &mut record) {
             Ok(()) => {
+                self.store
+                    .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
                 self.store
                     .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
                 self.locks
@@ -766,8 +1396,10 @@ where
             }
             Err(rollback) => {
                 record.state = TransactionState::RollbackFailure;
-                record.diagnostics.push(sanitize(&rollback.to_string()));
+                push_rollback_diagnostic(&mut record, &rollback);
                 let _ = self.store.save(&record);
+                self.store
+                    .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
                 self.store
                     .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
                 self.locks
@@ -825,13 +1457,20 @@ where
             release_lock(&self.locks, &record);
             return Err(TransactionError::InvalidState);
         }
-        let Some(deadline) = record.confirmed_deadline else {
+        let Some(deadline) = record.confirmed_deadline.as_ref() else {
             let result = self
                 .recover_record(record, TransactionError::Expired)
                 .map(|_| ());
             return result;
         };
-        if self.clock.now_seconds() >= deadline {
+        let reading = match self.clock.now() {
+            Ok(reading) => reading,
+            Err(error) => {
+                let result = self.recover_record(record, error).map(|_| ());
+                return result;
+            }
+        };
+        if deadline.is_expired_at(&reading) {
             let result = self
                 .recover_record(record, TransactionError::Expired)
                 .map(|_| ());
@@ -877,6 +1516,8 @@ where
             return Err(error);
         }
         release_lock(&self.locks, &record);
+        self.store
+            .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
         self.store
             .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
         Ok(())
@@ -980,13 +1621,15 @@ where
                 .release(&record.plan.ownership_domain, &record.plan.transaction_id);
             return Err(error);
         }
-        let result = self.rollback_record(&mut record);
+        let result = rollback_record(&self.backend, &self.store, &mut record);
         if result.is_err() {
             record.state = TransactionState::RollbackFailure;
-            record
-                .diagnostics
-                .push(sanitize(&result.as_ref().err().unwrap().to_string()));
+            if let Err(rollback_error) = &result {
+                push_rollback_diagnostic(&mut record, rollback_error);
+            }
             if let Err(error) = self.store.save(&record) {
+                self.store
+                    .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
                 self.store
                     .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
                 self.locks
@@ -996,147 +1639,172 @@ where
         }
         self.store
             .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
+        self.store
+            .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
         self.locks
             .release(&record.plan.ownership_domain, &record.plan.transaction_id);
         result
     }
 
     pub fn recover(&self) -> Result<Vec<String>> {
-        let mut recovered = Vec::new();
-        for mut record in self.store.list()? {
-            if matches!(
-                record.state,
-                TransactionState::Preflight
-                    | TransactionState::Checkpoint
-                    | TransactionState::Applying
-                    | TransactionState::Verifying
-                    | TransactionState::Confirmation
-                    | TransactionState::Rollback
-            ) {
-                if record.state == TransactionState::Confirmation
-                    && record
-                        .confirmed_deadline
-                        .is_some_and(|deadline| self.clock.now_seconds() < deadline)
-                {
-                    continue;
-                }
-                self.locks
-                    .acquire(&record.plan.ownership_domain, &record.plan.transaction_id)?;
-                if let Err(error) = self
-                    .store
-                    .acquire_domain(&record.plan.ownership_domain, &record.plan.transaction_id)
-                {
-                    self.locks
-                        .release(&record.plan.ownership_domain, &record.plan.transaction_id);
-                    return Err(error);
-                }
-                if matches!(
-                    record.state,
-                    TransactionState::Preflight | TransactionState::Checkpoint
-                ) {
-                    let previous_state = record.state;
-                    record.state = TransactionState::Failure;
-                    record.diagnostics.push("recovered before mutation".into());
-                    let result = self.store.save_if_state(&record, previous_state);
-                    self.locks
-                        .release(&record.plan.ownership_domain, &record.plan.transaction_id);
-                    self.store
-                        .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
-                    result?;
-                    recovered.push(record.plan.transaction_id.clone());
-                    continue;
-                }
-                if record.state == TransactionState::Applying
-                    && !record.progress.iter().any(|step| step == "apply_started")
-                {
-                    let previous_state = record.state;
-                    record.state = TransactionState::Failure;
-                    record.diagnostics.push("recovered before mutation".into());
-                    let result = self.store.save_if_state(&record, previous_state);
-                    self.locks
-                        .release(&record.plan.ownership_domain, &record.plan.transaction_id);
-                    self.store
-                        .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
-                    result?;
-                    recovered.push(record.plan.transaction_id.clone());
-                    continue;
-                }
-                if record.state != TransactionState::Rollback {
-                    let previous_state = record.state;
-                    record.state = TransactionState::Rollback;
-                    if let Err(error) = self.store.save_if_state(&record, previous_state) {
-                        self.locks
-                            .release(&record.plan.ownership_domain, &record.plan.transaction_id);
-                        self.store.release_domain(
-                            &record.plan.ownership_domain,
-                            &record.plan.transaction_id,
-                        );
-                        return Err(error);
+        recover_pending(&self.backend, &self.store, &self.clock, &self.locks, false)
+    }
+}
+
+fn recover_pending<B, S, C>(
+    backend: &B,
+    store: &S,
+    clock: &C,
+    locks: &DomainLocks,
+    exclusive_domain_lock: bool,
+) -> Result<Vec<String>>
+where
+    B: TransactionBackend,
+    S: TransactionStore,
+    C: Clock,
+{
+    let mut recovered = Vec::new();
+    for mut record in store.list()? {
+        if !matches!(
+            record.state,
+            TransactionState::Preflight
+                | TransactionState::Checkpoint
+                | TransactionState::Applying
+                | TransactionState::Verifying
+                | TransactionState::Confirmation
+                | TransactionState::Rollback
+                | TransactionState::RollbackFailure
+        ) {
+            continue;
+        }
+        if record.state == TransactionState::Confirmation {
+            let expired = match record.confirmed_deadline.as_ref() {
+                Some(deadline) => match clock.now() {
+                    Ok(reading) => deadline.is_expired_at(&reading),
+                    Err(error) => {
+                        record.diagnostics.push(sanitize(&error.to_string()));
+                        true
                     }
-                }
-                if let Err(rollback_error) = self.rollback_record(&mut record) {
-                    record.state = TransactionState::RollbackFailure;
+                },
+                None => {
                     record
                         .diagnostics
-                        .push(sanitize(&rollback_error.to_string()));
-                    let _ = self.store.save(&record);
-                    self.locks
-                        .release(&record.plan.ownership_domain, &record.plan.transaction_id);
-                    self.store
-                        .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
-                    return Err(rollback_error);
+                        .push("confirmation deadline missing; expiring conservatively".into());
+                    true
                 }
-                recovered.push(record.plan.transaction_id.clone());
-                self.locks
-                    .release(&record.plan.ownership_domain, &record.plan.transaction_id);
-                self.store
-                    .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
+            };
+            if !expired {
+                continue;
             }
         }
-        Ok(recovered)
+        let newly_acquired =
+            locks.acquire(&record.plan.ownership_domain, &record.plan.transaction_id)?;
+        if exclusive_domain_lock && !newly_acquired {
+            return Err(TransactionError::Busy);
+        }
+        let store_lock = if exclusive_domain_lock {
+            store.acquire_domain_exclusive(
+                &record.plan.ownership_domain,
+                &record.plan.transaction_id,
+            )
+        } else {
+            store.acquire_domain(&record.plan.ownership_domain, &record.plan.transaction_id)
+        };
+        if let Err(error) = store_lock {
+            if newly_acquired {
+                locks.release(&record.plan.ownership_domain, &record.plan.transaction_id);
+            }
+            return Err(error);
+        }
+        if matches!(
+            record.state,
+            TransactionState::Preflight | TransactionState::Checkpoint
+        ) || (record.state == TransactionState::Applying
+            && !record.progress.iter().any(|step| step == "apply_started"))
+        {
+            let previous_state = record.state;
+            record.state = TransactionState::Failure;
+            record.diagnostics.push("recovered before mutation".into());
+            let result = store.save_if_state(&record, previous_state);
+            locks.release(&record.plan.ownership_domain, &record.plan.transaction_id);
+            store.release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
+            if !exclusive_domain_lock {
+                store.release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
+            }
+            result?;
+            recovered.push(record.plan.transaction_id.clone());
+            continue;
+        }
+        if record.state != TransactionState::Rollback {
+            let previous_state = record.state;
+            record.state = TransactionState::Rollback;
+            if let Err(error) = store.save_if_state(&record, previous_state) {
+                locks.release(&record.plan.ownership_domain, &record.plan.transaction_id);
+                store.release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
+                return Err(error);
+            }
+        }
+        if let Err(rollback_error) = rollback_record(backend, store, &mut record) {
+            record.state = TransactionState::RollbackFailure;
+            push_rollback_diagnostic(&mut record, &rollback_error);
+            let _ = store.save(&record);
+            locks.release(&record.plan.ownership_domain, &record.plan.transaction_id);
+            store.release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
+            if !exclusive_domain_lock {
+                store.release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
+            }
+            return Err(rollback_error);
+        }
+        recovered.push(record.plan.transaction_id.clone());
+        locks.release(&record.plan.ownership_domain, &record.plan.transaction_id);
+        store.release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
+        store.release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
     }
+    Ok(recovered)
+}
 
-    fn rollback_record(&self, record: &mut TransactionRecord) -> Result<()> {
-        let checkpoint = record
-            .checkpoint
-            .as_ref()
-            .ok_or(TransactionError::CorruptCheckpoint)?;
-        if checkpoint.owner_fingerprint != record.plan.ownership_fingerprint {
-            return Err(TransactionError::OwnershipChanged);
-        }
-        if record.post_apply_fingerprint.is_none() {
-            return Err(TransactionError::PostApplyFingerprintUnavailable);
-        }
-        if !checkpoint.is_intact() {
-            return Err(TransactionError::CorruptCheckpoint);
-        }
-        let expected = record
-            .post_apply_fingerprint
-            .as_ref()
-            .ok_or(TransactionError::PostApplyFingerprintUnavailable)?;
-        let current = self
-            .backend
-            .current_fingerprint(&record.plan.ownership_domain)?;
-        if current == record.plan.ownership_fingerprint {
-            record.state = TransactionState::RolledBack;
-            self.store.save(record)?;
-            return Ok(());
-        }
+fn rollback_record<B, S>(backend: &B, store: &S, record: &mut TransactionRecord) -> Result<()>
+where
+    B: TransactionBackend,
+    S: TransactionStore,
+{
+    let checkpoint = record
+        .checkpoint
+        .as_ref()
+        .ok_or(TransactionError::CorruptCheckpoint)?;
+    if checkpoint.owner_fingerprint != record.plan.ownership_fingerprint {
+        return Err(TransactionError::OwnershipChanged);
+    }
+    if !checkpoint.is_intact() {
+        return Err(TransactionError::CorruptCheckpoint);
+    }
+    if backend.restore_checkpoint_after_reboot(record)? {
+        record.state = TransactionState::RolledBack;
+        store.save(record)?;
+        return Ok(());
+    }
+    if backend.is_checkpoint_restored(&record.plan, checkpoint)? {
+        record.state = TransactionState::RolledBack;
+        store.save(record)?;
+        return Ok(());
+    }
+    let current = backend.current_fingerprint(&record.plan.ownership_domain)?;
+    if let Some(expected) = record.post_apply_fingerprint.as_ref() {
         if current != *expected {
             return Err(TransactionError::OwnershipChanged);
         }
-        self.backend.rollback(checkpoint)?;
-        if self
-            .backend
-            .current_fingerprint(&record.plan.ownership_domain)?
-            != record.plan.ownership_fingerprint
-        {
-            return Err(TransactionError::OwnershipChanged);
-        }
-        record.state = TransactionState::RolledBack;
-        self.store.save(record)?;
-        Ok(())
+        backend.rollback(checkpoint)?;
+    } else {
+        backend.rollback_interrupted(&record.plan, checkpoint)?;
     }
+    if backend.current_fingerprint(&record.plan.ownership_domain)?
+        != record.plan.ownership_fingerprint
+    {
+        return Err(TransactionError::OwnershipChanged);
+    }
+    record.state = TransactionState::RolledBack;
+    store.save(record)?;
+    Ok(())
 }
 
 fn token_hash(id: &str, token: &str) -> String {
@@ -1148,6 +1816,19 @@ fn token_hash(id: &str, token: &str) -> String {
 }
 fn sanitize(value: &str) -> String {
     value.chars().filter(|c| !c.is_control()).collect()
+}
+
+const MAX_ROLLBACK_DIAGNOSTICS: usize = 16;
+
+fn push_rollback_diagnostic(record: &mut TransactionRecord, error: &TransactionError) {
+    let diagnostic = sanitize(&error.to_string());
+    if record.diagnostics.last() == Some(&diagnostic) {
+        return;
+    }
+    while record.diagnostics.len() >= MAX_ROLLBACK_DIAGNOSTICS {
+        record.diagnostics.remove(0);
+    }
+    record.diagnostics.push(diagnostic);
 }
 
 fn safe_file_component(value: &str) -> String {
@@ -1164,270 +1845,4 @@ fn safe_file_component(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    #[derive(Clone)]
-    struct TestClock(u64);
-    impl Clock for TestClock {
-        fn now_seconds(&self) -> u64 {
-            self.0
-        }
-    }
-    struct TestTokens;
-    impl TokenSource for TestTokens {
-        fn token(&self) -> Result<String> {
-            Ok("test-token-never-persisted".into())
-        }
-    }
-
-    #[derive(Clone)]
-    struct Backend {
-        current: Arc<Mutex<String>>,
-        partial: Arc<AtomicBool>,
-        fail_rollback: Arc<AtomicBool>,
-    }
-    impl Backend {
-        fn new() -> Self {
-            Self {
-                current: Arc::new(Mutex::new("before".into())),
-                partial: Arc::new(AtomicBool::new(false)),
-                fail_rollback: Arc::new(AtomicBool::new(false)),
-            }
-        }
-    }
-    impl TransactionBackend for Backend {
-        fn preflight(&self, _: &TransactionPlan) -> Result<()> {
-            Ok(())
-        }
-        fn checkpoint(&self, _: &TransactionPlan) -> Result<Checkpoint> {
-            Ok(Checkpoint::new(
-                BTreeMap::from([("owned".into(), "old".into())]),
-                BTreeSet::from(["foreign".into()]),
-                "before".into(),
-            ))
-        }
-        fn current_fingerprint(&self, _: &str) -> Result<String> {
-            Ok(self.current.lock().unwrap().clone())
-        }
-        fn apply(&self, _: &TransactionPlan) -> Result<ApplyReport> {
-            *self.current.lock().unwrap() = "after".into();
-            Ok(ApplyReport {
-                complete: !self.partial.load(Ordering::Relaxed),
-                ownership_fingerprint: "after".into(),
-            })
-        }
-        fn verify(&self, _: &TransactionPlan) -> Result<()> {
-            Ok(())
-        }
-        fn rollback(&self, _: &Checkpoint) -> Result<()> {
-            if self.fail_rollback.load(Ordering::Relaxed) {
-                return Err(TransactionError::Backend(
-                    "rollback backend unavailable\nsecret".into(),
-                ));
-            }
-            *self.current.lock().unwrap() = "before".into();
-            Ok(())
-        }
-    }
-
-    fn plan(id: &str) -> TransactionPlan {
-        TransactionPlan {
-            transaction_id: id.into(),
-            ownership_domain: "host:manyfw".into(),
-            operations: vec![Operation {
-                resource: "owned".into(),
-                description: "change".into(),
-            }],
-            preconditions: vec!["capability".into()],
-            ownership_fingerprint: "before".into(),
-            deadline_seconds: 100,
-        }
-    }
-
-    #[test]
-    fn planner_conversion_refuses_blocked_or_foreign_plans() {
-        let preconditions = crate::backend::Preconditions {
-            observation_generation: 1,
-            backend_identity: "test".into(),
-            backend_version: None,
-            required_hooks: Vec::new(),
-            required_priorities: Vec::new(),
-            policy_priorities: Vec::new(),
-            backend: crate::backend::BackendKind::Nftables,
-            mode: crate::backend::BackendMode::NativeNftables,
-        };
-        let blocked = DiagnosticPlan {
-            version: 1,
-            applicability: PlanApplicability::Blocked {
-                reasons: Vec::new(),
-            },
-            operations: Vec::new(),
-            preconditions: preconditions.clone(),
-            ownership: Vec::new(),
-            unknowns: Vec::new(),
-            explanations: Vec::new(),
-        };
-        assert!(
-            TransactionPlan::from_diagnostic_plan(
-                &blocked,
-                "tx".into(),
-                "domain".into(),
-                "fingerprint".into(),
-                10,
-            )
-            .is_err()
-        );
-        let foreign = DiagnosticPlan {
-            applicability: PlanApplicability::Applicable,
-            ownership: vec![crate::backend::OwnershipBoundary {
-                resource: "foreign".into(),
-                owner: Ownership::Foreign,
-                reason: "test".into(),
-            }],
-            ..blocked
-        };
-        assert!(
-            TransactionPlan::from_diagnostic_plan(
-                &foreign,
-                "tx".into(),
-                "domain".into(),
-                "fingerprint".into(),
-                10,
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn successful_transaction_requires_bound_confirmation_and_is_idempotent() {
-        let store = Arc::new(MemoryStore::default());
-        let backend = Backend::new();
-        let runner = TransactionRunner::new(backend, store.clone(), TestClock(1), TestTokens);
-        let token = runner.start(plan("one")).unwrap();
-        assert_eq!(
-            store.load("one").unwrap().unwrap().state,
-            TransactionState::Confirmation
-        );
-        assert!(matches!(
-            runner.confirm("one", &ConfirmationToken("wrong".into())),
-            Err(TransactionError::InvalidToken)
-        ));
-        runner.confirm("one", &token).unwrap();
-        runner.confirm("one", &token).unwrap();
-        assert_eq!(
-            store.load("one").unwrap().unwrap().state,
-            TransactionState::Confirmed
-        );
-        assert!(
-            store
-                .load("one")
-                .unwrap()
-                .unwrap()
-                .confirmation_token_hash
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn checkpoint_tampering_is_rejected_before_rollback() {
-        let store = Arc::new(MemoryStore::default());
-        let backend = Backend::new();
-        let runner =
-            TransactionRunner::new(backend.clone(), store.clone(), TestClock(1), TestTokens);
-        let _ = runner.start(plan("two")).unwrap();
-        let mut record = store.load("two").unwrap().unwrap();
-        record
-            .checkpoint
-            .as_mut()
-            .unwrap()
-            .owned_resources
-            .insert("owned".into(), "tampered".into());
-        store.save(&record).unwrap();
-        let supervisor = TransactionRunner::new(backend, store.clone(), TestClock(200), TestTokens);
-        assert!(supervisor.recover().is_err());
-        assert_eq!(
-            store.load("two").unwrap().unwrap().state,
-            TransactionState::RollbackFailure
-        );
-    }
-
-    #[test]
-    fn partial_apply_rolls_back_and_is_not_success() {
-        let store = Arc::new(MemoryStore::default());
-        let backend = Backend::new();
-        backend.partial.store(true, Ordering::Relaxed);
-        let runner = TransactionRunner::new(backend, store.clone(), TestClock(1), TestTokens);
-        assert!(runner.start(plan("three")).is_err());
-        assert_eq!(
-            store.load("three").unwrap().unwrap().state,
-            TransactionState::RolledBack
-        );
-        runner.rollback("three").unwrap();
-    }
-
-    #[test]
-    fn rollback_failure_is_critical_and_sanitizes_diagnostics() {
-        let store = Arc::new(MemoryStore::default());
-        let backend = Backend::new();
-        backend.fail_rollback.store(true, Ordering::Relaxed);
-        backend.partial.store(true, Ordering::Relaxed);
-        let runner = TransactionRunner::new(backend, store.clone(), TestClock(1), TestTokens);
-        assert!(runner.start(plan("four")).is_err());
-        let record = store.load("four").unwrap().unwrap();
-        assert_eq!(record.state, TransactionState::RollbackFailure);
-        assert!(record.diagnostics.iter().all(|d| !d.contains('\n')));
-    }
-
-    #[test]
-    fn expired_confirmation_is_recovered_after_restart() {
-        let store = Arc::new(MemoryStore::default());
-        let backend = Backend::new();
-        let runner =
-            TransactionRunner::new(backend.clone(), store.clone(), TestClock(100), TestTokens);
-        let _ = runner.start(plan("five")).unwrap();
-        let restarted = TransactionRunner::new(backend, store.clone(), TestClock(201), TestTokens);
-        restarted.recover().unwrap();
-        assert_eq!(
-            store.load("five").unwrap().unwrap().state,
-            TransactionState::RolledBack
-        );
-    }
-
-    #[test]
-    fn concurrent_domains_are_serialized_without_blocking_unrelated_domain() {
-        let store = Arc::new(MemoryStore::default());
-        let runner =
-            TransactionRunner::new(Backend::new(), store.clone(), TestClock(1), TestTokens);
-        let _token = runner.start(plan("six")).unwrap();
-        assert!(matches!(
-            runner.start(plan("seven")),
-            Err(TransactionError::Busy)
-        ));
-        *runner.backend.current.lock().unwrap() = "before".into();
-        let mut other = plan("eight");
-        other.ownership_domain = "other".into();
-        assert!(runner.start(other).is_ok());
-    }
-
-    #[test]
-    fn file_store_round_trips_durable_record() {
-        let directory =
-            std::env::temp_dir().join(format!("manyfw-transaction-{}", std::process::id()));
-        let store = FileStore::new(&directory);
-        let record = TransactionRecord {
-            plan: plan("nine"),
-            state: TransactionState::Preflight,
-            checkpoint: None,
-            confirmation_token_hash: None,
-            confirmed_deadline: None,
-            post_apply_fingerprint: None,
-            progress: Vec::new(),
-            diagnostics: Vec::new(),
-        };
-        store.save(&record).unwrap();
-        assert_eq!(store.load("nine").unwrap(), Some(record));
-        let _ = fs::remove_dir_all(directory);
-    }
-}
+mod tests;

@@ -1,0 +1,470 @@
+use super::{
+    OutputFormat, bind_bundle, docker_observations_match_for_forward, escape_terminal_text,
+    parse_apply_bundle, render_discovery_human, resolve_output_format,
+};
+use crate::nft_apply::recovery_arm_matches_record;
+use manyfw_core::snapshot::ObservationSnapshot;
+use manyfw_core::transaction::{
+    Checkpoint, ConfirmationDeadline, TransactionPlan, TransactionRecord, TransactionState,
+};
+
+#[test]
+fn forward_revalidation_ignores_unknown_reason_text_but_not_target_changes() {
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/empty-snapshot.json")).unwrap();
+    snapshot["docker"]["outcome"] = serde_json::json!("Complete");
+    snapshot["docker"]["completeness"] = serde_json::json!("Complete");
+    snapshot["docker"]["firewall_mode"] = serde_json::json!("iptables");
+    snapshot["docker"]["containers"] = serde_json::json!([{
+        "logical_identity": {"value": "docker:web", "source": "ManyfwLabel"},
+        "instance": {"id": "container-id", "replica_key": "container-id"},
+        "lifecycle": "Running",
+        "operational_status": "Running",
+        "network_mode": {"Custom": "issue51-test"},
+        "configured_publications": [],
+        "observed_endpoints": [{
+            "instance_id": "container-id",
+            "host": {"address": "198.18.51.1", "port": 18080},
+            "container_port": 8080,
+            "container_addresses": [{
+                "network": "issue51-test", "address": "172.18.0.2",
+                "provenance": "DockerInspection"
+            }],
+            "protocol": "Tcp", "family": "Ipv4",
+            "network_mode": {"Custom": "issue51-test"},
+            "mechanism": {"Unknown": "different reason"},
+            "provenance": "PortBinding"
+        }]
+    }]);
+    let observed: manyfw_core::docker::DockerDiscoveryResult =
+        serde_json::from_value(snapshot["docker"].clone()).unwrap();
+    snapshot["docker"]["containers"][0]["observed_endpoints"][0]["mechanism"] =
+        serde_json::json!({"Unknown": "another transient reason"});
+    let current: manyfw_core::docker::DockerDiscoveryResult =
+        serde_json::from_value(snapshot["docker"].clone()).unwrap();
+    let mut current = current;
+    current.collected_at.finished_at += 100;
+    assert!(docker_observations_match_for_forward(&observed, &current));
+
+    snapshot["docker"]["containers"][0]["observed_endpoints"][0]["mechanism"] =
+        serde_json::json!("Nat");
+    let planned: manyfw_core::docker::DockerDiscoveryResult =
+        serde_json::from_value(snapshot["docker"].clone()).unwrap();
+    assert!(docker_observations_match_for_forward(&planned, &current));
+
+    snapshot["docker"]["containers"][0]["observed_endpoints"][0]["container_addresses"][0]["address"] =
+        serde_json::json!("172.18.0.3");
+    let changed: manyfw_core::docker::DockerDiscoveryResult =
+        serde_json::from_value(snapshot["docker"].clone()).unwrap();
+    assert!(!docker_observations_match_for_forward(&planned, &changed));
+}
+
+#[test]
+fn recovery_arm_is_bound_to_persisted_deadline_not_current_wall_clock() {
+    let deadline = ConfirmationDeadline {
+        wall_clock_deadline_seconds: 1_060,
+        monotonic_deadline_seconds: 460,
+        boot_id: "boot".into(),
+    };
+    let checkpoint = Checkpoint::new(
+        std::collections::BTreeMap::new(),
+        std::collections::BTreeSet::new(),
+        "owner-fingerprint".into(),
+    );
+    let record = TransactionRecord {
+        plan: TransactionPlan {
+            transaction_id: "transaction-1".into(),
+            ownership_domain: "nft:inet:input".into(),
+            operations: Vec::new(),
+            preconditions: Vec::new(),
+            ownership_fingerprint: "owner-fingerprint".into(),
+            deadline_seconds: 60,
+        },
+        state: TransactionState::Confirmation,
+        checkpoint: Some(checkpoint.clone()),
+        confirmation_token_hash: None,
+        confirmed_deadline: Some(deadline),
+        post_apply_fingerprint: None,
+        progress: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    let request = serde_json::json!({
+        "transaction_id": "transaction-1",
+        "ownership_domain": "nft:inet:input",
+        "deadline_seconds": 60,
+        "deadline_wall": 1_060,
+        "checkpoint_digest": checkpoint.integrity,
+        "boot_id": "boot",
+    });
+    assert!(recovery_arm_matches_record(&request, &record));
+
+    for (field, bad_value) in [
+        ("transaction_id", serde_json::json!("other")),
+        ("ownership_domain", serde_json::json!("nft:other:input")),
+        ("deadline_seconds", serde_json::json!(61)),
+        ("deadline_wall", serde_json::json!(1_061)),
+        ("checkpoint_digest", serde_json::json!("tampered")),
+        ("boot_id", serde_json::json!("different-boot")),
+    ] {
+        let mut tampered = request.clone();
+        tampered[field] = bad_value;
+        assert!(!recovery_arm_matches_record(&tampered, &record), "{field}");
+    }
+
+    let mut missing_deadline = request;
+    missing_deadline
+        .as_object_mut()
+        .unwrap()
+        .remove("deadline_wall");
+    assert!(!recovery_arm_matches_record(&missing_deadline, &record));
+}
+
+#[test]
+fn automatic_discovery_format_follows_stdout_destination() {
+    assert!(matches!(
+        resolve_output_format(OutputFormat::Auto, true),
+        OutputFormat::Human
+    ));
+    assert!(matches!(
+        resolve_output_format(OutputFormat::Auto, false),
+        OutputFormat::Json
+    ));
+    assert!(matches!(
+        resolve_output_format(OutputFormat::Json, true),
+        OutputFormat::Json
+    ));
+}
+
+#[test]
+fn discovery_report_hides_records_until_verbose_mode() {
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/empty-snapshot.json"))
+            .expect("valid snapshot fixture");
+    snapshot["docker"]["containers"] = serde_json::json!([
+        {
+            "logical_identity": {"value": "docker:fixture/web", "source": "ComposeLabels"},
+            "instance": {"id": "fixture-id", "replica_key": "web"},
+            "lifecycle": "Running",
+            "operational_status": "Running",
+            "network_mode": "Bridge",
+            "configured_publications": [],
+            "observed_endpoints": [{
+                "instance_id": "fixture-id",
+                "host": {"address": "192.0.2.10", "port": 8080},
+                "container_port": 80,
+                "container_addresses": [],
+                "protocol": "Tcp",
+                "family": "Ipv4",
+                "network_mode": "Bridge",
+                "mechanism": "Nat",
+                "provenance": "DockerInspection"
+            }]
+        }
+    ]);
+    snapshot["host"]["interfaces"]["records"] = serde_json::json!([
+        {"index": 7, "name": "fixture0", "administrative_state": "Up", "operational_state": "Up"}
+    ]);
+    snapshot["host"]["routes"]["records"] = serde_json::json!([
+        {
+            "family": "Ipv4",
+            "destination": "192.0.2.0",
+            "prefix_length": 24,
+            "gateway": null,
+            "interface_index": 7,
+            "interface_name": "fixture0",
+            "table": 254,
+            "metric": 10,
+            "route_type": "Unicast"
+        }
+    ]);
+    let snapshot: ObservationSnapshot =
+        serde_json::from_value(snapshot).expect("valid typed snapshot fixture");
+
+    let summary = render_discovery_human(&snapshot, false, false);
+    assert!(summary.contains("1 container(s), 1 observed endpoint(s)"));
+    assert!(summary.contains("firewall mode: unknown"));
+    assert!(!summary.contains("docker:fixture/web"));
+    assert!(!summary.contains("fixture0"));
+    assert!(!summary.contains("192.0.2.0/24"));
+
+    let details = render_discovery_human(&snapshot, false, true);
+    assert!(details.contains("docker:fixture/web"));
+    assert!(details.contains("192.0.2.10:8080 -> container:80"));
+    assert!(details.contains("interface fixture0"));
+    assert!(details.contains("route 192.0.2.0/24"));
+    assert!(details.contains("admin up, link up"));
+    assert!(details.contains("IPv4"));
+    assert!(!details.contains("Ipv4"));
+    assert!(!details.contains("Running"));
+    assert!(!details.contains("Unicast"));
+    assert_eq!(
+        escape_terminal_text("safe\n\u{1b}[31m"),
+        "safe\\u{000a}\\u{001b}[31m"
+    );
+}
+
+fn planner_bundle() -> serde_json::Value {
+    use manyfw_core::backend::{
+        BackendCapabilityObservation, BackendKind, BackendMode, BackendObservation,
+        CapabilityState, Planner, PlannerInput,
+    };
+    let policy = manyfw_core::parse_and_normalize(include_str!("../../../examples/manyfw.toml"))
+        .unwrap()
+        .policy;
+    let input = PlannerInput {
+        policy,
+        observation: manyfw_core::fixtures::empty_snapshot(),
+        backend: BackendCapabilityObservation {
+            observation: BackendObservation {
+                backend: BackendKind::Nftables,
+                mode: BackendMode::NativeNftables,
+                identity: "nft".into(),
+                version: None,
+                generation: 1,
+                hooks: Vec::new(),
+                resources: Vec::new(),
+                rules: Vec::new(),
+                limitations: Vec::new(),
+            },
+            capabilities: manyfw_core::fixtures::capabilities(CapabilityState::Supported),
+            family_limitations: Default::default(),
+            nft_runtime: Some(manyfw_core::fixtures::healthy_nft_runtime()),
+        },
+    };
+    let plan = Planner::plan(&input);
+    serde_json::json!({"input": input, "plan": plan})
+}
+
+const BOUND_DIGEST: &str =
+    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn apply_refuses_bundles_without_an_owned_state_binding() {
+    let unbound = serde_json::to_vec(&planner_bundle()).unwrap();
+    let Err(error) = parse_apply_bundle(&unbound) else {
+        panic!("unbound bundle must be refused");
+    };
+    assert!(error.contains("lacks an owned-state binding"), "{error}");
+    assert!(error.contains("manyfw bind"), "{error}");
+}
+
+#[test]
+fn bind_adds_a_versioned_binding_that_apply_accepts() {
+    let unbound = serde_json::to_vec(&planner_bundle()).unwrap();
+    for state in [crate::nft_apply::OWNED_STATE_ABSENT, BOUND_DIGEST] {
+        let bound = bind_bundle(&unbound, state.to_owned()).unwrap();
+        assert_eq!(
+            bound["owned_state_binding"],
+            serde_json::json!({"version": 1, "table": "inet manyfw", "state": state})
+        );
+        let (_, accepted) = parse_apply_bundle(&serde_json::to_vec(&bound).unwrap()).unwrap();
+        assert_eq!(accepted, state);
+    }
+}
+
+#[test]
+fn bind_refuses_rebinding_and_stale_bundles() {
+    let unbound = serde_json::to_vec(&planner_bundle()).unwrap();
+    let bound =
+        serde_json::to_vec(&bind_bundle(&unbound, BOUND_DIGEST.to_owned()).unwrap()).unwrap();
+    let Err(error) = bind_bundle(&bound, crate::nft_apply::OWNED_STATE_ABSENT.to_owned()) else {
+        panic!("an existing binding must not be replaced");
+    };
+    assert!(error.contains("already bound"), "{error}");
+
+    let mut stale = planner_bundle();
+    stale["plan"]["preconditions"]["input_fingerprint"] = serde_json::json!("stale-fingerprint");
+    let Err(error) = bind_bundle(
+        &serde_json::to_vec(&stale).unwrap(),
+        crate::nft_apply::OWNED_STATE_ABSENT.to_owned(),
+    ) else {
+        panic!("stale bundles must not be bound");
+    };
+    assert!(error.contains("stale"), "{error}");
+}
+
+fn planner_input_bytes() -> Vec<u8> {
+    serde_json::to_vec(&planner_bundle()["input"]).unwrap()
+}
+
+#[test]
+fn plan_bind_output_is_plan_output_plus_binding() {
+    let input = planner_input_bytes();
+    let plain = super::planner_bundle_output(&input, false, || {
+        panic!("plain plan must not read live state")
+    })
+    .unwrap();
+    assert_eq!(plain, super::planner_bundle(&input).unwrap());
+    assert!(plain.get("owned_state_binding").is_none());
+
+    let bound = super::planner_bundle_output(&input, true, || Ok(BOUND_DIGEST.to_owned())).unwrap();
+    let mut without_binding = bound.clone();
+    let binding = without_binding
+        .as_object_mut()
+        .unwrap()
+        .remove("owned_state_binding")
+        .expect("plan --bind adds the binding");
+    assert_eq!(without_binding, plain);
+    assert_eq!(
+        binding,
+        serde_json::json!({"version": 1, "table": "inet manyfw", "state": BOUND_DIGEST})
+    );
+    // Identical to `manyfw bind` applied to the plain plan output.
+    let via_bind = super::bind_bundle_live(&serde_json::to_vec(&plain).unwrap(), || {
+        Ok(BOUND_DIGEST.to_owned())
+    })
+    .unwrap();
+    assert_eq!(bound, via_bind);
+    parse_apply_bundle(&serde_json::to_vec(&bound).unwrap()).unwrap();
+}
+
+#[test]
+fn plan_bind_validates_input_before_reading_live_state_and_propagates_failures() {
+    let error = super::planner_bundle_output(b"{}", true, || {
+        panic!("invalid input must be refused before the live read")
+    })
+    .unwrap_err();
+    assert!(!error.to_string().is_empty());
+
+    let error = super::planner_bundle_output(&planner_input_bytes(), true, || {
+        Err(manyfw_core::transaction::TransactionError::Backend(
+            "cannot inspect ManyFW table".into(),
+        ))
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("cannot inspect ManyFW table"));
+}
+
+#[test]
+fn cli_argument_contracts() {
+    use clap::{CommandFactory, Parser};
+    crate::Cli::command().debug_assert();
+    let parse = |args: &[&str]| crate::Cli::try_parse_from(args);
+    let kind = |args: &[&str]| parse(args).err().map(|error| error.kind());
+
+    // -f no longer defaults to a repository-relative policy.
+    for command in ["check", "plan", "audit", "explain"] {
+        assert!(parse(&["manyfw", command]).is_err(), "{command}");
+    }
+    assert!(parse(&["manyfw", "check", "-f", "policy.toml"]).is_ok());
+    // plan: --file and --input are exclusive; --bind needs --input.
+    assert_eq!(
+        kind(&["manyfw", "plan", "-f", "p.toml", "--input", "i.json"]),
+        Some(clap::error::ErrorKind::ArgumentConflict)
+    );
+    assert!(parse(&["manyfw", "plan", "-f", "p.toml", "--bind"]).is_err());
+    assert!(parse(&["manyfw", "plan", "--input", "i.json", "--format", "json"]).is_err());
+    for flag in ["--input", "--diagnostic-input"] {
+        let Ok(crate::Cli {
+            command: crate::Command::Plan { input, bind, .. },
+            ..
+        }) = parse(&["manyfw", "plan", flag, "i.json", "--bind"])
+        else {
+            panic!("{flag} must parse");
+        };
+        assert_eq!(input.as_deref(), Some(std::path::Path::new("i.json")));
+        assert!(bind);
+    }
+    // recover: exactly one mode.
+    assert_eq!(
+        kind(&["manyfw", "recover"]),
+        Some(clap::error::ErrorKind::MissingRequiredArgument)
+    );
+    assert_eq!(
+        kind(&["manyfw", "recover", "--watch", "--rollback", "mfw-1"]),
+        Some(clap::error::ErrorKind::ArgumentConflict)
+    );
+    assert!(parse(&["manyfw", "recover", "--watch"]).is_ok());
+    assert!(parse(&["manyfw", "recover", "--rollback", "mfw-1"]).is_ok());
+    // Short flags.
+    assert!(parse(&["manyfw", "discover", "-v", "-F", "json", "-o", "-"]).is_ok());
+    assert!(parse(&["manyfw", "audit", "-f", "p", "-s", "s", "-F", "auto"]).is_ok());
+    assert!(
+        parse(&[
+            "manyfw", "explain", "svc", "-f", "p", "-s", "s", "-F", "human"
+        ])
+        .is_ok()
+    );
+    let Ok(crate::Cli {
+        command: crate::Command::Apply {
+            timeout, dry_run, ..
+        },
+        ..
+    }) = parse(&[
+        "manyfw",
+        "apply",
+        "-f",
+        "b.json",
+        "--experimental",
+        "-t",
+        "30",
+        "--dry-run",
+    ])
+    else {
+        panic!("apply short flags must parse");
+    };
+    assert_eq!(timeout, 30);
+    assert!(dry_run);
+    assert!(parse(&["manyfw", "apply", "-f", "b.json", "-e"]).is_err());
+}
+
+#[test]
+fn help_text_states_the_experimental_scope() {
+    use clap::CommandFactory;
+    let mut command = crate::Cli::command();
+    let help = command.render_help().to_string();
+    assert!(!help.contains("preview: read-only"));
+    assert!(help.contains("experimental Apply"));
+    assert!(help.contains("disposable KVM"));
+    assert!(help.contains("production use is unauthorized"));
+    for (name, needle) in [
+        ("confirm", "stdin"),
+        ("recover", "systemd or OpenRC"),
+        ("plan", "--input"),
+        ("bind", "review"),
+        ("apply", "--dry-run"),
+    ] {
+        let help = command
+            .find_subcommand_mut(name)
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains(needle), "{name} help lacks {needle}: {help}");
+        assert!(!help.contains("immediately before"), "{name}");
+    }
+}
+
+#[test]
+fn plan_summary_json_is_versioned_and_not_executable() {
+    let report =
+        manyfw_core::parse_and_normalize(include_str!("../../../examples/manyfw.toml")).unwrap();
+    let summary = super::plan_summary_json(&report.policy, &report.diagnostics);
+    assert_eq!(summary["version"], 1);
+    assert_eq!(summary["kind"], "policy_summary");
+    assert_eq!(summary["executable"], false);
+    assert_eq!(summary["policy"]["rules"].as_array().unwrap().len(), 3);
+    assert!(
+        summary["explanations"][0]
+            .as_str()
+            .unwrap()
+            .contains("default-deny")
+    );
+}
+
+#[test]
+fn apply_refuses_malformed_owned_state_bindings() {
+    for binding in [
+        serde_json::json!({"version": 2, "table": "inet manyfw", "state": "absent"}),
+        serde_json::json!({"version": 1, "table": "inet other", "state": "absent"}),
+        serde_json::json!({"version": 1, "table": "inet manyfw", "state": "present"}),
+        serde_json::json!({"version": 1, "table": "inet manyfw", "state": "sha256:ABC"}),
+        serde_json::json!({"version": 1, "table": "inet manyfw", "state": "absent", "extra": 1}),
+    ] {
+        let mut bundle = planner_bundle();
+        bundle["owned_state_binding"] = binding.clone();
+        assert!(
+            parse_apply_bundle(&serde_json::to_vec(&bundle).unwrap()).is_err(),
+            "{binding}"
+        );
+    }
+}

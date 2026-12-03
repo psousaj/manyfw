@@ -10,6 +10,9 @@ pub mod audit;
 pub mod backend;
 pub mod docker;
 pub mod explain;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod fixtures;
 pub mod host;
 pub mod planner;
 pub mod snapshot;
@@ -342,7 +345,7 @@ fn normalize(raw: RawConfig) -> Result<ValidationReport, PolicyError> {
             .then_with(|| selector_key(&left.source).cmp(&selector_key(&right.source)))
             .then_with(|| selector_key(&left.destination).cmp(&selector_key(&right.destination)))
             .then_with(|| protocol_key(left.protocol).cmp(&protocol_key(right.protocol)))
-            .then_with(|| port_key(&left.ports).cmp(&port_key(&right.ports)))
+            .then_with(|| compare_port_scope(&left.ports, &right.ports))
             .then_with(|| action_key(left.action).cmp(&action_key(right.action)))
             .then_with(|| left.id.cmp(&right.id))
     });
@@ -836,11 +839,20 @@ fn action_key(value: Action) -> u8 {
     }
 }
 
-fn port_key(value: &PortScope) -> String {
-    match value {
-        PortScope::NotApplicable => "0".into(),
-        PortScope::Any => "1".into(),
-        PortScope::Specific(ranges) => format!("2:{ranges:?}"),
+fn compare_port_scope(left: &PortScope, right: &PortScope) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    match (left, right) {
+        (PortScope::NotApplicable, PortScope::NotApplicable) | (PortScope::Any, PortScope::Any) => {
+            Ordering::Equal
+        }
+        (PortScope::NotApplicable, _) | (PortScope::Any, PortScope::Specific(_)) => Ordering::Less,
+        (PortScope::Specific(_), PortScope::NotApplicable | PortScope::Any) => Ordering::Greater,
+        (PortScope::Specific(left), PortScope::Specific(right)) => left
+            .iter()
+            .map(|range| (range.start, range.end))
+            .cmp(right.iter().map(|range| (range.start, range.end))),
+        (PortScope::Any, PortScope::NotApplicable) => Ordering::Greater,
     }
 }
 
@@ -998,300 +1010,6 @@ fn ports_overlap(left: &PortScope, right: &PortScope) -> bool {
 use PolicyError::Validation;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const VALID: &str = r#"
-version = 1
-default_action = "deny"
-
-[zones.vpn]
-interfaces = ["tailscale0"]
-
-[[rules]]
-id = "db-vpn"
-source = "zone:vpn"
-destination = "docker:homelab/postgres"
-ports = [5432, "6000-6002", "6002-6004"]
-protocol = "tcp"
-action = "allow"
-priority = 100
-"#;
-
-    #[test]
-    fn parses_a_canonical_policy_through_the_public_seam() {
-        let report = parse_and_normalize(VALID).unwrap();
-        assert_eq!(report.policy.version, 1);
-        assert_eq!(report.policy.default_action, Action::Deny);
-        assert_eq!(
-            report.policy.zones["vpn"].interfaces,
-            vec![InterfaceSelector::Exact("tailscale0".into())]
-        );
-        assert_eq!(report.policy.rules[0].source, Selector::Zone("vpn".into()));
-        assert_eq!(
-            report.policy.rules[0].destination,
-            Selector::Docker("homelab/postgres".into())
-        );
-        assert_eq!(
-            report.policy.rules[0].ports,
-            PortScope::Specific(vec![
-                PortRange {
-                    start: 5432,
-                    end: 5432
-                },
-                PortRange {
-                    start: 6000,
-                    end: 6004
-                },
-            ])
-        );
-    }
-
-    #[test]
-    fn requires_version_and_default_action() {
-        assert_eq!(
-            parse_and_normalize("default_action = \"deny\"")
-                .unwrap_err()
-                .code(),
-            ErrorCode::MissingField
-        );
-        assert_eq!(
-            parse_and_normalize("version = 1").unwrap_err().code(),
-            ErrorCode::MissingField
-        );
-    }
-
-    #[test]
-    fn rejects_unknown_fields_and_protocols() {
-        assert_eq!(
-            parse_and_normalize("version = 1\ndefault_action = \"deny\"\nextra = true")
-                .unwrap_err()
-                .code(),
-            ErrorCode::InvalidToml
-        );
-        let input = VALID.replace("protocol = \"tcp\"", "protocol = \"sctp\"");
-        assert_eq!(
-            parse_and_normalize(&input).unwrap_err().code(),
-            ErrorCode::InvalidProtocol
-        );
-        let input = VALID.replace("action = \"allow\"", "action = \"permit\"");
-        assert_eq!(
-            parse_and_normalize(&input).unwrap_err().code(),
-            ErrorCode::InvalidAction
-        );
-    }
-
-    #[test]
-    fn supports_explicit_any_and_non_port_protocol_scopes() {
-        let any = VALID
-            .replace(
-                "ports = [5432, \"6000-6002\", \"6002-6004\"]",
-                "port_scope = \"any\"",
-            )
-            .replace("protocol = \"tcp\"", "protocol = \"udp\"");
-        assert_eq!(
-            parse_and_normalize(&any).unwrap().policy.rules[0].ports,
-            PortScope::Any
-        );
-
-        let icmp = VALID
-            .replace("ports = [5432, \"6000-6002\", \"6002-6004\"]\n", "")
-            .replace("protocol = \"tcp\"", "protocol = \"icmp\"");
-        assert_eq!(
-            parse_and_normalize(&icmp).unwrap().policy.rules[0].ports,
-            PortScope::NotApplicable
-        );
-    }
-
-    #[test]
-    fn reports_structured_errors_for_missing_rule_fields_and_bad_ports() {
-        let missing_action = VALID.replace("action = \"allow\"\n", "");
-        assert_eq!(
-            parse_and_normalize(&missing_action).unwrap_err().code(),
-            ErrorCode::MissingField
-        );
-        let bad_range = VALID.replace(
-            "ports = [5432, \"6000-6002\", \"6002-6004\"]",
-            "ports = [\"7000-6000\"]",
-        );
-        assert_eq!(
-            parse_and_normalize(&bad_range).unwrap_err().code(),
-            ErrorCode::InvalidPort
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_selector_positions_and_port_scope() {
-        let wrong_source = VALID.replace(
-            "source = \"zone:vpn\"",
-            "source = \"docker:homelab/postgres\"",
-        );
-        let position_error = parse_and_normalize(&wrong_source).unwrap_err();
-        assert_eq!(position_error.code(), ErrorCode::InvalidSelectorPosition);
-        assert!(position_error.to_string().contains("allowed types"));
-        let wrong_ports = VALID.replace("protocol = \"tcp\"", "protocol = \"icmp\"");
-        assert_eq!(
-            parse_and_normalize(&wrong_ports).unwrap_err().code(),
-            ErrorCode::InvalidPortScope
-        );
-    }
-
-    #[test]
-    fn normalizes_cidr_and_interface_types() {
-        let input = VALID
-            .replace(
-                "interfaces = [\"tailscale0\"]",
-                "interfaces = [\"enp*\", \"eth0\"]",
-            )
-            .replace("source = \"zone:vpn\"", "source = \"cidr:192.0.2.15/24\"");
-        let report = parse_and_normalize(&input).unwrap();
-        assert_eq!(
-            report.policy.zones["vpn"].interfaces,
-            vec![
-                InterfaceSelector::Exact("eth0".into()),
-                InterfaceSelector::Glob("enp*".into())
-            ]
-        );
-        assert_eq!(
-            report.policy.rules[0].source,
-            Selector::Cidr("192.0.2.0/24".parse().unwrap())
-        );
-
-        let host_address = VALID.replace("source = \"zone:vpn\"", "source = \"cidr:192.0.2.15\"");
-        assert_eq!(
-            parse_and_normalize(&host_address).unwrap().policy.rules[0].source,
-            Selector::Cidr("192.0.2.15/32".parse().unwrap())
-        );
-    }
-
-    #[test]
-    fn accepts_ipv6_cidr_selectors_and_icmpv6() {
-        let input = VALID
-            .replace("source = \"zone:vpn\"", "source = \"cidr:2001:db8::15/64\"")
-            .replace("ports = [5432, \"6000-6002\", \"6002-6004\"]\n", "")
-            .replace("protocol = \"tcp\"", "protocol = \"icmpv6\"");
-        let report = parse_and_normalize(&input).unwrap();
-        assert_eq!(
-            report.policy.rules[0].source,
-            Selector::Cidr("2001:db8::/64".parse().unwrap())
-        );
-        assert_eq!(report.policy.rules[0].ports, PortScope::NotApplicable);
-    }
-
-    #[test]
-    fn ordering_is_independent_of_declaration_order() {
-        let header = "version = 1\ndefault_action = \"deny\"\n\n[zones.vpn]\ninterfaces = [\"tailscale0\"]\n";
-        let first_rule = "\n[[rules]]\nid = \"db-vpn\"\nsource = \"zone:vpn\"\ndestination = \"docker:homelab/postgres\"\nports = [5432]\nprotocol = \"tcp\"\naction = \"allow\"\npriority = 100\n";
-        let second_rule = "\n[[rules]]\nid = \"a\"\nsource = \"zone:vpn\"\ndestination = \"docker:homelab/postgres\"\nports = [80]\nprotocol = \"tcp\"\naction = \"allow\"\npriority = 10\n";
-        let first = format!("{header}{first_rule}{second_rule}");
-        let second = format!("{header}{second_rule}{first_rule}");
-        let a = parse_and_normalize(&first).unwrap();
-        let b = parse_and_normalize(&second).unwrap();
-        assert_eq!(a.policy.rules[0].id, "a");
-        assert_eq!(a.policy.rules, b.policy.rules);
-    }
-
-    #[test]
-    fn reports_broad_scope_and_unknown_symbolic_overlap() {
-        let input = VALID
-            .replace("ports = [5432, \"6000-6002\", \"6002-6004\"]", "port_scope = \"any\"")
-            .replace("priority = 100", "priority = 100\n\n[[rules]]\nid = \"other\"\nsource = \"identity:client\"\ndestination = \"docker:homelab/postgres\"\nport_scope = \"any\"\nprotocol = \"tcp\"\naction = \"allow\"\npriority = 200");
-        let diagnostics = parse_and_normalize(&input).unwrap().diagnostics;
-        assert!(
-            diagnostics
-                .iter()
-                .any(|d| d.code == DiagnosticCode::BroadPortScope)
-        );
-        assert!(
-            diagnostics
-                .iter()
-                .any(|d| d.code == DiagnosticCode::UnknownOverlap)
-        );
-    }
-
-    #[test]
-    fn reports_redundant_lower_precedence_rules() {
-        let input = VALID
-            .replace(
-                "ports = [5432, \"6000-6002\", \"6002-6004\"]",
-                "port_scope = \"any\"",
-            )
-            .replace(
-                "priority = 100",
-                "priority = 100\n\n[[rules]]\nid = \"specific\"\nsource = \"zone:vpn\"\ndestination = \"docker:homelab/postgres\"\nports = [5432]\nprotocol = \"tcp\"\naction = \"allow\"\npriority = 200",
-            );
-        let report = parse_and_normalize(&input).unwrap();
-        assert!(
-            report
-                .diagnostics
-                .iter()
-                .any(|d| d.code == DiagnosticCode::Redundant)
-        );
-    }
-
-    #[test]
-    fn rejects_duplicates_and_equal_priority_conflicts() {
-        let duplicate = format!(
-            "{VALID}\n[[rules]]\nid = \"other\"\nsource = \"zone:vpn\"\ndestination = \"docker:homelab/postgres\"\nports = [5432, \"6000-6002\", \"6002-6004\"]\nprotocol = \"tcp\"\naction = \"allow\"\npriority = 100\n"
-        );
-        assert_eq!(
-            parse_and_normalize(&duplicate).unwrap_err().code(),
-            ErrorCode::DuplicateRule
-        );
-        let conflict = format!(
-            "{VALID}\n[[rules]]\nid = \"other\"\nsource = \"zone:vpn\"\ndestination = \"docker:homelab/postgres\"\nports = [5432]\nprotocol = \"tcp\"\naction = \"deny\"\npriority = 100\n"
-        );
-        assert_eq!(
-            parse_and_normalize(&conflict).unwrap_err().code(),
-            ErrorCode::Conflict
-        );
-    }
-
-    #[test]
-    fn migrates_complete_legacy_service_and_rejects_incomplete_one() {
-        let legacy = r#"version = 1
-default_action = "deny"
-[zones.vpn]
-interfaces = ["tailscale0"]
-[services.postgres]
-target = "docker:homelab/postgres"
-allow = ["vpn"]
-protocol = "tcp"
-ports = [5432]
-priority = 100
-"#;
-        let report = parse_and_normalize(legacy).unwrap();
-        assert_eq!(
-            report.policy.rules[0].id,
-            "legacy.service.postgres.zone.vpn"
-        );
-        assert!(
-            report
-                .diagnostics
-                .iter()
-                .any(|d| d.code == DiagnosticCode::LegacySyntax)
-        );
-        let incomplete = legacy.replace("priority = 100", "");
-        let migration_error = parse_and_normalize(&incomplete).unwrap_err();
-        assert_eq!(migration_error.code(), ErrorCode::LegacyMigrationRequired);
-        assert!(migration_error.to_string().contains("suggested equivalent"));
-        let empty_allow = legacy.replace("allow = [\"vpn\"]", "allow = []");
-        assert_eq!(
-            parse_and_normalize(&empty_allow).unwrap_err().code(),
-            ErrorCode::LegacyMigrationRequired
-        );
-        assert_ne!(legacy_id_component("x3f"), legacy_id_component("?"));
-    }
-
-    #[test]
-    fn rejects_mismatched_icmp_address_family() {
-        let input = VALID
-            .replace("source = \"zone:vpn\"", "source = \"cidr:2001:db8::/64\"")
-            .replace("ports = [5432, \"6000-6002\", \"6002-6004\"]\n", "")
-            .replace("protocol = \"tcp\"", "protocol = \"icmp\"");
-        assert_eq!(
-            parse_and_normalize(&input).unwrap_err().code(),
-            ErrorCode::InvalidProtocol
-        );
-    }
-}
+mod test_support;
+#[cfg(test)]
+mod tests;

@@ -8,34 +8,11 @@ on:
     # docs-only changes and the stacked discovery branches.
   workflow_dispatch:
     inputs:
-      qemu_kernel:
-        description: Path to the trusted guest kernel for the optional #24 recovery run
-        required: false
-        type: string
-      qemu_initrd:
-        description: Path to the trusted guest initrd for the optional #24 recovery run
-        required: false
-        type: string
-      candidate_sha:
-        description: Candidate commit SHA for validating an existing recovery run
-        required: false
-        type: string
-      recovery_run_id:
-        description: Completed recovery run containing the recovery-evidence artifact
-        required: false
-        type: string
-  workflow_call:
-    inputs:
-      qemu_kernel:
-        required: true
-        type: string
-      qemu_initrd:
-        required: true
-        type: string
-      candidate_sha:
-        required: false
-        type: string
-      recovery_run_id:
+      kvm_suites:
+        description: >-
+          Disposable-KVM suites to run on GitHub-hosted runners: "all" or a
+          comma-separated subset of docker-discovery, apply-confirmation,
+          planner, packet-verdicts, production-recovery, openrc-recovery
         required: false
         type: string
   schedule:
@@ -52,30 +29,33 @@ jobs:
   validate-inputs:
     name: validate compatibility inputs
     runs-on: ubuntu-latest
+    outputs:
+      kvm_matrix: ${{ steps.kvm.outputs.matrix }}
     steps:
-      - name: Require complete specialized input pairs
+      - name: Resolve requested KVM suites
+        id: kvm
         env:
-          QEMU_KERNEL: ${{ inputs.qemu_kernel }}
-          QEMU_INITRD: ${{ inputs.qemu_initrd }}
-          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
-          RECOVERY_RUN_ID: ${{ inputs.recovery_run_id }}
+          KVM_SUITES: ${{ inputs.kvm_suites }}
         run: |
           set -euo pipefail
-          if [[ -n "$QEMU_KERNEL" && -z "$QEMU_INITRD" ]] ||
-             [[ -z "$QEMU_KERNEL" && -n "$QEMU_INITRD" ]]; then
-            echo 'qemu_kernel and qemu_initrd must be supplied together' >&2
-            exit 1
+          known=(docker-discovery apply-confirmation planner packet-verdicts production-recovery openrc-recovery)
+          requested=()
+          if [[ "$KVM_SUITES" == all ]]; then
+            requested=("${known[@]}")
+          elif [[ -n "$KVM_SUITES" ]]; then
+            IFS=, read -r -a items <<<"$KVM_SUITES"
+            for item in "${items[@]}"; do
+              item=${item// /}
+              [[ " ${known[*]} " == *" $item "* ]] || { echo "unknown KVM suite: $item" >&2; exit 1; }
+              requested+=("$item")
+            done
           fi
-          if [[ -n "$CANDIDATE_SHA" && -z "$RECOVERY_RUN_ID" ]] ||
-             [[ -z "$CANDIDATE_SHA" && -n "$RECOVERY_RUN_ID" ]]; then
-            echo 'candidate_sha and recovery_run_id must be supplied together' >&2
-            exit 1
-          fi
+          printf 'matrix=%s\n' "$(printf '%s\n' "${requested[@]}" | python3 -c 'import json,sys; print(json.dumps(sorted({l.strip() for l in sys.stdin if l.strip()})))')" >>"$GITHUB_OUTPUT"
 
   build:
     name: build ${{ matrix.target }}
     needs: validate-inputs
-    if: github.event_name != 'workflow_call' && inputs.qemu_kernel == '' && inputs.candidate_sha == ''
+    if: github.event_name != 'pull_request' && inputs.kvm_suites == ''
     strategy:
       fail-fast: false
       matrix:
@@ -129,11 +109,15 @@ jobs:
   host-namespace-smoke:
     name: read-only host discovery in a disposable namespace
     needs: validate-inputs
-    if: inputs.qemu_kernel == '' && inputs.candidate_sha == ''
+    if: inputs.kvm_suites == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - name: Install static namespace fixture helper
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes busybox-static
       - name: Cache a test-only userspace image
         run: docker pull debian:bookworm-slim
       - name: Run read-only namespace discovery test
@@ -141,7 +125,7 @@ jobs:
           MANYFW_HOST_TEST_IMAGE: debian:bookworm-slim
         shell: bash
         run: |
-          if bash tests/host_namespace.sh; then
+          if bash tests/integration/namespace/host-discovery.sh; then
             exit 0
           else
             status=$?
@@ -154,7 +138,7 @@ jobs:
   planner-namespace-smoke:
     name: isolated planner packet verdicts and no-mutation check
     needs: validate-inputs
-    if: inputs.qemu_kernel == '' && inputs.candidate_sha == ''
+    if: inputs.kvm_suites == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -166,11 +150,11 @@ jobs:
       - name: Verify planner verdicts and read-only behavior in a disposable namespace
         env:
           MANYFW_PLANNER_TEST_IMAGE: postgres:17
-        run: bash tests/planner_readonly_namespace.sh
+        run: bash tests/integration/namespace/planner-readonly.sh
 
   distro-smoke:
     name: smoke ${{ matrix.distribution }}
-    if: inputs.qemu_kernel == '' && inputs.candidate_sha == ''
+    if: github.event_name != 'pull_request' && inputs.kvm_suites == ''
     needs: [validate-inputs, build]
     strategy:
       fail-fast: false
@@ -228,7 +212,7 @@ jobs:
 
   integration-contracts:
     name: integration and recovery contracts
-    if: inputs.qemu_kernel == '' && inputs.candidate_sha == ''
+    if: github.event_name != 'pull_request' && inputs.kvm_suites == ''
     needs: [validate-inputs, build, distro-smoke]
     runs-on: ubuntu-latest
     steps:
@@ -256,62 +240,84 @@ jobs:
           path: status/integration.txt
           if-no-files-found: error
 
-  privileged-recovery:
-    name: issue #24 privileged recovery evidence
-    needs: validate-inputs
-    if: inputs.qemu_kernel != ''
-    runs-on: [self-hosted, manyfw-qemu]
-    permissions:
-      contents: read
-    env:
-      MANYFW_QEMU_KERNEL: ${{ inputs.qemu_kernel }}
-      MANYFW_QEMU_INITRD: ${{ inputs.qemu_initrd }}
-      MANYFW_RECOVERY_EXPECTED_SHA: ${{ inputs.candidate_sha || github.sha }}
-      MANYFW_RECOVERY_REPORT: recovery-evidence/recovery-status.txt
-      MANYFW_RECOVERY_EVIDENCE_DIR: recovery-evidence/evidence
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
-        # The privileged runner executes only the reviewed default-branch
-        # recovery harness, never workflow code from an arbitrary dispatch ref.
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-      - name: Run disposable VM recovery matrix
-        shell: bash
-        run: ./scripts/run-qemu-recovery.sh
-      - name: Upload candidate-bound recovery evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
-        with:
-          name: recovery-evidence
-          path: recovery-evidence
-          if-no-files-found: error
 
-  candidate-gate:
-    name: verify candidate-bound recovery evidence
+  kvm-images:
+    # Download the pinned guest base images once per pin set and cache them
+    # across runs; suites re-verify the digests before using cached copies.
+    name: KVM guest images
     needs: validate-inputs
-    if: inputs.candidate_sha != '' && inputs.recovery_run_id != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.kvm_suites != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: images
         with:
-          # Use the reviewed default-branch validator; candidate SHA is data only.
-          ref: ${{ github.event.repository.default_branch }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4
-        with:
-          name: recovery-evidence
-          path: recovery-evidence
-          run-id: ${{ inputs.recovery_run_id }}
-          github-token: ${{ github.token }}
-      - name: Require every critical scenario to be Passed
+          path: ${{ runner.temp }}/manyfw-vm/images
+          key: kvm-images-${{ hashFiles('tests/integration/kvm/lib/images.env') }}
+      - name: Download and verify the pinned images
+        if: steps.images.outputs.cache-hit != 'true'
         env:
-          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          MANYFW_VM_ROOT: ${{ runner.temp }}/manyfw-vm
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-utils
+          tests/integration/kvm/fetch-images.sh
+
+  kvm-suites:
+    # Owner-authorized (ADR-0005, 2026-12-02): GitHub-hosted runners are
+    # ephemeral VMs; every firewall mutation happens inside the nested
+    # disposable QEMU/KVM guest each suite creates. Manual dispatch only.
+    name: KVM ${{ matrix.suite }}
+    needs: [validate-inputs, kvm-images]
+    if: github.event_name == 'workflow_dispatch' && inputs.kvm_suites != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.validate-inputs.outputs.kvm_matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        with:
+          # One cache per suite: parallel matrix jobs must not race for one key.
+          key: ${{ matrix.suite }}
+      - name: Restore cached guest images
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/manyfw-vm/images
+          key: kvm-images-${{ hashFiles('tests/integration/kvm/lib/images.env') }}
+      - name: Install QEMU and enable KVM for the runner user
         run: |
           set -euo pipefail
-          [[ "$CANDIDATE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]
-          python3 scripts/validate-recovery-report.py \
-            "$CANDIDATE_SHA" \
-            recovery-evidence/recovery-status.txt \
-            recovery-evidence/evidence
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            qemu-system-x86 qemu-utils cloud-image-utils genisoimage musl-tools jq
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-manyfw-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          grep -cE 'vmx|svm' /proc/cpuinfo
+      - name: Run ${{ matrix.suite }} in a disposable KVM guest
+        env:
+          SUITE: ${{ matrix.suite }}
+          MANYFW_VM_ROOT: ${{ runner.temp }}/manyfw-vm
+          # Nested KVM is slower: triple observer patience (never deadlines).
+          MANYFW_KVM_TIME_SCALE: "3"
+        run: tests/integration/kvm/run-suite.sh "$SUITE"
+      - name: Upload candidate-bound evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+        with:
+          name: kvm-evidence-${{ matrix.suite }}-${{ github.sha }}
+          path: ${{ runner.temp }}/manyfw-vm/evidence
+          if-no-files-found: warn
