@@ -276,10 +276,12 @@ issue51_restore_native_docker_forward_baseline() {
 }
 # FORWARD drops match the publication, so a drop confirmed by an earlier
 # scenario would still cover this scenario's published port. Start every
-# FORWARD scenario without a ManyFW forward chain. This touches only the
-# disposable guest's ManyFW table, outside any pending transaction.
+# FORWARD scenario without a ManyFW forward chain, keeping the rest of the
+# ManyFW table: the planner-input generator requires an observed owned table.
+# This touches only the disposable guest's ManyFW table, outside any pending
+# transaction.
 issue51_clear_owned_forward_drops() {
-    vm_ssh sudo bash -c 'if nft list chain inet manyfw forward >/dev/null 2>&1; then nft delete table inet manyfw; fi'
+    vm_ssh sudo bash -c 'if nft list chain inet manyfw forward >/dev/null 2>&1; then nft flush chain inet manyfw forward && nft delete chain inet manyfw forward; fi'
 }
 issue51_run_docker_packet_scenario() {
     local mode=$1 name=$2 network=$3 family=${4:-ipv4}

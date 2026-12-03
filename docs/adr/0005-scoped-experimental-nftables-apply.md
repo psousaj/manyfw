@@ -819,3 +819,22 @@ and [#56](https://github.com/psousaj/manyfw/issues/56) (Apply hardening). Host
 enforcement outside disposable guests is a separate decision
 ([#54](https://github.com/psousaj/manyfw/issues/54)) that needs its own ADR,
 evidence, and independent review.
+
+## Hardening follow-up decisions (#56, 2026-12-03)
+
+Every item the 2026-12-03 review left in
+[#56](https://github.com/psousaj/manyfw/issues/56) has a recorded decision.
+All stay inside the experimental disposable-KVM scope.
+
+| Item | Decision |
+| --- | --- |
+| Commit after the confirmation deadline | Implemented (#57): the deadline is checked after preparing the nft batch, immediately before releasing it to `nft`; it bounds when submission starts, not when the kernel commits. |
+| Diversion past FORWARD drops | Implemented (#57, #58): FORWARD drops are refused while a foreign nftables `tproxy`/`queue` statement, an iptables-nft `TPROXY`/`NFQUEUE` target, or a readable iptables-legacy `TPROXY`/`NFQUEUE`/`QUEUE` rule exists. |
+| Drop-only forward chain | Implemented (#57): the owned-table check and the checkpoint grammar reject anything but drops (and the established/related exception) in the owned forward chain. |
+| Executable on a user-served filesystem | Implemented (#57): the `manyfw` executable check refuses FUSE. |
+| Restorable checkpoints | Implemented (#58): Apply refuses to replace an owned table that rollback could not restore, and the live check verifies the forward exception expression. |
+| Escape from `rollback_failure` after foreign churn; failed save of the `failure` record | Implemented (#58), owner decision: rollback is decided from the ManyFW table alone; only a change to that table refuses. |
+| FORWARD drops that survive container churn | Implemented (#58), owner decision: drops match the publication, not the container address. |
+| Helper programs through `PATH` | Implemented for the recovery supervisor (#58): the packaged services restrict `PATH` to distribution directories, and the worker acknowledges a transaction only after its own `nft` runs. A trust rule for helpers the CLI resolves was tried in #57 and removed (it broke multicall binaries and could strand recovery); the CLI keeps requiring a trusted `PATH` from root, as a documented limit in [SECURITY.md](../SECURITY.md). |
+| Owned-state binding dates the bind, not the observation | Moved to [#54](https://github.com/psousaj/manyfw/issues/54), owner decision: the end-user command there observes, plans, and binds in one step, which removes the gap by construction. Until then the planner input is produced by the harness only, and the documented limit stands. |
+
