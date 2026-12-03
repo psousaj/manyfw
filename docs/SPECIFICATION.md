@@ -5,9 +5,8 @@ opted-in experimental Apply below changes only verified ManyFW-owned nftables
 state in disposable KVM guests; it does not modify foreign managers' objects
 or prove internet reachability.
 
-The latest published version is v0.3.0 and is read-only. This branch prepares
-the v0.4.0 experimental candidate for review; it is not published. Its release
-requires a separate explicit workflow dispatch after merge and review. Version
+The latest published version is v0.4.0, whose Apply is experimental and limited
+to marked disposable KVM guests; v0.3.0 and earlier are read-only. Version
 distribution does not authorize applying firewall policy on production or
 development hosts.
 

@@ -1,7 +1,7 @@
 # Roadmap and release gates
 
-The highest completed and published roadmap milestone is **v0.3.0**; v0.4.0
-remains unreleased experimental work. The
+The latest published release is **v0.4.0**, Experimental Guarded Enforcement:
+its Apply runs only in marked disposable KVM guests. The
 [v0.2.0 GitHub Release](https://github.com/psousaj/manyfw/releases/tag/v0.2.0)
 was published on 2026-11-05 from commit `07cbf3e`, and the
 [v0.3.0 release](https://github.com/psousaj/manyfw/releases/tag/v0.3.0) was
@@ -49,14 +49,16 @@ gates. v0.3.0 remains read-only and does not include or authorize
 `apply`; the bounded loopback UDP verdict fixture is not evidence of external
 reachability or complete behavior for every firewall manager and packet path.
 
-## v0.4.0 — Experimental Guarded Enforcement (candidate; not published)
+## v0.4.0 — Experimental Guarded Enforcement (published)
 
-The unchecked items below are broader v0.4 release gates. The completed #8/#24
-work validates only the named experimental INPUT subset; it does not imply
-complete Linux enforcement, resolve the separately tracked Tailscale contract,
-or authorize production enforcement. This candidate is not published, and its
-release requires explicit owner/operator approval and a manual release workflow
-dispatch after review and merge.
+The owner approved publishing v0.4.0 with the experimental scope on
+2026-12-03. The unchecked items below were not release gates for that scope:
+host enforcement outside disposable guests, including owned-chain
+reconciliation with Docker and confirmation for real remote changes, moves to
+[#54](https://github.com/psousaj/manyfw/issues/54), and Tailscale stays in
+[#42](https://github.com/psousaj/manyfw/issues/42). The completed work
+validates only the named experimental subset; it does not imply complete Linux
+enforcement or authorize production enforcement.
 
 - [ ] Owned-chain isolation and reconciliation with Docker
 - [x] Durable transaction state machine, checkpoint model, and confirmation-token primitives (fixture-tested)
@@ -70,13 +72,12 @@ dispatch after review and merge.
 - [ ] Separately complete the local Tailscale compatibility contract before claiming Tailscale support; external tailnet access is not a generic acceptance prerequisite
 - [x] Issue #8 bounded generic Linux guarded-apply acceptance; systemd packet/recovery/Docker IP-change evidence and OpenRC recovery evidence are recorded in [ADR-0005](adr/0005-scoped-experimental-nftables-apply.md#parent-8-openrc-supervisor-follow-up-2026-11-09) and the [test matrix](TEST-MATRIX.md#parent-8-openrc-supervisor-acceptance-2026-11-09). Verified systemd and OpenRC are supported experimental integrations; unknown service managers refuse Apply. This does not authorize production or expand support to unknown supervisors.
 
-The v0.4.0 version in this branch identifies a release candidate for review,
-not an already-published release. v0.3.0 remains the latest published version.
 The 0.4.0 version merged before the release workflow published on version
-bumps, so v0.4.0 is published only by an owner-approved manual dispatch.
-Later version bumps publish when merged to `main` (see
-[CI-CD](CI-CD.md#release-process)). Normal CI and compatibility jobs validate the candidate;
-their build/smoke results are not privileged packet or recovery evidence.
+bumps, so v0.4.0 was published by an owner-approved manual dispatch. Later
+version bumps publish when merged to `main` (see
+[CI-CD](CI-CD.md#release-process)). Normal CI and compatibility jobs build/smoke
+results are not privileged packet or recovery evidence; the candidate-bound KVM
+evidence is recorded in the [test matrix](TEST-MATRIX.md).
 
 Final generic #24 evidence (2026-11-08) uses candidate HEAD
 `a002a08fa512fe7248c6913e123d97b478974c07` and CLI SHA-256

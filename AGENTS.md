@@ -22,9 +22,10 @@ which checks run separately, and how to gather privileged evidence when authoriz
 
 ## Hard rules
 
-- Published v0.3.0 is read-only. This checkout's opt-in enforcement is experimental
-  and restricted to verified disposable KVM guests. Do not mutate a development,
-  WSL or production host firewall or claim this checkout protects a host.
+- Published v0.4.0's opt-in enforcement is experimental and restricted to
+  verified disposable KVM guests; v0.3.0 and earlier are read-only. Do not
+  mutate a development, WSL or production host firewall or claim this checkout
+  protects a host.
 - Never rewrite or flush foreign firewall state. Unsupported or unknown
   reachability is not safe; address binding alone cannot establish safety.
 - Record discrepancies between a request and the documented contracts.

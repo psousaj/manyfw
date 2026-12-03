@@ -6,12 +6,13 @@ ManyFW gives you one declarative policy, tells you what your host actually
 exposes and why (`audit`, `explain`), and is designed to coexist with Docker,
 UFW and firewalld instead of overwriting their rules.
 
-> **Status.** The latest published release,
-> [v0.3.0](https://github.com/psousaj/manyfw/releases/tag/v0.3.0), is
-> **read-only**: it never changes firewall rules. The unreleased v0.4.0 adds an
+> **Status.** The latest release,
+> [v0.4.0](https://github.com/psousaj/manyfw/releases/tag/v0.4.0), adds an
 > opt-in **experimental** Apply that only runs inside marked disposable
-> QEMU/KVM guests. Nothing here protects a host yet, and production use is
-> unauthorized. See [Experimental Apply](#experimental-apply-unreleased-v040).
+> QEMU/KVM guests; everywhere else it refuses, and the rest of ManyFW is
+> read-only (v0.3.0 and earlier never change firewall rules). Nothing here
+> protects a host yet, and production use is unauthorized. See
+> [Experimental Apply](#experimental-apply-v040).
 
 ## A policy
 
@@ -91,9 +92,9 @@ These reports describe **observed** state with explicit unknowns. They are
 not proof of external reachability, which also depends on IPv6, forwarding
 paths, upstream security groups and other firewall managers.
 
-## Experimental Apply (unreleased v0.4.0)
+## Experimental Apply (v0.4.0)
 
-Available only when building from source. It is opt-in (`--experimental`) and
+Included in the v0.4.0 release binaries. It is opt-in (`--experimental`) and
 refuses to run unless all of these hold:
 
 - root, inside a **marked disposable QEMU/KVM guest**. ManyFW never elevates
