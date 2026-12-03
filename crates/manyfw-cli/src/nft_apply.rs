@@ -1048,7 +1048,7 @@ fn validate_forward_docker_targets_with(
     observed: &manyfw_core::docker::DockerDiscoveryResult,
     verify_nat: impl Fn(&manyfw_linux::DockerNatMapping) -> TxResult<bool>,
 ) -> TxResult<()> {
-    match check_forward_docker_targets_with(plan, observed, verify_nat)? {
+    match check_forward_docker_targets_with(plan, observed, verify_nat, ForwardDrift::Targets)? {
         Some(detail) => Err(backend_error(&detail)),
         None => Ok(()),
     }
@@ -1056,10 +1056,23 @@ fn validate_forward_docker_targets_with(
 
 /// `Some` means definite Docker mapping drift. An error means the mapping
 /// could not be verified; Apply refuses both, but forward-check distinguishes them.
+/// What counts as drift between a plan's FORWARD drops and live Docker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForwardDrift {
+    /// Apply: the reviewed plan must still describe the live containers
+    /// exactly, addresses included.
+    Targets,
+    /// `forward-check` on applied drops: they match the publication, so only
+    /// a lost publication, or the host port now serving another identity,
+    /// is drift. A recreated or readdressed container is not.
+    Publication,
+}
+
 fn check_forward_docker_targets_with(
     plan: &TransactionPlan,
     observed: &manyfw_core::docker::DockerDiscoveryResult,
     verify_nat: impl Fn(&manyfw_linux::DockerNatMapping) -> TxResult<bool>,
+    drift: ForwardDrift,
 ) -> TxResult<Option<String>> {
     let forward_rules = plan
         .operations
@@ -1171,18 +1184,48 @@ fn check_forward_docker_targets_with(
                 "FORWARD operation has no planned Docker target addresses",
             ));
         }
-        if observed_targets != planned_targets {
-            return Ok(Some(format!(
-                "Docker identity, publication, or target addresses changed for {selector} on host port {host_port}; rediscover, re-plan, bind, and Apply"
-            )));
-        }
+        let verified_targets = match drift {
+            ForwardDrift::Targets => {
+                if observed_targets != planned_targets {
+                    return Ok(Some(format!(
+                        "Docker identity, publication, or target addresses changed for {selector} on host port {host_port} since planning; rediscover, re-plan, bind, and Apply"
+                    )));
+                }
+                planned_targets
+            }
+            ForwardDrift::Publication => {
+                let other_identity = observed.containers.iter().any(|container| {
+                    container.operational_status == manyfw_core::docker::OperationalStatus::Running
+                        && !container.logical_identity.as_ref().is_some_and(|identity| {
+                            identity.value == *selector
+                                || identity.value == format!("docker:{selector}")
+                        })
+                        && container.observed_endpoints.iter().any(|endpoint| {
+                            endpoint.protocol == expected_protocol
+                                && endpoint.host.port == *host_port
+                                && endpoint.host.address.as_ref() == host_address.as_ref().as_ref()
+                        })
+                });
+                if other_identity {
+                    return Ok(Some(format!(
+                        "host port {host_port} is now published by a different identity than {selector}; the drop blocks that service. Rediscover, re-plan, bind, and Apply"
+                    )));
+                }
+                if observed_targets.is_empty() {
+                    return Ok(Some(format!(
+                        "{selector} no longer publishes host port {host_port}; the drop now matches nothing of it. Rediscover, re-plan, bind, and Apply"
+                    )));
+                }
+                observed_targets
+            }
+        };
         let mapping = manyfw_linux::DockerNatMapping {
             host_address: **host_address,
             host_port: *host_port,
             protocol: expected_protocol,
             container_port: *container_port,
             source_subnets: source_subnets.clone(),
-            targets: planned_targets.iter().copied().collect(),
+            targets: verified_targets.iter().copied().collect(),
         };
         if !verify_nat(&mapping)? {
             return Err(backend_error(
@@ -1770,19 +1813,16 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
                 json!(host_address.to_string()),
             ));
         }
-        let targets = container_targets
+        // The drop matches the publication (the original destination of a
+        // connection Docker translated), not the container behind it, so it
+        // keeps matching when the container is recreated or readdressed.
+        // The planned targets are still required and checked at Apply.
+        if container_targets
             .iter()
-            .map(|target| {
-                if target.address.is_ipv4() != (*family == AddressFamily::Ipv4) {
-                    return Err(TransactionError::PostApplyFingerprintUnavailable);
-                }
-                Ok(json!(target.address.to_string()))
-            })
-            .collect::<TxResult<Vec<_>>>()?;
-        expressions.push(condition(
-            json!({"payload":{"protocol":address_protocol,"field":"daddr"}}),
-            collection(targets),
-        ));
+            .any(|target| target.address.is_ipv4() != (*family == AddressFamily::Ipv4))
+        {
+            return Err(TransactionError::PostApplyFingerprintUnavailable);
+        }
         expressions.push(json!({"match":{
             "op":"in",
             "left":{"ct":{"key":"status"}},
@@ -1800,13 +1840,14 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
     }
     match protocol {
         Protocol::Tcp | Protocol::Udp if *path == manyfw_core::backend::PacketPath::Forward => {
-            let port = container_port.ok_or(TransactionError::PostApplyFingerprintUnavailable)?;
+            container_port.ok_or(TransactionError::PostApplyFingerprintUnavailable)?;
             expressions.push(condition(
-                json!({"payload":{
-                    "protocol":if *protocol == Protocol::Tcp {"tcp"} else {"udp"},
-                    "field":"dport"
-                }}),
-                json!(port),
+                json!({"meta":{"key":"l4proto"}}),
+                json!(if *protocol == Protocol::Tcp {
+                    "tcp"
+                } else {
+                    "udp"
+                }),
             ));
         }
         Protocol::Tcp | Protocol::Udp if matches!(ports, PortScope::Any) => {

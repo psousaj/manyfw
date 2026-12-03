@@ -130,13 +130,24 @@ fn forward_json_is_drop_only_post_dnat_and_preserves_established_flows() {
         drop["expr"].as_array().unwrap().last().unwrap(),
         &serde_json::json!({"drop":null})
     );
+    // The drop matches the publication of a translated connection, never
+    // the container behind it, so it survives container recreation.
+    let rendered = serde_json::to_string(&drop["expr"]).unwrap();
+    assert!(!rendered.contains("172.18.0.20"), "{rendered}");
+    // No post-DNAT destination address or port is matched.
+    for field in ["\"daddr\",\"protocol\"", "\"dport\""] {
+        assert!(
+            !rendered.contains(&format!("\"field\":{field}")),
+            "{rendered}"
+        );
+    }
     assert!(drop["expr"].as_array().unwrap().iter().any(|expression| {
-        expression["match"]["left"]["payload"]["field"] == "daddr"
-            && expression["match"]["right"] == "172.18.0.20"
+        expression["match"]["left"]["ct"] == serde_json::json!({"dir":"original","key":"proto-dst"})
+            && expression["match"]["right"] == 18080
     }));
     assert!(drop["expr"].as_array().unwrap().iter().any(|expression| {
-        expression["match"]["left"]["payload"]["field"] == "dport"
-            && expression["match"]["right"] == 8080
+        expression["match"]["left"]["meta"]["key"] == "l4proto"
+            && expression["match"]["right"] == "tcp"
     }));
     assert!(drop["expr"].as_array().unwrap().iter().any(|expression| {
         expression["match"]["left"]["ct"]["dir"] == "original"
@@ -316,10 +327,16 @@ fn forward_ipv6_udp_rule_renders_original_destination_and_transport_port() {
             && expression["match"]["right"] == "2001:db8::80"
     }));
     assert!(expressions.iter().any(|expression| {
-        expression["match"]["left"]["payload"]["protocol"] == "udp"
-            && expression["match"]["left"]["payload"]["field"] == "dport"
-            && expression["match"]["right"] == 8080
+        expression["match"]["left"]["meta"]["key"] == "l4proto"
+            && expression["match"]["right"] == "udp"
     }));
+    let rendered = serde_json::to_string(&expressions).unwrap();
+    for field in ["\"daddr\",\"protocol\"", "\"dport\""] {
+        assert!(
+            !rendered.contains(&format!("\"field\":{field}")),
+            "{rendered}"
+        );
+    }
 }
 
 #[test]

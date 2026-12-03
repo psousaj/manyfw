@@ -140,9 +140,10 @@ Needs root to list the owned table."
     },
     /// Report drift in confirmed Docker FORWARD drops (read-only).
     #[command(
-        after_help = "Compares the latest confirmed transaction's FORWARD drops with live Docker identity, \
-publication, and container targets. Requires root in a marked disposable KVM guest and \
-changes no rules. Exits non-zero for drift or unknown."
+        after_help = "Checks that each FORWARD drop of the latest confirmed transaction still covers its \
+Docker identity: the identity still publishes the host port, and no other identity does. A \
+recreated or readdressed container is not drift. Requires root in a marked disposable KVM \
+guest and changes no rules. Exits non-zero for drift or unknown."
     )]
     ForwardCheck,
     /// Run the recovery supervisor (--watch) or retry one rollback (--rollback).
@@ -762,7 +763,7 @@ fn apply_warnings(
     }
     if has_forward_rules {
         warnings.push(
-            "FORWARD drops match only the container addresses observed at Apply. Container recreation or IP changes can stop a drop from matching its intended container or cause it to match a reused address. After container changes, re-plan, bind, and Apply. Run `manyfw forward-check` to report drift in the live Docker mappings."
+            "FORWARD drops match the published host port of connections Docker translated, not container addresses, so they keep covering a recreated or readdressed container. They stop covering the service if it moves to another host port or address, and would block whatever else is published there: run `manyfw forward-check` to report that, then re-plan, bind, and Apply."
                 .to_owned(),
         );
     }

@@ -212,8 +212,8 @@ seam3_forward_timeout_rollback() {
     seam3_start_timeliness_watch "$name" "$transaction_id" "$deadline"
     seam3_assert_forward_notice "$name" "$output"
     seam3_owned_table_snapshot "$evidence/$name-applied.json"
-    seam3_owned_table_mentions "$evidence/$name-applied.json" "$address" \
-        || die "pending FORWARD drop does not target the planned container: $name"
+    seam3_owned_table_mentions "$evidence/$name-applied.json" 18080 \
+        || die "pending FORWARD drop does not target the planned publication: $name"
     seam3_probe "$name-pending-dropped" dropped "$seam3_planned_source" \
         || die "pending FORWARD drop was not effective before its deadline: $name"
     wait_state rolled_back "$((deadline + 30))" "$transaction_id" >/dev/null
@@ -260,7 +260,7 @@ seam3_forward_cli_kill_rollback() {
     # The surviving delayed nft child commits the FORWARD batch.
     for _ in $(seq 1 "$(scaled 20)"); do
         seam3_owned_table_snapshot "$evidence/$name-applied-state.json"
-        if seam3_owned_table_mentions "$evidence/$name-applied-state.json" "$address"; then
+        if seam3_owned_table_mentions "$evidence/$name-applied-state.json" 18080; then
             committed=yes
             break
         fi
@@ -319,8 +319,8 @@ seam3_forward_reboot_restore() {
     seam3_owned_table_snapshot "$evidence/$name-checkpoint.json"
     seam3_owned_table_has_forward_chain "$evidence/$name-checkpoint.json" \
         || die "checkpoint lacks the ManyFW forward chain: $name"
-    seam3_owned_table_mentions "$evidence/$name-checkpoint.json" "$address" \
-        || die "checkpoint lacks the planned container target: $name"
+    seam3_owned_table_mentions "$evidence/$name-checkpoint.json" 18080 \
+        || die "checkpoint lacks the planned publication: $name"
     # Longest deadline Apply accepts (1-300 s): only the boot change should
     # expire this transaction.
     output=$(apply_plan /tmp/issue24-plan-v4.json 300)
@@ -463,8 +463,10 @@ $recover_output"
     seam3_end
 }
 
-# 5. forward-check: in_sync after a confirmed drop, drifted (non-zero) after
-# the container moves network without re-plan, in_sync after re-plan/bind/Apply.
+# 5. forward-check and container churn: a confirmed drop matches the
+# publication, so it keeps dropping, and forward-check stays in_sync, after the
+# container moves to another network and address without re-plan. Removing
+# the publication is drift (non-zero); publishing it again restores in_sync.
 seam3_forward_check_drift() {
     local mode=$1 name="forward-check-drift-$1"
     local network_a="seam3-fc-a-$1" network_b="seam3-fc-b-$1"
@@ -484,29 +486,34 @@ seam3_forward_check_drift() {
     seam3_probe "$name-confirmed-dropped" dropped "$seam3_planned_source" \
         || die "confirmed FORWARD drop was not effective: $name"
     seam3_forward_check "$name-in-sync" in_sync 0
+    seam3_owned_table_snapshot "$evidence/$name-owned-before-move.json"
     vm_ssh sudo docker network disconnect "$network_a" issue51-forward
     vm_ssh sudo docker network connect --ip "$address_b" "$network_b" issue51-forward
     seam3_wait_container_address "$network_b" "$address_b" "$name-moved"
-    seam3_observe_probe "$name-after-move-observed" "$seam3_planned_source"
-    seam3_forward_check "$name-drifted" drifted 1
-    issue51_plan_from_live_docker "$mode" "$name-after"
-    vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-before-replan.json"
+    seam3_probe "$name-after-move-dropped" dropped "$seam3_planned_source" \
+        || die "FORWARD drop stopped matching after the container moved: $name"
+    seam3_probe "$name-after-move-outside-reachable" reachable "$seam3_outside_source" \
+        || die "FORWARD drop broadened beyond the planned source after the move: $name"
+    seam3_forward_check "$name-moved-in-sync" in_sync 0
+    seam3_owned_table_snapshot "$evidence/$name-owned-after-move.json"
+    assert_same_json_ignoring_counters "$evidence/$name-owned-before-move.json" \
+        "$evidence/$name-owned-after-move.json" \
+        || die "the owned table changed when the container moved: $name"
+    vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-before-unpublish.json"
     issue51_snapshot_iptables "$name" before
-    output=$(apply_plan "/tmp/issue51-plan-$name-after.json" 60)
-    save_apply "$name-replan-apply" "$output"
-    transaction_id=$(seam3_json_field "$output" transaction_id)
-    token=$(seam3_json_field "$output" confirmation_token)
-    confirm_apply "$transaction_id" "$token" >"$evidence/$name-replan-confirm.json"
-    wait_state confirmed 10 "$transaction_id" >/dev/null
-    seam3_forward_check "$name-resynced" in_sync 0
-    seam3_probe "$name-resynced-dropped" dropped "$seam3_planned_source" \
-        || die "re-planned FORWARD drop was not effective: $name"
-    vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-after-replan.json"
-    assert_foreign_rules_preserved "$evidence/$name-ruleset-before-replan.json" \
-        "$evidence/$name-ruleset-after-replan.json" \
-        || die "re-plan Apply changed foreign nftables state: $name"
-    issue51_snapshot_iptables "$name" after
-    issue51_assert_iptables_unchanged "$name"
+    vm_ssh sudo docker rm --force issue51-forward >/dev/null
+    seam3_forward_check "$name-unpublished" drifted 1
+    seam3_run_container "$network_b" "$address_b" "$name-republished"
+    seam3_forward_check "$name-republished-in-sync" in_sync 0
+    seam3_probe "$name-republished-dropped" dropped "$seam3_planned_source" \
+        || die "FORWARD drop did not cover the recreated container: $name"
+    vm_ssh sudo nft --json list table inet manyfw >"$evidence/$name-owned-final.json"
+    python3 - "$evidence/$name-owned-final.json" "$address_a" "$address_b" <<'PY'
+import json, sys
+text = json.dumps(json.load(open(sys.argv[1], encoding="utf-8")))
+if sys.argv[2] in text or sys.argv[3] in text:
+    raise SystemExit("owned FORWARD state names a container address")
+PY
     seam3_remove_container "$network_a" "$network_b"
     mark "forward_check_detects_drift_$mode" Passed
     seam3_end

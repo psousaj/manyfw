@@ -40,7 +40,14 @@ fn check_mapping(observed: &DockerDiscoveryResult, verify_nat: bool) -> Report {
     check_confirmed_plan(
         Ok(Some(confirmed(plan))),
         |plan| NftBackend::verify_interrupted_plan(plan, &listed),
-        |plan| check_forward_docker_targets_with(plan, observed, |_| Ok(verify_nat)),
+        |plan| {
+            check_forward_docker_targets_with(
+                plan,
+                observed,
+                |_| Ok(verify_nat),
+                ForwardDrift::Publication,
+            )
+        },
     )
 }
 
@@ -55,18 +62,53 @@ fn forward_check_is_in_sync_with_verified_live_targets() {
 }
 
 #[test]
-fn forward_check_reports_address_and_publication_drift() {
+fn forward_check_follows_a_readdressed_container_and_reports_publication_drift() {
+    // Drops match the publication, so a container recreated or readdressed
+    // behind the same host port is still covered.
+    let readdressed = check_mapping(
+        &forward_target_observation("172.18.0.21", explicit_forward_host()),
+        true,
+    );
+    assert_eq!(
+        readdressed.status,
+        Status::InSync,
+        "{:?}",
+        readdressed.details
+    );
+
+    // The publication is gone: the drop matches nothing of the service.
     let mut no_publication = forward_target_observation("172.18.0.20", explicit_forward_host());
     no_publication.containers[0].observed_endpoints.clear();
-    for observation in [
-        forward_target_observation("172.18.0.21", explicit_forward_host()),
-        no_publication,
+    // The host port now serves another identity: the drop blocks it.
+    let mut other_identity = forward_target_observation("172.18.0.20", explicit_forward_host());
+    let mut intruder = other_identity.containers[0].clone();
+    other_identity.containers[0].observed_endpoints.clear();
+    intruder.logical_identity.as_mut().unwrap().value = "docker:other".into();
+    other_identity.containers.push(intruder);
+    for (observation, expected) in [
+        (no_publication, "no longer publishes host port 18080"),
+        (other_identity, "published by a different identity"),
     ] {
         let report = check_mapping(&observation, true);
         assert_eq!(report.status, Status::Drifted);
         assert!(!report.is_success());
+        assert!(report.details[0].contains(expected), "{:?}", report.details);
         assert!(report.details[0].contains("re-plan, bind, and Apply"));
     }
+}
+
+#[test]
+fn apply_still_requires_the_planned_container_targets() {
+    // At Apply the reviewed plan must still describe the live containers.
+    let plan = forward_target_plan();
+    let drift = check_forward_docker_targets_with(
+        &plan,
+        &forward_target_observation("172.18.0.21", explicit_forward_host()),
+        |_| Ok(true),
+        ForwardDrift::Targets,
+    )
+    .unwrap();
+    assert!(drift.is_some_and(|detail| detail.contains("since planning")));
 }
 
 #[test]

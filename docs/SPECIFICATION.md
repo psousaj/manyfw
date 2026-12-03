@@ -343,13 +343,14 @@ there is no repository-relative default policy path.
   (`plan --input <planner-input.json> --bind`, or `bind` right after
   planning), not at Apply time. An Apply refusal because the owned state
   changed means it changed since review: re-plan and review again.
-- `manyfw forward-check` is read-only (root in the marked guest). It compares
-  the FORWARD drops of the latest confirmed transaction with live Docker
-  identity, publication, and container targets, and reports `in_sync`,
-  `drifted`, `no_forward_rules`, or `unknown` (non-zero exit for drift or
-  unknown). Unknown is never reported as in sync. It detects changes to the
-  recorded identity, publication, or container targets; it cannot detect a
-  container recreated with an identical mapping.
+- `manyfw forward-check` is read-only (root in the marked guest). For each
+  FORWARD drop of the latest confirmed transaction it checks that the Docker
+  identity still publishes the host address, port, and protocol the drop
+  matches, that no other identity publishes them, and that the live DNAT
+  verifies; it reports `in_sync`, `drifted`, `no_forward_rules`, or `unknown`
+  (non-zero exit for drift or unknown). Unknown is never reported as in sync.
+  A recreated or readdressed container behind the same publication is not
+  drift, because the drop does not match container addresses.
 - `manyfw apply --file <planner-bundle.json> --experimental --dry-run [-t|--timeout N]`
   runs every Apply admission check below without mutating anything: the
   experimental opt-in and timeout bounds, root in a marked KVM guest from a
@@ -396,9 +397,14 @@ there is no repository-relative default policy path.
   netdev or unknown-hook base chains and any foreign nftables rule using
   `tproxy`, `queue`, or the `TPROXY`/`NFQUEUE` targets (and any readable
   iptables-legacy rule with a `TPROXY`, `NFQUEUE`, or `QUEUE` target), which can carry
-  traffic past the drop, and its output states that the drops
-  match the container addresses observed at Apply: a container change needs
-  re-plan, bind, and Apply (`manyfw forward-check` reports drift). Apply
+  traffic past the drop. Each drop matches the original destination of a
+  connection Docker translated (`ct status dnat`, `ct original` host address
+  when the publication names one, host port, and protocol), not the
+  container address, so it keeps covering a recreated or readdressed
+  container. Apply still refuses a bundle whose planned container targets no
+  longer match live Docker, and its output says that a publication moved to
+  another host port or address needs re-plan, bind, and Apply (`manyfw
+  forward-check` reports it). Apply
   returns a one-time confirmation token and automatically rolls back
   unconfirmed changes at the bounded deadline. After reboot, if the ManyFW
   table is already absent and the recorded checkpoint expected no ManyFW table,

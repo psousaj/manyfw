@@ -405,8 +405,9 @@ PY
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 text = json.dumps(data)
-if sys.argv[2] in text or sys.argv[3] not in text:
-    raise SystemExit("ManyFW owned FORWARD state does not contain only the refreshed IP")
+# Drops match the publication, so no container address is rendered.
+if sys.argv[2] in text or sys.argv[3] in text or "18080" not in text:
+    raise SystemExit("ManyFW owned FORWARD state is not bound to the publication only")
 PY
     vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-after-apply.json"
     assert_foreign_rules_preserved "$evidence/$name-ruleset-before-refresh.json" \

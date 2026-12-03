@@ -40,10 +40,14 @@ production nor development/WSL host mutation.
   evidence was gathered the candidate was compiled in only with an
   `experimental-forward` Cargo feature; that gate was removed for the final
   candidate, whose default build applies FORWARD drops. Owner decision
-  (2026-12-02): applied drops are bound to the container targets observed at
-  Apply; a container change requires re-plan, bind, and Apply, Apply says so
-  in its output, and the read-only `manyfw forward-check` reports drift.
-  Automatic reconciliation remains a later roadmap item.
+  (2026-12-02): applied drops were bound to the container targets observed at
+  Apply. Superseded by owner decision (2026-12-03, #56): a drop matches the
+  original destination of a connection Docker translated (`ct status dnat`,
+  the `ct original` host address when the publication names one, host port,
+  and protocol), not the container address, so it survives container
+  recreation and readdressing. Apply still requires the planned container
+  targets to match live Docker; the read-only `manyfw forward-check` reports
+  a publication that moved, disappeared, or now serves another identity.
 - **Exclusive creation and JSON.** First Apply creates the table exclusively;
   apply, checkpoint, and restore move to nftables JSON. Replacement and
   rollback delete the owned table only by its verified kernel handle.
@@ -777,7 +781,9 @@ executed by the implementer, not by the reviewers.
 - FORWARD drops match the container addresses seen at Apply. Recreating a
   container or changing its address leaves the published port unprotected
   until re-plan, bind, and Apply; `forward-check` reports it but cannot detect
-  a container recreated with an identical mapping.
+  a container recreated with an identical mapping. (Addressed after this
+  acceptance by the 2026-12-03 decision above: drops now match the
+  publication; see #56.)
 - Some traffic to a published port never reaches ManyFW's forward chain:
   userland-proxy publications (INPUT), a foreign `tproxy` in prerouting, a
   foreign `queue` in an earlier forward chain, and connections established
