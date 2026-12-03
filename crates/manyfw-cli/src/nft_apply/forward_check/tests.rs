@@ -1,8 +1,12 @@
 use super::*;
-use crate::nft_apply::build_apply_document;
 use crate::nft_apply::tests::{
     explicit_forward_host, forward_target_observation, forward_target_plan, interrupted_fixture,
 };
+use crate::nft_apply::{
+    NatCheck, build_apply_document, publication_addresses_overlap,
+    validate_forward_docker_targets_with,
+};
+use manyfw_core::backend::{AddressFamily, PlanOperation};
 use manyfw_core::docker::{Completeness, DockerDiscoveryResult};
 use manyfw_core::transaction::{FileStore, TransactionStore};
 use serde_json::{Value, json};
@@ -40,7 +44,14 @@ fn check_mapping(observed: &DockerDiscoveryResult, verify_nat: bool) -> Report {
     check_confirmed_plan(
         Ok(Some(confirmed(plan))),
         |plan| NftBackend::verify_interrupted_plan(plan, &listed),
-        |plan| check_forward_docker_targets_with(plan, observed, |_| Ok(verify_nat)),
+        |plan| {
+            check_forward_docker_targets_with(
+                plan,
+                observed,
+                |_| Ok(NatCheck::verified(verify_nat)),
+                ForwardDrift::Publication,
+            )
+        },
     )
 }
 
@@ -55,18 +66,343 @@ fn forward_check_is_in_sync_with_verified_live_targets() {
 }
 
 #[test]
-fn forward_check_reports_address_and_publication_drift() {
+fn forward_check_follows_a_readdressed_container_and_reports_publication_drift() {
+    // Drops match the publication, so a container recreated or readdressed
+    // behind the same host port is still covered.
+    let readdressed = check_mapping(
+        &forward_target_observation("172.18.0.21", explicit_forward_host()),
+        true,
+    );
+    assert_eq!(
+        readdressed.status,
+        Status::InSync,
+        "{:?}",
+        readdressed.details
+    );
+
+    // The publication is gone: the drop matches nothing of the service.
     let mut no_publication = forward_target_observation("172.18.0.20", explicit_forward_host());
     no_publication.containers[0].observed_endpoints.clear();
-    for observation in [
-        forward_target_observation("172.18.0.21", explicit_forward_host()),
-        no_publication,
+    // The host port now serves another identity: the drop blocks it.
+    let mut other_identity = forward_target_observation("172.18.0.20", explicit_forward_host());
+    let mut intruder = other_identity.containers[0].clone();
+    other_identity.containers[0].observed_endpoints.clear();
+    intruder.logical_identity.as_mut().unwrap().value = "docker:other".into();
+    other_identity.containers.push(intruder);
+    for (observation, expected) in [
+        (no_publication, "no longer publishes host port 18080"),
+        (other_identity, "published by a different identity"),
     ] {
         let report = check_mapping(&observation, true);
         assert_eq!(report.status, Status::Drifted);
         assert!(!report.is_success());
+        assert!(report.details[0].contains(expected), "{:?}", report.details);
         assert!(report.details[0].contains("re-plan, bind, and Apply"));
     }
+}
+
+#[test]
+fn apply_still_requires_the_planned_container_targets() {
+    // At Apply the reviewed plan must still describe the live containers.
+    let plan = forward_target_plan();
+    let drift = check_forward_docker_targets_with(
+        &plan,
+        &forward_target_observation("172.18.0.21", explicit_forward_host()),
+        |_| Ok(NatCheck::verified(true)),
+        ForwardDrift::Targets,
+    )
+    .unwrap();
+    assert!(drift.is_some_and(|detail| detail.contains("since planning")));
+}
+
+fn with_planned_host_address(address: Option<std::net::IpAddr>) -> TransactionPlan {
+    let mut plan = forward_target_plan();
+    for operation in &mut plan.operations {
+        if let Some(PlanOperation::EnsureRule { host_address, .. }) =
+            operation.planned_operation.as_mut()
+        {
+            **host_address = address;
+        }
+    }
+    plan
+}
+
+fn publication_drift(
+    plan: &TransactionPlan,
+    observed: &DockerDiscoveryResult,
+) -> (
+    TxResult<Option<String>>,
+    Vec<manyfw_linux::DockerNatMapping>,
+) {
+    let checked = std::cell::RefCell::new(Vec::new());
+    let result = check_forward_docker_targets_with(
+        plan,
+        observed,
+        |mapping| {
+            checked.borrow_mut().push(mapping.clone());
+            Ok(NatCheck::verified(true))
+        },
+        ForwardDrift::Publication,
+    );
+    (result, checked.into_inner())
+}
+
+/// Another running identity publishing tcp 18080 with `family`/`address`.
+fn add_other_identity(
+    observation: &mut DockerDiscoveryResult,
+    family: manyfw_core::docker::IpFamily,
+    address: Option<std::net::IpAddr>,
+    container_address: &str,
+) {
+    let mut other = observation.containers[0].clone();
+    other.logical_identity.as_mut().unwrap().value = "docker:other".into();
+    other.instance.id = "other-instance".into();
+    let endpoint = &mut other.observed_endpoints[0];
+    endpoint.instance_id = "other-instance".into();
+    endpoint.family = family;
+    endpoint.host.address = address;
+    endpoint.container_addresses[0].address = container_address.parse().unwrap();
+    observation.containers.push(other);
+}
+
+#[test]
+fn forward_check_verifies_the_live_publication_not_the_planned_container() {
+    // Same host tuple, recreated with a new container port and address: the
+    // drop still covers it, and the live DNAT is verified as it is now.
+    let mut recreated = forward_target_observation("172.18.0.33", explicit_forward_host());
+    recreated.containers[0].observed_endpoints[0].container_port = 9090;
+    let (drift, checked) = publication_drift(&forward_target_plan(), &recreated);
+    assert_eq!(drift.unwrap(), None);
+    assert_eq!(checked.len(), 1);
+    assert_eq!(checked[0].container_port, 9090);
+    assert_eq!(
+        checked[0].targets,
+        ["172.18.0.33".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert_eq!(checked[0].host_address, explicit_forward_host());
+    // Apply stays strict: a new container port is not the reviewed plan.
+    let strict = check_forward_docker_targets_with(
+        &forward_target_plan(),
+        &recreated,
+        |_| Ok(NatCheck::verified(true)),
+        ForwardDrift::Targets,
+    )
+    .unwrap();
+    assert!(strict.is_some_and(|detail| detail.contains("since planning")));
+
+    // A wildcard drop covers a publication on one address of its family,
+    // verified at that observed address.
+    let narrowed = forward_target_observation("172.18.0.20", explicit_forward_host());
+    let (drift, checked) = publication_drift(&with_planned_host_address(None), &narrowed);
+    assert_eq!(drift.unwrap(), None);
+    assert_eq!(checked[0].host_address, explicit_forward_host());
+
+    // A drop on one address does not cover the publication once it moved to
+    // another address, or widened to all of them.
+    for moved in [Some("192.0.2.99".parse().unwrap()), None] {
+        let (drift, _) = publication_drift(
+            &forward_target_plan(),
+            &forward_target_observation("172.18.0.20", moved),
+        );
+        assert!(
+            drift
+                .unwrap()
+                .is_some_and(|detail| detail.contains("address no planned drop matches")),
+            "{moved:?}"
+        );
+    }
+}
+
+/// The forward target plan with a second drop for the same identity,
+/// protocol, and port on another host address.
+fn two_address_plan() -> TransactionPlan {
+    let mut plan = forward_target_plan();
+    let index = plan
+        .operations
+        .iter()
+        .position(|operation| {
+            matches!(
+                operation.planned_operation,
+                Some(PlanOperation::EnsureRule { .. })
+            )
+        })
+        .unwrap();
+    let mut sibling = plan.operations[index].clone();
+    if let Some(PlanOperation::EnsureRule {
+        rule_id,
+        host_address,
+        ..
+    }) = sibling.planned_operation.as_mut()
+    {
+        *rule_id = format!("{rule_id}-second-address");
+        **host_address = Some(second_address());
+    }
+    plan.operations.push(sibling);
+    plan
+}
+
+fn second_address() -> std::net::IpAddr {
+    "192.0.2.11".parse().unwrap()
+}
+
+/// The identity publishing container port 8080 on both planned addresses.
+fn two_address_observation() -> DockerDiscoveryResult {
+    let mut observation = forward_target_observation("172.18.0.20", explicit_forward_host());
+    let mut second = observation.containers[0].observed_endpoints[0].clone();
+    second.host.address = Some(second_address());
+    observation.containers[0].observed_endpoints.push(second);
+    observation
+}
+
+#[test]
+fn forward_check_matches_the_planned_publication_set() {
+    // Unchanged: both drops intact, each verified on its own address.
+    let (drift, checked) = publication_drift(&two_address_plan(), &two_address_observation());
+    assert_eq!(drift.unwrap(), None);
+    let mut verified = checked
+        .iter()
+        .map(|mapping| mapping.host_address)
+        .collect::<Vec<_>>();
+    verified.sort();
+    assert_eq!(verified, [explicit_forward_host(), Some(second_address())]);
+
+    // Loss: the publication on one planned address is gone.
+    let mut lost = two_address_observation();
+    lost.containers[0].observed_endpoints.pop();
+    let detail = publication_drift(&two_address_plan(), &lost)
+        .0
+        .unwrap()
+        .unwrap();
+    assert!(
+        detail.contains("no longer publishes host port 18080 on 192.0.2.11"),
+        "{detail}"
+    );
+
+    // Widening: a third address no planned drop matches.
+    let mut widened = two_address_observation();
+    let mut third = widened.containers[0].observed_endpoints[0].clone();
+    third.host.address = Some("192.0.2.12".parse().unwrap());
+    widened.containers[0].observed_endpoints.push(third);
+    let detail = publication_drift(&two_address_plan(), &widened)
+        .0
+        .unwrap()
+        .unwrap();
+    assert!(detail.contains("no planned drop matches"), "{detail}");
+}
+
+#[test]
+fn forward_check_other_identity_overlap_is_family_aware() {
+    use manyfw_core::docker::IpFamily;
+    let wildcard = with_planned_host_address(None);
+    // Another identity's IPv6 wildcard on the same port is not the IPv4
+    // publication the drop matches.
+    let mut ipv6_wildcard = forward_target_observation("172.18.0.20", None);
+    add_other_identity(&mut ipv6_wildcard, IpFamily::Ipv6, None, "fd00::2");
+    assert_eq!(
+        publication_drift(&wildcard, &ipv6_wildcard).0.unwrap(),
+        None
+    );
+
+    // A same-family specific address overlaps a wildcard drop.
+    let mut specific = forward_target_observation("172.18.0.20", None);
+    add_other_identity(
+        &mut specific,
+        IpFamily::Ipv4,
+        Some("192.0.2.77".parse().unwrap()),
+        "172.18.0.40",
+    );
+    assert!(
+        publication_drift(&wildcard, &specific)
+            .0
+            .unwrap()
+            .is_some_and(|detail| detail.contains("different identity"))
+    );
+    // ...and a same-family wildcard overlaps a drop on one address, while
+    // another specific address does not.
+    let mut other_wildcard = forward_target_observation("172.18.0.20", explicit_forward_host());
+    add_other_identity(&mut other_wildcard, IpFamily::Ipv4, None, "172.18.0.40");
+    assert!(
+        publication_drift(&forward_target_plan(), &other_wildcard)
+            .0
+            .unwrap()
+            .is_some()
+    );
+    let mut elsewhere = forward_target_observation("172.18.0.20", explicit_forward_host());
+    add_other_identity(
+        &mut elsewhere,
+        IpFamily::Ipv4,
+        Some("192.0.2.77".parse().unwrap()),
+        "172.18.0.40",
+    );
+    assert_eq!(
+        publication_drift(&forward_target_plan(), &elsewhere)
+            .0
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn another_translation_to_the_published_port_refuses_apply_and_is_drift() {
+    let observation = forward_target_observation("172.18.0.20", explicit_forward_host());
+    let conflicting = |_: &manyfw_linux::DockerNatMapping| {
+        Ok(NatCheck {
+            verified: true,
+            conflicting: vec!["nft ip other-nat pre: dnat".into()],
+        })
+    };
+    let error =
+        validate_forward_docker_targets_with(&forward_target_plan(), &observation, conflicting)
+            .unwrap_err();
+    let TransactionError::Backend(reason) = &error else {
+        panic!("{error:?}");
+    };
+    assert!(
+        reason.contains("another destination translation"),
+        "{reason}"
+    );
+    assert!(reason.contains("nft ip other-nat pre: dnat"));
+
+    // One that appears after Apply is reported by forward-check as drift,
+    // even where it also stops Docker's own mapping from verifying.
+    for verified in [true, false] {
+        let plan = forward_target_plan();
+        let listed = forward_listing(&plan);
+        let report = check_confirmed_plan(
+            Ok(Some(confirmed(plan))),
+            |plan| NftBackend::verify_interrupted_plan(plan, &listed),
+            |plan| {
+                check_forward_docker_targets_with(
+                    plan,
+                    &observation,
+                    |_| {
+                        Ok(NatCheck {
+                            verified,
+                            conflicting: vec!["iptables-save nat PREROUTING: DNAT target".into()],
+                        })
+                    },
+                    ForwardDrift::Publication,
+                )
+            },
+        );
+        assert_eq!(report.status, Status::Drifted);
+        assert!(report.details[0].contains("another destination translation"));
+        assert!(report.details[0].contains("re-plan, bind, and Apply"));
+    }
+}
+
+#[test]
+fn publication_address_overlap_never_crosses_families() {
+    let v4 = AddressFamily::Ipv4;
+    let v6 = AddressFamily::Ipv6;
+    let a: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+    let b: std::net::IpAddr = "192.0.2.2".parse().unwrap();
+    assert!(publication_addresses_overlap(None, v4, None, v4));
+    assert!(!publication_addresses_overlap(None, v4, None, v6));
+    assert!(publication_addresses_overlap(None, v4, Some(a), v4));
+    assert!(publication_addresses_overlap(Some(a), v4, Some(a), v4));
+    assert!(!publication_addresses_overlap(Some(a), v4, Some(b), v4));
+    assert!(!publication_addresses_overlap(Some(a), v6, None, v6));
 }
 
 #[test]

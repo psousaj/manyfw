@@ -142,7 +142,8 @@ for row in source.read_text(encoding="utf-8").splitlines():
         name, status = row.split("\t", 1)
         statuses[name] = status
 critical = [
-    "partial_apply", "ambiguous_apply_commit_recovered", "cli_kill_after_batch", "ssh_loss_and_recovery",
+    "partial_apply", "ambiguous_apply_commit_recovered", "cli_kill_after_batch",
+    "cli_kill_before_commit_kills_submitter", "ssh_loss_and_recovery",
     "successful_confirmation",
     "rollback_failure_and_retry", "ambiguous_rollback_commit_retry",
     "corrupt_checkpoint_refusal_and_retry", "supervisor_loss_and_restart",
@@ -364,6 +365,7 @@ vm_scp_to "$KVM_DIR/guest/docker-forward-packet.py" /tmp/issue51-forward-packet.
 vm_scp_to "$KVM_DIR/guest/docker-forward-probe.py" /tmp/issue51-forward-probe.py
 vm_scp_to "$KVM_DIR/lib/rollback-timeliness.py" /tmp/issue24-rollback-timeliness.py
 vm_scp_to "$REPO_ROOT/packaging/systemd/manyfw-recovery.service" /tmp/manyfw-recovery.service
+vm_scp_to "$KVM_DIR/lib/recovery-test-nft-path.conf" /tmp/manyfw-recovery-test-nft-path.conf
 vm_scp_to "$KVM_DIR/lib/nft-test-shim.sh" /tmp/issue24-nft-test-shim
 vm_scp_to "$KVM_DIR/lib/wait-transaction.py" /tmp/issue24-wait-transaction.py
 vm_scp_to "$KVM_DIR/lib/redacted-apply.py" /tmp/issue24-redacted-apply.py
@@ -376,6 +378,10 @@ installed_binary_sha256=$(vm_ssh sudo sha256sum /usr/bin/manyfw | awk '{print $1
 [[ "$installed_binary_sha256" == "$binary_sha256" ]] || die 'guest binary hash mismatch'
 printf '%s  /usr/bin/manyfw\n' "$installed_binary_sha256" >"$evidence/installed-binary.sha256"
 vm_ssh sudo install -m 0644 /tmp/manyfw-recovery.service /etc/systemd/system/manyfw-recovery.service
+# Test hook: route the supervisor's nft through the harness shim (see the file).
+vm_ssh sudo install -d -m 0755 /etc/systemd/system/manyfw-recovery.service.d
+vm_ssh sudo install -m 0644 /tmp/manyfw-recovery-test-nft-path.conf \
+    /etc/systemd/system/manyfw-recovery.service.d/test-nft-path.conf
 vm_ssh sudo install -m 0755 /tmp/issue24-nft-test-shim /usr/local/sbin/nft
 vm_ssh sudo install -m 0755 /tmp/issue24-wait-transaction.py /usr/local/sbin/issue24-wait-transaction
 vm_ssh sudo install -m 0755 /tmp/issue24-redacted-apply.py /usr/local/sbin/issue24-redacted-apply
@@ -605,6 +611,68 @@ wait_state() {
         vm_ssh sudo issue24-wait-transaction "$1" "$(scaled "$2")"
     fi
 }
+# Markers the nft shim writes for a designated (delayed) apply batch.
+clear_submission_markers() {
+    vm_ssh sudo rm -f /run/manyfw-issue24/apply-batch-committed \
+        /run/manyfw-issue24/apply-batch-handed-off /run/manyfw-issue24/apply-batch-shim \
+        /run/manyfw-issue24/delay-apply /run/manyfw-issue24/delay-apply-inline
+}
+# Wait (bounded, scaled seconds) for a non-empty guest file.
+wait_guest_file() {
+    local path=$1 timeout=$2
+    for _ in $(seq 1 "$(scaled "$timeout")"); do
+        vm_ssh sudo test -s "$path" && return 0
+        sleep 1
+    done
+    return 1
+}
+# A PID recorded by the shim, validated as a number.
+guest_marker_pid() {
+    local pid
+    pid=$(vm_ssh sudo cat "/run/manyfw-issue24/$1")
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die "shim marker $1 holds no PID: '$pid'"
+    printf '%s\n' "$pid"
+}
+# True while the guest PID runs (a zombie counts as gone).
+guest_pid_alive() {
+    vm_ssh sudo bash -c 'state=$(ps -o stat= -p "$1" 2>/dev/null || true); [[ -n "$state" && "$state" != Z* ]]' _ "$1"
+}
+# The CLI's direct nft child (the shim) must die with the CLI
+# (PR_SET_PDEATHSIG): assert it is gone within a few seconds of the kill.
+assert_submitter_died() {
+    local name=$1 shim_pid=$2
+    for _ in $(seq 1 "$(scaled 10)"); do
+        if ! guest_pid_alive "$shim_pid"; then
+            printf 'shim_pid=%s\nshim_alive_after_cli_kill=no\n' "$shim_pid" \
+                >>"$evidence/$name-submitter.txt"
+            return 0
+        fi
+        sleep 1
+    done
+    vm_ssh sudo ps -o pid,ppid,stat,args -e >"$evidence/$name-ps-on-failure.txt" 2>&1 || true
+    die "the CLI's direct nft child (shim PID $shim_pid) outlived the killed CLI: $name"
+}
+# Kill the CLI once the shim handed its delayed batch to the surviving
+# subshell; then the shim must die with the CLI while the subshell lives on
+# (or has already committed).
+kill_cli_after_handoff() {
+    local name=$1 cli_pid_file=$2 shim_pid handoff_pid
+    wait_guest_file /run/manyfw-issue24/apply-batch-handed-off 30 \
+        || die "the delayed batch was never handed off; cannot kill the CLI at that point: $name"
+    shim_pid=$(guest_marker_pid apply-batch-shim)
+    handoff_pid=$(guest_marker_pid apply-batch-handed-off)
+    vm_ssh sudo kill -KILL "$(vm_ssh sudo cat "$cli_pid_file")"
+    printf 'handoff_pid=%s\n' "$handoff_pid" >"$evidence/$name-submitter.txt"
+    assert_submitter_died "$name" "$shim_pid"
+    if guest_pid_alive "$handoff_pid"; then
+        printf 'handoff_alive_after_cli_kill=yes\n' >>"$evidence/$name-submitter.txt"
+    elif vm_ssh sudo test -e /run/manyfw-issue24/apply-batch-committed; then
+        printf 'handoff_alive_after_cli_kill=no\nhandoff_committed=yes\n' \
+            >>"$evidence/$name-submitter.txt"
+    else
+        die "the hand-off subshell (PID $handoff_pid) died with the CLI without committing: $name"
+    fi
+}
 wait_table_absent() {
     local attempt result
     for attempt in $(seq 1 "$(scaled "$2")"); do
@@ -721,22 +789,65 @@ mark ambiguous_apply_commit_recovered Passed
 # real nft batch commits. The surviving nft child commits; the independent
 # worker must prove the complete plan and restore its checkpoint after timeout.
 killed_cli_plan=$(bind_plan /tmp/issue24-plan-v4.json)
+clear_submission_markers
 vm_ssh sudo touch /run/manyfw-issue24/delay-apply
 vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout 24 --file "$1" >/tmp/issue24-killed-cli.log 2>&1 </dev/null & echo $! >/tmp/issue24-killed-cli.pid' \
     _ "$killed_cli_plan"
 kill_id=$(wait_state applying 20)
-sleep 1
-vm_ssh sudo kill -KILL "$(vm_ssh sudo cat /tmp/issue24-killed-cli.pid)"
+kill_cli_after_handoff cli-kill /tmp/issue24-killed-cli.pid
 save_status cli-kill-transaction-id "$kill_id"
-for _ in $(seq 1 "$(scaled 20)"); do
-    if vm_ssh sudo nft list table inet manyfw >/dev/null 2>&1; then break; fi
+# The shim marks the delayed batch's commit at its boundary.
+cli_kill_committed=no
+for _ in $(seq 1 "$(scaled 30)"); do
+    if vm_ssh sudo test -e /run/manyfw-issue24/apply-batch-committed; then
+        cli_kill_committed=yes
+        break
+    fi
     sleep 1
 done
+[[ "$cli_kill_committed" == yes ]] \
+    || die "killed CLI's batch never committed; scenario precondition not met"
 vm_ssh sudo nft list table inet manyfw >"$evidence/cli-kill-applied-state.txt"
 vm_ssh sudo rm -f /run/manyfw-issue24/delay-apply
 wait_state rolled_back 35 "$kill_id" >/dev/null
 wait_table_absent "$kill_id" 5 || die 'recovery did not restore state after CLI SIGKILL'
 mark cli_kill_after_batch Passed
+
+# The CLI's direct submitter dies with it (PR_SET_PDEATHSIG). Kill the CLI
+# while the shim holds the batch in-process, with no hand-off: the shim must
+# die, the batch must never commit, the owned table must stay at the
+# checkpoint, and the worker must roll back soon after the deadline, because
+# nothing holds the transaction lock any more.
+clear_submission_markers
+seam3_owned_table_snapshot "$evidence/inline-kill-checkpoint-before.json"
+vm_ssh sudo touch /run/manyfw-issue24/apply-commits.log
+inline_commits_before=$(vm_ssh sudo wc -l </dev/null /run/manyfw-issue24/apply-commits.log | awk '{print $1}')
+inline_kill_plan=$(bind_plan /tmp/issue24-plan-v4.json)
+vm_ssh sudo bash -c 'printf "%s\n" "$1" >/run/manyfw-issue24/delay-apply-inline' _ "$(scaled 120)"
+vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout 24 --file "$1" >/tmp/issue24-inline-kill-cli.log 2>&1 </dev/null & echo $! >/tmp/issue24-inline-kill-cli.pid' \
+    _ "$inline_kill_plan"
+inline_kill_id=$(wait_state applying 20)
+wait_guest_file /run/manyfw-issue24/apply-batch-shim 30 \
+    || die 'the shim never received the inline-delayed batch'
+inline_shim_pid=$(guest_marker_pid apply-batch-shim)
+vm_ssh sudo kill -KILL "$(vm_ssh sudo cat /tmp/issue24-inline-kill-cli.pid)"
+save_status inline-kill-transaction-id "$inline_kill_id"
+assert_submitter_died inline-kill "$inline_shim_pid"
+wait_state rolled_back 40 "$inline_kill_id" >/dev/null \
+    || die 'killed submitter: the transaction was not rolled back soon after its deadline'
+seam3_capture_record "$inline_kill_id" "$evidence/inline-kill-record.json"
+vm_ssh sudo test ! -e /run/manyfw-issue24/apply-batch-committed \
+    || die 'the killed submitter batch committed'
+vm_ssh sudo cat /run/manyfw-issue24/apply-commits.log >"$evidence/inline-kill-apply-commits.log"
+[[ "$(wc -l <"$evidence/inline-kill-apply-commits.log")" == "$inline_commits_before" ]] \
+    && ! grep -Fx "shim=$inline_shim_pid committed" "$evidence/inline-kill-apply-commits.log" >/dev/null \
+    || die 'the commit log shows a commit by the killed submitter'
+seam3_owned_table_snapshot "$evidence/inline-kill-checkpoint-after.json"
+assert_same_json_ignoring_counters "$evidence/inline-kill-checkpoint-before.json" \
+    "$evidence/inline-kill-checkpoint-after.json" \
+    || die 'the owned table left the checkpoint although the batch never committed'
+clear_submission_markers
+mark cli_kill_before_commit_kills_submitter Passed
 
 # Apply a narrowly scoped drop for the actual SSH peer address and port. The
 # harness observes the firewall-induced SSH loss externally; the armed worker
@@ -1326,9 +1437,10 @@ mark rollback_timeliness Passed
 seam3_forward_check_drift iptables
 mark forward_check_detects_drift Passed
 
-# External manager mutation during the confirmation window must be preserved;
-# ManyFW records critical divergence and refuses destructive rollback. Once the
-# test-owned foreign chain is removed, the operator can retry safely.
+# External manager mutation during the confirmation window must be preserved,
+# and must not stop the rollback: ManyFW restores only its own table. Only a
+# change to the ManyFW table itself refuses; after it is undone, the operator
+# retry restores the checkpoint.
 vm_ssh sudo nft --json list table inet manyfw \
     >"$evidence/concurrent-manager-checkpoint-before.json"
 concurrent_manager_output=$(apply_plan /tmp/issue24-plan-v4.json 8)
@@ -1338,24 +1450,69 @@ vm_ssh sudo nft -f - <<'NFT'
 add table inet issue24_external
 add chain inet issue24_external input { type filter hook input priority -200; policy accept; }
 NFT
-for _ in $(seq 1 20); do
-    manager_state=$(vm_ssh sudo python3 -c 'import glob,json; r=[json.load(open(p)) for p in glob.glob("/var/lib/manyfw/transactions/*.json")]; print(next((x["state"] for x in r if x.get("plan",{}).get("transaction_id")=="'"$manager_id"'"),"missing"))')
-    [[ "$manager_state" == rollback_failure ]] && break
-    sleep 1
-done
-[[ "$manager_state" == rollback_failure ]] || die "external-manager divergence was not retained: $manager_state"
-vm_ssh sudo nft list table inet manyfw >"$evidence/concurrent-manager-manyfw-preserved.txt"
-vm_ssh sudo nft list table inet issue24_external >"$evidence/concurrent-manager-foreign-preserved.txt"
-vm_ssh sudo nft delete table inet issue24_external
-vm_ssh sudo manyfw recover --rollback "$manager_id" \
-    >"$evidence/concurrent-manager-recovery-retry.json"
-wait_state rolled_back 10 "$manager_id" >/dev/null
+vm_ssh sudo nft --json list table inet issue24_external \
+    >"$evidence/concurrent-manager-foreign-before-rollback.json"
+wait_state rolled_back "$(scaled 25)" "$manager_id" >/dev/null \
+    || die 'a foreign change during the window stopped the owned-scope rollback'
 vm_ssh sudo nft --json list table inet manyfw \
     >"$evidence/concurrent-manager-checkpoint-after.json"
 assert_same_json_ignoring_counters \
     "$evidence/concurrent-manager-checkpoint-before.json" \
     "$evidence/concurrent-manager-checkpoint-after.json" \
-    || die 'manager-divergence retry did not exactly restore the ManyFW checkpoint'
+    || die 'owned-scope rollback did not exactly restore the ManyFW checkpoint'
+vm_ssh sudo nft --json list table inet issue24_external \
+    >"$evidence/concurrent-manager-foreign-after-rollback.json"
+assert_same_json_ignoring_counters \
+    "$evidence/concurrent-manager-foreign-before-rollback.json" \
+    "$evidence/concurrent-manager-foreign-after-rollback.json" \
+    || die 'owned-scope rollback changed the external manager table'
+vm_ssh sudo nft delete table inet issue24_external
+
+# A change to the ManyFW table itself during the window refuses the rollback
+# and leaves that table as found.
+tamper_output=$(apply_plan /tmp/issue24-plan-v4.json 8)
+save_apply owned-tamper-apply "$tamper_output"
+tamper_id=$(APPLY_OUTPUT="$tamper_output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["transaction_id"])')
+vm_ssh sudo nft add rule inet manyfw input tcp dport 65111 drop comment issue24-owned-tamper
+for _ in $(seq 1 "$(scaled 25)"); do
+    tamper_state=$(seam3_transaction_state "$tamper_id")
+    [[ "$tamper_state" == rollback_failure || "$tamper_state" == rolled_back ]] && break
+    sleep 1
+done
+[[ "$tamper_state" == rollback_failure ]] \
+    || die "a changed ManyFW table did not refuse the rollback: $tamper_state"
+vm_ssh sudo nft --json list table inet manyfw >"$evidence/owned-tamper-at-refusal.json"
+grep -F issue24-owned-tamper "$evidence/owned-tamper-at-refusal.json" >/dev/null \
+    || die 'refused rollback changed the tampered ManyFW table'
+tamper_handle=$(python3 - "$evidence/owned-tamper-at-refusal.json" <<'PY'
+import json, sys
+for entry in json.load(open(sys.argv[1], encoding="utf-8"))["nftables"]:
+    rule = entry.get("rule")
+    if rule and rule.get("comment") == "issue24-owned-tamper":
+        print(rule["handle"])
+        break
+else:
+    raise SystemExit("tamper rule not found")
+PY
+)
+# Stop the worker first: its throttled retry would otherwise restore the
+# table as soon as the change is undone, and the explicit retry below would
+# only find the work done. With it stopped, success proves the operator path.
+vm_ssh sudo systemctl stop manyfw-recovery.service
+vm_ssh sudo nft delete rule inet manyfw input handle "$tamper_handle"
+tamper_state=$(seam3_transaction_state "$tamper_id")
+[[ "$tamper_state" == rollback_failure ]] \
+    || die "the stopped worker resolved the tampered transaction before the operator retry: $tamper_state"
+vm_ssh sudo manyfw recover --rollback "$tamper_id" >"$evidence/owned-tamper-recovery-retry.json"
+wait_state rolled_back 10 "$tamper_id" >/dev/null
+vm_ssh sudo systemctl start manyfw-recovery.service
+vm_ssh sudo systemctl is-active --quiet manyfw-recovery.service \
+    || die 'recovery worker did not restart after the operator retry'
+vm_ssh sudo nft --json list table inet manyfw >"$evidence/owned-tamper-checkpoint-after.json"
+assert_same_json_ignoring_counters \
+    "$evidence/concurrent-manager-checkpoint-before.json" \
+    "$evidence/owned-tamper-checkpoint-after.json" \
+    || die 'operator retry after undoing the owned change did not restore the checkpoint'
 mark concurrent_external_manager_divergence Passed
 
 # Readable iptables-legacy rules are foreign state that ManyFW analyses. A

@@ -6,6 +6,12 @@ command_args_foreground="recover --watch"
 command_user="root:root"
 pidfile="/run/${RC_SVCNAME}.pid"
 supervisor="supervise-daemon"
+# Helpers (nft, rc-service) come only from distribution-managed directories;
+# an administrator's /usr/local copy never runs as the recovery supervisor.
+# The helper PATH has its own variable, appended to any supervise_daemon_args
+# set in /etc/conf.d, so other daemon options cannot drop it by accident.
+: "${manyfw_recovery_path:=/usr/sbin:/usr/bin:/sbin:/bin}"
+supervise_daemon_args="${supervise_daemon_args:+${supervise_daemon_args} }--env PATH=${manyfw_recovery_path}"
 respawn_delay=1
 respawn_max=0
 respawn_period=60

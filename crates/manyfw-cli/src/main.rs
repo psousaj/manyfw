@@ -140,9 +140,10 @@ Needs root to list the owned table."
     },
     /// Report drift in confirmed Docker FORWARD drops (read-only).
     #[command(
-        after_help = "Compares the latest confirmed transaction's FORWARD drops with live Docker identity, \
-publication, and container targets. Requires root in a marked disposable KVM guest and \
-changes no rules. Exits non-zero for drift or unknown."
+        after_help = "Checks that each FORWARD drop of the latest confirmed transaction still covers its \
+Docker identity: the identity still publishes the host port, and no other identity does. A \
+recreated or readdressed container is not drift. Requires root in a marked disposable KVM \
+guest and changes no rules. Exits non-zero for drift or unknown."
     )]
     ForwardCheck,
     /// Run the recovery supervisor (--watch) or retry one rollback (--rollback).
@@ -506,6 +507,12 @@ struct ApplyBundle {
 
 const BUNDLE_BINDING_KEY: &str = "owned_state_binding";
 const OWNED_TABLE_NAME: &str = "inet manyfw";
+/// What a FORWARD drop matches, recorded in the binding of a bundle with
+/// FORWARD operations so the reviewed semantics are the installed ones.
+/// `publication-v1`: a forwarded connection whose original destination was
+/// translated (DNAT) to the published host port and protocol (and host
+/// address when the publication names one), not the container address.
+const FORWARD_MATCH_SEMANTICS: &str = "publication-v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -514,14 +521,35 @@ struct OwnedStateBinding {
     table: String,
     /// `absent`, or `sha256:<hex>` of the canonical owned table.
     state: String,
+    /// FORWARD matching semantics the bundle was reviewed under; required
+    /// when the plan has FORWARD operations, absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forward_match: Option<String>,
 }
 
 impl OwnedStateBinding {
-    fn new(state: String) -> Self {
+    fn new(state: String, has_forward_rules: bool) -> Self {
         Self {
             version: 1,
             table: OWNED_TABLE_NAME.to_owned(),
             state,
+            forward_match: has_forward_rules.then(|| FORWARD_MATCH_SEMANTICS.to_owned()),
+        }
+    }
+
+    /// Refuses a FORWARD bundle reviewed under other (or unrecorded)
+    /// matching semantics, such as one bound when drops matched the
+    /// container addresses: Apply would install a drop it was not reviewed
+    /// as. INPUT-only bundles carry no FORWARD semantics.
+    fn validate_forward_match(&self, has_forward_rules: bool) -> Result<(), String> {
+        match (has_forward_rules, self.forward_match.as_deref()) {
+            (_, Some(semantics)) if semantics != FORWARD_MATCH_SEMANTICS => Err(format!(
+                "planner bundle was bound under unsupported FORWARD matching semantics {semantics:?}; re-plan, bind, and review it again (`manyfw plan --input <planner-input> --bind`)"
+            )),
+            (true, None) => Err(format!(
+                "planner bundle has FORWARD drops but its binding does not record the FORWARD matching semantics it was reviewed under (bound by an older ManyFW, when drops matched container addresses); Apply now installs drops that match the publication ({FORWARD_MATCH_SEMANTICS}): re-plan, bind, and review it again (`manyfw plan --input <planner-input> --bind`)"
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -559,14 +587,11 @@ fn parse_bundle(bytes: &[u8]) -> Result<ApplyBundle, String> {
 /// backward-incompatible refusal, never an implicit bind to the live state.
 fn parse_apply_bundle(bytes: &[u8]) -> Result<(ApplyBundle, String), String> {
     let bundle = parse_bundle(bytes)?;
-    let state = bundle
-        .owned_state_binding
-        .as_ref()
-        .ok_or_else(|| {
-            "planner bundle lacks an owned-state binding (bundle format change); bind it when the plan is produced and reviewed (`manyfw plan --input <planner-input> --bind`, or `manyfw bind --file <bundle> --output <bound>` right after planning) so it cannot overwrite newer ManyFW-owned state".to_owned()
-        })?
-        .validated_state()?
-        .to_owned();
+    let binding = bundle.owned_state_binding.as_ref().ok_or_else(|| {
+        "planner bundle lacks an owned-state binding (bundle format change); bind it when the plan is produced and reviewed (`manyfw plan --input <planner-input> --bind`, or `manyfw bind --file <bundle> --output <bound>` right after planning) so it cannot overwrite newer ManyFW-owned state".to_owned()
+    })?;
+    let state = binding.validated_state()?.to_owned();
+    binding.validate_forward_match(bundle_has_forward_rules(&bundle))?;
     Ok((bundle, state))
 }
 
@@ -574,7 +599,7 @@ fn parse_apply_bundle(bytes: &[u8]) -> Result<(ApplyBundle, String), String> {
 /// field. Already-bound bundles are refused so a reviewed binding is never
 /// silently replaced; bind the original unbound plan again instead.
 fn bind_bundle(bytes: &[u8], state: String) -> Result<serde_json::Value, String> {
-    parse_bundle(bytes)?;
+    let has_forward_rules = bundle_has_forward_rules(&parse_bundle(bytes)?);
     let mut value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|error| format!("invalid planner bundle: {error}"))?;
     let object = value
@@ -586,8 +611,9 @@ fn bind_bundle(bytes: &[u8], state: String) -> Result<serde_json::Value, String>
                 .into(),
         );
     }
-    let binding = OwnedStateBinding::new(state);
+    let binding = OwnedStateBinding::new(state, has_forward_rules);
     binding.validated_state()?;
+    binding.validate_forward_match(has_forward_rules)?;
     object.insert(
         BUNDLE_BINDING_KEY.to_owned(),
         serde_json::to_value(binding).map_err(|error| error.to_string())?,
@@ -686,9 +712,8 @@ fn run_apply(
     Ok(())
 }
 
-/// Lock key for the owned inet table. Keep the established key: pending
-/// transactions created before FORWARD support protect the same table.
-const APPLY_OWNERSHIP_DOMAIN: &str = "nft:inet:input";
+/// Lock key for the owned inet table (see `nft_apply::OWNERSHIP_DOMAIN`).
+const APPLY_OWNERSHIP_DOMAIN: &str = nft_apply::OWNERSHIP_DOMAIN;
 
 fn check_apply_opt_in(experimental: bool, timeout: u64) -> Result<(), String> {
     if !experimental {
@@ -762,16 +787,18 @@ fn apply_warnings(
     }
     if has_forward_rules {
         warnings.push(
-            "FORWARD drops match only the container addresses observed at Apply. Container recreation or IP changes can stop a drop from matching its intended container or cause it to match a reused address. After container changes, re-plan, bind, and Apply. Run `manyfw forward-check` to report drift in the live Docker mappings."
+            "FORWARD drops match forwarded connections whose original destination was translated (DNAT) to the published host port and protocol (and host address, when the publication names one), whichever manager translated them, not container addresses, so they keep covering a recreated or readdressed container. Apply refused the other translations for that port and protocol it could read, except those to the publication's own container address and port (Docker's mapping, or the same translation made by another manager), which the drops match too. A translation added later is matched as well, and the drops stop covering the service if it moves to another host port or address: run `manyfw forward-check` to report either, then re-plan, bind, and Apply."
                 .to_owned(),
         );
     }
     warnings
 }
 
-/// Transaction plan carrying the bundle's owned-state binding. The backend
-/// compares this binding with the live owned table under the transaction lock
-/// (preflight and checkpoint) and refuses on mismatch.
+/// Transaction plan carrying the bundle's owned-state binding and this
+/// build's recovery semantics. The backend compares the binding with the
+/// live owned table under the transaction lock (preflight and checkpoint)
+/// and refuses on mismatch; recovery refuses to act automatically on a
+/// record without the same semantics.
 fn bound_transaction_plan(
     bundle: &ApplyBundle,
     owned_state_binding: &str,
@@ -789,6 +816,11 @@ fn bound_transaction_plan(
     plan.preconditions.push(format!(
         "{}{owned_state_binding}",
         nft_apply::OWNED_STATE_PRECONDITION_PREFIX
+    ));
+    plan.preconditions.push(format!(
+        "{}{}",
+        nft_apply::RECOVERY_SEMANTICS_PRECONDITION_PREFIX,
+        nft_apply::RECOVERY_SEMANTICS
     ));
     Ok(plan)
 }
@@ -896,7 +928,9 @@ fn run_recovery_worker(
             LinuxClock,
             OsTokenSource,
         );
-        runner.rollback(transaction_id)?;
+        // The operator's explicit retry: it may also resolve a record that
+        // automatic recovery leaves blocked (see the diagnostic it records).
+        runner.rollback_by_operator(transaction_id)?;
         println!(
             "{}",
             serde_json::json!({"status":"rollback_retried", "transaction_id":transaction_id})
@@ -906,7 +940,11 @@ fn run_recovery_worker(
     if !watch {
         return Err("the independent recovery service must run with --watch".into());
     }
-    nft_apply::NftBackend::require_guest()?;
+    // Only the guest and privilege gate at startup: a worker whose nft does
+    // not run yet must still expire (abort) waiters that never mutated.
+    // Acknowledging a new transaction is what requires a working nft.
+    nft_apply::NftBackend::require_guest_environment()?;
+    let identity = nft_apply::RecoveryIdentity::this_build();
     let root = std::path::Path::new("/var/lib/manyfw");
     nft_apply::NftBackend::prepare_recovery_storage()?;
     let arm_dir = root.join("arm");
@@ -919,6 +957,7 @@ fn run_recovery_worker(
     );
     let mut reported_orphans = std::collections::BTreeSet::new();
     let mut rollback_retry_after = std::collections::BTreeMap::new();
+    let mut busy_alarms = BusyAlarms::default();
     loop {
         let records = match store.list() {
             Ok(records) => records,
@@ -1013,9 +1052,9 @@ fn run_recovery_worker(
                                         "INFO: independent recovery supervisor completed rollback retry for transaction {id}"
                                     );
                                 }
-                                Err(_) => {
+                                Err(error) => {
                                     eprintln!(
-                                        "CRITICAL: automatic rollback retry failed for transaction {id}; durable recovery record retained"
+                                        "CRITICAL: automatic rollback retry failed for transaction {id}; durable recovery record retained: {error}"
                                     );
                                 }
                             }
@@ -1028,12 +1067,20 @@ fn run_recovery_worker(
                 continue;
             }
             let checkpoint = record.checkpoint.as_ref();
-            let clock_reading = LinuxClock.now();
-            let request_expired = match (record.confirmed_deadline.as_ref(), clock_reading.as_ref())
-            {
+            // Sampled up to twice per pass; the conservative-expiry notice
+            // is printed once per pass.
+            let clock_notice_printed = std::cell::Cell::new(false);
+            let request_expired = || match (
+                record.confirmed_deadline.as_ref(),
+                LinuxClock.now().as_ref(),
+            ) {
                 (Some(deadline), Ok(reading)) => deadline.is_expired_at(reading),
                 _ => {
-                    eprintln!("recovery clock/deadline unavailable; expiring conservatively");
+                    if !clock_notice_printed.replace(true) {
+                        eprintln!(
+                            "recovery clock/deadline unavailable for transaction {id}; expiring conservatively"
+                        );
+                    }
                     true
                 }
             };
@@ -1052,32 +1099,148 @@ fn run_recovery_worker(
             let checkpoint = checkpoint.expect("validated checkpoint exists");
             let deadline_wall = request["deadline_wall"].as_u64().unwrap_or_default();
             let ack_path = arm_dir.join(format!("{id}.armed"));
-            if !ack_path.exists() {
-                let ack = serde_json::json!({
-                    "transaction_id": id,
-                    "ownership_domain": record.plan.ownership_domain,
-                    "checkpoint_digest": checkpoint.integrity,
-                    "boot_id": request["boot_id"],
-                    "deadline_wall": deadline_wall,
-                    "armed": true,
-                    "worker_pid": std::process::id()
-                });
-                write_worker_file(&ack_path, serde_json::to_vec(&ack)?)?;
+            let outcome = service_recovery_arm(
+                &runner,
+                id,
+                record,
+                request_expired,
+                ack_path.exists(),
+                || {
+                    nft_apply::nft_runtime_ready()?;
+                    identity.as_ref().map(|_| ()).map_err(ToString::to_string)
+                },
+                || {
+                    let mut ack = serde_json::json!({
+                        "transaction_id": id,
+                        "ownership_domain": record.plan.ownership_domain,
+                        "checkpoint_digest": checkpoint.integrity,
+                        "boot_id": request["boot_id"],
+                        "deadline_wall": deadline_wall,
+                        "armed": true,
+                        "worker_pid": std::process::id()
+                    });
+                    if let (Ok(identity), Some(fields)) = (identity.as_ref(), ack.as_object_mut()) {
+                        if let Some(extra) = identity.acknowledgement_fields().as_object() {
+                            fields.extend(extra.clone());
+                        }
+                    }
+                    write_worker_file(&ack_path, serde_json::to_vec(&ack)?)
+                },
+            )?;
+            if outcome == ArmOutcome::Resolved {
+                let _ = std::fs::remove_file(&ack_path);
+                let _ = std::fs::remove_file(&path);
             }
-            if request_expired {
-                let result = if record.state.may_have_mutated() {
-                    runner.rollback(id)
-                } else {
-                    runner.abort(id)
-                };
-                if result.is_ok() {
-                    let _ = std::fs::remove_file(&ack_path);
-                    let _ = std::fs::remove_file(&path);
-                }
+            if let Some(alarm) = busy_alarms.observe(id, outcome, std::time::Instant::now()) {
+                eprintln!("{alarm}");
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArmOutcome {
+    /// The transaction reached a final state; its arm can be removed.
+    Resolved,
+    /// Still pending; look again on the next pass.
+    Pending,
+    /// Expired, but its transaction lock is held by someone else (an nft
+    /// submitter that is still running, or another ManyFW process).
+    Busy,
+}
+
+/// How long an expired transaction may stay `Busy` before the worker
+/// raises a critical diagnostic about whoever holds its lock.
+const BUSY_ALARM_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Tracks expired transactions whose lock stays held, so the worker says so
+/// once instead of waiting silently.
+#[derive(Debug, Default)]
+struct BusyAlarms {
+    since: std::collections::BTreeMap<String, (std::time::Instant, bool)>,
+}
+
+impl BusyAlarms {
+    /// Records this pass' outcome; returns the critical diagnostic once the
+    /// lock has stayed held for [`BUSY_ALARM_AFTER`].
+    fn observe(
+        &mut self,
+        id: &str,
+        outcome: ArmOutcome,
+        now: std::time::Instant,
+    ) -> Option<String> {
+        if outcome != ArmOutcome::Busy {
+            self.since.remove(id);
+            return None;
+        }
+        let (first, reported) = self.since.entry(id.to_owned()).or_insert((now, false));
+        if *reported || now.duration_since(*first) < BUSY_ALARM_AFTER {
+            return None;
+        }
+        *reported = true;
+        Some(format!(
+            "CRITICAL: transaction {id} expired more than {} s ago but its transaction lock is still held, so it cannot be rolled back: an nft process submitting its batch is still running, or another ManyFW process holds the lock. Recovery keeps waiting; find the holder (for example `fuser -v /var/lib/manyfw/transactions/*.lock`) and let it finish or stop it",
+            BUSY_ALARM_AFTER.as_secs()
+        ))
+    }
+}
+
+/// One watcher pass over a valid recovery arm that matches its record.
+///
+/// An expired request is resolved first, through the runner's locked
+/// rollback (state that may have changed) or abort (state that cannot
+/// have), whether or not it was ever acknowledged and whatever the worker's
+/// readiness: a waiter that died, or a worker that cannot run nft, must not
+/// strand it. Only a new acknowledgement is gated on readiness (the worker's
+/// nft runs and its recovery identity is known), and the deadline is
+/// sampled again after that check, right before the acknowledgement is
+/// written, so a request that expired meanwhile is never acknowledged.
+fn service_recovery_arm<B, S, C, T>(
+    runner: &manyfw_core::transaction::TransactionRunner<B, S, C, T>,
+    id: &str,
+    record: &manyfw_core::transaction::TransactionRecord,
+    request_expired: impl Fn() -> bool,
+    acknowledged: bool,
+    ready: impl FnOnce() -> Result<(), String>,
+    acknowledge: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<ArmOutcome>
+where
+    B: manyfw_core::transaction::TransactionBackend,
+    S: manyfw_core::transaction::TransactionStore,
+    C: manyfw_core::transaction::Clock,
+    T: manyfw_core::transaction::TokenSource,
+{
+    if request_expired() {
+        let result = if record.state.may_have_mutated() {
+            runner.rollback(id)
+        } else {
+            runner.abort(id)
+        };
+        return Ok(match result {
+            Ok(()) => ArmOutcome::Resolved,
+            Err(manyfw_core::transaction::TransactionError::Busy) => ArmOutcome::Busy,
+            Err(error) => {
+                eprintln!("CRITICAL: expired transaction {id} is not resolved: {error}");
+                ArmOutcome::Pending
+            }
+        });
+    }
+    if !acknowledged {
+        if let Err(reason) = ready() {
+            eprintln!(
+                "CRITICAL: not acknowledging transaction {id}: the recovery worker cannot run nft or identify its build: {reason}"
+            );
+            return Ok(ArmOutcome::Pending);
+        }
+        if request_expired() {
+            // Expired during the readiness check: never acknowledge it; the
+            // next pass resolves it.
+            return Ok(ArmOutcome::Pending);
+        }
+        acknowledge()?;
+    }
+    Ok(ArmOutcome::Pending)
 }
 
 fn fail_closed_recovery_arm<B, S, C, T>(

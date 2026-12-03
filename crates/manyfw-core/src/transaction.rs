@@ -543,7 +543,117 @@ pub struct FileStore {
 struct HeldDomainLock {
     owner: String,
     acquisitions: usize,
+    fence_key: u64,
     _file: File,
+}
+
+impl Drop for HeldDomainLock {
+    fn drop(&mut self) {
+        // Unregister before `_file` closes so the fence never hands a child
+        // a descriptor whose lock this process has already given up.
+        if let Ok(mut fences) = HELD_DOMAIN_LOCK_FENCES.lock() {
+            fences.remove(&self.fence_key);
+        }
+    }
+}
+
+/// Close-on-exec duplicates of every transaction-domain lock this process
+/// holds through a [`FileStore`], with the domain each locks. A duplicate
+/// shares the locked open file description, so the `flock` stays held while
+/// any copy is open.
+static HELD_DOMAIN_LOCK_FENCES: Mutex<BTreeMap<u64, (String, File)>> = Mutex::new(BTreeMap::new());
+static NEXT_FENCE_KEY: AtomicU64 = AtomicU64::new(0);
+
+/// Transaction-scoped submission fence: the lock this process holds for one
+/// transaction domain, to be inherited by the child that submits that
+/// transaction's change (for example `nft`).
+///
+/// The child keeps the lock until it exits, so recovery, which must take the
+/// same lock, waits (`Busy`) instead of judging the state while a submitted
+/// batch can still commit. The child is also bound to the spawning thread's
+/// life with `PR_SET_PDEATHSIG` (`SIGKILL`), so it cannot outlive the
+/// submitting process by more than the kill delivery; spawn it from a thread
+/// that lives for the whole transaction (ManyFW runs transactions on the
+/// main thread), because the signal fires when that *thread* exits. The
+/// signal reaches only that direct child: processes it starts in turn (for
+/// example an `nft` wrapper's children) inherit the lock without the signal,
+/// so recovery keeps waiting until the last of them has exited.
+#[derive(Debug)]
+pub struct SubmissionFence {
+    files: Vec<File>,
+}
+
+impl SubmissionFence {
+    /// Duplicates the lock this process holds for `domain`. Refuses when it
+    /// holds none: a change is submitted only under its transaction lock.
+    pub fn for_domain(domain: &str) -> Result<Self> {
+        let fences = HELD_DOMAIN_LOCK_FENCES
+            .lock()
+            .map_err(|_| TransactionError::Store("domain lock fence table poisoned".into()))?;
+        let files = fences
+            .values()
+            .filter(|(held, _)| held == domain)
+            .map(|(_, file)| file.try_clone())
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|error| TransactionError::Store(error.to_string()))?;
+        if files.is_empty() {
+            return Err(TransactionError::Store(format!(
+                "a change is submitted only under its transaction lock, and this process holds none for {domain}"
+            )));
+        }
+        Ok(Self { files })
+    }
+
+    /// Raw descriptors of the duplicates; each is close-on-exec here.
+    pub fn raw_fds(&self) -> Vec<std::os::fd::RawFd> {
+        self.files.iter().map(AsRawFd::as_raw_fd).collect()
+    }
+
+    /// Prepares `command` to run as this transaction's submitter: its child
+    /// inherits the fence (close-on-exec is cleared only in the forked
+    /// child, so no other child of this process inherits the lock) and is
+    /// killed when the spawning thread exits. If this process already died
+    /// before the child armed that signal, the child refuses to start. Keep
+    /// `self` alive until the child is spawned.
+    pub fn configure_submitter(&self, command: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt;
+        let descriptors = self.raw_fds();
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: the closure runs in the forked child before exec and calls
+        // only prctl, getppid, and fcntl, which are async-signal-safe; it
+        // allocates nothing.
+        unsafe {
+            command.pre_exec(move || {
+                #[cfg(target_os = "linux")]
+                {
+                    if libc::prctl(
+                        libc::PR_SET_PDEATHSIG,
+                        libc::SIGKILL as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                    ) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                // The parent may have died between fork and prctl; the
+                // child was then reparented and must not submit anything.
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                for descriptor in &descriptors {
+                    let flags = libc::fcntl(*descriptor, libc::F_GETFD);
+                    if flags < 0
+                        || libc::fcntl(*descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
 }
 
 impl Clone for FileStore {
@@ -633,11 +743,20 @@ impl FileStore {
         )
         .and_then(|()| file.sync_all())
         .map_err(|error| TransactionError::Store(error.to_string()))?;
+        let fence = file
+            .try_clone()
+            .map_err(|error| TransactionError::Store(error.to_string()))?;
+        let fence_key = NEXT_FENCE_KEY.fetch_add(1, Ordering::Relaxed);
+        HELD_DOMAIN_LOCK_FENCES
+            .lock()
+            .map_err(|_| TransactionError::Store("domain lock fence table poisoned".into()))?
+            .insert(fence_key, (domain.to_owned(), fence));
         held_locks.insert(
             domain.into(),
             HeldDomainLock {
                 owner: owner.into(),
                 acquisitions: 1,
+                fence_key,
                 _file: file,
             },
         );
@@ -935,6 +1054,53 @@ pub trait TransactionBackend: Send + Sync {
             .map_err(|error| TransactionError::RefusedBeforeMutation(Box::new(error)))?;
         self.apply(&record.plan)
     }
+    /// Where the state this backend owns stands, judged from that state
+    /// alone. `None` (the default) means the backend has no owned-scope view,
+    /// and the runner keeps its whole-state guards. When `Some`, foreign
+    /// state plays no part in rolling back: the owned state is restored from
+    /// the checkpoint whatever other managers did meanwhile; a change to the
+    /// owned state itself refuses, and an owned state in a format the backend
+    /// cannot verify needs operator confirmation. A read failure is returned
+    /// as the error itself.
+    fn owned_rollback_state(
+        &self,
+        _record: &TransactionRecord,
+    ) -> Result<Option<OwnedRollbackState>> {
+        Ok(None)
+    }
+    /// Restores the checkpoint after [`Self::owned_rollback_state`] reported
+    /// [`OwnedRollbackState::AsApplied`]. A backend must build the restore
+    /// from an observation that itself proves `AsApplied` (not from an
+    /// earlier one), so state replaced after the classification refuses
+    /// instead of being overwritten. The default delegates to `rollback`.
+    fn rollback_owned(&self, _record: &TransactionRecord, checkpoint: &Checkpoint) -> Result<()> {
+        self.rollback(checkpoint)
+    }
+    /// Restores the checkpoint only if the whole state still has the
+    /// `expected` post-Apply fingerprint. A backend must compare and build
+    /// the restore from the same observation, so state replaced after the
+    /// comparison refuses instead of being deleted. The default compares
+    /// and then delegates to `rollback`.
+    fn rollback_if_fingerprint(
+        &self,
+        expected: &str,
+        record: &TransactionRecord,
+        checkpoint: &Checkpoint,
+    ) -> Result<()> {
+        if self.current_fingerprint(&record.plan.ownership_domain)? != expected {
+            return Err(TransactionError::OwnershipChanged);
+        }
+        self.rollback(checkpoint)
+    }
+    /// `Some(reason)` when this record must not be rolled back without an
+    /// operator, for example because it was created under recovery
+    /// semantics this build does not share (a batch it submitted may still
+    /// be outstanding and unfenced). Automatic recovery then refuses with
+    /// [`TransactionError::RecoveryBlocked`]; the operator path
+    /// ([`TransactionRunner::rollback_by_operator`]) is still allowed.
+    fn automatic_recovery_blocked(&self, _record: &TransactionRecord) -> Option<String> {
+        None
+    }
     /// Exceptional reboot recovery. Return true only after validating the full
     /// record, persisted deadline/arm and a real boot change, restoring only
     /// absent owned resources, and verifying the scoped restored state. Foreign
@@ -987,6 +1153,24 @@ pub struct ApplyReport {
     pub ownership_fingerprint: String,
 }
 
+/// Where a backend's owned state stands for a rollback; see
+/// [`TransactionBackend::owned_rollback_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnedRollbackState {
+    /// Exactly the checkpoint: nothing to undo.
+    AtCheckpoint,
+    /// Exactly what this transaction applied: safe to restore.
+    AsApplied,
+    /// A state in the backend's own format that is neither: someone
+    /// changed the owned state; refuse.
+    Changed,
+    /// The record describes owned state in a format this backend cannot
+    /// reconstruct (an older, unsupported representation). Only an
+    /// operator-confirmed rollback may proceed, through the whole-state
+    /// guards with the recorded post-Apply fingerprint.
+    Unsupported,
+}
+
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum TransactionError {
     #[error("transaction is not in an applicable state")]
@@ -1016,7 +1200,16 @@ pub enum TransactionError {
     /// rollback is attempted, because there is nothing to roll back.
     #[error("{0}")]
     RefusedBeforeMutation(Box<TransactionError>),
+    /// Automatic recovery must not touch this transaction; an operator has
+    /// to check the stated condition and run the manual rollback.
+    #[error("automatic recovery is blocked, operator action required: {0}")]
+    RecoveryBlocked(String),
 }
+
+/// Prefix of the diagnostic that keeps the whole-state fingerprint observed
+/// after a failed or ambiguous apply. It is evidence for the operator only,
+/// never post-Apply proof.
+pub const FAILED_APPLY_OBSERVATION: &str = "whole-state fingerprint observed after the failed apply (diagnostic only, not post-Apply proof): ";
 
 #[derive(Debug, Default)]
 struct DomainLocks(Mutex<BTreeMap<String, String>>);
@@ -1306,12 +1499,18 @@ where
                 return self.fail_before_mutation(record, *reason);
             }
             Err(error) => {
+                // What is live after a failed or ambiguous submission is not
+                // proof of what this transaction applied: another manager may
+                // own part of it. It is kept as a diagnostic only and never
+                // becomes the post-Apply fingerprint, so it can never
+                // authorize a rollback write.
                 if let Ok(fingerprint) = self
                     .backend
                     .current_fingerprint(&record.plan.ownership_domain)
                 {
-                    record.post_apply_fingerprint = Some(fingerprint);
-                    let _ = self.store.save(&record);
+                    record
+                        .diagnostics
+                        .push(format!("{FAILED_APPLY_OBSERVATION}{fingerprint}"));
                 }
                 return self.recover_record(record, error);
             }
@@ -1395,7 +1594,12 @@ where
         record.state = TransactionState::Rollback;
         record.diagnostics.push(sanitize(&error.to_string()));
         let persistence_error = self.store.save(&record).err();
-        match rollback_record(&self.backend, &self.store, &mut record) {
+        match rollback_record(
+            &self.backend,
+            &self.store,
+            &mut record,
+            RollbackAuthority::Automatic,
+        ) {
             Ok(()) => {
                 self.store
                     .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
@@ -1570,8 +1774,24 @@ where
     }
 
     /// Resume recovery explicitly.  Calling this after a successful rollback
-    /// is a no-op, which lets an interrupted supervisor retry safely.
+    /// is a no-op, which lets an interrupted supervisor retry safely. This
+    /// is the automatic path: a record the backend blocks from automatic
+    /// recovery is refused with [`TransactionError::RecoveryBlocked`].
     pub fn rollback(&self, id: &str) -> Result<()> {
+        self.rollback_with(id, RollbackAuthority::Automatic)
+    }
+
+    /// The operator's explicit rollback (`recover --rollback`). It runs every
+    /// guard the automatic path does, and additionally may proceed where the
+    /// backend requires an operator: a record created under other recovery
+    /// semantics, or owned state in a format the backend cannot verify, which
+    /// then goes through the whole-state guards with its recorded post-Apply
+    /// fingerprint.
+    pub fn rollback_by_operator(&self, id: &str) -> Result<()> {
+        self.rollback_with(id, RollbackAuthority::Operator)
+    }
+
+    fn rollback_with(&self, id: &str, authority: RollbackAuthority) -> Result<()> {
         let mut record = self.store.load(id)?.ok_or(TransactionError::InvalidState)?;
         let lock_domain = record.plan.ownership_domain.clone();
         let lock_owner = record.plan.transaction_id.clone();
@@ -1632,7 +1852,7 @@ where
                 .release(&record.plan.ownership_domain, &record.plan.transaction_id);
             return Err(error);
         }
-        let result = rollback_record(&self.backend, &self.store, &mut record);
+        let result = rollback_record(&self.backend, &self.store, &mut record, authority);
         if result.is_err() {
             record.state = TransactionState::RollbackFailure;
             if let Err(rollback_error) = &result {
@@ -1755,7 +1975,9 @@ where
                 return Err(error);
             }
         }
-        if let Err(rollback_error) = rollback_record(backend, store, &mut record) {
+        if let Err(rollback_error) =
+            rollback_record(backend, store, &mut record, RollbackAuthority::Automatic)
+        {
             record.state = TransactionState::RollbackFailure;
             push_rollback_diagnostic(&mut record, &rollback_error);
             let _ = store.save(&record);
@@ -1774,7 +1996,21 @@ where
     Ok(recovered)
 }
 
-fn rollback_record<B, S>(backend: &B, store: &S, record: &mut TransactionRecord) -> Result<()>
+/// Who asked for a rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollbackAuthority {
+    /// The runner's own recovery or the supervisor.
+    Automatic,
+    /// An operator's explicit `recover --rollback`.
+    Operator,
+}
+
+fn rollback_record<B, S>(
+    backend: &B,
+    store: &S,
+    record: &mut TransactionRecord,
+    authority: RollbackAuthority,
+) -> Result<()>
 where
     B: TransactionBackend,
     S: TransactionStore,
@@ -1789,22 +2025,57 @@ where
     if !checkpoint.is_intact() {
         return Err(TransactionError::CorruptCheckpoint);
     }
+    if authority == RollbackAuthority::Automatic {
+        if let Some(reason) = backend.automatic_recovery_blocked(record) {
+            return Err(TransactionError::RecoveryBlocked(reason));
+        }
+    }
     if backend.restore_checkpoint_after_reboot(record)? {
         record.state = TransactionState::RolledBack;
         store.save(record)?;
         return Ok(());
+    }
+    // Owned-scope rollback: decided from the backend's own state, so a
+    // foreign change during the window (a container recreated, a manager
+    // reload) no longer strands the unconfirmed change.
+    match backend.owned_rollback_state(record)? {
+        Some(OwnedRollbackState::AtCheckpoint) => {
+            record.state = TransactionState::RolledBack;
+            store.save(record)?;
+            return Ok(());
+        }
+        Some(OwnedRollbackState::AsApplied) => {
+            backend.rollback_owned(record, checkpoint)?;
+            if backend.owned_rollback_state(record)? != Some(OwnedRollbackState::AtCheckpoint) {
+                return Err(TransactionError::OwnershipChanged);
+            }
+            record.state = TransactionState::RolledBack;
+            store.save(record)?;
+            return Ok(());
+        }
+        Some(OwnedRollbackState::Changed) => return Err(TransactionError::OwnershipChanged),
+        Some(OwnedRollbackState::Unsupported) if authority == RollbackAuthority::Automatic => {
+            return Err(TransactionError::RecoveryBlocked(format!(
+                "the owned state of transaction {} is in a format this build cannot verify; check that it is what that transaction applied, then run the manual rollback",
+                record.plan.transaction_id
+            )));
+        }
+        // Operator-confirmed: only the whole-state guards with a recorded
+        // post-Apply fingerprint may authorize a write.
+        Some(OwnedRollbackState::Unsupported) if record.post_apply_fingerprint.is_none() => {
+            return Err(TransactionError::PostApplyFingerprintUnavailable);
+        }
+        Some(OwnedRollbackState::Unsupported) | None => {}
     }
     if backend.is_checkpoint_restored(&record.plan, checkpoint)? {
         record.state = TransactionState::RolledBack;
         store.save(record)?;
         return Ok(());
     }
-    let current = backend.current_fingerprint(&record.plan.ownership_domain)?;
+    // Only a fingerprint recorded on the success path is post-Apply proof;
+    // a failed apply never records one (see `FAILED_APPLY_OBSERVATION`).
     if let Some(expected) = record.post_apply_fingerprint.as_ref() {
-        if current != *expected {
-            return Err(TransactionError::OwnershipChanged);
-        }
-        backend.rollback(checkpoint)?;
+        backend.rollback_if_fingerprint(expected, record, checkpoint)?;
     } else {
         backend.rollback_interrupted(&record.plan, checkpoint)?;
     }

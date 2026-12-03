@@ -29,6 +29,9 @@ pub enum FirewallObservationError {
 pub struct LegacyFirewallObservation {
     pub rules: Vec<ObservedFirewallRule>,
     pub limitations: Vec<String>,
+    /// Readable legacy rules whose target can take a packet away from the
+    /// forward hook (`TPROXY`, `NFQUEUE`, `QUEUE`), as `table chain TARGET`.
+    pub diverting_targets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1069,20 +1072,579 @@ fn iptables_destination_matches(value: &str, mapping: &DockerNatMapping) -> bool
     }
 }
 
+/// An address and port from `--to-destination`. IPv6 must be bracketed to
+/// carry a port (`[addr]:port`); an unbracketed IPv6 value is an address
+/// only, so `fd00::1:8080` is never read as address `fd00::1`, port 8080.
+/// Ranges and address-only values return `None`.
 fn parse_nat_target(value: &str) -> Option<(IpAddr, u16)> {
     if let Some(bracketed) = value.strip_prefix('[') {
         let (address, port) = bracketed.split_once("]:")?;
-        return Some((address.parse().ok()?, port.parse().ok()?));
+        let address = address.parse::<std::net::Ipv6Addr>().ok()?;
+        return Some((IpAddr::V6(address), port.parse().ok()?));
     }
     let (address, port) = value.rsplit_once(':')?;
-    Some((address.parse().ok()?, port.parse().ok()?))
+    if address.contains(':') {
+        return None;
+    }
+    let address = address.parse::<std::net::Ipv4Addr>().ok()?;
+    Some((IpAddr::V4(address), port.parse().ok()?))
+}
+
+/// Destination translations (nft `dnat`/`redirect`, iptables `DNAT`,
+/// `REDIRECT`, `NETMAP`) in the readable ruleset that may apply to the
+/// mapping's protocol and host port, other than a translation to the
+/// mapping's own container target and port (Docker's mapping for this
+/// publication, which the NAT verifier proves separately).
+///
+/// A FORWARD drop matches every connection translated to that original
+/// port, whichever manager translated it, so each of these would be blocked
+/// too. Only protocol and port predicates before the translation can rule a
+/// rule out; a translation whose protocol or port cannot be read is
+/// returned (unknown is not safe). Each entry names where it was found.
+/// Reads use the same fixed argv as the verifier; an unreadable source is
+/// an error.
+pub fn conflicting_port_translations(
+    family: AddressFamily,
+    mapping: &DockerNatMapping,
+) -> Result<Vec<String>, FirewallObservationError> {
+    conflicting_port_translations_with(family, mapping, &ProcessRunner)
+}
+
+fn conflicting_port_translations_with(
+    family: AddressFamily,
+    mapping: &DockerNatMapping,
+    runner: &impl ReadOnlyRunner,
+) -> Result<Vec<String>, FirewallObservationError> {
+    let nft = runner.run("nft", &["-j", "list", "ruleset"])?;
+    let document: serde_json::Value =
+        serde_json::from_slice(&nft).map_err(|_| FirewallObservationError::Failed {
+            program: "nft",
+            code: None,
+        })?;
+    let (save_program, legacy_program) = match family {
+        AddressFamily::Ipv4 => ("iptables-save", "iptables-legacy-save"),
+        AddressFamily::Ipv6 => ("ip6tables-save", "ip6tables-legacy-save"),
+    };
+    let saved = runner.run(save_program, &["-t", "nat"])?;
+    let saved = std::str::from_utf8(&saved).map_err(|_| FirewallObservationError::Failed {
+        program: save_program,
+        code: None,
+    })?;
+    let mut conflicts = nft_translation_conflicts(&document, family, mapping, saved, save_program);
+    conflicts.extend(iptables_translation_conflicts(saved, save_program, mapping));
+    if runner
+        .legacy_table_names(family)?
+        .is_some_and(|tables| tables.iter().any(|table| table == "nat"))
+    {
+        let legacy = runner.run(legacy_program, &["-c"])?;
+        let legacy =
+            std::str::from_utf8(&legacy).map_err(|_| FirewallObservationError::Failed {
+                program: legacy_program,
+                code: None,
+            })?;
+        conflicts.extend(iptables_translation_conflicts(
+            legacy,
+            legacy_program,
+            mapping,
+        ));
+    }
+    Ok(conflicts)
+}
+
+fn transport_name(protocol: TransportProtocol) -> &'static str {
+    match protocol {
+        TransportProtocol::Tcp => "tcp",
+        TransportProtocol::Udp => "udp",
+    }
+}
+
+/// The transport protocol a protocol match names, when it is one that
+/// identifies the transport itself. Extension headers (hop-by-hop, routing,
+/// fragment, ESP/AH, destination options, mobility), unknown names, and
+/// named sets return `None`: they never prove the transport differs.
+fn known_transport(value: &str) -> Option<&'static str> {
+    Some(match value.to_ascii_lowercase().as_str() {
+        "tcp" | "6" => "tcp",
+        "udp" | "17" => "udp",
+        "icmp" | "1" => "icmp",
+        "icmpv6" | "ipv6-icmp" | "58" => "icmpv6",
+        "sctp" | "132" => "sctp",
+        "udplite" | "136" => "udplite",
+        "dccp" | "33" => "dccp",
+        "gre" | "47" => "gre",
+        _ => return None,
+    })
+}
+
+/// Translations visible in nft JSON. A native `dnat`/`redirect` is judged
+/// from its own predicates. An xtables target (`DNAT`, `REDIRECT`,
+/// `NETMAP`) shows only its opaque name there; in this family's iptables-nft
+/// `nat` table it is judged from `saved` (the matching `iptables-save -t
+/// nat` dump) only when it correlates with a rule in that dump (same chain
+/// and position, same target, consistent protocol and port). Any other xt
+/// translation conflicts.
+fn nft_translation_conflicts(
+    document: &serde_json::Value,
+    family: AddressFamily,
+    mapping: &DockerNatMapping,
+    saved: &str,
+    save_program: &str,
+) -> Vec<String> {
+    let Some(entries) = document
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return vec!["nft ruleset listing has no object list".into()];
+    };
+    let frontend_family = match family {
+        AddressFamily::Ipv4 => "ip",
+        AddressFamily::Ipv6 => "ip6",
+    };
+    let saved_rules = saved_nat_translations(saved);
+    let mut xt_position = BTreeMap::<String, usize>::new();
+    let mut conflicts = Vec::new();
+    for rule in entries.iter().filter_map(|entry| entry.get("rule")) {
+        let field = |name| {
+            rule.get(name)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+        };
+        let (rule_family, table, chain) = (field("family"), field("table"), field("chain"));
+        if rule_family == "inet" && table == "manyfw" {
+            continue;
+        }
+        match (rule_family, family) {
+            ("ip", AddressFamily::Ipv6) | ("ip6", AddressFamily::Ipv4) => continue,
+            _ => {}
+        }
+        let Some(expressions) = rule.get("expr").and_then(serde_json::Value::as_array) else {
+            // Without readable statements a translation cannot be ruled out.
+            if nft_translation_kind(rule).is_some() {
+                conflicts.push(format!(
+                    "nft {rule_family} {table} {chain}: unreadable translation"
+                ));
+            }
+            continue;
+        };
+        let kinds = expressions
+            .iter()
+            .filter_map(nft_translation_kind)
+            .collect::<Vec<_>>();
+        let Some(&kind) = kinds.first() else {
+            continue;
+        };
+        if let Some(target) = kind.strip_suffix(" target") {
+            let correlated =
+                rule_family == frontend_family && table == "nat" && kinds.len() == 1 && {
+                    let position = xt_position.entry(chain.to_owned()).or_default();
+                    let candidate = saved_rules
+                        .iter()
+                        .filter(|saved| saved.chain == chain)
+                        .nth(*position);
+                    *position += 1;
+                    candidate.is_some_and(|saved| {
+                        saved.target == target && xt_predicates_consistent(expressions, saved)
+                    })
+                };
+            if !correlated {
+                conflicts.push(format!(
+                    "nft {rule_family} {table} {chain}: {kind} with no corresponding rule in {save_program}"
+                ));
+            }
+            continue;
+        }
+        if !nft_translation_may_apply(expressions, mapping) {
+            continue;
+        }
+        conflicts.push(format!("nft {rule_family} {table} {chain}: {kind}"));
+    }
+    conflicts
+}
+
+/// The xt rule's readable `tcp`/`udp dport` literal, if any, agrees with the
+/// dump rule it is correlated with.
+fn xt_predicates_consistent(expressions: &[serde_json::Value], saved: &SavedTranslation) -> bool {
+    expressions.iter().all(|expression| {
+        let Some(matcher) = expression.get("match") else {
+            return true;
+        };
+        let protocol = matcher
+            .pointer("/left/payload/protocol")
+            .and_then(serde_json::Value::as_str);
+        let field = matcher
+            .pointer("/left/payload/field")
+            .and_then(serde_json::Value::as_str);
+        match (protocol, field) {
+            (Some(transport @ ("tcp" | "udp")), Some("dport")) => {
+                saved.protocol.as_deref() == Some(transport)
+                    && matcher
+                        .get("right")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_none_or(|port| {
+                            saved.dport.as_deref() == Some(port.to_string().as_str())
+                        })
+            }
+            _ => true,
+        }
+    })
+}
+
+/// The translation statement in `value`, searched at any depth.
+fn nft_translation_kind(value: &serde_json::Value) -> Option<&'static str> {
+    match value {
+        serde_json::Value::Object(map) => map.iter().find_map(|(key, nested)| match key.as_str() {
+            "dnat" => Some("dnat"),
+            "redirect" => Some("redirect"),
+            "xt" => match nested.get("name").and_then(serde_json::Value::as_str) {
+                Some("DNAT") => Some("DNAT target"),
+                Some("REDIRECT") => Some("REDIRECT target"),
+                Some("NETMAP") => Some("NETMAP target"),
+                _ => None,
+            },
+            _ => nft_translation_kind(nested),
+        }),
+        serde_json::Value::Array(items) => items.iter().find_map(nft_translation_kind),
+        _ => None,
+    }
+}
+
+/// False only when the rule provably cannot translate the mapping's
+/// connections, or is a single translation to the mapping's own target
+/// (accepted on the same fields the NAT verifier reads: `addr` and `port`).
+fn nft_translation_may_apply(
+    expressions: &[serde_json::Value],
+    mapping: &DockerNatMapping,
+) -> bool {
+    let expected = transport_name(mapping.protocol);
+    let mut translations = 0;
+    let mut own_target = false;
+    let mut excluded = false;
+    let mut before_translation = true;
+    for expression in expressions {
+        let Some(object) = expression.as_object().filter(|object| object.len() == 1) else {
+            return true;
+        };
+        if nft_translation_kind(expression).is_some() {
+            translations += 1;
+            before_translation = false;
+            own_target = expression.get("dnat").is_some_and(|dnat| {
+                dnat.get("addr")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|address| address.parse::<IpAddr>().ok())
+                    .is_some_and(|address| mapping.targets.contains(&address))
+                    && dnat.get("port").and_then(serde_json::Value::as_u64)
+                        == Some(u64::from(mapping.container_port))
+            });
+            continue;
+        }
+        let Some(matcher) = object.get("match").filter(|_| before_translation) else {
+            continue;
+        };
+        if !matches!(
+            matcher.get("op").and_then(serde_json::Value::as_str),
+            Some("==" | "in")
+        ) {
+            continue;
+        }
+        let right = matcher.get("right");
+        let protocol = matcher
+            .pointer("/left/payload/protocol")
+            .and_then(serde_json::Value::as_str);
+        let field = matcher
+            .pointer("/left/payload/field")
+            .and_then(serde_json::Value::as_str);
+        let meta = matcher
+            .pointer("/left/meta/key")
+            .and_then(serde_json::Value::as_str);
+        match (protocol, field, meta) {
+            // A transport header match implies that transport: nft adds the
+            // `meta l4proto`/`ip protocol` dependency for it.
+            (Some(transport @ ("tcp" | "udp")), Some("dport"), _) => {
+                excluded |= transport != expected
+                    || right.is_some_and(|ports| nft_ports_exclude(ports, mapping.host_port));
+            }
+            (Some("th"), Some("dport"), _) => {
+                excluded |= right.is_some_and(|ports| nft_ports_exclude(ports, mapping.host_port));
+            }
+            (Some(transport @ ("tcp" | "udp")), Some(_), _) => excluded |= transport != expected,
+            // `ip protocol` and `meta l4proto` name the transport. `ip6
+            // nexthdr` names only the first header after IPv6, which may be
+            // an extension header in front of the transport: it never
+            // excludes.
+            (Some("ip"), Some("protocol"), _) | (_, _, Some("l4proto")) => {
+                excluded |= right.is_some_and(|value| nft_protocols_exclude(value, expected));
+            }
+            _ => {}
+        }
+    }
+    let only_own_translation = translations == 1 && own_target;
+    !(excluded || only_own_translation)
+}
+
+/// True only when every listed port is known and none is `port`.
+fn nft_ports_exclude(value: &serde_json::Value, port: u16) -> bool {
+    let port = u64::from(port);
+    let single = |value: &serde_json::Value| -> Option<bool> {
+        if let Some(number) = value.as_u64() {
+            return Some(number != port);
+        }
+        let range = value.get("range")?.as_array()?;
+        let (start, end) = (range.first()?.as_u64()?, range.get(1)?.as_u64()?);
+        Some(!(start..=end).contains(&port))
+    };
+    match value.get("set").and_then(serde_json::Value::as_array) {
+        Some(members) => {
+            !members.is_empty() && members.iter().all(|member| single(member).unwrap_or(false))
+        }
+        None => single(value).unwrap_or(false),
+    }
+}
+
+/// True only when every listed protocol is a known transport and none is
+/// `expected`.
+fn nft_protocols_exclude(value: &serde_json::Value, expected: &str) -> bool {
+    let single = |value: &serde_json::Value| -> Option<bool> {
+        let name = match value {
+            serde_json::Value::String(name) => name.clone(),
+            serde_json::Value::Number(number) => number.as_u64()?.to_string(),
+            _ => return None,
+        };
+        known_transport(&name).map(|transport| transport != expected)
+    };
+    match value.get("set").and_then(serde_json::Value::as_array) {
+        Some(members) => {
+            !members.is_empty() && members.iter().all(|member| single(member).unwrap_or(false))
+        }
+        None => single(value).unwrap_or(false),
+    }
+}
+
+/// One option of an `iptables-save` rule with its arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct XtOption {
+    name: String,
+    negated: bool,
+    args: Vec<String>,
+}
+
+/// Parses a rule line into options, each consuming its own arguments, so a
+/// value is never read as an option. Quoted tokens are always data (an
+/// argument), never an option or a negation. A leading `[packets:bytes]`
+/// counter is skipped. `!` negates the option that follows it, which is how
+/// iptables-save prints every negation. Returns `None` for a line that does
+/// not parse: an unterminated quote, a value with no option before it, or a
+/// `!` not followed by an option.
+fn parse_xt_options(line: &str) -> Option<Vec<XtOption>> {
+    let mut tokens = tokenize_iptables_save_line(line)?.into_iter().peekable();
+    if tokens
+        .peek()
+        .is_some_and(|(token, quoted)| !quoted && token.starts_with('[') && token.ends_with(']'))
+    {
+        tokens.next();
+    }
+    let is_option =
+        |token: &str, quoted: bool| !quoted && token.len() > 1 && token.starts_with('-');
+    let mut options: Vec<XtOption> = Vec::new();
+    let mut pending_negation = false;
+    for (token, quoted) in tokens {
+        if !quoted && token == "!" {
+            if pending_negation {
+                return None;
+            }
+            pending_negation = true;
+            continue;
+        }
+        if is_option(&token, quoted) {
+            options.push(XtOption {
+                name: token,
+                negated: std::mem::take(&mut pending_negation),
+                args: Vec::new(),
+            });
+            continue;
+        }
+        if pending_negation {
+            return None;
+        }
+        options.last_mut()?.args.push(token);
+    }
+    (!pending_negation).then_some(options)
+}
+
+/// A destination-translation rule of a `nat` table dump.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedTranslation {
+    chain: String,
+    target: String,
+    /// Known transport of an unnegated `-p`, if any.
+    protocol: Option<String>,
+    /// Unnegated destination port (list), if any.
+    dport: Option<String>,
+    options: Vec<XtOption>,
+}
+
+fn single_arg(option: &XtOption) -> Option<&str> {
+    match option.args.as_slice() {
+        [value] => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+/// Parses one dump line; `Err(())` when it does not parse.
+fn saved_translation(line: &str) -> Result<Option<SavedTranslation>, ()> {
+    let options = parse_xt_options(line).ok_or(())?;
+    let named = |names: &[&str]| {
+        options
+            .iter()
+            .find(|option| names.contains(&option.name.as_str()))
+    };
+    let Some(target) = named(&["-j", "--jump"]).and_then(single_arg) else {
+        return Ok(None);
+    };
+    if !matches!(target, "DNAT" | "REDIRECT" | "NETMAP") {
+        return Ok(None);
+    }
+    let protocol = named(&["-p", "--protocol"])
+        .filter(|option| !option.negated)
+        .and_then(single_arg)
+        .map(str::to_owned);
+    let dport = named(&[
+        "--dport",
+        "--destination-port",
+        "--dports",
+        "--destination-ports",
+    ])
+    .filter(|option| !option.negated)
+    .and_then(single_arg)
+    .map(str::to_owned);
+    Ok(Some(SavedTranslation {
+        chain: named(&["-A", "--append"])
+            .and_then(single_arg)
+            .unwrap_or("unknown")
+            .to_owned(),
+        target: target.to_owned(),
+        protocol: protocol
+            .as_deref()
+            .map(|value| known_transport(value).unwrap_or(value).to_owned()),
+        dport,
+        options,
+    }))
+}
+
+/// The parseable translation rules of the `nat` table, in order.
+fn saved_nat_translations(contents: &str) -> Vec<SavedTranslation> {
+    let mut table = "nat";
+    let mut rules = Vec::new();
+    for line in contents.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix('*') {
+            table = name;
+            continue;
+        }
+        if table != "nat" || line.is_empty() || line.starts_with(['#', ':']) || line == "COMMIT" {
+            continue;
+        }
+        if let Ok(Some(rule)) = saved_translation(line) {
+            rules.push(rule);
+        }
+    }
+    rules
+}
+
+/// `DNAT`, `REDIRECT`, and `NETMAP` rules of the `nat` table in an
+/// `iptables-save` dump (with or without `[packets:bytes]` counters).
+fn iptables_translation_conflicts(
+    contents: &str,
+    program: &str,
+    mapping: &DockerNatMapping,
+) -> Vec<String> {
+    let mut conflicts = Vec::new();
+    // `iptables-save -t nat` prints only the nat table; a full dump names
+    // each table before its rules.
+    let mut table = "nat";
+    for line in contents.lines().map(str::trim) {
+        if line.starts_with('#') {
+            if line.contains("incompatible") {
+                conflicts.push(format!("{program}: a table it cannot represent ({line})"));
+            }
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('*') {
+            table = name;
+            continue;
+        }
+        if table != "nat" || line.is_empty() || line.starts_with(':') || line == "COMMIT" {
+            continue;
+        }
+        match saved_translation(line) {
+            Err(()) => {
+                if ["DNAT", "REDIRECT", "NETMAP"]
+                    .iter()
+                    .any(|target| line.contains(target))
+                {
+                    conflicts.push(format!("{program} nat: unreadable rule {line}"));
+                }
+            }
+            Ok(Some(rule)) if iptables_translation_may_apply(&rule, mapping) => {
+                conflicts.push(format!(
+                    "{program} nat {}: {} target",
+                    rule.chain, rule.target
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
+    conflicts
+}
+
+fn iptables_translation_may_apply(rule: &SavedTranslation, mapping: &DockerNatMapping) -> bool {
+    let expected = transport_name(mapping.protocol);
+    // Only a known transport protocol excludes; `all`, an extension header,
+    // or an unknown name does not.
+    let protocol_excludes = rule
+        .protocol
+        .as_deref()
+        .and_then(known_transport)
+        .is_some_and(|transport| transport != expected);
+    let port_excludes = rule
+        .dport
+        .as_deref()
+        .is_some_and(|ports| iptables_ports_exclude(ports, mapping.host_port));
+    // Exactly one `--to-destination`, an address and port of the mapping's
+    // own target (the fields the NAT verifier reads).
+    let destinations = rule
+        .options
+        .iter()
+        .filter(|option| option.name == "--to-destination")
+        .collect::<Vec<_>>();
+    let own_target = rule.target == "DNAT"
+        && matches!(destinations.as_slice(), [destination]
+        if !destination.negated
+            && single_arg(destination).and_then(parse_nat_target).is_some_and(|(address, port)| {
+                mapping.targets.contains(&address) && port == mapping.container_port
+            }));
+    !(protocol_excludes || port_excludes || own_target)
+}
+
+/// True only when every listed port or `a:b` range is known and none
+/// contains `port` (comma lists are multiport syntax).
+fn iptables_ports_exclude(value: &str, port: u16) -> bool {
+    value.split(',').all(|item| {
+        let (start, end) = item.split_once(':').unwrap_or((item, item));
+        match (start.parse::<u16>(), end.parse::<u16>()) {
+            (Ok(start), Ok(end)) => !(start..=end).contains(&port),
+            _ => false,
+        }
+    })
 }
 
 /// Observe active xtables-legacy state using kernel table names and fixed
 /// read-only save commands. Unknown active state is returned as a limitation.
 pub fn observe_legacy_firewall() -> LegacyFirewallObservation {
-    let (rules, limitations) = collect_iptables_legacy(&ProcessRunner);
-    LegacyFirewallObservation { rules, limitations }
+    let (rules, limitations, diverting_targets) = collect_iptables_legacy(&ProcessRunner);
+    LegacyFirewallObservation {
+        rules,
+        limitations,
+        diverting_targets,
+    }
 }
 
 trait ReadOnlyRunner {
@@ -1213,7 +1775,7 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
         .run("ip6tables", &["--version"])
         .ok()
         .and_then(|value| parse_version(&value));
-    let (legacy_rules, mut limitations) = collect_iptables_legacy(runner);
+    let (legacy_rules, mut limitations, _) = collect_iptables_legacy(runner);
     let mut iptables_material = Vec::new();
     if let Ok(bytes) = &ip4 {
         iptables_material.extend_from_slice(b"ipv4\0");
@@ -1359,9 +1921,10 @@ fn ruleset_generation(bytes: &[u8]) -> u64 {
 
 fn collect_iptables_legacy(
     runner: &dyn ReadOnlyRunner,
-) -> (Vec<ObservedFirewallRule>, Vec<String>) {
+) -> (Vec<ObservedFirewallRule>, Vec<String>, Vec<String>) {
     let mut rules = Vec::new();
     let mut limitations = Vec::new();
+    let mut diverting = Vec::new();
     for (family, program) in [
         (AddressFamily::Ipv4, "iptables-legacy-save"),
         (AddressFamily::Ipv6, "ip6tables-legacy-save"),
@@ -1381,7 +1944,10 @@ fn collect_iptables_legacy(
         };
         match runner.run(program, &["-c"]) {
             Ok(bytes) => match parse_iptables_legacy(&bytes, family, &table_names) {
-                Some(mut observed) => rules.append(&mut observed),
+                Some(mut observed) => {
+                    rules.append(&mut observed);
+                    diverting.extend(legacy_diverting_targets(&bytes));
+                }
                 None => limitations.push(format!(
                     "{program} state is active but unreadable or unparseable"
                 )),
@@ -1393,7 +1959,43 @@ fn collect_iptables_legacy(
             )),
         }
     }
-    (rules, limitations)
+    (rules, limitations, diverting)
+}
+
+/// `table chain TARGET` for every rule in an `iptables-save` dump whose
+/// target can take a packet away from the forward hook.
+fn legacy_diverting_targets(bytes: &[u8]) -> Vec<String> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let mut table = "unknown";
+    let mut found = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix('*') {
+            table = name;
+            continue;
+        }
+        let Some(tokens) = tokenize_iptables_save_line(line) else {
+            continue;
+        };
+        let tokens: Vec<&str> = tokens.iter().map(|(token, _)| token.as_str()).collect();
+        let Some(chain) = tokens
+            .iter()
+            .position(|token| matches!(*token, "-A" | "--append"))
+            .and_then(|index| tokens.get(index + 1))
+        else {
+            continue;
+        };
+        for pair in tokens.windows(2) {
+            if matches!(pair[0], "-j" | "--jump") {
+                let target = pair[1].to_ascii_uppercase();
+                if matches!(target.as_str(), "TPROXY" | "NFQUEUE" | "QUEUE") {
+                    found.push(format!("iptables-legacy/{table} {chain} {target}"));
+                }
+            }
+        }
+    }
+    found
 }
 
 fn family_label(family: AddressFamily) -> &'static str {

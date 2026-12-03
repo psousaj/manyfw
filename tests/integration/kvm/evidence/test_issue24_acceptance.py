@@ -829,6 +829,12 @@ class RecoverySuiteContractTests(unittest.TestCase):
     def test_every_seam3_scenario_is_marked_by_the_suite(self):
         self.assertEqual(acceptance.SEAM3_RECOVERY - self.marked_scenarios(), set())
 
+    def test_submitter_death_scenario_is_required_and_marked(self):
+        name = 'cli_kill_before_commit_kills_submitter'
+        self.assertIn(name, acceptance.RECOVERY)
+        self.assertIn(name, self.suite_critical())
+        self.assertIn(name, self.marked_scenarios())
+
 
 class SshProbeTimeoutTests(unittest.TestCase):
     probe_helper = (pathlib.Path(__file__).parent.parent / 'lib' / 'ssh-probe.sh')

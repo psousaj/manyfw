@@ -1,5 +1,5 @@
 use super::{
-    NftBackend, STORE, TxResult, backend_error, check_forward_docker_targets_with,
+    ForwardDrift, NftBackend, STORE, TxResult, backend_error, check_forward_docker_targets_with,
     discover_live_docker, plan_has_forward_rules, recovery_directory_metadata, verify_forward_nat,
 };
 use manyfw_core::transaction::{
@@ -43,7 +43,14 @@ pub(crate) fn forward_check() -> Report {
     check_confirmed_plan(
         NftBackend::require_guest().and_then(|()| latest_confirmed_record(Path::new(STORE), 0)),
         |plan| NftBackend.verify_owned_rules(plan),
-        |plan| check_forward_docker_targets_with(plan, &discover_live_docker(), verify_forward_nat),
+        |plan| {
+            check_forward_docker_targets_with(
+                plan,
+                &discover_live_docker(),
+                verify_forward_nat,
+                ForwardDrift::Publication,
+            )
+        },
     )
 }
 

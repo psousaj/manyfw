@@ -91,9 +91,13 @@ issue51_stop_container() {
     vm_ssh sudo docker rm --force issue51-forward >/dev/null
     vm_ssh sudo docker network rm "$network" >/dev/null
 }
+# Optional fourth argument: the planned source CIDR (default: the family's
+# planned test source).
 issue51_plan_from_live_docker() {
-    local mode=$1 evidence_name=$2 family=${3:-ipv4} source
-    if [[ "$family" == ipv6 ]]; then
+    local mode=$1 evidence_name=$2 family=${3:-ipv4} source=${4:-}
+    if [[ -n "$source" ]]; then
+        :
+    elif [[ "$family" == ipv6 ]]; then
         source=2001:db8:51::2/128
     else
         source=198.18.51.2/32
@@ -274,8 +278,21 @@ issue51_restore_native_docker_forward_baseline() {
     [[ "$status" == 0 ]] || return 1
     docker_native_forward_policy_saved=no
 }
+# FORWARD drops match the publication, so a drop confirmed by an earlier
+# scenario would still cover this scenario's published port. Start every
+# FORWARD scenario without a ManyFW forward chain, keeping the rest of the
+# ManyFW table: the planner-input generator requires an observed owned table.
+# This is harness-only cleanup of the disposable guest's ManyFW forward chain,
+# outside any transaction. It calls the real binary (/usr/sbin/nft, the shim's
+# own `real_nft`) for the check and the flush/delete: it deliberately bypasses
+# the fault-injecting shim at /usr/local/sbin/nft, which refuses every flush
+# by design and must stay that way for ManyFW's own batches.
+issue51_clear_owned_forward_drops() {
+    vm_ssh sudo bash -c 'real_nft=/usr/sbin/nft; if "$real_nft" list chain inet manyfw forward >/dev/null 2>&1; then "$real_nft" flush chain inet manyfw forward && "$real_nft" delete chain inet manyfw forward; fi'
+}
 issue51_run_docker_packet_scenario() {
     local mode=$1 name=$2 network=$3 family=${4:-ipv4}
+    issue51_clear_owned_forward_drops
     set -E
     issue51_diagnostic_name=$name
     issue51_capture_log="/run/manyfw-issue24/$name-packet-capture.log"
@@ -300,6 +317,7 @@ issue51_run_ip_change_scenario() {
     local mode=$1 name=$2 network_a=issue24-ip-a network_b=issue24-ip-b
     local docker_ip_a docker_ip_b stale_apply_output stale_apply_status
     current_stage=$name
+    issue51_clear_owned_forward_drops
     set -E
     issue51_diagnostic_name=$name
     vm_ssh sudo docker network create "$network_a" >"$evidence/$name-network-a.txt"
@@ -349,6 +367,13 @@ while True:
     vm_ssh sudo docker inspect --format '{{.State.Running}}' issue51-forward \
         | grep -Fx true >"$evidence/$name-container-running-after-ip-change.txt" \
         || die "Docker container stopped during IP change: $name"
+    # The confirmed drop matches the publication, not the old address, so it
+    # still covers the container after the IP change, for the planned source
+    # only.
+    seam3_probe "$name-after-ip-change-dropped" dropped 198.18.51.2 \
+        || die "confirmed FORWARD drop stopped covering the readdressed container: $name"
+    seam3_probe "$name-after-ip-change-outside-reachable" reachable 198.18.51.3 \
+        || die "confirmed FORWARD drop broadened after the IP change: $name"
     vm_ssh sudo nft --json list ruleset >"$evidence/$name-stale-before.json"
     issue51_snapshot_iptables "$name-stale-plan" before
     # Bind against the current owned table so the refusal under test is the
@@ -378,6 +403,9 @@ while True:
         "$evidence/$name-stale-after.json" \
         || die "stale Docker plan refusal mutated nftables state: $name"
     issue51_plan_from_live_docker "$mode" "$name-after"
+    # The refreshed Apply below starts from a live flow, which the still
+    # effective drop would refuse to open.
+    issue51_clear_owned_forward_drops
     issue51_snapshot_iptables "$name-refresh" before
     vm_ssh sudo nft --json list ruleset \
         >"$evidence/$name-ruleset-before-refresh.json"
@@ -405,8 +433,9 @@ PY
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 text = json.dumps(data)
-if sys.argv[2] in text or sys.argv[3] not in text:
-    raise SystemExit("ManyFW owned FORWARD state does not contain only the refreshed IP")
+# Drops match the publication, so no container address is rendered.
+if sys.argv[2] in text or sys.argv[3] in text or "18080" not in text:
+    raise SystemExit("ManyFW owned FORWARD state is not bound to the publication only")
 PY
     vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-after-apply.json"
     assert_foreign_rules_preserved "$evidence/$name-ruleset-before-refresh.json" \

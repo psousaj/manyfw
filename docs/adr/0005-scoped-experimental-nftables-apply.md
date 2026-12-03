@@ -40,10 +40,41 @@ production nor development/WSL host mutation.
   evidence was gathered the candidate was compiled in only with an
   `experimental-forward` Cargo feature; that gate was removed for the final
   candidate, whose default build applies FORWARD drops. Owner decision
-  (2026-12-02): applied drops are bound to the container targets observed at
-  Apply; a container change requires re-plan, bind, and Apply, Apply says so
-  in its output, and the read-only `manyfw forward-check` reports drift.
-  Automatic reconciliation remains a later roadmap item.
+  (2026-12-02): applied drops were bound to the container targets observed at
+  Apply. Superseded by owner decision (2026-12-03, #56): a drop matches the
+  original destination of a connection Docker translated (`ct status dnat`,
+  the `ct original` host address when the publication names one, host port,
+  and protocol), not the container address, so it survives container
+  recreation and readdressing. Apply still requires the planned container
+  targets to match live Docker; the read-only `manyfw forward-check` reports
+  a publication that moved, disappeared, or now serves another identity.
+  `ct status dnat` does not identify the translating manager, so such a drop
+  also matches any other destination translation to the same port. Owner
+  decision (2026-12-03, #56, audit of #58): refuse concurrent DNAT. For any
+  FORWARD drop, with or without a host address, Apply and its dry run refuse
+  while the readable ruleset (foreign nftables tables, the iptables-nft
+  `nat` table, an active iptables-legacy `nat` table) holds a `dnat`,
+  `redirect`, `DNAT`, `REDIRECT`, or `NETMAP` translation for the same
+  protocol and port other than Docker's own mapping for that publication; a
+  translation whose protocol or port cannot be read refuses. Residual risk:
+  a translation added after Apply is matched by the drop and is caught only
+  by `manyfw forward-check`, which reports it as drift. Bundles with FORWARD
+  operations record these semantics in their binding
+  (`forward_match = "publication-v1"`); a FORWARD bundle bound without it,
+  under the earlier container-address semantics, is refused and must be
+  re-planned and bound.
+  Owner decision (2026-12-03, #56): rollback is decided from the ManyFW table
+  alone. When it is exactly what the transaction applied it is restored to
+  the checkpoint whatever other managers changed during the window, and
+  their state is left as they made it; only a change to the ManyFW table
+  itself refuses, as does an unreadable table. Only a record whose owned
+  state this build cannot reconstruct (created by an earlier ManyFW) may use
+  the whole-ruleset fallback, only on the operator's manual rollback, and
+  only with a post-Apply fingerprint recorded on the success path. Owner
+  decision (2026-12-03, #58 re-audit): this scope was never published, so no
+  cross-version recovery is built; upgrades must be quiescent. Apply refuses
+  a recovery worker of another build, and automatic recovery does not touch
+  a pending record created under other recovery semantics.
 - **Exclusive creation and JSON.** First Apply creates the table exclusively;
   apply, checkpoint, and restore move to nftables JSON. Replacement and
   rollback delete the owned table only by its verified kernel handle.
@@ -773,11 +804,17 @@ executed by the implementer, not by the reviewers.
   transaction stays a critical `rollback_failure` with the unconfirmed
   ruleset in place until the foreign state is restored by hand or the guest
   is rebuilt. With FORWARD drops this is the most likely way to strand a
-  machine.
+  machine. (Addressed after this acceptance by owner decision 2026-12-03,
+  #56: rollback is decided from the ManyFW table alone, and only a change to
+  that table refuses.)
 - FORWARD drops match the container addresses seen at Apply. Recreating a
   container or changing its address leaves the published port unprotected
   until re-plan, bind, and Apply; `forward-check` reports it but cannot detect
-  a container recreated with an identical mapping.
+  a container recreated with an identical mapping. (Addressed after this
+  acceptance by the 2026-12-03 decision above: drops now match the
+  publication; see #56. That leaves its own residual risk: a destination
+  translation to the same port added after Apply is matched too, and only
+  `forward-check` reports it.)
 - Some traffic to a published port never reaches ManyFW's forward chain:
   userland-proxy publications (INPUT), a foreign `tproxy` in prerouting, a
   foreign `queue` in an earlier forward chain, and connections established
@@ -806,3 +843,92 @@ and [#56](https://github.com/psousaj/manyfw/issues/56) (Apply hardening). Host
 enforcement outside disposable guests is a separate decision
 ([#54](https://github.com/psousaj/manyfw/issues/54)) that needs its own ADR,
 evidence, and independent review.
+
+## Hardening follow-up decisions (#56, 2026-12-03)
+
+Every item the 2026-12-03 review left in
+[#56](https://github.com/psousaj/manyfw/issues/56) has a recorded decision.
+All stay inside the experimental disposable-KVM scope.
+
+| Item | Decision |
+| --- | --- |
+| Commit after the confirmation deadline | Implemented (#57): the deadline is checked after preparing the nft batch, immediately before releasing it to `nft`; it bounds when submission starts, not when the kernel commits. |
+| Diversion past FORWARD drops | Implemented (#57, #58): FORWARD drops are refused while a foreign nftables `tproxy`/`queue` statement, an iptables-nft `TPROXY`/`NFQUEUE` target, or a readable iptables-legacy `TPROXY`/`NFQUEUE`/`QUEUE` rule exists. |
+| Drop-only forward chain | Implemented (#57): the owned-table check and the checkpoint grammar reject anything but drops (and the established/related exception) in the owned forward chain. |
+| Executable on a user-served filesystem | Implemented (#57): the `manyfw` executable check refuses FUSE. |
+| Restorable checkpoints | Implemented (#58): Apply refuses to replace an owned table that rollback could not restore, and the live check verifies the forward exception expression. |
+| Escape from `rollback_failure` after foreign churn; failed save of the `failure` record | Implemented (#58), owner decision: rollback is decided from the ManyFW table alone; only a change to that table refuses. |
+| FORWARD drops that survive container churn | Implemented (#58), owner decision: drops match the publication, not the container address. |
+| Helper programs through `PATH` | Implemented for the recovery supervisor (#58): the packaged services restrict `PATH` to distribution directories, and the worker acknowledges a transaction only after its own `nft` runs. A trust rule for helpers the CLI resolves was tried in #57 and removed (it broke multicall binaries and could strand recovery); the CLI keeps requiring a trusted `PATH` from root, as a documented limit in [SECURITY.md](../SECURITY.md). |
+| Owned-state binding dates the bind, not the observation | Moved to [#54](https://github.com/psousaj/manyfw/issues/54), owner decision: the end-user command there observes, plans, and binds in one step, which removes the gap by construction. Until then the planner input is produced by the harness only, and the documented limit stands. |
+| Concurrent DNAT on a published port | Implemented (#58), owner decision after the #58 audit: FORWARD Apply refuses while another destination translation for the drop's protocol and port is readable; one added later is reported by `forward-check` as drift (the residual risk above). |
+
+### Remediation of the #58 security audit (2026-12-03)
+
+The #58 security audit found blocking issues in the recovery and FORWARD
+changes above. The remediations, all within the experimental scope:
+
+- An `nft` child that outlived its CLI could commit after recovery accepted
+  the checkpoint. Every batch now runs in a child that inherits the
+  transaction lock (a close-on-exec duplicate cleared only in that child)
+  and holds it until it exits; submission refuses without the lock, and
+  recovery stays pending (`Busy`) while the lock is held.
+- Owned-scope rollback verified one listing and deleted the handle of
+  another. The restore is now built from a listing that itself proves "as
+  applied", using that listing's handle.
+- The whole-ruleset fallback was unreachable for nftables: any unproven
+  table counted as changed. Unproven and unreadable tables now fall back to
+  the whole-ruleset guards; owned-table comparison uses the binding's
+  canonical form.
+- An already-bound FORWARD bundle could install the publication-wide drop
+  it was not reviewed as; bindings now version the FORWARD semantics.
+- `forward-check` compared IPv4 and IPv6 wildcards as equal and verified the
+  planned rather than the live publication; overlap is now per family and
+  verification uses the observed address and container port.
+- `apply --dry-run` could report `would_apply` for an owned table Apply
+  refuses to checkpoint; both now run the same restorable-table check.
+- The recovery worker skipped an expired request while its own nft was not
+  ready; expiry is now handled before the readiness-gated acknowledgement.
+
+A second, cross-family audit of those remediations was not clean. Its
+findings and remediations:
+
+- A failed or ambiguous submission recorded the live whole-ruleset
+  fingerprint as post-Apply proof, so the fallback could delete another
+  manager's marked table. That observation is now a diagnostic only; a
+  table in this build's format that is not what was applied refuses, and
+  the fallback is limited to unsupported historical records, on the
+  operator's path, with a success-path fingerprint.
+- The fallback compared one listing and deleted the handle of another. It
+  now compares and builds the restore from one listing.
+- The DNAT scanner treated `ip6 nexthdr` as the transport, scanned xtables
+  tokens as overlapping pairs (so quoted comments and values could read as
+  options), read an unbracketed IPv6 target as address and port, assumed
+  every nft-visible xtables target was in the iptables-save dump, and
+  rejected Docker targets with fields the verifier accepts. All fixed: only
+  transport-naming matches exclude, options consume their arguments and
+  quotes are data, IPv6 needs brackets for a port, an xt target counts
+  unless it correlates with the dump, and the own-target exemption reads
+  the verifier's fields.
+- Mixed versions: the worker's acknowledgement carries its recovery
+  semantics, version, and executable digest, which Apply requires to match;
+  records carry their semantics, and automatic recovery leaves a record
+  without them to the operator.
+- A hung submitter could outlive its CLI. The `nft` child is now killed
+  with the spawning thread (`PR_SET_PDEATHSIG`). That bounds only the
+  direct child; descendants it starts (an `nft` wrapper's children) are not
+  signalled but inherit the transaction lock, so recovery waits for them.
+  The worker reports an
+  expired transaction whose lock stays held over 60 s.
+- `forward-check` reported drift for an identity planned on two host
+  addresses; it now checks each drop against the planned publication set.
+- The KVM CLI-kill delay could hit rollback batches and was observed by
+  polling. It is now one-shot for the CLI's apply batch, which the shim
+  commits from a subshell the death signal does not reach and marks at its
+  boundary.
+
+These change the recovery path, so they need the post-remediation review and
+fresh candidate-bound KVM evidence the [security gate](../SECURITY.md#applyrollback-design-gate)
+requires before the changed behavior counts as accepted. The expected
+scenario outcomes are listed in the [test matrix](../TEST-MATRIX.md).
+

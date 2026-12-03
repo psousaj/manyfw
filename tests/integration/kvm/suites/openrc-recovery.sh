@@ -63,6 +63,47 @@ PY
 }
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+# PID of the running `manyfw recover --watch` worker; empty when none, and
+# fails when there is more than one.
+recovery_worker_pid() {
+    vm_ssh sudo sh -c 'pids=$(ps -o pid,args | awk '"'"'$2 == "/usr/bin/manyfw" && $3 == "recover" && $4 == "--watch" {print $1}'"'"'); [ "$(printf "%s\n" "$pids" | grep -c .)" -le 1 ] || exit 1; printf "%s\n" "$pids"'
+}
+
+# Evidence for a recovery worker that is not running stably.
+capture_recovery_worker_diagnostics() {
+    local name=$1
+    vm_ssh sudo sh -c 'for path in /run/openrc/options/manyfw-recovery /run/openrc/daemons/manyfw-recovery*; do [ -e "$path" ] || continue; echo "== $path"; ls -la "$path"; for file in "$path"/*; do [ -f "$file" ] && { echo "-- $file"; cat "$file"; echo; }; done; done' \
+        >"$evidence/$name-openrc-service-state.txt" 2>&1 || true
+    vm_ssh sudo rc-status -a >"$evidence/$name-rc-status.txt" 2>&1 || true
+    vm_ssh sudo ps -o pid,ppid,stat,args >"$evidence/$name-processes.txt" 2>&1 || true
+    vm_ssh sudo cat /var/log/manyfw-recovery.log >"$evidence/$name-recovery.log" 2>&1 || true
+    vm_ssh sudo tail -c 262144 /var/log/messages >"$evidence/$name-messages-tail.txt" 2>&1 || true
+}
+
+# A live worker whose PID stays the same over several scaled samples (a
+# crash-looping supervise-daemon child would change or vanish).
+assert_stable_recovery_worker() {
+    local name=$1 first="" pid sample
+    for _ in $(seq 1 "$(scaled 30)"); do
+        first=$(recovery_worker_pid || true)
+        [[ "$first" =~ ^[1-9][0-9]*$ ]] && break
+        sleep 1
+    done
+    if [[ ! "$first" =~ ^[1-9][0-9]*$ ]]; then
+        capture_recovery_worker_diagnostics "$name"
+        die "no running manyfw recover --watch worker: $name"
+    fi
+    for sample in 1 2 3; do
+        sleep "$(scaled 2)"
+        pid=$(recovery_worker_pid || true)
+        if [[ "$pid" != "$first" ]]; then
+            capture_recovery_worker_diagnostics "$name"
+            die "manyfw recover --watch is not stable ($first, then '$pid' at sample $sample): $name"
+        fi
+    done
+    printf 'recover_watch_pid=%s\nsamples=4\n' "$first" >"$evidence/$name-recovery-worker.txt"
+}
 require() { command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"; }
 for tool in qemu-img qemu-system-x86_64 cloud-localds genisoimage ssh scp ssh-keygen sha512sum; do
     require "$tool"
@@ -89,8 +130,14 @@ collect_host_evidence() {
 collect_guest_evidence() {
     vm_ssh sudo mkdir -p /var/tmp/manyfw-openrc-evidence
     vm_ssh sudo sh -c 'rc-status -a > /var/tmp/manyfw-openrc-evidence/rc-status.txt 2>&1; ps -o pid,ppid,comm,args > /var/tmp/manyfw-openrc-evidence/processes.txt; cat /proc/sys/kernel/random/boot_id > /var/tmp/manyfw-openrc-evidence/boot-id.txt; /usr/sbin/nft --json list ruleset > /var/tmp/manyfw-openrc-evidence/final-ruleset.json; cp /var/lib/manyfw/transactions/*.json /var/tmp/manyfw-openrc-evidence/ 2>/dev/null || true; cp /var/log/manyfw-recovery.log /var/tmp/manyfw-openrc-evidence/ 2>/dev/null || true; cp /var/log/manyfw-issue24/* /var/tmp/manyfw-openrc-evidence/ 2>/dev/null || true; cp /var/tmp/issue8-* /var/tmp/manyfw-openrc-evidence/ 2>/dev/null || true'
+    # The guest's own view of the log, not limited to what reached the disk
+    # before teardown: the last 256 KiB.
+    vm_ssh sudo sh -c 'tail -c 262144 /var/log/messages > /var/tmp/manyfw-openrc-evidence/messages-tail.txt 2>&1 || true'
     vm_ssh sudo tar -C /var/tmp -czf - manyfw-openrc-evidence \
         | tar -C "$evidence" -xzf -
+    # Flush the guest page cache so an offline read of the stopped guest's
+    # disk sees every log line written so far.
+    vm_ssh sudo sync || true
 }
 
 cleanup() {
@@ -124,7 +171,14 @@ cleanup() {
                     qemu-img convert -f qcow2 -O raw \
                         "$CURRENT_DIR/$MANYFW_VM_DISK_NAME" "$evidence/failed-guest-root.raw" \
                         2>"$evidence/failed-guest-image-convert.log" || status=1
+                    # `dump` copies the whole file; its inode size is recorded
+                    # so a short copy (data never flushed before a hard
+                    # reset) is visible as such. The guest-side
+                    # messages-tail.txt keeps the last 256 KiB when the guest
+                    # was reachable.
                     for log in cloud-init.log cloud-init-output.log messages; do
+                        debugfs -R "stat /var/log/$log" "$evidence/failed-guest-root.raw" \
+                            >"$evidence/debugfs-$log-stat.txt" 2>&1 || true
                         debugfs -R "dump /var/log/$log $evidence/$log" \
                             "$evidence/failed-guest-root.raw" \
                             >"$evidence/debugfs-$log.log" 2>&1 || true
@@ -280,6 +334,10 @@ vm_ssh sudo install -m 0755 /tmp/manyfw-nft-test-shim /usr/local/sbin/nft
 vm_ssh sudo install -m 0755 /tmp/issue24-redacted-apply.py /usr/local/sbin/issue24-redacted-apply
 vm_ssh sudo install -m 0755 /tmp/issue24-wait-transaction.py /usr/local/sbin/issue24-wait-transaction
 vm_ssh sudo install -m 0755 /tmp/manyfw-recovery /etc/init.d/manyfw-recovery
+# TEST-ONLY hook: the packaged service restricts the supervisor's PATH to
+# distribution directories; widen it to /usr/local/sbin so its nft batches go
+# through the harness shim that injects faults and records every batch.
+vm_ssh sudo sh -c 'printf "%s\n" "manyfw_recovery_path=\"/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin\"" >/etc/conf.d/manyfw-recovery'
 vm_ssh sudo sh -c 'mkdir -p /run/manyfw-issue24 /var/log/manyfw-issue24; : > /run/manyfw-issue24/batches.log; : > /run/manyfw-issue24/manyfw-batches.log'
 
 # Fail closed when the OpenRC supervisor is disabled or inactive.
@@ -400,6 +458,9 @@ vm_ssh sudo issue24-wait-transaction confirmation 20 >"$evidence/reboot-pending-
 reboot_id=$(cat "$evidence/reboot-pending-transaction-id.txt")
 before_boot=$(vm_ssh sudo cat /proc/sys/kernel/random/boot_id)
 printf '%s\n' "$before_boot" >"$evidence/boot-id-before-reboot.txt"
+# QMP reset models sudden power loss; flush guest writes (logs, installed
+# service state) first, as production-recovery.sh does.
+vm_ssh sudo sync
 python3 "$KVM_DIR/lib/qmp-reset.py" "$CURRENT_DIR/qmp.sock" \
     >"$evidence/qmp-reset-response.txt"
 rebooted=no
@@ -414,7 +475,11 @@ done
 [[ "$rebooted" == yes ]] || die 'Alpine guest did not reboot into a new kernel boot ID'
 printf '%s\n' "$current_boot" >"$evidence/boot-id-after-reboot.txt"
 vm_ssh sudo test -f /run/openrc/softlevel || die 'OpenRC did not start on reboot'
-vm_ssh sudo rc-service manyfw-recovery status >"$evidence/openrc-status-after-reboot.txt"
+vm_ssh sudo rc-service manyfw-recovery status >"$evidence/openrc-status-after-reboot.txt" 2>&1 || true
+# `rc-service status` can say started while supervise-daemon respawns a
+# crashing worker. Require one live `manyfw recover --watch` process with
+# the same PID across several samples.
+assert_stable_recovery_worker after-reboot
 vm_ssh sudo issue24-wait-transaction rolled_back 35 "$reboot_id" >/dev/null
 vm_ssh sudo nft list table inet manyfw >/dev/null 2>&1 \
     && die 'persisted ManyFW transaction was not restored after reboot'

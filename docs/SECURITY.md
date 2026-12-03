@@ -74,11 +74,16 @@ identity.
 
 ManyFW never elevates itself: privilege is always the operator's explicit act
 (`sudo manyfw …`). The helper programs it runs (`nft`, `systemctl` or
-`rc-service`, the `iptables*-save` readers, `ip`) are found through `PATH`,
-so root must run it with a trusted `PATH` such as sudo's default
-`secure_path`; the executable check below covers only the `manyfw` binary,
-and also refuses one on a FUSE filesystem, because a user process decides
-the ownership it reports. A command run without root reports that first, before any
+`rc-service`, the `iptables*-save` readers, `ip`) are found through `PATH`.
+The packaged recovery services set that `PATH` to distribution directories
+only (`/usr/sbin:/usr/bin:/sbin:/bin`), and the recovery worker acknowledges a
+transaction only after its own `nft` runs, so Apply never proceeds on a
+transaction the worker could not roll back. For the CLI, root must supply a
+trusted `PATH`, such as sudo's default `secure_path`; the executable check
+below covers only the `manyfw` binary, and also refuses one on a FUSE
+filesystem, because a user process decides the ownership it reports. The KVM
+harness widens the service `PATH` through an explicit, test-only drop-in so
+its `nft` shim records every batch. A command run without root reports that first, before any
 environment refusal, and says how to obtain it. Root must not run a ManyFW
 that an unprivileged user could replace, such as a `~/.local/bin` install run
 through sudo. Apply, `apply --dry-run`, and confirm therefore refuse unless the

@@ -130,13 +130,24 @@ fn forward_json_is_drop_only_post_dnat_and_preserves_established_flows() {
         drop["expr"].as_array().unwrap().last().unwrap(),
         &serde_json::json!({"drop":null})
     );
+    // The drop matches the publication of a translated connection, never
+    // the container behind it, so it survives container recreation.
+    let rendered = serde_json::to_string(&drop["expr"]).unwrap();
+    assert!(!rendered.contains("172.18.0.20"), "{rendered}");
+    // No post-DNAT destination address or port is matched.
+    for field in ["\"daddr\",\"protocol\"", "\"dport\""] {
+        assert!(
+            !rendered.contains(&format!("\"field\":{field}")),
+            "{rendered}"
+        );
+    }
     assert!(drop["expr"].as_array().unwrap().iter().any(|expression| {
-        expression["match"]["left"]["payload"]["field"] == "daddr"
-            && expression["match"]["right"] == "172.18.0.20"
+        expression["match"]["left"]["ct"] == serde_json::json!({"dir":"original","key":"proto-dst"})
+            && expression["match"]["right"] == 18080
     }));
     assert!(drop["expr"].as_array().unwrap().iter().any(|expression| {
-        expression["match"]["left"]["payload"]["field"] == "dport"
-            && expression["match"]["right"] == 8080
+        expression["match"]["left"]["meta"]["key"] == "l4proto"
+            && expression["match"]["right"] == "tcp"
     }));
     assert!(drop["expr"].as_array().unwrap().iter().any(|expression| {
         expression["match"]["left"]["ct"]["dir"] == "original"
@@ -216,6 +227,23 @@ fn forward_json_is_drop_only_post_dnat_and_preserves_established_flows() {
             "{verdict}"
         );
     }
+    // A forward exception whose expression is not established/related is
+    // refused by the live ownership check, not only at restore.
+    let exception = listed["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|object| {
+            object["rule"]["comment"] == "manyfw-forward-exception-v1-established-related"
+        })
+        .unwrap();
+    let mut widened = listed.clone();
+    widened["nftables"][exception]["rule"]["expr"] = serde_json::json!([{"accept":null}]);
+    assert_eq!(
+        verify_owned_table_json(&widened),
+        Err(TransactionError::OwnershipChanged)
+    );
+    assert!(restore_document(&widened.to_string()).is_err());
     // Nor an INPUT default-deny exception or a managed default placed there.
     for comment in [
         "manyfw-exception-v1-loopback",
@@ -299,10 +327,16 @@ fn forward_ipv6_udp_rule_renders_original_destination_and_transport_port() {
             && expression["match"]["right"] == "2001:db8::80"
     }));
     assert!(expressions.iter().any(|expression| {
-        expression["match"]["left"]["payload"]["protocol"] == "udp"
-            && expression["match"]["left"]["payload"]["field"] == "dport"
-            && expression["match"]["right"] == 8080
+        expression["match"]["left"]["meta"]["key"] == "l4proto"
+            && expression["match"]["right"] == "udp"
     }));
+    let rendered = serde_json::to_string(&expressions).unwrap();
+    for field in ["\"daddr\",\"protocol\"", "\"dport\""] {
+        assert!(
+            !rendered.contains(&format!("\"field\":{field}")),
+            "{rendered}"
+        );
+    }
 }
 
 #[test]
@@ -480,7 +514,7 @@ fn forward_preflight_accepts_unchanged_container_target_address() {
     validate_forward_docker_targets_with(
         &plan,
         &forward_target_observation("172.18.0.20", explicit_forward_host()),
-        |_| Ok(true),
+        |_| Ok(NatCheck::verified(true)),
     )
     .unwrap();
 }
@@ -491,7 +525,7 @@ fn forward_preflight_refuses_container_address_change_after_planning() {
     let error = validate_forward_docker_targets_with(
         &plan,
         &forward_target_observation("172.18.0.21", explicit_forward_host()),
-        |_| Ok(true),
+        |_| Ok(NatCheck::verified(true)),
     )
     .unwrap_err();
     assert!(backend_message(&error).contains("target addresses changed"));
@@ -509,7 +543,7 @@ fn docker_drift_at_apply_is_a_refusal_before_mutation_not_a_failed_apply() {
             validate_forward_docker_targets_with(
                 &plan,
                 &forward_target_observation("172.18.0.21", explicit_forward_host()),
-                |_| Ok(true),
+                |_| Ok(NatCheck::verified(true)),
             )
             .map_err(refused_before_mutation)
         },
@@ -597,7 +631,10 @@ fn expired_deadline_is_checked_last_and_abandons_the_prepared_batch() {
 #[test]
 fn prepared_nft_batch_rejects_a_malformed_document_before_starting_nft() {
     for document in ["not json", r#"{"nftables":7}"#] {
-        assert!(PreparedNftBatch::prepare(document).is_err(), "{document}");
+        assert!(
+            PreparedNftBatch::prepare(document, OWNERSHIP_DOMAIN).is_err(),
+            "{document}"
+        );
     }
 }
 
@@ -611,7 +648,7 @@ fn forward_revalidation_blocks_nft_mutation_when_container_address_changed() {
             validate_forward_docker_targets_with(
                 &plan,
                 &forward_target_observation("172.18.0.21", explicit_forward_host()),
-                |_| Ok(true),
+                |_| Ok(NatCheck::verified(true)),
             )
         },
         || {
@@ -643,13 +680,13 @@ fn forward_preflight_refuses_explicit_host_binding_when_plan_has_no_host_address
     validate_forward_docker_targets_with(
         &plan,
         &forward_target_observation("172.18.0.20", None),
-        |_| Ok(true),
+        |_| Ok(NatCheck::verified(true)),
     )
     .unwrap();
     let error = validate_forward_docker_targets_with(
         &plan,
         &forward_target_observation("172.18.0.20", explicit_forward_host()),
-        |_| Ok(true),
+        |_| Ok(NatCheck::verified(true)),
     )
     .unwrap_err();
     assert!(backend_message(&error).contains("target addresses changed"));
@@ -694,6 +731,7 @@ fn live_preflight_conflicts_with_normalized_legacy_rules() {
             analyzable: true,
         }],
         limitations: Vec::new(),
+        diverting_targets: Vec::new(),
     };
     let error = validate_foreign_rules(&serde_json::json!({"nftables":[]}), &operations, &legacy)
         .unwrap_err();
@@ -744,6 +782,7 @@ fn recovery_structure_check_ignores_foreign_conflicts_that_block_apply() {
     let legacy = manyfw_linux::LegacyFirewallObservation {
         rules: Vec::new(),
         limitations: vec!["active legacy IPv4 rules could not be read".into()],
+        diverting_targets: Vec::new(),
     };
     assert!(matches!(
         validate_foreign_rules(&state, &operations, &legacy),
@@ -771,6 +810,7 @@ fn unknown_legacy_state_blocks_live_preflight() {
     let legacy = manyfw_linux::LegacyFirewallObservation {
         rules: Vec::new(),
         limitations: vec!["active legacy IPv4 rules could not be read".into()],
+        diverting_targets: Vec::new(),
     };
     let error = validate_foreign_rules(&serde_json::json!({"nftables":[]}), &operations, &legacy)
         .unwrap_err();
@@ -948,6 +988,373 @@ fn interrupted_rollback_reaches_the_handle_addressed_rollback_batch() {
         submitted["nftables"],
         serde_json::json!([{"delete":{"table":{"family":"inet","handle":OWNED_HANDLE}}}])
     );
+}
+
+/// The owned table as `nft --json list table inet manyfw` reports it after
+/// `plan` was applied, with `handle` on the table.
+fn applied_listing(plan: &TransactionPlan, handle: u64) -> serde_json::Value {
+    let document: serde_json::Value =
+        serde_json::from_str(&build_apply_document(plan, None).unwrap()).unwrap();
+    let mut objects = vec![serde_json::json!({"metainfo":{"version":"1.0.9"}})];
+    objects.extend(
+        document["nftables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry.get("add").or_else(|| entry.get("create")))
+            .cloned(),
+    );
+    objects[1]["table"]["handle"] = serde_json::json!(handle);
+    serde_json::json!({ "nftables": objects })
+}
+
+/// A pending record created by an older build: no recovery-semantics
+/// marker in its plan.
+fn historical_record(plan: TransactionPlan, checkpoint: Checkpoint) -> TransactionRecord {
+    TransactionRecord {
+        plan,
+        state: manyfw_core::transaction::TransactionState::Rollback,
+        checkpoint: Some(checkpoint),
+        confirmation_token_hash: None,
+        confirmed_deadline: None,
+        post_apply_fingerprint: Some("after".into()),
+        progress: vec!["apply_started".into()],
+        diagnostics: vec![],
+    }
+}
+
+/// A pending record created by this build.
+fn pending_record(plan: TransactionPlan, checkpoint: Checkpoint) -> TransactionRecord {
+    let mut record = historical_record(plan, checkpoint);
+    record.plan.preconditions.push(format!(
+        "{RECOVERY_SEMANTICS_PRECONDITION_PREFIX}{RECOVERY_SEMANTICS}"
+    ));
+    record
+}
+
+#[test]
+fn owned_rollback_deletes_only_the_table_that_proved_as_applied() {
+    use manyfw_core::transaction::OwnedRollbackState;
+    let plan = forward_target_plan();
+    let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
+    let record = pending_record(plan.clone(), checkpoint.clone());
+    let applied = inspect_owned_table_json(applied_listing(&plan, OWNED_HANDLE)).unwrap();
+    assert_eq!(
+        classify_owned_table(&record, Some(&applied)).unwrap(),
+        OwnedRollbackState::AsApplied
+    );
+    let document: serde_json::Value = serde_json::from_str(
+        &as_applied_rollback_document(&record, Some(&applied), &checkpoint).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        document["nftables"],
+        serde_json::json!([{"delete":{"table":{"family":"inet","handle":OWNED_HANDLE}}}])
+    );
+
+    // Another marked table replaced it between the runner's classification
+    // and the rollback listing: refuse instead of deleting the replacement.
+    let (other_plan, _, _) = interrupted_fixture();
+    let replacement =
+        inspect_owned_table_json(applied_listing(&other_plan, OWNED_HANDLE + 2)).unwrap();
+    assert_eq!(
+        classify_owned_table(&record, Some(&replacement)).unwrap(),
+        OwnedRollbackState::Changed
+    );
+    assert_eq!(
+        as_applied_rollback_document(&record, Some(&replacement), &checkpoint),
+        Err(TransactionError::OwnershipChanged)
+    );
+    // Gone, or already at the checkpoint: nothing as-applied to delete.
+    assert_eq!(
+        as_applied_rollback_document(&record, None, &checkpoint),
+        Err(TransactionError::OwnershipChanged)
+    );
+}
+
+#[test]
+fn a_failed_submission_with_another_marked_table_present_refuses() {
+    use manyfw_core::transaction::OwnedRollbackState;
+    // The batch failed because another marked inet manyfw table was already
+    // live. A failed apply records no post-Apply fingerprint, and the table
+    // is in this build's format but is not what was applied: `Changed`,
+    // which the runner refuses outright, never the whole-ruleset fallback.
+    let plan = forward_target_plan();
+    let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
+    let mut record = pending_record(plan, checkpoint);
+    record.post_apply_fingerprint = None;
+    let (other_plan, _, _) = interrupted_fixture();
+    let foreign_marked =
+        inspect_owned_table_json(applied_listing(&other_plan, OWNED_HANDLE + 5)).unwrap();
+    assert_eq!(
+        classify_owned_table(&record, Some(&foreign_marked)).unwrap(),
+        OwnedRollbackState::Changed
+    );
+    assert_eq!(NftBackend.automatic_recovery_blocked(&record), None);
+}
+
+#[test]
+fn records_without_this_builds_recovery_semantics_are_unsupported_and_blocked() {
+    use manyfw_core::transaction::OwnedRollbackState;
+    let plan = forward_target_plan();
+    let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
+    let record = historical_record(plan.clone(), checkpoint);
+
+    // Automatic recovery never acts on it, and says what the operator does.
+    let reason = NftBackend.automatic_recovery_blocked(&record).unwrap();
+    assert!(reason.contains("quiescent"), "{reason}");
+    assert!(
+        reason.contains("manyfw recover --rollback interrupted"),
+        "{reason}"
+    );
+
+    // Its forward drop also matched the container address, a shape this
+    // build no longer reconstructs.
+    let mut old_shape = applied_listing(&plan, OWNED_HANDLE);
+    let drop_rule = old_shape["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|object| {
+            object["rule"]["chain"] == "forward"
+                && object["rule"]["comment"]
+                    .as_str()
+                    .is_some_and(|comment| comment.starts_with("manyfw-rule-v1-"))
+        })
+        .unwrap();
+    drop_rule["rule"]["expr"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"172.18.0.20"}}));
+    let old_shape = inspect_owned_table_json(old_shape).unwrap();
+    assert_eq!(
+        classify_owned_table(&record, Some(&old_shape)).unwrap(),
+        OwnedRollbackState::Unsupported
+    );
+    // The same shape under a record of this build is a changed table.
+    assert_eq!(
+        classify_owned_table(
+            &pending_record(plan.clone(), record.checkpoint.clone().unwrap()),
+            Some(&old_shape)
+        )
+        .unwrap(),
+        OwnedRollbackState::Changed
+    );
+
+    // A record without typed operations cannot prove anything either, even
+    // with the marker.
+    let mut untyped = pending_record(plan.clone(), record.checkpoint.clone().unwrap());
+    for operation in &mut untyped.plan.operations {
+        operation.planned_operation = None;
+    }
+    let applied = inspect_owned_table_json(applied_listing(&plan, OWNED_HANDLE)).unwrap();
+    assert_eq!(
+        classify_owned_table(&untyped, Some(&applied)).unwrap(),
+        OwnedRollbackState::Unsupported
+    );
+    assert!(NftBackend.automatic_recovery_blocked(&untyped).is_some());
+
+    // A table missing while the checkpoint had one: changed for this
+    // build's records, unsupported for older ones.
+    let populated = Checkpoint::new(
+        BTreeMap::from([(format!("inet {TABLE}"), applied.canonical.clone())]),
+        BTreeSet::new(),
+        "before".into(),
+    );
+    assert_eq!(
+        classify_owned_table(&pending_record(plan.clone(), populated.clone()), None).unwrap(),
+        OwnedRollbackState::Changed
+    );
+    assert_eq!(
+        classify_owned_table(&historical_record(plan, populated), None).unwrap(),
+        OwnedRollbackState::Unsupported
+    );
+}
+
+#[test]
+fn apply_accepts_only_an_acknowledgement_from_the_same_recovery_build() {
+    let (plan, checkpoint, _) = interrupted_fixture();
+    let request = serde_json::json!({"boot_id":"boot-1","deadline_wall":160});
+    let this = RecoveryIdentity {
+        semantics: RECOVERY_SEMANTICS.into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        build: "sha256:cli".into(),
+    };
+    let acknowledgement = |identity: &RecoveryIdentity| {
+        let mut ack = serde_json::json!({
+            "transaction_id": plan.transaction_id,
+            "ownership_domain": plan.ownership_domain,
+            "checkpoint_digest": checkpoint.integrity,
+            "boot_id": "boot-1",
+            "deadline_wall": 160,
+            "armed": true,
+            "worker_pid": 1
+        });
+        ack.as_object_mut().unwrap().extend(
+            identity
+                .acknowledgement_fields()
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        ack
+    };
+    check_recovery_acknowledgement(&acknowledgement(&this), &plan, &checkpoint, &request, &this)
+        .unwrap();
+    // A worker of another build, version, or recovery semantics (an
+    // upgrade that was not quiescent), or one that does not say: refused
+    // before anything is changed.
+    let mut older_worker = acknowledgement(&this);
+    older_worker
+        .as_object_mut()
+        .unwrap()
+        .remove("recovery_semantics");
+    for worker in [
+        acknowledgement(&RecoveryIdentity {
+            build: "sha256:old-worker".into(),
+            ..this.clone()
+        }),
+        acknowledgement(&RecoveryIdentity {
+            version: "0.3.0".into(),
+            ..this.clone()
+        }),
+        acknowledgement(&RecoveryIdentity {
+            semantics: "containers-v0".into(),
+            ..this.clone()
+        }),
+        older_worker,
+    ] {
+        let error = check_recovery_acknowledgement(&worker, &plan, &checkpoint, &request, &this)
+            .unwrap_err();
+        assert!(backend_message(&error).contains("quiescent"), "{worker}");
+    }
+    // The comparison is equality, not "at least": a CLI of other semantics
+    // refuses this worker too. (An older CLI does not run this check; the
+    // records it creates lack the semantics marker, so this worker blocks
+    // their automatic recovery instead.)
+    let older_cli = RecoveryIdentity {
+        semantics: "containers-v0".into(),
+        ..this.clone()
+    };
+    assert!(
+        check_recovery_acknowledgement(
+            &acknowledgement(&this),
+            &plan,
+            &checkpoint,
+            &request,
+            &older_cli
+        )
+        .is_err()
+    );
+    let identity = RecoveryIdentity::this_build().unwrap();
+    assert_eq!(identity.semantics, RECOVERY_SEMANTICS);
+    assert!(identity.build.starts_with("sha256:"));
+}
+
+#[test]
+fn the_whole_ruleset_fallback_compares_and_deletes_from_one_listing() {
+    let plan = forward_target_plan();
+    let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
+    let with_foreign = |mut listing: serde_json::Value| {
+        let objects = listing["nftables"].as_array_mut().unwrap();
+        objects.push(serde_json::json!({"table":{"family":"ip","name":"foreign","handle":3}}));
+        listing
+    };
+    let applied = with_foreign(applied_listing(&plan, OWNED_HANDLE));
+    let expected = ruleset_fingerprint(&applied).unwrap();
+
+    // The listing that matched the post-Apply fingerprint is the one whose
+    // handle the batch deletes; nothing else is listed.
+    let mut submitted = None;
+    fingerprint_guarded_rollback(
+        &expected,
+        &checkpoint,
+        || Ok(applied.clone()),
+        |document| {
+            submitted = Some(document.to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    let submitted: serde_json::Value = serde_json::from_str(&submitted.unwrap()).unwrap();
+    assert_eq!(
+        submitted["nftables"],
+        serde_json::json!([{"delete":{"table":{"family":"inet","handle":OWNED_HANDLE}}}])
+    );
+
+    // Replaced after the post-Apply fingerprint was recorded: the single
+    // listing no longer matches it, so nothing is submitted.
+    let (other_plan, _, _) = interrupted_fixture();
+    let replaced = with_foreign(applied_listing(&other_plan, OWNED_HANDLE + 9));
+    assert_eq!(
+        fingerprint_guarded_rollback(
+            &expected,
+            &checkpoint,
+            || Ok(replaced),
+            |_| panic!("a replaced table must not be deleted"),
+        ),
+        Err(TransactionError::OwnershipChanged)
+    );
+    // Recreated identically under a new handle: the fingerprint ignores
+    // handles, and the batch addresses the handle of this same listing.
+    let recreated = with_foreign(applied_listing(&plan, OWNED_HANDLE + 1));
+    let mut submitted = None;
+    fingerprint_guarded_rollback(
+        &expected,
+        &checkpoint,
+        || Ok(recreated),
+        |document| {
+            submitted = Some(document.to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(
+        submitted
+            .unwrap()
+            .contains(&format!("\"handle\":{}", OWNED_HANDLE + 1))
+    );
+}
+
+#[test]
+fn owned_table_comparison_uses_the_binding_canonical_form() {
+    let first = listed_owned_table(Some(OWNED_HANDLE), 22);
+    let mut relisted = listed_owned_table(Some(OWNED_HANDLE + 1), 22);
+    relisted["nftables"][0]["metainfo"]["version"] = serde_json::json!("1.1.1");
+    relisted["nftables"][3]["rule"]["expr"][2]["counter"]["packets"] = serde_json::json!(42);
+    assert!(owned_table_json_equal(&first.to_string(), &relisted.to_string()).unwrap());
+    let changed = listed_owned_table(Some(OWNED_HANDLE), 80);
+    assert!(!owned_table_json_equal(&first.to_string(), &changed.to_string()).unwrap());
+}
+
+#[test]
+fn checkpoint_and_dry_run_share_the_restorable_table_check() {
+    // Passes the live ownership check, but the restore grammar refuses the
+    // rule digest; `checkpoint` and the dry-run probe both call this check.
+    let listing: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/unrestorable-owned-table.json")).unwrap();
+    let inspected = inspect_owned_table_json(listing).unwrap();
+    let error = ensure_restorable_owned_table(Some(&inspected.canonical)).unwrap_err();
+    assert!(backend_message(&error).contains("rollback could restore"));
+    ensure_restorable_owned_table(None).unwrap();
+    ensure_restorable_owned_table(Some(&saved_table(vec![
+        serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"127.0.0.1"}}),
+        serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":22}}),
+        serde_json::json!({"drop":null}),
+    ])))
+    .unwrap();
+}
+
+#[test]
+fn nft_batches_are_submitted_only_under_the_transaction_lock() {
+    // This test binary never takes a FileStore domain lock, so no fence
+    // exists: submission refuses before starting nft.
+    let error = nft_submission_fence(OWNERSHIP_DOMAIN).unwrap_err();
+    assert!(backend_message(&error).contains("transaction lock"));
+    let Err(error) = PreparedNftBatch::prepare(r#"{"nftables":[]}"#, OWNERSHIP_DOMAIN) else {
+        panic!("a batch must not start without the transaction lock");
+    };
+    assert!(backend_message(&error).contains("transaction lock"));
 }
 
 #[test]
@@ -1137,6 +1544,26 @@ fn forward_apply_refuses_foreign_rules_that_divert_traffic_past_the_drop() {
         &ruleset(TABLE, "inet", serde_json::json!([{"queue":{"num":1}}])),
     )
     .unwrap();
+}
+
+#[test]
+fn forward_apply_refuses_legacy_rules_that_divert_traffic() {
+    let plan = forward_target_plan();
+    let input_only = interrupted_fixture().0;
+    let legacy = manyfw_linux::LegacyFirewallObservation {
+        rules: Vec::new(),
+        limitations: Vec::new(),
+        diverting_targets: vec!["iptables-legacy/mangle PREROUTING TPROXY".into()],
+    };
+    let error = refuse_legacy_forward_diversion(&plan, &legacy).unwrap_err();
+    let message = backend_message(&error);
+    assert!(
+        message.contains("iptables-legacy/mangle PREROUTING TPROXY"),
+        "{message}"
+    );
+    assert!(message.contains("FORWARD Apply refused"), "{message}");
+    refuse_legacy_forward_diversion(&input_only, &legacy).unwrap();
+    refuse_legacy_forward_diversion(&plan, &no_legacy()).unwrap();
 }
 
 fn managed_default_deny_plan() -> TransactionPlan {
@@ -2682,6 +3109,7 @@ fn input_allow_is_not_blocked_by_docker_drops_reachable_only_from_forward() {
     let legacy = manyfw_linux::LegacyFirewallObservation {
         rules: Vec::new(),
         limitations: Vec::new(),
+        diverting_targets: Vec::new(),
     };
     let input_allow = fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
     validate_foreign_rules(&ruleset, &input_allow, &legacy)
@@ -2711,6 +3139,7 @@ fn input_allow_is_not_blocked_by_docker_drops_reachable_only_from_forward() {
             analyzable: true,
         }],
         limitations: Vec::new(),
+        diverting_targets: Vec::new(),
     };
     validate_foreign_rules(&ruleset, &input_allow, &legacy_drop(65499))
         .expect("a legacy drop on another port must not refuse the allow");
@@ -2730,6 +3159,7 @@ fn jump_refuses_an_allow_unless_its_target_chain_is_empty() {
     let legacy = manyfw_linux::LegacyFirewallObservation {
         rules: Vec::new(),
         limitations: Vec::new(),
+        diverting_targets: Vec::new(),
     };
     let input_allow = fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
     let ruleset = |target_rules: Vec<serde_json::Value>| {
@@ -2817,6 +3247,7 @@ fn allow_is_still_refused_when_a_drop_behind_jumps_is_on_its_own_hook() {
     let legacy = manyfw_linux::LegacyFirewallObservation {
         rules: Vec::new(),
         limitations: Vec::new(),
+        diverting_targets: Vec::new(),
     };
     let input_allow = fixture_operations(Action::Allow, manyfw_core::backend::PacketPath::Input);
     // Unreferenced: provenance unknown, still blocks.
@@ -2875,6 +3306,7 @@ fn no_legacy() -> manyfw_linux::LegacyFirewallObservation {
     manyfw_linux::LegacyFirewallObservation {
         rules: Vec::new(),
         limitations: Vec::new(),
+        diverting_targets: Vec::new(),
     }
 }
 
