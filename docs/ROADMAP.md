@@ -72,8 +72,10 @@ dispatch after review and merge.
 
 The v0.4.0 version in this branch identifies a release candidate for review,
 not an already-published release. v0.3.0 remains the latest published version.
-The release workflow is manual-only: merging this PR will not create a tag or
-publish artifacts. Normal CI and compatibility jobs validate the candidate;
+The 0.4.0 version merged before the release workflow published on version
+bumps, so v0.4.0 is published only by an owner-approved manual dispatch.
+Later version bumps publish when merged to `main` (see
+[CI-CD](CI-CD.md#release-process)). Normal CI and compatibility jobs validate the candidate;
 their build/smoke results are not privileged packet or recovery evidence.
 
 Final generic #24 evidence (2026-11-08) uses candidate HEAD

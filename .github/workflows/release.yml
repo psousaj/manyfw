@@ -1,13 +1,12 @@
 name: Release
 
-# Publishes when a push to main raises [workspace.package].version in
-# Cargo.toml (major, minor, or patch). Any other push that touches Cargo.toml
-# (dependencies, lints) exits after the version check without publishing.
+# Every push to main runs the version check; it publishes only when the push
+# raised workspace.package.version in Cargo.toml (major, minor, or patch).
+# No paths filter: GitHub skips path filters past 300 changed files.
 # workflow_dispatch publishes the current version if it is still unreleased.
 on:
   push:
     branches: [main]
-    paths: [Cargo.toml]
   workflow_dispatch:
 
 permissions:
@@ -46,31 +45,47 @@ jobs:
             echo "Release workflow must run from main." >&2
             exit 1
           }
-          version="$(bash scripts/release-version.sh cargo-version Cargo.toml)"
-          tag="v${version}"
 
+          latest_version="$(
+            git ls-remote --tags --refs origin 'refs/tags/v*' \
+              | awk '{ sub("refs/tags/v", "", $2); if ($2 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) print $2 }' \
+              | sort -V \
+              | tail -n1
+          )"
+
+          previous_manifest=""
           if [[ "$EVENT_NAME" == push ]]; then
-            # Publish only when this push changed the workspace version.
+            # Compare with the main tip before this push (squash merge or
+            # multi-commit push alike). A first push or an unavailable SHA
+            # fails closed; publish such a version by manual dispatch.
             [[ "$EVENT_BEFORE" =~ ^[0-9a-f]{40}$ && "$EVENT_BEFORE" != 0000000000000000000000000000000000000000 ]] || {
               echo "Push has no previous main commit to compare; dispatch the release manually." >&2
               exit 1
             }
             git fetch --no-tags --depth=1 origin "$EVENT_BEFORE"
-            git show "$EVENT_BEFORE:Cargo.toml" > "$RUNNER_TEMP/previous-Cargo.toml"
-            previous="$(bash scripts/release-version.sh cargo-version "$RUNNER_TEMP/previous-Cargo.toml")"
-            push_bump="$(bash scripts/release-version.sh bump "$previous" "$version")"
-            if [[ "$push_bump" == unchanged ]]; then
-              echo "Cargo.toml changed without a version change ($version); nothing to publish."
-              {
-                echo "version=$version"
-                echo "tag=$tag"
-                echo "bump=unchanged"
-                echo "should_release=false"
-              } >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "Workspace version raised $previous -> $version ($push_bump)."
+            previous_manifest="$RUNNER_TEMP/previous-Cargo.toml"
+            git show "$EVENT_BEFORE:Cargo.toml" > "$previous_manifest"
           fi
+
+          # Push: proceed only when workspace.package.version went up.
+          # Dispatch: proceed for the current version. Both refuse a version
+          # lower than the latest release tag.
+          decision="$(python3 scripts/release_version.py decide "$EVENT_NAME" "$previous_manifest" Cargo.toml "$latest_version")"
+          version="$(sed -n 's/^version=//p' <<<"$decision")"
+          bump="$(sed -n 's/^bump=//p' <<<"$decision")"
+          proceed="$(sed -n 's/^proceed=//p' <<<"$decision")"
+          tag="v${version}"
+          if [[ "$proceed" != true ]]; then
+            echo "Workspace version unchanged ($version); nothing to publish."
+            {
+              echo "version=$version"
+              echo "tag=$tag"
+              echo "bump=$bump"
+              echo "should_release=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Release candidate $tag ($bump relative to ${latest_version:-no previous release})."
 
           metadata="$(cargo metadata --locked --no-deps --format-version 1)"
           jq -e --arg version "$version" '.packages | all(.[]; .version == $version)' <<<"$metadata" >/dev/null
@@ -80,19 +95,6 @@ jobs:
             echo "This push is no longer the main branch tip; refusing to publish a stale release." >&2
             exit 1
           }
-
-          latest_version="$(
-            git ls-remote --tags --refs origin 'refs/tags/v*' \
-              | awk '{ sub("refs/tags/v", "", $2); if ($2 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) print $2 }' \
-              | sort -V \
-              | tail -n1
-          )"
-          # Fails when the version is lower than the latest release tag.
-          bump="$(bash scripts/release-version.sh bump "$latest_version" "$version")" || {
-            echo "Cargo version $version is older than the latest release $latest_version." >&2
-            exit 1
-          }
-          echo "Release kind relative to ${latest_version:-no previous release}: $bump"
 
           if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null; then
             git fetch --no-tags origin "refs/tags/${tag}:refs/tags/${tag}"
