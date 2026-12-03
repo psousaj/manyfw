@@ -4,7 +4,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tomllib
 import unittest
 
 
@@ -150,6 +149,12 @@ class WorkflowContractTests(unittest.TestCase):
             validate,
         )
         self.assertIn('if [[ "$proceed" != true ]]; then', validate)
+        self.assertIn('python3 scripts/release_version.py latest-tag', validate)
+        early_exit = validate[validate.index('if [[ "$proceed" != true ]]; then') :]
+        early_exit = early_exit[: early_exit.index("exit 0")]
+        self.assertIn('echo "should_release=false"', early_exit)
+        for key in ("version", "bump", "proceed"):
+            self.assertIn(f"sed -n 's/^{key}=//p' <<<\"$decision\"", validate)
         for job in ("build", "smoke", "publish"):
             self.assertEqual(
                 top_level_job_condition("release.yml", job),
@@ -157,10 +162,10 @@ class WorkflowContractTests(unittest.TestCase):
             )
 
     def test_locked_workspace_packages_match_the_manifest_version(self) -> None:
-        version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))[
+        version = release_version.tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))[
             "workspace"
         ]["package"]["version"]
-        lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
+        lock = release_version.tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
         locked = {package["name"]: package["version"] for package in lock["package"]}
         for package in ("manyfw", "manyfw-core", "manyfw-linux"):
             self.assertEqual(locked.get(package), version, package)
@@ -281,15 +286,35 @@ class ReleaseVersionTest(unittest.TestCase):
         with self.assertRaises(release_version.ReleaseError):
             release_version.decide("pull_request", None, current, "0.3.0")
 
-    def test_cli_prints_the_decision(self) -> None:
-        result = subprocess.run(
-            [sys.executable, str(ROOT / "scripts" / "release_version.py"), "cargo-version", "-"],
-            input=manifest('version = "2.0.1"'),
+    def run_cli(self, *args: str, stdin: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "release_version.py"), *args],
+            input=stdin,
             capture_output=True,
             text=True,
             check=False,
         )
+
+    def test_cli_prints_the_lines_the_workflow_reads(self) -> None:
+        result = self.run_cli("decide", "workflow_dispatch", "", "-", "0.3.0", stdin=manifest('version = "0.4.0"'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["version=0.4.0", "bump=minor", "proceed=true"])
+        refused = self.run_cli("decide", "workflow_dispatch", "", "-", "0.5.0", stdin=manifest('version = "0.4.0"'))
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stdout, "")
+        result = self.run_cli("cargo-version", "-", stdin=manifest('version = "2.0.1"'))
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "2.0.1"), result.stderr)
+
+    def test_latest_tag_ignores_noncanonical_tags(self) -> None:
+        tags = ["v0.3.0", "v0.3.01", "v0.10.0-rc.1", "v0.2.0", "release-9.9.9", "v0.9.0"]
+        self.assertEqual(release_version.latest_tag(tags), "0.9.0")
+        self.assertEqual(release_version.latest_tag(["v0.3.01"]), "")
+        result = self.run_cli("latest-tag", stdin="v0.3.0\nv0.3.01\nv0.10.0\n")
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "0.10.0"), result.stderr)
+        # A noncanonical tag no longer blocks dispatching v0.4.0.
+        latest = release_version.latest_tag(["v0.3.0", "v0.3.01"])
+        current = manifest('version = "0.4.0"')
+        self.assertEqual(release_version.decide("workflow_dispatch", None, current, latest)["proceed"], "true")
 
 if __name__ == "__main__":
     unittest.main()

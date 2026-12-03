@@ -7,7 +7,7 @@ workflows:
 | --- | --- | --- |
 | `ci.yml` | fmt, clippy, workspace tests, docs, fixtures, line-coverage gate, dependency audit | Yes |
 | `compatibility.yml` | GNU/musl builds, Linux architecture matrix, distro/binary smoke tests, disposable host-namespace discovery | Main, scheduled, manual, relevant PRs |
-| `release.yml` | Detect a raised Cargo workspace version, package/checksum/smoke artifacts, create an annotated tag and GitHub Release | Push to `main` that changes the version in `Cargo.toml`; manual dispatch from `main` |
+| `release.yml` | Detect a raised Cargo workspace version, package/checksum/smoke artifacts, create an annotated tag and GitHub Release | Runs on every push to `main` and publishes only when the push raised the `Cargo.toml` workspace version; manual dispatch from `main` |
 
 Privileged packet and recovery evidence comes only from the disposable-KVM
 suites in `compatibility.yml`, run by manual dispatch with the `kvm_suites`
@@ -81,7 +81,8 @@ required.
    force push) fails closed; publish that version by manual dispatch. A push
    that does not change the version (including dependency or lint edits in
    `Cargo.toml`) stops after this check; a lower version fails. The version
-   must also not be lower than the latest `vX.Y.Z` tag.
+   must also not be lower than the latest stable `vX.Y.Z` tag (noncanonical
+   tags such as `v0.3.01` are ignored).
 4. For a raised version whose `vX.Y.Z` tag/release is absent, it validates the
    workspace and runs the full four-target Linux build and artifact smoke
    matrix.
@@ -144,7 +145,7 @@ authorize production or development-host operation.
 
 ## Local verification
 
-Run `bash scripts/verify.sh` with Bash, Python 3 and a preinstalled Rust
+Run `bash scripts/verify.sh` with Bash, Python 3.11 or newer and a preinstalled Rust
 toolchain (including rustfmt and Clippy) with the locked dependencies already
 cached. The script fails on the first failing check. It checks shell syntax,
 formatting and workflow contracts, runs the installer and recovery-validator
@@ -154,7 +155,7 @@ builds and fixtures write generated artifacts and temporary files, not source
 or the lockfile. No Docker, VM, live firewall, or credentials are needed.
 
 Run `bash scripts/verify.sh --static` when compilation or fixture writes are
-out of scope. It still needs Bash, Python 3, and Cargo with rustfmt. It checks
+out of scope. It still needs Bash, Python 3.11 or newer, and Cargo with rustfmt. It checks
 the wrapper script syntax, workflow contracts, and workspace formatting; it does not satisfy the full local gate. The workflows
 remain the source of truth for hosted checks:
 

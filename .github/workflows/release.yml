@@ -48,9 +48,8 @@ jobs:
 
           latest_version="$(
             git ls-remote --tags --refs origin 'refs/tags/v*' \
-              | awk '{ sub("refs/tags/v", "", $2); if ($2 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) print $2 }' \
-              | sort -V \
-              | tail -n1
+              | awk '{ sub("refs/tags/", "", $2); print $2 }' \
+              | python3 scripts/release_version.py latest-tag
           )"
 
           previous_manifest=""

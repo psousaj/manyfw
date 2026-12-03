@@ -6,6 +6,10 @@
     release_version.py bump <previous|""> <current>
         Print major, minor, patch, or unchanged. An empty previous version
         counts as a first release (major). A lower current version fails.
+    release_version.py latest-tag
+        Read tag names on stdin and print the highest stable vX.Y.Z version
+        (without the v), or nothing. Noncanonical tags such as v0.3.01 are
+        ignored, using the same rules as the manifest version.
     release_version.py decide <event> <previous Cargo.toml|""> <current Cargo.toml> <latest tag version|"">
         Print `version=`, `bump=`, and `proceed=` lines. A push proceeds only
         when the workspace version went up from the previous main commit; a
@@ -20,8 +24,12 @@ from __future__ import annotations
 
 import re
 import sys
-import tomllib
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - depends on the interpreter
+    raise SystemExit("release_version.py needs Python 3.11 or newer (tomllib)") from None
 
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 
@@ -63,6 +71,15 @@ def bump(previous: str, current: str) -> str:
     return "unchanged"
 
 
+def latest_tag(tags: list[str]) -> str:
+    versions = []
+    for tag in tags:
+        tag = tag.strip()
+        if tag.startswith("v") and SEMVER.fullmatch(tag[1:]):
+            versions.append(tag[1:])
+    return max(versions, key=parse, default="")
+
+
 def decide(event: str, previous_manifest: str | None, current_manifest: str, latest: str) -> dict[str, str]:
     version = cargo_version(current_manifest)
     if event == "push":
@@ -88,6 +105,10 @@ def main(argv: list[str]) -> int:
         match argv:
             case ["cargo-version", path]:
                 print(cargo_version(read(path)))
+            case ["latest-tag"]:
+                latest = latest_tag(sys.stdin.read().splitlines())
+                if latest:
+                    print(latest)
             case ["bump", previous, current]:
                 print(bump(previous, current))
             case ["decide", event, previous_path, current_path, latest]:
