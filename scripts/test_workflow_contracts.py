@@ -101,6 +101,19 @@ class WorkflowContractTests(unittest.TestCase):
                 job_name,
             )
 
+    def test_no_workflow_uses_a_self_hosted_runner_or_is_callable(self) -> None:
+        # Privileged evidence comes only from the disposable-KVM suites on
+        # ephemeral hosted runners; nothing runs on a persistent machine.
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            source = path.read_text(encoding="utf-8")
+            self.assertNotIn("self-hosted", source, path.name)
+            self.assertNotRegex(source, r"(?m)^  workflow_call:", path.name)
+        dispatch_inputs = re.findall(
+            r"(?m)^      ([a-z_]+):$",
+            (WORKFLOWS / "compatibility.yml").read_text(encoding="utf-8").split("jobs:")[0],
+        )
+        self.assertEqual(dispatch_inputs, ["kvm_suites"])
+
     def test_compatibility_matrix_is_deferred_on_pull_requests(self) -> None:
         source = (WORKFLOWS / "compatibility.yml").read_text(encoding="utf-8")
         self.assertRegex(source, r"(?m)^  pull_request:\s*(?:#.*)?$")

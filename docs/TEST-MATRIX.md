@@ -403,42 +403,18 @@ harness, use the repository history before that date
 (`tests/integration/kvm/suites/recovery-fixture-gate.sh`,
 `recovery-fixture.sh`, `scripts/validate-recovery-gate.py`).
 
-`scripts/run-qemu-recovery.sh` is only an evidence-contract validator. It
-requires `qemu-system-x86_64`, `MANYFW_QEMU_KERNEL`, `MANYFW_QEMU_INITRD`, and
-an executable `MANYFW_RECOVERY_CONTROLLER`. The controller is outside the
-guest and must start a fresh `-snapshot` VM for every scenario, observe SSH
-loss/reboot events externally, inspect effective firewall state before and
-after the operation, and tear the guest down. Serial output is diagnostic
-only; a log line cannot make a scenario pass.
-
-For each scenario the controller is called as
-`controller <scenario> <evidence.json>`. The JSON must contain the exact
-scenario and candidate SHA, `status: "Passed"`, positive `guest_boots`, a
-scenario-appropriate `reboot_count`, `ssh_loss_observed`, non-empty effective
-`firewall_before`/`firewall_after` state, `supervisor_independent`, a
-`postcondition`, and `teardown_complete`. Set
-`MANYFW_RECOVERY_EXPECTED_SHA` to bind evidence to the candidate under test.
-Missing infrastructure produces `NotApplicable` with exit code 77; malformed
-or failed evidence is `Failed`. The runner never downloads an image implicitly.
-
-Example:
-
-```sh
-MANYFW_QEMU_KERNEL=/lab/kernel \
-MANYFW_QEMU_INITRD=/lab/manyfw-recovery-initrd \
-MANYFW_RECOVERY_REPORT=artifacts/recovery-status.txt \
-./scripts/run-qemu-recovery.sh
-```
+The separate self-hosted recovery runner (`scripts/run-qemu-recovery.sh`, its
+report validator, and the `privileged-recovery` and `candidate-gate` workflow
+jobs) was removed on 2026-12-03. It was never connected to a runner or to the
+release workflow; the disposable-KVM suites replaced it.
 
 ## Release gate
 
-The recovery runner is not currently connected to the read-only release
-workflow. No enforcement artifact may use its output until an isolated
-self-hosted runner, controller, and per-scenario evidence have been reviewed.
-Any future enforcement gate must bind the report to the candidate SHA and
-fail closed when any critical scenario is `Failed`, `Skipped`, or
-`NotApplicable`. No workflow in this repository applies host firewall rules by
-default.
+Enforcement evidence comes from the disposable-KVM suites, which bind each
+artifact to the candidate SHA. The recovery suite's gate fails closed when any
+critical scenario is `Failed`, `Skipped`, or `NotApplicable`. The release
+workflow does not run these suites or infer eligibility from build or smoke
+success. No workflow in this repository applies host firewall rules.
 
 ## nftables-only backend final candidate evidence (2026-12-03)
 

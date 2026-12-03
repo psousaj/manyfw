@@ -9,13 +9,11 @@ workflows:
 | `compatibility.yml` | GNU/musl builds, Linux architecture matrix, distro/binary smoke tests, disposable host-namespace discovery | Main, scheduled, manual, relevant PRs |
 | `release.yml` | Detect unpublished Cargo workspace versions, package/checksum/smoke artifacts, create an annotated tag and GitHub Release | Explicit manual dispatch from `main` only |
 
-The optional issue #24 recovery and candidate-evidence gate are consolidated
-into `compatibility.yml` rather than maintained as additional workflows. A
-normal compatibility run never needs a self-hosted runner; the privileged path
-is selected only when trusted kernel/initrd inputs are supplied and uses the
-dedicated `manyfw-qemu` label. The external recovery controller is a fixed
-executable provisioned in that runner's service environment; it is not a
-dispatcher-supplied path.
+Privileged packet and recovery evidence comes only from the disposable-KVM
+suites in `compatibility.yml`, run by manual dispatch with the `kvm_suites`
+input on ephemeral GitHub-hosted runners. No workflow uses a self-hosted
+runner, and the earlier optional self-hosted recovery path and
+candidate-evidence gate were removed on 2026-12-03.
 
 ## Evidence vocabulary
 
@@ -62,10 +60,10 @@ read-only root filesystem. This tests live host-source collection in an isolated
 network namespace; it does not inspect or mutate firewall rules. The image is
 pulled explicitly by CI and is never downloaded implicitly by the test script.
 
-Manual dispatches that provide the optional recovery or candidate-gate inputs
-select the specialized issue #24 path and intentionally suppress the normal
-matrix jobs. Run a separate manual dispatch without those inputs when full
-compatibility coverage is required.
+A manual dispatch with `kvm_suites` runs only the requested disposable-KVM
+suites and intentionally suppresses the normal matrix jobs. Run a separate
+manual dispatch without that input when full compatibility coverage is
+required.
 
 ## Release process
 
@@ -124,9 +122,9 @@ not publish an artifact if a build, checksum, or final smoke test fails.
 Conventional CI and compatibility jobs do not execute privileged firewall
 recovery. The bounded #8/#24 generic packet and recovery suites have separate
 disposable-QEMU/KVM evidence recorded in `docs/TEST-MATRIX.md`; Tailscale remains
-pending in #42. The optional candidate-gate job verifies a candidate-SHA-bound
-recovery report and requires every critical scenario to be `Passed`; `Skipped`
-and `NotApplicable` block that gate. `release.yml` does not itself run the
+pending in #42. Each KVM suite uploads candidate-SHA-bound evidence, and the
+recovery suite's own release gate fails closed on any critical scenario that
+is not `Passed`. `release.yml` does not itself run the
 privileged packet/recovery suites or infer release eligibility from ordinary
 build/smoke success. Before manually dispatching a v0.4.0 publication, the
 operator must review the candidate-bound packet and recovery evidence and
@@ -146,8 +144,7 @@ or the lockfile. No Docker, VM, live firewall, or credentials are needed.
 
 Run `bash scripts/verify.sh --static` when compilation or fixture writes are
 out of scope. It still needs Bash, Python 3, and Cargo with rustfmt. It checks
-the wrapper and `scripts/run-qemu-recovery.sh` syntax, workflow contracts, and
-workspace formatting; it does not satisfy the full local gate. The workflows
+the wrapper script syntax, workflow contracts, and workspace formatting; it does not satisfy the full local gate. The workflows
 remain the source of truth for hosted checks:
 
 - CI runs the Rust toolchain matrix, focused unit and fixture jobs, and the
@@ -227,8 +224,6 @@ Validated locally:
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo test --workspace`
-- shell syntax validation for `scripts/run-qemu-recovery.sh`
-- candidate-bound recovery report validation with all critical scenarios
 - disposable read-only network-namespace discovery with
   `MANYFW_HOST_TEST_IMAGE=postgres:17.4 bash tests/integration/namespace/host-discovery.sh`
 

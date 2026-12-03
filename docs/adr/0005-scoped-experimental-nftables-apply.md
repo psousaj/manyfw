@@ -690,8 +690,9 @@ This changes the execution environment, so under the
 there counts only after it passes the existing candidate-bound evidence gates
 and review. The 2026-12-03 amendment acceptance below is the first acceptance
 that rests on hosted-runner evidence. Nested-virtualization timing may differ from the WSL KVM runner. It
-does not authorize development/WSL host or production mutation, and the
-self-hosted `privileged-recovery` path is unchanged.
+does not authorize development/WSL host or production mutation. The unused
+self-hosted `privileged-recovery` path was removed on 2026-12-03; hosted
+runners are the only CI execution environment for these suites.
 
 ## Amendment acceptance (2026-12-03)
 

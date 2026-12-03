@@ -9,7 +9,6 @@ fi
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 bash -n scripts/verify.sh
-bash -n scripts/run-qemu-recovery.sh
 bash -n scripts/coverage.sh
 python3 -B -m unittest scripts.test_workflow_contracts
 cargo fmt --all -- --check
@@ -19,9 +18,7 @@ if [[ $# -gt 0 ]]; then
   exit 0
 fi
 
-python3 -B -m unittest \
-  scripts.test_install \
-  scripts.test_validate_recovery_report
+python3 -B -m unittest scripts.test_install
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
 cargo build --workspace --locked --offline
