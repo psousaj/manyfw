@@ -72,6 +72,73 @@ source limitations, temporal inconsistencies, and unknown process ownership.
   family/interface/address/prefix; listeners by protocol/family/address/port;
   routes by family/destination/prefix/table/metric.
 
+## Route record completeness
+
+*Owner decision, 2026-12-04 (issue #55 follow-up).* A route record is
+`NetworkRoute`: family, destination and prefix, gateway, output interface,
+table, metric and type. Before this decision every rtnetlink attribute
+outside those fields marked the routes dimension partial. Every real Linux
+dump carries some (an IPv4 route's preferred source, an IPv6 route's
+preference and cache information), so the dimension was always partial and
+the planner's completeness gate blocked every plan built from a real host.
+An attribute is now ignored only when no consumer's decision depends on it.
+
+Consumers of the routes dimension and the fields they use:
+
+- **Planner completeness gate** (`backend::plan`): only the dimension's
+  completeness, outcome and limitations. Incomplete routes block every plan
+  except a verified Docker NAT FORWARD drop, which never uses routes.
+- **Plan-time local sources** (`paths::host_local_sources`, issue #55): the
+  type, table, destination and prefix of each record; `local`, `anycast` and
+  unclassified (`Other`) routes in any table are local sources, and a dump
+  without the local table gives none. Apply reads its own local sources
+  with a dedicated reader.
+- **Snapshot correlation** (`snapshot::correlate_endpoint`): destination and
+  prefix (whether a route contains a published host address) and the
+  dimension's certainty; it creates `Potential` or `Unknown` edges, never a
+  reachability verdict. The edge shows gateway, interface, table, metric
+  and type.
+- **Audit coverage, Explain intervals, and CLI output**: completeness,
+  limitations and interval; the CLI prints every record field and prints a
+  record without a gateway as `direct`.
+
+No consumer chooses a route for a packet, so none ranks routes or follows
+next hops. Ignored attributes, each with why no decision above depends on
+it:
+
+- **Preferred source (`RTA_PREFSRC`)**: picks which of this host's own
+  addresses locally generated traffic uses. Destination, table, type,
+  gateway and interface are unchanged; the address is always one of the
+  host's, and every consumer that reasons about sources uses all of them.
+- **Router preference (`RTA_PREF`)**: ranks IPv6 routes to the same
+  destination learned from different routers. Each route is still a record
+  with its own gateway; no consumer ranks routes.
+- **Cache information (`RTA_CACHEINFO`) and expiry (`RTA_EXPIRES`)**: use
+  counters and remaining lifetime. The route is in the table when observed;
+  its later expiry is a later change, like any change after a snapshot.
+- **Metrics (`RTA_METRICS`)**: MTU, hop limit and TCP parameters for traffic
+  on the route. They change how packets are sent, not which route or path
+  is chosen.
+
+Still partial (the record is kept and the dimension marked partial), since a
+record cannot state the path and the CLI would show it as `direct` or
+misplace it: multipath next hops (`RTA_MULTIPATH`), next-hop objects
+(`RTA_NH_ID`), a gateway of another family (`RTA_VIA`), lightweight-tunnel
+encapsulation, MPLS destinations, a source prefix (`RTA_SRC` or a non-zero
+source prefix length), a TOS selector, route-get selectors (input
+interface, mark, UID, ports, protocol, flow label), realms,
+multicast-forwarding statistics, an output interface index 0, an unreadable
+gateway, and every attribute this reader does not know.
+
+Route types `unicast`, `local`, `broadcast`, `anycast`, `multicast`,
+`blackhole`, `unreachable`, `prohibit` and `throw` are classified; `unspec`,
+`nat`, `xresolve` and unknown types stay `Other` and mark the dimension
+partial. The table is a record field, so a route in a policy-routing table
+(Tailscale's table 52) is complete. The policy-routing rules that select
+tables are not observed: every routes dimension states
+`PolicyRoutingIncomplete`, and no consumer derives a packet path from
+routes.
+
 ## Testing Decisions
 
 - The primary seam is `HostDiscovery::collect` with injected source boundaries.

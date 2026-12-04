@@ -7,8 +7,9 @@ mod procfs;
 mod trust;
 
 pub use firewall::{
-    DockerNatEvidence, DockerNatMapping, FirewallObservationError, LegacyFirewallObservation,
-    conflicting_port_translations, observe_firewall, observe_legacy_firewall,
+    DockerNatEvidence, DockerNatMapping, FirewallObservationError, IptablesNftDumps,
+    LegacyFirewallObservation, conflicting_port_translations, legacy_observation_from_dump,
+    nft_foreign_ruleset, observe_firewall, observe_iptables_nft_dumps, observe_legacy_firewall,
     parse_nft_rule_observations, verify_docker_nat_mapping,
 };
 pub use trust::executable_trust_violation;
@@ -355,6 +356,89 @@ impl From<LinuxHostSources> for HostSources {
         )
             .into()
     }
+}
+
+/// This host's local sources for the local-origin path of the conflict
+/// analysis, read-only, per family: its addresses and the prefixes of routes
+/// that may deliver locally (AnyIP) through rtnetlink. A family is unknown
+/// (every source, with the reason) when the address dump fails or is
+/// partial, its route dump fails or shows no local table, or its
+/// `ip_nonlocal_bind` sysctl is not `0` or cannot be read: any process may
+/// then send from an address this host does not hold.
+pub fn local_addresses() -> manyfw_core::backend::LocalSources {
+    let routes = netlink::local_routes().unwrap_or_else(|error| {
+        let reason = format!("the route dumps failed: {error:?}");
+        [Err(reason.clone()), Err(reason)]
+    });
+    local_sources(netlink::local_address_dump(), routes, &|path| {
+        std::fs::read_to_string(path).map_err(|error| error.to_string())
+    })
+}
+
+/// Linux's local routing table.
+const RT_TABLE_LOCAL: u32 = 255;
+
+/// [`local_addresses`] from already-read inputs.
+fn local_sources(
+    addresses: Result<Vec<InterfaceAddress>, String>,
+    routes: [netlink::LocalRouteDump; 2],
+    read: &dyn Fn(&str) -> Result<String, String>,
+) -> manyfw_core::backend::LocalSources {
+    use manyfw_core::backend::AddressFamily;
+    let mut sources = manyfw_core::backend::LocalSources::default();
+    for (family, routes) in [AddressFamily::Ipv4, AddressFamily::Ipv6]
+        .into_iter()
+        .zip(routes)
+    {
+        let ipv4 = family == AddressFamily::Ipv4;
+        let mut reasons = Vec::new();
+        let sysctl = if ipv4 {
+            "/proc/sys/net/ipv4/ip_nonlocal_bind"
+        } else {
+            "/proc/sys/net/ipv6/ip_nonlocal_bind"
+        };
+        // A missing IPv6 file (IPv6 disabled at boot, or a kernel before
+        // 4.3) is not read as 0: it stays unknown, for IPv6 only.
+        match read(sysctl) {
+            Ok(value) if value.trim() == "0" => {}
+            Ok(value) => reasons.push(format!("{sysctl} is {}", value.trim())),
+            Err(error) => reasons.push(format!("{sysctl} cannot be read: {error}")),
+        }
+        let mut networks = Vec::new();
+        match &addresses {
+            Ok(addresses) => networks.extend(
+                addresses
+                    .iter()
+                    .filter(|record| record.address.is_ipv4() == ipv4)
+                    .map(|record| ipnet::IpNet::from(record.address)),
+            ),
+            Err(reason) => reasons.push(reason.clone()),
+        }
+        match routes {
+            Ok(routes) => {
+                // A dump without the local table cannot tell that no AnyIP
+                // route exists.
+                if !routes.iter().any(|route| route.table == RT_TABLE_LOCAL) {
+                    reasons.push("the route dump shows no local table".into());
+                }
+                networks.extend(
+                    routes
+                        .iter()
+                        .filter(|route| route.may_be_local)
+                        .map(|route| route.destination.trunc()),
+                );
+            }
+            Err(reason) => reasons.push(reason),
+        }
+        if reasons.is_empty() {
+            sources.networks.extend(networks);
+        } else {
+            sources.unknown.push((family, reasons.join("; ")));
+        }
+    }
+    sources.networks.sort();
+    sources.networks.dedup();
+    sources
 }
 
 pub fn collect() -> HostNetworkObservation {

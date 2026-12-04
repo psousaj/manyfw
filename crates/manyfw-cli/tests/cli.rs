@@ -324,6 +324,7 @@ fn plan_input_emits_a_bundle_without_privilege_and_keeps_the_legacy_alias() {
                 hooks: Vec::new(),
                 resources: Vec::new(),
                 rules: Vec::new(),
+                ruleset: None,
                 limitations: Vec::new(),
             },
             capabilities: manyfw_core::fixtures::capabilities(

@@ -27,7 +27,13 @@ docker_forward_container_churn docker_forward_container_churn_nftables
 forward_check_detects_drift forward_check_detects_drift_nftables
 forward_check_detects_drift_iptables ufw_reload_preserves_manyfw
 firewalld_reload_preserves_manyfw legacy_readable_nonconflicting_apply'''.split())
-RECOVERY = SEAM3_RECOVERY | set('''partial_apply ambiguous_apply_commit_recovered cli_kill_after_batch
+# Issue #55: path-analysed allows next to Docker (published port), UFW, and
+# firewalld.
+ISSUE55_RECOVERY = set('''issue55_docker_published_allow_applies
+issue55_docker_published_port_allow_refused issue55_foreign_drop_refuses_allow
+issue55_ufw_permitted_allow_applies issue55_ufw_dropped_allow_refused
+issue55_firewalld_permitted_allow_applies issue55_firewalld_dropped_allow_refused'''.split())
+RECOVERY = SEAM3_RECOVERY | ISSUE55_RECOVERY | set('''partial_apply ambiguous_apply_commit_recovered cli_kill_after_batch
 cli_kill_before_commit_kills_submitter
 ssh_loss_and_recovery successful_confirmation rollback_failure_and_retry
 ambiguous_rollback_commit_retry corrupt_checkpoint_refusal_and_retry

@@ -137,6 +137,111 @@ pub(crate) fn routes() -> Result<SourceDump<NetworkRoute>, HostSourceError> {
     })
 }
 
+/// What one route says about this host's local sources.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalRouteFact {
+    pub(crate) destination: ipnet::IpNet,
+    pub(crate) table: u32,
+    /// Whether it may deliver locally: `local` or `anycast`, or a type this
+    /// reader does not name (counted as local, which only widens the
+    /// sources).
+    pub(crate) may_be_local: bool,
+}
+
+/// One family's routes for the local sources, or why they are unknown.
+pub(crate) type LocalRouteDump = Result<Vec<LocalRouteFact>, String>;
+
+/// The IPv4 and IPv6 route dumps (every table: the request is not strict,
+/// so the kernel ignores its table field), read only for which prefixes
+/// deliver locally. Unlike [`routes`], an attribute that does not decide
+/// that never makes a family unknown.
+pub(crate) fn local_routes() -> Result<[LocalRouteDump; 2], HostSourceError> {
+    let (dumps, _) = run_rtnetlink(|handle| async move {
+        let mut dumps = Vec::new();
+        for request in [
+            RouteMessageBuilder::<Ipv4Addr>::new().build(),
+            RouteMessageBuilder::<Ipv6Addr>::new().build(),
+        ] {
+            let mut stream = handle.route().get(request).execute();
+            let mut facts = Vec::new();
+            let dump = loop {
+                match stream.try_next().await {
+                    Ok(Some(message)) => match local_route_fact(&message) {
+                        Ok(fact) => facts.push(fact),
+                        Err(reason) => break Err(reason),
+                    },
+                    Ok(None) => break Ok(facts),
+                    Err(error) => break Err(format!("the route dump failed: {error}")),
+                }
+            };
+            dumps.push(dump);
+        }
+        Ok(dumps)
+    })?;
+    let [ipv4, ipv6]: [LocalRouteDump; 2] = dumps
+        .try_into()
+        .map_err(|_| HostSourceError::Malformed("route dumps".into()))?;
+    Ok([ipv4, ipv6])
+}
+
+/// The local-delivery facts of one route: its type, table, and destination.
+/// Every other attribute (preferred source, preference, cache information,
+/// metrics, metric, gateways and next hops, output interface, expiry,
+/// encapsulation, realm, marks) selects a path or a source among local
+/// addresses and never makes a prefix local.
+pub(crate) fn local_route_fact(
+    message: &netlink_packet_route::route::RouteMessage,
+) -> Result<LocalRouteFact, String> {
+    let unspecified = match message.header.address_family {
+        AddressFamily::Inet => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        AddressFamily::Inet6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        other => return Err(format!("a route of address family {other:?}")),
+    };
+    let mut destination = unspecified;
+    let mut table = u32::from(message.header.table);
+    for attribute in &message.attributes {
+        match attribute {
+            RouteAttribute::Destination(value) => {
+                destination = route_address(value)
+                    .filter(|address| address.is_ipv4() == unspecified.is_ipv4())
+                    .ok_or_else(|| format!("a route destination {value:?}"))?;
+            }
+            RouteAttribute::Table(value) => table = *value,
+            _ => {}
+        }
+    }
+    let prefix = message.header.destination_prefix_length;
+    let destination = ipnet::IpNet::new(destination, prefix)
+        .map_err(|_| format!("a route prefix length {prefix} for {destination}"))?;
+    let may_be_local = !matches!(
+        message.header.kind,
+        KernelRouteType::Unicast
+            | KernelRouteType::Broadcast
+            | KernelRouteType::Multicast
+            | KernelRouteType::BlackHole
+            | KernelRouteType::Unreachable
+            | KernelRouteType::Prohibit
+            | KernelRouteType::Throw
+    );
+    Ok(LocalRouteFact {
+        destination,
+        table,
+        may_be_local,
+    })
+}
+
+/// This host's addresses, or why the dump is incomplete.
+pub(crate) fn local_address_dump() -> Result<Vec<InterfaceAddress>, String> {
+    let dump = addresses().map_err(|error| format!("the address dump failed: {error:?}"))?;
+    if dump.partial || !dump.limitations.is_empty() {
+        return Err(format!(
+            "the address dump is partial ({:?}): a record had no address, an unknown family, an invalid prefix, or no interface",
+            dump.limitations
+        ));
+    }
+    Ok(dump.records)
+}
+
 pub(crate) fn listeners() -> Result<SourceDump<SocketListener>, HostSourceError> {
     let started_at = now_millis();
     let mut records = Vec::new();
@@ -313,7 +418,7 @@ fn map_addresses(
     (records, partial)
 }
 
-fn map_route(
+pub(crate) fn map_route(
     message: netlink_packet_route::route::RouteMessage,
     names: &BTreeMap<u32, String>,
 ) -> Result<(NetworkRoute, bool), HostSourceError> {
@@ -331,7 +436,9 @@ fn map_route(
     let mut interface_index = None;
     let mut table = (message.header.table != 0).then_some(u32::from(message.header.table));
     let mut metric = None;
-    let mut partial = !matches!(family, IpFamily::Ipv4 | IpFamily::Ipv6);
+    // A TOS selector or a source prefix (source-specific routing) limits
+    // which packets the route applies to; `NetworkRoute` cannot state it.
+    let mut partial = message.header.tos != 0 || message.header.source_prefix_length != 0;
     for attribute in message.attributes {
         match attribute {
             RouteAttribute::Destination(value) => {
@@ -355,10 +462,26 @@ fn map_route(
             }
             RouteAttribute::Table(value) => table = Some(value),
             RouteAttribute::Priority(value) => metric = Some(value),
-            // These attributes affect path selection or route translation but
-            // are not represented by NetworkRoute. Preserve the observed base
-            // route and mark its dimension partial rather than implying full
-            // route semantics.
+            // Never change the destination, table, type, gateway, output
+            // interface or metric the record states, so no consumer's
+            // decision depends on them (the soundness argument per attribute
+            // is in docs/specs/issue-4-host-discovery.md): the preferred
+            // source picks one of this host's own addresses for locally
+            // generated traffic; the router preference, cache information
+            // (use counters, expiry), expiry and metrics (MTU, hop limit,
+            // congestion parameters) describe or rank the route without
+            // selecting another path.
+            RouteAttribute::PrefSource(_)
+            | RouteAttribute::Preference(_)
+            | RouteAttribute::CacheInfo(_)
+            | RouteAttribute::Expires(_)
+            | RouteAttribute::MulticastExpires(_)
+            | RouteAttribute::Metrics(_) => {}
+            // Every other attribute selects a path the record cannot state
+            // (multipath next hops, next-hop objects, a gateway of another
+            // family, encapsulation, MPLS, a source prefix) or is a route-get
+            // selector, a realm, multicast-forwarding statistics, or unknown:
+            // the record is kept and its dimension marked partial.
             _ => partial = true,
         }
     }
@@ -370,9 +493,13 @@ fn map_route(
         KernelRouteType::Unicast => RouteType::Unicast,
         KernelRouteType::Local => RouteType::Local,
         KernelRouteType::Broadcast => RouteType::Broadcast,
+        KernelRouteType::Anycast => RouteType::Anycast,
+        KernelRouteType::Multicast => RouteType::Multicast,
         KernelRouteType::BlackHole => RouteType::Blackhole,
         KernelRouteType::Unreachable => RouteType::Unreachable,
         KernelRouteType::Prohibit => RouteType::Prohibit,
+        KernelRouteType::Throw => RouteType::Throw,
+        // `unspec`, `nat`, `xresolve`, or a type this reader does not know.
         _ => {
             partial = true;
             RouteType::Other

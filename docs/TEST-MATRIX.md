@@ -496,3 +496,54 @@ supervisor diagnostics if it does.
 Scenario cleanup that removes a ManyFW forward chain between scenarios calls
 `/usr/sbin/nft` directly: the fault-injecting shim refuses every flush, by
 design (run 47146164435 at `7e13c60` failed there with exit 44).
+
+## Issue #55 conflict-analysis scenarios
+
+`kvm/suites/production-recovery.sh` adds these critical scenarios (required
+by `kvm/evidence/issue24-acceptance.py` as `ISSUE55_RECOVERY`; the recovery
+contract label stays `issue24-linux-packets-v4`, and a report without them
+fails acceptance). All passed in KVM run 47245246082 on candidate `af6fb0c`
+(Ubuntu 24.04 guest; all six suites, packet-verdicts included) and again in
+run 47250152268 on `00ff24b`, where firewalld is stopped during the UFW phase
+so the UFW scenarios and capture have UFW alone. Each allow
+comes from the SSH peer (10.0.2.2) to the guest's own address (10.0.2.15); the
+SSH-port allows use a ManyFW default deny, so a new SSH connection after
+Apply proves the allow is effective before it is confirmed.
+
+| Scenario | Proves | Status |
+| --- | --- | --- |
+| `issue55_docker_published_allow_applies` | Docker in iptables mode with a published port (`--publish 18081:8080`, DNAT verified in `iptables-save -t nat`): an INPUT allow on another port (tcp/22) applies, a new SSH connection passes it under default deny, and foreign nftables and Docker iptables state are unchanged | Passed (47245246082, `af6fb0c`) |
+| `issue55_docker_published_port_allow_refused` | An allow for the published port itself is refused before mutation (`translates the allowed traffic to`), owned table unchanged | Passed (47245246082, `af6fb0c`) |
+| `issue55_foreign_drop_refuses_allow` | A guest listener on tcp/65436 is reached from the host through a temporary QEMU `hostfwd` (the guest sees the SSH peer as source). With a foreign `inet` input chain dropping tcp/65436 the connection fails, and the allow for it is refused before mutation (`conflicts with foreign rule table issue55_foreign chain input hook Input priority 0`), owned table unchanged; after the foreign table is removed the same allow applies under a ManyFW default deny (the bundle allows tcp/22 and tcp/65436 from the SSH peer, so SSH stays allowed) and the listener is reached before confirmation, so the allow itself admits the traffic | Passed (47245246082, `af6fb0c`) |
+| `issue55_ufw_permitted_allow_applies` | UFW active over iptables-nft (`default deny incoming`, `allow 22/tcp`): an allow UFW also permits applies and a new SSH connection passes it under default deny. | Passed (47245246082, `af6fb0c`) |
+| `issue55_ufw_dropped_allow_refused` | On the same UFW host an allow for tcp/65436 is refused before mutation by UFW's INPUT drop policy (`conflicts with foreign drop policy table filter chain INPUT hook Input priority 0`), owned table unchanged | Passed (47245246082, `af6fb0c`) |
+| `issue55_firewalld_permitted_allow_applies` | firewalld active (nftables backend, zone `public` with `ssh`, Docker's iptables rules present): an allow firewalld also permits (tcp/22) applies and a new SSH connection passes it under default deny | Passed (47245246082, `af6fb0c`) |
+| `issue55_firewalld_dropped_allow_refused` | On the same firewalld host the guest listener on tcp/65436 is not reachable from the SSH peer (firewalld rejects it), and an allow for it is refused before mutation as a possible conflict naming `table firewalld chain`, `hook Input priority 10 handle` and the cannot-be-fully-analyzed resolution text; owned table unchanged | Passed (47245246082, `af6fb0c`) |
+
+IPv6 and ICMP allows are not exercised on the guest (not cheap in this
+suite); they are covered locally only.
+
+**Real captures.** The suite saves, with stable names, exactly what the
+conflict analysis consumes on each host shape. Those of run 47245246082 are
+committed (the UFW capture from run 47250152268, UFW alone) as fixtures in `crates/manyfw-cli/src/nft_apply/fixtures/conflicts/captured/`
+(provenance in the README there):
+`issue55-capture-<shape>-ruleset.json` (`nft --json list ruleset`),
+`-iptables-save-v4.txt` and `-ip6tables-save-v6.txt` (`iptables-save -c`,
+`ip6tables-save -c`), `-save-versions.txt` (`iptables-save --version`,
+`ip6tables-save --version`), `-legacy-tables-v4.txt` /
+`-legacy-tables-v6.txt` (`/proc/net/ip*_tables_names`),
+`-iptables-legacy-save-v4.txt` / `-ip6tables-legacy-save-v6.txt` (when
+legacy tables are active), and `-addresses.json` (`ip -j address`). Shapes:
+`docker-iptables-published`, `docker-nftables-published`,
+`foreign-input-drop`, `ufw-with-docker-iptables`,
+`firewalld-with-docker-iptables`, and `legacy-active` (taken in the existing
+`legacy_readable_nonconflicting_apply` scenario, whose mark is unchanged).
+
+Local, unprivileged coverage of the same shapes is in
+`crates/manyfw-cli/src/nft_apply/conflict_fixtures/captured.rs` (planner and
+Apply validation over the real captures: every allow above, with the same
+outcome and refusal text, using the captured addresses as the host's local
+sources), `crates/manyfw-cli/src/nft_apply/conflict_fixtures.rs` (the
+synthesized rulesets in `nft_apply/fixtures/conflicts/`, for shapes the
+captures lack) and `crates/manyfw-core/src/backend/paths/tests.rs`.
+

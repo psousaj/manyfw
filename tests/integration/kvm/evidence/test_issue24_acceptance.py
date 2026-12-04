@@ -829,6 +829,11 @@ class RecoverySuiteContractTests(unittest.TestCase):
     def test_every_seam3_scenario_is_marked_by_the_suite(self):
         self.assertEqual(acceptance.SEAM3_RECOVERY - self.marked_scenarios(), set())
 
+    def test_issue55_scenarios_are_required_critical_and_marked(self):
+        self.assertTrue(acceptance.ISSUE55_RECOVERY <= acceptance.RECOVERY)
+        self.assertEqual(acceptance.ISSUE55_RECOVERY - set(self.suite_critical()), set())
+        self.assertEqual(acceptance.ISSUE55_RECOVERY - self.marked_scenarios(), set())
+
     def test_submitter_death_scenario_is_required_and_marked(self):
         name = 'cli_kill_before_commit_kills_submitter'
         self.assertIn(name, acceptance.RECOVERY)

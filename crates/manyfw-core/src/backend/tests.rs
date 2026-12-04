@@ -58,6 +58,7 @@ fn input(capability: CapabilityState) -> PlannerInput {
             },
         ],
         rules: Vec::new(),
+        ruleset: None,
         limitations: Vec::new(),
     };
     let capabilities = crate::fixtures::capabilities(capability);
@@ -98,7 +99,8 @@ fn observed_drop_rule(family: AddressFamily, priority: i32) -> ObservedFirewallR
 
 #[test]
 fn foreign_drop_blocks_allow_at_any_priority_with_actionable_location() {
-    for priority in [-400, 1000] {
+    // Before and after ManyFW's chain, before the srcnat priority 100.
+    for priority in [-400, 50] {
         let mut fixture = input(CapabilityState::Supported);
         fixture.policy.zones.get_mut("lan").unwrap().subnets =
             vec!["192.0.2.0/24".parse().unwrap()];
@@ -135,6 +137,47 @@ fn foreign_drop_blocks_allow_at_any_priority_with_actionable_location() {
 }
 
 #[test]
+fn flat_source_match_after_srcnat_is_never_proof_of_a_difference() {
+    // Issue #55: a flat observation does not show source translations. After
+    // the srcnat priority an INPUT chain may see a translated source, so its
+    // source match proves neither a difference nor, partly, an overlap.
+    let mut fixture = input(CapabilityState::Supported);
+    fixture.policy.zones.get_mut("lan").unwrap().subnets = vec!["192.0.2.0/24".parse().unwrap()];
+    for (foreign_source, before) in [("192.0.2.128/25", 100), ("198.51.100.0/24", 100)] {
+        let mut foreign = observed_drop_rule(AddressFamily::Ipv4, before);
+        foreign.source_subnets = vec![foreign_source.parse().unwrap()];
+        foreign.priority = Some(1000);
+        fixture.backend.observation.rules = vec![foreign];
+        let plan = Planner::plan(&fixture);
+        assert!(
+            plan.operations.iter().any(|operation| matches!(
+                operation,
+                PlanOperation::Diagnostic { code, detail }
+                    if code == "foreign_drop_possible_conflict" && detail.contains("priority 1000")
+            )),
+            "{foreign_source}: {:#?}",
+            plan.operations
+        );
+    }
+    // At the srcnat priority itself the order is unspecified: still no
+    // proof of a difference.
+    let mut foreign = observed_drop_rule(AddressFamily::Ipv4, 100);
+    foreign.source_subnets = vec!["198.51.100.0/24".parse().unwrap()];
+    fixture.backend.observation.rules = vec![foreign.clone()];
+    assert!(matches!(
+        Planner::plan(&fixture).applicability,
+        PlanApplicability::Blocked { .. }
+    ));
+    // Before srcnat the comparison stays exact: disjoint, no refusal.
+    foreign.priority = Some(50);
+    fixture.backend.observation.rules = vec![foreign];
+    assert_eq!(
+        Planner::plan(&fixture).applicability,
+        PlanApplicability::Applicable
+    );
+}
+
+#[test]
 fn unanalyzable_foreign_drop_is_a_blocking_possible_conflict() {
     let mut fixture = input(CapabilityState::Supported);
     fixture.policy.zones.get_mut("lan").unwrap().subnets = vec!["192.0.2.0/24".parse().unwrap()];
@@ -167,7 +210,7 @@ fn foreign_drop_conflicts_cover_ipv4_and_ipv6_and_refuse_the_whole_plan() {
         second_rule.id = "r2".into();
         second_rule.priority = 20;
         fixture.policy.rules.push(second_rule);
-        let mut foreign = observed_drop_rule(family, 500);
+        let mut foreign = observed_drop_rule(family, 50);
         foreign.source_subnets = vec![foreign_subnet.parse().unwrap()];
         fixture.backend.observation.rules = vec![foreign];
 
@@ -235,15 +278,80 @@ fn prerouting_drop_conflicts_with_later_input_allow() {
 }
 
 #[test]
-fn postrouting_drop_is_relevant_only_after_forward_allows() {
+fn postrouting_drop_is_relevant_to_forward_and_locally_generated_input_allows() {
     let mut fixture = input(CapabilityState::Supported);
     fixture.policy.zones.get_mut("lan").unwrap().subnets = vec!["192.0.2.0/24".parse().unwrap()];
     let mut foreign = observed_drop_rule(AddressFamily::Ipv4, 100);
     foreign.hook = Hook::Postrouting;
     fixture.backend.observation.rules = vec![foreign.clone()];
+    // Without the local routing table this host's sources are unknown:
+    // every allowed source may be local.
+    assert!(matches!(
+        Planner::plan(&fixture).applicability,
+        PlanApplicability::Blocked { .. }
+    ));
+    // The local table holds only loopback: no address of this host is an
+    // allowed source, so no allowed traffic is locally generated and the
+    // POSTROUTING drop is off its path.
+    let mut host = fixture.observation.host();
+    host.routes.records.push(crate::host::NetworkRoute {
+        family: crate::host::IpFamily::Ipv4,
+        destination: "127.0.0.0".parse().unwrap(),
+        prefix_length: 8,
+        gateway: None,
+        interface_index: None,
+        interface_name: Some("lo".into()),
+        table: Some(255),
+        metric: None,
+        route_type: crate::host::RouteType::Local,
+    });
+    fixture.observation =
+        snapshot::ObservationSnapshot::compose(fixture.observation.docker(), host);
+    assert_eq!(
+        Planner::plan(&fixture).applicability,
+        PlanApplicability::Applicable
+    );
+    // This host holds an allowed source address.
+    let mut host = fixture.observation.host();
+    host.addresses.records.push(crate::host::InterfaceAddress {
+        interface_index: None,
+        interface_name: None,
+        address: "192.0.2.10".parse().unwrap(),
+        prefix_length: Some(24),
+        scope: crate::host::AddressScope::Global,
+    });
+    fixture.observation =
+        snapshot::ObservationSnapshot::compose(fixture.observation.docker(), host);
 
+    // Issue #55 limit 2: locally generated traffic crosses POSTROUTING before
+    // it is looped back to INPUT, so the drop may defeat the INPUT allow.
     let input_plan = Planner::plan(&fixture);
-    assert_eq!(input_plan.applicability, PlanApplicability::Applicable);
+    assert!(matches!(
+        input_plan.applicability,
+        PlanApplicability::Blocked { .. }
+    ));
+    assert!(input_plan.operations.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::Diagnostic { code, detail }
+            if code == "foreign_drop_possible_conflict" && detail.contains("hook Postrouting")
+    )));
+    // A flat observation hides source translations, and a POSTROUTING chain
+    // may run before one: its source match never proves a difference.
+    let mut other_source = foreign.clone();
+    other_source.source_subnets = vec!["198.51.100.0/24".parse().unwrap()];
+    fixture.backend.observation.rules = vec![other_source];
+    assert!(matches!(
+        Planner::plan(&fixture).applicability,
+        PlanApplicability::Blocked { .. }
+    ));
+    // Another protocol is never translated: that drop is off the path.
+    let mut other_protocol = foreign.clone();
+    other_protocol.protocol = Some(Protocol::Udp);
+    fixture.backend.observation.rules = vec![other_protocol];
+    assert_eq!(
+        Planner::plan(&fixture).applicability,
+        PlanApplicability::Applicable
+    );
 
     let mut operations = input_plan.operations;
     let forward_allow = operations
@@ -253,10 +361,17 @@ fn postrouting_drop_is_relevant_only_after_forward_allows() {
     if let PlanOperation::EnsureRule { path, .. } = forward_allow {
         *path = PacketPath::Forward;
     }
-    let conflicts = analyze_foreign_rules(&operations, &[foreign]);
+    // Before srcnat a POSTROUTING chain sees the source FORWARD saw.
+    let mut before_srcnat = foreign.clone();
+    before_srcnat.priority = Some(50);
+    let conflicts = analyze_foreign_rules(&operations, &[before_srcnat]);
     assert_eq!(conflicts.blocking.len(), 1);
     assert_eq!(conflicts.blocking[0].code, "foreign_drop_conflict");
     assert!(conflicts.blocking[0].detail.contains("hook Postrouting"));
+    // From srcnat on it may see a translated one: still refused, possibly.
+    let conflicts = analyze_foreign_rules(&operations, &[foreign]);
+    assert_eq!(conflicts.blocking.len(), 1);
+    assert_eq!(conflicts.blocking[0].code, "foreign_drop_possible_conflict");
 }
 
 #[test]
@@ -898,6 +1013,7 @@ fn observation_set_conversion_carries_partial_coverage_and_conservative_states()
                 hook: Some(Hook::Input),
             }],
             rules: Vec::new(),
+            ruleset: None,
             limitations: vec![],
         }],
         complete: CapabilityState::Unknown,
@@ -991,6 +1107,7 @@ fn complete_observations_distinguish_supported_and_absent_hooks() {
                 hook: Some(Hook::Input),
             }],
             rules: Vec::new(),
+            ruleset: None,
             limitations: Vec::new(),
         }],
         complete: CapabilityState::Supported,
@@ -2165,4 +2282,128 @@ fn plan_is_read_only_with_respect_to_input_fixture() {
     let before = input.clone();
     let _ = Planner::plan(&input);
     assert_eq!(input, before);
+}
+
+/// A plain Ubuntu 24.04 host's routes as the rtnetlink reader maps them (see
+/// `the_general_route_reader_reads_real_dumps_completely` in manyfw-linux):
+/// complete, every type classified.
+fn real_host_routes() -> Vec<crate::host::NetworkRoute> {
+    use crate::host::{IpFamily, NetworkRoute, RouteType};
+    let route = |destination: &str,
+                 prefix_length: u8,
+                 gateway: Option<&str>,
+                 table: u32,
+                 metric: Option<u32>,
+                 route_type: RouteType| {
+        let destination: std::net::IpAddr = destination.parse().unwrap();
+        NetworkRoute {
+            family: if destination.is_ipv4() {
+                IpFamily::Ipv4
+            } else {
+                IpFamily::Ipv6
+            },
+            destination,
+            prefix_length,
+            gateway: gateway.map(|value| value.parse().unwrap()),
+            interface_index: Some(2),
+            interface_name: Some("enp0s2".into()),
+            table: Some(table),
+            metric,
+            route_type,
+        }
+    };
+    vec![
+        route(
+            "0.0.0.0",
+            0,
+            Some("10.0.2.2"),
+            254,
+            Some(100),
+            RouteType::Unicast,
+        ),
+        route("10.0.2.0", 24, None, 254, Some(100), RouteType::Unicast),
+        route("172.17.0.0", 16, None, 254, None, RouteType::Unicast),
+        route("10.0.2.15", 32, None, 255, None, RouteType::Local),
+        route("10.0.2.255", 32, None, 255, None, RouteType::Broadcast),
+        route("127.0.0.0", 8, None, 255, None, RouteType::Local),
+        route("fec0::", 64, None, 254, Some(100), RouteType::Unicast),
+        route("::", 0, Some("fe80::2"), 254, Some(100), RouteType::Unicast),
+        route("::1", 128, None, 255, Some(0), RouteType::Local),
+        route("fec0::", 128, None, 255, Some(0), RouteType::Anycast),
+        route("ff00::", 8, None, 255, Some(256), RouteType::Multicast),
+    ]
+}
+
+#[test]
+fn complete_real_host_routes_give_the_plan_a_route_free_host_gives() {
+    // The planner decides nothing from route records beyond their
+    // completeness and, for the local-origin path, which prefixes are local:
+    // a real host's complete routes change no decision.
+    let baseline = input(CapabilityState::Supported);
+    let mut real = baseline.clone();
+    let mut host = real.observation.host();
+    host.routes = crate::fixtures::host_dimension(real_host_routes());
+    real.observation =
+        crate::snapshot::ObservationSnapshot::compose(real.observation.docker(), host);
+    let (expected, plan) = (Planner::plan(&baseline), Planner::plan(&real));
+    assert_eq!(plan.applicability, PlanApplicability::Applicable);
+    assert_eq!(plan.applicability, expected.applicability);
+    assert_eq!(plan.operations, expected.operations);
+    assert_eq!(plan.unknowns, expected.unknowns);
+
+    // The same routes with one the reader cannot represent (a multipath
+    // route marks the dimension partial): the plan is blocked, as before.
+    let mut partial = real.clone();
+    let mut host = partial.observation.host();
+    host.routes.completeness = crate::host::Completeness::Partial;
+    host.routes.outcome = crate::host::CollectionOutcome::Partial;
+    host.routes.limitations = vec![
+        crate::host::Limitation::CurrentNamespaceOnly,
+        crate::host::Limitation::PolicyRoutingIncomplete,
+        crate::host::Limitation::UnsupportedDimension,
+    ];
+    partial.observation =
+        crate::snapshot::ObservationSnapshot::compose(partial.observation.docker(), host);
+    let blocked = Planner::plan(&partial);
+    assert!(matches!(
+        blocked.applicability,
+        PlanApplicability::Blocked { .. }
+    ));
+    assert!(
+        blocked
+            .unknowns
+            .iter()
+            .any(|detail| detail == "host routes coverage is incomplete")
+    );
+}
+
+#[test]
+fn plan_time_local_sources_count_anycast_and_unclassified_routes() {
+    use crate::host::{IpFamily, NetworkRoute, RouteType};
+    let route = |destination: &str, prefix_length: u8, route_type: RouteType| NetworkRoute {
+        family: IpFamily::Ipv6,
+        destination: destination.parse().unwrap(),
+        prefix_length,
+        gateway: None,
+        interface_index: None,
+        interface_name: None,
+        table: Some(255),
+        metric: None,
+        route_type,
+    };
+    let sources = super::host_local_sources(
+        &["::1".parse().unwrap()],
+        &[
+            route("fd00::", 128, RouteType::Anycast),
+            route("ff00::", 8, RouteType::Multicast),
+            route("2001:db8::", 64, RouteType::Other),
+            route("2001:db8:1::", 64, RouteType::Throw),
+        ],
+    )
+    .unwrap();
+    let expected: Vec<ipnet::IpNet> = ["::1/128", "2001:db8::/64", "fd00::/128"]
+        .iter()
+        .map(|value| value.parse().unwrap())
+        .collect();
+    assert_eq!(sources, expected);
 }

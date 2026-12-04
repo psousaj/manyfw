@@ -54,9 +54,12 @@ reachability or complete behavior for every firewall manager and packet path.
 The owner approved publishing v0.4.0 with the experimental scope on
 2026-12-03. The unchecked items below were not release gates for that scope:
 host enforcement outside disposable guests, including owned-chain
-reconciliation with Docker and confirmation for real remote changes, moves to
-[#54](https://github.com/psousaj/manyfw/issues/54), and Tailscale stays in
-[#42](https://github.com/psousaj/manyfw/issues/42). The completed work
+reconciliation with Docker and confirmation for real remote changes, and
+interface-specific (Tailscale) validation. Both follow-ups were closed as not
+planned by owner decision (2026-12-03): a firewall must close the gaps between
+interfaces regardless of which interface it is, so no interface gets its own
+validation pipeline ([#54](https://github.com/psousaj/manyfw/issues/54),
+[#42](https://github.com/psousaj/manyfw/issues/42)). The completed work
 validates only the named experimental subset; it does not imply complete Linux
 enforcement or authorize production enforcement.
 
@@ -69,7 +72,7 @@ enforcement or authorize production enforcement.
 - [x] Implement the scoped experimental nftables Apply from #23, with dedicated architecture/security review and real disposable-KVM confirmation/timeout evidence ([validation](validation/issue-23/issue23-mfw-20261107T174332Z-427044/)); it remains non-production and opt-in. GitHub #23 is closed.
 - [x] Complete issue #24 Milestone B against the production CLI/supervisor from #23: successful apply/confirmation, CLI/supervisor/network interruption, timeout, partial mutation, recovery ownership/concurrency, and deterministic restoration ([final evidence](TEST-MATRIX.md#issue-24-final-generic-linux-evidence))
 - [x] Complete and review the bounded generic #24 Linux packet/recovery contract: exact INPUT selectors and verdict composition, corrupt checkpoint, ownership divergence, Docker modes, UFW/firewalld, manager concurrency, no-global-flush verification, and flowtable refusal ([contract](specs/issue-24-linux-enforcement.md), [evidence](TEST-MATRIX.md#issue-24-final-generic-linux-evidence))
-- [ ] Separately complete the local Tailscale compatibility contract before claiming Tailscale support; external tailnet access is not a generic acceptance prerequisite
+- [ ] ~~Separately complete the local Tailscale compatibility contract~~ — not planned (owner decision 2026-12-03, #42): no interface-specific validation; Tailscale is not claimed and is treated like any other interface
 - [x] Issue #8 bounded generic Linux guarded-apply acceptance; systemd packet/recovery/Docker IP-change evidence and OpenRC recovery evidence are recorded in [ADR-0005](adr/0005-scoped-experimental-nftables-apply.md#parent-8-openrc-supervisor-follow-up-2026-11-09) and the [test matrix](TEST-MATRIX.md#parent-8-openrc-supervisor-acceptance-2026-11-09). Verified systemd and OpenRC are supported experimental integrations; unknown service managers refuse Apply. This does not authorize production or expand support to unknown supervisors.
 
 v0.4.0 is published by a manual dispatch, since its version merged before the
@@ -106,8 +109,8 @@ closed with the isolated planner acceptance recorded in the test matrix. Issue
 #8 is closed for its bounded generic Linux acceptance after isolated systemd and
 OpenRC validation; its formal completion is recorded in GitHub and the test
 matrix. Verified systemd and OpenRC are supported experimental integrations;
-unknown supervisors remain unsupported. Tailscale remains separate in #42, and
-production authorization remains false.
+unknown supervisors remain unsupported. No interface-specific (Tailscale)
+contract is planned (#42 closed), and production authorization remains false.
 
 ### nftables-only backend (ADR-0006; accepted 2026-12-03, experimental scope)
 

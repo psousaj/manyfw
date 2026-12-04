@@ -25,9 +25,15 @@ pub enum FirewallObservationError {
     },
 }
 
+mod structured;
+pub use structured::{IptablesNftDumps, nft_foreign_ruleset};
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LegacyFirewallObservation {
     pub rules: Vec<ObservedFirewallRule>,
+    /// The same rules as ordered chains, user chains included, for the path
+    /// analysis.
+    pub chains: Vec<manyfw_core::backend::ForeignChain>,
     pub limitations: Vec<String>,
     /// Readable legacy rules whose target can take a packet away from the
     /// forward hook (`TPROXY`, `NFQUEUE`, `QUEUE`), as `table chain TARGET`.
@@ -1639,11 +1645,54 @@ fn iptables_ports_exclude(value: &str, port: u16) -> bool {
 /// Observe active xtables-legacy state using kernel table names and fixed
 /// read-only save commands. Unknown active state is returned as a limitation.
 pub fn observe_legacy_firewall() -> LegacyFirewallObservation {
-    let (rules, limitations, diverting_targets) = collect_iptables_legacy(&ProcessRunner);
+    let (rules, chains, limitations, diverting_targets) = collect_iptables_legacy(&ProcessRunner);
     LegacyFirewallObservation {
         rules,
+        chains,
         limitations,
         diverting_targets,
+    }
+}
+
+/// The legacy observation one `iptables-legacy-save` dump yields, exactly as
+/// [`observe_legacy_firewall`] reads it; `None` when the dump does not parse.
+pub fn legacy_observation_from_dump(
+    bytes: &[u8],
+    family: AddressFamily,
+    active_tables: &[String],
+) -> Option<LegacyFirewallObservation> {
+    let rules = parse_iptables_legacy(bytes, family, active_tables)?;
+    let chains = structured::legacy_chains(std::str::from_utf8(bytes).ok()?, family)?;
+    Some(LegacyFirewallObservation {
+        rules,
+        chains,
+        limitations: Vec::new(),
+        diverting_targets: legacy_diverting_targets(bytes),
+    })
+}
+
+/// `iptables-save` and `ip6tables-save` dumps when those commands are the
+/// iptables-nft frontend (their `--version` names `nf_tables`). They give
+/// the parameters of xtables extensions that nft JSON shows only by name.
+/// A family whose frontend is another variant, or whose dump cannot be read,
+/// is absent: its xtables expressions then stay unknown.
+pub fn observe_iptables_nft_dumps() -> IptablesNftDumps {
+    iptables_nft_dumps(&ProcessRunner)
+}
+
+fn iptables_nft_dumps(runner: &dyn ReadOnlyRunner) -> IptablesNftDumps {
+    // The variant of the save command itself decides: `iptables` and
+    // `iptables-save` are separate alternatives on some distributions.
+    let dump = |save: &'static str| {
+        let variant = runner.run(save, &["--version"]).ok()?;
+        if !String::from_utf8_lossy(&variant).contains("nf_tables") {
+            return None;
+        }
+        String::from_utf8(runner.run(save, &["-c"]).ok()?).ok()
+    };
+    IptablesNftDumps {
+        ipv4: dump("iptables-save"),
+        ipv6: dump("ip6tables-save"),
     }
 }
 
@@ -1775,7 +1824,8 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
         .run("ip6tables", &["--version"])
         .ok()
         .and_then(|value| parse_version(&value));
-    let (legacy_rules, mut limitations, _) = collect_iptables_legacy(runner);
+    let (legacy_rules, legacy_chains, mut limitations, _) = collect_iptables_legacy(runner);
+    let dumps = iptables_nft_dumps(runner);
     let mut iptables_material = Vec::new();
     if let Ok(bytes) = &ip4 {
         iptables_material.extend_from_slice(b"ipv4\0");
@@ -1803,6 +1853,15 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
         Ok(bytes) => match parse_nftables(&bytes) {
             Some(mut value) => {
                 value.rules.extend(legacy_rules);
+                let mut ruleset = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    Ok(document) => nft_foreign_ruleset(&document, &dumps),
+                    Err(_) => manyfw_core::backend::ForeignRuleset {
+                        unanalysable: vec!["the nftables listing is not JSON".into()],
+                        ..Default::default()
+                    },
+                };
+                ruleset.chains.extend(legacy_chains);
+                value.ruleset = Some(ruleset);
                 value.version = nft_version.clone();
                 value.generation = ruleset_generation(&bytes);
                 limitations.extend(value.limitations.iter().cloned());
@@ -1919,10 +1978,16 @@ fn ruleset_generation(bytes: &[u8]) -> u64 {
     )
 }
 
-fn collect_iptables_legacy(
-    runner: &dyn ReadOnlyRunner,
-) -> (Vec<ObservedFirewallRule>, Vec<String>, Vec<String>) {
+type LegacyCollection = (
+    Vec<ObservedFirewallRule>,
+    Vec<manyfw_core::backend::ForeignChain>,
+    Vec<String>,
+    Vec<String>,
+);
+
+fn collect_iptables_legacy(runner: &dyn ReadOnlyRunner) -> LegacyCollection {
     let mut rules = Vec::new();
+    let mut chains = Vec::new();
     let mut limitations = Vec::new();
     let mut diverting = Vec::new();
     for (family, program) in [
@@ -1943,12 +2008,18 @@ fn collect_iptables_legacy(
             }
         };
         match runner.run(program, &["-c"]) {
-            Ok(bytes) => match parse_iptables_legacy(&bytes, family, &table_names) {
-                Some(mut observed) => {
+            Ok(bytes) => match (
+                parse_iptables_legacy(&bytes, family, &table_names),
+                std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| structured::legacy_chains(text, family)),
+            ) {
+                (Some(mut observed), Some(mut structured)) => {
                     rules.append(&mut observed);
+                    chains.append(&mut structured);
                     diverting.extend(legacy_diverting_targets(&bytes));
                 }
-                None => limitations.push(format!(
+                _ => limitations.push(format!(
                     "{program} state is active but unreadable or unparseable"
                 )),
             },
@@ -1959,7 +2030,7 @@ fn collect_iptables_legacy(
             )),
         }
     }
-    (rules, limitations, diverting)
+    (rules, chains, limitations, diverting)
 }
 
 /// `table chain TARGET` for every rule in an `iptables-save` dump whose
@@ -2456,6 +2527,7 @@ fn parse_nftables(bytes: &[u8]) -> Option<BackendObservation> {
         hooks,
         resources,
         rules,
+        ruleset: None,
         limitations,
     })
 }
@@ -3318,6 +3390,7 @@ fn parse_iptables(bytes: &[u8], family: AddressFamily) -> Option<BackendObservat
         hooks,
         resources,
         rules: Vec::new(),
+        ruleset: None,
         limitations: vec![
             "iptables-save does not expose reliable hook priority or chain ownership metadata"
                 .into(),

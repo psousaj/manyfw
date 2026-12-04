@@ -136,12 +136,21 @@ Current limits:
   reports when the publication itself moves or disappears, and then you
   re-plan;
 - no OUTPUT rules, no FORWARD allows, no NAT;
-- Tailscale interoperability is not validated;
-- the conflict check that refuses an allow a foreign rule could defeat has
-  known gaps: packet-field rewrites, local-origin paths and NAT statements can
-  hide a conflict, and Docker published ports (iptables mode) or a UFW or
-  firewalld INPUT chain can refuse an allow that would work
-  ([#55](https://github.com/psousaj/manyfw/issues/55));
+- no interface gets its own validation: Tailscale, WireGuard, veth or any
+  other interface is treated like the rest, and its manager's rules like any
+  other foreign rules; there is no interface-specific support claim;
+- the conflict check that refuses an allow a foreign rule could defeat
+  follows the allow through foreign chains, NAT, and locally generated
+  traffic, and admits allows UFW, firewalld, or Docker also permit, but it
+  still refuses some allows that would work: every IPv6 allow on a default
+  UFW or firewalld host, allows behind matches it cannot decide, allows
+  naming no destination next to Docker's per-container drops, and allows from
+  a source a local NAT rule rewrites. It assumes one traversal of the hooks
+  and local delivery through the local routing table (no VRF or re-injected
+  traffic), and two scope choices await confirmation: `invalid`/`untracked`
+  TCP and UDP packets, and locally generated traffic from a source this host
+  does not hold, are outside an allow's traffic ([spec](docs/specs/nftables-by-default.md#conflict-analysis-path-model-and-decisions-issue-55),
+  [#55](https://github.com/psousaj/manyfw/issues/55));
 - planner inputs are produced by the integration harness today; there is no
   end-user command yet that builds one from a policy and a snapshot;
 - upgrade only with no pending transaction: Apply refuses a recovery worker

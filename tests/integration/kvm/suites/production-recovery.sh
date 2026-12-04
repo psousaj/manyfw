@@ -171,6 +171,11 @@ critical = [
     "forward_check_detects_drift_iptables",
     "ufw_reload_preserves_manyfw", "firewalld_reload_preserves_manyfw",
     "legacy_readable_nonconflicting_apply",
+    # Issue #55 conflict-analysis scenarios.
+    "issue55_docker_published_allow_applies", "issue55_docker_published_port_allow_refused",
+    "issue55_foreign_drop_refuses_allow", "issue55_ufw_permitted_allow_applies",
+    "issue55_ufw_dropped_allow_refused", "issue55_firewalld_permitted_allow_applies",
+    "issue55_firewalld_dropped_allow_refused",
 ]
 reported = {scenario: statuses.get(scenario, "NotRun") for scenario in critical}
 completed = len(sys.argv) > 3 and sys.argv[3] == "complete"
@@ -198,6 +203,11 @@ docker_native_forward_policy_v6=""
 guest_clock_skewed=no
 firewall_manager_test_started=no
 legacy_rule_inserted=no
+issue55_container_started=no
+issue55_foreign_table_added=no
+issue55_listener_started=no
+issue55_hostfwd_added=no
+issue55_forward_port=""
 ssh_loss_observed=0
 issue51_diagnostic_name=""
 issue51_capture_log=""
@@ -267,6 +277,22 @@ cleanup() {
             # is intentionally retained for diagnostics until the guest is destroyed.
             vm_ssh sudo bash -c 'set -e; if command -v ufw >/dev/null; then ufw --force disable; fi; if systemctl cat firewalld.service >/dev/null 2>&1; then systemctl disable --now firewalld.service; fi' \
                 >/dev/null 2>&1 || record_cleanup_failure 'disable test-owned UFW/firewalld manager'
+        fi
+        if [[ "$issue55_container_started" == yes ]]; then
+            vm_ssh sudo docker rm --force issue55-published >/dev/null 2>&1 \
+                || record_cleanup_failure 'remove the issue #55 published container'
+        fi
+        if [[ "$issue55_hostfwd_added" == yes ]]; then
+            issue55_hostfwd remove "$issue55_forward_port" >/dev/null 2>&1 \
+                || record_cleanup_failure 'remove the issue #55 QEMU host forward'
+        fi
+        if [[ "$issue55_listener_started" == yes ]]; then
+            vm_ssh sudo systemctl stop mfw-issue55-listener.service >/dev/null 2>&1 \
+                || record_cleanup_failure 'stop the issue #55 guest listener'
+        fi
+        if [[ "$issue55_foreign_table_added" == yes ]]; then
+            vm_ssh sudo /usr/sbin/nft delete table inet issue55_foreign >/dev/null 2>&1 \
+                || record_cleanup_failure 'remove the issue #55 foreign drop table'
         fi
         if [[ "$legacy_rule_inserted" == yes ]]; then
             vm_ssh sudo iptables-legacy -w -D INPUT -p tcp --dport 65499 -j DROP >/dev/null 2>&1 \
@@ -596,6 +622,30 @@ capture_remote_evidence() {
         rm -f -- "$temporary_path"
         return 1
     fi
+}
+# Issue #55: real captures of exactly what the conflict analysis consumes, with
+# stable names, so they can later be committed as fixtures
+# (crates/manyfw-cli/src/nft_apply/fixtures/conflicts/README.md): the nft
+# listing, the iptables-nft frontend dumps and their variant, readable
+# iptables-legacy dumps when legacy tables are active, and the host addresses.
+issue55_capture() {
+    local prefix="$evidence/issue55-capture-$1"
+    vm_ssh sudo nft --json list ruleset >"$prefix-ruleset.json"
+    vm_ssh sudo bash -c 'iptables-save --version; ip6tables-save --version' \
+        >"$prefix-save-versions.txt"
+    vm_ssh sudo iptables-save -c >"$prefix-iptables-save-v4.txt"
+    vm_ssh sudo ip6tables-save -c >"$prefix-ip6tables-save-v6.txt"
+    vm_ssh sudo bash -c 'cat /proc/net/ip_tables_names 2>/dev/null || true' \
+        >"$prefix-legacy-tables-v4.txt"
+    vm_ssh sudo bash -c 'cat /proc/net/ip6_tables_names 2>/dev/null || true' \
+        >"$prefix-legacy-tables-v6.txt"
+    if [[ -s "$prefix-legacy-tables-v4.txt" ]]; then
+        vm_ssh sudo iptables-legacy-save -c >"$prefix-iptables-legacy-save-v4.txt"
+    fi
+    if [[ -s "$prefix-legacy-tables-v6.txt" ]]; then
+        vm_ssh sudo ip6tables-legacy-save -c >"$prefix-ip6tables-legacy-save-v6.txt"
+    fi
+    vm_ssh ip -j address show >"$prefix-addresses.json"
 }
 source "$KVM_DIR/lib/docker-forward.sh"
 # shellcheck source=../lib/docker-forward-recovery.sh
@@ -1387,6 +1437,14 @@ else
     [[ "$docker_firewall_backend" == nftables ]] \
         || die "Docker did not report native nftables firewall mode: $docker_firewall_backend"
     manager_coexistence docker-native
+    # Issue #55 capture: native nftables mode with a published port.
+    issue55_container_started=yes
+    vm_ssh sudo docker run --detach --restart=no --name issue55-published \
+        --publish 18081:8080 python:3.12-alpine python3 -m http.server 8080 \
+        >"$evidence/issue55-native-container-id.txt"
+    issue55_capture docker-nftables-published
+    vm_ssh sudo docker rm --force issue55-published >/dev/null
+    issue55_container_started=no
     # Switching this already-running test guest from Docker's iptables backend
     # leaves its prior FORWARD policy behind. Native Docker deliberately does
     # not manage iptables; temporarily use an accepting baseline so the test
@@ -1436,6 +1494,250 @@ mark docker_forward_timeout_rollback Passed
 mark rollback_timeliness Passed
 seam3_forward_check_drift iptables
 mark forward_check_detects_drift Passed
+
+# Issue #55: Apply analyses each planned allow along its packet path through
+# the live foreign rules. The allows below come from SSH's own peer under a
+# ManyFW default deny, so a fresh SSH connection after Apply proves the allow
+# is effective; a refusal must leave the ManyFW table exactly as it was.
+issue55_guest_address=$(vm_ssh bash -c 'printf "%s\n" "$SSH_CONNECTION"' | awk 'NR == 1 {print $3}')
+python3 - "$issue55_guest_address" <<'PY'
+import ipaddress, sys
+address = ipaddress.ip_address(sys.argv[1])
+if address.version != 4 or address.is_unspecified or address.is_loopback:
+    raise SystemExit("issue #55 scenarios require the guest's own IPv4 SSH address")
+PY
+# The default action is deny only when the allowed ports (comma-separated)
+# include SSH's own, whose allow keeps the harness connected; every other
+# bundle keeps the default allow.
+issue55_bundle() {
+    local name=$1 port=$2 address=$3 interface=$4 default=allow
+    [[ ",$port," == *,22,* ]] && default=deny
+    MANYFW_TEST_NFT_VERSION="$runtime_nft_version" \
+        MANYFW_TEST_KERNEL_VERSION="$runtime_kernel_version" \
+        TMPDIR="$VM_ROOT/tmp" cargo run --locked --quiet -p manyfw-test-harness \
+        --bin input-apply-bundle -- issue55-allow "$ssh_source/32" "$port" "$address" "$interface" "$default" \
+        >"$evidence/$name-bundle.json"
+    python3 - "$evidence/$name-bundle.json" "$evidence/$name-input.json" <<'PY'
+import json, sys
+bundle = json.load(open(sys.argv[1], encoding="utf-8"))
+with open(sys.argv[2], "w", encoding="utf-8") as target:
+    json.dump(bundle["input"], target, indent=2)
+    target.write("\n")
+PY
+    vm_scp_to "$evidence/$name-input.json" "/tmp/issue55-$name-input.json"
+    vm_ssh sudo manyfw plan --diagnostic-input "/tmp/issue55-$name-input.json" \
+        >"$evidence/$name-plan.json"
+    python3 - "$evidence/$name-bundle.json" "$evidence/$name-plan.json" <<'PY'
+import json, sys
+bundle = json.load(open(sys.argv[1], encoding="utf-8"))
+plan = json.load(open(sys.argv[2], encoding="utf-8"))["plan"]
+if plan.get("applicability") != "Applicable":
+    raise SystemExit(f"issue #55 plan is not applicable: {plan.get('applicability')}")
+rules = [op["EnsureRule"] for op in plan["operations"] if "EnsureRule" in op]
+if len(rules) != 1 or rules[0].get("action") != "Allow":
+    raise SystemExit("issue #55 plan must contain exactly one allow")
+bundle["plan"] = plan
+with open(sys.argv[1], "w", encoding="utf-8") as target:
+    json.dump(bundle, target, indent=2)
+    target.write("\n")
+PY
+    vm_scp_to "$evidence/$name-bundle.json" "/tmp/issue55-$name-bundle.json"
+}
+# Apply, then prove a new SSH connection reaches the guest before confirming.
+# Under a default deny that proves the allow is effective. Without the
+# confirmation the deadline restores the table.
+issue55_apply_and_probe() {
+    local name=$1 reach=${2:-no} output transaction_id token
+    output=$(apply_plan "/tmp/issue55-$name-bundle.json" 60 2>"$evidence/$name-apply-error.txt") \
+        || die "Apply refused the issue #55 allow $name (see $name-apply-error.txt)"
+    save_apply "$name-apply" "$output"
+    transaction_id=$(APPLY_OUTPUT="$output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["transaction_id"])')
+    token=$(APPLY_OUTPUT="$output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["confirmation_token"])')
+    vm_ssh_probe 20 2>"$evidence/$name-ssh-probe.txt" \
+        || die "a new SSH connection did not pass the applied issue #55 allow $name"
+    # Optionally the tcp/65436 listener must be reached through the allow
+    # before confirming (without the confirmation the deadline rolls back).
+    if [[ "$reach" == yes ]]; then
+        issue55_expect_reachable "$name"
+    fi
+    confirm_apply "$transaction_id" "$token" >"$evidence/$name-confirm.json"
+    wait_state confirmed 10 "$transaction_id" >/dev/null
+}
+# Every further argument must appear in the refusal.
+issue55_expect_refusal() {
+    local name=$1 status=0 expected
+    shift
+    seam3_owned_table_snapshot "$evidence/$name-owned-before.json"
+    apply_plan "/tmp/issue55-$name-bundle.json" 60 >"$evidence/$name-refusal.txt" 2>&1 \
+        || status=$?
+    [[ "$status" -ne 0 ]] || die "Apply accepted the issue #55 allow $name that must be refused"
+    for expected in "$@"; do
+        grep -F -- "$expected" "$evidence/$name-refusal.txt" >/dev/null \
+            || die "issue #55 refusal of $name does not name: $expected"
+    done
+    seam3_owned_table_snapshot "$evidence/$name-owned-after.json"
+    assert_same_json_ignoring_counters "$evidence/$name-owned-before.json" \
+        "$evidence/$name-owned-after.json" \
+        || die "the refused issue #55 allow $name changed the ManyFW table"
+}
+# Add or remove a QEMU user-network host forward to guest tcp/65436 through
+# the run's QMP socket.
+issue55_hostfwd() {
+    local action=$1 port=$2 command
+    if [[ "$action" == add ]]; then
+        command="hostfwd_add net0 tcp:127.0.0.1:$port-:65436"
+    else
+        command="hostfwd_remove net0 tcp:127.0.0.1:$port"
+    fi
+    python3 - "$CURRENT_DIR/qmp.sock" "$command" <<'PY'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(sys.argv[1])
+f = s.makefile("rwb", buffering=0)
+json.loads(f.readline())
+f.write(b'{"execute":"qmp_capabilities"}\r\n'); json.loads(f.readline())
+f.write(json.dumps({"execute": "human-monitor-command",
+                    "arguments": {"command-line": sys.argv[2]}}).encode() + b"\r\n")
+while True:
+    response = json.loads(f.readline())
+    if "error" in response:
+        raise SystemExit(response["error"])
+    if "return" in response:
+        text = response["return"].strip()
+        # hostfwd_add prints nothing on success; hostfwd_remove confirms
+        # with "host forwarding rule for ... removed". Anything else failed.
+        if text and not (sys.argv[2].startswith("hostfwd_remove ")
+                         and text.startswith("host forwarding rule for ")
+                         and text.endswith(" removed")):
+            raise SystemExit(f"QEMU refused {sys.argv[2]!r}: {response['return']!r}")
+        break
+PY
+}
+# Whether an HTTP request from the host reaches the guest listener within the
+# given number of seconds.
+issue55_reachable() {
+    local port=$1 seconds=$2
+    curl --fail --silent --max-time "$seconds" "http://127.0.0.1:$port/" >/dev/null 2>&1
+}
+# A guest listener on tcp/65436, reached from the host through a temporary
+# QEMU user-network forward: the guest sees the connection from the SSH peer
+# address, the source the allows name.
+issue55_listener_start() {
+    local listening=no
+    issue55_listener_started=yes
+    vm_ssh sudo systemd-run --unit=mfw-issue55-listener --property=Restart=no \
+        /usr/bin/python3 -m http.server 65436 --bind 0.0.0.0 --directory /tmp >/dev/null
+    issue55_forward_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    issue55_hostfwd add "$issue55_forward_port"
+    issue55_hostfwd_added=yes
+    # The listener starts asynchronously; wait until it listens before the
+    # first reachability probe, and record the guest's view on failure.
+    for _ in $(seq 1 "$(scaled 20)"); do
+        if vm_ssh sudo ss -Hltn 'sport = :65436' | grep -q .; then
+            listening=yes
+            break
+        fi
+        sleep 1
+    done
+    [[ "$listening" == yes ]] || {
+        vm_ssh sudo systemctl status mfw-issue55-listener.service --no-pager \
+            >"$evidence/issue55-listener-status.txt" 2>&1 || true
+        die 'the issue #55 listener on tcp/65436 did not start'
+    }
+}
+issue55_listener_stop() {
+    issue55_hostfwd remove "$issue55_forward_port"
+    issue55_hostfwd_added=no
+    vm_ssh sudo systemctl stop mfw-issue55-listener.service
+    issue55_listener_started=no
+}
+# Require the listener to be reached from the host (a few attempts), keeping
+# the guest's ruleset and the client's error on failure.
+issue55_expect_reachable() {
+    local label=$1
+    for _ in $(seq 1 5); do
+        if issue55_reachable "$issue55_forward_port" 5; then
+            return 0
+        fi
+        sleep 1
+    done
+    vm_ssh sudo nft --json list ruleset >"$evidence/issue55-unreachable-$label-ruleset.json" 2>&1 || true
+    curl --silent --show-error --max-time 5 "http://127.0.0.1:$issue55_forward_port/" \
+        >"$evidence/issue55-unreachable-$label-curl.txt" 2>&1 || true
+    die "the issue #55 listener on tcp/65436 is not reachable ($label)"
+}
+issue55_docker_scenarios() {
+    current_stage=issue55_docker_published_allow_applies
+    vm_ssh sudo docker info --format '{{.FirewallBackend.Driver}}' \
+        >"$evidence/issue55-docker-firewall-backend.txt"
+    grep -qx iptables "$evidence/issue55-docker-firewall-backend.txt" \
+        || die 'issue #55 Docker scenarios require Docker in iptables mode'
+    issue55_container_started=yes
+    vm_ssh sudo docker run --detach --restart=no --name issue55-published \
+        --publish 18081:8080 python:3.12-alpine python3 -m http.server 8080 \
+        >"$evidence/issue55-container-id.txt"
+    vm_ssh sudo iptables-save -t nat >"$evidence/issue55-docker-nat.rules"
+    grep -E -- '--dport 18081 -j DNAT --to-destination [0-9.]+:8080' \
+        "$evidence/issue55-docker-nat.rules" >/dev/null \
+        || die 'Docker did not publish the issue #55 port through a DNAT rule'
+    vm_ssh sudo iptables-save -t raw >"$evidence/issue55-docker-raw.rules"
+    issue55_capture docker-iptables-published
+    vm_ssh sudo nft --json list ruleset >"$evidence/issue55-docker-ruleset-before.json"
+    vm_ssh sudo iptables-save >"$evidence/issue55-docker-before-v4.rules"
+
+    # (a) An allow on another port applies and is effective.
+    issue55_bundle issue55-docker-ssh 22 "$issue55_guest_address" -
+    issue55_apply_and_probe issue55-docker-ssh
+    vm_ssh sudo nft --json list ruleset >"$evidence/issue55-docker-ruleset-after.json"
+    assert_foreign_rules_preserved "$evidence/issue55-docker-ruleset-before.json" \
+        "$evidence/issue55-docker-ruleset-after.json" \
+        || die 'the issue #55 allow changed foreign nftables state'
+    vm_ssh sudo iptables-save >"$evidence/issue55-docker-after-v4.rules"
+    compare_iptables_policy "$evidence/issue55-docker-before-v4.rules" \
+        "$evidence/issue55-docker-after-v4.rules" \
+        || die 'the issue #55 allow changed Docker iptables state'
+    manager_coexistence issue55-docker-baseline
+    mark issue55_docker_published_allow_applies Passed
+
+    # The published port itself is translated to the container, away from
+    # this host's INPUT: an allow for it is refused before mutation.
+    current_stage=issue55_docker_published_port_allow_refused
+    issue55_bundle issue55-docker-published 18081 "$issue55_guest_address" -
+    issue55_expect_refusal issue55-docker-published 'translates the allowed traffic to'
+    mark issue55_docker_published_port_allow_refused Passed
+
+    # (b) The same kind of allow is refused when a foreign rule really drops
+    # it. Once that rule is gone the allow applies, and under a ManyFW
+    # default deny (the bundle allows tcp/22 and tcp/65436 from the SSH peer,
+    # so SSH stays allowed) the listener is reached through it: the allow
+    # itself admits the traffic.
+    current_stage=issue55_foreign_drop_refuses_allow
+    issue55_bundle issue55-foreign-drop 22,65436 "$issue55_guest_address" -
+    issue55_listener_start
+    issue55_expect_reachable before-foreign-drop
+    issue55_foreign_table_added=yes
+    vm_ssh sudo /usr/sbin/nft -f - <<'NFT'
+add table inet issue55_foreign
+add chain inet issue55_foreign input { type filter hook input priority 0; policy accept; }
+add rule inet issue55_foreign input tcp dport 65436 drop
+NFT
+    issue55_capture foreign-input-drop
+    # The foreign rule really drops it.
+    if issue55_reachable "$issue55_forward_port" 3; then
+        die 'tcp/65436 is still reachable through the foreign drop'
+    fi
+    issue55_expect_refusal issue55-foreign-drop \
+        'conflicts with foreign rule table issue55_foreign chain input hook Input priority 0'
+    vm_ssh sudo /usr/sbin/nft delete table inet issue55_foreign
+    issue55_foreign_table_added=no
+    issue55_apply_and_probe issue55-foreign-drop yes
+    issue55_listener_stop
+    manager_coexistence issue55-foreign-baseline
+    mark issue55_foreign_drop_refuses_allow Passed
+
+    vm_ssh sudo docker rm --force issue55-published >/dev/null
+    issue55_container_started=no
+}
+issue55_docker_scenarios
 
 # External manager mutation during the confirmation window must be preserved,
 # and must not stop the rollback: ManyFW restores only its own table. Only a
@@ -1533,6 +1835,7 @@ legacy_readable_nonconflicting_apply() {
     legacy_rule_inserted=yes
     vm_ssh sudo iptables-legacy -w -I INPUT 1 -p tcp --dport 65499 -j DROP
     vm_ssh sudo iptables-legacy-save >"$evidence/$name-legacy-active.rules"
+    issue55_capture legacy-active
     grep -Fx -- '-A INPUT -p tcp -m tcp --dport 65499 -j DROP' \
         "$evidence/$name-legacy-active.rules" >/dev/null \
         || die 'test-owned iptables-legacy rule is not readable through iptables-legacy-save'
@@ -1667,14 +1970,58 @@ vm_ssh sudo apt-get update
 # Set before installation: even a partial install may start a test-owned manager.
 firewall_manager_test_started=yes
 vm_ssh sudo DEBIAN_FRONTEND=noninteractive apt-get install --no-upgrade -y ufw firewalld
+# Installing firewalld starts it; stop it so the UFW phase (and its captured
+# ruleset) has UFW alone. The firewalld phase below enables it again.
+vm_ssh sudo systemctl disable --now firewalld
+vm_ssh sudo nft list table inet firewalld >/dev/null 2>&1 \
+    && die 'firewalld left its table behind after being stopped for the UFW phase'
 vm_ssh sudo ufw allow 22/tcp
 vm_ssh sudo ufw --force enable
+# (c) Issue #55: UFW over iptables-nft owns INPUT with a drop policy. An allow
+# UFW also permits (tcp/22) applies and is effective; one UFW drops is refused.
+current_stage=issue55_ufw_permitted_allow_applies
+vm_ssh sudo iptables-save >"$evidence/issue55-ufw-v4.rules"
+issue55_capture ufw-with-docker-iptables
+issue55_bundle issue55-ufw-ssh 22 "$issue55_guest_address" -
+issue55_apply_and_probe issue55-ufw-ssh
+mark issue55_ufw_permitted_allow_applies Passed
+current_stage=issue55_ufw_dropped_allow_refused
+issue55_bundle issue55-ufw-dropped 65436 "$issue55_guest_address" -
+issue55_expect_refusal issue55-ufw-dropped \
+    'conflicts with foreign drop policy table filter chain INPUT hook Input priority 0'
+mark issue55_ufw_dropped_allow_refused Passed
 manager_coexistence ufw
 reload_listener_start || die 'reload test listener did not become ready'
 manager_reload_preserves ufw ufw reload
 vm_ssh sudo ufw --force disable
 vm_ssh sudo firewall-offline-cmd --zone=public --add-service=ssh
 vm_ssh sudo systemctl enable --now firewalld
+# Issue #55: firewalld (nftables backend, zone public with ssh) owns INPUT
+# with a final reject. An allow it permits (tcp/22) applies and is
+# effective; one it rejects (tcp/65436) is refused before mutation.
+current_stage=issue55_firewalld_permitted_allow_applies
+issue55_capture firewalld-with-docker-iptables
+# firewalld really rejects tcp/65436 from the SSH peer. Probe before any
+# issue #55 default-deny bundle is applied here: the ManyFW table still holds
+# the default-allow coexistence plan, so only firewalld can block the port.
+issue55_listener_start
+if issue55_reachable "$issue55_forward_port" 3; then
+    die 'tcp/65436 is reachable although firewalld does not permit it'
+fi
+issue55_bundle issue55-firewalld-ssh 22 "$issue55_guest_address" -
+issue55_apply_and_probe issue55-firewalld-ssh
+mark issue55_firewalld_permitted_allow_applies Passed
+current_stage=issue55_firewalld_dropped_allow_refused
+issue55_bundle issue55-firewalld-dropped 65436 "$issue55_guest_address" -
+# The refusal names the firewalld table on the input hook at firewalld's
+# priority (filter + 10) as a possible conflict; the chain and handle vary
+# with the firewalld version.
+issue55_expect_refusal issue55-firewalld-dropped \
+    'allow rule issue55-allow may conflict with foreign rule table firewalld chain ' \
+    ' hook Input priority 10 handle ' \
+    'the foreign rule cannot be fully analyzed, so resolve it in its owning tool before applying'
+issue55_listener_stop
+mark issue55_firewalld_dropped_allow_refused Passed
 manager_coexistence firewalld
 manager_reload_preserves firewalld firewall-cmd --reload
 vm_ssh sudo systemctl disable --now firewalld

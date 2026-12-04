@@ -1,0 +1,1763 @@
+{
+ "nftables": [
+  {
+   "metainfo": {
+    "version": "1.0.9",
+    "release_name": "Old Doc Yak #3",
+    "json_schema_version": 1
+   }
+  },
+  {
+   "table": {
+    "family": "inet",
+    "name": "firewalld",
+    "handle": 1
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "mangle_PREROUTING",
+    "handle": 2,
+    "type": "filter",
+    "hook": "prerouting",
+    "prio": -140,
+    "policy": "accept"
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "nat_PREROUTING",
+    "handle": 3,
+    "type": "nat",
+    "hook": "prerouting",
+    "prio": -90,
+    "policy": "accept"
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "nat_POSTROUTING",
+    "handle": 4,
+    "type": "nat",
+    "hook": "postrouting",
+    "prio": 110,
+    "policy": "accept"
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "nat_OUTPUT",
+    "handle": 5,
+    "type": "nat",
+    "hook": "output",
+    "prio": -90,
+    "policy": "accept"
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_PREROUTING",
+    "handle": 6,
+    "type": "filter",
+    "hook": "prerouting",
+    "prio": 10,
+    "policy": "accept"
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_INPUT",
+    "handle": 7,
+    "type": "filter",
+    "hook": "input",
+    "prio": 10,
+    "policy": "accept"
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_FORWARD",
+    "handle": 8,
+    "type": "filter",
+    "hook": "forward",
+    "prio": 10,
+    "policy": "accept"
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_OUTPUT",
+    "handle": 9,
+    "type": "filter",
+    "hook": "output",
+    "prio": 10,
+    "policy": "accept"
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "mangle_PREROUTING_dispatch",
+    "handle": 10
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "nat_PREROUTING_dispatch",
+    "handle": 11
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "nat_POSTROUTING_dispatch",
+    "handle": 12
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "nat_OUTPUT_dispatch",
+    "handle": 13
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_INPUT_dispatch",
+    "handle": 14
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_FORWARD_dispatch",
+    "handle": 15
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_OUTPUT_dispatch",
+    "handle": 16
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "mangle_PRE_public_dispatch",
+    "handle": 17
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "mangle_PRE_public",
+    "handle": 18
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "nat_PRE_public_dispatch",
+    "handle": 19
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "nat_PRE_public",
+    "handle": 20
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_IN_public_to_HOST",
+    "handle": 21
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_IN_public",
+    "handle": 22
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "mangle_PRE_public_pre",
+    "handle": 23
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "mangle_PRE_public_log",
+    "handle": 24
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "mangle_PRE_public_deny",
+    "handle": 25
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "mangle_PRE_public_allow",
+    "handle": 26
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "mangle_PRE_public_post",
+    "handle": 27
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "nat_PRE_public_pre",
+    "handle": 28
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "nat_PRE_public_log",
+    "handle": 29
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "nat_PRE_public_deny",
+    "handle": 30
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "nat_PRE_public_allow",
+    "handle": 31
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "nat_PRE_public_post",
+    "handle": 32
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_IN_public_pre",
+    "handle": 33
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_IN_public_log",
+    "handle": 34
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_IN_public_deny",
+    "handle": 35
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_IN_public_allow",
+    "handle": 36
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_IN_public_post",
+    "handle": 37
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_IN_policy_allow-host-ipv6",
+    "handle": 38
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_IN_policy_allow-host-ipv6_pre",
+    "handle": 39
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_IN_policy_allow-host-ipv6_log",
+    "handle": 40
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_IN_policy_allow-host-ipv6_deny",
+    "handle": 41
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_IN_policy_allow-host-ipv6_allow",
+    "handle": 42
+   }
+  },
+  {
+   "chain": {
+    "family": "inet",
+    "table": "firewalld",
+    "name": "filter_IN_policy_allow-host-ipv6_post",
+    "handle": 43
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "mangle_PREROUTING",
+    "handle": 44,
+    "expr": [
+     {
+      "jump": {
+       "target": "mangle_PREROUTING_dispatch"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "nat_PREROUTING",
+    "handle": 45,
+    "expr": [
+     {
+      "jump": {
+       "target": "nat_PREROUTING_dispatch"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "nat_POSTROUTING",
+    "handle": 46,
+    "expr": [
+     {
+      "jump": {
+       "target": "nat_POSTROUTING_dispatch"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "nat_OUTPUT",
+    "handle": 47,
+    "expr": [
+     {
+      "jump": {
+       "target": "nat_OUTPUT_dispatch"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_PREROUTING",
+    "handle": 48,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "payload": {
+         "protocol": "icmpv6",
+         "field": "type"
+        }
+       },
+       "right": {
+        "set": [
+         "nd-router-advert",
+         "nd-neighbor-solicit"
+        ]
+       }
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_PREROUTING",
+    "handle": 49,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "meta": {
+         "key": "nfproto"
+        }
+       },
+       "right": "ipv6"
+      }
+     },
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "fib": {
+         "flags": [
+          "saddr",
+          "mark",
+          "iif"
+         ],
+         "result": "oif"
+        }
+       },
+       "right": false
+      }
+     },
+     {
+      "drop": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_INPUT",
+    "handle": 50,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "ct": {
+         "key": "state"
+        }
+       },
+       "right": {
+        "set": [
+         "established",
+         "related"
+        ]
+       }
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_INPUT",
+    "handle": 51,
+    "expr": [
+     {
+      "match": {
+       "op": "in",
+       "left": {
+        "ct": {
+         "key": "status"
+        }
+       },
+       "right": "dnat"
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_INPUT",
+    "handle": 52,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "meta": {
+         "key": "iifname"
+        }
+       },
+       "right": "lo"
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_INPUT",
+    "handle": 53,
+    "expr": [
+     {
+      "match": {
+       "op": "in",
+       "left": {
+        "ct": {
+         "key": "state"
+        }
+       },
+       "right": "invalid"
+      }
+     },
+     {
+      "drop": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_INPUT",
+    "handle": 54,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_INPUT_dispatch"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_INPUT",
+    "handle": 55,
+    "expr": [
+     {
+      "reject": {
+       "type": "icmpx",
+       "expr": "admin-prohibited"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_FORWARD",
+    "handle": 56,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "ct": {
+         "key": "state"
+        }
+       },
+       "right": {
+        "set": [
+         "established",
+         "related"
+        ]
+       }
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_FORWARD",
+    "handle": 57,
+    "expr": [
+     {
+      "match": {
+       "op": "in",
+       "left": {
+        "ct": {
+         "key": "status"
+        }
+       },
+       "right": "dnat"
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_FORWARD",
+    "handle": 58,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "meta": {
+         "key": "iifname"
+        }
+       },
+       "right": "lo"
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_FORWARD",
+    "handle": 59,
+    "expr": [
+     {
+      "match": {
+       "op": "in",
+       "left": {
+        "ct": {
+         "key": "state"
+        }
+       },
+       "right": "invalid"
+      }
+     },
+     {
+      "drop": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_FORWARD",
+    "handle": 60,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "payload": {
+         "protocol": "ip6",
+         "field": "daddr"
+        }
+       },
+       "right": {
+        "set": [
+         {
+          "prefix": {
+           "addr": "::",
+           "len": 96
+          }
+         },
+         {
+          "prefix": {
+           "addr": "::ffff:0.0.0.0",
+           "len": 96
+          }
+         },
+         {
+          "prefix": {
+           "addr": "2002::",
+           "len": 24
+          }
+         },
+         {
+          "prefix": {
+           "addr": "2002:a00::",
+           "len": 24
+          }
+         },
+         {
+          "prefix": {
+           "addr": "2002:7f00::",
+           "len": 24
+          }
+         },
+         {
+          "prefix": {
+           "addr": "2002:ac10::",
+           "len": 28
+          }
+         },
+         {
+          "prefix": {
+           "addr": "2002:c0a8::",
+           "len": 32
+          }
+         },
+         {
+          "prefix": {
+           "addr": "2002:a9fe::",
+           "len": 32
+          }
+         },
+         {
+          "prefix": {
+           "addr": "2002:e000::",
+           "len": 19
+          }
+         }
+        ]
+       }
+      }
+     },
+     {
+      "reject": {
+       "type": "icmpv6",
+       "expr": "addr-unreachable"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_FORWARD",
+    "handle": 61,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_FORWARD_dispatch"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_FORWARD",
+    "handle": 62,
+    "expr": [
+     {
+      "reject": {
+       "type": "icmpx",
+       "expr": "admin-prohibited"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_OUTPUT",
+    "handle": 63,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "ct": {
+         "key": "state"
+        }
+       },
+       "right": {
+        "set": [
+         "established",
+         "related"
+        ]
+       }
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_OUTPUT",
+    "handle": 64,
+    "expr": [
+     {
+      "match": {
+       "op": "in",
+       "left": {
+        "ct": {
+         "key": "status"
+        }
+       },
+       "right": "dnat"
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_OUTPUT",
+    "handle": 65,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "meta": {
+         "key": "oifname"
+        }
+       },
+       "right": "lo"
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_OUTPUT",
+    "handle": 66,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "payload": {
+         "protocol": "ip6",
+         "field": "daddr"
+        }
+       },
+       "right": {
+        "set": [
+         {
+          "prefix": {
+           "addr": "::",
+           "len": 96
+          }
+         },
+         {
+          "prefix": {
+           "addr": "::ffff:0.0.0.0",
+           "len": 96
+          }
+         },
+         {
+          "prefix": {
+           "addr": "2002::",
+           "len": 24
+          }
+         },
+         {
+          "prefix": {
+           "addr": "2002:a00::",
+           "len": 24
+          }
+         },
+         {
+          "prefix": {
+           "addr": "2002:7f00::",
+           "len": 24
+          }
+         },
+         {
+          "prefix": {
+           "addr": "2002:ac10::",
+           "len": 28
+          }
+         },
+         {
+          "prefix": {
+           "addr": "2002:c0a8::",
+           "len": 32
+          }
+         },
+         {
+          "prefix": {
+           "addr": "2002:a9fe::",
+           "len": 32
+          }
+         },
+         {
+          "prefix": {
+           "addr": "2002:e000::",
+           "len": 19
+          }
+         }
+        ]
+       }
+      }
+     },
+     {
+      "reject": {
+       "type": "icmpv6",
+       "expr": "addr-unreachable"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_OUTPUT",
+    "handle": 67,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_OUTPUT_dispatch"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "mangle_PREROUTING_dispatch",
+    "handle": 68,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "meta": {
+         "key": "iifname"
+        }
+       },
+       "right": "eth0"
+      }
+     },
+     {
+      "jump": {
+       "target": "mangle_PRE_public_dispatch"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "nat_PREROUTING_dispatch",
+    "handle": 69,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "meta": {
+         "key": "iifname"
+        }
+       },
+       "right": "eth0"
+      }
+     },
+     {
+      "jump": {
+       "target": "nat_PRE_public_dispatch"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_INPUT_dispatch",
+    "handle": 70,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "meta": {
+         "key": "iifname"
+        }
+       },
+       "right": "eth0"
+      }
+     },
+     {
+      "jump": {
+       "target": "filter_IN_public_to_HOST"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "mangle_PREROUTING_dispatch",
+    "handle": 71,
+    "expr": [
+     {
+      "jump": {
+       "target": "mangle_PRE_public_dispatch"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "nat_PREROUTING_dispatch",
+    "handle": 72,
+    "expr": [
+     {
+      "jump": {
+       "target": "nat_PRE_public_dispatch"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_INPUT_dispatch",
+    "handle": 73,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_IN_public_to_HOST"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_policy_allow-host-ipv6",
+    "handle": 74,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_IN_policy_allow-host-ipv6_pre"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_policy_allow-host-ipv6",
+    "handle": 75,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_IN_policy_allow-host-ipv6_log"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_policy_allow-host-ipv6",
+    "handle": 76,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_IN_policy_allow-host-ipv6_deny"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_policy_allow-host-ipv6",
+    "handle": 77,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_IN_policy_allow-host-ipv6_allow"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_policy_allow-host-ipv6",
+    "handle": 78,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_IN_policy_allow-host-ipv6_post"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_policy_allow-host-ipv6_allow",
+    "handle": 79,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "payload": {
+         "protocol": "icmpv6",
+         "field": "type"
+        }
+       },
+       "right": "nd-neighbor-advert"
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_policy_allow-host-ipv6_allow",
+    "handle": 80,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "payload": {
+         "protocol": "icmpv6",
+         "field": "type"
+        }
+       },
+       "right": "nd-neighbor-solicit"
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_policy_allow-host-ipv6_allow",
+    "handle": 81,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "payload": {
+         "protocol": "icmpv6",
+         "field": "type"
+        }
+       },
+       "right": "nd-router-advert"
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_policy_allow-host-ipv6_allow",
+    "handle": 82,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "payload": {
+         "protocol": "icmpv6",
+         "field": "type"
+        }
+       },
+       "right": "nd-redirect"
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "mangle_PRE_public_dispatch",
+    "handle": 83,
+    "expr": [
+     {
+      "jump": {
+       "target": "mangle_PRE_public"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "mangle_PRE_public_dispatch",
+    "handle": 84,
+    "expr": [
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "nat_PRE_public_dispatch",
+    "handle": 85,
+    "expr": [
+     {
+      "jump": {
+       "target": "nat_PRE_public"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "nat_PRE_public_dispatch",
+    "handle": 86,
+    "expr": [
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "mangle_PRE_public",
+    "handle": 87,
+    "expr": [
+     {
+      "jump": {
+       "target": "mangle_PRE_public_pre"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "nat_PRE_public",
+    "handle": 88,
+    "expr": [
+     {
+      "jump": {
+       "target": "nat_PRE_public_pre"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_public",
+    "handle": 89,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_IN_public_pre"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "mangle_PRE_public",
+    "handle": 90,
+    "expr": [
+     {
+      "jump": {
+       "target": "mangle_PRE_public_log"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "nat_PRE_public",
+    "handle": 91,
+    "expr": [
+     {
+      "jump": {
+       "target": "nat_PRE_public_log"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_public",
+    "handle": 92,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_IN_public_log"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "mangle_PRE_public",
+    "handle": 93,
+    "expr": [
+     {
+      "jump": {
+       "target": "mangle_PRE_public_deny"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "nat_PRE_public",
+    "handle": 94,
+    "expr": [
+     {
+      "jump": {
+       "target": "nat_PRE_public_deny"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_public",
+    "handle": 95,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_IN_public_deny"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "mangle_PRE_public",
+    "handle": 96,
+    "expr": [
+     {
+      "jump": {
+       "target": "mangle_PRE_public_allow"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "nat_PRE_public",
+    "handle": 97,
+    "expr": [
+     {
+      "jump": {
+       "target": "nat_PRE_public_allow"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_public",
+    "handle": 98,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_IN_public_allow"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "mangle_PRE_public",
+    "handle": 99,
+    "expr": [
+     {
+      "jump": {
+       "target": "mangle_PRE_public_post"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "nat_PRE_public",
+    "handle": 100,
+    "expr": [
+     {
+      "jump": {
+       "target": "nat_PRE_public_post"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_public",
+    "handle": 101,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_IN_public_post"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_public_to_HOST",
+    "handle": 102,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_IN_policy_allow-host-ipv6"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_public_to_HOST",
+    "handle": 103,
+    "expr": [
+     {
+      "jump": {
+       "target": "filter_IN_public"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_public",
+    "handle": 104,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "meta": {
+         "key": "l4proto"
+        }
+       },
+       "right": {
+        "set": [
+         "icmp",
+         "ipv6-icmp"
+        ]
+       }
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_public_allow",
+    "handle": 105,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "payload": {
+         "protocol": "tcp",
+         "field": "dport"
+        }
+       },
+       "right": 22
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_public_allow",
+    "handle": 106,
+    "expr": [
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "payload": {
+         "protocol": "ip6",
+         "field": "daddr"
+        }
+       },
+       "right": {
+        "prefix": {
+         "addr": "fe80::",
+         "len": 64
+        }
+       }
+      }
+     },
+     {
+      "match": {
+       "op": "==",
+       "left": {
+        "payload": {
+         "protocol": "udp",
+         "field": "dport"
+        }
+       },
+       "right": 546
+      }
+     },
+     {
+      "accept": null
+     }
+    ]
+   }
+  },
+  {
+   "rule": {
+    "family": "inet",
+    "table": "firewalld",
+    "chain": "filter_IN_public_to_HOST",
+    "handle": 107,
+    "expr": [
+     {
+      "reject": {
+       "type": "icmpx",
+       "expr": "admin-prohibited"
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

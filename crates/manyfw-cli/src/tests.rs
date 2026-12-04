@@ -224,6 +224,7 @@ fn planner_bundle() -> serde_json::Value {
                 hooks: Vec::new(),
                 resources: Vec::new(),
                 rules: Vec::new(),
+                ruleset: None,
                 limitations: Vec::new(),
             },
             capabilities: manyfw_core::fixtures::capabilities(CapabilityState::Supported),

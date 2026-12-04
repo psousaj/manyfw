@@ -1,0 +1,1327 @@
+//! Planner and Apply-validation coverage of the issue #55 fixtures in
+//! `fixtures/conflicts/` (synthesized, and real captures in `captured/`; see
+//! the README there and the `captured` module). Each fixture
+//! has allows that must pass and allows a real foreign drop, reject, or
+//! translation defeats, which must be refused.
+
+use super::*;
+use manyfw_core::backend::{
+    AddressFamily, BackendCapabilityObservation, BackendKind, BackendMode, BackendObservation,
+    CapabilityState, Hook, HookObservation, Ownership, PacketPath, PlanApplicability, Planner,
+    PlannerInput, ResourceObservation,
+};
+use manyfw_core::{PortRange, PortScope, Protocol, Rule, Selector, Zone};
+use std::collections::BTreeMap;
+
+fn backend_message(error: &TransactionError) -> &str {
+    match error {
+        TransactionError::Backend(message) => message,
+        other => panic!("expected a backend refusal, got {other:?}"),
+    }
+}
+
+struct Fixture {
+    /// The addresses the modelled host holds (loopback is implied).
+    local: &'static [&'static str],
+    /// A captured `ip -j address show`, whose addresses replace `local`.
+    addresses_json: Option<&'static str>,
+    /// A captured `/proc/net/ip_tables_names` (`filter` otherwise).
+    legacy_tables_v4: Option<&'static str>,
+    ruleset: &'static str,
+    v4: Option<&'static str>,
+    v6: Option<&'static str>,
+    legacy_v4: Option<&'static str>,
+}
+
+/// Docker in iptables mode publishing 18081 to container 172.17.0.2:8080:
+/// the real capture (KVM run 47245246082), which replaced the synthesized
+/// fixture of the same shape.
+const DOCKER_IPTABLES: Fixture = Fixture {
+    local: &[],
+    ruleset: include_str!("fixtures/conflicts/captured/docker-iptables-published-ruleset.json"),
+    v4: Some(include_str!(
+        "fixtures/conflicts/captured/docker-iptables-published-iptables-save-v4.txt"
+    )),
+    v6: Some(include_str!(
+        "fixtures/conflicts/captured/docker-iptables-published-ip6tables-save-v6.txt"
+    )),
+    legacy_v4: None,
+    addresses_json: Some(include_str!(
+        "fixtures/conflicts/captured/docker-iptables-published-addresses.json"
+    )),
+    legacy_tables_v4: Some(include_str!(
+        "fixtures/conflicts/captured/docker-iptables-published-legacy-tables-v4.txt"
+    )),
+};
+const DOCKER_NFTABLES: Fixture = Fixture {
+    local: &["192.0.2.10", "172.17.0.1", "2001:db8::10"],
+    ruleset: include_str!("fixtures/conflicts/docker-nftables-published-ruleset.json"),
+    v4: None,
+    v6: None,
+    legacy_v4: None,
+    addresses_json: None,
+    legacy_tables_v4: None,
+};
+const UFW: Fixture = Fixture {
+    local: &["192.0.2.10", "2001:db8::10"],
+    ruleset: include_str!("fixtures/conflicts/ufw-ruleset.json"),
+    v4: Some(include_str!("fixtures/conflicts/ufw-iptables-save-v4.txt")),
+    v6: Some(include_str!("fixtures/conflicts/ufw-ip6tables-save-v6.txt")),
+    legacy_v4: None,
+    addresses_json: None,
+    legacy_tables_v4: None,
+};
+const UFW_DOCKER: Fixture = Fixture {
+    local: &["192.0.2.10", "172.17.0.1", "2001:db8::10"],
+    ruleset: include_str!("fixtures/conflicts/ufw-docker-ruleset.json"),
+    v4: Some(include_str!(
+        "fixtures/conflicts/ufw-docker-iptables-save-v4.txt"
+    )),
+    v6: Some(include_str!(
+        "fixtures/conflicts/ufw-docker-ip6tables-save-v6.txt"
+    )),
+    legacy_v4: None,
+    addresses_json: None,
+    legacy_tables_v4: None,
+};
+const FIREWALLD: Fixture = Fixture {
+    local: &["192.0.2.10", "2001:db8::10"],
+    ruleset: include_str!("fixtures/conflicts/firewalld-ruleset.json"),
+    v4: None,
+    v6: None,
+    legacy_v4: None,
+    addresses_json: None,
+    legacy_tables_v4: None,
+};
+const FIREWALLD_DOCKER: Fixture = Fixture {
+    local: &["192.0.2.10", "172.17.0.1", "2001:db8::10"],
+    ruleset: include_str!("fixtures/conflicts/firewalld-docker-ruleset.json"),
+    v4: Some(include_str!(
+        "fixtures/conflicts/firewalld-docker-iptables-save-v4.txt"
+    )),
+    v6: Some(include_str!(
+        "fixtures/conflicts/firewalld-docker-ip6tables-save-v6.txt"
+    )),
+    legacy_v4: None,
+    addresses_json: None,
+    legacy_tables_v4: None,
+};
+const LEGACY: Fixture = Fixture {
+    local: &["192.0.2.10", "2001:db8::10"],
+    ruleset: include_str!("fixtures/conflicts/legacy-active-ruleset.json"),
+    v4: None,
+    v6: None,
+    legacy_v4: Some(include_str!(
+        "fixtures/conflicts/legacy-active-iptables-legacy-save-v4.txt"
+    )),
+    addresses_json: None,
+    legacy_tables_v4: None,
+};
+
+impl Fixture {
+    fn addresses(&self) -> Vec<std::net::IpAddr> {
+        if let Some(json) = self.addresses_json {
+            let interfaces: Vec<serde_json::Value> = serde_json::from_str(json).unwrap();
+            return interfaces
+                .iter()
+                .flat_map(|interface| interface["addr_info"].as_array().unwrap().iter())
+                .map(|info| info["local"].as_str().unwrap().parse().unwrap())
+                .collect();
+        }
+        self.local
+            .iter()
+            .map(|address| address.parse().unwrap())
+            .collect()
+    }
+
+    fn document(&self) -> serde_json::Value {
+        serde_json::from_str(self.ruleset).unwrap()
+    }
+
+    fn dumps(&self) -> manyfw_linux::IptablesNftDumps {
+        manyfw_linux::IptablesNftDumps {
+            ipv4: self.v4.map(str::to_owned),
+            ipv6: self.v6.map(str::to_owned),
+        }
+    }
+
+    fn legacy(&self) -> manyfw_linux::LegacyFirewallObservation {
+        match self.legacy_v4 {
+            Some(dump) => manyfw_linux::legacy_observation_from_dump(
+                dump.as_bytes(),
+                AddressFamily::Ipv4,
+                &self.legacy_tables_v4.map_or_else(
+                    || vec!["filter".to_owned()],
+                    |tables| tables.lines().map(str::to_owned).collect(),
+                ),
+            )
+            .expect("legacy fixture parses"),
+            None => manyfw_linux::LegacyFirewallObservation::default(),
+        }
+    }
+
+    /// Apply's pre-mutation foreign-rule validation.
+    fn apply(&self, allow: &Allow) -> TxResult<()> {
+        self.apply_with(allow, &self.dumps())
+    }
+
+    fn apply_with(&self, allow: &Allow, dumps: &manyfw_linux::IptablesNftDumps) -> TxResult<()> {
+        validate_foreign_rules_with(
+            &self.document(),
+            &allow.operations(),
+            &self.legacy(),
+            dumps,
+            Some({
+                // The host holds the address an allow is bound to.
+                let mut addresses = self.addresses();
+                addresses.extend(
+                    allow
+                        .host
+                        .map(|address| address.parse::<std::net::IpAddr>().unwrap()),
+                );
+                addresses.into_iter().map(ipnet::IpNet::from).collect()
+            }),
+        )
+    }
+
+    /// The planner, given the observation `observe_firewall` builds from
+    /// the same state.
+    fn plan(&self, allow: &Allow) -> manyfw_core::backend::DiagnosticPlan {
+        let document = self.document();
+        let mut ruleset = manyfw_linux::nft_foreign_ruleset(&document, &self.dumps());
+        let legacy = self.legacy();
+        ruleset.chains.extend(legacy.chains.clone());
+        let mut rules = manyfw_linux::parse_nft_rule_observations(self.ruleset.as_bytes()).unwrap();
+        rules.extend(legacy.rules);
+        Planner::plan(&allow.planner_input(rules, ruleset, &self.addresses()))
+    }
+}
+
+struct Allow {
+    family: AddressFamily,
+    port: u16,
+    source: &'static str,
+    host: Option<&'static str>,
+}
+
+fn allow(port: u16, source: &'static str, host: Option<&'static str>) -> Allow {
+    Allow {
+        family: if source.contains(':') {
+            AddressFamily::Ipv6
+        } else {
+            AddressFamily::Ipv4
+        },
+        port,
+        source,
+        host,
+    }
+}
+
+impl Allow {
+    fn operations(&self) -> Vec<PlanOperation> {
+        let source: ipnet::IpNet = self.source.parse().unwrap();
+        vec![PlanOperation::EnsureRule {
+            rule_id: "issue55-allow".into(),
+            source: Selector::Cidr(source),
+            source_interfaces: Vec::new(),
+            source_subnets: vec![source],
+            destination: Selector::Host(match self.host {
+                Some(address) => format!("local-address:{address}"),
+                None => "local-host".into(),
+            }),
+            priority: 10,
+            requires_dnat_original_destination: false,
+            requires_conntrack: false,
+            path: PacketPath::Input,
+            family: self.family,
+            action: Action::Allow,
+            protocol: Protocol::Tcp,
+            ports: PortScope::Specific(vec![PortRange {
+                start: self.port,
+                end: self.port,
+            }]),
+            host_port: None,
+            container_port: None,
+            publication: None,
+            container_targets: Box::default(),
+            host_address: Box::new(self.host.map(|address| address.parse().unwrap())),
+            managed_resource: Some(match self.family {
+                AddressFamily::Ipv4 => "manyfw-input-v4".into(),
+                AddressFamily::Ipv6 => "manyfw-input-v6".into(),
+            }),
+        }]
+    }
+
+    fn planner_input(
+        &self,
+        rules: Vec<manyfw_core::backend::ObservedFirewallRule>,
+        ruleset: manyfw_core::backend::ForeignRuleset,
+        local: &[std::net::IpAddr],
+    ) -> PlannerInput {
+        let mut host = manyfw_core::fixtures::host_observation();
+        let mut addresses = local.to_vec();
+        addresses.push("127.0.0.1".parse().unwrap());
+        addresses.push("::1".parse().unwrap());
+        if let Some(address) = self.host {
+            addresses.push(address.parse().unwrap());
+        }
+        addresses.sort();
+        addresses.dedup();
+        for address in addresses {
+            host.addresses
+                .records
+                .push(manyfw_core::host::InterfaceAddress {
+                    interface_index: None,
+                    interface_name: None,
+                    address,
+                    prefix_length: None,
+                    scope: manyfw_core::host::AddressScope::Global,
+                });
+            // The kernel's local-table route for each address.
+            host.routes.records.push(manyfw_core::host::NetworkRoute {
+                family: if address.is_ipv4() {
+                    manyfw_core::host::IpFamily::Ipv4
+                } else {
+                    manyfw_core::host::IpFamily::Ipv6
+                },
+                destination: address,
+                prefix_length: if address.is_ipv4() { 32 } else { 128 },
+                gateway: None,
+                interface_index: None,
+                interface_name: None,
+                table: Some(255),
+                metric: None,
+                route_type: manyfw_core::host::RouteType::Local,
+            });
+        }
+        PlannerInput {
+            policy: manyfw_core::NormalizedPolicy {
+                version: 1,
+                default_action: Action::Allow,
+                zones: BTreeMap::from([(
+                    "peers".into(),
+                    Zone {
+                        interfaces: Vec::new(),
+                        subnets: vec![self.source.parse().unwrap()],
+                    },
+                )]),
+                rules: vec![Rule {
+                    id: "issue55-allow".into(),
+                    source: Selector::Zone("peers".into()),
+                    destination: Selector::Host(match self.host {
+                        Some(address) => format!("local-address:{address}"),
+                        None => "local-host".into(),
+                    }),
+                    protocol: Protocol::Tcp,
+                    ports: PortScope::Specific(vec![PortRange {
+                        start: self.port,
+                        end: self.port,
+                    }]),
+                    action: Action::Allow,
+                    priority: 10,
+                }],
+            },
+            observation: manyfw_core::snapshot::ObservationSnapshot::compose(
+                manyfw_core::fixtures::docker_result(),
+                host,
+            ),
+            backend: BackendCapabilityObservation {
+                observation: BackendObservation {
+                    backend: BackendKind::Nftables,
+                    mode: BackendMode::NativeNftables,
+                    identity: "issue55-fixture".into(),
+                    version: Some("1.0.9".into()),
+                    generation: 1,
+                    hooks: vec![HookObservation {
+                        hook: Hook::Input,
+                        priority: Some(-300),
+                        present: CapabilityState::Supported,
+                    }],
+                    resources: [AddressFamily::Ipv4, AddressFamily::Ipv6]
+                        .into_iter()
+                        .map(|family| ResourceObservation {
+                            name: match family {
+                                AddressFamily::Ipv4 => "manyfw-input-v4".into(),
+                                AddressFamily::Ipv6 => "manyfw-input-v6".into(),
+                            },
+                            ownership: Ownership::Manyfw,
+                            path: PacketPath::Input,
+                            family,
+                            hook: Some(Hook::Input),
+                        })
+                        .collect(),
+                    rules,
+                    ruleset: Some(ruleset),
+                    limitations: Vec::new(),
+                },
+                capabilities: manyfw_core::fixtures::capabilities(CapabilityState::Supported),
+                family_limitations: BTreeMap::new(),
+                nft_runtime: Some(manyfw_core::fixtures::healthy_nft_runtime()),
+            },
+        }
+    }
+}
+
+#[track_caller]
+fn passes(fixture: &Fixture, allow: &Allow) {
+    if let Err(error) = fixture.apply(allow) {
+        panic!("Apply refused: {error:?}");
+    }
+    let plan = fixture.plan(allow);
+    assert_eq!(
+        plan.applicability,
+        PlanApplicability::Applicable,
+        "{:#?}",
+        plan.operations
+    );
+}
+
+/// Refused by both Apply and the planner; returns Apply's reason.
+#[track_caller]
+fn refused(fixture: &Fixture, allow: &Allow, code: &str, needles: &[&str]) -> String {
+    let message = match fixture.apply(allow) {
+        Ok(()) => panic!("Apply accepted an allow that must be refused"),
+        Err(error) => backend_message(&error).to_owned(),
+    };
+    let plan = fixture.plan(allow);
+    assert!(
+        matches!(plan.applicability, PlanApplicability::Blocked { .. }),
+        "{:#?}",
+        plan.operations
+    );
+    let diagnostics = plan
+        .operations
+        .iter()
+        .filter_map(|operation| match operation {
+            PlanOperation::Diagnostic { code, detail } => Some((code.clone(), detail.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|(found, detail)| found == code
+                && needles.iter().all(|needle| detail.contains(needle))),
+        "expected {code} with {needles:?}, got {diagnostics:#?}"
+    );
+    message
+}
+
+#[test]
+fn docker_iptables_published_port_admits_unrelated_host_allows() {
+    // A host-address allow on another port: Docker's raw drop concerns the
+    // container address, its DNAT another port, its masquerade another
+    // source, and its filter drops only the forward path.
+    passes(
+        &DOCKER_IPTABLES,
+        &allow(5432, "198.51.100.0/24", Some("192.0.2.10")),
+    );
+    // The loopback shape the KVM scenario uses (locally generated traffic
+    // crosses Docker's nat OUTPUT jump and POSTROUTING masquerade).
+    passes(
+        &DOCKER_IPTABLES,
+        &allow(65434, "127.0.0.1/32", Some("127.0.0.1")),
+    );
+    // Without the iptables-nft dumps Docker's DNAT target is opaque: it
+    // could turn other traffic into this allow's, so it fails closed.
+    let error = DOCKER_IPTABLES
+        .apply_with(
+            &allow(5432, "198.51.100.0/24", Some("192.0.2.10")),
+            &manyfw_linux::IptablesNftDumps::default(),
+        )
+        .unwrap_err();
+    assert!(
+        backend_message(&error).contains("rewrites into the allowed traffic"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn docker_iptables_published_port_refuses_the_published_port() {
+    // The published port is translated to the container: it never reaches
+    // INPUT, so an allow for it on this host is a conflict.
+    refused(
+        &DOCKER_IPTABLES,
+        &allow(18081, "198.51.100.0/24", Some("192.0.2.10")),
+        "foreign_drop_conflict",
+        &["table nat chain DOCKER", "172.17.0.2 port 8080"],
+    );
+    // Without the dump the DNAT target is opaque: still refused.
+    let error = DOCKER_IPTABLES
+        .apply_with(
+            &allow(18081, "198.51.100.0/24", Some("192.0.2.10")),
+            &manyfw_linux::IptablesNftDumps::default(),
+        )
+        .unwrap_err();
+    assert!(
+        backend_message(&error).contains("may conflict"),
+        "{error:?}"
+    );
+    assert!(
+        backend_message(&error).contains("table nat chain DOCKER"),
+        "{error:?}"
+    );
+    // An allow on the container port that names no host address may be
+    // traffic to the container address, which Docker's raw drop discards.
+    refused(
+        &DOCKER_IPTABLES,
+        &allow(8080, "198.51.100.0/24", None),
+        "foreign_drop_possible_conflict",
+        &["table raw chain PREROUTING"],
+    );
+}
+
+#[test]
+fn docker_iptables_host_refuses_an_allow_a_foreign_rule_really_drops() {
+    let mut document = DOCKER_IPTABLES.document();
+    let entries = document["nftables"].as_array_mut().unwrap();
+    entries.push(serde_json::json!({"table":{"family":"inet","name":"site","handle":900}}));
+    entries.push(serde_json::json!({"chain":{"family":"inet","table":"site","name":"input","handle":901,"type":"filter","hook":"input","prio":0,"policy":"accept"}}));
+    entries.push(serde_json::json!({"rule":{"family":"inet","table":"site","chain":"input","handle":902,"expr":[
+        {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":5432}},
+        {"drop":null}]}}));
+    let allow = allow(5432, "198.51.100.0/24", Some("192.0.2.10"));
+    let error = validate_foreign_rules_with(
+        &document,
+        &allow.operations(),
+        &manyfw_linux::LegacyFirewallObservation::default(),
+        &DOCKER_IPTABLES.dumps(),
+        Some(
+            DOCKER_IPTABLES
+                .addresses()
+                .into_iter()
+                .map(ipnet::IpNet::from)
+                .collect(),
+        ),
+    )
+    .unwrap_err();
+    assert!(
+        backend_message(&error).contains(
+            "conflicts with foreign rule table site chain input hook Input priority 0 handle 902"
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn docker_nftables_published_port_admits_unrelated_host_allows() {
+    passes(
+        &DOCKER_NFTABLES,
+        &allow(5432, "198.51.100.0/24", Some("192.0.2.10")),
+    );
+    passes(
+        &DOCKER_NFTABLES,
+        &allow(65434, "127.0.0.1/32", Some("127.0.0.1")),
+    );
+    passes(
+        &DOCKER_NFTABLES,
+        &allow(5432, "2001:db8:1::/64", Some("2001:db8::10")),
+    );
+}
+
+#[test]
+fn docker_nftables_published_port_refuses_translated_and_rewritten_traffic() {
+    refused(
+        &DOCKER_NFTABLES,
+        &allow(8080, "198.51.100.0/24", Some("192.0.2.10")),
+        "foreign_drop_conflict",
+        &["chain nat-prerouting-and-output", "172.17.0.2 port 80"],
+    );
+    // Locally generated traffic from the bridge subnet is masqueraded before
+    // it is looped back to INPUT: the source this allow names may change.
+    refused(
+        &DOCKER_NFTABLES,
+        &allow(5432, "172.17.0.0/16", Some("192.0.2.10")),
+        "foreign_drop_possible_conflict",
+        &[
+            "chain nat-postrouting-out__docker0",
+            "source address translation",
+        ],
+    );
+}
+
+#[test]
+fn ufw_admits_an_allow_ufw_permits() {
+    passes(&UFW, &allow(22, "198.51.100.0/24", None));
+    passes(&UFW, &allow(22, "198.51.100.0/24", Some("192.0.2.10")));
+    passes(
+        &UFW_DOCKER,
+        &allow(22, "198.51.100.0/24", Some("192.0.2.10")),
+    );
+}
+
+#[test]
+fn ufw_refuses_an_allow_ufw_drops() {
+    // Not permitted by UFW: its INPUT policy drops it. With the destination
+    // named, the path is fully modelled and the conflict is proven.
+    refused(
+        &UFW,
+        &allow(8443, "198.51.100.0/24", Some("192.0.2.10")),
+        "foreign_drop_conflict",
+        &["foreign drop policy table filter chain INPUT hook Input priority 0"],
+    );
+    // Without one, UFW's multicast accepts make the destination split
+    // uncertain: still refused, as a possible conflict.
+    refused(
+        &UFW,
+        &allow(8443, "198.51.100.0/24", None),
+        "foreign_drop_possible_conflict",
+        &["foreign drop policy table filter chain INPUT hook Input priority 0"],
+    );
+    // Explicitly denied by UFW.
+    refused(
+        &UFW,
+        &allow(3306, "198.51.100.0/24", Some("192.0.2.10")),
+        "foreign_drop_conflict",
+        &[
+            "chain ufw-user-input",
+            "reached from base chain filter INPUT",
+        ],
+    );
+    refused(
+        &UFW_DOCKER,
+        &allow(8080, "198.51.100.0/24", Some("192.0.2.10")),
+        "foreign_drop_conflict",
+        &["table nat chain DOCKER", "172.17.0.2 port 80"],
+    );
+}
+
+#[test]
+fn ufw_remaining_limits_still_refuse() {
+    // ip6tables' `rt` extension (routing-header type 0) is not modelled.
+    refused(
+        &UFW,
+        &allow(22, "2001:db8:1::/64", None),
+        "foreign_drop_possible_conflict",
+        &["xt match rt"],
+    );
+    // Without the iptables-nft dump UFW's address-type and conntrack
+    // matches are opaque, so its drops stay possible conflicts.
+    let error = UFW
+        .apply_with(
+            &allow(22, "198.51.100.0/24", None),
+            &manyfw_linux::IptablesNftDumps::default(),
+        )
+        .unwrap_err();
+    assert!(
+        backend_message(&error).contains("may conflict"),
+        "{error:?}"
+    );
+    // A dump that does not correlate (a rule missing) is not used.
+    let mut dumps = UFW.dumps();
+    dumps.ipv4 = dumps.ipv4.map(|dump| {
+        dump.replace(
+            "[0:0] -A ufw-user-input -p tcp -m tcp --dport 3306 -j DROP\n",
+            "",
+        )
+    });
+    let error = UFW
+        .apply_with(&allow(22, "198.51.100.0/24", None), &dumps)
+        .unwrap_err();
+    assert!(
+        backend_message(&error).contains("may conflict"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn firewalld_admits_an_allow_its_zone_permits() {
+    passes(&FIREWALLD, &allow(22, "198.51.100.0/24", None));
+    passes(
+        &FIREWALLD,
+        &allow(22, "198.51.100.0/24", Some("192.0.2.10")),
+    );
+    passes(
+        &FIREWALLD_DOCKER,
+        &allow(22, "198.51.100.0/24", Some("192.0.2.10")),
+    );
+}
+
+#[test]
+fn firewalld_refuses_an_allow_its_zone_rejects() {
+    refused(
+        &FIREWALLD,
+        &allow(8443, "198.51.100.0/24", None),
+        "foreign_drop_possible_conflict",
+        &["table firewalld chain filter_IN_public_to_HOST"],
+    );
+    // IPv6 reverse-path filtering (`fib ... oif missing drop`) is not
+    // modelled: every IPv6 allow stays a possible conflict.
+    refused(
+        &FIREWALLD,
+        &allow(22, "2001:db8:1::/64", None),
+        "foreign_drop_possible_conflict",
+        &["chain filter_PREROUTING"],
+    );
+    refused(
+        &FIREWALLD_DOCKER,
+        &allow(8080, "198.51.100.0/24", Some("192.0.2.10")),
+        "foreign_drop_conflict",
+        &["table nat chain DOCKER", "172.17.0.2 port 80"],
+    );
+}
+
+#[test]
+fn legacy_user_chains_are_followed() {
+    // The fail2ban-style chain only rejects one other source, then returns.
+    passes(&LEGACY, &allow(22, "198.51.100.0/24", None));
+    refused(
+        &LEGACY,
+        &allow(22, "203.0.113.0/24", None),
+        "foreign_drop_conflict",
+        &[
+            "table iptables-legacy/filter chain f2b-sshd",
+            "reached from base chain iptables-legacy/filter INPUT",
+        ],
+    );
+    refused(
+        &LEGACY,
+        &allow(65499, "198.51.100.0/24", None),
+        "foreign_drop_conflict",
+        &["table iptables-legacy/filter chain INPUT"],
+    );
+}
+
+/// The issue #55 refusal measurement: realistic allows against every
+/// fixture, each refusal classified by its cause. Run with
+/// `cargo test -p manyfw measure_realistic_allows -- --ignored --nocapture`.
+#[test]
+#[ignore = "measurement report, not a check"]
+fn measure_realistic_allows() {
+    let fixtures = [
+        ("docker-nftables", &DOCKER_NFTABLES),
+        ("ufw", &UFW),
+        ("ufw-docker", &UFW_DOCKER),
+        ("firewalld", &FIREWALLD),
+        ("firewalld-docker", &FIREWALLD_DOCKER),
+        ("legacy", &LEGACY),
+    ]
+    .into_iter()
+    .chain(captured::CAPTURED);
+    let allows = [
+        ("ssh from LAN", allow(22, "192.168.1.0/24", None)),
+        (
+            "ssh from LAN to host",
+            allow(22, "192.168.1.0/24", Some("192.168.1.10")),
+        ),
+        ("https from anywhere", allow(443, "0.0.0.0/0", None)),
+        (
+            "https from anywhere to host",
+            allow(443, "0.0.0.0/0", Some("192.168.1.10")),
+        ),
+        (
+            "postgres from bridge to host",
+            allow(5432, "172.17.0.0/16", Some("172.17.0.1")),
+        ),
+        (
+            "published port to host",
+            allow(8080, "0.0.0.0/0", Some("192.168.1.10")),
+        ),
+        (
+            "captured published port",
+            allow(18081, "0.0.0.0/0", Some("192.168.1.10")),
+        ),
+        ("container port, any address", allow(80, "0.0.0.0/0", None)),
+        ("loopback", allow(65434, "127.0.0.1/32", Some("127.0.0.1"))),
+        ("ssh v6 from LAN", allow(22, "2001:db8:1::/64", None)),
+        ("https v6 to host", allow(443, "::/0", Some("2001:db8::10"))),
+    ];
+    let cause = |detail: &str| {
+        if detail.contains("rewrites into the allowed traffic") {
+            "L1 pre-image"
+        } else if detail.contains("may change or divert") {
+            "L1/L3 rewrite"
+        } else if detail.contains("translates the allowed traffic") {
+            "L3/L5 translation"
+        } else if detail.contains("hook Output") || detail.contains("hook Postrouting") {
+            "L2 local-origin"
+        } else if detail.contains("cannot be analyzed") {
+            "unmodelled statement"
+        } else if detail.contains("may conflict") {
+            "possible drop"
+        } else {
+            "proven drop"
+        }
+    };
+    let mut refused = 0;
+    let mut total = 0;
+    for (name, fixture) in fixtures {
+        for (label, allow) in &allows {
+            total += 1;
+            let outcome = match fixture.apply(allow) {
+                Ok(()) => "applies".to_owned(),
+                Err(error) => {
+                    refused += 1;
+                    let detail = backend_message(&error).to_owned();
+                    format!("refused [{}] {detail}", cause(&detail))
+                }
+            };
+            println!("{name:17} | {label:30} | {outcome}");
+        }
+    }
+    println!("refused {refused} of {total}");
+}
+
+fn validate(
+    document: serde_json::Value,
+    allow: &Allow,
+    legacy: &manyfw_linux::LegacyFirewallObservation,
+    dumps: &manyfw_linux::IptablesNftDumps,
+    local: &[&str],
+) -> TxResult<()> {
+    validate_foreign_rules_with(
+        &document,
+        &allow.operations(),
+        legacy,
+        dumps,
+        Some(
+            local
+                .iter()
+                .map(|address| ipnet::IpNet::from(address.parse::<std::net::IpAddr>().unwrap()))
+                .collect(),
+        ),
+    )
+}
+
+/// The packet-verdicts suite's target namespace (run 47208229015): its own
+/// addresses and its routed-NAT masquerade.
+const M24_TARGET_ADDRESSES: &[&str] = &[
+    "192.0.2.1",
+    "192.0.2.9",
+    "192.0.3.1",
+    "198.51.100.1",
+    "fd24::1",
+    "fd24::9",
+    "fd24:1::1",
+];
+
+fn m24nat() -> serde_json::Value {
+    serde_json::json!({"nftables":[
+        {"table":{"family":"ip","name":"m24nat","handle":1}},
+        {"chain":{"family":"ip","table":"m24nat","name":"post","handle":1,"type":"nat",
+            "hook":"postrouting","prio":100,"policy":"accept"}},
+        {"rule":{"family":"ip","table":"m24nat","chain":"post","handle":2,"expr":[
+            {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},
+                "right":{"prefix":{"addr":"192.0.2.0","len":24}}}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},
+                "right":{"prefix":{"addr":"198.51.100.0","len":24}}}},
+            {"counter":{"packets":0,"bytes":0}},
+            {"masquerade":null}]}}
+    ]})
+}
+
+#[test]
+fn packet_suite_routed_masquerade_does_not_refuse_an_allow_from_another_host() {
+    // The suite's allow: tcp/65434 from the peer 192.0.2.2/32 to any local
+    // address. 192.0.2.2 is not an address of the target namespace, so no
+    // allowed traffic is generated locally; traffic from the peer never
+    // crosses POSTROUTING on its way to INPUT.
+    let legacy = manyfw_linux::LegacyFirewallObservation::default();
+    let dumps = manyfw_linux::IptablesNftDumps::default();
+    validate(
+        m24nat(),
+        &allow(65434, "192.0.2.2/32", None),
+        &legacy,
+        &dumps,
+        M24_TARGET_ADDRESSES,
+    )
+    .expect("the masquerade cannot touch traffic from another host");
+    // Negative: an allowed source this host holds (192.0.2.1) sending to its
+    // own 198.51.100.1 is locally generated and masqueraded, so the allow is
+    // refused.
+    let error = validate(
+        m24nat(),
+        &allow(65434, "192.0.2.0/24", Some("198.51.100.1")),
+        &legacy,
+        &dumps,
+        M24_TARGET_ADDRESSES,
+    )
+    .unwrap_err();
+    assert!(
+        backend_message(&error).contains("table m24nat chain post")
+            && backend_message(&error).contains("source address translation"),
+        "{error:?}"
+    );
+    // Same source, but a destination outside the masquerade's range: the
+    // masquerade's own daddr match excludes it.
+    validate(
+        m24nat(),
+        &allow(65434, "192.0.2.0/24", Some("192.0.2.1")),
+        &legacy,
+        &dumps,
+        M24_TARGET_ADDRESSES,
+    )
+    .expect("the masquerade's destination match excludes this allow");
+    // Unknown host addresses: every allowed source may be local (fail closed).
+    let error = validate_foreign_rules_with(
+        &m24nat(),
+        &allow(65434, "192.0.2.2/32", None).operations(),
+        &legacy,
+        &dumps,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        backend_message(&error).contains("may conflict"),
+        "{error:?}"
+    );
+    // KVM run 47238659502: the live observation was attempted, but this
+    // host's IPv4 local sources are unknown. The refusal stays (fail
+    // closed) and says why, for the next run's evidence.
+    let observed = |unknown: Vec<(manyfw_core::backend::AddressFamily, String)>| {
+        let mut sources: manyfw_core::backend::LocalSources = M24_TARGET_ADDRESSES
+            .iter()
+            .map(|address| ipnet::IpNet::from(address.parse::<std::net::IpAddr>().unwrap()))
+            .collect();
+        sources.unknown = unknown;
+        validate_foreign_rules_with(
+            &m24nat(),
+            &allow(65434, "192.0.2.2/32", None).operations(),
+            &legacy,
+            &dumps,
+            Some(sources),
+        )
+    };
+    let error = observed(vec![(
+        manyfw_core::backend::AddressFamily::Ipv4,
+        "the route dump failed: EPERM".into(),
+    )])
+    .unwrap_err();
+    assert!(
+        backend_message(&error).contains("table m24nat chain post")
+            && backend_message(&error).ends_with(
+                " [locally generated traffic was analysed for every allowed source: this host's IPv4 local sources are unknown: the route dump failed: EPERM]"
+            ),
+        "{error:?}"
+    );
+    // Only the allow's own family matters: an unknown IPv6 leaves it.
+    observed(vec![(
+        manyfw_core::backend::AddressFamily::Ipv6,
+        "/proc/sys/net/ipv6/ip_nonlocal_bind cannot be read".into(),
+    )])
+    .expect("the IPv6 local sources do not bound an IPv4 allow");
+}
+
+#[test]
+fn named_set_values_are_never_read_as_literals() {
+    // H1: `meta l4proto`, `ip protocol` and `fib daddr type` against a named
+    // set stay opaque, so a drop behind them is a possible conflict.
+    let legacy = manyfw_linux::LegacyFirewallObservation::default();
+    let dumps = manyfw_linux::IptablesNftDumps::default();
+    for (left, right) in [
+        (
+            serde_json::json!({"meta":{"key":"l4proto"}}),
+            serde_json::json!("@protocols"),
+        ),
+        (
+            serde_json::json!({"payload":{"protocol":"ip","field":"protocol"}}),
+            serde_json::json!("@protocols"),
+        ),
+        (
+            serde_json::json!({"fib":{"result":"type","flags":["daddr"]}}),
+            serde_json::json!("@types"),
+        ),
+        (
+            serde_json::json!({"fib":{"result":"type","flags":["daddr"]}}),
+            serde_json::json!("not-a-type"),
+        ),
+    ] {
+        let document = serde_json::json!({"nftables":[
+            {"chain":{"family":"inet","table":"t","name":"in","hook":"input","prio":0,"policy":"accept"}},
+            {"rule":{"family":"inet","table":"t","chain":"in","handle":1,"expr":[
+                {"match":{"op":"!=","left":left,"right":right}},{"drop":null}]}}
+        ]});
+        let error = validate(
+            document,
+            &allow(22, "198.51.100.0/24", Some("192.0.2.10")),
+            &legacy,
+            &dumps,
+            &["192.0.2.10"],
+        )
+        .unwrap_err();
+        assert!(
+            backend_message(&error).contains("may conflict"),
+            "{right}: {error:?}"
+        );
+    }
+    // `ip protocol` carries its IPv4 dependency in inet: an IPv6 allow is
+    // not dropped by `ip protocol tcp drop`.
+    let document = serde_json::json!({"nftables":[
+        {"chain":{"family":"inet","table":"t","name":"in","hook":"input","prio":0,"policy":"accept"}},
+        {"rule":{"family":"inet","table":"t","chain":"in","handle":1,"expr":[
+            {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"protocol"}},"right":"tcp"}},
+            {"drop":null}]}}
+    ]});
+    validate(
+        document.clone(),
+        &allow(22, "2001:db8:1::/64", Some("2001:db8::10")),
+        &legacy,
+        &dumps,
+        &["2001:db8::10"],
+    )
+    .expect("ip protocol never matches IPv6");
+    validate(
+        document,
+        &allow(22, "198.51.100.0/24", Some("192.0.2.10")),
+        &legacy,
+        &dumps,
+        &["192.0.2.10"],
+    )
+    .unwrap_err();
+}
+
+#[test]
+fn conntrack_state_before_conntrack_in_an_iptables_raw_table() {
+    // H3: `iptables -t raw -A PREROUTING -m conntrack --ctstate INVALID -j
+    // DROP` runs at -300, before conntrack: the state is not known there.
+    let dump = "*raw\n:PREROUTING ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n\
+        [0:0] -A PREROUTING -m conntrack --ctstate INVALID -j DROP\nCOMMIT\n";
+    let legacy = manyfw_linux::legacy_observation_from_dump(
+        dump.as_bytes(),
+        AddressFamily::Ipv4,
+        &["raw".to_owned()],
+    )
+    .unwrap();
+    let error = validate(
+        serde_json::json!({"nftables":[]}),
+        &allow(22, "198.51.100.0/24", Some("192.0.2.10")),
+        &legacy,
+        &manyfw_linux::IptablesNftDumps::default(),
+        &["192.0.2.10"],
+    )
+    .unwrap_err();
+    assert!(
+        backend_message(&error)
+            .contains("may conflict with foreign rule table iptables-legacy/raw chain PREROUTING"),
+        "{error:?}"
+    );
+    // The same rule in the filter table runs after conntrack: no conflict.
+    let dump = "*filter\n:INPUT ACCEPT [0:0]\n\
+        [0:0] -A INPUT -m conntrack --ctstate INVALID -j DROP\nCOMMIT\n";
+    let legacy = manyfw_linux::legacy_observation_from_dump(
+        dump.as_bytes(),
+        AddressFamily::Ipv4,
+        &["filter".to_owned()],
+    )
+    .unwrap();
+    validate(
+        serde_json::json!({"nftables":[]}),
+        &allow(22, "198.51.100.0/24", Some("192.0.2.10")),
+        &legacy,
+        &manyfw_linux::IptablesNftDumps::default(),
+        &["192.0.2.10"],
+    )
+    .expect("invalid packets are outside the analysed TCP traffic");
+}
+
+#[test]
+fn correlated_dump_keeps_native_matches_the_dump_omits() {
+    // H7: nft shows `ct status dnat` (native) on the xtables accept; the dump
+    // line omits it. Replacing the rule by the dump line would make the
+    // accept unconditional and hide the drop after it.
+    let document = |native: bool| {
+        let mut accept = vec![serde_json::json!({"xt":{"type":"match","name":"addrtype"}})];
+        if native {
+            accept.insert(0, serde_json::json!({"match":{"op":"in","left":{"ct":{"key":"status"}},"right":"dnat"}}));
+        }
+        accept.push(serde_json::json!({"counter":{"packets":0,"bytes":0}}));
+        accept.push(serde_json::json!({"accept":null}));
+        serde_json::json!({"nftables":[
+            {"chain":{"family":"ip","table":"filter","name":"INPUT","handle":1,"type":"filter","hook":"input","prio":0,"policy":"accept"}},
+            {"rule":{"family":"ip","table":"filter","chain":"INPUT","handle":2,"expr":accept}},
+            {"rule":{"family":"ip","table":"filter","chain":"INPUT","handle":3,"expr":[
+                {"counter":{"packets":0,"bytes":0}},{"drop":null}]}}
+        ]})
+    };
+    let dumps = manyfw_linux::IptablesNftDumps {
+        ipv4: Some(
+            "*filter\n:INPUT ACCEPT [0:0]\n[0:0] -A INPUT -m addrtype --dst-type LOCAL -j ACCEPT\n\
+             [0:0] -A INPUT -j DROP\nCOMMIT\n"
+                .into(),
+        ),
+        ipv6: None,
+    };
+    let allow = allow(22, "198.51.100.0/24", Some("192.0.2.10"));
+    let legacy = manyfw_linux::LegacyFirewallObservation::default();
+    let error = validate(document(true), &allow, &legacy, &dumps, &["192.0.2.10"]).unwrap_err();
+    assert!(
+        backend_message(&error).contains("may conflict")
+            && backend_message(&error).contains("handle 3"),
+        "{error:?}"
+    );
+    // Without the native match the dump's address type decides exactly.
+    validate(document(false), &allow, &legacy, &dumps, &["192.0.2.10"])
+        .expect("every packet to this host's address is LOCAL and accepted");
+}
+
+#[test]
+fn verdict_map_flags_and_standalone_elements() {
+    let legacy = manyfw_linux::LegacyFirewallObservation::default();
+    let dumps = manyfw_linux::IptablesNftDumps::default();
+    let document = |flags: serde_json::Value, extra: Option<serde_json::Value>| {
+        let mut entries = vec![
+            serde_json::json!({"map":{"family":"ip","table":"t","name":"m","type":"inet_service","map":"verdict",
+                "flags":flags,"elem":[[22,{"accept":null}]]}}),
+            serde_json::json!({"chain":{"family":"ip","table":"t","name":"in","hook":"input","prio":0,"policy":"accept"}}),
+            serde_json::json!({"rule":{"family":"ip","table":"t","chain":"in","handle":1,"expr":[
+                {"vmap":{"key":{"payload":{"protocol":"tcp","field":"dport"}},"data":"@m"}}]}}),
+            serde_json::json!({"rule":{"family":"ip","table":"t","chain":"in","handle":2,"expr":[{"drop":null}]}}),
+        ];
+        entries.extend(extra);
+        serde_json::json!({ "nftables": entries })
+    };
+    let allow = allow(22, "198.51.100.0/24", Some("192.0.2.10"));
+    // `constant` and `interval` (string or list) keep the map static.
+    for flags in [
+        serde_json::json!("constant"),
+        serde_json::json!(["interval"]),
+    ] {
+        validate(
+            document(flags, None),
+            &allow,
+            &legacy,
+            &dumps,
+            &["192.0.2.10"],
+        )
+        .expect("a static map's accept shadows the drop");
+    }
+    // A dynamic map's elements can change: the lookup is unknown.
+    let error = validate(
+        document(serde_json::json!("dynamic"), None),
+        &allow,
+        &legacy,
+        &dumps,
+        &["192.0.2.10"],
+    )
+    .unwrap_err();
+    assert!(backend_message(&error).contains("verdict map"), "{error:?}");
+    // Elements listed outside their map are not read: the listing is
+    // unanalysable.
+    let error = validate(
+        document(
+            serde_json::json!([]),
+            Some(serde_json::json!({"element":{"family":"ip","table":"t","name":"m","elem":[[80,{"drop":null}]]}})),
+        ),
+        &allow,
+        &legacy,
+        &dumps,
+        &["192.0.2.10"],
+    )
+    .unwrap_err();
+    assert!(
+        backend_message(&error).contains("standalone set or map elements"),
+        "{error:?}"
+    );
+}
+
+fn chain_json(table: &str, name: &str, hook: &str, prio: i32) -> serde_json::Value {
+    serde_json::json!({"chain":{"family":"ip","table":table,"name":name,"hook":hook,"prio":prio,
+        "type":"filter","policy":"accept"}})
+}
+
+fn rule_json(table: &str, chain: &str, handle: u64, expr: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"rule":{"family":"ip","table":table,"chain":chain,"handle":handle,"expr":expr}})
+}
+
+fn ip_match(field: &str, value: &str) -> serde_json::Value {
+    serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":field}},"right":value}})
+}
+
+fn port_match(port: u16) -> serde_json::Value {
+    serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":port}})
+}
+
+#[test]
+fn local_path_pre_image_runs_even_when_no_allowed_source_is_local() {
+    // R1 (a): this host holds only 10.0.0.5. Its own traffic to 10.0.0.5:443
+    // is dropped in OUTPUT, though a POSTROUTING SNAT would have turned it
+    // into the allowed source 192.0.2.7.
+    let legacy = manyfw_linux::LegacyFirewallObservation::default();
+    let dumps = manyfw_linux::IptablesNftDumps::default();
+    let snat = |prio: i32| {
+        vec![
+            chain_json("t", "post", "postrouting", prio),
+            rule_json(
+                "t",
+                "post",
+                2,
+                serde_json::json!([ip_match("daddr", "10.0.0.5"),
+                    {"snat":{"family":"ip","addr":"192.0.2.7"}}]),
+            ),
+        ]
+    };
+    let mut entries = vec![
+        chain_json("t", "out", "output", 0),
+        rule_json(
+            "t",
+            "out",
+            1,
+            serde_json::json!([ip_match("daddr", "10.0.0.5"), port_match(443), {"drop":null}]),
+        ),
+    ];
+    entries.extend(snat(100));
+    let allow = allow(443, "192.0.2.0/24", Some("10.0.0.5"));
+    let error = validate(
+        serde_json::json!({ "nftables": entries }),
+        &allow,
+        &legacy,
+        &dumps,
+        &["10.0.0.5"],
+    )
+    .unwrap_err();
+    // Refused: the SNAT can produce an allowed source, so the main pass also
+    // runs with every allowed source and meets the OUTPUT drop itself.
+    assert!(backend_message(&error).contains("chain out"), "{error:?}");
+    // R1 (b): this host also holds the allowed 192.0.2.1. The main pass then
+    // runs with every allowed source, because the SNAT can produce one: a
+    // POSTROUTING drop after the SNAT on the translated source refuses.
+    let mut entries = snat(100);
+    entries.push(chain_json("t", "late", "postrouting", 200));
+    entries.push(rule_json(
+        "t",
+        "late",
+        3,
+        serde_json::json!([ip_match("saddr", "192.0.2.7"), {"drop":null}]),
+    ));
+    let error = validate(
+        serde_json::json!({ "nftables": entries }),
+        &allow,
+        &legacy,
+        &dumps,
+        &["10.0.0.5", "192.0.2.1"],
+    )
+    .unwrap_err();
+    assert!(backend_message(&error).contains("chain late"), "{error:?}");
+    // Control: without the SNAT nothing local can carry 192.0.2.7.
+    let entries = vec![
+        chain_json("t", "late", "postrouting", 200),
+        rule_json(
+            "t",
+            "late",
+            3,
+            serde_json::json!([ip_match("saddr", "192.0.2.7"), {"drop":null}]),
+        ),
+    ];
+    validate(
+        serde_json::json!({ "nftables": entries }),
+        &allow,
+        &legacy,
+        &dumps,
+        &["10.0.0.5", "192.0.2.1"],
+    )
+    .expect("no local traffic carries 192.0.2.7 without the SNAT");
+}
+
+#[test]
+fn several_rewrites_in_one_rule_keep_their_order() {
+    // R2: one rule rewrites both the destination and the port into the
+    // allowed traffic; a raw drop on the original fields precedes it.
+    let legacy = manyfw_linux::LegacyFirewallObservation::default();
+    let dumps = manyfw_linux::IptablesNftDumps::default();
+    let raw = vec![
+        chain_json("t", "raw", "prerouting", -300),
+        rule_json(
+            "t",
+            "raw",
+            1,
+            serde_json::json!([ip_match("daddr", "203.0.113.9"), port_match(8443), {"drop":null}]),
+        ),
+    ];
+    let set_daddr = serde_json::json!({"mangle":{"key":{"payload":{"protocol":"ip","field":"daddr"}},"value":"192.0.2.10"}});
+    let set_port = serde_json::json!({"mangle":{"key":{"payload":{"protocol":"tcp","field":"dport"}},"value":443}});
+    let allow = allow(443, "198.51.100.0/24", Some("192.0.2.10"));
+    for rewrite in [
+        serde_json::json!([
+            ip_match("daddr", "203.0.113.9"),
+            port_match(8443),
+            set_daddr,
+            set_port
+        ]),
+        // A field set followed by a translation in the same rule.
+        serde_json::json!([ip_match("daddr", "203.0.113.9"), port_match(8443), set_daddr,
+            {"redirect":{"port":443}}]),
+        serde_json::json!([ip_match("daddr", "203.0.113.9"), port_match(8443), set_port,
+            {"dnat":{"family":"ip","addr":"192.0.2.10"}}]),
+    ] {
+        let mut entries = raw.clone();
+        entries.push(chain_json("t", "mangle", "prerouting", -150));
+        entries.push(rule_json("t", "mangle", 2, rewrite.clone()));
+        let error = validate(
+            serde_json::json!({ "nftables": entries }),
+            &allow,
+            &legacy,
+            &dumps,
+            &["192.0.2.10"],
+        )
+        .unwrap_err();
+        assert!(
+            backend_message(&error).contains("chain raw")
+                && backend_message(&error).contains("rewrites into the allowed traffic"),
+            "{rewrite}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn events_with_the_same_location_text_are_still_paired() {
+    // R3: legacy rules have no handle, so a hashlimit RETURN and a DNAT in
+    // the same chain print the same location. The hashlimit (an unverified
+    // extension: a possible drop) precedes the DNAT of 8443 into the allow.
+    let dump = "*nat\n:PREROUTING ACCEPT [0:0]\n:INPUT ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n\
+        :POSTROUTING ACCEPT [0:0]\n\
+        [0:0] -A PREROUTING -p tcp -m tcp --dport 8443 -m hashlimit --hashlimit-above 10/sec --hashlimit-name x -j RETURN\n\
+        [0:0] -A PREROUTING -p tcp -m tcp --dport 8443 -j DNAT --to-destination 192.0.2.10:443\nCOMMIT\n";
+    let legacy = manyfw_linux::legacy_observation_from_dump(
+        dump.as_bytes(),
+        AddressFamily::Ipv4,
+        &["nat".to_owned()],
+    )
+    .unwrap();
+    let error = validate(
+        serde_json::json!({"nftables":[]}),
+        &allow(443, "198.51.100.0/24", Some("192.0.2.10")),
+        &legacy,
+        &manyfw_linux::IptablesNftDumps::default(),
+        &["192.0.2.10"],
+    )
+    .unwrap_err();
+    assert!(
+        backend_message(&error).contains("rewrites into the allowed traffic"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn anyip_local_routes_are_local_sources() {
+    // R4: an AnyIP local route makes 203.0.113.0/24 sources of this host, so
+    // the local path carries an allow from that range through OUTPUT.
+    let entries = vec![
+        chain_json("t", "out", "output", 0),
+        rule_json(
+            "t",
+            "out",
+            1,
+            serde_json::json!([port_match(443), {"drop":null}]),
+        ),
+    ];
+    let allow = allow(443, "203.0.113.0/24", Some("192.0.2.10"));
+    let run = |local: Vec<ipnet::IpNet>| {
+        validate_foreign_rules_with(
+            &serde_json::json!({ "nftables": entries.clone() }),
+            &allow.operations(),
+            &manyfw_linux::LegacyFirewallObservation::default(),
+            &manyfw_linux::IptablesNftDumps::default(),
+            Some(local.into()),
+        )
+    };
+    run(vec!["192.0.2.10/32".parse().unwrap()])
+        .expect("no allowed source is local without the AnyIP route");
+    let error = run(vec![
+        "192.0.2.10/32".parse().unwrap(),
+        "203.0.113.0/24".parse().unwrap(),
+    ])
+    .unwrap_err();
+    assert!(backend_message(&error).contains("chain out"), "{error:?}");
+}
+
+mod captured;

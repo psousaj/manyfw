@@ -2525,3 +2525,151 @@ fn live_translation_check_reads_nft_iptables_and_active_legacy_nat() {
         conflicting_port_translations_with(AddressFamily::Ipv4, &mapping, &runner).unwrap();
     assert_eq!(conflicts, ["iptables-save nat PREROUTING: DNAT target"]);
 }
+
+mod issue55_structured {
+    use super::super::structured::{IptablesNftDumps, legacy_chains, nft_foreign_ruleset};
+    use manyfw_core::backend::{AddressFamily, Condition, RuleItem, Statement};
+
+    fn items(document: serde_json::Value, chain: &str) -> Vec<Vec<RuleItem>> {
+        nft_foreign_ruleset(&document, &IptablesNftDumps::default())
+            .chains
+            .into_iter()
+            .find(|candidate| candidate.name == chain)
+            .unwrap()
+            .rules
+            .into_iter()
+            .map(|rule| rule.items)
+            .collect()
+    }
+
+    #[test]
+    fn named_verdict_map_is_resolved_only_when_its_elements_are_static() {
+        let document = |flags: serde_json::Value| {
+            serde_json::json!({"nftables":[
+                {"map":{"family":"ip","table":"t","name":"jumps","type":"ifname","map":"verdict",
+                    "flags":flags,"elem":[["eth0",{"jump":{"target":"x"}}]]}},
+                {"chain":{"family":"ip","table":"t","name":"in","hook":"input","prio":0,"policy":"accept"}},
+                {"chain":{"family":"ip","table":"t","name":"x"}},
+                {"rule":{"family":"ip","table":"t","chain":"in","handle":1,"expr":[
+                    {"vmap":{"key":{"meta":{"key":"iifname"}},"data":"@jumps"}}]}}
+            ]})
+        };
+        let resolved = items(document(serde_json::json!([])), "in");
+        assert!(matches!(
+            resolved[0].last(),
+            Some(RuleItem::Statement(Statement::VerdictMap { entries }))
+                if matches!(&entries[0].key, Condition::InputInterface { names, .. } if names == &["eth0"])
+        ));
+        let dynamic = items(document(serde_json::json!(["dynamic"])), "in");
+        assert!(matches!(
+            dynamic[0].last(),
+            Some(RuleItem::Statement(Statement::Unknown { .. }))
+        ));
+    }
+
+    #[test]
+    fn unverified_xtables_extensions_stay_unknown_and_verified_ones_opaque() {
+        let document = serde_json::json!({"nftables":[
+            {"chain":{"family":"ip","table":"filter","name":"INPUT","hook":"input","prio":0,"policy":"accept"}},
+            {"rule":{"family":"ip","table":"filter","chain":"INPUT","handle":1,"expr":[
+                {"xt":{"type":"match","name":"recent"}},{"drop":null}]}},
+            {"rule":{"family":"ip","table":"filter","chain":"INPUT","handle":2,"expr":[
+                {"xt":{"type":"match","name":"addrtype"}},{"accept":null}]}}
+        ]});
+        let rules = items(document, "INPUT");
+        assert!(matches!(
+            rules[0][0],
+            RuleItem::Statement(Statement::Unknown { .. })
+        ));
+        assert!(matches!(
+            rules[1][0],
+            RuleItem::Match(Condition::Opaque { .. })
+        ));
+    }
+
+    #[test]
+    fn legacy_user_chains_and_interface_limited_address_types() {
+        let dump = "*filter\n:INPUT ACCEPT [0:0]\n:guard - [0:0]\n\
+            [0:0] -A INPUT -m addrtype --dst-type LOCAL --limit-iface-in -j guard\n\
+            [0:0] -A INPUT -m addrtype --dst-type LOCAL -j guard\n\
+            [0:0] -A guard -m recent --name x --set -j DROP\nCOMMIT\n";
+        let chains = legacy_chains(dump, AddressFamily::Ipv4).unwrap();
+        let input = chains.iter().find(|chain| chain.name == "INPUT").unwrap();
+        assert!(input.base.is_some());
+        assert_eq!(input.table, "iptables-legacy/filter");
+        assert!(matches!(
+            input.rules[0].items[0],
+            RuleItem::Match(Condition::Opaque { .. })
+        ));
+        assert!(matches!(
+            input.rules[1].items[0],
+            RuleItem::Match(Condition::DestinationType { .. })
+        ));
+        assert!(matches!(
+            input.rules[1].items.last(),
+            Some(RuleItem::Statement(Statement::Jump { target })) if target == "guard"
+        ));
+        let guard = chains.iter().find(|chain| chain.name == "guard").unwrap();
+        assert!(guard.base.is_none());
+        assert!(matches!(
+            guard.rules[0].items[0],
+            RuleItem::Statement(Statement::Unknown { .. })
+        ));
+        // A rule in an undeclared chain does not parse.
+        assert!(
+            legacy_chains(
+                "*filter\n:INPUT ACCEPT [0:0]\n-A ghost -j DROP\nCOMMIT\n",
+                AddressFamily::Ipv4
+            )
+            .is_none()
+        );
+    }
+}
+
+mod issue55_dump_variant {
+    use super::super::{FirewallObservationError, ReadOnlyRunner, iptables_nft_dumps};
+
+    /// `iptables` and `iptables-save` may be separate alternatives: only the
+    /// save command's own variant decides.
+    struct Alternatives {
+        iptables: &'static str,
+        iptables_save: &'static str,
+    }
+
+    impl ReadOnlyRunner for Alternatives {
+        fn run(
+            &self,
+            program: &'static str,
+            args: &[&str],
+        ) -> Result<Vec<u8>, FirewallObservationError> {
+            match (program, args) {
+                ("iptables", ["--version"]) => Ok(self.iptables.as_bytes().to_vec()),
+                ("iptables-save" | "ip6tables-save", ["--version"]) => {
+                    Ok(self.iptables_save.as_bytes().to_vec())
+                }
+                ("iptables-save" | "ip6tables-save", ["-c"]) => {
+                    Ok(b"*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n".to_vec())
+                }
+                _ => Err(FirewallObservationError::Unavailable { program }),
+            }
+        }
+
+        fn kernel_release(&self) -> Result<String, FirewallObservationError> {
+            Ok("6.8.0".into())
+        }
+    }
+
+    #[test]
+    fn the_save_command_variant_decides_whether_dumps_correlate() {
+        let nft_save = iptables_nft_dumps(&Alternatives {
+            iptables: "iptables v1.8.10 (legacy)",
+            iptables_save: "iptables-save v1.8.10 (nf_tables)",
+        });
+        assert!(nft_save.ipv4.is_some() && nft_save.ipv6.is_some());
+        let legacy_save = iptables_nft_dumps(&Alternatives {
+            iptables: "iptables v1.8.10 (nf_tables)",
+            iptables_save: "iptables-save v1.8.10 (legacy)",
+        });
+        assert!(legacy_save.ipv4.is_none() && legacy_save.ipv6.is_none());
+    }
+}

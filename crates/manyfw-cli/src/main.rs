@@ -1922,6 +1922,9 @@ fn route_type_label(value: manyfw_core::host::RouteType) -> &'static str {
         manyfw_core::host::RouteType::Unreachable => "unreachable",
         manyfw_core::host::RouteType::Prohibit => "prohibit",
         manyfw_core::host::RouteType::Blackhole => "blackhole",
+        manyfw_core::host::RouteType::Anycast => "anycast",
+        manyfw_core::host::RouteType::Multicast => "multicast",
+        manyfw_core::host::RouteType::Throw => "throw",
         manyfw_core::host::RouteType::Other => "other",
     }
 }

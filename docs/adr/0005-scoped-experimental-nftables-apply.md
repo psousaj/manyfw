@@ -835,14 +835,17 @@ executed by the implementer, not by the reviewers.
   output/postrouting base chains, snapshot emptiness, and the `addrtype`
   kernel-source check covering Linux 5.10 to 6.8.
 - Tailscale interoperability is not validated
-  ([#42](https://github.com/psousaj/manyfw/issues/42)).
+  ([#42](https://github.com/psousaj/manyfw/issues/42)). Owner decision
+  (2026-12-03): no interface gets its own validation pipeline; #42 and the
+  per-interface host-enforcement plan (#54) are closed as not planned.
+  Tailscale is treated like any other interface and its rules like any other
+  foreign rules; no Tailscale support is claimed.
 
 Follow-ups are tracked in
 [#55](https://github.com/psousaj/manyfw/issues/55) (conflict-analysis limits)
-and [#56](https://github.com/psousaj/manyfw/issues/56) (Apply hardening). Host
-enforcement outside disposable guests is a separate decision
-([#54](https://github.com/psousaj/manyfw/issues/54)) that needs its own ADR,
-evidence, and independent review.
+and [#56](https://github.com/psousaj/manyfw/issues/56) (Apply hardening, done).
+Host enforcement outside disposable guests stays unauthorized and would need
+its own ADR, evidence, and independent review.
 
 ## Hardening follow-up decisions (#56, 2026-12-03)
 

@@ -116,8 +116,7 @@ evidence and review gates above passed.
 - **Install-time warning.** The installer checks that the `nft` tool runs (`nft --version`) and prints a prominent "nftables required" warning when it does not. It never reads firewall state and cannot reliably probe kernel nf_tables support without privilege, so kernel support is left to runtime detection, which is authoritative. It does not install nftables or block installation.
 - **Verdict model.** The final verdict of a hook is the conjunction across all base chains: accept is non-final per base chain, drop is final. ManyFW's block is guaranteed; ManyFW's allow is guaranteed only within its own table. ManyFW never mutates foreign objects to change that.
 - **Conflict analysis in the core planner.** The planner compares each planned allow against observed foreign rules on the same family and any hook on its packet path that could drop the traffic, at any priority. This includes prerouting before INPUT/FORWARD and postrouting after FORWARD; unrelated hooks such as postrouting for INPUT are not treated as conflicts. The first terminal verdict in a rule controls. Missing rule identity, unsupported address families, unknown hooks, or unanalysable expressions remain possible conflicts rather than disappearing from analysis. Outcomes per allow: no conflict proven, conflict (with foreign table/chain/hook/priority/handle/owner when attributable), or possible conflict (analysis incomplete). Conflicts and possible conflicts are blocking diagnostics. Redundant blocks are informational.
-- **Regular chains in nftables rulesets.** A rule in a regular (non-base) chain runs only on the hooks of the base chains that reach it through `jump`/`goto` (including inline verdict maps). When every way into the chain is such a path from input, forward, or prerouting base chains, its rules are analysed on exactly those hooks. A chain keeps an unknown hook, relevant to every path, when no base chain reaches it, when it can be entered from a chain whose own hook is unknown, when a verdict stored in a named set or map targets it, or when an output or postrouting base chain reaches it (locally generated traffic crosses those hooks before delivery to INPUT, which the per-path hook model does not represent). A rule in a regular chain is never fully analysable, because the conditions on the way in are not modelled: an overlapping drop there is a possible conflict. This attribution, like the existing treatment of forward base chains, assumes a packet is judged within one traversal of the hooks: a packet forwarded and then re-injected into the same network namespace (for example across a veth pair between VRFs) is not followed. A `jump`/`goto` is a possible drop, with one exception: a rule made only of plain counters and the verified `addrtype` xtables match that ends in a `jump` to a declared regular chain holding no rule at all in the observed listing changes neither a packet's contents, nor its verdict, nor where evaluation continues, and is not observed. A `goto` never qualifies (it returns to the caller's caller and skips the rest of its chain), nor does a rule with a native match (a set lookup can evaluate stateful elements). A target chain with any rule, including one this analysis would not report by itself such as an accept or a NAT statement, keeps the transfer a possible drop. None of this applies to a malformed or inconsistent listing (a listing entry that is not a single known listing object, such as a command envelope, an object that cannot be placed, a rule whose expression list is missing or holds anything but single-statement objects, a chain declared twice, a rule in an undeclared chain, a transfer to a base or undeclared chain): every regular-chain rule then keeps an unknown hook and every transfer stays a possible drop. This lets a host INPUT allow coexist with Docker in iptables mode while it publishes no port: its filter drops are reachable only from FORWARD, and its `nat` `DOCKER` chain is empty. Once that chain holds rules, the prerouting jump into it is a possible conflict again. Emptiness is a property of the snapshot analysed; Apply repeats the analysis on live state under the transaction lock. The iptables-legacy normalizer does not resolve user chains this way: rules in legacy user chains keep an unknown hook.
-- **Predicates that cannot prove disjointness.** An xtables extension is an unknown verdict at its position in a rule, so matches after it are never used to rule the rule out; a match extension can drop a packet itself (hotdrop), and the only extension treated as a pure predicate, in the do-nothing jump shape above, is `addrtype`. A set reference (`@name`) is observed but never read as a literal interface name, and a planned interface glob never proves an interface differs. A foreign rule that may run in prerouting (prerouting or unknown hook) is not ruled out by its destination address or port, since a later DNAT or redirect can rewrite both, nor by its ingress interface, since a VRF or similar device can change it before INPUT; protocol and source address still can rule it out. Known limits, unchanged by this decision: a foreign statement that rewrites a packet field (for example `tcp dport set`) is itself an unknown verdict, but that rule and other rules are still compared against the field values they match, so a rewrite towards an allowed port can go unreported; the `dnat`, `snat`, and `masquerade` statements are skipped rather than analysed, although a rewrite can lead routing to discard a packet; and base-chain rules on output or postrouting are not considered for an INPUT allow, although locally generated traffic crosses them.
+- **Path analysis of allows (issue #55).** Each planned allow is followed through every foreign base chain on its packet path, in rule order, through `jump`, `goto`, `return`, and verdict maps; see [Conflict analysis: path model and decisions](#conflict-analysis-path-model-and-decisions-issue-55) for the model, the decision on each of the eight limits recorded in #55, their soundness arguments, and what remains. It replaces the earlier per-rule comparison, in which every rule in a regular chain was a possible conflict and `dnat`, `snat`, and `masquerade` were skipped. Planned blocks keep the per-rule informational notes.
 - **Whole-plan refusal.** Any blocking conflict makes the entire plan non-applicable. Apply never applies a subset. The same analysis runs again against the live state at pre-mutation revalidation and under the transaction lock; foreign drift that creates no conflict is an Apply warning. Bundles are bound to the ManyFW-owned table state (`manyfw bind`) and Apply refuses under the lock if that owned state changed.
 - **Legacy detection.** Detect iptables-legacy activity via `/proc/net/ip_tables_names` and `/proc/net/ip6_tables_names`, then use `iptables-legacy-save -c` and `ip6tables-legacy-save -c` with fixed read-only argument vectors. Readable rules are normalized with their family, table, chain/hook, verdict and supported packet predicates, and join the same conflict analysis as nftables rules. Unsupported predicates remain possible conflicts; an active but unreadable or malformed dump yields `unknown` and blocks Apply. No active kernel legacy table names means no legacy diagnostic.
 - **Default deny shape.** The managed default deny is rendered after explicit exceptions in ManyFW's own chain: established/related, loopback ingress, and ICMPv6 neighbor discovery/router advertisement. Exceptions are shown in plan output. The base-chain policy remains accept; deny is expressed as family-matched rules.
@@ -128,6 +127,321 @@ evidence and review gates above passed.
 - **Docker mode detection.** The Docker adapter reads Docker Engine `GET /info` `FirewallBackend.Driver` using the API version advertised by that daemon and reports iptables, native nftables, or unknown; absent, unsupported, malformed, or unrecognized data stays unknown. This is informational and never by itself blocks planning. A published NAT endpoint follows DNAT then FORWARD, where a ManyFW-owned drop has the same effect in either Docker mode. In iptables mode DOCKER-USER is mentioned only when its observed presence/absence is known; its name alone does not prove ownership. Native nftables mode does not provide DOCKER-USER. Userland-proxy publications traverse host INPUT instead of the DNAT/FORWARD path. Unknown mode is reported without inferring an unverified Docker path. ManyFW never writes DOCKER-USER or Docker-owned tables. Native mode also needs persisted forwarding: Docker's native nftables backend does not enable IP forwarding itself and refuses to start when `net.ipv4.ip_forward` (and, for IPv6 publications, `net.ipv6.conf.all.forwarding`) is disabled. Persist these sysctls on the host, for example in `/etc/sysctl.d/`, so dockerd starts after a reboot; a runtime `sysctl -w` does not survive it. ManyFW never changes these sysctls; they are host prerequisites of that Docker mode.
 - **Input priority.** The input chain keeps priority −300. Behavior after UFW/firewalld reload is validated in KVM.
 - **Out-of-hook bypass.** Flowtable refusal and existing unsupported-path refusals remain.
+
+## Conflict analysis: path model and decisions (issue #55)
+
+Owner decision of 2026-12-03: limits 1-4 (possible false "no conflict") fail
+closed; limits 5-8 (unnecessary refusals) are modelled for their common
+non-dropping shapes; no interface is special, so interface names are only
+ever compared as names. Uncertainty is never reported as safety: a finding
+on a path that crossed anything this model cannot decide is a blocking
+possible conflict.
+
+Two scope decisions below were **confirmed by the owner (2026-12-03)**; each is one
+named constant in `crates/manyfw-core/src/backend/paths.rs`, so it can be
+flipped in one place: `TRANSPORT_CONNTRACK_SCOPE` (the conntrack states of
+TCP/UDP allows) and `LOCAL_ORIGIN_SOURCES_ONLY_LOCAL` (the sources of locally
+generated traffic).
+
+### The model
+
+- **Input.** The adapter turns `nft -j list ruleset` (ManyFW's own table
+  excluded) and every readable iptables-legacy dump into ordered chains: each
+  rule is its matches and statements in evaluation order. Apply reads the
+  same live state again before mutation, together with this host's local
+  sources (below; rtnetlink addresses and routes and the
+  `ip_nonlocal_bind` sysctls, read-only). A listing that is not a single readable object
+  list, a chain declared twice, a rule in an undeclared chain, set or map
+  elements listed outside their set or map, or a table in a family this
+  model does not read (`arp`, `bridge`, `netdev`) gives no path to follow:
+  every allow is a possible conflict.
+- **Traffic.** An allow is a set of packets: its family and protocol, its
+  source networks, its destination address when the rule names one (any
+  address otherwise), its ports, its exact ingress interfaces (any when it
+  names none or a pattern; a pattern also makes every finding possible), its
+  conntrack states (below), and destination route types `local` (TCP) or
+  `local`, `broadcast`, `multicast` (UDP, ICMP).
+- **Conntrack states.** An ICMP or ICMPv6 allow admits every message type,
+  and conntrack leaves neighbour discovery and multicast listener messages
+  (ICMPv6 types 130-136 and 143) untracked and unmatched replies or errors
+  invalid, so those allows are analysed in all five states. *Scope decision,
+  confirmed by the owner (2026-12-03):* a TCP or UDP allow is analysed for the
+  packets of the connections it admits (`new`, `established`, `related`); a
+  drop of `invalid` packets (conntrack could not attach them to a valid
+  connection) or of `untracked` ones (marked by a `notrack` or `CT
+  --notrack` rule, itself a rewrite here, or by a module outside this
+  observation) is not a conflict for it (`TRANSPORT_CONNTRACK_SCOPE`).
+- **Paths.** Traffic from another host crosses PREROUTING then INPUT;
+  locally generated traffic crosses OUTPUT, POSTROUTING, and then, looped
+  back, PREROUTING and INPUT. Each base chain on a path is evaluated on its
+  own (an `accept` ends only its own base chain). Chains on a hook this model
+  cannot place are on every path and make every finding possible. *Scope
+  decision, confirmed by the owner (2026-12-03):* locally generated traffic carries a
+  source address this host holds; sending from another one needs a
+  non-local bind (`IP_FREEBIND`, which any process may set on its own
+  socket, or `IP_TRANSPARENT`, raw sockets, `ip_nonlocal_bind`), which is not the traffic an allow scoped to another host's address
+  admits. This host's local sources are its addresses, the prefixes of
+  routes that may deliver locally in any table (`local`, `anycast`, or a
+  type the reader does not name; AnyIP), and loopback. Apply reads them per
+  family: from routes it takes only the type, table, destination and
+  prefix (a preferred source, preference, cache information, metrics, next
+  hops and the like select a path and never make a prefix local, so they
+  never make a family unknown). A family is unknown when the address dump
+  fails or is partial, its route dump fails, holds a malformed record, or
+  shows no local table, or its `ip_nonlocal_bind` sysctl does not read `0`
+  (a missing `net.ipv6.ip_nonlocal_bind`, as when IPv6 is disabled at boot,
+  is unknown for IPv6 only, never read as `0`). Every finding on the
+  local-origin path of an unknown family ends with the reason
+  (`[locally generated traffic was analysed for every allowed source: this
+  host's IPv4 local sources are unknown: ...]`). The planner, which does
+  not read the sysctls, uses its snapshot's addresses and routes (`local`,
+  `anycast` and unclassified route types) only when both are complete;
+  Apply re-reads all of it live. When they are known, the local-origin path's allowed traffic is
+  analysed only for the allowed sources among them, and that analysis is
+  skipped when there is none; but when a source rewrite on that path
+  (`snat`, `masquerade`, a field set, or an unknown statement) can produce
+  an allowed source this host does not hold, for every allowed source. Its pre-image passes always
+  run, with the local sources. When a family's local sources are not known,
+  every allowed source of it is analysed (`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`).
+  Packet-verdicts run 47238659502 still refused the suite's allow: the host
+  observation's route reader then marked every route with such an attribute
+  partial, so every live Linux route dump was partial and the target's
+  local sources were unknown. Apply reads them with the reader above; the
+  host reader now also reads real dumps completely (route record
+  completeness in `docs/specs/issue-4-host-discovery.md`), so the planner
+  can use them too.
+- **Evaluation.** The traffic is carried rule by rule and split exactly on
+  every modelled match: protocol, source and destination networks,
+  destination ports, input interface names, conntrack state, and destination
+  route type (`fib daddr type`, xtables `addrtype --dst-type` without an
+  interface limit). Only literal values are compared: a named set (`@name`),
+  a variable, an expression, or a route type name outside the kernel's set
+  leaves the match opaque. `ip protocol` carries its implied IPv4 dependency
+  in an inet table. A conntrack-state match in a chain that may run before
+  conntrack (PREROUTING or OUTPUT at priority -200 or lower, an unknown
+  priority, or an unplaced hook) is opaque. A match outside that set is
+  read-only but undecided: both outcomes are followed and the traffic
+  becomes uncertain. `accept` removes traffic; `return` hands it back to the
+  caller; `jump` and `goto` follow the target (a `goto` returns to the
+  caller's caller, so one from a base chain falls through to its policy); a
+  verdict map with literal elements, inline or in a named map whose flags
+  are at most `constant` and `interval`, is split by key, and a lookup miss
+  ends the rule; a policy drop applies to whatever reaches the end of a base
+  chain. A drop or reject that some traffic reaches is a conflict when the
+  traffic is certain and a possible conflict otherwise. Nesting deeper than
+  32 levels, a transfer to an unobserved or base chain, more than 200 000
+  evaluations per allow and path in one pass (800 000 over the repeated
+  passes of the allowed traffic), and more than 200 000 steps of the
+  rewrite-relevance search (each remaining rewrite then counts as relevant)
+  are possible conflicts.
+- **Statements.** Counters, logging, comments, and set or map updates change
+  nothing. Every other statement either rewrites (`dnat`, `redirect`,
+  `snat`, `masquerade`, field or mark set, `notrack`, xtables `DNAT`, `SNAT`,
+  `MASQUERADE`, `REDIRECT`, `MARK`, `CONNMARK`, `TCPMSS`, `CT`) or is unknown
+  (`queue`, `tproxy`, `dup`, `fwd`, `synproxy`, flow offload, an unverified
+  xtables extension, a verdict map with other flags, anything
+  unrecognized); an unknown statement the traffic reaches is a possible
+  conflict. A NAT statement that names a family (`dnat ip to` in an inet
+  table) translates only that family; a packet of the other family passes it
+  unchanged and continues with the rest of the chain.
+- **xtables parameters.** nft JSON shows an xtables extension only by name.
+  In an iptables-nft table (`ip`/`ip6` `filter`, `nat`, `mangle`, `raw`,
+  `security`) a rule holding one keeps every native match nft shows and adds
+  the matches and target of its `iptables-save -c` line (both describe the
+  same rule, so their conjunction is exact; a match the line omits still
+  narrows it). The line is used only when the save command is the nf_tables
+  variant (`iptables-save --version`) and the whole table correlates: the
+  same chains (the dump may also list an empty, accept-policy built-in chain
+  iptables-nft has not registered), the same number of rules in each, and at
+  every position the same target, every nft extension named by the line, and
+  every exactly read nft condition present in it. Otherwise the extension
+  stays unknown (fail closed). The two reads are separate; a change between
+  them fails correlation in practice, and a change after both is the same
+  window every read-then-act check has.
+
+### Decisions
+
+| # | Limit | Decision |
+| --- | --- | --- |
+| 1 | Packet-field rewrites | Fail closed (below) |
+| 2 | Local-origin traffic | Fail closed: OUTPUT and POSTROUTING are on the path of every INPUT allow whose sources may be local |
+| 3 | `dnat`, `snat`, `masquerade` skipped | Fail closed: analysed as rewrites; a destination translation of the allowed traffic is a conflict |
+| 4 | Single traversal, re-injection | Documented limit (below) |
+| 5 | Docker published ports, iptables mode | Modelled |
+| 6 | Any jump into a non-empty chain | Modelled |
+| 7 | iptables-legacy user chains | Modelled |
+| 8 | Unmodelled statements (`log`, `limit`, `xt`) | Modelled for the verified shapes; the rest stay unknown |
+
+**1. Rewrites (fail closed).** Let ManyFW's own chain (input, priority
+-300) be the point that decides the allow. (a) A rewrite the allowed traffic
+reaches before that point refuses the allow unless it is a source
+translation and the allow does not restrict the source: the packet may leave
+the allow or be routed elsewhere, and no later rule is compared against the
+original fields. (b) A rewrite after that point cannot undo the accept; the
+rewritten field is unknown, never the original value, in the rest of its
+chain and in every base chain that may run after it: a later hook, a higher
+priority, the same priority (base chains with equal priority run in an
+unspecified order, both ways), and every chain whose priority or hook is
+unknown (which also widens every other chain). Every finding there is
+possible. (c) Every field rewrite that traffic which is not the allowed
+traffic reaches before that point is recorded with what it reads and what
+it produces; a `masquerade` produces one of this host's local sources when
+they are known (any source otherwise), and several rewrites in one rule are
+ordered events of their own, so a field set followed by a second set or a
+translation chains. A rewrite is relevant when what it produces, followed through
+the rewrites that may run after it (up to six; reaching the bound counts as
+relevant), may become the allowed traffic. A drop or unknown statement that
+may reach the input of a relevant rewrite before it refuses the allow (each
+event is identified by its statement and step, so rules printed with the
+same location, such as handle-less iptables-legacy rules, are still paired;
+an unknown statement, recorded as both, is not paired with itself), and
+so does one that traffic a relevant rewrite has already turned into the
+allowed traffic reaches later in the same chain. Soundness: a packet's
+fields change only through a statement; by induction along the path order,
+while no reachable rewrite has applied, each comparison sees the values the
+allow names; (a) refuses the first reachable one; (c) covers packets whose
+earlier values differed, through any chain of rewrites; (b) compares nothing
+against stale values in any chain that may follow. The example in #55 (drop
+on 8443, later 8443 rewritten to the allowed 443) is refused by (c), and so
+are a drop on 8443 before `8443 -> 9000` then `DNAT 9000 -> 443`, a drop on
+443 after `accept 443; 8443 -> 443` in one chain, and an OUTPUT drop on a
+source a later POSTROUTING SNAT turns into the allowed one.
+
+**2. Local-origin traffic (fail closed).** Including OUTPUT and POSTROUTING
+for every INPUT allow whose sources may be this host's is the sound option:
+locally generated traffic to a local address crosses both before it is
+looped back. Refusing whenever those chains hold a possible drop would also
+refuse Docker's nat OUTPUT jump, which drops nothing. Ingress-interface
+matches are undecided there (there is none yet). The sources follow the
+owner-confirmed scope decision above. Packet-verdicts run 47208229015 refused the
+suite's allow from the peer `192.0.2.2` because of the target namespace's
+routed masquerade (`ip saddr 192.0.2.0/24 ip daddr 198.51.100.0/24`); no
+address of that namespace is `192.0.2.2`, so no allowed traffic is local
+there, and the refusal was an over-refusal this decision removes.
+
+**3. NAT statements (fail closed).** A `dnat`/`redirect` of the allowed
+traffic in PREROUTING or OUTPUT routes it away from this allow: a conflict
+when its target is a literal address and the traffic is certain, a possible
+conflict otherwise. `snat`/`masquerade` follow decision 1.
+
+**4. Single traversal (documented limit).** A packet forwarded and
+re-injected into the same namespace (a veth pair between VRFs) is a second
+traversal whose earlier FORWARD and POSTROUTING steps are not followed, and
+the destination route type is taken from the local routing table. Following
+re-injection needs the namespace's device topology and policy routing, which
+the observation does not collect; failing closed would put every FORWARD
+rule on every INPUT path and refuse every allow on a Docker host. Hosts with
+VRF devices, AnyIP routes outside the local table, or looped veth pairs are
+outside the supported scope. A PREROUTING interface match still never proves
+the traffic differs (a VRF can change the ingress interface), and proves an
+overlap only when the allow names no interface or all of it matches.
+
+**5. Docker, iptables mode (modelled).** Derived from moby's
+`iptabler`/`nftabler` goldens and the KVM capture. The nat `PREROUTING` and
+`OUTPUT` jumps into `DOCKER` (with `addrtype --dst-type LOCAL` read from the
+dump) are followed; each `DOCKER` rule `! -i <bridge> -p tcp --dport <host
+port> -j DNAT --to-destination <container>:<port>` is disjoint from an allow
+on another port and a conflict for the published port (the traffic leaves
+INPUT). The per-container raw `PREROUTING` drop (`-d <container> ! -i
+<bridge> -j DROP`; no port) matches the container address, so it is
+disjoint from an allow bound to a host address and a possible conflict for
+an allow that names no destination (this host's destination addresses are
+not modelled). The `POSTROUTING` masquerade of the bridge subnet is a source
+translation (decision 1). Docker's filter drops are reachable only from
+FORWARD. Native nftables mode has the same shapes in `ip docker-bridges`
+with static named verdict maps.
+
+**6. Jumps (modelled).** A transfer is followed instead of being a possible
+drop. Soundness: the kernel enters a regular chain only through a `jump` or
+`goto` verdict, and every verdict source in a table (rules, inline maps,
+named maps whose elements cannot change: no flags, or only `constant` and
+`interval`, which change how keys are stored, and the key parser reads each
+key exactly or refuses) is in the listing; a lookup in a map with any other
+flag is unknown, and elements listed outside their map make the listing
+unanalysable. A chain nothing transfers to never runs. This is what lets an
+allow UFW or firewalld also permits pass: UFW's `ufw-not-local` returns
+every local, multicast, and broadcast destination, and its `ufw-user-input`
+accept ends INPUT for that traffic before the drop policy.
+
+**7. iptables-legacy user chains (modelled).** Legacy dumps are read with
+the same `iptables-save` grammar into chains, built-in chains with their
+Netfilter hook and priority (raw -300, mangle -150, nat -100/100, filter 0,
+security 50), and followed like nftables chains.
+
+**8. Statements (modelled where verified).** `log`, `counter`, `NFLOG`,
+comments, and set updates change nothing. `limit`, `quota`, and `meter` are
+undecided matches. xtables matches `addrtype`, `conntrack`, `state`,
+`comment`, `limit`, and `mark` never hotdrop; `tcp`, `udp`, `icmp`, `icmp6`,
+and `multiport` hotdrop only a truncated or malformed header, which
+conntrack classifies `invalid` (outside the TCP/UDP scope above; an ICMP
+allow is analysed in every state, and those matches carry the protocol
+dependency the allow's own protocol decides). A rule made only of matches
+and no-op statements is skipped whatever it matches.
+
+### What remains
+
+- Decision 4: re-injection and local delivery outside the local routing
+  table are not modelled.
+- The two owner-confirmed scope decisions above: a foreign drop of `invalid`
+  or `untracked` TCP/UDP packets, and traffic sent from a non-local (non-host) source
+  address, are outside the analysis.
+- Unmodelled read-only matches (`ct status`, `fib` other than the
+  destination type, `meta mark`, set lookups, `oifname`, ICMP types, source
+  ports, `ip6 nexthdr`) are undecided, so a drop or reject behind them is a
+  possible conflict: firewalld's IPv6 reverse-path filter refuses every IPv6
+  allow, and its final reject is possible, not proven.
+- Unverified xtables extensions (`recent`, `hashlimit`, `rt`, `hl`, ...) are
+  unknown: UFW's ip6tables `-m rt --rt-type 0 -j DROP` refuses every IPv6
+  allow on a UFW host (confirmed on the real UFW capture, whose ICMPv6
+  accepts also use `hl`).
+- Without the iptables-nft dump, or when it does not correlate, xtables
+  extensions are unknown: Docker's DNAT targets and UFW's matches then
+  refuse.
+- An allow that names no destination address is a possible conflict with
+  any foreign drop on a specific destination (Docker's per-container raw
+  drop), and loopback-sourced traffic is not tied to the loopback device, so
+  an allow from `127.0.0.1` that names no interface reaches UFW's and
+  firewalld's later drops.
+- Source translation on the local path refuses an allow whose restricted
+  source overlaps the translated subnet and includes an address of this host
+  (an allow from Docker's bridge subnet, which holds `172.17.0.1`).
+- Older planner inputs carry flat rule observations only; they are lifted
+  into one base chain per rule with rewrites unobserved. Destination, port,
+  and interface matches outside the deciding hook never rule a rule out, and
+  neither does a source match where an unseen source translation may have
+  run first: OUTPUT, POSTROUTING up to the srcnat priority 100 before INPUT
+  (from it on after FORWARD), the deciding hook after priority 100, and
+  unplaced hooks. Apply always analyses the structured live state.
+
+Proved in KVM run 47245246082 on candidate `af6fb0c` (Ubuntu 24.04 guest):
+every issue #55 scenario in `docs/TEST-MATRIX.md` passed, and the real
+captures of its six host shapes are fixtures
+(`crates/manyfw-cli/src/nft_apply/fixtures/conflicts/captured/`) on which
+the planner and Apply validation reproduce each scenario's outcome and
+refusal text. No real listing was unanalysable, and every match in them is
+either read exactly or one of the undecided kinds listed below: `ct status`,
+the `fib` reverse-path check, `meta nfproto`, `meta l4proto` against a set,
+ICMP and ICMPv6 types, UDP source ports, native `limit`, output interfaces,
+and the unverified `rt` and `hl` matches.
+
+Measured with `cargo test -p manyfw measure_realistic_allows -- --ignored
+--nocapture` over 6 synthesized and 6 captured rulesets x 11 realistic
+allows (each fixture host holding its documented or captured addresses):
+78 of 132 refused, 44 of the 66 on synthesized and 34 of the 66 on captured
+rulesets. (Before the captures, 7 synthesized rulesets x 10 allows: the
+earlier analysis refused 66 of 70 and this one 45, and no allow the earlier
+analysis admitted was refused.) On the captured hosts, by first reported
+cause: 3 translations of the published port (correct conflicts); 5 proven
+drops by UFW's INPUT policy; 9 possible drops on the firewalld host, behind
+its undecided `ct status dnat` accept or its IPv6 reverse-path filter; 2
+possible drops on the UFW host for allows that name no destination; 9
+possible drops on the Docker hosts, its per-container raw drop for allows
+that name no destination; 2 UFW IPv6 allows behind the unverified `rt`
+match; and 4 bridge-subnet allows refused by source translation on the
+local path (decision 1), the only refusals a fail-closed decision causes
+alone. Without a correlating iptables-nft dump, the pre-image check also
+refuses every allow on an iptables-mode Docker host, because its DNAT
+targets are then unknown.
 
 ## Testing Decisions
 
