@@ -1076,6 +1076,76 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         serde_json::from_str(r#"{"resource":"owned","description":"legacy"}"#).unwrap();
     assert!(legacy_operation.planned_operation.is_none());
 
+    // Issue #63 (owner decision 2026-12-04): a plan-time unknown local-source
+    // family does not block conversion; the planner analysed every allowed
+    // source of it and Apply re-derives the sources live. Any other unknown
+    // beside it still blocks, and so does a look-alike entry.
+    let convert = |unknowns: &[&str]| {
+        TransactionPlan::from_diagnostic_plan(
+            &DiagnosticPlan {
+                unknowns: unknowns
+                    .iter()
+                    .map(|unknown| (*unknown).to_owned())
+                    .collect(),
+                ..applicable.clone()
+            },
+            "tx".into(),
+            "domain".into(),
+            "fingerprint".into(),
+            10,
+        )
+    };
+    let ipv4 = "plan-time IPv4 local sources are unknown: /proc/sys/net/ipv4/ip_nonlocal_bind is 1; locally generated traffic is analysed for every allowed source, and Apply re-reads them live";
+    let ipv6 = "plan-time IPv6 local sources are unknown: the host routes show no local table; locally generated traffic is analysed for every allowed source, and Apply re-reads them live";
+    assert!(convert(&[ipv4, ipv6]).is_ok());
+    for blocking in [
+        "host routes coverage is incomplete",
+        "plan-time IPv4 local sources were unknown: spoofed",
+        "IPv4 local sources are unknown: no plan-time prefix",
+    ] {
+        assert!(
+            matches!(
+                convert(&[ipv4, blocking]),
+                Err(TransactionError::InvalidState)
+            ),
+            "{blocking}"
+        );
+    }
+
+    // Apply's refusal says why (issue #63 packet-verdicts run 47352271698
+    // only showed "transaction is not in an applicable state").
+    let with_unknowns = |unknowns: &[&str]| DiagnosticPlan {
+        unknowns: unknowns
+            .iter()
+            .map(|unknown| (*unknown).to_owned())
+            .collect(),
+        ..applicable.clone()
+    };
+    assert!(TransactionPlan::refusal_reasons(&with_unknowns(&[ipv4, ipv6])).is_empty());
+    assert_eq!(
+        TransactionPlan::refusal_reasons(&with_unknowns(&[
+            ipv4,
+            "host routes coverage is incomplete"
+        ])),
+        vec!["the plan has an unresolved unknown: host routes coverage is incomplete".to_owned()]
+    );
+    let refused = DiagnosticPlan {
+        applicability: PlanApplicability::Blocked {
+            reasons: vec![crate::backend::BlockReason::Unknown {
+                detail: "allow rule r1 conflicts with foreign rule".into(),
+            }],
+        },
+        ownership: Vec::new(),
+        ..applicable.clone()
+    };
+    assert_eq!(
+        TransactionPlan::refusal_reasons(&refused),
+        vec![
+            "the plan is blocked: allow rule r1 conflicts with foreign rule".to_owned(),
+            "the plan has no ownership boundary".to_owned(),
+        ]
+    );
+
     let foreign = DiagnosticPlan {
         ownership: vec![crate::backend::OwnershipBoundary {
             resource: "manyfw-input-v4".into(),

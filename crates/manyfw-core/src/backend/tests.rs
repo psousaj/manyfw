@@ -2552,20 +2552,14 @@ fn plan_time_local_sources_follow_apply_per_family() {
             .iter()
             .all(|(_, reason)| reason == "the host route observation is incomplete")
     );
-    // Supplied sources (the input's own claim) never replace the snapshot's
-    // evidence: they widen a known family, never narrow it, and never make
-    // an unknown family known.
+    // Supplied networks (the input's own claim) are ignored: the sources
+    // are the snapshot's, never narrowed or widened by them.
     let snapshot_sources = super::plan_local_sources(&host, None);
     let mut claimed: super::LocalSources = networks(&["10.0.0.5/32", "2001:db8::5/128"]).into();
-    let widened = super::plan_local_sources(&host, Some(&claimed));
-    assert!(widened.unknown.is_empty());
-    assert!(widened.networks.contains(&"10.0.0.5/32".parse().unwrap()));
-    for network in &snapshot_sources.networks {
-        assert!(
-            widened.networks.contains(network),
-            "{network} was narrowed away"
-        );
-    }
+    assert_eq!(
+        super::plan_local_sources(&host, Some(&claimed)),
+        snapshot_sources
+    );
     let mut bind_on = host.clone();
     bind_on.nonlocal_bind = nonlocal_bind("1", "0");
     let sources = super::plan_local_sources(&bind_on, Some(&claimed));
@@ -2591,7 +2585,7 @@ fn plan_time_local_sources_follow_apply_per_family() {
     // A family the input itself marks unknown stays unknown.
     claimed.unknown = vec![(AddressFamily::Ipv6, "the route dump failed".into())];
     let sources = super::plan_local_sources(&host, Some(&claimed));
-    assert!(sources.networks.contains(&"10.0.0.5/32".parse().unwrap()));
+    assert!(!sources.networks.contains(&"10.0.0.5/32".parse().unwrap()));
     assert!(sources.unknown.iter().any(
         |(family, reason)| *family == AddressFamily::Ipv6 && reason == "the route dump failed"
     ));

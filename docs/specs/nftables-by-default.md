@@ -206,12 +206,19 @@ generated traffic).
   addresses and its `local`, `anycast` and unclassified route prefixes. A
   snapshot without the sysctls (taken before issue #63, or a diagnostic
   input that omits them) leaves both families unknown. Local sources a
-  planner input already carries never replace that evidence: they are
-  added to a family the snapshot makes known (widening only analyses more
-  sources), a family the snapshot leaves unknown stays unknown, and a family
-  the input marks unknown is unknown. The plan's `unknowns` name every unknown family a planned allow uses
-  (`plan-time IPv4 local sources are unknown: <reasons>`), whatever made it
-  unknown. Apply re-reads all of it live. When they are known, the local-origin path's allowed traffic is
+  planner input already carries (nothing in this repository supplies them)
+  are ignored except that a family the input marks unknown is unknown: a
+  supplied source counted as this host's could stop the rewrite fallback
+  below and hide a conflict. The plan's `unknowns` name every unknown family
+  a planned allow uses (`plan-time IPv4 local sources are unknown:
+  <reasons>`), whatever made it unknown. *Owner decision (2026-12-04):* such
+  an entry does not keep the plan from being applied, unlike every other
+  unknown: that family was analysed for every allowed source (fail closed),
+  and Apply re-reads all of it live. (Before this decision every allow plan
+  from a snapshot without the evidence, such as the KVM harness bundles,
+  was refused as "transaction is not in an applicable state"; packet-verdicts
+  run 47352271698. Apply's refusal of a plan it cannot apply now lists the
+  plan's block reasons and blocking unknowns.) When they are known, the local-origin path's allowed traffic is
   analysed only for the allowed sources among them, and that analysis is
   skipped when there is none; but when a source rewrite on that path
   (`snat`, `masquerade`, a field set, or an unknown statement) can produce

@@ -1391,3 +1391,91 @@ fn equal_findings_deduplicate_whatever_their_notes() {
         ]
     );
 }
+
+#[test]
+fn packet_suite_legacy_active_refusal_names_the_legacy_rule() {
+    // KVM packet-verdicts `legacy_active_refusal` (run 47352271698 failed
+    // before Apply's analysis, at the transaction gate): with the m24
+    // masquerade live and a legacy INPUT drop on tcp/65434, Apply's live
+    // analysis, with the target namespace's own addresses, refuses the
+    // suite's allow from the peer and names the legacy rule. Without the
+    // legacy rule the same allow applies.
+    let allow = allow(65434, "192.0.2.2/32", None);
+    let dumps = manyfw_linux::IptablesNftDumps::default();
+    validate(
+        m24nat(),
+        &allow,
+        &manyfw_linux::LegacyFirewallObservation::default(),
+        &dumps,
+        M24_TARGET_ADDRESSES,
+    )
+    .expect("the masquerade alone does not refuse the peer's allow");
+    let legacy = manyfw_linux::legacy_observation_from_dump(
+        b"*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n[0:0] -A INPUT -p tcp -m tcp --dport 65434 -j DROP\nCOMMIT\n",
+        AddressFamily::Ipv4,
+        &["filter".to_owned()],
+    )
+    .unwrap();
+    let error = validate(m24nat(), &allow, &legacy, &dumps, M24_TARGET_ADDRESSES).unwrap_err();
+    let message = backend_message(&error);
+    assert!(
+        message.contains("allow rule issue55-allow conflicts")
+            && message.contains("iptables-legacy/filter"),
+        "{message}"
+    );
+}
+
+#[test]
+fn supplied_local_sources_cannot_remove_a_conflict() {
+    // Third #63 review: this host holds A (198.51.100.5, not allowed); an
+    // OUTPUT rule rewrites A's source to B (192.0.2.7, allowed), so locally
+    // generated traffic may carry an allowed source the host does not hold
+    // and every allowed source is analysed: the separate OUTPUT drop for C
+    // (192.0.2.9) is a conflict. A planner input that supplies B as a local
+    // source must not remove it (supplied networks are ignored).
+    let document = serde_json::json!({"nftables":[
+        chain_json("t", "out", "output", 0),
+        rule_json("t", "out", 1, serde_json::json!([
+            ip_match("saddr", "198.51.100.5"),
+            {"mangle":{"key":{"payload":{"protocol":"ip","field":"saddr"}},"value":"192.0.2.7"}}
+        ])),
+        chain_json("t", "out2", "output", 10),
+        rule_json("t", "out2", 2, serde_json::json!([
+            ip_match("saddr", "192.0.2.9"), port_match(443), {"drop":null}
+        ])),
+    ]});
+    let allow = allow(443, "192.0.2.0/24", Some("10.0.0.5"));
+    let rules = manyfw_linux::parse_nft_rule_observations(document.to_string().as_bytes()).unwrap();
+    let plan = |supplied: Option<manyfw_core::backend::LocalSources>| {
+        let mut ruleset = manyfw_linux::nft_foreign_ruleset(
+            &document,
+            &manyfw_linux::IptablesNftDumps::default(),
+        );
+        ruleset.local_sources = supplied;
+        Planner::plan(&allow.planner_input(
+            rules.clone(),
+            ruleset,
+            &["198.51.100.5".parse().unwrap()],
+        ))
+    };
+    let names_c = |plan: &manyfw_core::backend::DiagnosticPlan| {
+        plan.operations.iter().any(|operation| {
+            matches!(operation, PlanOperation::Diagnostic { detail, .. }
+                if detail.contains("table t chain out2 hook Output"))
+        })
+    };
+    let without = plan(None);
+    assert!(
+        matches!(without.applicability, PlanApplicability::Blocked { .. }) && names_c(&without),
+        "{:#?}",
+        without.operations
+    );
+    let with_b = plan(Some(
+        vec!["192.0.2.7/32".parse::<ipnet::IpNet>().unwrap()].into(),
+    ));
+    assert!(
+        matches!(with_b.applicability, PlanApplicability::Blocked { .. }) && names_c(&with_b),
+        "{:#?}",
+        with_b.operations
+    );
+}

@@ -688,7 +688,21 @@ fn run_apply(
         transaction_id.clone(),
         fingerprint,
         timeout,
-    )?;
+    )
+    .map_err(|error| {
+        // Say why the bundle's plan cannot be applied, not only that.
+        let reasons = match error {
+            manyfw_core::transaction::TransactionError::InvalidState => {
+                manyfw_core::transaction::TransactionPlan::refusal_reasons(&bundle.plan)
+            }
+            _ => Vec::new(),
+        };
+        if reasons.is_empty() {
+            error.to_string()
+        } else {
+            format!("{error}: {}", reasons.join("; "))
+        }
+    })?;
     let store = FileStore::new("/var/lib/manyfw/transactions");
     let runner = TransactionRunner::new(backend, store, LinuxClock, token_source);
     let confirmation = runner.start(plan)?;

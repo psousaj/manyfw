@@ -21,10 +21,19 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub type Result<T> = std::result::Result<T, TransactionError>;
 
 fn unknowns_are_limited_to_verified_forward_drop_exceptions(plan: &DiagnosticPlan) -> bool {
-    if plan.unknowns.is_empty() {
+    // A plan-time unknown local-source family does not block: the planner
+    // already analysed every allowed source of it (fail closed), and Apply
+    // re-derives the local sources live before mutation (owner decision
+    // 2026-12-04, issue #63). Every other unknown still blocks.
+    let unknowns = plan
+        .unknowns
+        .iter()
+        .filter(|unknown| !crate::backend::is_plan_time_local_sources_unknown(unknown))
+        .collect::<Vec<_>>();
+    if unknowns.is_empty() {
         return true;
     }
-    if !plan.unknowns.iter().all(|limitation| {
+    if !unknowns.iter().all(|limitation| {
         matches!(
             limitation.as_str(),
             crate::backend::IPTABLES_OBSERVATION_METADATA_LIMITATION
@@ -114,6 +123,34 @@ pub struct TransactionPlan {
 }
 
 impl TransactionPlan {
+    /// Why [`TransactionPlan::from_diagnostic_plan`] would refuse this plan as
+    /// not applicable, for the operator: its block reasons, the unknowns that
+    /// still block, and a missing ownership boundary. Empty when none of
+    /// these applies.
+    pub fn refusal_reasons(plan: &DiagnosticPlan) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if let PlanApplicability::Blocked { reasons: blocked } = &plan.applicability {
+            reasons.extend(blocked.iter().map(|reason| match reason {
+                crate::backend::BlockReason::Unknown { detail } => {
+                    format!("the plan is blocked: {detail}")
+                }
+                other => format!("the plan is blocked: {other:?}"),
+            }));
+        }
+        if !unknowns_are_limited_to_verified_forward_drop_exceptions(plan) {
+            reasons.extend(
+                plan.unknowns
+                    .iter()
+                    .filter(|unknown| !crate::backend::is_plan_time_local_sources_unknown(unknown))
+                    .map(|unknown| format!("the plan has an unresolved unknown: {unknown}")),
+            );
+        }
+        if plan.ownership.is_empty() {
+            reasons.push("the plan has no ownership boundary".into());
+        }
+        reasons
+    }
+
     /// Convert an applicable, ownership-scoped planner result into the guarded
     /// transaction boundary.  The fingerprint is supplied by the caller's
     /// fresh observation; it is never inferred from a diagnostic plan.

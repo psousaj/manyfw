@@ -120,11 +120,11 @@ const RT_TABLE_LOCAL: u32 = 255;
 /// unknown, with each reason.
 ///
 /// `supplied` is the planner input's own `local_sources` (a structured
-/// ruleset that carries them). They never replace the snapshot's evidence:
-/// a known family's sources are the snapshot-derived ones together with the
-/// supplied ones (widening only analyses more sources), a family the
-/// snapshot leaves unknown stays unknown whatever is supplied, and a family
-/// the input itself marks unknown is unknown.
+/// ruleset that carries them; nothing in this repository supplies them).
+/// Their networks are ignored: a supplied source must not count as held by
+/// this host, since that would stop the rewrite fallback (a rewrite that can
+/// produce an allowed source this host does not hold analyses every allowed
+/// source). A family the input itself marks unknown is unknown.
 pub fn plan_local_sources(
     host: &crate::host::HostNetworkObservation,
     supplied: Option<&LocalSources>,
@@ -192,10 +192,11 @@ pub fn plan_local_sources(
                 })
                 .map(|(_, network)| network.trunc()),
         );
-        match supplied.map(|supplied| supplied.of(family)) {
-            Some(Ok(extra)) => networks.extend(extra),
-            Some(Err(reason)) => reasons.push(reason),
-            None => {}
+        // Supplied networks are ignored: only the snapshot's evidence makes a
+        // source this host's (a supplied one could otherwise stop the
+        // rewrite fallback that analyses every allowed source).
+        if let Some(Err(reason)) = supplied.map(|supplied| supplied.of(family)) {
+            reasons.push(reason);
         }
         reasons.extend(host.nonlocal_bind.unknown_reason(host_family));
         if reasons.is_empty() {

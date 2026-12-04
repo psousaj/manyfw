@@ -28,6 +28,22 @@ pub const IPTABLES_OBSERVATION_METADATA_LIMITATION: &str =
     "iptables-save does not expose reliable hook priority or chain ownership metadata";
 pub const NFTABLES_OWNERSHIP_LIMITATION: &str =
     "nftables resource ownership is not independently attributable";
+/// Opens the plan's `unknowns` entry naming a family whose plan-time local
+/// sources are unknown (`plan-time IPv4 local sources are unknown: ...`).
+const PLAN_TIME_LOCAL_SOURCES_UNKNOWN: [&str; 2] = [
+    "plan-time IPv4 local sources are unknown: ",
+    "plan-time IPv6 local sources are unknown: ",
+];
+
+/// Whether an `unknowns` entry only names a family whose plan-time local
+/// sources are unknown. Such a family was analysed for every allowed source,
+/// so the entry does not keep the plan from being applied.
+pub fn is_plan_time_local_sources_unknown(unknown: &str) -> bool {
+    PLAN_TIME_LOCAL_SOURCES_UNKNOWN
+        .iter()
+        .any(|prefix| unknown.starts_with(prefix))
+}
+
 pub const FORWARD_DROP_HOST_ROUTES_LIMITATION: &str =
     "host route observations are partial; no Docker packet reachability is inferred";
 
@@ -1282,10 +1298,10 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         });
         if used {
             unknowns.push(format!(
-                "plan-time {} local sources are unknown: {reason}; locally generated traffic is analysed for every allowed source, and Apply re-reads them live",
+                "{}{reason}; locally generated traffic is analysed for every allowed source, and Apply re-reads them live",
                 match family {
-                    AddressFamily::Ipv4 => "IPv4",
-                    AddressFamily::Ipv6 => "IPv6",
+                    AddressFamily::Ipv4 => PLAN_TIME_LOCAL_SOURCES_UNKNOWN[0],
+                    AddressFamily::Ipv6 => PLAN_TIME_LOCAL_SOURCES_UNKNOWN[1],
                 }
             ));
         }
