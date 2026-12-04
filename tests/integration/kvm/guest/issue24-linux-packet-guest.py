@@ -13,6 +13,15 @@ import threading
 import time
 
 
+# The planner's note on a finding of the local-origin path whose family's
+# local sources are unknown, appended to the finding's detail. Kept in sync
+# with `local_sources_note` in crates/manyfw-core/src/backend/paths.rs (the
+# note) and `ConflictDiagnostic::rendered` in crates/manyfw-core/src/backend.rs
+# (` [<note>]`); the Rust test `packet_suite_local_sources_note_matches_the_planner`
+# reads this line, so a change to either fails it.
+LOCAL_SOURCES_NOTE = " [locally generated traffic was analysed for every allowed source: this host's {family} local sources are unknown: {reason}]"
+
+
 def command(*args, input=None, check=True):
     return subprocess.run(args, input=input, text=True, capture_output=True, check=check)
 
@@ -507,13 +516,22 @@ class Suite:
         # is computed from a synthetic host observation without local-source
         # evidence, so its finding may carry the planner's note saying the
         # local path was analysed for every source; Apply reads the namespace
-        # live and needs no such note. Nothing else may differ.
+        # live and needs no such note. The plan's detail is then exactly
+        # Apply's followed by the note built from the plan's typed advisory
+        # for the allow's family; nothing else may differ.
         apply_detail = error.removeprefix('backend: ')
         plan_detail = plan_diagnostic['detail']
-        note = ' [locally generated traffic was analysed for every allowed source: '
-        assert plan_detail == apply_detail or (
-            plan_detail.startswith(apply_detail + note) and plan_detail.endswith(']')
-        ), (error, plan_detail)
+        advisories = [
+            entry for entry in plan.get('local_source_advisories', [])
+            if entry['family'] == family
+        ]
+        expected_details = [apply_detail]
+        if len(advisories) == 1:
+            expected_details.append(apply_detail + LOCAL_SOURCES_NOTE.format(
+                family={'ipv4': 'IPv4', 'ipv6': 'IPv6'}[family],
+                reason=advisories[0]['reason'],
+            ))
+        assert plan_detail in expected_details, (error, plan_detail, expected_details)
         assert evidence['before'] == before_state == evidence['after']
         assert self.ns('m24target', 'nft', '-j', 'list', 'table', 'inet', 'manyfw',
                        check=False).returncode != 0

@@ -1077,10 +1077,12 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         serde_json::from_str(r#"{"resource":"owned","description":"legacy"}"#).unwrap();
     assert!(legacy_operation.planned_operation.is_none());
 
-    // Issue #63 (owner decision 2026-12-04): a plan-time unknown local-source
-    // family does not block conversion, but only through the planner's typed
-    // advisory for a family a planned allow uses (this plan's allow is
-    // IPv4). Free text never counts, whatever its wording.
+    // Issue #63: the raw converter takes a plan as given, so every unknown
+    // blocks it, a local-source advisory and its rendering included: a
+    // caller could construct or deserialize them (the review's fixture is
+    // an advisory claiming "backend observation is incomplete"). Only
+    // `from_planner_input`, which computes the plan itself, sets aside the
+    // planner's own advisories (tested in backend::tests).
     use crate::backend::LocalSourceAdvisory;
     let advisory = |family, reason: &str| LocalSourceAdvisory {
         family,
@@ -1090,9 +1092,9 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         crate::backend::AddressFamily::Ipv4,
         "/proc/sys/net/ipv4/ip_nonlocal_bind is 1",
     );
-    let ipv6 = advisory(
-        crate::backend::AddressFamily::Ipv6,
-        "the host routes show no local table",
+    let forged = advisory(
+        crate::backend::AddressFamily::Ipv4,
+        "backend observation is incomplete",
     );
     let with = |advisories: &[&LocalSourceAdvisory], unknowns: &[String]| DiagnosticPlan {
         unknowns: unknowns.to_vec(),
@@ -1111,15 +1113,11 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
             10,
         )
     };
-    let blocked =
-        |plan: &DiagnosticPlan| matches!(convert(plan), Err(TransactionError::InvalidState));
-    // The planner's own shape: the advisory and its rendering.
-    assert!(convert(&with(&[&ipv4], &[ipv4.rendered()])).is_ok());
-    assert!(TransactionPlan::refusal_reasons(&with(&[&ipv4], &[ipv4.rendered()])).is_empty());
     for (label, plan) in [
-        // An exact-prefix look-alike without a typed advisory.
+        ("the planner's shape", with(&[&ipv4], &[ipv4.rendered()])),
+        ("a forged advisory", with(&[&forged], &[forged.rendered()])),
         (
-            "look-alike",
+            "an exact-prefix look-alike",
             with(
                 &[],
                 &[
@@ -1128,27 +1126,15 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
                 ],
             ),
         ),
-        // The bare prefix, with or without an advisory.
         (
-            "bare prefix",
+            "the bare prefix",
             with(
                 &[],
                 &["plan-time IPv4 local sources are unknown: ".to_owned()],
             ),
         ),
         (
-            "bare prefix beside an advisory",
-            with(
-                &[&ipv4],
-                &[
-                    ipv4.rendered(),
-                    "plan-time IPv4 local sources are unknown: ".to_owned(),
-                ],
-            ),
-        ),
-        // Composite text: the rendering with more appended.
-        (
-            "composite",
+            "composite text",
             with(
                 &[&ipv4],
                 &[format!(
@@ -1157,39 +1143,18 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
                 )],
             ),
         ),
-        // An advisory for a family no planned allow uses.
-        (
-            "family without an allow",
-            with(&[&ipv6], &[ipv6.rendered()]),
-        ),
-        // A free-text unknown beside a valid advisory.
-        (
-            "free text beside an advisory",
-            with(
-                &[&ipv4],
-                &[
-                    ipv4.rendered(),
-                    "host routes coverage is incomplete".to_owned(),
-                ],
-            ),
-        ),
     ] {
-        assert!(blocked(&plan), "{label}");
         assert!(
-            !TransactionPlan::refusal_reasons(&plan).is_empty(),
+            matches!(convert(&plan), Err(TransactionError::InvalidState)),
+            "{label}"
+        );
+        assert!(
+            TransactionPlan::refusal_reasons(&plan)
+                .iter()
+                .any(|reason| reason.starts_with("the plan has an unresolved unknown: ")),
             "{label}"
         );
     }
-    assert_eq!(
-        TransactionPlan::refusal_reasons(&with(
-            &[&ipv4],
-            &[
-                ipv4.rendered(),
-                "host routes coverage is incomplete".to_owned()
-            ]
-        )),
-        vec!["the plan has an unresolved unknown: host routes coverage is incomplete".to_owned()]
-    );
 
     // Apply's refusal says why (issue #63 packet-verdicts run 47352271698
     // only showed "transaction is not in an applicable state").

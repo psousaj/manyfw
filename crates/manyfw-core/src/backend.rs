@@ -631,7 +631,7 @@ impl DiagnosticPlan {
     /// Whether an `unknowns` entry is exactly the rendering of one of this
     /// plan's typed local-source advisories for a family a planned allow
     /// uses. Any other text, whatever its wording, is a free-text unknown.
-    pub fn is_local_source_advisory(&self, unknown: &str) -> bool {
+    pub(crate) fn is_local_source_advisory(&self, unknown: &str) -> bool {
         self.local_source_advisories.iter().any(|advisory| {
             advisory.rendered() == unknown
                 && self.operations.iter().any(|operation| {

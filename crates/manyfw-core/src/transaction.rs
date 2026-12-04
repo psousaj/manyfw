@@ -4,7 +4,9 @@
 //! injected capability and tests can provide a typed simulator.  The runner
 //! persists every safety decision before moving on to the next stage.
 
-use crate::backend::{DiagnosticPlan, Ownership, PlanApplicability, PlanOperation};
+use crate::backend::{
+    DiagnosticPlan, Ownership, PlanApplicability, PlanOperation, Planner, PlannerInput,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,19 +22,37 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub type Result<T> = std::result::Result<T, TransactionError>;
 
-fn unknowns_are_limited_to_verified_forward_drop_exceptions(plan: &DiagnosticPlan) -> bool {
-    // A plan-time unknown local-source family does not block: the planner
-    // already analysed every allowed source of it (fail closed), and Apply
-    // re-derives the local sources live before mutation (owner decision
-    // 2026-12-04, issue #63). Only an entry that is exactly the rendering of
-    // one of the plan's typed advisories counts (see
-    // `DiagnosticPlan::is_local_source_advisory`); every other unknown,
-    // whatever its wording, still blocks.
-    let unknowns = plan
-        .unknowns
+/// Where a plan being converted comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Provenance {
+    /// Supplied by the caller (deserialized, or built by hand): every unknown
+    /// is taken as it is.
+    Unverified,
+    /// Computed by the planner within this conversion
+    /// ([`TransactionPlan::from_planner_input`]).
+    Planner,
+}
+
+/// The plan's unknowns that keep it from being applied. Only a plan the
+/// planner computed within the conversion may set aside its own typed
+/// local-source advisories: the planner already analysed every allowed
+/// source of such a family (fail closed), and Apply re-derives the local
+/// sources live before mutation (owner decision 2026-12-04, issue #63). For
+/// any other plan every unknown counts, advisories included.
+fn blocking_unknowns(plan: &DiagnosticPlan, provenance: Provenance) -> Vec<&String> {
+    plan.unknowns
         .iter()
-        .filter(|unknown| !plan.is_local_source_advisory(unknown))
-        .collect::<Vec<_>>();
+        .filter(|unknown| {
+            provenance == Provenance::Unverified || !plan.is_local_source_advisory(unknown)
+        })
+        .collect()
+}
+
+fn unknowns_are_limited_to_verified_forward_drop_exceptions(
+    plan: &DiagnosticPlan,
+    provenance: Provenance,
+) -> bool {
+    let unknowns = blocking_unknowns(plan, provenance);
     if unknowns.is_empty() {
         return true;
     }
@@ -131,6 +151,16 @@ impl TransactionPlan {
     /// still block, and a missing ownership boundary. Empty when none of
     /// these applies.
     pub fn refusal_reasons(plan: &DiagnosticPlan) -> Vec<String> {
+        Self::reasons(plan, Provenance::Unverified)
+    }
+
+    /// Why [`TransactionPlan::from_planner_input`] would refuse the plan the
+    /// planner computes for `input`.
+    pub fn planner_refusal_reasons(input: &PlannerInput) -> Vec<String> {
+        Self::reasons(&Planner::plan(input), Provenance::Planner)
+    }
+
+    fn reasons(plan: &DiagnosticPlan, provenance: Provenance) -> Vec<String> {
         let mut reasons = Vec::new();
         if let PlanApplicability::Blocked { reasons: blocked } = &plan.applicability {
             reasons.extend(blocked.iter().map(|reason| match reason {
@@ -140,11 +170,10 @@ impl TransactionPlan {
                 other => format!("the plan is blocked: {other:?}"),
             }));
         }
-        if !unknowns_are_limited_to_verified_forward_drop_exceptions(plan) {
+        if !unknowns_are_limited_to_verified_forward_drop_exceptions(plan, provenance) {
             reasons.extend(
-                plan.unknowns
-                    .iter()
-                    .filter(|unknown| !plan.is_local_source_advisory(unknown))
+                blocking_unknowns(plan, provenance)
+                    .into_iter()
                     .map(|unknown| format!("the plan has an unresolved unknown: {unknown}")),
             );
         }
@@ -156,9 +185,53 @@ impl TransactionPlan {
 
     /// Convert an applicable, ownership-scoped planner result into the guarded
     /// transaction boundary.  The fingerprint is supplied by the caller's
-    /// fresh observation; it is never inferred from a diagnostic plan.
+    /// fresh observation; it is never inferred from a diagnostic plan. The
+    /// plan is taken as given: every unknown blocks except the verified
+    /// forward-drop limitations, local-source advisories included (only
+    /// [`TransactionPlan::from_planner_input`] may set those aside).
     pub fn from_diagnostic_plan(
         plan: &DiagnosticPlan,
+        transaction_id: String,
+        ownership_domain: String,
+        ownership_fingerprint: String,
+        deadline_seconds: u64,
+    ) -> Result<Self> {
+        Self::convert(
+            plan,
+            Provenance::Unverified,
+            transaction_id,
+            ownership_domain,
+            ownership_fingerprint,
+            deadline_seconds,
+        )
+    }
+
+    /// Plan `input` and convert the planner's own result. Its typed
+    /// local-source advisories (families whose plan-time local sources are
+    /// unknown and were analysed for every allowed source) do not block.
+    /// Returns the plan with the transaction.
+    pub fn from_planner_input(
+        input: &PlannerInput,
+        transaction_id: String,
+        ownership_domain: String,
+        ownership_fingerprint: String,
+        deadline_seconds: u64,
+    ) -> Result<(Self, DiagnosticPlan)> {
+        let plan = Planner::plan(input);
+        let transaction = Self::convert(
+            &plan,
+            Provenance::Planner,
+            transaction_id,
+            ownership_domain,
+            ownership_fingerprint,
+            deadline_seconds,
+        )?;
+        Ok((transaction, plan))
+    }
+
+    fn convert(
+        plan: &DiagnosticPlan,
+        provenance: Provenance,
         transaction_id: String,
         ownership_domain: String,
         ownership_fingerprint: String,
@@ -167,7 +240,7 @@ impl TransactionPlan {
         if !matches!(plan.applicability, PlanApplicability::Applicable)
             || ownership_domain.is_empty()
             || ownership_fingerprint.is_empty()
-            || !unknowns_are_limited_to_verified_forward_drop_exceptions(plan)
+            || !unknowns_are_limited_to_verified_forward_drop_exceptions(plan, provenance)
             || plan.ownership.is_empty()
         {
             return Err(TransactionError::InvalidState);

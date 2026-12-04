@@ -689,20 +689,7 @@ fn run_apply(
         fingerprint,
         timeout,
     )
-    .map_err(|error| {
-        // Say why the bundle's plan cannot be applied, not only that.
-        let reasons = match error {
-            manyfw_core::transaction::TransactionError::InvalidState => {
-                manyfw_core::transaction::TransactionPlan::refusal_reasons(&bundle.plan)
-            }
-            _ => Vec::new(),
-        };
-        if reasons.is_empty() {
-            error.to_string()
-        } else {
-            format!("{error}: {}", reasons.join("; "))
-        }
-    })?;
+    .map_err(|error| explain_transaction_refusal(&bundle, error))?;
     let store = FileStore::new("/var/lib/manyfw/transactions");
     let runner = TransactionRunner::new(backend, store, LinuxClock, token_source);
     let confirmation = runner.start(plan)?;
@@ -813,6 +800,10 @@ fn apply_warnings(
 /// live owned table under the transaction lock (preflight and checkpoint)
 /// and refuses on mismatch; recovery refuses to act automatically on a
 /// record without the same semantics.
+/// The transaction is converted from the plan the planner computes for the
+/// bundle's input (already verified to equal the bundle's plan), so only the
+/// planner's own local-source advisories can be set aside, never ones read
+/// from the bundle.
 fn bound_transaction_plan(
     bundle: &ApplyBundle,
     owned_state_binding: &str,
@@ -820,13 +811,16 @@ fn bound_transaction_plan(
     fingerprint: String,
     timeout: u64,
 ) -> manyfw_core::transaction::Result<manyfw_core::transaction::TransactionPlan> {
-    let mut plan = manyfw_core::transaction::TransactionPlan::from_diagnostic_plan(
-        &bundle.plan,
+    let (mut plan, planned) = manyfw_core::transaction::TransactionPlan::from_planner_input(
+        &bundle.input,
         transaction_id,
         APPLY_OWNERSHIP_DOMAIN.into(),
         fingerprint,
         timeout,
     )?;
+    if planned != bundle.plan {
+        return Err(manyfw_core::transaction::TransactionError::InvalidState);
+    }
     plan.preconditions.push(format!(
         "{}{owned_state_binding}",
         nft_apply::OWNED_STATE_PRECONDITION_PREFIX
@@ -837,6 +831,24 @@ fn bound_transaction_plan(
         nft_apply::RECOVERY_SEMANTICS
     ));
     Ok(plan)
+}
+
+/// Says why the bundle's plan cannot become a transaction, not only that.
+fn explain_transaction_refusal(
+    bundle: &ApplyBundle,
+    error: manyfw_core::transaction::TransactionError,
+) -> String {
+    let reasons = match error {
+        manyfw_core::transaction::TransactionError::InvalidState => {
+            manyfw_core::transaction::TransactionPlan::planner_refusal_reasons(&bundle.input)
+        }
+        _ => Vec::new(),
+    };
+    if reasons.is_empty() {
+        error.to_string()
+    } else {
+        format!("{error}: {}", reasons.join("; "))
+    }
 }
 
 /// `apply --dry-run`: every Apply admission check, read-only. See `dry_run`.

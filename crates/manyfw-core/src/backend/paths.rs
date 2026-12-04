@@ -2376,9 +2376,7 @@ fn analyze_allow(
                 AddressFamily::Ipv6 => "IPv6",
             };
             for finding in &mut findings[path_findings..] {
-                finding.notes.push(format!(
-                    "locally generated traffic was analysed for every allowed source: this host's {family} local sources are unknown: {reason}"
-                ));
+                finding.notes.push(local_sources_note(family, reason));
             }
         }
     }
@@ -2386,6 +2384,18 @@ fn analyze_allow(
 }
 
 /// Blocking findings for every planned allow.
+/// The note a finding of the local-origin path carries when the family's
+/// local sources are unknown (`family` is `IPv4` or `IPv6`, `reason` the
+/// family's reasons, as in its `LocalSourceAdvisory`). The packet suite
+/// rebuilds it (`LOCAL_SOURCES_NOTE` in
+/// tests/integration/kvm/guest/issue24-linux-packet-guest.py); a backend test
+/// pins both.
+pub(crate) fn local_sources_note(family: &str, reason: &str) -> String {
+    format!(
+        "locally generated traffic was analysed for every allowed source: this host's {family} local sources are unknown: {reason}"
+    )
+}
+
 pub(super) fn analyze_allows(
     operations: &[PlanOperation],
     ruleset: &ForeignRuleset,

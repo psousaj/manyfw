@@ -30,9 +30,11 @@ fn bundle(arguments: &[&str]) -> (PlannerInput, DiagnosticPlan) {
     )
 }
 
-fn convert(plan: &DiagnosticPlan) -> Result<TransactionPlan, TransactionError> {
-    TransactionPlan::from_diagnostic_plan(
-        plan,
+/// Apply's conversion: the planner path, which recomputes the plan from the
+/// input and sets aside only its own local-source advisories.
+fn convert(input: &PlannerInput) -> Result<(TransactionPlan, DiagnosticPlan), TransactionError> {
+    TransactionPlan::from_planner_input(
+        input,
         "mfw-test".into(),
         "manyfw-test".into(),
         "fingerprint".into(),
@@ -41,26 +43,52 @@ fn convert(plan: &DiagnosticPlan) -> Result<TransactionPlan, TransactionError> {
 }
 
 #[track_caller]
-fn assert_applies(label: &str, plan: &DiagnosticPlan) {
+fn assert_applies(label: &str, input: &PlannerInput) -> DiagnosticPlan {
+    let plan = Planner::plan(input);
     assert_eq!(
         plan.applicability,
         PlanApplicability::Applicable,
         "{label}: {:#?}",
         plan.unknowns
     );
+    // Every unknown is the rendering of one of the planner's own typed
+    // local-source advisories.
+    let rendered = plan
+        .local_source_advisories
+        .iter()
+        .map(|advisory| advisory.rendered())
+        .collect::<Vec<_>>();
     assert!(
         plan.unknowns
             .iter()
-            .all(|unknown| plan.is_local_source_advisory(unknown)),
+            .all(|unknown| rendered.contains(unknown)),
         "{label}: {:#?}",
         plan.unknowns
     );
-    if let Err(error) = convert(plan) {
-        panic!(
+    match convert(input) {
+        Ok((_, planned)) => assert_eq!(planned, plan, "{label}"),
+        Err(error) => panic!(
             "{label}: {error}: {:?}",
-            TransactionPlan::refusal_reasons(plan)
+            TransactionPlan::planner_refusal_reasons(input)
+        ),
+    }
+    // The raw converter takes a plan as given: an advisory blocks it.
+    if !plan.unknowns.is_empty() {
+        assert!(
+            matches!(
+                TransactionPlan::from_diagnostic_plan(
+                    &plan,
+                    "mfw-test".into(),
+                    "manyfw-test".into(),
+                    "fingerprint".into(),
+                    60,
+                ),
+                Err(TransactionError::InvalidState)
+            ),
+            "{label}"
         );
     }
+    plan
 }
 
 #[test]
@@ -109,8 +137,8 @@ fn every_kvm_bundle_reaches_a_transaction() {
             "deny",
         ],
     ] {
-        let (_, plan) = bundle(arguments);
-        assert_applies(&format!("{arguments:?}"), &plan);
+        let (input, plan) = bundle(arguments);
+        assert_eq!(assert_applies(&format!("{arguments:?}"), &input), plan);
     }
 }
 
@@ -143,13 +171,10 @@ fn packet_suite_allow_bundles_reach_a_transaction() {
         if matches!(protocol, manyfw_core::Protocol::Icmpv6) {
             rule.ports = manyfw_core::PortScope::NotApplicable;
         }
-        let plan = Planner::plan(&input);
-        assert_applies(&format!("{protocol:?} allow"), &plan);
+        let plan = assert_applies(&format!("{protocol:?} allow"), &input);
         // The unknown local sources are named, not hidden.
         assert!(
-            plan.unknowns
-                .iter()
-                .any(|unknown| plan.is_local_source_advisory(unknown)),
+            !plan.local_source_advisories.is_empty(),
             "{:#?}",
             plan.unknowns
         );
@@ -164,5 +189,5 @@ fn production_recovery_legacy_allow_reaches_a_transaction() {
     let (mut input, _) = bundle(&[]);
     assert_eq!(input.policy.rules.len(), 1);
     input.policy.rules[0].action = manyfw_core::Action::Allow;
-    assert_applies("legacy readable allow", &Planner::plan(&input));
+    assert_applies("legacy readable allow", &input);
 }

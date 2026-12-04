@@ -217,13 +217,17 @@ generated traffic).
   source of that family. *Owner decision (2026-12-04):* such an advisory
   does not keep the plan from being applied, unlike every other unknown:
   that family was analysed for every allowed source (fail closed), and
-  Apply re-reads all of it live. The transaction gate accepts an `unknowns`
-  entry only when it is exactly the rendering of one of the plan's typed
-  advisories for a family a planned allow uses; any free-text entry,
-  including one with the same opening words, still blocks. Bind and Apply
-  recompute the whole plan from the bundle's input, advisories included,
-  so a bundle whose advisories are missing (written before the field) or
-  forged is refused as stale. (Before this decision every allow plan
+  Apply re-reads all of it live. Only planner provenance grants that
+  exception: Apply converts the plan with
+  `TransactionPlan::from_planner_input`, which computes the plan from the
+  bundle's input itself and sets aside an `unknowns` entry only when it is
+  exactly the rendering of one of that plan's typed advisories for a family
+  a planned allow uses. The raw `TransactionPlan::from_diagnostic_plan`
+  takes a plan as given, so every unknown blocks it, advisories included
+  (only the verified forward-drop limitations do not). Bind and Apply also
+  recompute the whole plan from the bundle's input and compare it, so a
+  bundle whose advisories are missing (written before the field) or forged
+  is refused as stale. (Before this decision every allow plan
   from a snapshot without the evidence, such as the KVM harness bundles,
   was refused as "transaction is not in an applicable state"; packet-verdicts
   run 47352271698. Apply's refusal of a plan it cannot apply now lists the

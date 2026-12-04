@@ -2801,3 +2801,119 @@ fn supplied_local_sources_never_replace_the_snapshot_evidence() {
         );
     }
 }
+
+#[test]
+fn only_the_planner_path_sets_aside_local_source_advisories() {
+    // Issue #63: an allow planned on a snapshot without local-source
+    // evidence carries the planner's typed advisories. The planner path,
+    // which computes the plan itself, converts it; the raw converter, given
+    // the same plan as data, refuses it.
+    let input = input(CapabilityState::Supported);
+    let plan = Planner::plan(&input);
+    assert_eq!(plan.applicability, PlanApplicability::Applicable);
+    assert!(!plan.local_source_advisories.is_empty());
+    let (_, planned) = crate::transaction::TransactionPlan::from_planner_input(
+        &input,
+        "mfw-test".into(),
+        "nft:inet:input".into(),
+        "test-fingerprint".into(),
+        60,
+    )
+    .expect("the planner's own advisories do not block");
+    assert_eq!(planned, plan);
+    assert!(crate::transaction::TransactionPlan::planner_refusal_reasons(&input).is_empty());
+    assert!(matches!(
+        crate::transaction::TransactionPlan::from_diagnostic_plan(
+            &plan,
+            "mfw-test".into(),
+            "nft:inet:input".into(),
+            "test-fingerprint".into(),
+            60,
+        ),
+        Err(crate::transaction::TransactionError::InvalidState)
+    ));
+    // A planner path that hits a real unknown still refuses, saying which.
+    let mut unknown = input.clone();
+    let mut host = unknown.observation.host();
+    host.routes.completeness = crate::host::Completeness::Partial;
+    host.routes.outcome = crate::host::CollectionOutcome::Partial;
+    unknown.observation =
+        snapshot::ObservationSnapshot::compose(unknown.observation.docker(), host);
+    assert!(
+        crate::transaction::TransactionPlan::from_planner_input(
+            &unknown,
+            "mfw-test".into(),
+            "nft:inet:input".into(),
+            "test-fingerprint".into(),
+            60,
+        )
+        .is_err()
+    );
+    assert!(
+        crate::transaction::TransactionPlan::planner_refusal_reasons(&unknown)
+            .iter()
+            .any(|reason| reason.contains("host routes")),
+        "{:?}",
+        crate::transaction::TransactionPlan::planner_refusal_reasons(&unknown)
+    );
+}
+
+#[test]
+fn packet_suite_local_sources_note_matches_the_planner() {
+    // The packet suite rebuilds the planner's note from the plan's typed
+    // advisory to compare the plan's finding with Apply's exactly; this pins
+    // its template to the planner's code.
+    let script =
+        include_str!("../../../../tests/integration/kvm/guest/issue24-linux-packet-guest.py");
+    let line = script
+        .lines()
+        .find(|line| line.starts_with("LOCAL_SOURCES_NOTE = "))
+        .expect("the guest script defines LOCAL_SOURCES_NOTE");
+    let rendered = ConflictDiagnostic {
+        code: String::new(),
+        detail: String::new(),
+        notes: vec![super::paths::local_sources_note("{family}", "{reason}")],
+    }
+    .rendered();
+    assert_eq!(line, format!("LOCAL_SOURCES_NOTE = \"{rendered}\""));
+    // The advisory's family as the script reads it from the plan's JSON.
+    for (family, key) in [(AddressFamily::Ipv4, "ipv4"), (AddressFamily::Ipv6, "ipv6")] {
+        let advisory = LocalSourceAdvisory {
+            family,
+            reason: String::new(),
+        };
+        assert_eq!(serde_json::to_value(&advisory).unwrap()["family"], key);
+    }
+    // End to end: a local-origin finding of a plan whose IPv4 local sources
+    // are unknown is its detail followed by exactly the note built from the
+    // plan's advisory, as the script builds it.
+    let mut fixture = input(CapabilityState::Supported);
+    fixture.policy.zones.get_mut("lan").unwrap().subnets = vec!["192.0.2.0/24".parse().unwrap()];
+    let mut foreign = observed_drop_rule(AddressFamily::Ipv4, 100);
+    foreign.hook = Hook::Postrouting;
+    fixture.backend.observation.rules = vec![foreign];
+    let plan = Planner::plan(&fixture);
+    let advisory = plan
+        .local_source_advisories
+        .iter()
+        .find(|advisory| advisory.family == AddressFamily::Ipv4)
+        .expect("the IPv4 allow carries an advisory");
+    let note = format!(
+        " [{}]",
+        super::paths::local_sources_note("IPv4", &advisory.reason)
+    );
+    let detail = plan
+        .operations
+        .iter()
+        .find_map(|operation| match operation {
+            PlanOperation::Diagnostic { detail, .. } if detail.contains("hook Postrouting") => {
+                Some(detail.clone())
+            }
+            _ => None,
+        })
+        .expect("the POSTROUTING drop is a finding");
+    let base = detail
+        .strip_suffix(&note)
+        .unwrap_or_else(|| panic!("{detail}"));
+    assert!(!base.contains(" ["), "{detail}");
+}
