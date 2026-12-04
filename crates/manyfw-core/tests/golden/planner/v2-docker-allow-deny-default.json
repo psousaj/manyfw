@@ -130,7 +130,17 @@
           "docker0",
           "lo"
         ],
-        "managed_resource": "manyfw-forward-v4"
+        "managed_resource": "manyfw-forward-v4",
+        "bridge_links": [
+          {
+            "name": "br-0123456789ab",
+            "ifindex": 101
+          },
+          {
+            "name": "docker0",
+            "ifindex": 100
+          }
+        ]
       }
     },
     {
@@ -149,7 +159,17 @@
           "docker0",
           "lo"
         ],
-        "managed_resource": "manyfw-forward-v6"
+        "managed_resource": "manyfw-forward-v6",
+        "bridge_links": [
+          {
+            "name": "br-0123456789ab",
+            "ifindex": 101
+          },
+          {
+            "name": "docker0",
+            "ifindex": 100
+          }
+        ]
       }
     },
     {
@@ -170,7 +190,7 @@
     }
   ],
   "preconditions": {
-    "input_fingerprint": "fnv1a64:472f96c7a41e8c7d",
+    "input_fingerprint": "fnv1a64:1c97a652184646aa",
     "observation_generation": 7,
     "backend_identity": "nftables",
     "backend_version": "1",
@@ -230,6 +250,30 @@
     {
       "family": "ipv6",
       "reason": "the host routes show no local table; /proc/sys/net/ipv6/ip_nonlocal_bind was not observed (a host snapshot without it, such as one taken before issue #63)"
+    }
+  ],
+  "forward_default_closures": [
+    {
+      "identity": "docker:web",
+      "family": "ipv4",
+      "protocol": "Tcp",
+      "host_address": "192.0.2.20",
+      "host_port": 18080,
+      "container_port": 8080,
+      "allowed_by": [
+        "r1"
+      ]
+    },
+    {
+      "identity": "docker:web",
+      "family": "ipv6",
+      "protocol": "Tcp",
+      "host_address": "2001:db8::20",
+      "host_port": 18443,
+      "container_port": 8443,
+      "allowed_by": [
+        "r1"
+      ]
     }
   ]
 }

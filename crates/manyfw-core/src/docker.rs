@@ -40,6 +40,14 @@ pub struct NetworkObservation {
     pub name: String,
     pub driver: String,
     pub bridge: NetworkBridge,
+    /// The network's IPAM subnets and gateways (#65 stage-2 audit): a
+    /// bridge-driver network's gateway is an address of its bridge, which
+    /// correlates the bridge link with this network. Older snapshots omit
+    /// them, and then no bridge can be correlated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subnets: Vec<ipnet::IpNet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateways: Vec<IpAddr>,
 }
 
 /// The host interface a network's containers reach the host through.
@@ -66,6 +74,8 @@ pub struct NetworkRecord {
     pub driver: String,
     /// The `com.docker.network.bridge.name` option, when set.
     pub bridge_name_option: Option<String>,
+    /// The IPAM configuration entries: (subnet, gateway), as reported.
+    pub ipam: Vec<(Option<String>, Option<String>)>,
 }
 
 /// A Linux interface name ManyFW can match exactly.
@@ -104,10 +114,39 @@ pub fn resolve_network(record: &NetworkRecord) -> NetworkObservation {
             sanitize_token(&driver)
         )),
     };
+    let mut subnets = Vec::new();
+    let mut gateways = Vec::new();
+    let mut malformed = false;
+    for (subnet, gateway) in &record.ipam {
+        if let Some(subnet) = subnet {
+            match subnet.trim().parse::<ipnet::IpNet>() {
+                Ok(network) => subnets.push(network),
+                Err(_) => malformed = true,
+            }
+        }
+        if let Some(gateway) = gateway {
+            match gateway.trim().parse::<IpAddr>() {
+                Ok(address) => gateways.push(address),
+                Err(_) => malformed = true,
+            }
+        }
+    }
+    let bridge = match bridge {
+        NetworkBridge::Interface(_) if malformed => NetworkBridge::Unresolved(
+            "its IPAM configuration is malformed, so its bridge cannot be correlated".into(),
+        ),
+        bridge => bridge,
+    };
+    subnets.sort();
+    subnets.dedup();
+    gateways.sort();
+    gateways.dedup();
     NetworkObservation {
         name: sanitize_token(&record.name),
         driver: sanitize_token(&driver),
         bridge,
+        subnets,
+        gateways,
     }
 }
 

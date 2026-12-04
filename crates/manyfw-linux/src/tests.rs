@@ -148,7 +148,7 @@ fn unavailable_socket_diagnostics_uses_an_explicit_procfs_fallback() {
 }
 
 mod issue55_local_sources {
-    use super::super::local_sources;
+    use super::super::{local_delivery_from, local_sources};
     use crate::netlink::{LocalRouteDump, local_route_fact, map_route};
     use manyfw_core::backend::AddressFamily;
     use manyfw_core::host::RouteType as HostRouteType;
@@ -642,6 +642,55 @@ mod issue55_local_sources {
                 "fe80::8c3a:4dff:fe11:2201/128",
             ])
         );
+    }
+
+    #[test]
+    fn local_delivery_adds_broadcast_multicast_and_anycast_to_the_local_sources() {
+        let delivery = local_delivery_from(
+            addresses(),
+            [facts(ubuntu_ipv4_routes()), facts(ubuntu_ipv6_routes())],
+        );
+        assert_eq!(delivery.unknown, Vec::new());
+        // Unlike the local sources: broadcast routes, multicast, and the
+        // limited broadcast are delivered here too.
+        for network in [
+            "127.0.0.0/8",
+            "192.0.2.1/32",
+            "224.0.0.0/4",
+            "255.255.255.255/32",
+            "ff00::/8",
+        ] {
+            assert!(
+                delivery.networks.contains(&network.parse().unwrap()),
+                "{network}: {:?}",
+                delivery.networks
+            );
+        }
+        assert!(
+            ubuntu_ipv4_routes()
+                .iter()
+                .any(|route| route.header.kind == RouteType::Broadcast),
+            "the fixture has a broadcast route"
+        );
+        let broadcast = local_sources(
+            addresses(),
+            [facts(ubuntu_ipv4_routes()), facts(ubuntu_ipv6_routes())],
+            &sysctls(Ok("0\n"), Ok("0\n")),
+        );
+        assert!(delivery.networks.len() > broadcast.networks.len());
+        // Without the local table, or a failed address dump: unknown.
+        let no_local = ubuntu_ipv4_routes()
+            .into_iter()
+            .filter(|route| route.header.table != LOCAL)
+            .collect::<Vec<_>>();
+        let delivery =
+            local_delivery_from(addresses(), [facts(no_local), facts(ubuntu_ipv6_routes())]);
+        assert_eq!(delivery.unknown.len(), 1);
+        let delivery = local_delivery_from(
+            Err("the address dump is partial".into()),
+            [facts(ubuntu_ipv4_routes()), facts(ubuntu_ipv6_routes())],
+        );
+        assert_eq!(delivery.unknown.len(), 2);
     }
 
     #[test]

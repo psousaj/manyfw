@@ -1,6 +1,7 @@
 use super::{
-    ForwardDrift, NftBackend, STORE, TxResult, backend_error, check_forward_docker_targets_with,
-    discover_live_docker, plan_has_forward_rules, recovery_directory_metadata, verify_forward_nat,
+    ForwardDrift, LiveLinks, NftBackend, STORE, TxResult, backend_error, check_allow_bridges,
+    check_forward_docker_targets_with, check_forward_exemptions, discover_live_docker,
+    plan_has_forward_rules, recovery_directory_metadata, verify_forward_nat,
 };
 use manyfw_core::transaction::{
     TransactionError, TransactionPlan, TransactionRecord, TransactionState,
@@ -44,14 +45,62 @@ pub(crate) fn forward_check() -> Report {
         NftBackend::require_guest().and_then(|()| latest_confirmed_record(Path::new(STORE), 0)),
         |plan| NftBackend.verify_owned_rules(plan),
         |plan| {
-            check_forward_docker_targets_with(
+            check_forward_bindings(
                 plan,
                 &discover_live_docker(),
-                verify_forward_nat,
-                ForwardDrift::Publication,
+                &manyfw_linux::link_dumps(),
+                &manyfw_linux::local_delivery(),
+                |docker| {
+                    check_forward_docker_targets_with(
+                        plan,
+                        docker,
+                        verify_forward_nat,
+                        ForwardDrift::Publication,
+                    )
+                },
             )
         },
     )
+}
+
+/// Every binding the confirmed plan's FORWARD state depends on (#65
+/// stage-2 audit), so `in_sync` is never reported for one it did not check:
+/// the schema v2 exemption's container bridges and their links (ifindex
+/// included), the bridges the v2 allows name, the schema v2 INPUT
+/// derivation of `cidr:`/`zone:` destinations on live routes, then the
+/// Docker publications (and, for allows, their translated targets).
+fn check_forward_bindings(
+    plan: &TransactionPlan,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    links: &LiveLinks,
+    delivery: &manyfw_core::backend::LocalSources,
+    publications: impl FnOnce(&manyfw_core::docker::DockerDiscoveryResult) -> TxResult<Option<String>>,
+) -> TxResult<Option<String>> {
+    if let Some(detail) = check_forward_exemptions(plan, docker, links)? {
+        return Ok(Some(detail));
+    }
+    if let Some(detail) = check_allow_bridges(plan, docker, links)? {
+        return Ok(Some(detail));
+    }
+    let operations = plan
+        .operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.clone())
+        .collect::<Vec<_>>();
+    if let Err(error) = super::refuse_stale_input_derivation(&operations, delivery) {
+        return Ok(Some(error.to_string()));
+    }
+    publications(docker)
+}
+
+#[cfg(test)]
+pub(super) fn check_forward_bindings_for_tests(
+    plan: &TransactionPlan,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    links: &LiveLinks,
+    delivery: &manyfw_core::backend::LocalSources,
+) -> TxResult<Option<String>> {
+    check_forward_bindings(plan, docker, links, delivery, |_| Ok(None))
 }
 
 fn check_confirmed_plan(

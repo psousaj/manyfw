@@ -524,6 +524,8 @@ fn v2_structure_admits_only_a_coherent_layout() {
     refused(&v1, "v2 operations in a v1 layout");
 }
 
+/// Docker with bridge networks named `net-<bridge>`, each with gateway
+/// 172.(20+i).0.1/16.
 fn docker_with_networks(
     bridges: &[&str],
     outcome: manyfw_core::docker::CollectionOutcome,
@@ -534,10 +536,13 @@ fn docker_with_networks(
             outcome,
             networks: bridges
                 .iter()
-                .map(|bridge| NetworkObservation {
+                .enumerate()
+                .map(|(position, bridge)| NetworkObservation {
                     name: format!("net-{bridge}"),
                     driver: "bridge".into(),
                     bridge: NetworkBridge::Interface((*bridge).into()),
+                    subnets: vec![format!("172.{}.0.0/16", 20 + position).parse().unwrap()],
+                    gateways: vec![format!("172.{}.0.1", 20 + position).parse().unwrap()],
                 })
                 .collect(),
         }),
@@ -545,69 +550,104 @@ fn docker_with_networks(
     }
 }
 
+/// Live links: each bridge (ifindex from `indexes`) holding gateway
+/// 172.(20+i).0.1/16, plus `lo` and `eth0`.
+fn links(bridges: &[&str], indexes: &[u32]) -> LiveLinks {
+    use manyfw_core::host::{AddressScope, InterfaceAddress, InterfaceState, NetworkInterface};
+    let link = |index: u32, name: &str, kind: Option<&str>| NetworkInterface {
+        index,
+        name: name.into(),
+        administrative_state: InterfaceState::Up,
+        operational_state: InterfaceState::Up,
+        kind: kind.map(str::to_owned),
+    };
+    let mut interfaces = vec![link(1, "lo", None), link(2, "eth0", None)];
+    let mut addresses = Vec::new();
+    for (position, (bridge, index)) in bridges.iter().zip(indexes).enumerate() {
+        interfaces.push(link(*index, bridge, Some("bridge")));
+        addresses.push(InterfaceAddress {
+            interface_index: Some(*index),
+            interface_name: Some((*bridge).into()),
+            address: format!("172.{}.0.1", 20 + position).parse().unwrap(),
+            prefix_length: Some(16),
+            scope: AddressScope::Global,
+        });
+    }
+    Ok((interfaces, addresses))
+}
+
 #[test]
-fn apply_revalidates_the_planned_container_bridges() {
+fn apply_revalidates_the_planned_container_bridges_and_their_links() {
     use manyfw_core::docker::CollectionOutcome;
+    // The golden plan exempts docker0, correlated with ifindex 100.
     let plan = golden_plan(CIDR_GOLDEN);
-    validate_forward_exemptions(
-        &plan,
-        &docker_with_networks(&["docker0"], CollectionOutcome::Complete),
-    )
-    .unwrap();
-    for (label, docker) in [
+    let complete = docker_with_networks(&["docker0"], CollectionOutcome::Complete);
+    validate_forward_exemptions(&plan, &complete, &links(&["docker0"], &[100])).unwrap();
+    for (label, docker, live) in [
         (
             "a new bridge",
             docker_with_networks(&["docker0", "br-0123456789ab"], CollectionOutcome::Complete),
+            links(&["docker0", "br-0123456789ab"], &[100, 101]),
         ),
         (
             "a removed bridge",
             docker_with_networks(&[], CollectionOutcome::Complete),
+            links(&[], &[]),
         ),
         (
             "unobserved networks",
             docker_with_networks(&["docker0"], CollectionOutcome::Partial),
+            links(&["docker0"], &[100]),
+        ),
+        // The same name, recreated as another link after planning.
+        (
+            "a replaced link",
+            complete.clone(),
+            links(&["docker0"], &[205]),
+        ),
+        // The name is no longer a bridge link, or no longer holds the
+        // network's gateway.
+        ("a missing link", complete.clone(), links(&[], &[])),
+        (
+            "unreadable links",
+            complete.clone(),
+            Err("the link dump failed".into()),
         ),
     ] {
         assert!(
-            validate_forward_exemptions(&plan, &docker).is_err(),
+            validate_forward_exemptions(&plan, &docker, &live).is_err(),
             "{label}"
         );
     }
-    // A plan that exempted only `lo` (no Docker) still needs Docker absent.
-    let lo_only = edit_operation(
-        &plan,
-        |operation| {
-            matches!(
-                operation,
-                PlanOperation::ForwardIngressExemption {
-                    family: AddressFamily::Ipv4,
-                    ..
-                }
-            )
-        },
-        |operation| {
-            if let PlanOperation::ForwardIngressExemption { interfaces, .. } = operation {
-                *interfaces = vec!["lo".into()];
-            }
-        },
-    );
-    let lo_only = edit_operation(
-        &lo_only,
-        |operation| {
-            matches!(
-                operation,
-                PlanOperation::ForwardIngressExemption {
-                    family: AddressFamily::Ipv6,
-                    ..
-                }
-            )
-        },
-        |operation| {
-            if let PlanOperation::ForwardIngressExemption { interfaces, .. } = operation {
-                *interfaces = vec!["lo".into()];
-            }
-        },
-    );
+    let mut not_a_bridge = links(&["docker0"], &[100]).unwrap();
+    not_a_bridge.0[2].kind = Some("dummy".into());
+    assert!(validate_forward_exemptions(&plan, &complete, &Ok(not_a_bridge)).is_err());
+    let mut moved_gateway = links(&["docker0"], &[100]).unwrap();
+    moved_gateway.1[0].interface_index = Some(2);
+    assert!(validate_forward_exemptions(&plan, &complete, &Ok(moved_gateway)).is_err());
+    // forward-check tells drift from what it cannot verify.
+    assert!(matches!(
+        check_forward_exemptions(&plan, &complete, &links(&["docker0"], &[205])),
+        Ok(Some(detail)) if detail.contains("ifindex 205")
+    ));
+    assert!(check_forward_exemptions(&plan, &complete, &Err("unreadable".into())).is_err());
+
+    // A plan that exempted only `lo` (no Docker) still needs Docker absent,
+    // and no live link that looks like a Docker bridge.
+    let only_lo = |operation: &mut PlanOperation| {
+        if let PlanOperation::ForwardIngressExemption {
+            interfaces,
+            bridge_links,
+            ..
+        } = operation
+        {
+            *interfaces = vec!["lo".into()];
+            bridge_links.clear();
+        }
+    };
+    let is_exemption = |family: AddressFamily| move |operation: &PlanOperation| matches!(operation, PlanOperation::ForwardIngressExemption { family: planned, .. } if *planned == family);
+    let lo_only = edit_operation(&plan, is_exemption(AddressFamily::Ipv4), only_lo);
+    let lo_only = edit_operation(&lo_only, is_exemption(AddressFamily::Ipv6), only_lo);
     let absent = manyfw_core::docker::DockerDiscoveryResult {
         outcome: CollectionOutcome::Unavailable,
         completeness: manyfw_core::docker::Completeness::Unavailable,
@@ -617,11 +657,20 @@ fn apply_revalidates_the_planned_container_bridges() {
         }),
         ..manyfw_core::fixtures::docker_result()
     };
-    validate_forward_exemptions(&lo_only, &absent).unwrap();
+    validate_forward_exemptions(&lo_only, &absent, &links(&[], &[])).unwrap();
+    // The planner's live-interface check, repeated at Apply.
+    for docker_like in ["docker0", "br-0123456789ab"] {
+        assert!(
+            validate_forward_exemptions(&lo_only, &absent, &links(&[docker_like], &[50])).is_err(),
+            "{docker_like}"
+        );
+    }
+    assert!(validate_forward_exemptions(&lo_only, &absent, &Err("unreadable".into())).is_err());
     assert!(
         validate_forward_exemptions(
             &lo_only,
-            &docker_with_networks(&["docker0"], CollectionOutcome::Complete)
+            &docker_with_networks(&["docker0"], CollectionOutcome::Complete),
+            &links(&["docker0"], &[100]),
         )
         .is_err()
     );
@@ -635,5 +684,351 @@ fn apply_revalidates_the_planned_container_bridges() {
         )
         .unwrap(),
         None
+    );
+}
+
+/// The docker allow of the golden plan (one per family) and its targets.
+fn golden_allow(plan: &TransactionPlan, family: AddressFamily) -> PlanOperation {
+    plan.operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.clone())
+        .find(|operation| {
+            matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    path: PacketPath::Forward,
+                    action: Action::Allow,
+                    family: planned,
+                    ..
+                } if *planned == family
+            )
+        })
+        .unwrap()
+}
+
+/// #65 stage-2 audit: a v2 published allow matches the verified translated
+/// destination (the container address and port) besides the original
+/// publication, so of two services on the same bridge it admits only its
+/// own, and it never omits the bridge.
+#[test]
+fn v2_docker_allow_matches_its_translated_target_not_the_bridge_alone() {
+    let plan = golden_plan(DOCKER_GOLDEN);
+    let allow = golden_allow(&plan, AddressFamily::Ipv4);
+    let expressions = expected_rule_expression(&allow).unwrap();
+    let expressions = expressions.as_array().unwrap();
+    let daddr = expressions
+        .iter()
+        .position(|expression| {
+            expression["match"]["left"] == json!({"payload":{"protocol":"ip","field":"daddr"}})
+        })
+        .unwrap();
+    assert_eq!(expressions[daddr]["match"]["right"], "172.18.0.20");
+    let bridge = expressions
+        .iter()
+        .position(|expression| expression["match"]["left"] == json!({"meta":{"key":"oifname"}}))
+        .unwrap();
+    assert!(daddr < bridge, "the grammar's rank order");
+    assert_eq!(
+        expressions[expressions.len() - 2],
+        json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8080}})
+    );
+    // Two services on the same bridge: the allow of one names only its own
+    // container, so the other's translated traffic is not admitted.
+    let PlanOperation::EnsureRule {
+        container_targets, ..
+    } = &allow
+    else {
+        unreachable!()
+    };
+    let mut other = allow.clone();
+    if let PlanOperation::EnsureRule {
+        rule_id,
+        host_port,
+        container_targets: targets,
+        ..
+    } = &mut other
+    {
+        *rule_id = "other".into();
+        *host_port = Some(18090);
+        targets[0].address = "172.18.0.21".parse().unwrap();
+    }
+    let other_expressions = expected_rule_expression(&other).unwrap();
+    assert_ne!(container_targets[0].address.to_string(), "172.18.0.21");
+    assert!(!other_expressions.to_string().contains("172.18.0.20"));
+    assert!(
+        !expected_rule_expression(&allow)
+            .unwrap()
+            .to_string()
+            .contains("172.18.0.21")
+    );
+    // Without its bridge an allow has no expression and no admission.
+    let mut bare = allow.clone();
+    if let PlanOperation::EnsureRule {
+        destination_interfaces,
+        ..
+    } = &mut bare
+    {
+        destination_interfaces.clear();
+    }
+    assert!(expected_rule_expression(&bare).is_err());
+    let unbridged = edit_operation(
+        &plan,
+        |operation| *operation == allow,
+        |operation| *operation = bare.clone(),
+    );
+    assert!(validate_plan_structure_against(&unbridged, &json!({"nftables":[]}), false).is_err());
+}
+
+/// Identity drift between plan and Apply refuses a v2 allow: another
+/// container address behind the publication, or another bridge.
+#[test]
+fn v2_docker_allow_drift_refuses_apply_and_is_forward_check_drift() {
+    use manyfw_core::docker::CollectionOutcome;
+    let plan = golden_plan(DOCKER_GOLDEN);
+    // The golden's containers are on network `bridge` (docker0).
+    let docker = |bridge: &str| {
+        let mut docker = docker_with_networks(&[bridge], CollectionOutcome::Complete);
+        docker.networks.as_mut().unwrap().networks[0].name = "bridge".into();
+        docker
+    };
+    assert_eq!(
+        check_allow_bridges(&plan, &docker("docker0"), &links(&["docker0"], &[100])).unwrap(),
+        None
+    );
+    let moved = check_allow_bridges(
+        &plan,
+        &docker("br-0123456789ab"),
+        &links(&["br-0123456789ab"], &[100]),
+    )
+    .unwrap();
+    assert!(
+        moved
+            .as_deref()
+            .is_some_and(|detail| detail.contains("planned docker0")),
+        "{moved:?}"
+    );
+    assert!(check_allow_bridges(&plan, &docker("docker0"), &Err("unreadable".into())).is_err());
+    let mut unobserved = docker("docker0");
+    unobserved.networks = None;
+    assert!(check_allow_bridges(&plan, &unobserved, &links(&["docker0"], &[100])).is_err());
+}
+
+/// #65 stage-2 audit: a v2 `docker:` destination is on INPUT only for a
+/// host-network container's drop; an INPUT allow there would be host-wide.
+#[test]
+fn v2_structure_refuses_an_input_allow_to_a_docker_destination() {
+    let plan = golden_plan(CIDR_GOLDEN);
+    let host_wide = edit_operation(
+        &plan,
+        |operation| {
+            matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    path: PacketPath::Input,
+                    action: Action::Allow,
+                    family: AddressFamily::Ipv4,
+                    destination: Selector::Host(_),
+                    ..
+                }
+            )
+        },
+        |operation| {
+            if let PlanOperation::EnsureRule { destination, .. } = operation {
+                *destination = Selector::Docker("hostnet".into());
+            }
+        },
+    );
+    assert!(validate_plan_structure_against(&host_wide, &json!({"nftables":[]}), false).is_err());
+    let host_wide_drop = edit_operation(
+        &host_wide,
+        |operation| {
+            matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    destination: Selector::Docker(_),
+                    ..
+                }
+            )
+        },
+        |operation| {
+            if let PlanOperation::EnsureRule { action, .. } = operation {
+                *action = Action::Deny;
+            }
+        },
+    );
+    validate_plan_structure_against(&host_wide_drop, &json!({"nftables":[]}), false).unwrap();
+}
+
+/// #65 stage-2 audit: Apply rechecks the INPUT derivation on live routes.
+#[test]
+fn apply_refuses_a_plan_whose_input_derivation_is_stale() {
+    // The golden was planned with known local delivery: its `zone:wan`
+    // destination (203.0.113.0/24) is FORWARD only.
+    let plan = golden_plan(CIDR_GOLDEN);
+    let forward_only = plan
+        .operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.clone())
+        .collect::<Vec<_>>();
+    assert!(!forward_only.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::EnsureRule { path: PacketPath::Input, destination_subnets, .. }
+            if !destination_subnets.is_empty()
+    )));
+    let remote: manyfw_core::backend::LocalSources =
+        vec!["192.0.2.1/32".parse::<ipnet::IpNet>().unwrap()].into();
+    refuse_stale_input_derivation(&forward_only, &remote).unwrap();
+    // Live routes that may deliver it here (a broadcast address inside it),
+    // or unknown live delivery: the plan lacks INPUT, so it is stale.
+    let delivered: manyfw_core::backend::LocalSources =
+        vec!["203.0.113.255/32".parse::<ipnet::IpNet>().unwrap()].into();
+    let error = refuse_stale_input_derivation(&forward_only, &delivered).unwrap_err();
+    assert!(error.to_string().contains("stale"), "{error}");
+    let unknown = manyfw_core::backend::LocalSources {
+        networks: Vec::new(),
+        unknown: vec![
+            (AddressFamily::Ipv4, "no local table".into()),
+            (AddressFamily::Ipv6, "no local table".into()),
+        ],
+    };
+    assert!(refuse_stale_input_derivation(&forward_only, &unknown).is_err());
+    // With the INPUT operation for the same rule, family, and destination
+    // the plan is current whatever the live routes say.
+    let mut with_input = forward_only.clone();
+    let forward = forward_only
+        .iter()
+        .find(|operation| matches!(operation, PlanOperation::EnsureRule { path: PacketPath::Forward, destination_subnets, .. } if !destination_subnets.is_empty()))
+        .unwrap()
+        .clone();
+    let mut input = forward;
+    if let PlanOperation::EnsureRule {
+        path,
+        destination_interfaces,
+        managed_resource,
+        ..
+    } = &mut input
+    {
+        *path = PacketPath::Input;
+        destination_interfaces.clear();
+        *managed_resource = Some("manyfw-input-v4".into());
+    }
+    with_input.push(input);
+    refuse_stale_input_derivation(&with_input, &unknown).unwrap();
+    refuse_stale_input_derivation(&with_input, &delivered).unwrap();
+}
+
+/// #65 stage-2 audit: the v2 checkpoint grammar enforces the emitted order
+/// and one exemption/default pair per family with a FORWARD default.
+#[test]
+fn v2_checkpoint_grammar_enforces_the_emitted_order_and_default_pairs() {
+    let plan = golden_plan(CIDR_GOLDEN);
+    let listing = listed(&plan);
+    ensure_restorable_owned_table(Some(&listing.to_string())).unwrap();
+    let refused = |listing: &Value, label: &str| {
+        assert!(
+            ensure_restorable_owned_table(Some(&listing.to_string())).is_err(),
+            "{label}"
+        );
+        assert_eq!(
+            validate_reboot_checkpoint_json(&listing.to_string()),
+            Err(TransactionError::CorruptCheckpoint),
+            "{label}"
+        );
+    };
+    let forward_defaults = listing["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, object)| {
+            object["rule"]["chain"] == "forward"
+                && object["rule"]["comment"]
+                    .as_str()
+                    .is_some_and(|comment| comment.starts_with("manyfw-default-v1-"))
+        })
+        .map(|(position, _)| position)
+        .collect::<Vec<_>>();
+    assert_eq!(forward_defaults.len(), 2);
+    // A family's FORWARD default removed: its exemption has no pair.
+    let mut missing = listing.clone();
+    missing["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .remove(forward_defaults[1]);
+    refused(&missing, "a removed family default");
+    // Loopback ahead of the invalid drop.
+    let loopback_first = move_rule(
+        &listing,
+        position(&listing, INPUT_LOOPBACK),
+        position(&listing, INPUT_INVALID),
+    );
+    refused(&loopback_first, "loopback ahead of invalid");
+    // The established/related accept after the invalid drop.
+    let late_established = move_rule(
+        &listing,
+        position(&listing, INPUT_ESTABLISHED),
+        position(&listing, INPUT_INVALID),
+    );
+    refused(&late_established, "established after invalid");
+    // A forward default between the rules and the exemptions.
+    let exemption = listing["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|object| {
+            object["rule"]["comment"]
+                .as_str()
+                .is_some_and(|comment| comment.starts_with(EXEMPTION_PREFIX))
+        })
+        .unwrap();
+    let early_default = move_rule(&listing, forward_defaults[0], exemption);
+    refused(&early_default, "a default ahead of an exemption");
+    // An input default ahead of an input rule.
+    let input_default = listing["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|object| {
+            object["rule"]["chain"] == "input"
+                && object["rule"]["comment"]
+                    .as_str()
+                    .is_some_and(|comment| comment.starts_with("manyfw-default-v1-"))
+        })
+        .unwrap();
+    let early_input_default = move_rule(
+        &listing,
+        input_default,
+        position(&listing, INPUT_LOOPBACK) + 1,
+    );
+    refused(&early_input_default, "an input default ahead of the rules");
+}
+
+/// #65 stage-2 audit: forward-check never reports `in_sync` for a v2 binding
+/// it did not verify: a replaced bridge link, or a stale INPUT derivation, is
+/// drift; unreadable links are unknown.
+#[test]
+fn forward_check_verifies_the_v2_bindings() {
+    use manyfw_core::docker::CollectionOutcome;
+    let plan = golden_plan(CIDR_GOLDEN);
+    let docker = docker_with_networks(&["docker0"], CollectionOutcome::Complete);
+    let remote: manyfw_core::backend::LocalSources =
+        vec!["192.0.2.1/32".parse::<ipnet::IpNet>().unwrap()].into();
+    let delivered: manyfw_core::backend::LocalSources =
+        vec!["203.0.113.255/32".parse::<ipnet::IpNet>().unwrap()].into();
+    let check = |links: &LiveLinks, delivery: &manyfw_core::backend::LocalSources| {
+        super::forward_check::check_forward_bindings_for_tests(&plan, &docker, links, delivery)
+    };
+    assert_eq!(check(&links(&["docker0"], &[100]), &remote).unwrap(), None);
+    assert!(
+        check(&links(&["docker0"], &[205]), &remote)
+            .unwrap()
+            .is_some_and(|detail| detail.contains("ifindex 205"))
+    );
+    assert!(check(&Err("unreadable".into()), &remote).is_err());
+    // Live routes now deliver the routed destination here: drift.
+    assert!(
+        check(&links(&["docker0"], &[100]), &delivered)
+            .unwrap()
+            .is_some_and(|detail| detail.contains("stale"))
     );
 }

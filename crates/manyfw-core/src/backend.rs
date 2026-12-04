@@ -16,7 +16,8 @@ mod paths;
 pub use paths::{
     AddressType, BaseChainHook, Condition, ConntrackState, ForeignChain, ForeignRule,
     ForeignRuleset, LocalSources, MANAGED_INPUT_CHAIN_PRIORITY, RewriteField, RuleItem, Statement,
-    TranslationKind, VerdictMapEntry, normalize_protocol, plan_local_sources,
+    TranslationKind, VerdictMapEntry, VerifiedDnat, always_local_delivery, destination_needs_input,
+    normalize_protocol, plan_local_delivery, plan_local_sources,
 };
 
 pub const PLAN_VERSION: u32 = 1;
@@ -554,11 +555,117 @@ pub enum PlanOperation {
         family: AddressFamily,
         interfaces: Vec<String>,
         managed_resource: Option<String>,
+        /// The link each exempted container bridge was correlated with at
+        /// planning (name and ifindex): Apply, `apply --dry-run`, and
+        /// `forward-check` refuse or report drift when the live link differs,
+        /// so a bridge deleted and recreated under the same name is not
+        /// exempted on its name alone. Empty when only `lo` is exempted.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bridge_links: Vec<BridgeLink>,
     },
     Diagnostic {
         code: String,
         detail: String,
     },
+}
+
+/// One container bridge link, as correlated with its Docker network.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BridgeLink {
+    pub name: String,
+    pub ifindex: u32,
+}
+
+/// Correlates every bridge-driver Docker network with the link of its
+/// bridge in this network namespace (#65 stage-2 audit): exactly one link of
+/// that name, of kind `bridge`, holding each of the network's IPAM gateways
+/// with that subnet's prefix length. The name alone is Docker's view; the
+/// gateway addresses tie the link to that network. A network that reports no
+/// gateway, an unresolved bridge, a missing or non-bridge link, or a gateway
+/// the link does not hold is refused, with the reason.
+pub fn correlate_container_bridges(
+    networks: &docker::NetworkDiscovery,
+    interfaces: &[crate::host::NetworkInterface],
+    addresses: &[crate::host::InterfaceAddress],
+) -> Result<Vec<BridgeLink>, String> {
+    if networks.outcome != docker::CollectionOutcome::Complete {
+        return Err(format!(
+            "the Docker network observation is {:?}",
+            networks.outcome
+        ));
+    }
+    let mut links = BTreeSet::new();
+    for network in &networks.networks {
+        let name = match &network.bridge {
+            docker::NetworkBridge::Interface(name) => name,
+            docker::NetworkBridge::NotApplicable => continue,
+            docker::NetworkBridge::Unresolved(reason) => {
+                return Err(format!(
+                    "the bridge of Docker network {} cannot be resolved: {reason}",
+                    network.name
+                ));
+            }
+        };
+        let matching = interfaces
+            .iter()
+            .filter(|interface| interface.name == *name)
+            .collect::<Vec<_>>();
+        let [link] = matching.as_slice() else {
+            return Err(format!(
+                "Docker network {} names bridge {name}, which is not one link in this network namespace",
+                network.name
+            ));
+        };
+        if link.kind.as_deref() != Some("bridge") {
+            return Err(format!(
+                "Docker network {} names {name}, which is not a bridge link (kind {})",
+                network.name,
+                link.kind.as_deref().unwrap_or("unknown")
+            ));
+        }
+        if network.gateways.is_empty() {
+            return Err(format!(
+                "Docker network {} reports no gateway, so its bridge {name} cannot be correlated with it",
+                network.name
+            ));
+        }
+        for gateway in &network.gateways {
+            let prefixes = network
+                .subnets
+                .iter()
+                .filter(|subnet| subnet.contains(gateway))
+                .map(ipnet::IpNet::prefix_len)
+                .collect::<BTreeSet<_>>();
+            let held = addresses.iter().any(|address| {
+                address.address == *gateway
+                    && address.interface_index == Some(link.index)
+                    && address
+                        .prefix_length
+                        .is_some_and(|prefix| prefixes.contains(&prefix))
+            });
+            if !held {
+                return Err(format!(
+                    "bridge {name} (ifindex {}) does not hold gateway {gateway} of Docker network {} with its subnet's prefix",
+                    link.index, network.name
+                ));
+            }
+        }
+        links.insert(BridgeLink {
+            name: name.clone(),
+            ifindex: link.index,
+        });
+    }
+    let links = links.into_iter().collect::<Vec<_>>();
+    if links
+        .iter()
+        .map(|link| &link.name)
+        .collect::<BTreeSet<_>>()
+        .len()
+        != links.len()
+    {
+        return Err("one bridge name maps to more than one link".into());
+    }
+    Ok(links)
 }
 
 /// Serde predicate for the boxed, optional lists of an operation.
@@ -621,6 +728,163 @@ pub struct DiagnosticPlan {
     /// Absent from plans without one, so their JSON is unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_source_advisories: Vec<LocalSourceAdvisory>,
+    /// Every observed Docker publication a schema v2 FORWARD deny default
+    /// closes (ADR-0007 4.5), with the allow rules that reopen it for their
+    /// sources (empty: closed to every source). Absent from plans without a
+    /// FORWARD default, so their JSON is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_default_closures: Vec<PublicationClosure>,
+}
+
+/// One Docker publication a v2 FORWARD deny default closes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationClosure {
+    /// The container's logical identity, or `container:<id>` without one.
+    pub identity: String,
+    pub family: AddressFamily,
+    pub protocol: docker::TransportProtocol,
+    /// The published host address (`None`: every address of the family).
+    pub host_address: Option<IpAddr>,
+    pub host_port: u16,
+    pub container_port: u16,
+    /// The allow rules that admit it for their sources.
+    pub allowed_by: Vec<String>,
+}
+
+impl PublicationClosure {
+    /// One line for the operator.
+    pub fn rendered(&self) -> String {
+        let protocol = match self.protocol {
+            docker::TransportProtocol::Tcp => "tcp",
+            docker::TransportProtocol::Udp => "udp",
+        };
+        let address = self.host_address.map_or_else(
+            || {
+                match self.family {
+                    AddressFamily::Ipv4 => "0.0.0.0",
+                    AddressFamily::Ipv6 => "[::]",
+                }
+                .to_owned()
+            },
+            |address| match address {
+                IpAddr::V6(address) => format!("[{address}]"),
+                IpAddr::V4(address) => address.to_string(),
+            },
+        );
+        let reopened = if self.allowed_by.is_empty() {
+            "closed to every source".to_owned()
+        } else {
+            format!(
+                "closed except to the sources of rule(s) {}",
+                self.allowed_by.join(", ")
+            )
+        };
+        format!(
+            "{} {address}:{}/{protocol} (container port {}): {reopened}",
+            self.identity, self.host_port, self.container_port
+        )
+    }
+}
+
+/// The publications a v2 FORWARD deny default closes (see
+/// [`PublicationClosure`]); empty without a FORWARD deny default.
+fn forward_default_closures(
+    operations: &[PlanOperation],
+    docker: &docker::DockerDiscoveryResult,
+) -> Vec<PublicationClosure> {
+    let closes = operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PlanOperation::SetManagedDefault {
+                action: Action::Deny,
+                path: PacketPath::Forward,
+                ..
+            }
+        )
+    });
+    if !closes {
+        return Vec::new();
+    }
+    let mut closures = Vec::new();
+    for container in &docker.containers {
+        if container.lifecycle != docker::LifecycleState::Running {
+            continue;
+        }
+        let identity = container.logical_identity.as_ref().map_or_else(
+            || format!("container:{}", container.instance.id),
+            |identity| identity.value.clone(),
+        );
+        for endpoint in &container.observed_endpoints {
+            if endpoint.network_mode == docker::NetworkMode::Host
+                || endpoint.mechanism == docker::PublicationMechanism::UserlandProxy
+            {
+                continue;
+            }
+            // An endpoint of an unreported family is listed for each family
+            // its host address allows.
+            let families = match (endpoint.family, endpoint.host.address) {
+                (docker::IpFamily::Ipv4, _) => vec![AddressFamily::Ipv4],
+                (docker::IpFamily::Ipv6, _) => vec![AddressFamily::Ipv6],
+                (docker::IpFamily::Unspecified, Some(address)) if address.is_ipv4() => {
+                    vec![AddressFamily::Ipv4]
+                }
+                (docker::IpFamily::Unspecified, Some(_)) => vec![AddressFamily::Ipv6],
+                (docker::IpFamily::Unspecified, None) => {
+                    vec![AddressFamily::Ipv4, AddressFamily::Ipv6]
+                }
+            };
+            let host_address = endpoint
+                .host
+                .address
+                .filter(|address| !address.is_unspecified());
+            for family in families {
+                let protocol = match endpoint.protocol {
+                    docker::TransportProtocol::Tcp => Protocol::Tcp,
+                    docker::TransportProtocol::Udp => Protocol::Udp,
+                };
+                let mut allowed_by = operations
+                    .iter()
+                    .filter_map(|operation| match operation {
+                        PlanOperation::EnsureRule {
+                            rule_id,
+                            path: PacketPath::Forward,
+                            action: Action::Allow,
+                            destination: Selector::Docker(_),
+                            family: planned_family,
+                            protocol: planned_protocol,
+                            host_port: Some(planned_port),
+                            container_port: Some(planned_container_port),
+                            host_address: planned_address,
+                            ..
+                        } if *planned_family == family
+                            && *planned_protocol == protocol
+                            && *planned_port == endpoint.host.port
+                            && *planned_container_port == endpoint.container_port
+                            && (**planned_address).filter(|address| !address.is_unspecified())
+                                == host_address =>
+                        {
+                            Some(rule_id.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                allowed_by.sort();
+                allowed_by.dedup();
+                closures.push(PublicationClosure {
+                    identity: identity.clone(),
+                    family,
+                    protocol: endpoint.protocol,
+                    host_address,
+                    host_port: endpoint.host.port,
+                    container_port: endpoint.container_port,
+                    allowed_by,
+                });
+            }
+        }
+    }
+    closures.sort_by_key(|closure| format!("{closure:?}"));
+    closures.dedup();
+    closures
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -889,6 +1153,22 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     let mut required_hooks = BTreeSet::new();
     let mut required_priorities = BTreeSet::new();
     let mut policy_priorities = BTreeSet::new();
+    // A schema v2 plan analysed on a fully observed structured ruleset
+    // (every statement read, nothing unanalysable): its conflict analysis
+    // places every foreign base chain by hook and priority, with chains of
+    // the same or an unknown priority in either order (`Position::
+    // may_precede`), and Apply repeats that analysis on the live listing.
+    // Several chains on one hook, and iptables-save's missing priority
+    // metadata (the iptables-nft chains are read from the nft listing, with
+    // their priorities), are then ordered by the analysis instead of refused
+    // here (#65 stage-2 audit, decision 2026-12-04). They stay visible in the
+    // explanations. Every other plan keeps these gates.
+    let ordered_by_analysis =
+        input.policy.version == 2
+            && backend.observation.ruleset.as_ref().is_some_and(|ruleset| {
+                ruleset.statements_observed && ruleset.unanalysable.is_empty()
+            });
+    let mut ordering_notes = BTreeSet::new();
     for hook in [Hook::Input, Hook::Forward, Hook::Prerouting, Hook::Output] {
         let priorities = backend
             .observation
@@ -898,23 +1178,28 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             .filter_map(|observation| observation.priority)
             .collect::<BTreeSet<_>>();
         if priorities.len() > 1 && !verified_forward_drop_plan {
-            reasons.push(BlockReason::Unknown {
-                detail: format!("conflicting priorities observed for {:?} hook", hook),
-            });
-            unknowns.push(format!("{:?} hook priority is conflicting", hook));
+            if ordered_by_analysis {
+                ordering_notes.insert(format!(
+                    "foreign base chains at several priorities on the {hook:?} hook ({}) are ordered by the conflict analysis",
+                    priorities
+                        .iter()
+                        .map(i32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            } else {
+                reasons.push(BlockReason::Unknown {
+                    detail: format!("conflicting priorities observed for {:?} hook", hook),
+                });
+                unknowns.push(format!("{:?} hook priority is conflicting", hook));
+            }
         }
     }
     let v2 = input.policy.version == 2;
-    // This host's local sources, by the rule Apply applies live: a v2
-    // destination network that may hold one is also planned on INPUT.
-    let planning_local_sources = paths::plan_local_sources(
-        &host_snapshot,
-        backend
-            .observation
-            .ruleset
-            .as_ref()
-            .and_then(|ruleset| ruleset.local_sources.as_ref()),
-    );
+    // What this host delivers locally, by the rule Apply applies live: a v2
+    // destination network that may be delivered here is also planned on
+    // INPUT.
+    let planning_local_delivery = paths::plan_local_delivery(&host_snapshot);
     for rule in &input.policy.rules {
         policy_priorities.insert(rule.priority);
         match v2_only_rule_shape(&input.policy, rule) {
@@ -931,7 +1216,9 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             }
             None => {}
         }
-        if let Some(detail) = unresolved_v2_host(&input.policy, rule) {
+        if let Some(detail) = unresolved_v2_host(&input.policy, rule)
+            .or_else(|| disjoint_family_detail(&input.policy, rule))
+        {
             reasons.push(BlockReason::Unknown {
                 detail: detail.clone(),
             });
@@ -1015,7 +1302,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 let (paths, matches) = v2_network_destination_paths(
                     &input.policy,
                     rule,
-                    &planning_local_sources,
+                    &planning_local_delivery,
                     &mut reasons,
                     &mut unknowns,
                 );
@@ -1074,7 +1361,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                             PacketPath::Forward,
                             Some(docker::PublicationMechanism::Nat),
                         ) if rule.action == Action::Allow => {
-                            container_bridges(&docker_snapshot, targets)
+                            container_bridges(&docker_snapshot, &host_snapshot, targets)
                         }
                         _ => Vec::new(),
                     };
@@ -1110,6 +1397,33 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                     unknowns.push(detail);
                     continue;
                 }
+            }
+            // A v2 allow to a published service admits only connections
+            // translated to its container and routed out of its bridge: an
+            // allow whose bridge cannot be resolved is not planned.
+            if v2
+                && rule.action == Action::Allow
+                && path == PacketPath::Forward
+                && matches!(rule.destination, Selector::Docker(_))
+                && publication == Some(docker::PublicationMechanism::Nat)
+                && destination_interfaces.is_empty()
+            {
+                let detail = format!(
+                    "rule {}: the bridge of the network(s) of {} cannot be resolved from Docker's networks, and a schema v2 allow to a published service matches it; rediscover with Docker's networks observed",
+                    rule.id,
+                    targets
+                        .iter()
+                        .map(|target| target.network.as_str())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                reasons.push(BlockReason::Unknown {
+                    detail: detail.clone(),
+                });
+                unknowns.push(detail);
+                continue;
             }
             let family_capability = match family {
                 AddressFamily::Ipv4 => backend.capabilities.ipv4,
@@ -1531,7 +1845,13 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         let mut observed_priorities = BTreeSet::new();
         for hook in &backend.observation.hooks {
             if let Some(priority) = hook.priority {
-                if !observed_priorities.insert((hook.hook, priority)) {
+                let repeated = !observed_priorities.insert((hook.hook, priority));
+                if repeated && ordered_by_analysis {
+                    ordering_notes.insert(format!(
+                        "several foreign base chains on the {:?} hook at priority {priority} run in an unspecified order, which the conflict analysis takes in either order",
+                        hook.hook
+                    ));
+                } else if repeated {
                     reasons.push(BlockReason::Unknown {
                         detail: format!(
                             "backend {:?} hook priority {priority} is conflicting",
@@ -1553,6 +1873,12 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         // override ManyFW's terminal drop. Keep the uncertainty visible, but
         // do not make it a blocker. Malformed or otherwise unclassified
         // observation limitations remain fail-closed.
+        if ordered_by_analysis && limitation == IPTABLES_OBSERVATION_METADATA_LIMITATION {
+            ordering_notes.insert(
+                "iptables-save shows no hook priorities: the iptables-nft chains are analysed from the nftables listing, with their priorities".into(),
+            );
+            continue;
+        }
         let non_blocking_for_forward_drop = verified_forward_drop_plan
             && matches!(
                 limitation.as_str(),
@@ -1671,8 +1997,11 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     explanations
         .push("foreign manager resources are preserved and global atomicity is not assumed".into());
     explanations.extend(conflict_analysis.informational);
+    explanations.extend(ordering_notes);
+    let forward_default_closures = forward_default_closures(&operations, &docker_snapshot);
     DiagnosticPlan {
         local_source_advisories,
+        forward_default_closures,
         version: PLAN_VERSION,
         applicability,
         operations,
@@ -2015,51 +2344,66 @@ fn backend_mode_matches_kind(kind: BackendKind, mode: BackendMode) -> bool {
     }
 }
 
+/// The address families a rule can match: those of its protocol (ICMP is
+/// IPv4, ICMPv6 IPv6, TCP and UDP both) intersected with those of its
+/// source. A source that names subnets matches only their families: a zone
+/// with IPv4 subnets alone has no IPv6 source at all, so an ICMPv6 rule from
+/// it matches nothing, and must never become an IPv6 operation without a
+/// source match (which would admit every IPv6 source). A source without
+/// subnets (an interface-only zone, `any`) has no subnet constraint and
+/// spans both families.
 fn rule_families(policy: &NormalizedPolicy, rule: &crate::Rule) -> Vec<AddressFamily> {
-    let mut families = BTreeSet::new();
-    match rule.protocol {
-        Protocol::Icmp => {
-            families.insert(AddressFamily::Ipv4);
+    let family_of = |network: &ipnet::IpNet| {
+        if network.addr().is_ipv6() {
+            AddressFamily::Ipv6
+        } else {
+            AddressFamily::Ipv4
         }
-        Protocol::Icmpv6 => {
-            families.insert(AddressFamily::Ipv6);
-        }
-        Protocol::Tcp | Protocol::Udp => {}
-    }
-    if !families.is_empty() {
-        return families.into_iter().collect();
-    }
-    match &rule.source {
-        Selector::Cidr(network) => {
-            families.insert(if network.addr().is_ipv6() {
-                AddressFamily::Ipv6
+    };
+    let both = || BTreeSet::from([AddressFamily::Ipv4, AddressFamily::Ipv6]);
+    let protocol = match rule.protocol {
+        Protocol::Icmp => Some(BTreeSet::from([AddressFamily::Ipv4])),
+        Protocol::Icmpv6 => Some(BTreeSet::from([AddressFamily::Ipv6])),
+        Protocol::Tcp | Protocol::Udp => None,
+    };
+    let source = match &rule.source {
+        Selector::Cidr(network) => Some(BTreeSet::from([family_of(network)])),
+        Selector::Zone(name) => policy.zones.get(name).map(|zone| {
+            if zone.subnets.is_empty() {
+                both()
             } else {
-                AddressFamily::Ipv4
-            });
-        }
-        Selector::Zone(name) => {
-            if let Some(zone) = policy.zones.get(name) {
-                for subnet in &zone.subnets {
-                    families.insert(if subnet.addr().is_ipv6() {
-                        AddressFamily::Ipv6
-                    } else {
-                        AddressFamily::Ipv4
-                    });
-                }
-                if families.is_empty() {
-                    families.insert(AddressFamily::Ipv4);
-                    families.insert(AddressFamily::Ipv6);
-                }
+                zone.subnets.iter().map(family_of).collect()
             }
-        }
+        }),
         // Schema v2 `any`: every IPv4 and IPv6 address.
-        Selector::Any => {
-            families.insert(AddressFamily::Ipv4);
-            families.insert(AddressFamily::Ipv6);
-        }
-        Selector::Identity(_) | Selector::Docker(_) | Selector::Host(_) => {}
-    }
+        Selector::Any => Some(both()),
+        Selector::Identity(_) | Selector::Docker(_) | Selector::Host(_) => None,
+    };
+    let families = match (protocol, source) {
+        (Some(protocol), Some(source)) => protocol.intersection(&source).copied().collect(),
+        (Some(families), None) | (None, Some(families)) => families,
+        (None, None) => BTreeSet::new(),
+    };
     families.into_iter().collect()
+}
+
+/// Why a rule matches no address family, when its protocol and the subnets
+/// of its source exclude each other (for example ICMPv6 from a zone with
+/// IPv4 subnets only).
+fn disjoint_family_detail(policy: &NormalizedPolicy, rule: &crate::Rule) -> Option<String> {
+    let protocol = match rule.protocol {
+        Protocol::Icmp => "icmp (IPv4)",
+        Protocol::Icmpv6 => "icmpv6 (IPv6)",
+        Protocol::Tcp | Protocol::Udp => return None,
+    };
+    let has_source_family = matches!(&rule.source, Selector::Cidr(_))
+        || matches!(&rule.source, Selector::Zone(name) if policy.zones.get(name).is_some_and(|zone| !zone.subnets.is_empty()));
+    (has_source_family && rule_families(policy, rule).is_empty()).then(|| {
+        format!(
+            "rule {}: protocol {protocol} and the subnets of its source share no address family, so it matches nothing; add a source subnet of that family or remove the rule",
+            rule.id
+        )
+    })
 }
 
 fn rule_source_interfaces(policy: &NormalizedPolicy, source: &Selector) -> Vec<InterfaceSelector> {
@@ -2132,6 +2476,22 @@ fn v2_docker_paths(
         .iter()
         .filter(identity)
         .any(|container| container.network_mode != docker::NetworkMode::Host);
+    // A host-network container listens on this host's own addresses: an
+    // allow to it would be a host-wide INPUT allow of those ports, and
+    // nothing proves which of the host's listeners are the container's.
+    // A drop there only closes more (it stays planned).
+    if host_network && rule.action == Action::Allow {
+        let detail = format!(
+            "rule {}: docker:{} runs in the host network namespace, so an allow to it would admit those ports to every service of this host, with no evidence of which listeners are the container's; name host:self (with the ports) for an intentionally host-wide rule",
+            rule.id,
+            selector.strip_prefix("docker:").unwrap_or(selector)
+        );
+        reasons.push(BlockReason::Unknown {
+            detail: detail.clone(),
+        });
+        unknowns.push(detail);
+        return Vec::new();
+    }
     let mut paths = if published || !host_network {
         docker_rule_paths(
             rule,
@@ -2170,14 +2530,15 @@ fn v2_docker_paths(
 /// Schema v2 `cidr:`/`zone:` destinations (ADR-0007 4.3, 4.4): FORWARD for
 /// each family the source and destination share, matched by the
 /// destination's networks of that family and (FORWARD only) the zone's
-/// interfaces; plus INPUT, matched by the destination networks, when they
-/// may hold one of this host's local sources (or those are unknown). A zone
-/// that lists only interfaces names every address, this host's own among
-/// them, and INPUT cannot match an output interface: it is refused.
+/// interfaces; plus INPUT, matched by the destination networks, unless the
+/// destination provably cannot be delivered locally (see
+/// `paths::destination_needs_input`; Apply rechecks it on live routes). A
+/// zone that lists only interfaces names every address, this host's own
+/// among them, and INPUT cannot match an output interface: it is refused.
 fn v2_network_destination_paths(
     policy: &NormalizedPolicy,
     rule: &crate::Rule,
-    local_sources: &LocalSources,
+    local_delivery: &LocalSources,
     reasons: &mut Vec<BlockReason>,
     unknowns: &mut Vec<String>,
 ) -> (Vec<RulePath>, Vec<DestinationMatch>) {
@@ -2229,16 +2590,7 @@ fn v2_network_destination_paths(
             Vec::new(),
         ));
         matches.push((family_subnets.clone(), interfaces.clone()));
-        let may_hold_local_source = match local_sources.of(family) {
-            Ok(local) => local.iter().any(|source| {
-                family_subnets.iter().any(|destination| {
-                    destination.contains(&source.network())
-                        || source.contains(&destination.network())
-                })
-            }),
-            Err(_) => true,
-        };
-        if may_hold_local_source {
+        if paths::destination_needs_input(&family_subnets, family, local_delivery) {
             paths.push((
                 family,
                 PacketPath::Input,
@@ -2278,7 +2630,7 @@ fn plan_v2_chain_state(
 ) {
     if policy.default_action == Action::Deny {
         match forward_exemption_interfaces(docker, host) {
-            Ok(bridges) => {
+            Ok(bridge_links) => {
                 required_hooks.insert(Hook::Forward);
                 require_capability(
                     reasons,
@@ -2305,10 +2657,21 @@ fn plan_v2_chain_state(
                         hook: Hook::Forward,
                     }),
                 }
-                let mut interfaces = bridges;
+                let mut interfaces = bridge_links
+                    .iter()
+                    .map(|link| link.name.clone())
+                    .collect::<Vec<_>>();
                 interfaces.push("lo".into());
                 interfaces.sort();
                 interfaces.dedup();
+                // The exemption matches ingress interfaces, like an explicit
+                // interface rule.
+                require_capability(
+                    reasons,
+                    unknowns,
+                    "interface_matching",
+                    backend.capabilities.interface_matching,
+                );
                 for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
                     require_capability(
                         reasons,
@@ -2332,6 +2695,7 @@ fn plan_v2_chain_state(
                         family,
                         interfaces: interfaces.clone(),
                         managed_resource: managed_resource.clone(),
+                        bridge_links: bridge_links.clone(),
                     });
                     operations.push(PlanOperation::SetManagedDefault {
                         action: Action::Deny,
@@ -2356,6 +2720,25 @@ fn plan_v2_chain_state(
         .iter()
         .filter_map(operation_scope)
         .collect::<BTreeSet<_>>();
+    // Connection state matches conntrack states in every chain, and the
+    // input chain's loopback exception an ingress interface: the same
+    // capabilities an explicit rule with those matches requires.
+    if !scopes.is_empty() {
+        require_capability(
+            reasons,
+            unknowns,
+            "conntrack",
+            backend.capabilities.conntrack,
+        );
+    }
+    if scopes.iter().any(|(path, _)| *path == PacketPath::Input) {
+        require_capability(
+            reasons,
+            unknowns,
+            "interface_matching",
+            backend.capabilities.interface_matching,
+        );
+    }
     for (path, family) in scopes {
         operations.push(PlanOperation::ConnectionState {
             path,
@@ -2365,18 +2748,64 @@ fn plan_v2_chain_state(
     }
 }
 
-/// The bridges of the networks `targets` are on, when every one resolves;
-/// empty otherwise (the allow then names no output interface).
+/// Whether an interface name looks like a Docker bridge (`docker0`, or
+/// `br-` and twelve hex digits). A host whose Docker is unavailable may
+/// exempt only `lo` when no interface looks like one; Apply repeats the
+/// check on live links.
+pub fn looks_like_docker_bridge(name: &str) -> bool {
+    name == "docker0"
+        || name
+            .strip_prefix("br-")
+            .is_some_and(|id| id.len() == 12 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// The host snapshot's interfaces and addresses, when both are complete.
+fn host_links(
+    host: &crate::host::HostNetworkObservation,
+) -> Result<
+    (
+        &[crate::host::NetworkInterface],
+        &[crate::host::InterfaceAddress],
+    ),
+    String,
+> {
+    let complete = |completeness, outcome| {
+        completeness == crate::host::Completeness::Complete
+            && outcome == crate::host::CollectionOutcome::Complete
+    };
+    if !complete(host.interfaces.completeness, host.interfaces.outcome)
+        || !complete(host.addresses.completeness, host.addresses.outcome)
+    {
+        return Err(
+            "the host interface or address observation is incomplete, so Docker's bridges cannot be correlated with their links".into(),
+        );
+    }
+    Ok((&host.interfaces.records, &host.addresses.records))
+}
+
+/// The bridges of the networks `targets` are on, when every one resolves
+/// and its link correlates with its network; empty otherwise (the allow
+/// is then refused).
 fn container_bridges(
     docker: &docker::DockerDiscoveryResult,
+    host: &crate::host::HostNetworkObservation,
     targets: &[docker::ContainerAddress],
 ) -> Vec<InterfaceSelector> {
     let Some(networks) = docker.networks.as_ref() else {
         return Vec::new();
     };
+    let Ok(links) = host_links(host).and_then(|(interfaces, addresses)| {
+        correlate_container_bridges(networks, interfaces, addresses)
+    }) else {
+        return Vec::new();
+    };
     let bridges = targets
         .iter()
-        .map(|target| networks.bridge_of(&target.network))
+        .map(|target| {
+            networks
+                .bridge_of(&target.network)
+                .filter(|bridge| links.iter().any(|link| link.name == *bridge))
+        })
         .collect::<Option<BTreeSet<_>>>();
     bridges
         .map(|bridges| bridges.into_iter().map(InterfaceSelector::Exact).collect())
@@ -2391,13 +2820,15 @@ fn container_bridges(
 fn forward_exemption_interfaces(
     docker: &docker::DockerDiscoveryResult,
     host: &crate::host::HostNetworkObservation,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<BridgeLink>, String> {
     if let Some(networks) = docker
         .networks
         .as_ref()
         .filter(|networks| networks.outcome == docker::CollectionOutcome::Complete)
     {
-        return networks.bridges();
+        return host_links(host).and_then(|(interfaces, addresses)| {
+            correlate_container_bridges(networks, interfaces, addresses)
+        });
     }
     let docker_unavailable = docker.outcome == docker::CollectionOutcome::Unavailable
         && docker
@@ -2406,12 +2837,6 @@ fn forward_exemption_interfaces(
             .is_none_or(|networks| networks.outcome == docker::CollectionOutcome::Unavailable);
     let interfaces_complete = host.interfaces.completeness == crate::host::Completeness::Complete
         && host.interfaces.outcome == crate::host::CollectionOutcome::Complete;
-    let looks_like_docker_bridge = |name: &str| {
-        name == "docker0"
-            || name
-                .strip_prefix("br-")
-                .is_some_and(|id| id.len() == 12 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    };
     if docker_unavailable
         && interfaces_complete
         && !host
@@ -2733,6 +3158,7 @@ fn operation_sort_key(operation: &PlanOperation) -> String {
             family,
             interfaces,
             managed_resource,
+            ..
         } => format!("2:Forward:{family:?}:exemption:{interfaces:?}:{managed_resource:?}"),
         PlanOperation::Diagnostic { code, detail } => format!("3:{code}:{detail}"),
     }

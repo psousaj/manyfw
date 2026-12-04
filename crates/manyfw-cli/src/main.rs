@@ -724,6 +724,7 @@ fn run_apply(
             "confirmation_token": confirmation.expose_secret(),
             "deadline_seconds": timeout,
             "warnings": warnings,
+            "forward_default_closures": bundle.plan.forward_default_closures,
             "experimental": true,
             "environment": "disposable-kvm-guest",
             "composition": if has_forward_rules {
@@ -820,7 +821,11 @@ fn revalidate_forward_docker(
         || observed.outcome != manyfw_core::docker::CollectionOutcome::Complete
         || current.outcome != manyfw_core::docker::CollectionOutcome::Complete
         || observed.firewall_mode != current.firewall_mode
-        || !docker_observations_match_for_forward(&observed, current)
+        || !docker_observations_match_for_forward(
+            &observed,
+            current,
+            plan_consumes_docker_networks(&bundle.plan),
+        )
     {
         return Err(
             "Docker identity, publication, or target addresses changed since planning; rediscover and re-plan"
@@ -857,10 +862,23 @@ fn apply_warnings(
         ),
     }
     if has_forward_rules && bundle_has_forward_default(bundle) {
-        warnings.push(
-            "the schema v2 deny default also drops inbound forwarded traffic: every Docker-published port and every routed destination no allow names is closed, while established connections and traffic arriving from the exempted container bridges and lo are kept. Established connections survive until they close; ManyFW never flushes conntrack."
-                .to_owned(),
-        );
+        // Each publication it closes, by name (ADR-0007 4.5).
+        let closures = &bundle.plan.forward_default_closures;
+        let listed = if closures.is_empty() {
+            "it closes no observed Docker publication".to_owned()
+        } else {
+            format!(
+                "it closes these Docker publications: {}",
+                closures
+                    .iter()
+                    .map(manyfw_core::backend::PublicationClosure::rendered)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
+        warnings.push(format!(
+            "the schema v2 deny default also drops inbound forwarded traffic no allow names; {listed}. Every routed destination no allow names is closed too, while established connections and traffic arriving from the exempted container bridges and lo are kept. Established connections survive until they close; ManyFW never flushes conntrack."
+        ));
     }
     if has_forward_rules && bundle_has_docker_forward_rules(bundle, Some(manyfw_core::Action::Deny))
     {
@@ -941,16 +959,38 @@ fn run_apply_dry_run(
     Ok(())
 }
 
+/// Whether the plan's operations depend on Docker's networks: a schema v2
+/// FORWARD exemption (its container bridges) or a v2 allow naming a
+/// container bridge. A v1 publication drop matches the publication only.
+fn plan_consumes_docker_networks(plan: &manyfw_core::backend::DiagnosticPlan) -> bool {
+    use manyfw_core::backend::PlanOperation;
+    plan.operations.iter().any(|operation| match operation {
+        PlanOperation::ForwardIngressExemption { .. } => true,
+        PlanOperation::EnsureRule {
+            destination: manyfw_core::Selector::Docker(_),
+            destination_interfaces,
+            ..
+        } => !destination_interfaces.is_empty(),
+        _ => false,
+    })
+}
+
 fn docker_observations_match_for_forward(
     observed: &manyfw_core::docker::DockerDiscoveryResult,
     current: &manyfw_core::docker::DockerDiscoveryResult,
+    compare_networks: bool,
 ) -> bool {
     let mut observed = observed.clone();
     let mut current = current.clone();
-    // Networks are compared only when the plan observed them (schema v2): a
-    // planner input built without them (v1) is revalidated as before.
-    if observed.networks.is_none() {
+    // Networks are compared only when the plan's operations consume them
+    // (a schema v2 exemption or allow): an unrelated network created between
+    // planning and Apply never refuses a plan that does not depend on it,
+    // whether or not the snapshot happened to record networks.
+    if !compare_networks {
+        observed.networks = None;
         current.networks = None;
+    } else if observed.networks.is_none() || current.networks.is_none() {
+        return false;
     }
     if observed.containers.len() != current.containers.len() {
         return false;

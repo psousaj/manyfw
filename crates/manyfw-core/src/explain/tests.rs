@@ -170,6 +170,7 @@ fn explain_golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::Observati
             name: "eth0".into(),
             administrative_state: InterfaceState::Up,
             operational_state: InterfaceState::Up,
+            kind: None,
         });
         addresses.push(InterfaceAddress {
             interface_index: Some(2),

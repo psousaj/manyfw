@@ -82,10 +82,41 @@ v2_start_peer() {
         --network "$network" --ip "$address" python:3.12-alpine sleep infinity \
         >"$evidence/$name-peer-id.txt"
 }
+v2_listener_pid=/run/manyfw-issue24/issue65-egress.pid
+# Stops the listener this library started, by its recorded PID, only while
+# that PID still runs the listener (never by a pattern, which would also
+# match the stopping shell's own command line).
+v2_stop_egress_listener() {
+    vm_ssh sudo bash -c 'pid_file=$1
+[[ -s "$pid_file" ]] || exit 0
+pid=$(<"$pid_file")
+if [[ "$pid" =~ ^[0-9]+$ ]] && tr "\0" " " <"/proc/$pid/cmdline" 2>/dev/null | grep -q -- "issue65-egress-listener"; then
+    kill "$pid"
+    for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$pid" 2>/dev/null; then echo "egress listener $pid did not stop" >&2; exit 1; fi
+fi
+rm -f "$pid_file"' _ "$v2_listener_pid"
+}
+# Starts the listener in the client namespace, records its PID, and waits
+# until it accepts connections.
 v2_start_egress_listener() {
-    vm_ssh sudo bash -c 'pkill -f "issue65-egress-listener" 2>/dev/null || true; nohup ip netns exec issue51-client python3 -c "$1" issue65-egress-listener >/run/manyfw-issue24/issue65-egress.log 2>&1 </dev/null &' \
-        _ "$v2_listener_program"
-    sleep 1
+    v2_stop_egress_listener || die "a previous egress listener did not stop"
+    vm_ssh sudo bash -c 'nohup ip netns exec issue51-client python3 -c "$1" issue65-egress-listener >/run/manyfw-issue24/issue65-egress.log 2>&1 </dev/null &
+echo "$!" >"$2"' _ "$v2_listener_program" "$v2_listener_pid"
+    local ready=no
+    for _ in $(seq 1 "$(scaled 10)"); do
+        if vm_ssh sudo ip netns exec issue51-client python3 -c \
+            "import socket; socket.create_connection(('$seam3_planned_source',$v2_egress_port),1).close()" \
+            >/dev/null 2>&1; then
+            ready=yes
+            break
+        fi
+        sleep 1
+    done
+    if [[ "$ready" != yes ]]; then
+        vm_ssh sudo cat /run/manyfw-issue24/issue65-egress.log >"$evidence/issue65-egress-listener.log" 2>&1 || true
+        die "the egress listener did not accept connections"
+    fi
 }
 # Container egress: the container opens a connection to the client namespace
 # (through its bridge, FORWARD, and Docker's masquerade).
@@ -245,7 +276,7 @@ v2_forward_default_scenario() {
     v2_assert_container_to_container "$name-after-reboot-c2c" "$address"
     mark "v2_forward_default_reboot_restore_$mode" Passed
 
-    vm_ssh sudo pkill -f issue65-egress-listener >/dev/null 2>&1 || true
+    v2_stop_egress_listener || die "the egress listener did not stop: $name"
     vm_ssh sudo docker rm --force issue65-peer >/dev/null
     seam3_remove_container "$network"
     # Later scenarios must not start under this v2 table (its INPUT and

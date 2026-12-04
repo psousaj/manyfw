@@ -349,6 +349,7 @@ fn another_translation_to_the_published_port_refuses_apply_and_is_drift() {
         Ok(NatCheck {
             verified: true,
             conflicting: vec!["nft ip other-nat pre: dnat".into()],
+            identities: Vec::new(),
         })
     };
     let error =
@@ -379,6 +380,7 @@ fn another_translation_to_the_published_port_refuses_apply_and_is_drift() {
                         Ok(NatCheck {
                             verified,
                             conflicting: vec!["iptables-save nat PREROUTING: DNAT target".into()],
+                            identities: Vec::new(),
                         })
                     },
                     ForwardDrift::Publication,

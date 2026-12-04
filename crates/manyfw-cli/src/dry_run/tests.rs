@@ -560,10 +560,31 @@ priority = 200
             name: "bridge".into(),
             driver: "bridge".into(),
             bridge: docker::NetworkBridge::Interface("docker0".into()),
+            subnets: vec!["172.17.0.0/16".parse().unwrap()],
+            gateways: vec!["172.17.0.1".parse().unwrap()],
         }],
     });
-    input.observation =
-        manyfw_core::snapshot::ObservationSnapshot::compose(observed, input.observation.host());
+    // docker0 is a bridge link holding its network's gateway.
+    let mut host = input.observation.host();
+    host.interfaces
+        .records
+        .push(manyfw_core::host::NetworkInterface {
+            index: 3,
+            name: "docker0".into(),
+            administrative_state: manyfw_core::host::InterfaceState::Up,
+            operational_state: manyfw_core::host::InterfaceState::Up,
+            kind: Some("bridge".into()),
+        });
+    host.addresses
+        .records
+        .push(manyfw_core::host::InterfaceAddress {
+            interface_index: Some(3),
+            interface_name: Some("docker0".into()),
+            address: "172.17.0.1".parse().unwrap(),
+            prefix_length: Some(16),
+            scope: manyfw_core::host::AddressScope::Global,
+        });
+    input.observation = manyfw_core::snapshot::ObservationSnapshot::compose(observed, host);
     input.backend.observation.hooks.push(HookObservation {
         hook: Hook::Forward,
         priority: Some(0),

@@ -1035,6 +1035,31 @@ fn pending_record(plan: TransactionPlan, checkpoint: Checkpoint) -> TransactionR
     record
 }
 
+/// The #65 stage-2 audit changed the schema v2 owned-table layout: records
+/// of the stage-2 build (cd30296, `chains-v2`) and of v0.4.0 are not this
+/// build's recovery semantics.
+#[test]
+fn recovery_semantics_mark_the_stage_two_audit_boundary() {
+    assert_eq!(RECOVERY_SEMANTICS, "publication-v1+fence-v1+chains-v3");
+    let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
+    let plan = forward_target_plan();
+    assert!(record_has_current_recovery_semantics(&pending_record(
+        plan.clone(),
+        checkpoint.clone()
+    )));
+    for older in [
+        "publication-v1+fence-v1+chains-v2",
+        "publication-v1+fence-v1",
+    ] {
+        let mut record = historical_record(plan.clone(), checkpoint.clone());
+        record
+            .plan
+            .preconditions
+            .push(format!("{RECOVERY_SEMANTICS_PRECONDITION_PREFIX}{older}"));
+        assert!(!record_has_current_recovery_semantics(&record), "{older}");
+    }
+}
+
 #[test]
 fn owned_rollback_deletes_only_the_table_that_proved_as_applied() {
     use manyfw_core::transaction::OwnedRollbackState;

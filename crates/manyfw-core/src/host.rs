@@ -192,6 +192,11 @@ pub struct NetworkInterface {
     pub name: String,
     pub administrative_state: InterfaceState,
     pub operational_state: InterfaceState,
+    /// The link kind (`IFLA_INFO_KIND`: `bridge`, `veth`, ...), when the
+    /// source reports one; omitted otherwise, so older snapshots are
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

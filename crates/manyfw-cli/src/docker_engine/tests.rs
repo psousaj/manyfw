@@ -596,12 +596,14 @@ fn network_listing_projects_only_the_bridge_resolution_fields() {
                 id: "f00dbabe".into(),
                 driver: "bridge".into(),
                 bridge_name_option: Some("docker0".into()),
+                ipam: Vec::new(),
             },
             NetworkRecord {
                 name: "app_net".into(),
                 id: "0123456789abcdef".into(),
                 driver: "bridge".into(),
                 bridge_name_option: None,
+                ipam: Vec::new(),
             },
         ]
     );

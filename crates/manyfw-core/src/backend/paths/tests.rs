@@ -114,6 +114,7 @@ fn ruleset(chains: Vec<ForeignChain>) -> ForeignRuleset {
         chains,
         unanalysable: Vec::new(),
         local_sources: None,
+        verified_dnat: Vec::new(),
     }
 }
 

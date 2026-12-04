@@ -2170,30 +2170,126 @@ fn translations_for_another_protocol_port_or_family_do_not_conflict() {
 #[test]
 fn dockers_own_mapping_for_the_publication_does_not_conflict() {
     let mapping = translation_mapping();
-    let (_, native, _) = native_nft_dnat_fixture();
-    assert!(nft_conflicts_without_dump(&native, AddressFamily::Ipv4, &mapping).is_empty());
-    assert!(
-        iptables_translation_conflicts(IPTABLES_EXACT_DNAT, "iptables-save", &mapping).is_empty()
+    // Native mode: the verified rule, by its handle.
+    let (_, mut native, _) = native_nft_dnat_fixture();
+    native["nftables"][1]["rule"]["handle"] = serde_json::json!(7);
+    let evidence = DockerNatEvidence::NftRules(vec![native["nftables"][1]["rule"].clone()]);
+    let identities = docker_dnat_identity(&native, "", &mapping, &evidence).unwrap();
+    assert_eq!(identities.len(), 1);
+    assert_eq!(
+        (
+            identities[0].table.as_str(),
+            identities[0].chain.as_str(),
+            identities[0].handle,
+            identities[0].base_chain.as_str(),
+            identities[0].priority
+        ),
+        (
+            "docker-bridges",
+            "nat-prerouting-and-output",
+            7,
+            "nat-prerouting-and-output",
+            -100
+        )
     );
-    // Docker's own mapping in Docker's iptables-nft mode: an xt target in
-    // nft JSON, correlated with the iptables-save rule that shows its tuple
-    // (positive control).
-    let xt = serde_json::json!({"nftables":[
-        {"rule":{"family":"ip","table":"nat","chain":"DOCKER","expr":[
+    let native_conflicts =
+        |document: &serde_json::Value, identities: &[manyfw_core::backend::VerifiedDnat]| {
+            nft_translation_conflicts(
+                document,
+                AddressFamily::Ipv4,
+                &mapping,
+                "",
+                "iptables-save",
+                &VerifiedOccurrences::locate(document, identities),
+            )
+        };
+    assert!(native_conflicts(&native, &identities).is_empty());
+    // Without the verifier's identity the same rule is a conflict: the
+    // exemption is never granted by its target tuple alone.
+    assert_eq!(native_conflicts(&native, &[]).len(), 1);
+    // Another rule translating to the same target from another original
+    // destination is not the verified occurrence.
+    let mut twin = native.clone();
+    let mut other = native["nftables"][1].clone();
+    other["rule"]["handle"] = serde_json::json!(8);
+    other["rule"]["expr"][0]["match"]["right"] = serde_json::json!("203.0.113.9");
+    twin["nftables"].as_array_mut().unwrap().push(other);
+    assert_eq!(native_conflicts(&twin, &identities).len(), 1);
+
+    // iptables-nft mode: the DOCKER rule by its position, which the listing
+    // and the frontend dump share.
+    let line = "-A DOCKER -d 198.18.51.1/32 ! -i br-test -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.18.0.2:8080";
+    let xt = |handle: u64| {
+        serde_json::json!({"rule":{"family":"ip","table":"nat","chain":"DOCKER","handle":handle,"expr":[
             {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":18080}},
             {"xt":{"type":"target","name":"DNAT"}}
-        ]}}
+        ]}})
+    };
+    let listing = serde_json::json!({"nftables":[
+        {"chain":{"family":"ip","table":"nat","name":"PREROUTING","type":"nat","hook":"prerouting","prio":-100,"policy":"accept"}},
+        {"rule":{"family":"ip","table":"nat","chain":"PREROUTING","handle":3,"expr":[{"jump":{"target":"DOCKER"}}]}},
+        xt(9)
     ]});
+    let evidence = DockerNatEvidence::IptablesSaveRules {
+        program: "iptables-save".into(),
+        rules: vec![line.into()],
+    };
+    let identities =
+        docker_dnat_identity(&listing, IPTABLES_EXACT_DNAT, &mapping, &evidence).unwrap();
+    assert_eq!(
+        (
+            identities[0].table.as_str(),
+            identities[0].chain.as_str(),
+            identities[0].handle,
+            identities[0].base_chain.as_str(),
+            identities[0].priority
+        ),
+        ("nat", "DOCKER", 9, "PREROUTING", -100)
+    );
+    let occurrences = VerifiedOccurrences::locate(&listing, &identities);
     assert!(
-        nft_translation_conflicts(
-            &xt,
-            AddressFamily::Ipv4,
-            &mapping,
+        iptables_translation_conflicts(
             IPTABLES_EXACT_DNAT,
-            "iptables-save"
+            "iptables-save",
+            &mapping,
+            &occurrences.saved
         )
         .is_empty()
     );
+    assert!(
+        nft_translation_conflicts(
+            &listing,
+            AddressFamily::Ipv4,
+            &mapping,
+            IPTABLES_EXACT_DNAT,
+            "iptables-save",
+            &occurrences,
+        )
+        .is_empty()
+    );
+    // Not identified: a conflict. A second DOCKER rule to the same target
+    // from another original destination: a conflict.
+    assert_eq!(
+        iptables_translation_conflicts(
+            IPTABLES_EXACT_DNAT,
+            "iptables-save",
+            &mapping,
+            &std::collections::BTreeSet::new()
+        )
+        .len(),
+        1
+    );
+    let twin_dump = format!(
+        "{IPTABLES_EXACT_DNAT}\n-A DOCKER -d 203.0.113.9/32 -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.18.0.2:8080"
+    );
+    assert_eq!(
+        iptables_translation_conflicts(&twin_dump, "iptables-save", &mapping, &occurrences.saved)
+            .len(),
+        1
+    );
+    // A dump whose DOCKER chain does not line up with the listing cannot be
+    // located: no identity.
+    assert!(docker_dnat_identity(&listing, &twin_dump, &mapping, &evidence).is_none());
 }
 
 #[test]
@@ -2212,6 +2308,7 @@ fn xt_translations_are_counted_unless_the_frontend_dump_shows_them() {
             &mapping,
             saved,
             "iptables-save",
+            &VerifiedOccurrences::default(),
         )
     };
     // Not in the dump (empty, another chain, another target, or another
@@ -2242,7 +2339,13 @@ fn xt_translations_are_counted_unless_the_frontend_dump_shows_them() {
     let foreign = ":DOCKER - [0:0]\n-A DOCKER -p tcp -m tcp --dport 18080 -j DNAT --to-destination 10.9.9.9:8080";
     assert!(conflicts(&xt, foreign).is_empty());
     assert_eq!(
-        iptables_translation_conflicts(foreign, "iptables-save", &mapping).len(),
+        iptables_translation_conflicts(
+            foreign,
+            "iptables-save",
+            &mapping,
+            &std::collections::BTreeSet::new()
+        )
+        .len(),
         1
     );
 }
@@ -2286,7 +2389,13 @@ fn ipv6_extension_headers_never_prove_another_transport() {
     for protocol in ["ipv6-frag", "44", "hopopts", "esp", "all"] {
         let saved = format!("-A PREROUTING -p {protocol} -j DNAT --to-destination [fd00::9]:8080");
         assert_eq!(
-            iptables_translation_conflicts(&saved, "ip6tables-save", &ipv6).len(),
+            iptables_translation_conflicts(
+                &saved,
+                "ip6tables-save",
+                &ipv6,
+                &std::collections::BTreeSet::new()
+            )
+            .len(),
             1,
             "{protocol}"
         );
@@ -2296,7 +2405,14 @@ fn ipv6_extension_headers_never_prove_another_transport() {
 #[test]
 fn xtables_options_consume_their_arguments_and_quotes_are_data() {
     let mapping = translation_mapping();
-    let conflicts = |rule: &str| iptables_translation_conflicts(rule, "iptables-save", &mapping);
+    let conflicts = |rule: &str| {
+        iptables_translation_conflicts(
+            rule,
+            "iptables-save",
+            &mapping,
+            &std::collections::BTreeSet::new(),
+        )
+    };
     // A quoted comment that reads like a protocol or a target is data.
     for rule in [
         r#"-A PREROUTING -p tcp -m tcp --dport 18080 -m comment --comment "-p udp" -j DNAT --to-destination 10.9.9.9:8080"#,
@@ -2362,6 +2478,7 @@ fn nat_targets_need_brackets_for_an_ipv6_port() {
             "-A DOCKER -p tcp --dport 18080 -j DNAT --to-destination fd00:51:1::2:1",
             "ip6tables-save",
             &ipv6,
+            &std::collections::BTreeSet::new(),
         )
         .len(),
         1
@@ -2371,6 +2488,7 @@ fn nat_targets_need_brackets_for_an_ipv6_port() {
             "-A DOCKER -p tcp --dport 18080 -j DNAT --to-destination [fd00:51:1::2]:1",
             "ip6tables-save",
             &ipv6,
+            &std::collections::BTreeSet::from([("DOCKER".to_owned(), 0)]),
         )
         .is_empty()
     );
@@ -2387,7 +2505,33 @@ fn own_target_exemption_accepts_the_fields_the_verifier_accepts() {
         18080,
         serde_json::json!({"dnat":{"addr":"172.18.0.2","port":8080,"family":"ip","flags":["persistent"]}}),
     );
-    assert!(nft_conflicts_without_dump(&document, AddressFamily::Ipv4, &mapping).is_empty());
+    let mut document = document;
+    document["nftables"][1]["rule"]["handle"] = serde_json::json!(5);
+    let identity = manyfw_core::backend::VerifiedDnat {
+        table_family: "ip".into(),
+        table: "other-nat".into(),
+        chain: "pre".into(),
+        handle: 5,
+        base_chain: "pre".into(),
+        priority: -150,
+        family: AddressFamily::Ipv4,
+        protocol: manyfw_core::Protocol::Tcp,
+        host_address: mapping.host_address,
+        host_port: 18080,
+        targets: mapping.targets.clone(),
+        container_port: 8080,
+    };
+    assert!(
+        nft_translation_conflicts(
+            &document,
+            AddressFamily::Ipv4,
+            &mapping,
+            "",
+            "iptables-save",
+            &VerifiedOccurrences::locate(&document, &[identity]),
+        )
+        .is_empty()
+    );
 }
 
 fn nft_conflicts_without_dump(
@@ -2395,7 +2539,14 @@ fn nft_conflicts_without_dump(
     family: AddressFamily,
     mapping: &DockerNatMapping,
 ) -> Vec<String> {
-    nft_translation_conflicts(document, family, mapping, "", "iptables-save")
+    nft_translation_conflicts(
+        document,
+        family,
+        mapping,
+        "",
+        "iptables-save",
+        &VerifiedOccurrences::default(),
+    )
 }
 
 #[test]
@@ -2445,6 +2596,7 @@ fn unreadable_translations_conflict() {
             "*nat\n-A PREROUTING -p tcp --dport 18080 -j DNAT --to-destination \"10.9.9.9:8080\n",
             "iptables-save",
             &mapping,
+            &std::collections::BTreeSet::new(),
         )
         .len(),
         1
@@ -2454,6 +2606,7 @@ fn unreadable_translations_conflict() {
             "# Table `nat' is incompatible, use 'nft' tool.\n",
             "iptables-save",
             &mapping,
+            &std::collections::BTreeSet::new(),
         )
         .len(),
         1
@@ -2468,6 +2621,7 @@ fn iptables_translations_are_matched_by_protocol_and_port() {
             &format!("*nat\n:PREROUTING ACCEPT [0:0]\n{rule}\nCOMMIT\n"),
             "iptables-save",
             &mapping,
+            &std::collections::BTreeSet::new(),
         )
     };
     for conflicting in [
@@ -2486,16 +2640,28 @@ fn iptables_translations_are_matched_by_protocol_and_port() {
         "-A PREROUTING -p tcp -m tcp --dport 18081 -j DNAT --to-destination 10.9.9.9:8080",
         "-A PREROUTING -p tcp -m multiport --dports 80,443 -j REDIRECT --to-ports 22",
         "-A PREROUTING -p tcp --dport 18080 -j MASQUERADE",
-        "-A DOCKER -d 198.18.51.1/32 ! -i br-test -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.18.0.2:8080",
     ] {
         assert!(conflicts(disjoint).is_empty(), "{disjoint}");
     }
+    // Docker's own mapping is exempt only as the verified occurrence.
+    let docker = "-A DOCKER -d 198.18.51.1/32 ! -i br-test -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.18.0.2:8080";
+    assert_eq!(conflicts(docker).len(), 1);
+    assert!(
+        iptables_translation_conflicts(
+            &format!("*nat\n:DOCKER - [0:0]\n{docker}\nCOMMIT\n"),
+            "iptables-save",
+            &mapping,
+            &std::collections::BTreeSet::from([("DOCKER".to_owned(), 0)]),
+        )
+        .is_empty()
+    );
     // Only the nat table of a full dump is read.
     assert!(
         iptables_translation_conflicts(
             "*filter\n-A FORWARD -p tcp --dport 18080 -j DNAT\nCOMMIT\n",
             "iptables-legacy-save",
-            &mapping
+            &mapping,
+            &std::collections::BTreeSet::new()
         )
         .is_empty()
     );
@@ -2512,7 +2678,9 @@ fn live_translation_check_reads_nft_iptables_and_active_legacy_nat() {
     };
     // LegacyRunner lists no iptables-save nat table, so this read fails:
     // an unreadable source is an error, never "no conflict".
-    assert!(conflicting_port_translations_with(AddressFamily::Ipv4, &mapping, &runner).is_err());
+    assert!(
+        conflicting_port_translations_with(AddressFamily::Ipv4, &mapping, &[], &runner).is_err()
+    );
 
     let runner = FixtureRunner(BTreeMap::from([
         ("nft", Ok(br#"{"nftables":[]}"#.to_vec())),
@@ -2522,7 +2690,7 @@ fn live_translation_check_reads_nft_iptables_and_active_legacy_nat() {
         ),
     ]));
     let conflicts =
-        conflicting_port_translations_with(AddressFamily::Ipv4, &mapping, &runner).unwrap();
+        conflicting_port_translations_with(AddressFamily::Ipv4, &mapping, &[], &runner).unwrap();
     assert_eq!(conflicts, ["iptables-save nat PREROUTING: DNAT target"]);
 }
 

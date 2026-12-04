@@ -133,6 +133,17 @@ fn project_network(network: &Network) -> Result<NetworkRecord, TransportError> {
             .as_ref()
             .and_then(|options| options.get("com.docker.network.bridge.name"))
             .cloned(),
+        ipam: network
+            .ipam
+            .as_ref()
+            .and_then(|ipam| ipam.config.as_ref())
+            .map(|config| {
+                config
+                    .iter()
+                    .map(|entry| (entry.subnet.clone(), entry.gateway.clone()))
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 

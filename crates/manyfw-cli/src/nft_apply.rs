@@ -179,7 +179,14 @@ fn rollback_document(
 /// (connection state in both chains, FORWARD allows, the FORWARD default and
 /// its container-bridge exemption), which earlier builds cannot verify or
 /// restore. Upgrades stay quiescent.
-pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v2";
+///
+/// `chains-v3` (#65 stage-2 audit): a schema v2 allow to a published service
+/// also matches its translated container address and port, the forward
+/// exemption binds its bridge links (ifindex), and the v2 checkpoint grammar
+/// enforces the emitted order whole. A `chains-v2` record (build cd30296)
+/// describes a table this build would verify and restore differently, so it
+/// is not this build's to recover automatically.
+pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v3";
 /// Transaction-plan precondition recording [`RECOVERY_SEMANTICS`].
 pub(crate) const RECOVERY_SEMANTICS_PRECONDITION_PREFIX: &str = "manyfw-recovery-semantics:";
 /// The one ownership domain this backend manages (`inet manyfw`). Keep the
@@ -655,12 +662,26 @@ impl NftBackend {
         refuse_forward_bypass_chains(plan, &ruleset)?;
         let legacy = manyfw_linux::observe_legacy_firewall();
         refuse_legacy_forward_diversion(plan, &legacy)?;
+        if layout_v2::is_v2_plan(plan) {
+            refuse_stale_input_derivation(&planned_operations, &manyfw_linux::local_delivery())?;
+        }
+        // The DNAT rules the verifier proves in this same listing are the
+        // only expected rewrites of the v2 allows to published services.
+        let mut verified_dnat = Vec::new();
+        for mapping in allow_nat_mappings(&planned_operations) {
+            if let Ok(Some(identities)) =
+                manyfw_linux::verify_docker_nat_mapping_in(&mapping, &ruleset)
+            {
+                verified_dnat.extend(identities);
+            }
+        }
         validate_foreign_rules_with(
             &ruleset,
             &planned_operations,
             &legacy,
             &manyfw_linux::observe_iptables_nft_dumps(),
             Some(manyfw_linux::local_addresses()),
+            &verified_dnat,
         )
     }
 
@@ -905,7 +926,98 @@ fn validate_foreign_rules(
         legacy,
         &manyfw_linux::IptablesNftDumps::default(),
         None,
+        &[],
     )
+}
+
+/// The Docker DNAT mapping each schema v2 allow to a published service
+/// matches, to verify and locate in the listing the analysis reads.
+fn allow_nat_mappings(operations: &[PlanOperation]) -> Vec<manyfw_linux::DockerNatMapping> {
+    operations
+        .iter()
+        .filter_map(|operation| match operation {
+            PlanOperation::EnsureRule {
+                path: manyfw_core::backend::PacketPath::Forward,
+                destination: Selector::Docker(_),
+                action: Action::Allow,
+                publication: Some(manyfw_core::docker::PublicationMechanism::Nat),
+                protocol,
+                host_port: Some(host_port),
+                container_port: Some(container_port),
+                host_address,
+                source_subnets,
+                container_targets,
+                ..
+            } => Some(manyfw_linux::DockerNatMapping {
+                host_address: (**host_address).filter(|address| !address.is_unspecified()),
+                host_port: *host_port,
+                protocol: match protocol {
+                    Protocol::Udp => manyfw_core::docker::TransportProtocol::Udp,
+                    _ => manyfw_core::docker::TransportProtocol::Tcp,
+                },
+                container_port: *container_port,
+                source_subnets: (**source_subnets).clone(),
+                targets: container_targets
+                    .iter()
+                    .map(|target| target.address)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Schema v2 `cidr:`/`zone:` destinations are planned on INPUT too unless
+/// they provably cannot be delivered locally (#65 stage-2 audit). Apply
+/// repeats that derivation on live routes: a FORWARD operation whose
+/// destination the live routes may deliver here, without the INPUT
+/// operation for the same rule, family, and destination, is a stale plan.
+fn refuse_stale_input_derivation(
+    operations: &[PlanOperation],
+    live_delivery: &manyfw_core::backend::LocalSources,
+) -> TxResult<()> {
+    use manyfw_core::backend::PacketPath;
+    for operation in operations {
+        let PlanOperation::EnsureRule {
+            rule_id,
+            path: PacketPath::Forward,
+            family,
+            destination_subnets,
+            ..
+        } = operation
+        else {
+            continue;
+        };
+        if destination_subnets.is_empty()
+            || !manyfw_core::backend::destination_needs_input(
+                destination_subnets,
+                *family,
+                live_delivery,
+            )
+        {
+            continue;
+        }
+        let planned_on_input = operations.iter().any(|other| {
+            matches!(
+                other,
+                PlanOperation::EnsureRule {
+                    rule_id: other_id,
+                    path: PacketPath::Input,
+                    family: other_family,
+                    destination_subnets: other_subnets,
+                    ..
+                } if other_id == rule_id && other_family == family && other_subnets == destination_subnets
+            )
+        });
+        if !planned_on_input {
+            return Err(backend_error(&format!(
+                "rule {rule_id}: the live routes may deliver its {family:?} destination to this host, but the plan has no INPUT operation for it (the plan is stale); rediscover, re-plan, bind, and Apply"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Path analysis of every planned allow against the live foreign state: the
@@ -917,6 +1029,7 @@ fn validate_foreign_rules_with(
     legacy: &manyfw_linux::LegacyFirewallObservation,
     dumps: &manyfw_linux::IptablesNftDumps,
     local_sources: Option<manyfw_core::backend::LocalSources>,
+    verified_dnat: &[manyfw_core::backend::VerifiedDnat],
 ) -> TxResult<()> {
     if !legacy.limitations.is_empty() {
         return Err(backend_error(&format!(
@@ -932,6 +1045,7 @@ fn validate_foreign_rules_with(
     flat_rules.extend(legacy.rules.iter().cloned());
     let mut structured = manyfw_linux::nft_foreign_ruleset(ruleset, dumps);
     structured.local_sources = local_sources;
+    structured.verified_dnat = verified_dnat.to_vec();
     if legacy.chains.is_empty() {
         // An observation that carries legacy rules only in flat form.
         structured
@@ -1252,70 +1366,219 @@ fn discover_live_docker() -> manyfw_core::docker::DockerDiscoveryResult {
     .collect()
 }
 
+/// This namespace's links and addresses, as `manyfw_linux::link_dumps`
+/// reads them (an error when they cannot be read completely).
+pub(crate) type LiveLinks = Result<
+    (
+        Vec<manyfw_core::host::NetworkInterface>,
+        Vec<manyfw_core::host::InterfaceAddress>,
+    ),
+    String,
+>;
+
 fn validate_live_forward_targets(plan: &TransactionPlan) -> TxResult<()> {
     let docker = discover_live_docker();
-    validate_forward_exemptions(plan, &docker)?;
+    let links = manyfw_linux::link_dumps();
+    validate_forward_exemptions(plan, &docker, &links)?;
+    if let Some(detail) = check_allow_bridges(plan, &docker, &links)? {
+        return Err(backend_error(&detail));
+    }
     validate_forward_docker_targets_with(plan, &docker, verify_forward_nat)
 }
 
 /// A schema v2 forward default exempts the container bridges planned from
-/// Docker's networks. Apply refuses when the live bridges differ: a new
-/// network's containers would lose their egress (or, the other way, a
-/// removed bridge's name could be reused by another interface). A plan that
-/// exempted only `lo` (no Docker) still requires Docker to be absent.
+/// Docker's networks, each correlated with its link (see
+/// `correlate_container_bridges`). Apply refuses when the live bridges or
+/// their links differ: a new network's containers would lose their egress,
+/// and a removed bridge's name could be reused by another interface. A plan
+/// that exempted only `lo` (no Docker) still requires Docker to be absent
+/// and no live link to look like a Docker bridge.
 fn validate_forward_exemptions(
     plan: &TransactionPlan,
     docker: &manyfw_core::docker::DockerDiscoveryResult,
+    links: &LiveLinks,
 ) -> TxResult<()> {
+    match check_forward_exemptions(plan, docker, links)? {
+        Some(detail) => Err(backend_error(&detail)),
+        None => Ok(()),
+    }
+}
+
+/// `Some` is definite drift of the exempted bridges; an error means they
+/// cannot be revalidated. Apply refuses both; forward-check tells them apart.
+pub(crate) fn check_forward_exemptions(
+    plan: &TransactionPlan,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    links: &LiveLinks,
+) -> TxResult<Option<String>> {
+    use manyfw_core::backend::BridgeLink;
     let planned = plan
         .operations
         .iter()
         .filter_map(|operation| match operation.planned_operation.as_ref() {
-            Some(PlanOperation::ForwardIngressExemption { interfaces, .. }) => Some(
+            Some(PlanOperation::ForwardIngressExemption {
+                interfaces,
+                bridge_links,
+                ..
+            }) => Some((
                 interfaces
                     .iter()
                     .filter(|name| name.as_str() != "lo")
                     .cloned()
                     .collect::<BTreeSet<_>>(),
-            ),
+                bridge_links.iter().cloned().collect::<BTreeSet<_>>(),
+            )),
             _ => None,
         })
         .collect::<Vec<_>>();
-    let Some(first) = planned.first() else {
-        return Ok(());
+    let Some((first_names, first_links)) = planned.first() else {
+        return Ok(None);
     };
-    if planned.iter().any(|bridges| bridges != first) {
+    if planned
+        .iter()
+        .any(|(names, links)| names != first_names || links != first_links)
+    {
         return Err(backend_error(
             "the planned FORWARD exemptions differ between families",
         ));
     }
-    let live = match docker.networks.as_ref() {
-        Some(networks) if networks.outcome == manyfw_core::docker::CollectionOutcome::Complete => {
-            networks
-                .bridges()
-                .map_err(|reason| backend_error(&format!("live Docker networks: {reason}")))?
-                .into_iter()
-                .collect::<BTreeSet<_>>()
-        }
-        _ if first.is_empty()
-            && docker.outcome == manyfw_core::docker::CollectionOutcome::Unavailable =>
-        {
-            BTreeSet::new()
-        }
-        _ => {
-            return Err(backend_error(
-                "live Docker networks cannot be observed, so the FORWARD default's container-bridge exemption cannot be revalidated",
-            ));
+    let render = |links: &BTreeSet<BridgeLink>| {
+        if links.is_empty() {
+            "none".to_owned()
+        } else {
+            links
+                .iter()
+                .map(|link| format!("{} (ifindex {})", link.name, link.ifindex))
+                .collect::<Vec<_>>()
+                .join(", ")
         }
     };
-    if &live != first {
-        return Err(backend_error(&format!(
-            "Docker's container bridges changed since planning (planned {}, live {}); a FORWARD default would cut the containers of a bridge it does not exempt. Rediscover, re-plan, bind, and Apply",
-            first.iter().cloned().collect::<Vec<_>>().join(", "),
-            live.iter().cloned().collect::<Vec<_>>().join(", ")
-        )));
+    let (interfaces, addresses) = links.as_ref().map_err(|reason| {
+        backend_error(&format!(
+            "this namespace's links cannot be read, so the FORWARD default's container-bridge exemption cannot be revalidated: {reason}"
+        ))
+    })?;
+    match docker.networks.as_ref() {
+        Some(networks) if networks.outcome == manyfw_core::docker::CollectionOutcome::Complete => {
+            let live = match manyfw_core::backend::correlate_container_bridges(
+                networks, interfaces, addresses,
+            ) {
+                Ok(live) => live.into_iter().collect::<BTreeSet<_>>(),
+                Err(reason) => {
+                    return Ok(Some(format!(
+                        "Docker's container bridges no longer correlate with their links ({reason}); the FORWARD default's exemption would name the wrong interface. Rediscover, re-plan, bind, and Apply"
+                    )));
+                }
+            };
+            if &live != first_links {
+                return Ok(Some(format!(
+                    "Docker's container bridges or their links changed since planning (planned {}, live {}); a FORWARD default would cut the containers of a bridge it does not exempt, or exempt a replaced link. Rediscover, re-plan, bind, and Apply",
+                    render(first_links),
+                    render(&live)
+                )));
+            }
+            Ok(None)
+        }
+        _ if first_links.is_empty()
+            && docker.outcome == manyfw_core::docker::CollectionOutcome::Unavailable =>
+        {
+            // The planner's check for a host without Docker, on live links.
+            match interfaces
+                .iter()
+                .find(|interface| manyfw_core::backend::looks_like_docker_bridge(&interface.name))
+            {
+                Some(interface) => Ok(Some(format!(
+                    "the FORWARD default exempts only lo (Docker was unavailable at planning), but link {} looks like a Docker bridge; its containers would lose their egress. Rediscover, re-plan, bind, and Apply",
+                    interface.name
+                ))),
+                None => Ok(None),
+            }
+        }
+        _ => Err(backend_error(
+            "live Docker networks cannot be observed, so the FORWARD default's container-bridge exemption cannot be revalidated",
+        )),
     }
-    Ok(())
+}
+
+/// Every schema v2 allow to a published service names its container's
+/// bridge: `Some` when the live bridge of a planned target's network (its
+/// link correlated with the network) is not the planned one.
+pub(crate) fn check_allow_bridges(
+    plan: &TransactionPlan,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    links: &LiveLinks,
+) -> TxResult<Option<String>> {
+    let allows = plan
+        .operations
+        .iter()
+        .filter_map(|operation| match operation.planned_operation.as_ref() {
+            Some(PlanOperation::EnsureRule {
+                rule_id,
+                path: manyfw_core::backend::PacketPath::Forward,
+                destination: Selector::Docker(_),
+                action: Action::Allow,
+                container_targets,
+                destination_interfaces,
+                ..
+            }) => Some((rule_id, container_targets, destination_interfaces)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if allows.is_empty() {
+        return Ok(None);
+    }
+    let networks = docker
+        .networks
+        .as_ref()
+        .filter(|networks| networks.outcome == manyfw_core::docker::CollectionOutcome::Complete)
+        .ok_or_else(|| {
+            backend_error(
+                "live Docker networks cannot be observed, so the bridges the FORWARD allows name cannot be revalidated",
+            )
+        })?;
+    let (interfaces, addresses) = links.as_ref().map_err(|reason| {
+        backend_error(&format!(
+            "this namespace's links cannot be read, so the bridges the FORWARD allows name cannot be revalidated: {reason}"
+        ))
+    })?;
+    let correlated = match manyfw_core::backend::correlate_container_bridges(
+        networks, interfaces, addresses,
+    ) {
+        Ok(links) => links,
+        Err(reason) => {
+            return Ok(Some(format!(
+                "Docker's container bridges no longer correlate with their links ({reason}); Rediscover, re-plan, bind, and Apply"
+            )));
+        }
+    };
+    for (rule_id, targets, planned) in allows {
+        let live = targets
+            .iter()
+            .map(|target| {
+                networks
+                    .bridge_of(&target.network)
+                    .filter(|bridge| correlated.iter().any(|link| link.name == *bridge))
+            })
+            .collect::<Option<BTreeSet<_>>>();
+        let planned = planned
+            .iter()
+            .map(|interface| match interface {
+                manyfw_core::InterfaceSelector::Exact(name) => name.clone(),
+                manyfw_core::InterfaceSelector::Glob(name) => name.clone(),
+            })
+            .collect::<BTreeSet<_>>();
+        if live.as_ref() != Some(&planned) {
+            return Ok(Some(format!(
+                "the bridge of the containers allow rule {rule_id} admits changed since planning (planned {}, live {}); Rediscover, re-plan, bind, and Apply",
+                planned.iter().cloned().collect::<Vec<_>>().join(", "),
+                live.map_or_else(
+                    || "unresolved".to_owned(),
+                    |live| live.into_iter().collect::<Vec<_>>().join(", ")
+                )
+            )));
+        }
+    }
+    Ok(None)
 }
 
 fn run_after_forward_revalidation<T>(
@@ -1367,6 +1630,10 @@ pub(crate) struct NatCheck {
     /// Other destination translations that may apply to the same protocol
     /// and host port; the drop would block their connections too.
     pub(crate) conflicting: Vec<String>,
+    /// Where the verified DNAT rules are in the listing the verifier read:
+    /// the only occurrences exempt from `conflicting` (a translation to the
+    /// same target elsewhere is listed there).
+    pub(crate) identities: Vec<manyfw_core::backend::VerifiedDnat>,
 }
 
 impl NatCheck {
@@ -1375,16 +1642,19 @@ impl NatCheck {
         Self {
             verified,
             conflicting: Vec::new(),
+            identities: Vec::new(),
         }
     }
 }
 
 fn verify_forward_nat(mapping: &manyfw_linux::DockerNatMapping) -> TxResult<NatCheck> {
-    let verified = manyfw_linux::verify_docker_nat_mapping(mapping)
-        .map(|evidence| evidence.is_some())
-        .map_err(|error| {
+    let listing = NftBackend.ruleset()?;
+    let identities =
+        manyfw_linux::verify_docker_nat_mapping_in(mapping, &listing).map_err(|error| {
             backend_error(&format!("live Docker DNAT verification failed: {error:?}"))
         })?;
+    let verified = identities.is_some();
+    let identities = identities.unwrap_or_default();
     let family = if mapping
         .targets
         .first()
@@ -1394,8 +1664,8 @@ fn verify_forward_nat(mapping: &manyfw_linux::DockerNatMapping) -> TxResult<NatC
     } else {
         AddressFamily::Ipv6
     };
-    let conflicting =
-        manyfw_linux::conflicting_port_translations(family, mapping).map_err(|error| {
+    let conflicting = manyfw_linux::conflicting_port_translations(family, mapping, &identities)
+        .map_err(|error| {
             backend_error(&format!(
                 "cannot read the destination translations for the published port: {error:?}"
             ))
@@ -1403,6 +1673,7 @@ fn verify_forward_nat(mapping: &manyfw_linux::DockerNatMapping) -> TxResult<NatC
     Ok(NatCheck {
         verified,
         conflicting,
+        identities,
     })
 }
 
@@ -1510,7 +1781,7 @@ fn check_forward_docker_targets_with(
     for operation in forward_rules.iter().copied() {
         let PlanOperation::EnsureRule {
             destination: Selector::Docker(selector),
-            action: Action::Deny | Action::Allow,
+            action: action @ (Action::Deny | Action::Allow),
             family,
             path: manyfw_core::backend::PacketPath::Forward,
             host_port: Some(host_port),
@@ -1602,6 +1873,14 @@ fn check_forward_docker_targets_with(
                 source_subnets: (**source_subnets).clone(),
                 targets: targets.into_iter().collect(),
             }
+        };
+        // An allow matches the translated container address and port:
+        // a recreated or readdressed container is drift for it, whatever
+        // the caller checks for drops.
+        let drift = if *action == Action::Allow {
+            ForwardDrift::Targets
+        } else {
+            drift
         };
         let mappings = match drift {
             ForwardDrift::Targets => {
@@ -2529,8 +2808,28 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
         {
             return Err(TransactionError::PostApplyFingerprintUnavailable);
         }
-        // A v2 allow also names the container's bridge.
-        if !destination_interfaces.is_empty() {
+        // A v2 allow admits only the connections translated to its own
+        // container: the translated destination (rank Destination), and the
+        // container's bridge as output interface, which it must name.
+        if *action == Action::Allow {
+            if destination_interfaces.is_empty() {
+                return Err(TransactionError::PostApplyFingerprintUnavailable);
+            }
+            let mut targets = container_targets
+                .iter()
+                .map(|target| target.address)
+                .collect::<Vec<_>>();
+            targets.sort();
+            targets.dedup();
+            expressions.push(condition(
+                json!({"payload":{"protocol":address_protocol,"field":"daddr"}}),
+                collection(
+                    targets
+                        .iter()
+                        .map(|address| json!(address.to_string()))
+                        .collect(),
+                ),
+            ));
             expressions.push(condition(
                 json!({"meta":{"key":"oifname"}}),
                 interface_names(destination_interfaces)?,
@@ -2558,6 +2857,18 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
         ));
     }
     match protocol {
+        // A v2 allow: the translated destination port (the container's).
+        Protocol::Tcp | Protocol::Udp
+            if *path == manyfw_core::backend::PacketPath::Forward
+                && !network_destination
+                && *action == Action::Allow =>
+        {
+            let port = container_port.ok_or(TransactionError::PostApplyFingerprintUnavailable)?;
+            expressions.push(condition(
+                json!({"payload":{"protocol":if *protocol == Protocol::Tcp {"tcp"} else {"udp"},"field":"dport"}}),
+                json!(port),
+            ));
+        }
         Protocol::Tcp | Protocol::Udp
             if *path == manyfw_core::backend::PacketPath::Forward && !network_destination =>
         {
@@ -3374,7 +3685,122 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
             return Err(invalid());
         }
     }
+    validate_v2_checkpoint_order(objects)?;
     Ok(value)
+}
+
+/// The schema v2 layout as emitted (#65 stage-2 audit), checked whole on a
+/// checkpoint that carries any v2 rule (an invalid drop or an exemption);
+/// the v1 grammar above stays as it was for every other checkpoint. Each
+/// chain is read in listing order:
+///
+/// - input: established/related, invalid, loopback, at most one ICMPv6
+///   neighbour-discovery accept, the rules, then at most one default per
+///   family;
+/// - forward (when present): established/related, invalid, the rules, the
+///   exemptions, then the defaults, with exactly one exemption and one
+///   default for each family with a FORWARD default, and nothing else.
+fn validate_v2_checkpoint_order(objects: &[serde_json::Value]) -> TxResult<()> {
+    let invalid = || TransactionError::CorruptCheckpoint;
+    let rules = objects
+        .iter()
+        .filter_map(|object| object.get("rule"))
+        .collect::<Vec<_>>();
+    let comment =
+        |rule: &serde_json::Value| rule["comment"].as_str().unwrap_or_default().to_owned();
+    let v2 = rules.iter().any(|rule| {
+        let comment = comment(rule);
+        comment == layout_v2::INPUT_INVALID
+            || comment == layout_v2::FORWARD_INVALID
+            || comment.starts_with(layout_v2::EXEMPTION_PREFIX)
+    });
+    if !v2 {
+        return Ok(());
+    }
+    let family = |rule: &serde_json::Value| -> TxResult<CheckpointMatch> {
+        let first = rule["expr"].get(0).ok_or_else(invalid)?;
+        match validate_checkpoint_match(first)? {
+            family @ (CheckpointMatch::Family4 | CheckpointMatch::Family6) => Ok(family),
+            _ => Err(invalid()),
+        }
+    };
+    let chain = |name: &str| {
+        rules
+            .iter()
+            .filter(|rule| rule["chain"] == name)
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    // input
+    let input = chain("input");
+    let mut position = 0;
+    for expected in [
+        layout_v2::INPUT_ESTABLISHED,
+        layout_v2::INPUT_INVALID,
+        layout_v2::INPUT_LOOPBACK,
+    ] {
+        if input.get(position).map(|rule| comment(rule)).as_deref() != Some(expected) {
+            return Err(invalid());
+        }
+        position += 1;
+    }
+    if input.get(position).map(|rule| comment(rule)).as_deref() == Some(layout_v2::INPUT_ICMPV6) {
+        position += 1;
+    }
+    while input
+        .get(position)
+        .is_some_and(|rule| comment(rule).starts_with("manyfw-rule-v1-"))
+    {
+        position += 1;
+    }
+    let mut input_defaults = BTreeSet::new();
+    for rule in &input[position..] {
+        if !comment(rule).starts_with("manyfw-default-v1-")
+            || !input_defaults.insert(format!("{:?}", family(rule)?))
+        {
+            return Err(invalid());
+        }
+    }
+    // forward
+    let forward = chain("forward");
+    if forward.is_empty() {
+        return Ok(());
+    }
+    let mut position = 0;
+    for expected in [layout_v2::FORWARD_ESTABLISHED, layout_v2::FORWARD_INVALID] {
+        if forward.get(position).map(|rule| comment(rule)).as_deref() != Some(expected) {
+            return Err(invalid());
+        }
+        position += 1;
+    }
+    while forward
+        .get(position)
+        .is_some_and(|rule| comment(rule).starts_with("manyfw-rule-v1-"))
+    {
+        position += 1;
+    }
+    let mut exemptions = BTreeSet::new();
+    while let Some(rule) = forward
+        .get(position)
+        .filter(|rule| comment(rule).starts_with(layout_v2::EXEMPTION_PREFIX))
+    {
+        if !exemptions.insert(format!("{:?}", family(rule)?)) {
+            return Err(invalid());
+        }
+        position += 1;
+    }
+    let mut defaults = BTreeSet::new();
+    for rule in &forward[position..] {
+        if !comment(rule).starts_with("manyfw-default-v1-")
+            || !defaults.insert(format!("{:?}", family(rule)?))
+        {
+            return Err(invalid());
+        }
+    }
+    if exemptions != defaults {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

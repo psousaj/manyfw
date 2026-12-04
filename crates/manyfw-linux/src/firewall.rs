@@ -72,11 +72,48 @@ fn verify_docker_nat_mapping_with(
     mapping: &DockerNatMapping,
     runner: &impl ReadOnlyRunner,
 ) -> Result<Option<DockerNatEvidence>, FirewallObservationError> {
-    let Some(target) = mapping.targets.first() else {
+    if !mapping_is_well_formed(mapping) {
         return Ok(None);
+    }
+    let nft = runner.run("nft", &["-j", "list", "ruleset"])?;
+    let nft_document: serde_json::Value =
+        serde_json::from_slice(&nft).map_err(|_| FirewallObservationError::Failed {
+            program: "nft",
+            code: None,
+        })?;
+    Ok(verify_docker_nat_document(mapping, &nft_document, runner)?.map(|(evidence, _)| evidence))
+}
+
+/// Verifies a published Docker mapping against `document` (an `nft -j list
+/// ruleset` listing the caller already holds) and names each verified DNAT
+/// rule in that same listing: its table, chain, handle, and the prerouting
+/// base chain (with its priority) that runs it. `None` when the mapping is
+/// not verified or a verified rule cannot be located in the listing.
+pub fn verify_docker_nat_mapping_in(
+    mapping: &DockerNatMapping,
+    document: &serde_json::Value,
+) -> Result<Option<Vec<manyfw_core::backend::VerifiedDnat>>, FirewallObservationError> {
+    verify_docker_nat_identities_with(mapping, document, &ProcessRunner)
+}
+
+fn verify_docker_nat_identities_with(
+    mapping: &DockerNatMapping,
+    document: &serde_json::Value,
+    runner: &impl ReadOnlyRunner,
+) -> Result<Option<Vec<manyfw_core::backend::VerifiedDnat>>, FirewallObservationError> {
+    if !mapping_is_well_formed(mapping) {
+        return Ok(None);
+    }
+    Ok(verify_docker_nat_document(mapping, document, runner)?
+        .and_then(|(evidence, saved)| docker_dnat_identity(document, &saved, mapping, &evidence)))
+}
+
+fn mapping_is_well_formed(mapping: &DockerNatMapping) -> bool {
+    let Some(target) = mapping.targets.first() else {
+        return false;
     };
     let is_ipv4 = target.is_ipv4();
-    if mapping.host_port == 0
+    !(mapping.host_port == 0
         || mapping.container_port == 0
         || mapping
             .targets
@@ -88,17 +125,20 @@ fn verify_docker_nat_mapping_with(
             .any(|source| source.addr().is_ipv4() != is_ipv4)
         || mapping
             .host_address
-            .is_some_and(|address| address.is_ipv4() != is_ipv4)
-    {
-        return Ok(None);
-    }
+            .is_some_and(|address| address.is_ipv4() != is_ipv4))
+}
 
-    let nft = runner.run("nft", &["-j", "list", "ruleset"])?;
-    let nft_document: serde_json::Value =
-        serde_json::from_slice(&nft).map_err(|_| FirewallObservationError::Failed {
-            program: "nft",
-            code: None,
-        })?;
+/// The verifier over a given listing: the evidence and the `iptables-save
+/// -t nat` dump it read.
+fn verify_docker_nat_document(
+    mapping: &DockerNatMapping,
+    nft_document: &serde_json::Value,
+    runner: &impl ReadOnlyRunner,
+) -> Result<Option<(DockerNatEvidence, String)>, FirewallObservationError> {
+    let Some(target) = mapping.targets.first() else {
+        return Ok(None);
+    };
+    let is_ipv4 = target.is_ipv4();
     let Some(nft_entries) = nft_document
         .get("nftables")
         .and_then(serde_json::Value::as_array)
@@ -149,10 +189,10 @@ fn verify_docker_nat_mapping_with(
             .map(|target| {
                 let mut target_mapping = mapping.clone();
                 target_mapping.targets = vec![*target];
-                nft_json_docker_dnat(&nft_document, &target_mapping, &ingress_interfaces)
+                nft_json_docker_dnat(nft_document, &target_mapping, &ingress_interfaces)
             })
             .collect::<Option<Vec<_>>>();
-        return Ok(nft_rules.map(DockerNatEvidence::NftRules));
+        return Ok(nft_rules.map(|rules| (DockerNatEvidence::NftRules(rules), saved.to_owned())));
     }
 
     if nft_has_competing_prerouting_nat(nft_entries, nft_family) {
@@ -172,12 +212,238 @@ fn verify_docker_nat_mapping_with(
             )
         })
         .collect::<Option<Vec<_>>>();
-    Ok(
-        iptables_rules.map(|rules| DockerNatEvidence::IptablesSaveRules {
-            program: save_program.into(),
-            rules,
-        }),
-    )
+    Ok(iptables_rules.map(|rules| {
+        (
+            DockerNatEvidence::IptablesSaveRules {
+                program: save_program.into(),
+                rules,
+            },
+            saved.to_owned(),
+        )
+    }))
+}
+
+/// An `iptables-save -c` line without its leading `[packets:bytes]`.
+fn strip_save_counters(line: &str) -> &str {
+    match line
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("] "))
+    {
+        Some((counters, rest))
+            if counters.split_once(':').is_some_and(|(packets, bytes)| {
+                packets.bytes().all(|byte| byte.is_ascii_digit())
+                    && bytes.bytes().all(|byte| byte.is_ascii_digit())
+            }) =>
+        {
+            rest.trim_start()
+        }
+        _ => line,
+    }
+}
+
+/// Where each verified DNAT rule of `evidence` is in `document`: a native
+/// rule by its own table, chain, and handle; an iptables-nft `DOCKER` rule by
+/// its position among the dump's `-A DOCKER` lines, which must be the same
+/// position in the listing's `nat DOCKER` chain (the same number of rules,
+/// that one an xtables `DNAT`). The base chain is the prerouting base chain
+/// the rule is in, or the one prerouting base chain of its table that jumps
+/// to its chain; its priority places the translation. `None` when any rule
+/// cannot be located this way.
+pub fn docker_dnat_identity(
+    document: &serde_json::Value,
+    saved_nat: &str,
+    mapping: &DockerNatMapping,
+    evidence: &DockerNatEvidence,
+) -> Option<Vec<manyfw_core::backend::VerifiedDnat>> {
+    use manyfw_core::backend::VerifiedDnat;
+    let entries = document.get("nftables")?.as_array()?;
+    let is_ipv4 = mapping.targets.first()?.is_ipv4();
+    let field = |object: &serde_json::Value, name: &str| {
+        object
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let chains = entries
+        .iter()
+        .filter_map(|entry| entry.get("chain"))
+        .collect::<Vec<_>>();
+    let rules = entries
+        .iter()
+        .filter_map(|entry| entry.get("rule"))
+        .collect::<Vec<_>>();
+    // The prerouting base chain that runs `chain` of `table`.
+    let base_of = |family: &str, table: &str, chain: &str| -> Option<(String, i32)> {
+        let prerouting = |candidate: &&&serde_json::Value| {
+            field(candidate, "family").as_deref() == Some(family)
+                && field(candidate, "table").as_deref() == Some(table)
+                && field(candidate, "hook").as_deref() == Some("prerouting")
+        };
+        if let Some(own) = chains
+            .iter()
+            .filter(prerouting)
+            .find(|candidate| field(candidate, "name").as_deref() == Some(chain))
+        {
+            return Some((
+                chain.to_owned(),
+                i32::try_from(nft_priority(own.get("prio")?)?).ok()?,
+            ));
+        }
+        let jumping = chains
+            .iter()
+            .filter(prerouting)
+            .filter(|candidate| {
+                let name = field(candidate, "name");
+                rules.iter().any(|rule| {
+                    field(rule, "family").as_deref() == Some(family)
+                        && field(rule, "table").as_deref() == Some(table)
+                        && field(rule, "chain") == name
+                        && rule
+                            .get("expr")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|expressions| {
+                                expressions.iter().any(|expression| {
+                                    ["jump", "goto"].iter().any(|transfer| {
+                                        expression
+                                            .pointer(&format!("/{transfer}/target"))
+                                            .and_then(serde_json::Value::as_str)
+                                            == Some(chain)
+                                    })
+                                })
+                            })
+                })
+            })
+            .collect::<Vec<_>>();
+        let [base] = jumping.as_slice() else {
+            return None;
+        };
+        Some((
+            field(base, "name")?,
+            i32::try_from(nft_priority(base.get("prio")?)?).ok()?,
+        ))
+    };
+    let identity = |family: String,
+                    table: String,
+                    chain: String,
+                    handle: u64,
+                    target: IpAddr|
+     -> Option<VerifiedDnat> {
+        let (base_chain, priority) = base_of(&family, &table, &chain)?;
+        Some(VerifiedDnat {
+            table_family: family,
+            table,
+            chain,
+            handle,
+            base_chain,
+            priority,
+            family: if is_ipv4 {
+                AddressFamily::Ipv4
+            } else {
+                AddressFamily::Ipv6
+            },
+            protocol: match mapping.protocol {
+                TransportProtocol::Tcp => manyfw_core::Protocol::Tcp,
+                TransportProtocol::Udp => manyfw_core::Protocol::Udp,
+            },
+            host_address: mapping.host_address,
+            host_port: mapping.host_port,
+            targets: vec![target],
+            container_port: mapping.container_port,
+        })
+    };
+    let rule_target = |rule: &serde_json::Value| -> Option<IpAddr> {
+        rule.get("expr")?.as_array()?.iter().find_map(|expression| {
+            expression
+                .pointer("/dnat/addr")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|address| address.parse::<IpAddr>().ok())
+        })
+    };
+    match evidence {
+        DockerNatEvidence::NftRules(verified) => verified
+            .iter()
+            .map(|rule| {
+                identity(
+                    field(rule, "family")?,
+                    field(rule, "table")?,
+                    field(rule, "chain")?,
+                    rule.get("handle")?.as_u64()?,
+                    rule_target(rule)?,
+                )
+            })
+            .collect(),
+        DockerNatEvidence::IptablesSaveRules {
+            rules: verified, ..
+        } => {
+            let family = if is_ipv4 { "ip" } else { "ip6" };
+            // The nat table's `-A DOCKER` lines (a full dump names each
+            // table; `-t nat` prints only nat), without counters.
+            let mut table = "nat";
+            let mut saved_docker = Vec::new();
+            for line in saved_nat.lines().map(str::trim) {
+                if let Some(name) = line.strip_prefix('*') {
+                    table = name;
+                    continue;
+                }
+                let line = strip_save_counters(line);
+                if table == "nat" && line.starts_with("-A DOCKER ") {
+                    saved_docker.push(line);
+                }
+            }
+            let listed_docker = rules
+                .iter()
+                .filter(|rule| {
+                    field(rule, "family").as_deref() == Some(family)
+                        && field(rule, "table").as_deref() == Some("nat")
+                        && field(rule, "chain").as_deref() == Some("DOCKER")
+                })
+                .collect::<Vec<_>>();
+            if saved_docker.len() != listed_docker.len() {
+                return None;
+            }
+            verified
+                .iter()
+                .map(|line| {
+                    let positions = saved_docker
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, saved)| **saved == strip_save_counters(line.trim()))
+                        .map(|(position, _)| position)
+                        .collect::<Vec<_>>();
+                    let [position] = positions.as_slice() else {
+                        return None;
+                    };
+                    let rule = listed_docker[*position];
+                    if !rule
+                        .get("expr")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|expressions| {
+                            expressions
+                                .iter()
+                                .filter_map(nft_translation_kind)
+                                .collect::<Vec<_>>()
+                                == ["DNAT target"]
+                        })
+                    {
+                        return None;
+                    }
+                    let target = line
+                        .split_whitespace()
+                        .skip_while(|token| *token != "--to-destination")
+                        .nth(1)
+                        .and_then(parse_nat_target)
+                        .map(|(address, _)| address)?;
+                    identity(
+                        family.to_owned(),
+                        "nat".into(),
+                        "DOCKER".into(),
+                        rule.get("handle")?.as_u64()?,
+                        target,
+                    )
+                })
+                .collect()
+        }
+    }
 }
 
 fn nft_has_native_docker_state(entries: &[serde_json::Value], family: &str) -> bool {
@@ -1112,13 +1378,67 @@ fn parse_nat_target(value: &str) -> Option<(IpAddr, u16)> {
 pub fn conflicting_port_translations(
     family: AddressFamily,
     mapping: &DockerNatMapping,
+    verified: &[manyfw_core::backend::VerifiedDnat],
 ) -> Result<Vec<String>, FirewallObservationError> {
-    conflicting_port_translations_with(family, mapping, &ProcessRunner)
+    conflicting_port_translations_with(family, mapping, verified, &ProcessRunner)
+}
+
+/// The verified DNAT occurrences located in one listing: native rules by
+/// table, chain, and handle; iptables-nft rules also by their position in
+/// their chain, as the frontend dump lists them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct VerifiedOccurrences {
+    nft: std::collections::BTreeSet<(String, String, String, u64)>,
+    saved: std::collections::BTreeSet<(String, usize)>,
+}
+
+impl VerifiedOccurrences {
+    pub(crate) fn locate(
+        document: &serde_json::Value,
+        verified: &[manyfw_core::backend::VerifiedDnat],
+    ) -> Self {
+        let mut occurrences = Self::default();
+        let rules = document
+            .get("nftables")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("rule"))
+            .collect::<Vec<_>>();
+        for identity in verified {
+            occurrences.nft.insert((
+                identity.table_family.clone(),
+                identity.table.clone(),
+                identity.chain.clone(),
+                identity.handle,
+            ));
+            if identity.table == "nat" {
+                let position = rules
+                    .iter()
+                    .filter(|rule| {
+                        rule.get("family").and_then(serde_json::Value::as_str)
+                            == Some(identity.table_family.as_str())
+                            && rule.get("table").and_then(serde_json::Value::as_str) == Some("nat")
+                            && rule.get("chain").and_then(serde_json::Value::as_str)
+                                == Some(identity.chain.as_str())
+                    })
+                    .position(|rule| {
+                        rule.get("handle").and_then(serde_json::Value::as_u64)
+                            == Some(identity.handle)
+                    });
+                if let Some(position) = position {
+                    occurrences.saved.insert((identity.chain.clone(), position));
+                }
+            }
+        }
+        occurrences
+    }
 }
 
 fn conflicting_port_translations_with(
     family: AddressFamily,
     mapping: &DockerNatMapping,
+    verified: &[manyfw_core::backend::VerifiedDnat],
     runner: &impl ReadOnlyRunner,
 ) -> Result<Vec<String>, FirewallObservationError> {
     let nft = runner.run("nft", &["-j", "list", "ruleset"])?;
@@ -1136,8 +1456,21 @@ fn conflicting_port_translations_with(
         program: save_program,
         code: None,
     })?;
-    let mut conflicts = nft_translation_conflicts(&document, family, mapping, saved, save_program);
-    conflicts.extend(iptables_translation_conflicts(saved, save_program, mapping));
+    let occurrences = VerifiedOccurrences::locate(&document, verified);
+    let mut conflicts = nft_translation_conflicts(
+        &document,
+        family,
+        mapping,
+        saved,
+        save_program,
+        &occurrences,
+    );
+    conflicts.extend(iptables_translation_conflicts(
+        saved,
+        save_program,
+        mapping,
+        &occurrences.saved,
+    ));
     if runner
         .legacy_table_names(family)?
         .is_some_and(|tables| tables.iter().any(|table| table == "nat"))
@@ -1148,10 +1481,13 @@ fn conflicting_port_translations_with(
                 program: legacy_program,
                 code: None,
             })?;
+        // A legacy rule is never Docker's verified mapping (an active
+        // legacy nat table fails the verifier).
         conflicts.extend(iptables_translation_conflicts(
             legacy,
             legacy_program,
             mapping,
+            &std::collections::BTreeSet::new(),
         ));
     }
     Ok(conflicts)
@@ -1195,6 +1531,7 @@ fn nft_translation_conflicts(
     mapping: &DockerNatMapping,
     saved: &str,
     save_program: &str,
+    verified: &VerifiedOccurrences,
 ) -> Vec<String> {
     let Some(entries) = document
         .get("nftables")
@@ -1259,7 +1596,18 @@ fn nft_translation_conflicts(
             }
             continue;
         }
-        if !nft_translation_may_apply(expressions, mapping) {
+        let verified_rule = rule
+            .get("handle")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|handle| {
+                verified.nft.contains(&(
+                    rule_family.to_owned(),
+                    table.to_owned(),
+                    chain.to_owned(),
+                    handle,
+                ))
+            });
+        if !nft_translation_may_apply(expressions, mapping, verified_rule) {
             continue;
         }
         conflicts.push(format!("nft {rule_family} {table} {chain}: {kind}"));
@@ -1315,11 +1663,14 @@ fn nft_translation_kind(value: &serde_json::Value) -> Option<&'static str> {
 }
 
 /// False only when the rule provably cannot translate the mapping's
-/// connections, or is a single translation to the mapping's own target
-/// (accepted on the same fields the NAT verifier reads: `addr` and `port`).
+/// connections, or is the NAT verifier's own occurrence of the mapping
+/// (`verified_rule`: this rule, by identity) as a single translation to the
+/// mapping's target. Another rule translating to the same target is not
+/// exempt: it may translate other original destinations.
 fn nft_translation_may_apply(
     expressions: &[serde_json::Value],
     mapping: &DockerNatMapping,
+    verified_rule: bool,
 ) -> bool {
     let expected = transport_name(mapping.protocol);
     let mut translations = 0;
@@ -1383,7 +1734,7 @@ fn nft_translation_may_apply(
             _ => {}
         }
     }
-    let only_own_translation = translations == 1 && own_target;
+    let only_own_translation = verified_rule && translations == 1 && own_target;
     !(excluded || only_own_translation)
 }
 
@@ -1561,8 +1912,11 @@ fn iptables_translation_conflicts(
     contents: &str,
     program: &str,
     mapping: &DockerNatMapping,
+    verified_positions: &std::collections::BTreeSet<(String, usize)>,
 ) -> Vec<String> {
     let mut conflicts = Vec::new();
+    // Each nat rule's position in its chain, as the listing orders them.
+    let mut positions = BTreeMap::<String, usize>::new();
     // `iptables-save -t nat` prints only the nat table; a full dump names
     // each table before its rules.
     let mut table = "nat";
@@ -1580,6 +1934,15 @@ fn iptables_translation_conflicts(
         if table != "nat" || line.is_empty() || line.starts_with(':') || line == "COMMIT" {
             continue;
         }
+        let verified = line
+            .strip_prefix("-A ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .is_some_and(|chain| {
+                let position = positions.entry(chain.to_owned()).or_default();
+                let at = *position;
+                *position += 1;
+                verified_positions.contains(&(chain.to_owned(), at))
+            });
         match saved_translation(line) {
             Err(()) => {
                 if ["DNAT", "REDIRECT", "NETMAP"]
@@ -1589,7 +1952,7 @@ fn iptables_translation_conflicts(
                     conflicts.push(format!("{program} nat: unreadable rule {line}"));
                 }
             }
-            Ok(Some(rule)) if iptables_translation_may_apply(&rule, mapping) => {
+            Ok(Some(rule)) if iptables_translation_may_apply(&rule, mapping, verified) => {
                 conflicts.push(format!(
                     "{program} nat {}: {} target",
                     rule.chain, rule.target
@@ -1601,7 +1964,11 @@ fn iptables_translation_conflicts(
     conflicts
 }
 
-fn iptables_translation_may_apply(rule: &SavedTranslation, mapping: &DockerNatMapping) -> bool {
+fn iptables_translation_may_apply(
+    rule: &SavedTranslation,
+    mapping: &DockerNatMapping,
+    verified: bool,
+) -> bool {
     let expected = transport_name(mapping.protocol);
     // Only a known transport protocol excludes; `all`, an extension header,
     // or an unknown name does not.
@@ -1621,7 +1988,9 @@ fn iptables_translation_may_apply(rule: &SavedTranslation, mapping: &DockerNatMa
         .iter()
         .filter(|option| option.name == "--to-destination")
         .collect::<Vec<_>>();
-    let own_target = rule.target == "DNAT"
+    // Only at the verifier's own occurrence (by position).
+    let own_target = verified
+        && rule.target == "DNAT"
         && matches!(destinations.as_slice(), [destination]
         if !destination.negated
             && single_arg(destination).and_then(parse_nat_target).is_some_and(|(address, port)| {
@@ -1789,6 +2158,57 @@ fn checked_output(
 /// an empty ruleset or as support for any capability.
 pub fn observe_firewall() -> BackendObservationSet {
     observe_with(&ProcessRunner)
+}
+
+/// Outputs captured from a host's read-only firewall commands, for planning
+/// from a capture as `observe_firewall` plans from the live host: `nft` (the
+/// `-j list ruleset` listing), `nft --version`, `iptables-save`,
+/// `ip6tables-save`, `iptables`, `ip6tables` (their `--version`), `kernel`
+/// (the release), and each family's legacy table names (`None`: no legacy
+/// tables file). A missing output reads as an unavailable program.
+#[derive(Debug, Clone, Default)]
+pub struct CapturedFirewall {
+    pub outputs: BTreeMap<String, Vec<u8>>,
+    pub legacy_tables: [Option<Vec<String>>; 2],
+}
+
+impl ReadOnlyRunner for CapturedFirewall {
+    fn run(
+        &self,
+        program: &'static str,
+        args: &[&str],
+    ) -> Result<Vec<u8>, FirewallObservationError> {
+        let key = if program == "nft" && args.first() == Some(&"--version") {
+            "nft --version".to_owned()
+        } else {
+            program.to_owned()
+        };
+        self.outputs
+            .get(&key)
+            .cloned()
+            .ok_or(FirewallObservationError::Unavailable { program })
+    }
+
+    fn kernel_release(&self) -> Result<String, FirewallObservationError> {
+        self.outputs
+            .get("kernel")
+            .map(|release| String::from_utf8_lossy(release).trim().to_owned())
+            .ok_or(FirewallObservationError::Unavailable {
+                program: "/proc/sys/kernel/osrelease",
+            })
+    }
+
+    fn legacy_table_names(
+        &self,
+        family: AddressFamily,
+    ) -> Result<Option<Vec<String>>, FirewallObservationError> {
+        Ok(self.legacy_tables[usize::from(family == AddressFamily::Ipv6)].clone())
+    }
+}
+
+/// [`observe_firewall`] over captured outputs.
+pub fn observe_captured_firewall(captured: &CapturedFirewall) -> BackendObservationSet {
+    observe_with(captured)
 }
 
 fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {

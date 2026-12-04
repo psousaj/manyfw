@@ -9,14 +9,13 @@
 //! harness's management SSH (MANAGEMENT_SOURCE to MANAGEMENT_ADDRESS, TCP
 //! 22) is allowed on INPUT, so the guest stays reachable.
 
-use manyfw_core::backend::{BackendKind, BackendMode, CapabilityState, PlannerInput};
+use manyfw_core::backend::{BackendKind, PlannerInput};
 use manyfw_core::docker::{
     DockerFirewallMode, IpFamily, LifecycleState, OperationalStatus, PublicationMechanism,
     TransportProtocol,
 };
-use manyfw_core::{Action, NormalizedPolicy, PortScope, Protocol, Rule, Selector};
+use manyfw_test_harness::docker_forward::{self, ProvedFacts, V2Allow};
 use std::{
-    collections::BTreeMap,
     fs::File,
     io::Write,
     net::IpAddr,
@@ -43,7 +42,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .next()
                 .ok_or("missing management host address")?
                 .parse()?;
-            Some((management_source, management_address))
+            Some(V2Allow {
+                management_source,
+                management_address,
+            })
         }
         Some(other) => return Err(format!("unknown policy mode {other:?}").into()),
     };
@@ -165,8 +167,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("live nftables runtime capability is incomplete".into());
     }
-    backend.observation.mode = BackendMode::NativeNftables;
-    backend.capabilities.mode = BackendMode::NativeNftables;
     let table_output = Command::new("nft")
         .args(["--json", "list", "table", "inet", "manyfw"])
         .output()?;
@@ -193,84 +193,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if colliding_tables {
         return Err("another nftables family has a table named manyfw".into());
     }
-    for resource in &mut backend.observation.resources {
-        if owned_chains
-            .iter()
-            .any(|chain| resource.name == format!("manyfw/{chain}"))
-        {
-            resource.ownership = manyfw_core::backend::Ownership::Manyfw;
-        }
-    }
-    if backend.observation.hooks.iter().any(|hook| {
-        hook.hook == manyfw_core::backend::Hook::Input && hook.present == CapabilityState::Supported
-    }) {
-        backend.capabilities.input_hook = CapabilityState::Supported;
-    }
     // The current policy adds the FORWARD chain on first apply. Probe the
     // exact chain/rule constructs without mutation instead of requiring the
     // not-yet-created ManyFW chain to appear in discovery.
     verify_nft_forward_capabilities(v2.is_some())?;
-    backend.capabilities.ipv4 = CapabilityState::Supported;
-    backend.capabilities.ipv6 = CapabilityState::Supported;
-    backend.capabilities.forward_hook = CapabilityState::Supported;
-    backend.capabilities.actions = CapabilityState::Supported;
-    backend.capabilities.conntrack = CapabilityState::Supported;
-    backend.capabilities.ownership_boundary = CapabilityState::Supported;
-    backend.capabilities.hook_priorities = CapabilityState::Supported;
-    let policy = match v2 {
-        None => NormalizedPolicy {
-            version: 1,
-            default_action: Action::Allow,
-            zones: BTreeMap::new(),
-            rules: vec![Rule {
-                id: "issue51-published-docker-drop".into(),
-                source: Selector::Cidr(source),
-                destination: Selector::Docker(service_id),
-                protocol: Protocol::Tcp,
-                ports: PortScope::Any,
-                action: Action::Deny,
-                priority: 10,
-            }],
-            nat: Vec::new(),
-        },
-        Some((management_source, management_address)) => {
-            if snapshot.docker().networks.is_none() {
-                return Err("schema v2 needs Docker's networks in the discovery snapshot".into());
-            }
-            let port = |port: u16| {
-                PortScope::Specific(vec![manyfw_core::PortRange {
-                    start: port,
-                    end: port,
-                }])
-            };
-            NormalizedPolicy {
-                version: 2,
-                default_action: Action::Deny,
-                zones: BTreeMap::new(),
-                rules: vec![
-                    Rule {
-                        id: "issue65-management-ssh".into(),
-                        source: Selector::Cidr(management_source),
-                        destination: Selector::Host(format!("local-address:{management_address}")),
-                        protocol: Protocol::Tcp,
-                        ports: port(22),
-                        action: Action::Allow,
-                        priority: 5,
-                    },
-                    Rule {
-                        id: "issue65-published-docker-allow".into(),
-                        source: Selector::Cidr(source),
-                        destination: Selector::Docker(service_id),
-                        protocol: Protocol::Tcp,
-                        ports: port(endpoint.container_port),
-                        action: Action::Allow,
-                        priority: 10,
-                    },
-                ],
-                nat: Vec::new(),
-            }
-        }
+    if v2.is_some() && snapshot.docker().networks.is_none() {
+        return Err("schema v2 needs Docker's networks in the discovery snapshot".into());
+    }
+    // The verified DNAT rule, located in the listing the plan's analysis
+    // reads, is the expected rewrite of the v2 allow (#65 stage-2 audit).
+    let verified_dnat = if v2.is_some() {
+        manyfw_linux::verify_docker_nat_mapping_in(
+            &manyfw_linux::DockerNatMapping {
+                host_address: Some(host_address),
+                host_port: endpoint.host.port,
+                protocol: endpoint.protocol,
+                container_port: endpoint.container_port,
+                source_subnets: vec![source],
+                targets: targets.clone(),
+            },
+            &ruleset,
+        )
+        .map_err(|error| std::io::Error::other(format!("DNAT location failed: {error:?}")))?
+        .ok_or("the verified Docker DNAT rule cannot be located in the live listing")?
+    } else {
+        Vec::new()
     };
+    docker_forward::project_proved_facts(
+        &mut backend,
+        &ProvedFacts {
+            owned_chains: owned_chains.clone(),
+            forward_probe: true,
+            v2_probe: v2.is_some(),
+            verified_dnat,
+        },
+    );
+    let policy = docker_forward::policy(&service_id, source, endpoint.container_port, v2);
     let input = PlannerInput {
         policy,
         observation: snapshot,
@@ -540,12 +498,16 @@ fn nft_v2_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
             {"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": "invalid"}},
             {"drop": null}
         ])),
+        // The v2 allow to a published service, as Apply writes it: the
+        // translated container address and port, its bridge, the original
+        // publication port.
         rule(serde_json::json!([
-            {"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": "ipv4"}},
-            {"match": {"op": "in", "left": {"ct": {"key": "status"}}, "right": "dnat"}},
+            {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": "198.18.51.2"}},
+            {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": "172.31.66.10"}},
             {"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "docker0"}},
+            {"match": {"op": "in", "left": {"ct": {"key": "status"}}, "right": "dnat"}},
             {"match": {"op": "==", "left": {"ct": {"dir": "original", "key": "proto-dst"}}, "right": 18080}},
-            {"match": {"op": "==", "left": {"meta": {"key": "l4proto"}}, "right": "tcp"}},
+            {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 8080}},
             {"accept": null}
         ])),
         rule(serde_json::json!([

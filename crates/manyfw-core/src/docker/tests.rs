@@ -520,6 +520,7 @@ fn network(name: &str, id: &str, driver: &str, option: Option<&str>) -> NetworkR
         id: id.into(),
         driver: driver.into(),
         bridge_name_option: option.map(str::to_owned),
+        ipam: Vec::new(),
     }
 }
 

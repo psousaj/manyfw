@@ -165,6 +165,7 @@ fn golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::ObservationSnapsh
                 name: (*interface).into(),
                 administrative_state: InterfaceState::Up,
                 operational_state: InterfaceState::Up,
+                kind: None,
             });
         }
         let ip: IpAddr = address.parse().unwrap();

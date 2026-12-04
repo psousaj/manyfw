@@ -161,7 +161,13 @@
           "docker0",
           "lo"
         ],
-        "managed_resource": "manyfw-forward-v4"
+        "managed_resource": "manyfw-forward-v4",
+        "bridge_links": [
+          {
+            "name": "docker0",
+            "ifindex": 100
+          }
+        ]
       }
     },
     {
@@ -179,7 +185,13 @@
           "docker0",
           "lo"
         ],
-        "managed_resource": "manyfw-forward-v6"
+        "managed_resource": "manyfw-forward-v6",
+        "bridge_links": [
+          {
+            "name": "docker0",
+            "ifindex": 100
+          }
+        ]
       }
     },
     {
@@ -200,7 +212,7 @@
     }
   ],
   "preconditions": {
-    "input_fingerprint": "fnv1a64:cbe6deb604f74c78",
+    "input_fingerprint": "fnv1a64:3a89f8392214bc2f",
     "observation_generation": 7,
     "backend_identity": "nftables",
     "backend_version": "1",

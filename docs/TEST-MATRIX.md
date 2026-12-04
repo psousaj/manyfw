@@ -567,13 +567,38 @@ evidence for them, and earlier passing runs no longer satisfy acceptance.
 
 Local coverage: planner (`crates/manyfw-core/src/backend/tests.rs`, `v2_*`
 and the goldens `v2-forward-cidr-deny-default`,
-`v2-docker-allow-deny-default`), the v2 owned-table layout
-(`crates/manyfw-cli/src/nft_apply/tests_v2.rs`), forward-path conflict
-analysis over the captured Docker, UFW, and firewalld rulesets
-(`conflict_fixtures.rs`, `v2_*`), dry-run parity
-(`crates/manyfw-cli/src/dry_run/tests.rs`), and Docker network discovery
+`v2-docker-allow-deny-default`), the v2 owned-table layout and Apply/
+forward-check revalidation (`crates/manyfw-cli/src/nft_apply/tests_v2.rs`),
+forward-path conflict analysis over the captured Docker, UFW, and firewalld
+rulesets (`conflict_fixtures.rs`, `v2_*`), dry-run parity
+(`crates/manyfw-cli/src/dry_run/tests.rs`), Docker network discovery
 (`crates/manyfw-core/src/docker/tests.rs`,
-`crates/manyfw-cli/src/docker_engine/tests.rs`).
+`crates/manyfw-cli/src/docker_engine/tests.rs`), and the `docker-forward-bundle`
+producer per Docker mode over the captured hosts
+(`crates/manyfw-test-harness/tests/docker_forward_producer.rs`).
+
+The audit fixes change the schema v2 owned-table layout, so this build's
+recovery semantics are `publication-v1+fence-v1+chains-v3` (stage 2 before the
+audit, cd30296, was `chains-v2`): evidence from runs of cd30296, such as KVM
+run 47397801725, does not cover this build, and a pending cd30296 record is not
+recovered automatically by it (`recovery_semantics_mark_the_stage_two_audit_boundary`).
+
+Stage-2 audit regressions (2026-12-04), each with negative tests:
+
+| Finding | Tests |
+| --- | --- |
+| Host-network `docker:` allow refused | `v2_docker_allow_to_a_host_network_container_is_refused`, `v2_structure_refuses_an_input_allow_to_a_docker_destination` |
+| Published allow matches the translated target, needs its bridge; drift refuses | `v2_docker_allow_matches_its_translated_target_not_the_bridge_alone`, `v2_docker_allow_drift_refuses_apply_and_is_forward_check_drift`, `v2_docker_allow_is_a_forward_allow_naming_the_container_bridge` |
+| Expected DNAT by verified identity and priority | `v2_another_dnat_to_the_same_target_is_not_the_expected_rewrite`, `v2_same_target_dnat_from_a_nonlocal_original_destination_is_refused`, `v2_dnat_priority_is_the_verified_base_chain_priority`, `dockers_own_mapping_for_the_publication_does_not_conflict` (`manyfw-linux`) |
+| Bridge exemption correlated with links, ifindex bound, live `lo`-only check | `v2_forward_exemption_requires_each_bridge_to_correlate_with_its_link`, `apply_revalidates_the_planned_container_bridges_and_their_links` |
+| Protocol and source families intersected | `protocol_and_source_families_are_intersected_before_planning` |
+| INPUT derivation from local delivery, rechecked at Apply | `v2_input_derivation_follows_local_delivery_not_local_sources`, `apply_refuses_a_plan_whose_input_derivation_is_stale`, `local_delivery_adds_broadcast_multicast_and_anycast_to_the_local_sources` (`manyfw-linux`) |
+| Producer projects only proved facts (per Docker mode) | `v2_allow_producer_inputs_are_applicable_in_both_docker_modes`, `v2_allow_producer_inputs_need_every_proved_fact`, `a_leftover_iptables_forward_drop_policy_still_refuses_the_native_allow`, `v1_plans_keep_the_hook_priority_gates` |
+| v2 checkpoint grammar order and default pairs | `v2_checkpoint_grammar_enforces_the_emitted_order_and_default_pairs` |
+| Network revalidation by consumption | `network_only_drift_refuses_only_plans_that_consume_networks` |
+| forward-check verifies v2 bindings | `forward_check_verifies_the_v2_bindings` |
+| Capabilities of generated operations | `v2_generated_operations_require_conntrack_and_interface_matching` |
+| Publications a deny default closes | `v2_deny_default_lists_the_publications_it_closes` |
 
 Residual risks the KVM runs must address: the forward exemption assumes that
 `br_netfilter` presents bridged container traffic to the IP forward hook with
@@ -581,4 +606,8 @@ the bridge (not the port) as `iifname`, and that a container's routed egress
 leaves through its bridge; Docker networks created after planning lose their
 egress until re-plan (fail closed, Apply refuses changed bridges); a live
 host route observation that is incomplete blocks a v2 plan (no v1
-forward-drop exception applies).
+forward-drop exception applies); a Docker network whose bridge holds no
+gateway (`com.docker.network.bridge.inhibit_ipv4`) blocks the forward
+default (fail closed); the captured native-mode host carried a leftover
+iptables-nft `filter FORWARD` drop policy, which refuses a v2 allow unless
+the suite's test baseline (policy ACCEPT) is in place.

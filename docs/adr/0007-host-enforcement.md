@@ -306,6 +306,33 @@ the stage review):
   network inspect` returns); Apply refuses when the live bridges differ from
   the planned ones.
 
+Decisions and interpretations from the stage-2 adversarial audit
+(2026-12-04; owner decisions marked as such):
+
+- 4.4, owner decision: a `docker:` *allow* to a host-network container is
+  refused (an INPUT allow there would be host-wide with no listener
+  ownership evidence); `host:self` with the ports is the explicit way to
+  write a host-wide rule. A drop to such a container stays on INPUT.
+- 4.4: a FORWARD allow to a published service requires a resolved bridge and
+  also matches the verified translated destination (container address and
+  port), so it admits only its own container's connections; plan-to-Apply
+  drift of the target or bridge refuses.
+- 4.4, owner decision: `cidr:`/`zone:` destinations are planned on INPUT
+  unless they provably cannot be delivered locally (local, broadcast,
+  anycast, multicast routes, multicast, the limited broadcast; unknown
+  delivery plans INPUT); Apply rechecks on live routes and refuses a stale
+  plan.
+- 4.5: the forward exemption names only bridges correlated with their links
+  (kind `bridge`, the network's gateway held with its prefix), and the plan
+  binds each link's ifindex; a replaced link is refused at Apply and is
+  `forward-check` drift. The plan (and Apply) list every publication the
+  deny default closes, with the allows that reopen it.
+- Delivery (decided at the owner's request): plans of this schema whose
+  foreign ruleset is fully observed are not refused because several
+  foreign chains share a hook, nor for iptables-save's missing priority
+  metadata; their conflict analysis orders the chains and Apply repeats it
+  live. Other plans keep these gates.
+
 The output chain accepts `oifname "lo"` and established/related traffic, then
 runs the explicit rules, with chain policy `accept`. A new deny applies to
 *new* connections; established connections survive until they close, and

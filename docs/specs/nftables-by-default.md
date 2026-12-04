@@ -428,30 +428,44 @@ allows, and therefore every v1 plan, are analysed exactly as before.
 | 11 | A publication that names no host address | Its original destination is this host's local addresses when they are known |
 | 12 | Forwarded destination type | Never local (that traffic takes INPUT, planned separately) |
 
-**9. The verified Docker DNAT (modelled).** A v2 allow to a published Docker
-service matches the conntrack original of a translated connection (`ct
-status dnat`, `ct original` host address when the publication names one,
-`ct original proto-dst`), so the allowed traffic has two forms: the
-publication tuple before Docker's DNAT, and the container tuple after it
-(the container addresses and port, routed out of the container's bridge).
-Chains before the DNAT priority (-100) on PREROUTING see the first form;
-FORWARD, POSTROUTING, and PREROUTING after -100 the second; a chain of the
-same or an unknown priority or hook both. A `dnat` to one of the planned
-container addresses and the planned container port, on PREROUTING, is the
-expected rewrite: the traffic leaves the chain translated, without a
-finding, and in the pre-image pass it is not a rewrite to follow. Every
-other translation keeps decisions 1 and 3: a `dnat` to another target
-refuses (`translates the allowed traffic to ...`), and an opaque xtables
-`DNAT` (no iptables-nft dump) fails closed. Soundness: the main pass
-follows the publication tuple through every chain before the DNAT and the
+**9. The verified Docker DNAT (modelled, by identity).** A v2 allow to a
+published Docker service matches the conntrack original of a translated
+connection (`ct status dnat`, `ct original` host address when the
+publication names one, `ct original proto-dst`) and the translated
+destination (the container addresses and port), so the allowed traffic has
+two forms: the publication tuple before Docker's DNAT, and the container
+tuple after it (routed out of the container's bridge). Apply runs the NAT
+verifier against the very listing the analysis reads and locates each
+verified DNAT rule in it (`VerifiedDnat`): a native rule by its table, chain,
+and handle; an iptables-nft `DOCKER` rule by its position among the
+frontend dump's nat `-A DOCKER` lines, which must be the same position in
+the listing's `nat DOCKER` chain (the same number of rules, that one an
+xtables `DNAT`). Each also names the prerouting base chain that runs it
+(the chain itself, or the one prerouting base chain of its table that jumps
+to it) and that chain's actual priority. Only those occurrences, run from
+that base chain at that priority, are the expected rewrite: the traffic
+leaves the chain translated without a finding, and in the pre-image pass it
+is not a rewrite to follow. Every other translation keeps decisions 1 and 3,
+a translation to the same container target included (another chain, another
+original destination, another priority): it refuses (`translates the allowed
+traffic to ...`). Without a located identity even Docker's own DNAT refuses
+(fail closed); an opaque xtables `DNAT` without the iptables-nft dump cannot
+be located either. The translation's place is the verified base chain's
+priority, never an assumed dstnat priority: PREROUTING chains below it see
+the publication tuple, above it the container tuple, that base chain itself
+the publication tuple, and a chain at the same or an unknown priority both;
+FORWARD and POSTROUTING see the container tuple; with no located identity
+every PREROUTING chain sees both. Soundness: the main pass follows the
+publication tuple through every chain before the located DNAT and the
 container tuple through every chain after it, and a chain whose order
-relative to the DNAT is unknown sees both; the expected DNAT's pre-image is
-the publication traffic itself (it keeps the source and turns exactly the
+relative to it is unknown sees both; that DNAT's pre-image is the
+publication traffic itself (it keeps the source and turns exactly the
 publication tuple into the container tuple), which the main pass already
-follows, so skipping it as a rewrite loses no packet. That the live DNAT is
-this one is not assumed: Apply verifies it (`verify_docker_nat_mapping`)
-and refuses any other destination translation for the protocol and host
-port, for allows as for drops.
+follows, so skipping it as a rewrite loses no packet. The same identities
+bound Apply's search for other translations of the published port and
+protocol (`conflicting_port_translations`): only the located occurrences are
+exempt, so another rule translating to the same target, for drops as for
+allows, is another translation and refuses.
 
 **10. Output interface (modelled for FORWARD allows).** `oifname` and
 iptables `-o` are read as an output-interface condition (patterns and sets
@@ -465,9 +479,10 @@ opaque (both branches, possible findings), exactly as before it was
 modelled, so no v1 result changes. This is what lets an allow to a
 published service pass Docker's iptables `DOCKER` chain (`-d <container>
 ! -i <bridge> -o <bridge> ... -j ACCEPT` then `! -i <bridge> -o <bridge>
--j DROP`) and native mode's `oifname` verdict map: a v2 allow without the
-bridge (Docker's networks not observed) meets the FORWARD policy drop for
-the other interfaces and is refused.
+-j DROP`) and native mode's `oifname` verdict map. The planner and
+Apply refuse a v2 allow whose bridge does not resolve and correlate with its
+link; an operation that names none (a hand-built plan) would meet the
+FORWARD policy drop for the other interfaces here and be refused too.
 
 **11. Local original destination (modelled).** Docker translates a
 publication only for a local destination (`--dst-type LOCAL`, `fib daddr
@@ -487,8 +502,14 @@ Negative tests (`crates/manyfw-cli/src/nft_apply/conflict_fixtures.rs`,
 `v2_*`): a FORWARD drop of the translated traffic, a raw drop of the
 publication before the DNAT, a DNAT to another container, a missing
 bridge, a missing iptables-nft dump, and a routed allow under UFW's or
-Docker's FORWARD drop policy each refuse; Docker's own iptables and native
-nftables rules admit the allow.
+Docker's FORWARD drop policy each refuse; so do another rule translating
+to the same container target (from the same or a non-local original
+destination), Docker's own DNAT without a located identity, and a filter
+between Docker's nonstandard nat priority (-50) and the dstnat priority
+(-100) that drops the publication tuple. Docker's own iptables and native
+nftables rules admit the allow. `manyfw-linux` tests locate the identities
+(native handle, iptables-nft position) and exempt only them from the
+translation search.
 
 ### What remains
 

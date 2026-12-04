@@ -985,6 +985,10 @@ class Suite:
             backend['observation']['hooks'].append(
                 {'hook': 'forward', 'priority': 0, 'present': 'supported'})
         backend['capabilities']['forward_hook'] = 'supported'
+        # Schema v2 connection state matches conntrack states, which the
+        # planner now requires as for explicit rules (#65 stage-2 audit). This
+        # guest's deny-default cases already depend on `ct state` here.
+        backend['capabilities']['conntrack'] = 'supported'
         return data
 
     def routed_destination_cidr_forward_allow(self):

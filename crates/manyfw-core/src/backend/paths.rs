@@ -24,9 +24,6 @@ use std::net::IpAddr;
 pub const MANAGED_INPUT_CHAIN_PRIORITY: i32 = -300;
 /// Netfilter's source NAT priority (NF_IP_PRI_NAT_SRC).
 const SRCNAT_PRIORITY: i32 = 100;
-/// Netfilter's destination NAT priority (NF_IP_PRI_NAT_DST), where Docker
-/// translates a publication.
-const DSTNAT_PRIORITY: i32 = -100;
 /// Netfilter's conntrack priority (NF_IP_PRI_CONNTRACK).
 const CONNTRACK_PRIORITY: i32 = -200;
 /// Bound on nested `jump`/`goto` (the kernel's own stack holds 16 levels).
@@ -53,6 +50,36 @@ pub struct ForeignRuleset {
     /// [`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`]); `None` keeps every source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_sources: Option<LocalSources>,
+    /// The Docker DNAT rules the NAT verifier proved for published services
+    /// in this same listing (#65 stage-2 audit): only these occurrences are
+    /// the expected rewrite of a FORWARD allow to that publication, and their
+    /// base chain's priority places the translation. Empty: no translation is
+    /// expected, every one stays a rewrite.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_dnat: Vec<VerifiedDnat>,
+}
+
+/// One verified Docker DNAT rule: where it is in the listing, the base chain
+/// that runs it, and the publication it translates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedDnat {
+    /// Table family of the rule (`ip` or `ip6`).
+    pub table_family: String,
+    pub table: String,
+    /// The chain holding the rule (a base chain, or a chain it jumps to).
+    pub chain: String,
+    /// The rule's kernel handle in the listing.
+    pub handle: u64,
+    /// The prerouting base chain that runs it, and that chain's priority.
+    pub base_chain: String,
+    pub priority: i32,
+    pub family: AddressFamily,
+    pub protocol: Protocol,
+    /// The publication's host address (`None`: every local address).
+    pub host_address: Option<IpAddr>,
+    pub host_port: u16,
+    pub targets: Vec<IpAddr>,
+    pub container_port: u16,
 }
 
 /// This host's local sources: its addresses and the prefixes of routes that
@@ -210,6 +237,119 @@ pub fn plan_local_sources(
     }
     sources.networks = normalize_networks(sources.networks);
     sources
+}
+
+/// Destinations that are always delivered locally whatever the routes say:
+/// multicast (delivered to joined groups without a local-table route in
+/// IPv4) and the IPv4 limited broadcast.
+pub fn always_local_delivery(family: AddressFamily) -> Vec<ipnet::IpNet> {
+    match family {
+        AddressFamily::Ipv4 => vec![
+            "224.0.0.0/4".parse().expect("valid network"),
+            "255.255.255.255/32".parse().expect("valid network"),
+        ],
+        AddressFamily::Ipv6 => vec!["ff00::/8".parse().expect("valid network")],
+    }
+}
+
+/// Plan-time local delivery, per family (#65 stage-2 audit): the
+/// destinations this host may deliver to its own sockets, which INPUT
+/// sees. A family is known only when the snapshot's addresses and routes are
+/// complete, every route record of that family is well formed, and its
+/// routes include the local table. Its destinations are then its addresses,
+/// the prefixes of `local`, `broadcast`, `anycast`, `multicast`, and
+/// unclassified routes in any table (AnyIP), multicast, and (IPv4) the
+/// limited broadcast. Unknown otherwise: every destination may be local.
+pub fn plan_local_delivery(host: &crate::host::HostNetworkObservation) -> LocalSources {
+    use crate::host::{CollectionOutcome, Completeness, IpFamily, RouteType};
+    let complete = |completeness, outcome| {
+        completeness == Completeness::Complete && outcome == CollectionOutcome::Complete
+    };
+    let addresses_complete = complete(host.addresses.completeness, host.addresses.outcome);
+    let routes_complete = complete(host.routes.completeness, host.routes.outcome);
+    let mut delivery = LocalSources::default();
+    for (family, host_family, name) in [
+        (AddressFamily::Ipv4, IpFamily::Ipv4, "IPv4"),
+        (AddressFamily::Ipv6, IpFamily::Ipv6, "IPv6"),
+    ] {
+        let ipv4 = family == AddressFamily::Ipv4;
+        let mut reasons = Vec::new();
+        if !addresses_complete {
+            reasons.push("the host address observation is incomplete".to_owned());
+        }
+        if !routes_complete {
+            reasons.push("the host route observation is incomplete".to_owned());
+        }
+        let mut networks = always_local_delivery(family);
+        let mut local_table = false;
+        for route in host
+            .routes
+            .records
+            .iter()
+            .filter(|route| route.family == host_family)
+        {
+            match ipnet::IpNet::new(route.destination, route.prefix_length) {
+                Ok(network) if route.destination.is_ipv4() == ipv4 => {
+                    local_table |= route.table == Some(RT_TABLE_LOCAL);
+                    if matches!(
+                        route.route_type,
+                        RouteType::Local
+                            | RouteType::Broadcast
+                            | RouteType::Anycast
+                            | RouteType::Multicast
+                            | RouteType::Other
+                    ) {
+                        networks.push(network.trunc());
+                    }
+                }
+                _ => reasons.push(format!(
+                    "a malformed {name} route record ({}/{})",
+                    route.destination, route.prefix_length
+                )),
+            }
+        }
+        if routes_complete && !local_table {
+            reasons.push("the host routes show no local table".to_owned());
+        }
+        networks.extend(
+            host.addresses
+                .records
+                .iter()
+                .filter(|record| record.address.is_ipv4() == ipv4)
+                .map(|record| ipnet::IpNet::from(record.address)),
+        );
+        if reasons.is_empty() {
+            delivery.networks.extend(networks);
+        } else {
+            delivery.unknown.push((family, reasons.join("; ")));
+        }
+    }
+    delivery.networks = normalize_networks(delivery.networks);
+    delivery
+}
+
+/// Whether a schema v2 `cidr:`/`zone:` destination of `family` may be
+/// delivered to this host, so the rule is also planned on INPUT: when any
+/// destination network overlaps a local delivery prefix, or local delivery
+/// of the family is unknown. The planner and Apply (on live routes) decide
+/// it with this one rule.
+pub fn destination_needs_input(
+    destination_subnets: &[ipnet::IpNet],
+    family: AddressFamily,
+    delivery: &LocalSources,
+) -> bool {
+    match delivery.of(family) {
+        Ok(local) => local.iter().any(|delivered| {
+            destination_subnets
+                .iter()
+                .filter(|destination| network_family(destination) == family)
+                .any(|destination| {
+                    destination.contains(&delivered.network())
+                        || delivered.contains(&destination.network())
+                })
+        }),
+        Err(_) => true,
+    }
 }
 
 /// SCOPE DECISION CONFIRMED BY THE OWNER 2026-12-03 (issue #55, packet-verdicts
@@ -539,6 +679,7 @@ impl ForeignRuleset {
             chains,
             unanalysable: Vec::new(),
             local_sources: None,
+            verified_dnat: Vec::new(),
         }
     }
 }
@@ -897,10 +1038,13 @@ struct Allow<'a> {
     /// after the publication's DNAT (container address and port, routed out
     /// of the container's bridge), what FORWARD and POSTROUTING see.
     translated: Option<Class>,
-    /// That publication's DNAT (container addresses and port): the one
-    /// rewrite such an allow expects. Any other translation keeps its
-    /// meaning.
+    /// That publication's DNAT (container addresses and port).
     expected_dnat: Option<(Vec<IpAddr>, u16)>,
+    /// The occurrences of that DNAT the NAT verifier proved in this listing
+    /// (see [`VerifiedDnat`]): the only rewrites such an allow expects, at
+    /// their base chain's actual priority. Every other translation keeps its
+    /// meaning, a translation to the same target included.
+    verified_dnat: Vec<VerifiedDnat>,
 }
 
 impl<'a> Allow<'a> {
@@ -1068,6 +1212,7 @@ impl<'a> Allow<'a> {
             initial,
             translated,
             expected_dnat,
+            verified_dnat: Vec::new(),
         })
     }
 
@@ -1936,15 +2081,28 @@ impl<'a> Exec<'a> {
         // which is what the allow expects. In the pre-image pass it is not a
         // rewrite to follow: what it turns into the allowed traffic is the
         // publication traffic itself, which the main pass follows before it.
-        if let Some((targets, container_port)) = self.allow.expected_dnat.as_ref() {
-            let to_container = kind == TranslationKind::Dnat
-                && literal
-                && self.stage == Stage::Prerouting
-                && address.is_some_and(|address| targets.contains(&address))
-                && port == Some(*container_port);
-            if to_container {
-                return None;
-            }
+        // Only the occurrence the verifier proved, run from its own base
+        // chain at its own priority, is that DNAT: another rule translating
+        // to the same target (from another original destination, in another
+        // chain, or at another priority) is not.
+        let verified = self.stage == Stage::Prerouting
+            && kind == TranslationKind::Dnat
+            && literal
+            && chain.source == "nftables"
+            && self.allow.verified_dnat.iter().any(|expected| {
+                expected.table_family == chain.family
+                    && expected.table == chain.table
+                    && expected.chain == chain.name
+                    && rule.handle == Some(expected.handle)
+                    && self.base.family == expected.table_family
+                    && self.base.table == expected.table
+                    && self.base.name == expected.base_chain
+                    && self.position.priority == Some(expected.priority)
+                    && address.is_some_and(|address| expected.targets.contains(&address))
+                    && port == Some(expected.container_port)
+            });
+        if verified {
+            return None;
         }
         if self.mode == Mode::PreImage {
             let mut output = class.clone();
@@ -2190,6 +2348,36 @@ fn analyze_allow(
     // Apply refuses any other destination translation for its port and
     // protocol: when this host's addresses are known, the original
     // destination is one of them.
+    // The verified occurrences of this publication's DNAT in this listing.
+    if let (
+        Some((targets, container_port)),
+        PlanOperation::EnsureRule {
+            protocol,
+            host_port: Some(host_port),
+            host_address,
+            ..
+        },
+    ) = (allow.expected_dnat.as_ref(), operation)
+    {
+        let planned_address = (**host_address).filter(|address| !address.is_unspecified());
+        allow.verified_dnat = ruleset
+            .verified_dnat
+            .iter()
+            .filter(|expected| {
+                expected.family == allow.family
+                    && expected.protocol == *protocol
+                    && expected.host_port == *host_port
+                    && expected.container_port == *container_port
+                    && expected.host_address == planned_address
+                    && !expected.targets.is_empty()
+                    && expected
+                        .targets
+                        .iter()
+                        .all(|target| targets.contains(target))
+            })
+            .cloned()
+            .collect();
+    }
     if allow.expected_dnat.is_some() && !allow.destination_known {
         if let Some(Ok(local)) = ruleset
             .local_sources
@@ -2308,14 +2496,38 @@ fn analyze_allow(
                     // chains after it the translated one, and a chain whose
                     // order relative to it is unknown (the same priority, an
                     // unknown priority or hook) sees both.
+                    // The translation's place is the verified DNAT's base
+                    // chain priority, never an assumed one; without a
+                    // verified DNAT every PREROUTING chain sees both.
+                    let verified_priorities = allow
+                        .verified_dnat
+                        .iter()
+                        .map(|expected| expected.priority)
+                        .collect::<BTreeSet<_>>();
+                    let is_verified_base = allow.verified_dnat.iter().any(|expected| {
+                        chain.source == "nftables"
+                            && chain.family == expected.table_family
+                            && chain.table == expected.table
+                            && chain.name == expected.base_chain
+                            && priority == Some(expected.priority)
+                    });
                     let phases = match &allow.translated {
                         None => vec![allow.initial.clone()],
                         Some(translated) => match (stage, priority) {
                             (Stage::Forward | Stage::Postrouting, _) => vec![translated.clone()],
-                            (Stage::Prerouting, Some(value)) if value < DSTNAT_PRIORITY => {
+                            (Stage::Prerouting, _) if is_verified_base => {
                                 vec![allow.initial.clone()]
                             }
-                            (Stage::Prerouting, Some(value)) if value > DSTNAT_PRIORITY => {
+                            (Stage::Prerouting, Some(value))
+                                if verified_priorities
+                                    .first()
+                                    .is_some_and(|first| value < *first) =>
+                            {
+                                vec![allow.initial.clone()]
+                            }
+                            (Stage::Prerouting, Some(value))
+                                if verified_priorities.last().is_some_and(|last| value > *last) =>
+                            {
                                 vec![translated.clone()]
                             }
                             _ => vec![allow.initial.clone(), translated.clone()],

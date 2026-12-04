@@ -10,7 +10,7 @@ use netlink_packet_core_v07::{
 use netlink_packet_route::{
     AddressFamily,
     address::{AddressAttribute, AddressScope as KernelAddressScope},
-    link::{LinkAttribute, LinkFlags, LinkMessage, State as KernelLinkState},
+    link::{LinkAttribute, LinkFlags, LinkInfo, LinkMessage, State as KernelLinkState},
     route::{RouteAddress, RouteAttribute, RouteType as KernelRouteType},
 };
 use netlink_packet_sock_diag::{
@@ -146,6 +146,10 @@ pub(crate) struct LocalRouteFact {
     /// reader does not name (counted as local, which only widens the
     /// sources).
     pub(crate) may_be_local: bool,
+    /// Whether it may deliver to this host's own sockets: `local`,
+    /// `broadcast`, `anycast`, `multicast`, or a type this reader does not
+    /// name (counted as delivering, which only widens local delivery).
+    pub(crate) delivers_locally: bool,
 }
 
 /// One family's routes for the local sources, or why they are unknown.
@@ -223,10 +227,19 @@ pub(crate) fn local_route_fact(
             | KernelRouteType::Prohibit
             | KernelRouteType::Throw
     );
+    let delivers_locally = !matches!(
+        message.header.kind,
+        KernelRouteType::Unicast
+            | KernelRouteType::BlackHole
+            | KernelRouteType::Unreachable
+            | KernelRouteType::Prohibit
+            | KernelRouteType::Throw
+    );
     Ok(LocalRouteFact {
         destination,
         table,
         may_be_local,
+        delivers_locally,
     })
 }
 
@@ -327,6 +340,16 @@ fn map_links(messages: Vec<LinkMessage>) -> Result<(Vec<NetworkInterface>, bool)
                 InterfaceState::Down
             },
             operational_state: operational_state.unwrap_or(InterfaceState::Unknown),
+            kind: message
+                .attributes
+                .iter()
+                .find_map(|attribute| match attribute {
+                    LinkAttribute::LinkInfo(infos) => infos.iter().find_map(|info| match info {
+                        LinkInfo::Kind(kind) => Some(kind.to_string()),
+                        _ => None,
+                    }),
+                    _ => None,
+                }),
         });
     }
     Ok((records, partial))

@@ -431,7 +431,23 @@ pub(super) fn validate_structure(
                 family,
                 interfaces,
                 managed_resource,
+                bridge_links,
             } => {
+                // Every exempted name but `lo` is a correlated bridge link.
+                let bridges = interfaces
+                    .iter()
+                    .filter(|name| name.as_str() != "lo")
+                    .collect::<BTreeSet<_>>();
+                if bridges
+                    != bridge_links
+                        .iter()
+                        .map(|link| &link.name)
+                        .collect::<BTreeSet<_>>()
+                    || bridge_links.len() != bridges.len()
+                    || bridge_links.iter().any(|link| link.ifindex == 0)
+                {
+                    return Err(unsupported());
+                }
                 if interfaces.is_empty()
                     || !interfaces.iter().all(|name| valid_interface_name(name))
                     || !interfaces.iter().any(|name| name == "lo")
@@ -491,9 +507,13 @@ pub(super) fn validate_structure(
                     PacketPath::Input => {
                         let destination_ok = match destination {
                             Selector::Host(_) => destination_subnets.is_empty(),
-                            // A host-network container listens on this host.
+                            // A host-network container listens on this host:
+                            // only a drop is planned there (an allow would be
+                            // host-wide, see the planner).
                             Selector::Docker(_) => {
-                                destination_subnets.is_empty() && host_address.is_none()
+                                *action == Action::Deny
+                                    && destination_subnets.is_empty()
+                                    && host_address.is_none()
                             }
                             Selector::Cidr(_) | Selector::Zone(_) => {
                                 !destination_subnets.is_empty() && host_address.is_none()
@@ -521,8 +541,13 @@ pub(super) fn validate_structure(
                     PacketPath::Forward => {
                         matches!(destination, Selector::Docker(_))
                             && matches!(action, Action::Allow | Action::Deny)
-                            // Only an allow names the container's bridge.
-                            && (*action == Action::Allow || destination_interfaces.is_empty())
+                            // An allow must name the container's bridge; a
+                            // drop never does.
+                            && (if *action == Action::Allow {
+                                !destination_interfaces.is_empty()
+                            } else {
+                                destination_interfaces.is_empty()
+                            })
                             && destination_subnets.is_empty()
                             && matches!(protocol, Protocol::Tcp | Protocol::Udp)
                             && *requires_conntrack

@@ -44,19 +44,87 @@ fn forward_revalidation_ignores_unknown_reason_text_but_not_target_changes() {
         serde_json::from_value(snapshot["docker"].clone()).unwrap();
     let mut current = current;
     current.collected_at.finished_at += 100;
-    assert!(docker_observations_match_for_forward(&observed, &current));
+    assert!(docker_observations_match_for_forward(
+        &observed, &current, false
+    ));
 
     snapshot["docker"]["containers"][0]["observed_endpoints"][0]["mechanism"] =
         serde_json::json!("Nat");
     let planned: manyfw_core::docker::DockerDiscoveryResult =
         serde_json::from_value(snapshot["docker"].clone()).unwrap();
-    assert!(docker_observations_match_for_forward(&planned, &current));
+    assert!(docker_observations_match_for_forward(
+        &planned, &current, false
+    ));
 
     snapshot["docker"]["containers"][0]["observed_endpoints"][0]["container_addresses"][0]["address"] =
         serde_json::json!("172.18.0.3");
     let changed: manyfw_core::docker::DockerDiscoveryResult =
         serde_json::from_value(snapshot["docker"].clone()).unwrap();
-    assert!(!docker_observations_match_for_forward(&planned, &changed));
+    assert!(!docker_observations_match_for_forward(
+        &planned, &changed, false
+    ));
+}
+
+/// Network revalidation follows the plan's operations, not whether the
+/// snapshot recorded networks (#65 stage-2 audit): an unrelated, empty
+/// network created between planning and Apply never refuses a v1
+/// publication drop, and does refuse a plan whose exemption or allow
+/// depends on Docker's networks.
+#[test]
+fn network_only_drift_refuses_only_plans_that_consume_networks() {
+    use manyfw_core::docker::{
+        CollectionOutcome, NetworkBridge, NetworkDiscovery, NetworkObservation,
+    };
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/empty-snapshot.json")).unwrap();
+    snapshot["docker"]["outcome"] = serde_json::json!("Complete");
+    snapshot["docker"]["completeness"] = serde_json::json!("Complete");
+    let mut planned: manyfw_core::docker::DockerDiscoveryResult =
+        serde_json::from_value(snapshot["docker"].clone()).unwrap();
+    let network = |name: &str, bridge: &str| NetworkObservation {
+        name: name.into(),
+        driver: "bridge".into(),
+        bridge: NetworkBridge::Interface(bridge.into()),
+        subnets: vec!["172.17.0.0/16".parse().unwrap()],
+        gateways: vec!["172.17.0.1".parse().unwrap()],
+    };
+    planned.networks = Some(NetworkDiscovery {
+        outcome: CollectionOutcome::Complete,
+        networks: vec![network("bridge", "docker0")],
+    });
+    let mut current = planned.clone();
+    current
+        .networks
+        .as_mut()
+        .unwrap()
+        .networks
+        .push(network("unrelated", "br-0123456789ab"));
+    // A v1 publication drop does not consume networks.
+    assert!(docker_observations_match_for_forward(
+        &planned, &current, false
+    ));
+    // A v2 exemption or allow does.
+    assert!(!docker_observations_match_for_forward(
+        &planned, &current, true
+    ));
+    assert!(docker_observations_match_for_forward(
+        &planned,
+        &planned.clone(),
+        true
+    ));
+    // A plan that consumes networks needs them observed on both sides.
+    let mut unobserved = planned.clone();
+    unobserved.networks = None;
+    assert!(!docker_observations_match_for_forward(
+        &planned,
+        &unobserved,
+        true
+    ));
+    assert!(docker_observations_match_for_forward(
+        &planned,
+        &unobserved,
+        false
+    ));
 }
 
 #[test]

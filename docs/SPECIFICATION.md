@@ -423,15 +423,45 @@ that carries no destination networks.
 
 | Source \ destination | `host:` | `docker:` | `cidr:` / `zone:` |
 | --- | --- | --- | --- |
-| `zone:`, `cidr:`, `any` | INPUT, as v1 | FORWARD on each DNAT'd publication (`ct status dnat`, `ct original` host address when named, `ct original proto-dst`); INPUT for the identity's host-network containers | FORWARD, matched by the destination's networks of the family and (zone) its interfaces as output interfaces; plus INPUT, matched by the destination networks, when they may hold one of this host's local sources (`plan_local_sources`) or those are unknown |
+| `zone:`, `cidr:`, `any` | INPUT, as v1 | FORWARD on each DNAT'd publication; a drop also on INPUT for the identity's host-network containers (an allow to those is refused) | FORWARD, matched by the destination's networks of the family and (zone) its interfaces as output interfaces; plus INPUT, matched by the destination networks, unless they provably cannot be delivered to this host |
 
+- **Families.** A rule matches the families its protocol (ICMP is IPv4,
+  ICMPv6 IPv6, TCP and UDP both) and its source share. A source that names
+  subnets (a `cidr:`, a zone with subnets) has only their families; one
+  without subnets (an interface-only zone, `any`) has no subnet constraint
+  and spans both. A rule whose protocol and source subnets share no family
+  (ICMPv6 from a zone of IPv4 subnets) is refused; it is never planned
+  without a source match.
 - `any` as a source matches every source of both families (no source
   match).
-- A FORWARD allow to a published Docker service also names the
-  container's bridge as its output interface (resolved from Docker's
-  networks; empty when they were not observed, and the conflict analysis
-  then refuses it under Docker's own FORWARD rules). A FORWARD drop never
-  names it, so a container moved to another network cannot escape it.
+- **INPUT for `cidr:`/`zone:` destinations.** The rule is also planned on
+  INPUT unless no destination network of the family overlaps what this host
+  delivers locally: its addresses, the prefixes of `local`, `broadcast`,
+  `anycast`, `multicast`, and unclassified routes in any table, multicast
+  (`224.0.0.0/4`, `ff00::/8`), and the IPv4 limited broadcast. Local delivery
+  is known only from complete host addresses and routes that include the
+  local table; unknown delivery plans INPUT. Apply repeats the derivation
+  on live routes and refuses, as a stale plan, a FORWARD operation whose
+  destination the live routes may deliver here without the INPUT operation
+  for the same rule, family, and destination; `forward-check` reports it as
+  drift.
+- **Published services.** A FORWARD rule to a published Docker service
+  matches the conntrack original publication (`ct status dnat`, `ct
+  original` host address when named, `ct original proto-dst`). A FORWARD
+  *allow* also matches the translated destination (the observed container
+  addresses, `ip`/`ip6 daddr`, and the container port, `tcp`/`udp dport`)
+  and the container's bridge as output interface, so it admits only
+  connections translated to its own container: of two services on one
+  bridge, it admits one. The bridge must resolve from Docker's networks and
+  correlate with its link (below); an allow whose bridge does not is
+  refused. A FORWARD *drop* never names the bridge or the target, so a
+  recreated, readdressed, or re-networked container cannot escape it.
+- **Host-network containers.** A container in the host network namespace
+  listens on this host's own addresses; an allow to it would be a host-wide
+  INPUT allow of those ports with no evidence of which listeners are the
+  container's. It is refused: name `host:self` (with the ports) for an
+  intentionally host-wide rule. A drop to such a container is planned on
+  INPUT.
 - ADR-0007 4.3: a destination zone that lists only interfaces names every
   address, this host's own among them, and INPUT cannot match an output
   interface; the rule is refused (name `host:` instead, or add subnets).
@@ -453,32 +483,79 @@ family); its presence selects the v2 layout of `inet manyfw`, both chains
   exemption (`meta nfproto <family> iifname { lo, <container bridges> }
   accept`) and the family-scoped default drop.
 
-Under a v2 deny default the FORWARD default closes inbound forwarded traffic,
-Docker-published ports included unless an allow names them; it is planned
-only when Docker's networks were observed completely and every bridge-driver
-network's bridge resolved (`com.docker.network.bridge.name`, else `docker0`
-for the default network, else `br-` and the first 12 characters of the
-network id; `host`, `null`, `overlay`, `macvlan`, and `ipvlan` have none). A
-network whose bridge cannot be resolved, or Docker's networks not observed,
-blocks the forward default; only a host where Docker is unavailable and no
-interface looks like a Docker bridge (`docker0`, `br-` and 12 hex digits)
-exempts `lo` alone. The exemption follows the rules (ADR-0007 4.5
-interpretation): a rule can still restrict traffic from a container bridge,
-and the default never applies to it. A v2 allow default plans no FORWARD
-default. Established connections survive a new deny until they close;
-ManyFW never flushes conntrack.
+These generated operations need the capabilities their matches use, as
+explicit rules do: connection state requires `conntrack`, and the input
+loopback exception and the forward exemption require `interface_matching`.
 
-The v1 layout and every v1 refusal are unchanged for plans without connection
-state. Live verification, interrupted-recovery verification, the checkpoint
-and restore grammar, and the owned-table ownership check accept the v2
-layout (and only with its forward invalid drop present may a forward chain
-hold accepts, exemptions, or defaults). Apply and `apply --dry-run`
-revalidate the planned container bridges against live Docker (a plan that
-exempted only `lo` needs Docker still unavailable) and verify the live DNAT
-of every Docker FORWARD rule, allows included. Apply warns that the v2 deny
-default closes inbound forwarded traffic. Owned tables in this layout are a
-new recovery semantics (`publication-v1+fence-v1+chains-v2`); upgrades stay
-quiescent.
+**Forward default and its exemption.** Under a v2 deny default the FORWARD
+default closes inbound forwarded traffic, Docker-published ports included
+unless an allow names them. It is planned only when Docker's networks were
+observed completely and every bridge-driver network's bridge both resolves
+(`com.docker.network.bridge.name`, else `docker0` for the default network,
+else `br-` and the first 12 characters of the network id; `host`, `null`,
+`overlay`, `macvlan`, and `ipvlan` have none) and correlates with its link in
+this network namespace: exactly one link of that name, of kind `bridge`
+(rtnetlink `IFLA_INFO_KIND`), holding each of the network's IPAM gateways
+with that subnet's prefix length. A network that reports no gateway, an
+unresolved bridge, or a missing, non-bridge, or non-correlating link blocks
+the forward default. Each exemption records the correlated links (`name`,
+`ifindex`, the `bridge_links` of the operation). Only a host where Docker is
+unavailable and no interface looks like a Docker bridge (`docker0`, `br-`
+and 12 hex digits) exempts `lo` alone. The exemption follows the rules
+(ADR-0007 4.5 interpretation): a rule can still restrict traffic from a
+container bridge, and the default never applies to it. A v2 allow default
+plans no FORWARD default. Established connections survive a new deny until
+they close; ManyFW never flushes conntrack.
+
+The plan lists every observed Docker publication a v2 deny default closes
+(`forward_default_closures`: identity, family, protocol, host address and
+port, container port, and the allow rules that reopen it for their sources;
+absent without a FORWARD default). Apply prints the same list in its
+warning and in its JSON output (`forward_default_closures`).
+
+**Ordering of foreign chains.** A schema v2 plan whose foreign ruleset is
+fully observed (structured, every statement read, nothing unanalysable) is
+not refused because several foreign base chains share a hook, nor for
+iptables-save's missing priority metadata: its conflict analysis places
+every base chain by hook and priority (chains of the same or an unknown
+priority in either order), and Apply repeats that analysis on the live
+listing. The plan's explanations name each such hook. Every other plan
+keeps these gates.
+
+**Apply and verification.** The v1 layout and every v1 refusal are
+unchanged for plans without connection state. Live verification,
+interrupted-recovery verification, the checkpoint and restore grammar, and
+the owned-table ownership check accept the v2 layout (and only with its
+forward invalid drop present may a forward chain hold accepts, exemptions,
+or defaults). A checkpoint carrying any v2 rule must hold the emitted order
+whole: input established/related, invalid, loopback, at most one ICMPv6
+accept, the rules, then one default per family; forward established/related,
+invalid, the rules, the exemptions, then the defaults, with exactly one
+exemption and one default for each family with a FORWARD default. Apply and
+`apply --dry-run`:
+
+- revalidate the exempted bridges on live Docker and live links: the same
+  correlation, the same names and ifindexes (a bridge deleted and recreated
+  under its name is refused); a plan that exempted only `lo` needs Docker
+  still unavailable and no live link that looks like a Docker bridge;
+- revalidate the bridge of every v2 allow, and its exact container targets;
+- verify the live DNAT of every Docker FORWARD rule, allows included, and
+  locate the verified rules in the listing the conflict analysis reads: only
+  those occurrences are the expected rewrite, at their base chain's
+  priority (`docs/specs/nftables-by-default.md`, decision 9);
+- compare Docker's networks with the planned observation only when the
+  plan's operations consume them (a v2 exemption, or an allow naming a
+  bridge): a network created between planning and Apply never refuses a v1
+  publication drop.
+
+`forward-check` verifies the same bindings on a confirmed plan (exempted
+links, allow bridges and targets, the INPUT derivation on live routes, the
+publications) and reports `drifted`, or `unknown` when one cannot be read;
+it never reports `in_sync` for one it did not check. Owned tables in this
+layout are a new recovery semantics (`publication-v1+fence-v1+chains-v3`;
+`chains-v2` was the stage-2 build before its audit, whose records this build
+does not recover automatically);
+upgrades stay quiescent.
 
 ### Migrating from v1
 
@@ -582,9 +659,10 @@ there is no repository-relative default policy path.
   always JSON. Docker socket, permission, and partial-source
   failures remain represented in the report or snapshot; discovery never reads
   or writes firewall rules. The Docker observation also records Docker's
-  networks (name, driver, and resolved bridge interface, from the Engine's
-  network listing) when the Engine was reached; older snapshots without them
-  stay valid.
+  networks (name, driver, resolved bridge interface, and IPAM subnets and
+  gateways, from the Engine's network listing) when the Engine was reached,
+  and the host observation each link's kind (`IFLA_INFO_KIND`) when netlink
+  reports it; older snapshots without them stay valid.
 - `manyfw plan --input <planner-input.json> [--bind]` emits a versioned JSON
   planner bundle (`--diagnostic-input` remains an accepted alias). Without
   `--bind` it does not inspect live firewall state, needs no privilege, and
@@ -822,8 +900,11 @@ there is no repository-relative default policy path.
   Upgrades must be quiescent: no pending transaction, and the recovery
   supervisor restarted on the installed binary before the next Apply. Every
   transaction records the recovery semantics it was created under
-  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v2`; `chains-v2`
-  since #65 stage 2, when owned tables may carry the schema v2 layout), and the worker's
+  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v3`; `chains-v2`
+  since #65 stage 2, when owned tables may carry the schema v2 layout, and
+  `chains-v3` since its audit changed that layout: a v2 allow's translated
+  target, the exemption's bound bridge links, the whole-order checkpoint
+  grammar), and the worker's
   arm acknowledgement carries the same semantics with its package version
   and the SHA-256 of its running executable; Apply refuses, before changing
   anything, unless all three match its own. Automatic recovery does not

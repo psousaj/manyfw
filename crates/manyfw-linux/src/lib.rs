@@ -7,10 +7,12 @@ mod procfs;
 mod trust;
 
 pub use firewall::{
-    DockerNatEvidence, DockerNatMapping, FirewallObservationError, IptablesNftDumps,
-    LegacyFirewallObservation, conflicting_port_translations, legacy_observation_from_dump,
-    nft_foreign_ruleset, observe_firewall, observe_iptables_nft_dumps, observe_legacy_firewall,
-    parse_nft_rule_observations, verify_docker_nat_mapping,
+    CapturedFirewall, DockerNatEvidence, DockerNatMapping, FirewallObservationError,
+    IptablesNftDumps, LegacyFirewallObservation, conflicting_port_translations,
+    docker_dnat_identity, legacy_observation_from_dump, nft_foreign_ruleset,
+    observe_captured_firewall, observe_firewall, observe_iptables_nft_dumps,
+    observe_legacy_firewall, parse_nft_rule_observations, verify_docker_nat_mapping,
+    verify_docker_nat_mapping_in,
 };
 pub use trust::executable_trust_violation;
 
@@ -434,6 +436,85 @@ fn local_sources(
     sources.networks.sort();
     sources.networks.dedup();
     sources
+}
+
+/// This namespace's links (with their kinds) and addresses, read-only
+/// through rtnetlink, for correlating Docker's container bridges with their
+/// links. A failed or partial dump is an error: an unreadable link must not
+/// pass for a missing one.
+pub fn link_dumps() -> Result<(Vec<NetworkInterface>, Vec<InterfaceAddress>), String> {
+    let links =
+        netlink::interfaces().map_err(|error| format!("the link dump failed: {error:?}"))?;
+    if links.partial || !links.limitations.is_empty() {
+        return Err(format!(
+            "the link dump is partial ({:?})",
+            links.limitations
+        ));
+    }
+    let addresses = netlink::local_address_dump()?;
+    Ok((links.records, addresses))
+}
+
+/// What this host delivers to its own sockets, read-only, per family, by
+/// the planner's rule (`plan_local_delivery`): its addresses, the prefixes
+/// of routes that may deliver locally in any table, multicast, and (IPv4)
+/// the limited broadcast. A family is unknown (every destination may be
+/// local, with the reason) when the address dump fails or is partial, or
+/// its route dump fails or shows no local table.
+pub fn local_delivery() -> manyfw_core::backend::LocalSources {
+    let routes = netlink::local_routes().unwrap_or_else(|error| {
+        let reason = format!("the route dumps failed: {error:?}");
+        [Err(reason.clone()), Err(reason)]
+    });
+    local_delivery_from(netlink::local_address_dump(), routes)
+}
+
+/// [`local_delivery`] from already-read inputs.
+fn local_delivery_from(
+    addresses: Result<Vec<InterfaceAddress>, String>,
+    routes: [netlink::LocalRouteDump; 2],
+) -> manyfw_core::backend::LocalSources {
+    use manyfw_core::backend::AddressFamily;
+    let mut delivery = manyfw_core::backend::LocalSources::default();
+    for (family, routes) in [AddressFamily::Ipv4, AddressFamily::Ipv6]
+        .into_iter()
+        .zip(routes)
+    {
+        let ipv4 = family == AddressFamily::Ipv4;
+        let mut reasons = Vec::new();
+        let mut networks = manyfw_core::backend::always_local_delivery(family);
+        match &addresses {
+            Ok(addresses) => networks.extend(
+                addresses
+                    .iter()
+                    .filter(|record| record.address.is_ipv4() == ipv4)
+                    .map(|record| ipnet::IpNet::from(record.address)),
+            ),
+            Err(reason) => reasons.push(reason.clone()),
+        }
+        match routes {
+            Ok(routes) => {
+                if !routes.iter().any(|route| route.table == RT_TABLE_LOCAL) {
+                    reasons.push("the route dump shows no local table".into());
+                }
+                networks.extend(
+                    routes
+                        .iter()
+                        .filter(|route| route.delivers_locally)
+                        .map(|route| route.destination.trunc()),
+                );
+            }
+            Err(reason) => reasons.push(reason),
+        }
+        if reasons.is_empty() {
+            delivery.networks.extend(networks);
+        } else {
+            delivery.unknown.push((family, reasons.join("; ")));
+        }
+    }
+    delivery.networks.sort();
+    delivery.networks.dedup();
+    delivery
 }
 
 pub fn collect() -> HostNetworkObservation {

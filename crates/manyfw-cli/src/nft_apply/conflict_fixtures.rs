@@ -181,6 +181,7 @@ impl Fixture {
                 );
                 addresses.into_iter().map(ipnet::IpNet::from).collect()
             }),
+            &[],
         )
     }
 
@@ -502,6 +503,7 @@ fn docker_iptables_host_refuses_an_allow_a_foreign_rule_really_drops() {
                 .map(ipnet::IpNet::from)
                 .collect(),
         ),
+        &[],
     )
     .unwrap_err();
     assert!(
@@ -789,6 +791,7 @@ fn validate(
                 .map(|address| ipnet::IpNet::from(address.parse::<std::net::IpAddr>().unwrap()))
                 .collect(),
         ),
+        &[],
     )
 }
 
@@ -868,6 +871,7 @@ fn packet_suite_routed_masquerade_does_not_refuse_an_allow_from_another_host() {
         &legacy,
         &dumps,
         None,
+        &[],
     )
     .unwrap_err();
     assert!(
@@ -889,6 +893,7 @@ fn packet_suite_routed_masquerade_does_not_refuse_an_allow_from_another_host() {
             &legacy,
             &dumps,
             Some(sources),
+            &[],
         )
     };
     let error = observed(vec![(
@@ -1321,6 +1326,7 @@ fn anyip_local_routes_are_local_sources() {
             &manyfw_linux::LegacyFirewallObservation::default(),
             &manyfw_linux::IptablesNftDumps::default(),
             Some(local.into()),
+            &[],
         )
     };
     run(vec!["192.0.2.10/32".parse().unwrap()])
@@ -1359,6 +1365,7 @@ fn refusal_carries_the_local_sources_reason() {
         &manyfw_linux::LegacyFirewallObservation::default(),
         &manyfw_linux::IptablesNftDumps::default(),
         Some(sources),
+        &[],
     )
     .unwrap_err();
     let message = backend_message(&error);
@@ -1565,11 +1572,99 @@ fn routed_allow(source: &str, destination: &str, port: u16) -> PlanOperation {
     }
 }
 
+/// Where Docker's own DNAT for `host_port` -> `target`:`container_port` is
+/// in `document`, as Apply locates it (`docker_dnat_identity`): the native
+/// rule, or the iptables-nft `DOCKER` rule matching the fixture's dump.
+fn docker_dnat(
+    fixture: &Fixture,
+    document: &serde_json::Value,
+    host_port: u16,
+    target: &str,
+    container_port: u16,
+) -> Vec<manyfw_core::backend::VerifiedDnat> {
+    let mapping = manyfw_linux::DockerNatMapping {
+        host_address: None,
+        host_port,
+        protocol: manyfw_core::docker::TransportProtocol::Tcp,
+        container_port,
+        source_subnets: Vec::new(),
+        targets: vec![target.parse().unwrap()],
+    };
+    let native = document["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry.get("rule"))
+        .find(|rule| {
+            rule["table"] == "docker-bridges"
+                && rule["family"] == "ip"
+                && rule["expr"].as_array().is_some_and(|expressions| {
+                    expressions.iter().any(|expression| {
+                        expression["dnat"]["addr"] == target
+                            && expression["dnat"]["port"] == container_port
+                    }) && expressions.iter().any(|expression| {
+                        expression["match"]["left"]["payload"]["field"] == "dport"
+                            && expression["match"]["right"] == host_port
+                    })
+                })
+        });
+    let (evidence, saved) = match native {
+        Some(rule) => (
+            manyfw_linux::DockerNatEvidence::NftRules(vec![rule.clone()]),
+            String::new(),
+        ),
+        None => {
+            let saved = fixture.v4.unwrap();
+            let line = saved
+                .lines()
+                .find(|line| {
+                    line.contains("-A DOCKER ")
+                        && line.contains(&format!("--dport {host_port} "))
+                        && line.ends_with(&format!("--to-destination {target}:{container_port}"))
+                })
+                .unwrap();
+            (
+                manyfw_linux::DockerNatEvidence::IptablesSaveRules {
+                    program: "iptables-save".into(),
+                    rules: vec![line.into()],
+                },
+                saved.to_owned(),
+            )
+        }
+    };
+    manyfw_linux::docker_dnat_identity(document, &saved, &mapping, &evidence)
+        .expect("Docker's DNAT is located in the listing")
+}
+
 fn validate_forward(
     fixture: &Fixture,
     document: &serde_json::Value,
     operation: PlanOperation,
     dumps: &manyfw_linux::IptablesNftDumps,
+) -> TxResult<()> {
+    // Docker's own mapping of the publication, as the verifier proves it:
+    // the captured fixtures publish 18081 (iptables) and 8080 (nftables) to
+    // 172.17.0.2 ports 8080 and 80. A plan naming another target keeps that
+    // identity, which never exempts a translation to the plan's target.
+    let verified = match &operation {
+        PlanOperation::EnsureRule {
+            host_port: Some(host_port),
+            ..
+        } => {
+            let container_port = if *host_port == 18081 { 8080 } else { 80 };
+            docker_dnat(fixture, document, *host_port, "172.17.0.2", container_port)
+        }
+        _ => Vec::new(),
+    };
+    validate_forward_verified(fixture, document, operation, dumps, &verified)
+}
+
+fn validate_forward_verified(
+    fixture: &Fixture,
+    document: &serde_json::Value,
+    operation: PlanOperation,
+    dumps: &manyfw_linux::IptablesNftDumps,
+    verified: &[manyfw_core::backend::VerifiedDnat],
 ) -> TxResult<()> {
     validate_foreign_rules_with(
         document,
@@ -1583,6 +1678,7 @@ fn validate_forward(
                 .map(ipnet::IpNet::from)
                 .collect(),
         ),
+        verified,
     )
 }
 
@@ -1760,6 +1856,178 @@ fn v2_routed_allow_is_analysed_on_the_forward_path() {
         &empty,
         routed_allow("198.51.100.0/24", "203.0.113.0/24", 443),
         &manyfw_linux::IptablesNftDumps::default(),
+    )
+    .unwrap();
+}
+
+// #65 stage-2 audit: only the verified occurrence of Docker's DNAT, at its
+// base chain's actual priority, is the expected rewrite of a v2 allow.
+
+/// DOCKER_NFTABLES with a foreign `site` table holding `chain`/`rules`.
+fn docker_nftables_with(
+    chain: serde_json::Value,
+    rules: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let mut document = DOCKER_NFTABLES.document();
+    let entries = document["nftables"].as_array_mut().unwrap();
+    entries.push(serde_json::json!({"table":{"family":"ip","name":"site","handle":900}}));
+    entries.push(chain);
+    entries.extend(rules);
+    document
+}
+
+fn docker_nftables_allow() -> PlanOperation {
+    publication_allow("198.51.100.0/24", 8080, "172.17.0.2", 80, Some("docker0"))
+}
+
+#[test]
+fn v2_another_dnat_to_the_same_target_is_not_the_expected_rewrite() {
+    // Another chain translates the same publication port to the same
+    // container target: by target tuple it would pass as Docker's own DNAT;
+    // by identity it is a translation away from the allow's path.
+    let document = docker_nftables_with(
+        chain_json("site", "pre", "prerouting", -150),
+        vec![rule_json(
+            "site",
+            "pre",
+            910,
+            serde_json::json!([port_match(8080), {"dnat":{"addr":"172.17.0.2","port":80}}]),
+        )],
+    );
+    let error = validate_forward(
+        &DOCKER_NFTABLES,
+        &document,
+        docker_nftables_allow(),
+        &DOCKER_NFTABLES.dumps(),
+    )
+    .unwrap_err();
+    let message = backend_message(&error);
+    assert!(
+        message.contains("translates the allowed traffic to 172.17.0.2 port 80")
+            && message.contains("chain pre"),
+        "{message}"
+    );
+    // Without the verifier's identity even Docker's own DNAT is a refusing
+    // rewrite: nothing is exempt by its target alone.
+    let error = validate_forward_verified(
+        &DOCKER_NFTABLES,
+        &DOCKER_NFTABLES.document(),
+        docker_nftables_allow(),
+        &DOCKER_NFTABLES.dumps(),
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        backend_message(&error).contains("translates the allowed traffic"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn v2_same_target_dnat_from_a_nonlocal_original_destination_is_refused() {
+    // The same target, from an original destination that is not this
+    // host's (203.0.113.9): when this host's addresses are not known the
+    // allowed traffic may carry that destination, and the translation is
+    // not Docker's verified one.
+    let document = docker_nftables_with(
+        chain_json("site", "pre", "prerouting", -150),
+        vec![rule_json(
+            "site",
+            "pre",
+            911,
+            serde_json::json!([
+                ip_match("daddr", "203.0.113.9"),
+                port_match(8080),
+                {"dnat":{"addr":"172.17.0.2","port":80}}
+            ]),
+        )],
+    );
+    let verified = docker_dnat(&DOCKER_NFTABLES, &document, 8080, "172.17.0.2", 80);
+    let blocking = |verified: &[manyfw_core::backend::VerifiedDnat]| {
+        let flat =
+            manyfw_linux::parse_nft_rule_observations(document.to_string().as_bytes()).unwrap();
+        let mut structured = manyfw_linux::nft_foreign_ruleset(&document, &DOCKER_NFTABLES.dumps());
+        structured.verified_dnat = verified.to_vec();
+        manyfw_core::backend::analyze_foreign_state(
+            &[docker_nftables_allow()],
+            &flat,
+            Some(&structured),
+        )
+        .blocking
+        .into_iter()
+        .map(|finding| finding.detail)
+        .collect::<Vec<_>>()
+    };
+    let findings = blocking(&verified);
+    assert!(
+        findings.iter().any(|detail| detail.contains("handle 911")
+            && detail.contains("translates the allowed traffic to 172.17.0.2 port 80")),
+        "{findings:#?}"
+    );
+    // Docker's own verified DNAT is not among them.
+    assert!(
+        !findings
+            .iter()
+            .any(|detail| detail.contains("translates") && detail.contains("docker-bridges")),
+        "{findings:#?}"
+    );
+    // At Apply, the same rule is also another translation of the published
+    // port (see `conflicting_port_translations`), whatever the analysis
+    // reaches.
+}
+
+#[test]
+fn v2_dnat_priority_is_the_verified_base_chain_priority() {
+    // Docker's nat chain at a nonstandard priority (-50), and a foreign
+    // filter between it and the assumed dstnat priority (-100): at -75 the
+    // packet is still the publication tuple, which the filter drops. An
+    // assumed -100 would have shown it only the translated traffic.
+    let mut document = docker_nftables_with(
+        chain_json("site", "pre", "prerouting", -75),
+        vec![rule_json(
+            "site",
+            "pre",
+            912,
+            serde_json::json!([port_match(8080), {"drop":null}]),
+        )],
+    );
+    for entry in document["nftables"].as_array_mut().unwrap() {
+        if entry["chain"]["table"] == "docker-bridges" && entry["chain"]["name"] == "nat-PREROUTING"
+        {
+            entry["chain"]["prio"] = serde_json::json!(-50);
+        }
+    }
+    let verified = docker_dnat(&DOCKER_NFTABLES, &document, 8080, "172.17.0.2", 80);
+    assert!(
+        verified
+            .iter()
+            .filter(|identity| identity.family == AddressFamily::Ipv4)
+            .all(|identity| identity.priority == -50 && identity.base_chain == "nat-PREROUTING"),
+        "{verified:?}"
+    );
+    let error = validate_forward(
+        &DOCKER_NFTABLES,
+        &document,
+        docker_nftables_allow(),
+        &DOCKER_NFTABLES.dumps(),
+    )
+    .unwrap_err();
+    assert!(backend_message(&error).contains("handle 912"), "{error:?}");
+    // The same filter dropping only the translated traffic (container port
+    // 80) is reached by the publication tuple at -75, which it does not
+    // match: no conflict there; and without any filter the allow passes.
+    let mut translated_only = document.clone();
+    for entry in translated_only["nftables"].as_array_mut().unwrap() {
+        if entry["rule"]["handle"] == 912 {
+            entry["rule"]["expr"] =
+                serde_json::json!([ip_match("daddr", "172.17.0.2"), port_match(80), {"drop":null}]);
+        }
+    }
+    validate_forward(
+        &DOCKER_NFTABLES,
+        &translated_only,
+        docker_nftables_allow(),
+        &DOCKER_NFTABLES.dumps(),
     )
     .unwrap();
 }
