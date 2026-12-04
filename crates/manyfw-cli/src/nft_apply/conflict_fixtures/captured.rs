@@ -139,8 +139,7 @@ fn kvm_ufw_with_docker_iptables() {
     );
     // issue55_ufw_permitted_allow_applies.
     passes(&UFW_DOCKER_CAPTURED, &allow(22, PEER, Some(GUEST)));
-    // issue55_ufw_dropped_allow_refused: UFW's INPUT drop policy, proven;
-    // firewalld's reject behind it is a further possible conflict.
+    // issue55_ufw_dropped_allow_refused: UFW's INPUT drop policy, proven.
     let message = refused(
         &UFW_DOCKER_CAPTURED,
         &allow(65436, PEER, Some(GUEST)),
