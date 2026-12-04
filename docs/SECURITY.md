@@ -67,7 +67,7 @@ destination route type comes from the local routing table, so re-injection
 (veth pairs between VRFs), VRF devices, and local delivery through routes
 outside the local table are outside the model; undecided matches (`ct
 status`, `fib` reverse-path checks, marks, set lookups, output interfaces)
-and unverified extensions (`rt`, `recent`, `hashlimit`) leave a drop behind
+and unverified extensions (`rt`, `hl`, `recent`, `hashlimit`) leave a drop behind
 them a possible conflict, which refuses every IPv6 allow on a default UFW or
 firewalld host; without a correlating iptables-nft dump xtables rules are
 unknown; an allow that names no destination address may conflict with any

@@ -309,7 +309,7 @@ locally generated traffic to a local address crosses both before it is
 looped back. Refusing whenever those chains hold a possible drop would also
 refuse Docker's nat OUTPUT jump, which drops nothing. Ingress-interface
 matches are undecided there (there is none yet). The sources follow the
-pending scope decision above. Packet-verdicts run 47208229015 refused the
+owner-confirmed scope decision above. Packet-verdicts run 47208229015 refused the
 suite's allow from the peer `192.0.2.2` because of the target namespace's
 routed masquerade (`ip saddr 192.0.2.0/24 ip daddr 198.51.100.0/24`); no
 address of that namespace is `192.0.2.2`, so no allowed traffic is local
@@ -386,9 +386,10 @@ and no-op statements is skipped whatever it matches.
   ports, `ip6 nexthdr`) are undecided, so a drop or reject behind them is a
   possible conflict: firewalld's IPv6 reverse-path filter refuses every IPv6
   allow, and its final reject is possible, not proven.
-- Unverified xtables extensions (`recent`, `hashlimit`, `rt`, ...) are
+- Unverified xtables extensions (`recent`, `hashlimit`, `rt`, `hl`, ...) are
   unknown: UFW's ip6tables `-m rt --rt-type 0 -j DROP` refuses every IPv6
-  allow on a UFW host.
+  allow on a UFW host (confirmed on the real UFW capture, whose ICMPv6
+  accepts also use `hl`).
 - Without the iptables-nft dump, or when it does not correlate, xtables
   extensions are unknown: Docker's DNAT targets and UFW's matches then
   refuse.
@@ -408,25 +409,35 @@ and no-op statements is skipped whatever it matches.
   (from it on after FORWARD), the deciding hook after priority 100, and
   unplaced hooks. Apply always analyses the structured live state.
 
-Measured on the synthesized fixtures (`crates/manyfw-cli/src/nft_apply/
-fixtures/conflicts/`, 7 rulesets x 10 realistic allows, each fixture host
-holding its documented addresses; run with
-`cargo test -p manyfw measure_realistic_allows -- --ignored --nocapture`):
-the earlier analysis refused 66 of 70, this one 45, and no allow the earlier
-analysis admitted is refused now. By first reported cause, the 45 are:
-3 translations of the published port (correct conflicts); 8 proven drops
-UFW applies; 26 possible drops (16 on firewalld hosts, behind its
-undecided `ct status dnat` accept or its IPv6 reverse-path filter; 5 on
-Docker hosts, its per-container raw drop for allows that name no
-destination; 5 on UFW hosts, for allows that name no destination or no
-loopback interface); 4 UFW IPv6 allows behind the unverified `rt` match; and
-4 caused by the fail-closed decisions themselves: source translation of the
-bridge subnet on the local path (decision 1, 2 allows) and the pre-image
-check on the container port for an allow that names no destination
-(decision 1c, 2; Docker's raw drop refuses them too). Only the 2
-bridge-subnet allows are refused by a fail-closed decision alone. Without a
-correlating iptables-nft dump, the pre-image check also refuses every allow
-on an iptables-mode Docker host, because its DNAT targets are then unknown.
+Proved in KVM run 47245246082 on candidate `af6fb0c` (Ubuntu 24.04 guest):
+every issue #55 scenario in `docs/TEST-MATRIX.md` passed, and the real
+captures of its six host shapes are fixtures
+(`crates/manyfw-cli/src/nft_apply/fixtures/conflicts/captured/`) on which
+the planner and Apply validation reproduce each scenario's outcome and
+refusal text. No real listing was unanalysable, and every match in them is
+either read exactly or one of the undecided kinds listed below: `ct status`,
+the `fib` reverse-path check, `meta nfproto`, `meta l4proto` against a set,
+ICMP and ICMPv6 types, UDP source ports, native `limit`, output interfaces,
+and the unverified `rt` and `hl` matches.
+
+Measured with `cargo test -p manyfw measure_realistic_allows -- --ignored
+--nocapture` over 6 synthesized and 6 captured rulesets x 11 realistic
+allows (each fixture host holding its documented or captured addresses):
+78 of 132 refused, 44 of the 66 on synthesized and 34 of the 66 on captured
+rulesets. (Before the captures, 7 synthesized rulesets x 10 allows: the
+earlier analysis refused 66 of 70 and this one 45, and no allow the earlier
+analysis admitted was refused.) On the captured hosts, by first reported
+cause: 3 translations of the published port (correct conflicts); 5 proven
+drops by UFW's INPUT policy; 9 possible drops on the firewalld host, behind
+its undecided `ct status dnat` accept or its IPv6 reverse-path filter; 2
+possible drops on the UFW host for allows that name no destination; 9
+possible drops on the Docker hosts, its per-container raw drop for allows
+that name no destination; 2 UFW IPv6 allows behind the unverified `rt`
+match; and 4 bridge-subnet allows refused by source translation on the
+local path (decision 1), the only refusals a fail-closed decision causes
+alone. Without a correlating iptables-nft dump, the pre-image check also
+refuses every allow on an iptables-mode Docker host, because its DNAT
+targets are then unknown.
 
 ## Testing Decisions
 

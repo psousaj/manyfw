@@ -459,7 +459,7 @@
     "expr": [
      {
       "match": {
-       "op": "==",
+       "op": "in",
        "left": {
         "ct": {
          "key": "state"
@@ -586,7 +586,7 @@
     "expr": [
      {
       "match": {
-       "op": "==",
+       "op": "in",
        "left": {
         "ct": {
          "key": "state"
@@ -1125,7 +1125,7 @@
     "expr": [
      {
       "match": {
-       "op": "==",
+       "op": "in",
        "left": {
         "ct": {
          "key": "state"
@@ -1252,7 +1252,7 @@
     "expr": [
      {
       "match": {
-       "op": "==",
+       "op": "in",
        "left": {
         "ct": {
          "key": "state"

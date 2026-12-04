@@ -846,17 +846,6 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "udp"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
         "payload": {
          "protocol": "udp",
          "field": "dport"
@@ -886,17 +875,6 @@
     "chain": "ufw-after-input",
     "handle": 67,
     "expr": [
-     {
-      "match": {
-       "op": "==",
-       "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "udp"
-      }
-     },
      {
       "match": {
        "op": "==",
@@ -934,17 +912,6 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "tcp"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
         "payload": {
          "protocol": "tcp",
          "field": "dport"
@@ -974,17 +941,6 @@
     "chain": "ufw-after-input",
     "handle": 69,
     "expr": [
-     {
-      "match": {
-       "op": "==",
-       "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "tcp"
-      }
-     },
      {
       "match": {
        "op": "==",
@@ -1022,17 +978,6 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "udp"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
         "payload": {
          "protocol": "udp",
          "field": "dport"
@@ -1062,17 +1007,6 @@
     "chain": "ufw-after-input",
     "handle": 71,
     "expr": [
-     {
-      "match": {
-       "op": "==",
-       "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "udp"
-      }
-     },
      {
       "match": {
        "op": "==",
@@ -1134,9 +1068,10 @@
     "handle": 73,
     "expr": [
      {
-      "xt": {
-       "type": "match",
-       "name": "limit"
+      "limit": {
+       "rate": 3,
+       "burst": 10,
+       "per": "minute"
       }
      },
      {
@@ -1162,9 +1097,10 @@
     "handle": 74,
     "expr": [
      {
-      "xt": {
-       "type": "match",
-       "name": "limit"
+      "limit": {
+       "rate": 3,
+       "burst": 10,
+       "per": "minute"
       }
      },
      {
@@ -1218,8 +1154,9 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
+        "payload": {
+         "protocol": "ip",
+         "field": "protocol"
         }
        },
        "right": "icmp"
@@ -1254,8 +1191,9 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
+        "payload": {
+         "protocol": "ip",
+         "field": "protocol"
         }
        },
        "right": "icmp"
@@ -1290,8 +1228,9 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
+        "payload": {
+         "protocol": "ip",
+         "field": "protocol"
         }
        },
        "right": "icmp"
@@ -1326,8 +1265,9 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
+        "payload": {
+         "protocol": "ip",
+         "field": "protocol"
         }
        },
        "right": "icmp"
@@ -1490,8 +1430,9 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
+        "payload": {
+         "protocol": "ip",
+         "field": "protocol"
         }
        },
        "right": "icmp"
@@ -1526,8 +1467,9 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
+        "payload": {
+         "protocol": "ip",
+         "field": "protocol"
         }
        },
        "right": "icmp"
@@ -1562,8 +1504,9 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
+        "payload": {
+         "protocol": "ip",
+         "field": "protocol"
         }
        },
        "right": "icmp"
@@ -1598,8 +1541,9 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
+        "payload": {
+         "protocol": "ip",
+         "field": "protocol"
         }
        },
        "right": "icmp"
@@ -1630,17 +1574,6 @@
     "chain": "ufw-before-input",
     "handle": 89,
     "expr": [
-     {
-      "match": {
-       "op": "==",
-       "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "udp"
-      }
-     },
      {
       "match": {
        "op": "==",
@@ -1721,17 +1654,6 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "udp"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
         "payload": {
          "protocol": "udp",
          "field": "dport"
@@ -1769,17 +1691,6 @@
         }
        },
        "right": "239.255.255.250"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "udp"
       }
      },
      {
@@ -1911,9 +1822,10 @@
     "handle": 97,
     "expr": [
      {
-      "xt": {
-       "type": "match",
-       "name": "limit"
+      "limit": {
+       "rate": 3,
+       "burst": 10,
+       "per": "minute"
       }
      },
      {
@@ -1945,9 +1857,10 @@
       }
      },
      {
-      "xt": {
-       "type": "match",
-       "name": "limit"
+      "limit": {
+       "rate": 3,
+       "burst": 10,
+       "per": "minute"
       }
      },
      {
@@ -1970,9 +1883,10 @@
     "handle": 99,
     "expr": [
      {
-      "xt": {
-       "type": "match",
-       "name": "limit"
+      "limit": {
+       "rate": 3,
+       "burst": 10,
+       "per": "minute"
       }
      },
      {
@@ -2073,9 +1987,10 @@
     "handle": 103,
     "expr": [
      {
-      "xt": {
-       "type": "match",
-       "name": "limit"
+      "limit": {
+       "rate": 3,
+       "burst": 10,
+       "per": "minute"
       }
      },
      {
@@ -2179,8 +2094,9 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
+        "payload": {
+         "protocol": "ip",
+         "field": "protocol"
         }
        },
        "right": "tcp"
@@ -2215,8 +2131,9 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
+        "payload": {
+         "protocol": "ip",
+         "field": "protocol"
         }
        },
        "right": "udp"
@@ -2247,17 +2164,6 @@
     "chain": "ufw-user-input",
     "handle": 110,
     "expr": [
-     {
-      "match": {
-       "op": "==",
-       "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "tcp"
-      }
-     },
      {
       "match": {
        "op": "==",
@@ -2293,17 +2199,6 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "tcp"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
         "payload": {
          "protocol": "tcp",
          "field": "dport"
@@ -2332,9 +2227,10 @@
     "handle": 112,
     "expr": [
      {
-      "xt": {
-       "type": "match",
-       "name": "limit"
+      "limit": {
+       "rate": 3,
+       "burst": 5,
+       "per": "minute"
       }
      },
      {
@@ -2432,17 +2328,6 @@
         }
        },
        "right": "docker0"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "tcp"
       }
      },
      {
@@ -2859,17 +2744,6 @@
         }
        },
        "right": "docker0"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "tcp"
       }
      },
      {
@@ -3661,17 +3535,6 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "udp"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
         "payload": {
          "protocol": "udp",
          "field": "dport"
@@ -3701,17 +3564,6 @@
     "chain": "ufw6-after-input",
     "handle": 193,
     "expr": [
-     {
-      "match": {
-       "op": "==",
-       "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "udp"
-      }
-     },
      {
       "match": {
        "op": "==",
@@ -3749,17 +3601,6 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "tcp"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
         "payload": {
          "protocol": "tcp",
          "field": "dport"
@@ -3789,17 +3630,6 @@
     "chain": "ufw6-after-input",
     "handle": 195,
     "expr": [
-     {
-      "match": {
-       "op": "==",
-       "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "tcp"
-      }
-     },
      {
       "match": {
        "op": "==",
@@ -3837,17 +3667,6 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "udp"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
         "payload": {
          "protocol": "udp",
          "field": "dport"
@@ -3877,17 +3696,6 @@
     "chain": "ufw6-after-input",
     "handle": 197,
     "expr": [
-     {
-      "match": {
-       "op": "==",
-       "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "udp"
-      }
-     },
      {
       "match": {
        "op": "==",
@@ -3922,9 +3730,10 @@
     "handle": 198,
     "expr": [
      {
-      "xt": {
-       "type": "match",
-       "name": "limit"
+      "limit": {
+       "rate": 3,
+       "burst": 10,
+       "per": "minute"
       }
      },
      {
@@ -4262,17 +4071,6 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "udp"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
         "payload": {
          "protocol": "udp",
          "field": "sport"
@@ -4322,17 +4120,6 @@
         }
        },
        "right": "ff02::fb"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "udp"
       }
      },
      {
@@ -4470,9 +4257,10 @@
       }
      },
      {
-      "xt": {
-       "type": "match",
-       "name": "limit"
+      "limit": {
+       "rate": 3,
+       "burst": 10,
+       "per": "minute"
       }
      },
      {
@@ -4495,9 +4283,10 @@
     "handle": 216,
     "expr": [
      {
-      "xt": {
-       "type": "match",
-       "name": "limit"
+      "limit": {
+       "rate": 3,
+       "burst": 10,
+       "per": "minute"
       }
      },
      {
@@ -4655,17 +4444,6 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "tcp"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
         "payload": {
          "protocol": "tcp",
          "field": "dport"
@@ -4693,17 +4471,6 @@
     "chain": "ufw6-user-input",
     "handle": 223,
     "expr": [
-     {
-      "match": {
-       "op": "==",
-       "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "tcp"
-      }
-     },
      {
       "match": {
        "op": "==",

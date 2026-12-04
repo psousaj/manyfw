@@ -6,11 +6,12 @@ or changed to produce it. Run from anywhere with `python3 -I -B synthesize.py`;
 output is deterministic.
 
 Sources (see README.md):
-- iptables-nft JSON shapes follow the real capture
-  `../docker-iptables-mode-ruleset.json` (Docker 29.10.1, KVM run
-  46974958800): `-i/-o/-s/-d/-p/--dport` are native expressions, other
-  extensions are `xt` objects naming only the extension, and every rule ends
-  in a counter before its verdict.
+- iptables-nft JSON shapes follow the real captures in `captured/` (KVM run
+  47245246082; iptables-nft 1.8.10, nft 1.0.9) and
+  `../docker-iptables-mode-ruleset.json` (KVM run 46974958800):
+  `-i/-o/-s/-d/-p/--dport` and `-m limit` are native expressions (`-p` left
+  out before a port match), other extensions are `xt` objects naming only the
+  extension, and every rule ends in a counter before its verdict.
 - Docker rules: moby `daemon/libnetwork/drivers/bridge/internal/{iptabler,
   nftabler}/testdata` goldens (gwm=nat, icc=true, masq=true, hairpin=false),
   renamed to the default bridge `docker0`, 172.17.0.0/16, container
@@ -60,13 +61,22 @@ def address(value, family):
     return value
 
 
-def match(left, right, negated=False):
-    return {"match": {"op": "!=" if negated else "==", "left": left, "right": right}}
+def match(left, right, negated=False, op="=="):
+    return {"match": {"op": "!=" if negated else op, "left": left, "right": right}}
+
+
+LIMIT_UNITS = {"sec": "second", "second": "second", "min": "minute", "minute": "minute",
+               "hour": "hour", "day": "day"}
 
 
 def iptables_nft_expressions(tokens, family, chains):
-    """The nft JSON iptables-nft stores for one `-A` rule (after the chain)."""
+    """The nft JSON iptables-nft stores for one `-A` rule (after the chain),
+    as iptables-nft 1.8.10 and nft 1.0.9 list it (KVM run 47245246082):
+    `-p` is `ip protocol` in an ip table and `meta l4proto` in an ip6 table,
+    and is left out before a `-m tcp`/`-m udp` port match, which implies it;
+    `-m limit` is a native `limit` statement."""
     exprs = []
+    protocol_index = None
     comment = None
     negate = False
     i = 0
@@ -91,7 +101,10 @@ def iptables_nft_expressions(tokens, family, chains):
             i += 2
         elif token == "-p":
             protocol = value
-            exprs.append(match({"meta": {"key": "l4proto"}}, value, negate))
+            protocol_index = None if negate else len(exprs)
+            left = ({"payload": {"protocol": "ip", "field": "protocol"}} if family == "ip"
+                    else {"meta": {"key": "l4proto"}})
+            exprs.append(match(left, value, negate))
             i += 2
         elif token == "-m":
             module = value
@@ -117,8 +130,17 @@ def iptables_nft_expressions(tokens, family, chains):
                         right = {"range": [int(start), int(end)]}
                     else:
                         right = int(arg)
+                    if protocol_index is not None:
+                        # The port match's own dependency replaces `-p`.
+                        exprs.pop(protocol_index)
+                        protocol_index = None
                     exprs.append(match({"payload": {"protocol": module, "field": field}}, right, neg))
                     j += 2
+            elif module == "limit":
+                rate, per = options[options.index("--limit") + 1].split("/")
+                burst = (int(options[options.index("--limit-burst") + 1])
+                         if "--limit-burst" in options else 5)
+                exprs.append({"limit": {"rate": int(rate), "burst": burst, "per": LIMIT_UNITS[per]}})
             else:
                 exprs.append({"xt": {"type": "match", "name": module}})
         elif token in ("-j", "-g"):
@@ -481,7 +503,7 @@ def docker_bridges(family, handles):
              match({"meta": {"key": "iifname"}}, "docker0", True), COUNTER, {"drop": None},
              comment="DROP DIRECT ACCESS"),
         rule(family, t, "filter-forward-in__docker0", handles,
-             match({"ct": {"key": "state"}}, ["established", "related"]), COUNTER, {"accept": None}),
+             match({"ct": {"key": "state"}}, ["established", "related"], op="in"), COUNTER, {"accept": None}),
         rule(family, t, "filter-forward-in__docker0", handles,
              match({"meta": {"key": "iifname"}}, "docker0"), COUNTER, {"accept": None},
              comment="ICC"),
@@ -492,7 +514,7 @@ def docker_bridges(family, handles):
         rule(family, t, "filter-forward-in__docker0", handles, COUNTER, {"drop": None},
              comment="UNPUBLISHED PORT DROP"),
         rule(family, t, "filter-forward-out__docker0", handles,
-             match({"ct": {"key": "state"}}, ["established", "related"]), COUNTER, {"accept": None}),
+             match({"ct": {"key": "state"}}, ["established", "related"], op="in"), COUNTER, {"accept": None}),
         rule(family, t, "filter-forward-out__docker0", handles, COUNTER, {"accept": None},
              comment="OUTGOING"),
         rule(family, t, "nat-postrouting-out__docker0", handles,
@@ -566,13 +588,13 @@ def firewalld(handles, docker_zone=False):
     r("filter_INPUT", est, {"accept": None})
     r("filter_INPUT", dnat, {"accept": None})
     r("filter_INPUT", match({"meta": {"key": "iifname"}}, "lo"), {"accept": None})
-    r("filter_INPUT", match({"ct": {"key": "state"}}, {"set": ["invalid"]}), {"drop": None})
+    r("filter_INPUT", match({"ct": {"key": "state"}}, "invalid", op="in"), {"drop": None})
     r("filter_INPUT", jump("filter_INPUT_dispatch"))
     r("filter_INPUT", reject)
     r("filter_FORWARD", est, {"accept": None})
     r("filter_FORWARD", dnat, {"accept": None})
     r("filter_FORWARD", match({"meta": {"key": "iifname"}}, "lo"), {"accept": None})
-    r("filter_FORWARD", match({"ct": {"key": "state"}}, {"set": ["invalid"]}), {"drop": None})
+    r("filter_FORWARD", match({"ct": {"key": "state"}}, "invalid", op="in"), {"drop": None})
     r("filter_FORWARD", rfc3964, reject6)
     r("filter_FORWARD", jump("filter_FORWARD_dispatch"))
     r("filter_FORWARD", reject)
@@ -653,9 +675,8 @@ def emit_iptables(stem, v4, v6, extra=()):
 
 
 def main():
-    v4, v6 = docker_dumps()
-    emit_iptables("docker-iptables-published", v4, v6)
-
+    # Docker in iptables mode alone is a real capture now
+    # (captured/docker-iptables-published-*); its rules are still used below.
     ufw_v4 = filter_table(UFW_POLICIES, UFW_V4_CHAINS, UFW_HOOKS + UFW_V4_RULES)
     ufw_v6 = filter_table(UFW_POLICIES, UFW_V6_CHAINS, UFW_V6_HOOKS + UFW_V6_RULES)
     emit_iptables("ufw", ufw_v4, ufw_v6)

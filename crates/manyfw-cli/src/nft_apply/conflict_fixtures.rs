@@ -1,5 +1,6 @@
 //! Planner and Apply-validation coverage of the issue #55 fixtures in
-//! `fixtures/conflicts/` (synthesized; see the README there). Each fixture
+//! `fixtures/conflicts/` (synthesized, and real captures in `captured/`; see
+//! the README there and the `captured` module). Each fixture
 //! has allows that must pass and allows a real foreign drop, reject, or
 //! translation defeats, which must be refused.
 
@@ -22,22 +23,35 @@ fn backend_message(error: &TransactionError) -> &str {
 struct Fixture {
     /// The addresses the modelled host holds (loopback is implied).
     local: &'static [&'static str],
+    /// A captured `ip -j address show`, whose addresses replace `local`.
+    addresses_json: Option<&'static str>,
+    /// A captured `/proc/net/ip_tables_names` (`filter` otherwise).
+    legacy_tables_v4: Option<&'static str>,
     ruleset: &'static str,
     v4: Option<&'static str>,
     v6: Option<&'static str>,
     legacy_v4: Option<&'static str>,
 }
 
+/// Docker in iptables mode publishing 18081 to container 172.17.0.2:8080:
+/// the real capture (KVM run 47245246082), which replaced the synthesized
+/// fixture of the same shape.
 const DOCKER_IPTABLES: Fixture = Fixture {
-    local: &["192.0.2.10", "172.17.0.1", "2001:db8::10"],
-    ruleset: include_str!("fixtures/conflicts/docker-iptables-published-ruleset.json"),
+    local: &[],
+    ruleset: include_str!("fixtures/conflicts/captured/docker-iptables-published-ruleset.json"),
     v4: Some(include_str!(
-        "fixtures/conflicts/docker-iptables-published-iptables-save-v4.txt"
+        "fixtures/conflicts/captured/docker-iptables-published-iptables-save-v4.txt"
     )),
     v6: Some(include_str!(
-        "fixtures/conflicts/docker-iptables-published-ip6tables-save-v6.txt"
+        "fixtures/conflicts/captured/docker-iptables-published-ip6tables-save-v6.txt"
     )),
     legacy_v4: None,
+    addresses_json: Some(include_str!(
+        "fixtures/conflicts/captured/docker-iptables-published-addresses.json"
+    )),
+    legacy_tables_v4: Some(include_str!(
+        "fixtures/conflicts/captured/docker-iptables-published-legacy-tables-v4.txt"
+    )),
 };
 const DOCKER_NFTABLES: Fixture = Fixture {
     local: &["192.0.2.10", "172.17.0.1", "2001:db8::10"],
@@ -45,6 +59,8 @@ const DOCKER_NFTABLES: Fixture = Fixture {
     v4: None,
     v6: None,
     legacy_v4: None,
+    addresses_json: None,
+    legacy_tables_v4: None,
 };
 const UFW: Fixture = Fixture {
     local: &["192.0.2.10", "2001:db8::10"],
@@ -52,6 +68,8 @@ const UFW: Fixture = Fixture {
     v4: Some(include_str!("fixtures/conflicts/ufw-iptables-save-v4.txt")),
     v6: Some(include_str!("fixtures/conflicts/ufw-ip6tables-save-v6.txt")),
     legacy_v4: None,
+    addresses_json: None,
+    legacy_tables_v4: None,
 };
 const UFW_DOCKER: Fixture = Fixture {
     local: &["192.0.2.10", "172.17.0.1", "2001:db8::10"],
@@ -63,6 +81,8 @@ const UFW_DOCKER: Fixture = Fixture {
         "fixtures/conflicts/ufw-docker-ip6tables-save-v6.txt"
     )),
     legacy_v4: None,
+    addresses_json: None,
+    legacy_tables_v4: None,
 };
 const FIREWALLD: Fixture = Fixture {
     local: &["192.0.2.10", "2001:db8::10"],
@@ -70,6 +90,8 @@ const FIREWALLD: Fixture = Fixture {
     v4: None,
     v6: None,
     legacy_v4: None,
+    addresses_json: None,
+    legacy_tables_v4: None,
 };
 const FIREWALLD_DOCKER: Fixture = Fixture {
     local: &["192.0.2.10", "172.17.0.1", "2001:db8::10"],
@@ -81,6 +103,8 @@ const FIREWALLD_DOCKER: Fixture = Fixture {
         "fixtures/conflicts/firewalld-docker-ip6tables-save-v6.txt"
     )),
     legacy_v4: None,
+    addresses_json: None,
+    legacy_tables_v4: None,
 };
 const LEGACY: Fixture = Fixture {
     local: &["192.0.2.10", "2001:db8::10"],
@@ -90,10 +114,20 @@ const LEGACY: Fixture = Fixture {
     legacy_v4: Some(include_str!(
         "fixtures/conflicts/legacy-active-iptables-legacy-save-v4.txt"
     )),
+    addresses_json: None,
+    legacy_tables_v4: None,
 };
 
 impl Fixture {
     fn addresses(&self) -> Vec<std::net::IpAddr> {
+        if let Some(json) = self.addresses_json {
+            let interfaces: Vec<serde_json::Value> = serde_json::from_str(json).unwrap();
+            return interfaces
+                .iter()
+                .flat_map(|interface| interface["addr_info"].as_array().unwrap().iter())
+                .map(|info| info["local"].as_str().unwrap().parse().unwrap())
+                .collect();
+        }
         self.local
             .iter()
             .map(|address| address.parse().unwrap())
@@ -116,7 +150,10 @@ impl Fixture {
             Some(dump) => manyfw_linux::legacy_observation_from_dump(
                 dump.as_bytes(),
                 AddressFamily::Ipv4,
-                &["filter".to_owned()],
+                &self.legacy_tables_v4.map_or_else(
+                    || vec!["filter".to_owned()],
+                    |tables| tables.lines().map(str::to_owned).collect(),
+                ),
             )
             .expect("legacy fixture parses"),
             None => manyfw_linux::LegacyFirewallObservation::default(),
@@ -405,14 +442,14 @@ fn docker_iptables_published_port_refuses_the_published_port() {
     // INPUT, so an allow for it on this host is a conflict.
     refused(
         &DOCKER_IPTABLES,
-        &allow(8080, "198.51.100.0/24", Some("192.0.2.10")),
+        &allow(18081, "198.51.100.0/24", Some("192.0.2.10")),
         "foreign_drop_conflict",
-        &["table nat chain DOCKER", "172.17.0.2 port 80"],
+        &["table nat chain DOCKER", "172.17.0.2 port 8080"],
     );
     // Without the dump the DNAT target is opaque: still refused.
     let error = DOCKER_IPTABLES
         .apply_with(
-            &allow(8080, "198.51.100.0/24", Some("192.0.2.10")),
+            &allow(18081, "198.51.100.0/24", Some("192.0.2.10")),
             &manyfw_linux::IptablesNftDumps::default(),
         )
         .unwrap_err();
@@ -428,7 +465,7 @@ fn docker_iptables_published_port_refuses_the_published_port() {
     // traffic to the container address, which Docker's raw drop discards.
     refused(
         &DOCKER_IPTABLES,
-        &allow(80, "198.51.100.0/24", None),
+        &allow(8080, "198.51.100.0/24", None),
         "foreign_drop_possible_conflict",
         &["table raw chain PREROUTING"],
     );
@@ -652,14 +689,15 @@ fn legacy_user_chains_are_followed() {
 #[ignore = "measurement report, not a check"]
 fn measure_realistic_allows() {
     let fixtures = [
-        ("docker-iptables", &DOCKER_IPTABLES),
         ("docker-nftables", &DOCKER_NFTABLES),
         ("ufw", &UFW),
         ("ufw-docker", &UFW_DOCKER),
         ("firewalld", &FIREWALLD),
         ("firewalld-docker", &FIREWALLD_DOCKER),
         ("legacy", &LEGACY),
-    ];
+    ]
+    .into_iter()
+    .chain(captured::CAPTURED);
     let allows = [
         ("ssh from LAN", allow(22, "192.168.1.0/24", None)),
         (
@@ -678,6 +716,10 @@ fn measure_realistic_allows() {
         (
             "published port to host",
             allow(8080, "0.0.0.0/0", Some("192.168.1.10")),
+        ),
+        (
+            "captured published port",
+            allow(18081, "0.0.0.0/0", Some("192.168.1.10")),
         ),
         ("container port, any address", allow(80, "0.0.0.0/0", None)),
         ("loopback", allow(65434, "127.0.0.1/32", Some("127.0.0.1"))),
@@ -1281,3 +1323,5 @@ fn anyip_local_routes_are_local_sources() {
     .unwrap_err();
     assert!(backend_message(&error).contains("chain out"), "{error:?}");
 }
+
+mod captured;

@@ -598,17 +598,13 @@
     "expr": [
      {
       "match": {
-       "op": "==",
+       "op": "in",
        "left": {
         "ct": {
          "key": "state"
         }
        },
-       "right": {
-        "set": [
-         "invalid"
-        ]
-       }
+       "right": "invalid"
       }
      },
      {
@@ -734,17 +730,13 @@
     "expr": [
      {
       "match": {
-       "op": "==",
+       "op": "in",
        "left": {
         "ct": {
          "key": "state"
         }
        },
-       "right": {
-        "set": [
-         "invalid"
-        ]
-       }
+       "right": "invalid"
       }
      },
      {

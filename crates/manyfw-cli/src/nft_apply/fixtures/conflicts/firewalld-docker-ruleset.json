@@ -766,17 +766,13 @@
     "expr": [
      {
       "match": {
-       "op": "==",
+       "op": "in",
        "left": {
         "ct": {
          "key": "state"
         }
        },
-       "right": {
-        "set": [
-         "invalid"
-        ]
-       }
+       "right": "invalid"
       }
      },
      {
@@ -902,17 +898,13 @@
     "expr": [
      {
       "match": {
-       "op": "==",
+       "op": "in",
        "left": {
         "ct": {
          "key": "state"
         }
        },
-       "right": {
-        "set": [
-         "invalid"
-        ]
-       }
+       "right": "invalid"
       }
      },
      {
@@ -2552,17 +2544,6 @@
       "match": {
        "op": "==",
        "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "tcp"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
         "payload": {
          "protocol": "tcp",
          "field": "dport"
@@ -2973,17 +2954,6 @@
         }
        },
        "right": "docker0"
-      }
-     },
-     {
-      "match": {
-       "op": "==",
-       "left": {
-        "meta": {
-         "key": "l4proto"
-        }
-       },
-       "right": "tcp"
       }
      },
      {

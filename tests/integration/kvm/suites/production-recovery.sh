@@ -1970,6 +1970,11 @@ vm_ssh sudo apt-get update
 # Set before installation: even a partial install may start a test-owned manager.
 firewall_manager_test_started=yes
 vm_ssh sudo DEBIAN_FRONTEND=noninteractive apt-get install --no-upgrade -y ufw firewalld
+# Installing firewalld starts it; stop it so the UFW phase (and its captured
+# ruleset) has UFW alone. The firewalld phase below enables it again.
+vm_ssh sudo systemctl disable --now firewalld
+vm_ssh sudo nft list table inet firewalld >/dev/null 2>&1 \
+    && die 'firewalld left its table behind after being stopped for the UFW phase'
 vm_ssh sudo ufw allow 22/tcp
 vm_ssh sudo ufw --force enable
 # (c) Issue #55: UFW over iptables-nft owns INPUT with a drop policy. An allow
