@@ -2283,3 +2283,127 @@ fn plan_is_read_only_with_respect_to_input_fixture() {
     let _ = Planner::plan(&input);
     assert_eq!(input, before);
 }
+
+/// A plain Ubuntu 24.04 host's routes as the rtnetlink reader maps them (see
+/// `the_general_route_reader_reads_real_dumps_completely` in manyfw-linux):
+/// complete, every type classified.
+fn real_host_routes() -> Vec<crate::host::NetworkRoute> {
+    use crate::host::{IpFamily, NetworkRoute, RouteType};
+    let route = |destination: &str,
+                 prefix_length: u8,
+                 gateway: Option<&str>,
+                 table: u32,
+                 metric: Option<u32>,
+                 route_type: RouteType| {
+        let destination: std::net::IpAddr = destination.parse().unwrap();
+        NetworkRoute {
+            family: if destination.is_ipv4() {
+                IpFamily::Ipv4
+            } else {
+                IpFamily::Ipv6
+            },
+            destination,
+            prefix_length,
+            gateway: gateway.map(|value| value.parse().unwrap()),
+            interface_index: Some(2),
+            interface_name: Some("enp0s2".into()),
+            table: Some(table),
+            metric,
+            route_type,
+        }
+    };
+    vec![
+        route(
+            "0.0.0.0",
+            0,
+            Some("10.0.2.2"),
+            254,
+            Some(100),
+            RouteType::Unicast,
+        ),
+        route("10.0.2.0", 24, None, 254, Some(100), RouteType::Unicast),
+        route("172.17.0.0", 16, None, 254, None, RouteType::Unicast),
+        route("10.0.2.15", 32, None, 255, None, RouteType::Local),
+        route("10.0.2.255", 32, None, 255, None, RouteType::Broadcast),
+        route("127.0.0.0", 8, None, 255, None, RouteType::Local),
+        route("fec0::", 64, None, 254, Some(100), RouteType::Unicast),
+        route("::", 0, Some("fe80::2"), 254, Some(100), RouteType::Unicast),
+        route("::1", 128, None, 255, Some(0), RouteType::Local),
+        route("fec0::", 128, None, 255, Some(0), RouteType::Anycast),
+        route("ff00::", 8, None, 255, Some(256), RouteType::Multicast),
+    ]
+}
+
+#[test]
+fn complete_real_host_routes_give_the_plan_a_route_free_host_gives() {
+    // The planner decides nothing from route records beyond their
+    // completeness and, for the local-origin path, which prefixes are local:
+    // a real host's complete routes change no decision.
+    let baseline = input(CapabilityState::Supported);
+    let mut real = baseline.clone();
+    let mut host = real.observation.host();
+    host.routes = crate::fixtures::host_dimension(real_host_routes());
+    real.observation =
+        crate::snapshot::ObservationSnapshot::compose(real.observation.docker(), host);
+    let (expected, plan) = (Planner::plan(&baseline), Planner::plan(&real));
+    assert_eq!(plan.applicability, PlanApplicability::Applicable);
+    assert_eq!(plan.applicability, expected.applicability);
+    assert_eq!(plan.operations, expected.operations);
+    assert_eq!(plan.unknowns, expected.unknowns);
+
+    // The same routes with one the reader cannot represent (a multipath
+    // route marks the dimension partial): the plan is blocked, as before.
+    let mut partial = real.clone();
+    let mut host = partial.observation.host();
+    host.routes.completeness = crate::host::Completeness::Partial;
+    host.routes.outcome = crate::host::CollectionOutcome::Partial;
+    host.routes.limitations = vec![
+        crate::host::Limitation::CurrentNamespaceOnly,
+        crate::host::Limitation::PolicyRoutingIncomplete,
+        crate::host::Limitation::UnsupportedDimension,
+    ];
+    partial.observation =
+        crate::snapshot::ObservationSnapshot::compose(partial.observation.docker(), host);
+    let blocked = Planner::plan(&partial);
+    assert!(matches!(
+        blocked.applicability,
+        PlanApplicability::Blocked { .. }
+    ));
+    assert!(
+        blocked
+            .unknowns
+            .iter()
+            .any(|detail| detail == "host routes coverage is incomplete")
+    );
+}
+
+#[test]
+fn plan_time_local_sources_count_anycast_and_unclassified_routes() {
+    use crate::host::{IpFamily, NetworkRoute, RouteType};
+    let route = |destination: &str, prefix_length: u8, route_type: RouteType| NetworkRoute {
+        family: IpFamily::Ipv6,
+        destination: destination.parse().unwrap(),
+        prefix_length,
+        gateway: None,
+        interface_index: None,
+        interface_name: None,
+        table: Some(255),
+        metric: None,
+        route_type,
+    };
+    let sources = super::host_local_sources(
+        &["::1".parse().unwrap()],
+        &[
+            route("fd00::", 128, RouteType::Anycast),
+            route("ff00::", 8, RouteType::Multicast),
+            route("2001:db8::", 64, RouteType::Other),
+            route("2001:db8:1::", 64, RouteType::Throw),
+        ],
+    )
+    .unwrap();
+    let expected: Vec<ipnet::IpNet> = ["::1/128", "2001:db8::/64", "fd00::/128"]
+        .iter()
+        .map(|value| value.parse().unwrap())
+        .collect();
+    assert_eq!(sources, expected);
+}

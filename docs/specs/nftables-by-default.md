@@ -194,8 +194,9 @@ generated traffic).
   local-origin path of an unknown family ends with the reason
   (`[locally generated traffic was analysed for every allowed source: this
   host's IPv4 local sources are unknown: ...]`). The planner, which does
-  not read the sysctls, uses its snapshot's addresses and routes only when
-  both are complete. When they are known, the local-origin path's allowed traffic is
+  not read the sysctls, uses its snapshot's addresses and routes (`local`,
+  `anycast` and unclassified route types) only when both are complete;
+  Apply re-reads all of it live. When they are known, the local-origin path's allowed traffic is
   analysed only for the allowed sources among them, and that analysis is
   skipped when there is none; but when a source rewrite on that path
   (`snat`, `masquerade`, a field set, or an unknown statement) can produce
@@ -203,9 +204,12 @@ generated traffic).
   run, with the local sources. When a family's local sources are not known,
   every allowed source of it is analysed (`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`).
   Packet-verdicts run 47238659502 still refused the suite's allow: the host
-  observation's route reader marks every route with such an attribute
+  observation's route reader then marked every route with such an attribute
   partial, so every live Linux route dump was partial and the target's
-  local sources were unknown; Apply now reads them with the reader above.
+  local sources were unknown. Apply reads them with the reader above; the
+  host reader now also reads real dumps completely (route record
+  completeness in `docs/specs/issue-4-host-discovery.md`), so the planner
+  can use them too.
 - **Evaluation.** The traffic is carried rule by rule and split exactly on
   every modelled match: protocol, source and destination networks,
   destination ports, input interface names, conntrack state, and destination

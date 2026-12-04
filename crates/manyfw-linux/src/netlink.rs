@@ -436,7 +436,9 @@ pub(crate) fn map_route(
     let mut interface_index = None;
     let mut table = (message.header.table != 0).then_some(u32::from(message.header.table));
     let mut metric = None;
-    let mut partial = !matches!(family, IpFamily::Ipv4 | IpFamily::Ipv6);
+    // A TOS selector or a source prefix (source-specific routing) limits
+    // which packets the route applies to; `NetworkRoute` cannot state it.
+    let mut partial = message.header.tos != 0 || message.header.source_prefix_length != 0;
     for attribute in message.attributes {
         match attribute {
             RouteAttribute::Destination(value) => {
@@ -460,10 +462,26 @@ pub(crate) fn map_route(
             }
             RouteAttribute::Table(value) => table = Some(value),
             RouteAttribute::Priority(value) => metric = Some(value),
-            // These attributes affect path selection or route translation but
-            // are not represented by NetworkRoute. Preserve the observed base
-            // route and mark its dimension partial rather than implying full
-            // route semantics.
+            // Never change the destination, table, type, gateway, output
+            // interface or metric the record states, so no consumer's
+            // decision depends on them (the soundness argument per attribute
+            // is in docs/specs/issue-4-host-discovery.md): the preferred
+            // source picks one of this host's own addresses for locally
+            // generated traffic; the router preference, cache information
+            // (use counters, expiry), expiry and metrics (MTU, hop limit,
+            // congestion parameters) describe or rank the route without
+            // selecting another path.
+            RouteAttribute::PrefSource(_)
+            | RouteAttribute::Preference(_)
+            | RouteAttribute::CacheInfo(_)
+            | RouteAttribute::Expires(_)
+            | RouteAttribute::MulticastExpires(_)
+            | RouteAttribute::Metrics(_) => {}
+            // Every other attribute selects a path the record cannot state
+            // (multipath next hops, next-hop objects, a gateway of another
+            // family, encapsulation, MPLS, a source prefix) or is a route-get
+            // selector, a realm, multicast-forwarding statistics, or unknown:
+            // the record is kept and its dimension marked partial.
             _ => partial = true,
         }
     }
@@ -475,9 +493,13 @@ pub(crate) fn map_route(
         KernelRouteType::Unicast => RouteType::Unicast,
         KernelRouteType::Local => RouteType::Local,
         KernelRouteType::Broadcast => RouteType::Broadcast,
+        KernelRouteType::Anycast => RouteType::Anycast,
+        KernelRouteType::Multicast => RouteType::Multicast,
         KernelRouteType::BlackHole => RouteType::Blackhole,
         KernelRouteType::Unreachable => RouteType::Unreachable,
         KernelRouteType::Prohibit => RouteType::Prohibit,
+        KernelRouteType::Throw => RouteType::Throw,
+        // `unspec`, `nat`, `xresolve`, or a type this reader does not know.
         _ => {
             partial = true;
             RouteType::Other

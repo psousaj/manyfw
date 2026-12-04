@@ -194,6 +194,8 @@ pub struct NetworkRoute {
     pub route_type: RouteType,
 }
 
+/// The kernel route type (`rtm_type`). `Other` is a type this observation
+/// does not classify; a record with it marks its dimension partial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RouteType {
     Unicast,
@@ -202,6 +204,12 @@ pub enum RouteType {
     Unreachable,
     Prohibit,
     Blackhole,
+    /// Delivered locally as anycast (IPv6 subnet-router and anycast
+    /// addresses), sent as unicast.
+    Anycast,
+    Multicast,
+    /// Continue the lookup with the next policy-routing rule.
+    Throw,
     Other,
 }
 

@@ -108,8 +108,9 @@ impl LocalSources {
 const RT_TABLE_LOCAL: u32 = 255;
 
 /// This host's local sources: its addresses and the prefixes of routes that
-/// may deliver locally (`local`, or a type the observation does not name) in
-/// any table (AnyIP), from a complete address and route observation. `None`
+/// may deliver locally (`local`, `anycast`, or a type the observation does
+/// not classify) in any table (AnyIP), from a complete address and route
+/// observation. `None`
 /// when the routes show no local table at all: such a dump (a procfs
 /// fallback, for example) cannot tell that no AnyIP route exists.
 pub fn host_local_sources(
@@ -130,7 +131,9 @@ pub fn host_local_sources(
     for route in routes {
         if matches!(
             route.route_type,
-            crate::host::RouteType::Local | crate::host::RouteType::Other
+            crate::host::RouteType::Local
+                | crate::host::RouteType::Anycast
+                | crate::host::RouteType::Other
         ) {
             sources.push(ipnet::IpNet::new(route.destination, route.prefix_length).ok()?);
         }

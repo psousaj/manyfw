@@ -62,6 +62,16 @@ process sends from another address only through a non-local bind
 (`IP_FREEBIND` needs no privilege); a source rewrite on that path that can
 produce an allowed source the host does not hold restores every allowed
 source (`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`).
+Host route observations are complete when every route attribute is either
+represented or one that no consumer's decision depends on (preferred
+source, router preference, cache information, expiry, metrics; owner
+decision 2026-12-04, argued per attribute in
+[issue-4-host-discovery.md](specs/issue-4-host-discovery.md#route-record-completeness)).
+Path-selecting attributes (multipath and next-hop objects, encapsulation,
+source-specific or TOS routes) and unclassified route types still mark them
+partial, which blocks every plan except a verified Docker NAT FORWARD drop.
+No plan derives a packet path from routes, and policy-routing rules remain
+unobserved (`PolicyRoutingIncomplete`).
 What remains: a packet is judged within one traversal of the hooks and the
 destination route type comes from the local routing table, so re-injection
 (veth pairs between VRFs), VRF devices, and local delivery through routes

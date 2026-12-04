@@ -151,12 +151,13 @@ mod issue55_local_sources {
     use super::super::local_sources;
     use crate::netlink::{LocalRouteDump, local_route_fact, map_route};
     use manyfw_core::backend::AddressFamily;
+    use manyfw_core::host::RouteType as HostRouteType;
     use manyfw_core::host::{AddressScope, InterfaceAddress};
     use netlink_packet_route::{
         AddressFamily as KernelFamily,
         route::{
-            RouteAddress, RouteAttribute, RouteCacheInfo, RouteMessage, RouteNextHop,
-            RoutePreference, RouteType,
+            RouteAddress, RouteAttribute, RouteCacheInfo, RouteLwEnCapType, RouteMessage,
+            RouteMetric, RouteNextHop, RoutePreference, RouteType, RouteVia,
         },
     };
     use std::net::IpAddr;
@@ -398,20 +399,220 @@ mod issue55_local_sources {
         networks
     }
 
+    /// A plain Ubuntu 24.04 host (`ip route show table all`): a DHCP
+    /// default route and its gateway, the connected subnet, a Docker bridge
+    /// route, local and broadcast entries; IPv6 router-advertisement routes
+    /// (prefix and default via a link-local router, with metric, preference,
+    /// cache information carrying the expiry, and a hop-limit metric), the
+    /// link-local prefix, local entries and the multicast route.
+    fn ubuntu_host_routes() -> Vec<RouteMessage> {
+        let gateway = |value: &str| RouteAttribute::Gateway(route_address(value));
+        let dhcp = |extra: Vec<RouteAttribute>| {
+            let mut attributes = vec![RouteAttribute::Priority(100)];
+            attributes.extend(prefsrc("10.0.2.15"));
+            attributes.extend(extra);
+            attributes
+        };
+        let ra = |extra: Vec<RouteAttribute>| {
+            let mut attributes = ipv6_extras(100);
+            attributes.push(RouteAttribute::Metrics(vec![RouteMetric::Hoplimit(64)]));
+            attributes.extend(extra);
+            attributes
+        };
+        vec![
+            route(
+                RouteType::Unicast,
+                MAIN,
+                "0.0.0.0",
+                0,
+                dhcp(vec![gateway("10.0.2.2")]),
+            ),
+            route(RouteType::Unicast, MAIN, "10.0.2.0", 24, dhcp(Vec::new())),
+            route(RouteType::Unicast, MAIN, "10.0.2.2", 32, dhcp(Vec::new())),
+            route(
+                RouteType::Unicast,
+                MAIN,
+                "172.17.0.0",
+                16,
+                prefsrc("172.17.0.1"),
+            ),
+            route(
+                RouteType::Local,
+                LOCAL,
+                "10.0.2.15",
+                32,
+                prefsrc("10.0.2.15"),
+            ),
+            route(
+                RouteType::Broadcast,
+                LOCAL,
+                "10.0.2.255",
+                32,
+                prefsrc("10.0.2.15"),
+            ),
+            route(
+                RouteType::Local,
+                LOCAL,
+                "127.0.0.0",
+                8,
+                prefsrc("127.0.0.1"),
+            ),
+            route(
+                RouteType::Local,
+                LOCAL,
+                "172.17.0.1",
+                32,
+                prefsrc("172.17.0.1"),
+            ),
+            route(
+                RouteType::Broadcast,
+                LOCAL,
+                "172.17.255.255",
+                32,
+                prefsrc("172.17.0.1"),
+            ),
+            route(RouteType::Unicast, MAIN, "fec0::", 64, ra(Vec::new())),
+            route(RouteType::Unicast, MAIN, "fe80::", 64, ipv6_extras(256)),
+            route(
+                RouteType::Unicast,
+                MAIN,
+                "::",
+                0,
+                ra(vec![gateway("fe80::2")]),
+            ),
+            route(RouteType::Local, LOCAL, "::1", 128, ipv6_extras(0)),
+            route(
+                RouteType::Local,
+                LOCAL,
+                "fec0::5054:ff:fe12:3456",
+                128,
+                ipv6_extras(0),
+            ),
+            route(
+                RouteType::Local,
+                LOCAL,
+                "fe80::5054:ff:fe12:3456",
+                128,
+                ipv6_extras(0),
+            ),
+            route(RouteType::Multicast, LOCAL, "ff00::", 8, ipv6_extras(256)),
+        ]
+    }
+
     #[test]
-    fn the_general_route_reader_marks_these_dumps_partial() {
-        // Why the local sources have their own reader: every route here
-        // carries an attribute the host observation does not represent
-        // (KVM run 47238659502 analysed the target's own traffic with every
-        // source).
+    fn the_general_route_reader_reads_real_dumps_completely() {
+        // Before, every route here marked the host route observation partial
+        // (KVM run 47238659502), so the planner blocked every plan built from
+        // a real host. Only the multipath route in the namespace set still
+        // does: its next hops are a path selection a record cannot state.
+        let multipath = "203.0.113.0".parse::<IpAddr>().unwrap();
+        let mut types = std::collections::BTreeSet::new();
         for message in ubuntu_ipv4_routes()
             .into_iter()
             .chain(ubuntu_ipv6_routes())
-            .filter(|message| message.header.table == LOCAL)
+            .chain(ubuntu_host_routes())
         {
-            let (_, incomplete) = map_route(message, &Default::default()).unwrap();
-            assert!(incomplete);
+            let (route, incomplete) = map_route(message, &Default::default()).unwrap();
+            assert_eq!(incomplete, route.destination == multipath, "{route:?}");
+            types.insert(format!("{:?}", route.route_type));
+            if route.destination == "0.0.0.0".parse::<IpAddr>().unwrap() {
+                assert_eq!(route.gateway, Some("10.0.2.2".parse().unwrap()));
+                assert_eq!((route.table, route.metric), (Some(254), Some(100)));
+            }
         }
+        // Every type in these dumps is classified; none is `Other`.
+        assert_eq!(
+            types.into_iter().collect::<Vec<_>>(),
+            ["Anycast", "Broadcast", "Local", "Multicast", "Unicast"]
+        );
+    }
+
+    #[test]
+    fn route_types_are_classified_and_unknown_ones_stay_partial() {
+        for (kind, expected) in [
+            (RouteType::Unicast, HostRouteType::Unicast),
+            (RouteType::Local, HostRouteType::Local),
+            (RouteType::Broadcast, HostRouteType::Broadcast),
+            (RouteType::Anycast, HostRouteType::Anycast),
+            (RouteType::Multicast, HostRouteType::Multicast),
+            (RouteType::BlackHole, HostRouteType::Blackhole),
+            (RouteType::Unreachable, HostRouteType::Unreachable),
+            (RouteType::Prohibit, HostRouteType::Prohibit),
+            (RouteType::Throw, HostRouteType::Throw),
+        ] {
+            let (route, incomplete) = map_route(
+                route(kind, MAIN, "198.51.100.0", 24, Vec::new()),
+                &Default::default(),
+            )
+            .unwrap();
+            assert_eq!((route.route_type, incomplete), (expected, false));
+        }
+        for kind in [
+            RouteType::Unspec,
+            RouteType::Nat,
+            RouteType::ExternalResolve,
+            RouteType::Other(42),
+        ] {
+            let (route, incomplete) = map_route(
+                route(kind, MAIN, "198.51.100.0", 24, Vec::new()),
+                &Default::default(),
+            )
+            .unwrap();
+            assert_eq!((route.route_type, incomplete), (HostRouteType::Other, true));
+        }
+    }
+
+    #[test]
+    fn path_selecting_attributes_still_mark_routes_partial() {
+        let mut hop = RouteNextHop::default();
+        hop.interface_index = 2;
+        let partial = |message: RouteMessage| map_route(message, &Default::default()).unwrap().1;
+        let with =
+            |extra: Vec<RouteAttribute>| route(RouteType::Unicast, MAIN, "198.51.100.0", 24, extra);
+        // Multipath next hops, a next-hop object, a gateway of the other
+        // family, encapsulation, a source prefix.
+        for extra in [
+            vec![RouteAttribute::MultiPath(vec![hop.clone(), hop])],
+            vec![RouteAttribute::NhId(7)],
+            vec![RouteAttribute::Via(RouteVia::Inet6(
+                "fe80::1".parse().unwrap(),
+            ))],
+            vec![RouteAttribute::EncapType(RouteLwEnCapType::Mpls)],
+            vec![RouteAttribute::Source(route_address("192.0.2.0"))],
+            vec![RouteAttribute::Iif(3)],
+            vec![RouteAttribute::Mark(1)],
+        ] {
+            assert!(partial(with(extra.clone())), "{extra:?}");
+        }
+        // A TOS selector or a source prefix in the header.
+        let mut message = with(Vec::new());
+        message.header.tos = 0x10;
+        assert!(partial(message));
+        let mut message = with(Vec::new());
+        message.header.source_prefix_length = 24;
+        assert!(partial(message));
+        // An output interface index 0 and an unreadable gateway, as before.
+        assert!(partial(with(vec![RouteAttribute::Oif(0)])));
+        // The ignored attributes alone, on the same route, do not.
+        assert!(!partial(with(
+            [prefsrc("192.0.2.1"), ipv6_extras(100)]
+                .concat()
+                .into_iter()
+                .chain([
+                    RouteAttribute::Expires(30),
+                    RouteAttribute::Metrics(vec![RouteMetric::Mtu(1400)]),
+                ])
+                .collect()
+        )));
+        // A route in a policy-routing table (Tailscale's 52) is represented
+        // with its table, not partial; the policy-routing rules that select
+        // that table stay a stated `PolicyRoutingIncomplete` limitation.
+        let (route, incomplete) = map_route(
+            route(RouteType::Unicast, 52, "100.64.0.0", 10, Vec::new()),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!((route.table, incomplete), (Some(52), false));
     }
 
     #[test]
