@@ -102,8 +102,9 @@ Consumers of the routes dimension and the fields they use:
 - **Plan-time local sources** (`paths::plan_local_sources`, issues #55 and
   #63): the family, type, table, destination and prefix of each record;
   `local`, `anycast` and unclassified (`Other`) routes in any table are
-  local sources, and a family without a local-table route has unknown local
-  sources. Apply reads its own local sources with a dedicated reader and
+  local sources, and a family with a malformed route record (a destination
+  of the other family, or a prefix too long for it) or without a local-table
+  route has unknown local sources. Apply reads its own local sources with a dedicated reader and
   the same per-family rule.
 - **Snapshot correlation** (`snapshot::correlate_endpoint`): destination and
   prefix (whether a route contains a published host address), type, and the

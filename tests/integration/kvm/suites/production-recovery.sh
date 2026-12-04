@@ -1636,6 +1636,26 @@ issue55_reachable() {
         "${error//$'\n'/ }" >>"$evidence/issue55-reachability.log"
     return "$rc"
 }
+# A negative probe: only a refused connection (curl exit 7) or a timeout (28)
+# counts as the port being blocked. Reachable (0) dies with the given
+# message; any other outcome (an HTTP error, 22, or a probe setup error) is
+# inconclusive and dies too, so a broken probe is never read as a block.
+issue55_expect_blocked() {
+    local label=$1 seconds=$2 reachable_message=$3 rc=0
+    issue55_reachable "$issue55_forward_port" "$seconds" "$label" || rc=$?
+    case "$rc" in
+        # The probe goes through QEMU's user-network hostfwd, which accepts
+        # the host-side connection before it connects to the guest. A guest
+        # drop therefore times out (28) and a guest reject closes the
+        # accepted connection with no HTTP reply (52 empty reply, 56 reset);
+        # 7 is a plain refusal. An HTTP error (22) proves the listener
+        # answered, so it never counts as blocked. The caller has already
+        # confirmed the listener is listening.
+        7 | 28 | 52 | 56) return 0 ;;
+        0) die "$reachable_message" ;;
+        *) die "the tcp/65436 probe $label is inconclusive: curl exit $rc (see issue55-reachability.log); only a refused (7), timed-out (28), or closed-without-reply (52, 56) connection counts as blocked" ;;
+    esac
+}
 # Whether the guest's tcp/65436 listener is still listening (its unit active
 # and a listening socket): an unreachable port is attributed to a firewall
 # only when it is.
@@ -1753,9 +1773,8 @@ NFT
     # The foreign rule really drops it (the listener still listening).
     issue55_listener_listening foreign-drop \
         || die 'the tcp/65436 listener is not listening; its unreachability would not be the foreign drop'
-    if issue55_reachable "$issue55_forward_port" 3 foreign-drop-negative; then
-        die 'tcp/65436 is still reachable through the foreign drop'
-    fi
+    issue55_expect_blocked foreign-drop-negative 3 \
+        'tcp/65436 is still reachable through the foreign drop'
     issue55_expect_refusal issue55-foreign-drop \
         'conflicts with foreign rule table issue55_foreign chain input hook Input priority 0'
     vm_ssh sudo /usr/sbin/nft delete table inet issue55_foreign
@@ -2068,9 +2087,8 @@ grep -Eq '^[[:space:]]*services:.*(^|[[:space:]])ssh([[:space:]]|$)' \
 # firewalld's doing.
 issue55_listener_listening firewalld-started \
     || die 'the tcp/65436 listener stopped listening across the firewalld restart'
-if issue55_reachable "$issue55_forward_port" 3 firewalld-started-negative; then
-    die 'tcp/65436 is reachable although firewalld does not permit it'
-fi
+issue55_expect_blocked firewalld-started-negative 3 \
+    'tcp/65436 is reachable although firewalld does not permit it'
 issue55_bundle issue55-firewalld-dropped 65436 "$issue55_guest_address" -
 # The refusal names the firewalld table on the input hook at firewalld's
 # priority (filter + 10) as a possible conflict; the chain and handle vary

@@ -198,16 +198,18 @@ generated traffic).
   carries every note of the analysis once, whichever finding it reports
   (issue #63). The planner derives
   them per family by the same rule (`paths::plan_local_sources`): a family
-  is known only when the snapshot's addresses and routes are complete, its
-  routes include the local table for that family, every route prefix is
-  valid, and the `ip_nonlocal_bind` sysctl the host snapshot records
-  read-only for it reads `0`; its sources are then its addresses and its
-  `local`, `anycast` and unclassified route prefixes. A snapshot without the
-  sysctls (taken before issue #63, or a diagnostic input that omits them)
-  leaves both families unknown. Local sources a planner input already
-  carries are the input's claim: a family from them is trusted only when
-  the input marks it known and the snapshot's sysctl for it was observed as
-  `0`. The plan's `unknowns` name every unknown family a planned allow uses
+  is known only when the snapshot's addresses and routes are complete, every
+  route record of that family is well formed (its destination of that
+  family, its prefix length at most 32 or 128, as Apply's reader requires),
+  its routes include the local table, and the `ip_nonlocal_bind` sysctl the
+  host snapshot records read-only for it reads `0`; its sources are then its
+  addresses and its `local`, `anycast` and unclassified route prefixes. A
+  snapshot without the sysctls (taken before issue #63, or a diagnostic
+  input that omits them) leaves both families unknown. Local sources a
+  planner input already carries never replace that evidence: they are
+  added to a family the snapshot makes known (widening only analyses more
+  sources), a family the snapshot leaves unknown stays unknown, and a family
+  the input marks unknown is unknown. The plan's `unknowns` name every unknown family a planned allow uses
   (`plan-time IPv4 local sources are unknown: <reasons>`), whatever made it
   unknown. Apply re-reads all of it live. When they are known, the local-origin path's allowed traffic is
   analysed only for the allowed sources among them, and that analysis is

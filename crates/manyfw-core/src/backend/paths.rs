@@ -109,21 +109,25 @@ const RT_TABLE_LOCAL: u32 = 255;
 
 /// Plan-time local sources, per family, by the rule Apply applies to its
 /// live reads (issue #63). A family is known only when the host snapshot's
-/// addresses and routes are complete, its routes include the local table for
-/// that family (without it a dump cannot tell that no AnyIP route exists:
-/// a procfs fallback, for example), every route prefix is valid, and its
+/// addresses and routes are complete, every route record of that family is
+/// well formed (its destination of that family, its prefix length at most 32
+/// or 128; Apply's reader makes a family unknown on a malformed record too),
+/// its routes include the local table (without it a dump cannot tell that no
+/// AnyIP route exists: a procfs fallback, for example), and its
 /// `ip_nonlocal_bind` was observed as `0`. Its sources are then its
 /// addresses and the prefixes of routes that may deliver locally (`local`,
 /// `anycast`, or unclassified) in any table (AnyIP). Every other family is
 /// unknown, with each reason.
 ///
-/// `prepopulated` is the planner input's own `local_sources` (a structured
-/// ruleset that carries them). A family from it is trusted only when the
-/// input marks it known and the snapshot's `ip_nonlocal_bind` for that family
-/// was observed as `0`; otherwise the family is unknown.
+/// `supplied` is the planner input's own `local_sources` (a structured
+/// ruleset that carries them). They never replace the snapshot's evidence:
+/// a known family's sources are the snapshot-derived ones together with the
+/// supplied ones (widening only analyses more sources), a family the
+/// snapshot leaves unknown stays unknown whatever is supplied, and a family
+/// the input itself marks unknown is unknown.
 pub fn plan_local_sources(
     host: &crate::host::HostNetworkObservation,
-    prepopulated: Option<&LocalSources>,
+    supplied: Option<&LocalSources>,
 ) -> LocalSources {
     use crate::host::{CollectionOutcome, Completeness, IpFamily, RouteType};
     let complete = |completeness, outcome| {
@@ -132,58 +136,66 @@ pub fn plan_local_sources(
     let addresses_complete = complete(host.addresses.completeness, host.addresses.outcome);
     let routes_complete = complete(host.routes.completeness, host.routes.outcome);
     let mut sources = LocalSources::default();
-    for (family, host_family) in [
-        (AddressFamily::Ipv4, IpFamily::Ipv4),
-        (AddressFamily::Ipv6, IpFamily::Ipv6),
+    for (family, host_family, name) in [
+        (AddressFamily::Ipv4, IpFamily::Ipv4, "IPv4"),
+        (AddressFamily::Ipv6, IpFamily::Ipv6, "IPv6"),
     ] {
+        let ipv4 = family == AddressFamily::Ipv4;
         let mut reasons = Vec::new();
-        let mut networks = Vec::new();
-        if let Some(prepopulated) = prepopulated {
-            match prepopulated.of(family) {
-                Ok(known) => networks = known,
-                Err(reason) => reasons.push(reason),
-            }
-        } else {
-            if !addresses_complete {
-                reasons.push("the host address observation is incomplete".to_owned());
-            }
-            if !routes_complete {
-                reasons.push("the host route observation is incomplete".to_owned());
-            }
-            let routes = host
-                .routes
-                .records
-                .iter()
-                .filter(|route| route.family == host_family)
-                .collect::<Vec<_>>();
-            if routes_complete
-                && !routes
-                    .iter()
-                    .any(|route| route.table == Some(RT_TABLE_LOCAL))
-            {
-                reasons.push("the host routes show no local table".to_owned());
-            }
-            networks.extend(
-                host.addresses
-                    .records
-                    .iter()
-                    .filter(|record| record.address.is_ipv4() == (family == AddressFamily::Ipv4))
-                    .map(|record| ipnet::IpNet::from(record.address)),
-            );
-            for route in routes {
-                if matches!(
-                    route.route_type,
-                    RouteType::Local | RouteType::Anycast | RouteType::Other
-                ) {
-                    match ipnet::IpNet::new(route.destination, route.prefix_length) {
-                        Ok(network) => networks.push(network),
-                        Err(_) => reasons.push(format!(
-                            "a route prefix length {} for {} is invalid",
-                            route.prefix_length, route.destination
-                        )),
-                    }
+        if !addresses_complete {
+            reasons.push("the host address observation is incomplete".to_owned());
+        }
+        if !routes_complete {
+            reasons.push("the host route observation is incomplete".to_owned());
+        }
+        // Every record of this family is validated before any is used as
+        // local-table evidence or for its type.
+        let mut routes = Vec::new();
+        for route in host
+            .routes
+            .records
+            .iter()
+            .filter(|route| route.family == host_family)
+        {
+            match ipnet::IpNet::new(route.destination, route.prefix_length) {
+                Ok(network) if route.destination.is_ipv4() == ipv4 => {
+                    routes.push((route, network));
                 }
+                _ => reasons.push(format!(
+                    "a malformed {name} route record ({}/{})",
+                    route.destination, route.prefix_length
+                )),
             }
+        }
+        if routes_complete
+            && !routes
+                .iter()
+                .any(|(route, _)| route.table == Some(RT_TABLE_LOCAL))
+        {
+            reasons.push("the host routes show no local table".to_owned());
+        }
+        let mut networks = host
+            .addresses
+            .records
+            .iter()
+            .filter(|record| record.address.is_ipv4() == ipv4)
+            .map(|record| ipnet::IpNet::from(record.address))
+            .collect::<Vec<_>>();
+        networks.extend(
+            routes
+                .iter()
+                .filter(|(route, _)| {
+                    matches!(
+                        route.route_type,
+                        RouteType::Local | RouteType::Anycast | RouteType::Other
+                    )
+                })
+                .map(|(_, network)| network.trunc()),
+        );
+        match supplied.map(|supplied| supplied.of(family)) {
+            Some(Ok(extra)) => networks.extend(extra),
+            Some(Err(reason)) => reasons.push(reason),
+            None => {}
         }
         reasons.extend(host.nonlocal_bind.unknown_reason(host_family));
         if reasons.is_empty() {
