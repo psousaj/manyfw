@@ -966,6 +966,16 @@ fn bound_transaction_plan(
         nft_apply::RECOVERY_SEMANTICS_PRECONDITION_PREFIX,
         nft_apply::RECOVERY_SEMANTICS
     ));
+    // The reviewed publications a FORWARD default closes, which the backend
+    // compares with its final Docker observation inside the transaction.
+    if bundle_has_forward_default(bundle) {
+        plan.preconditions.push(format!(
+            "{}{}",
+            nft_apply::FORWARD_CLOSURES_PRECONDITION_PREFIX,
+            serde_json::to_string(&bundle.plan.forward_default_closures)
+                .map_err(|_| manyfw_core::transaction::TransactionError::InvalidState)?
+        ));
+    }
     Ok(plan)
 }
 

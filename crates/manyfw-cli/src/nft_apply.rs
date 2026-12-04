@@ -187,6 +187,12 @@ fn rollback_document(
 /// describes a table this build would verify and restore differently, so it
 /// is not this build's to recover automatically.
 pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v3";
+/// Transaction-plan precondition binding the reviewed list of publications
+/// a schema v2 FORWARD deny default closes (canonical JSON of
+/// `forward_default_closures`), which the backend compares with its own
+/// final Docker observation.
+pub(crate) const FORWARD_CLOSURES_PRECONDITION_PREFIX: &str = "manyfw-forward-default-closures:";
+
 /// Transaction-plan precondition recording [`RECOVERY_SEMANTICS`].
 pub(crate) const RECOVERY_SEMANTICS_PRECONDITION_PREFIX: &str = "manyfw-recovery-semantics:";
 /// The one ownership domain this backend manages (`inet manyfw`). Keep the
@@ -1470,6 +1476,7 @@ fn validate_live_forward_targets(plan: &TransactionPlan) -> TxResult<()> {
         return Ok(());
     }
     let docker = discover_live_docker();
+    validate_closure_inventory(plan, &docker)?;
     let links = manyfw_linux::link_dumps();
     validate_forward_exemptions(plan, &docker, &links)?;
     if let Some(detail) = check_allow_bridges(plan, &docker, &links)? {
@@ -1487,6 +1494,87 @@ fn validate_live_forward_targets(plan: &TransactionPlan) -> TxResult<()> {
     validate_forward_docker_targets_with(plan, &docker, |mapping| {
         verify_forward_nat(mapping, &captured)
     })
+}
+
+/// The reviewed publications a v2 FORWARD deny default closes, bound into
+/// the transaction (#65 stage-2 third audit), against the backend's own
+/// final Docker observation: Apply's earlier check reads Docker before the
+/// transaction starts, and a publication added after it would otherwise be
+/// closed unreviewed. A plan with a FORWARD default needs exactly one
+/// binding; a plan without one needs none.
+pub(crate) fn validate_closure_inventory(
+    plan: &TransactionPlan,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+) -> TxResult<()> {
+    let operations = plan
+        .operations
+        .iter()
+        .map(|operation| {
+            operation
+                .planned_operation
+                .clone()
+                .ok_or(TransactionError::OwnershipChanged)
+        })
+        .collect::<TxResult<Vec<_>>>()?;
+    let has_default = operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PlanOperation::SetManagedDefault {
+                path: manyfw_core::backend::PacketPath::Forward,
+                ..
+            }
+        )
+    });
+    let bindings = plan
+        .preconditions
+        .iter()
+        .filter_map(|entry| entry.strip_prefix(FORWARD_CLOSURES_PRECONDITION_PREFIX))
+        .collect::<Vec<_>>();
+    if !has_default {
+        return if bindings.is_empty() {
+            Ok(())
+        } else {
+            Err(backend_error(
+                "the transaction binds FORWARD default closures but plans no FORWARD default",
+            ))
+        };
+    }
+    let [binding] = bindings.as_slice() else {
+        return Err(backend_error(
+            "the transaction lacks exactly one binding of the publications its FORWARD default closes; bind and Apply the reviewed bundle again",
+        ));
+    };
+    let reviewed: Vec<manyfw_core::backend::PublicationClosure> = serde_json::from_str(binding)
+        .map_err(|_| backend_error("the bound FORWARD default closures are unreadable"))?;
+    if !matches!(
+        docker.outcome,
+        manyfw_core::docker::CollectionOutcome::Complete
+            | manyfw_core::docker::CollectionOutcome::Unavailable
+    ) {
+        return Err(backend_error(
+            "live Docker cannot be observed completely, so the publications the FORWARD default closes cannot be revalidated; rediscover and re-plan",
+        ));
+    }
+    let live = manyfw_core::backend::publication_closures(&operations, docker);
+    if live != reviewed {
+        let render = |closures: &[manyfw_core::backend::PublicationClosure]| {
+            if closures.is_empty() {
+                "none".to_owned()
+            } else {
+                closures
+                    .iter()
+                    .map(manyfw_core::backend::PublicationClosure::rendered)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            }
+        };
+        return Err(backend_error(&format!(
+            "the Docker publications the FORWARD default closes changed since review (reviewed: {}; live: {}); rediscover and re-plan",
+            render(&reviewed),
+            render(&live)
+        )));
+    }
+    Ok(())
 }
 
 /// Whether the plan has a FORWARD rule bound to a Docker publication.
@@ -1868,7 +1956,14 @@ fn verify_forward_nat(
         manyfw_linux::verify_docker_nat_captured(mapping, captured).map_err(|error| {
             backend_error(&format!("live Docker DNAT verification failed: {error:?}"))
         })?;
-    let verified = identities.is_some();
+    // A wildcard publication (no host address) is verified only by DNATs
+    // proven to translate local destinations only, in the final allow check
+    // and in forward-check alike.
+    let verified = identities.as_ref().is_some_and(|identities| {
+        !identities.is_empty()
+            && (mapping.host_address.is_some()
+                || identities.iter().all(|identity| identity.local_only))
+    });
     let identities = identities.unwrap_or_default();
     let family = if mapping
         .targets
@@ -4042,7 +4137,10 @@ fn validate_v2_checkpoint_order(objects: &[serde_json::Value]) -> TxResult<()> {
     // forward
     let forward = chain("forward");
     if forward.is_empty() {
-        if !input_defaults.is_empty() && !deny_input(&input_defaults) {
+        // A v2 input default is a deny default, and a v2 deny default always
+        // closes FORWARD too: the forward tail cannot be missing while an
+        // input default survives.
+        if !input_defaults.is_empty() {
             return Err(invalid());
         }
         return Ok(());
@@ -4081,13 +4179,13 @@ fn validate_v2_checkpoint_order(objects: &[serde_json::Value]) -> TxResult<()> {
     if exemptions != defaults {
         return Err(invalid());
     }
-    // A FORWARD deny default is emitted for both families, with its input
-    // deny layout: removing a whole family's exemption/default pair, or an
-    // input default, does not restore the emitted table.
+    // A deny default is emitted as one layout: the input defaults with
+    // their ICMPv6 control, and the FORWARD exemption/default pair of both
+    // families. Removing a whole family's pair, the whole FORWARD tail, or
+    // an input default does not restore the emitted table.
     let both = BTreeSet::from([family_name(4), family_name(6)]);
-    if (!defaults.is_empty() && defaults != both)
-        || ((!defaults.is_empty() || !input_defaults.is_empty())
-            && (input_defaults.is_empty() || !deny_input(&input_defaults)))
+    if (!defaults.is_empty() || !input_defaults.is_empty())
+        && (defaults != both || input_defaults.is_empty() || !deny_input(&input_defaults))
     {
         return Err(invalid());
     }

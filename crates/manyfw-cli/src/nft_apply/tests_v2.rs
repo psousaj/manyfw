@@ -1218,6 +1218,20 @@ fn v2_checkpoint_grammar_requires_the_whole_deny_layout() {
             &format!("input default removed (ipv6: {ipv6})"),
         );
     }
+    // #65 stage-2 third audit: the whole FORWARD tail removed while the
+    // input deny defaults survive (the forward chain's every rule, or only
+    // its exemption/default pairs).
+    let no_forward = without(&listing, &|rule| rule["chain"] == "forward");
+    refused(&no_forward, "the whole FORWARD chain's rules removed");
+    let no_forward_pairs = without(&listing, &|rule| {
+        rule["chain"] == "forward"
+            && (comment(rule).starts_with(EXEMPTION_PREFIX)
+                || comment(rule).starts_with("manyfw-default-v1-"))
+    });
+    refused(
+        &no_forward_pairs,
+        "both FORWARD exemption/default pairs removed",
+    );
     // Every default and exemption removed: an allow-default v2 layout,
     // still admissible.
     let allow_default = without(&listing, &|rule| {
@@ -1226,4 +1240,107 @@ fn v2_checkpoint_grammar_requires_the_whole_deny_layout() {
     });
     validate_reboot_checkpoint_json(&allow_default.to_string()).unwrap();
     ensure_restorable_owned_table(Some(&allow_default.to_string())).unwrap();
+}
+
+/// #65 stage-2 third audit: typed admission of a v2 plan needs the FORWARD
+/// exemption and default of both families with an input deny default, and
+/// neither with an allow default.
+#[test]
+fn v2_typed_admission_requires_the_forward_tail_of_a_deny_default() {
+    use manyfw_core::backend::{AddressFamily, PacketPath};
+    let plan = golden_plan(CIDR_GOLDEN);
+    let empty = json!({"nftables":[]});
+    validate_plan_structure_against(&plan, &empty, false).unwrap();
+    let typed = |operation: &manyfw_core::transaction::Operation| {
+        operation.planned_operation.clone().unwrap()
+    };
+    let forward_pair = |operation: &PlanOperation| {
+        matches!(
+            operation,
+            PlanOperation::ForwardIngressExemption { .. }
+                | PlanOperation::SetManagedDefault {
+                    path: PacketPath::Forward,
+                    ..
+                }
+        )
+    };
+    let forward_any = |operation: &PlanOperation| {
+        forward_pair(operation)
+            || matches!(
+                operation,
+                PlanOperation::ConnectionState {
+                    path: PacketPath::Forward,
+                    ..
+                }
+            )
+            || operation_path(operation) == Some(PacketPath::Forward)
+    };
+    let without = |drop: &dyn Fn(&PlanOperation) -> bool| {
+        let mut changed = plan.clone();
+        changed
+            .operations
+            .retain(|operation| !drop(&typed(operation)));
+        changed
+    };
+    // The exemption/default pairs removed (forward state and allows kept),
+    // the whole forward tail removed, or one family's pair removed.
+    for (label, changed) in [
+        ("both pairs", without(&forward_pair)),
+        ("the whole forward tail", without(&forward_any)),
+        (
+            "the IPv6 pair",
+            without(&|operation| {
+                forward_pair(operation)
+                    && matches!(
+                        operation,
+                        PlanOperation::ForwardIngressExemption {
+                            family: AddressFamily::Ipv6,
+                            ..
+                        } | PlanOperation::SetManagedDefault {
+                            family: AddressFamily::Ipv6,
+                            ..
+                        }
+                    )
+            }),
+        ),
+    ] {
+        assert!(
+            validate_plan_structure_against(&changed, &empty, false).is_err(),
+            "{label}"
+        );
+    }
+    // An allow default with no FORWARD pair is the legitimate no-defaults
+    // layout; an allow default with one is not.
+    let mut allow = without(&forward_any);
+    for operation in &mut allow.operations {
+        if let Some(PlanOperation::SetManagedDefault {
+            path: PacketPath::Input,
+            action,
+            ..
+        }) = operation.planned_operation.as_mut()
+        {
+            *action = manyfw_core::Action::Allow;
+        }
+    }
+    validate_plan_structure_against(&allow, &empty, false).unwrap();
+    let mut allow_with_pair = plan.clone();
+    for operation in &mut allow_with_pair.operations {
+        if let Some(PlanOperation::SetManagedDefault {
+            path: PacketPath::Input,
+            action,
+            ..
+        }) = operation.planned_operation.as_mut()
+        {
+            *action = manyfw_core::Action::Allow;
+        }
+    }
+    assert!(validate_plan_structure_against(&allow_with_pair, &empty, false).is_err());
+}
+
+/// The packet path of a v2 rule operation, if it has one.
+fn operation_path(operation: &PlanOperation) -> Option<manyfw_core::backend::PacketPath> {
+    match operation {
+        PlanOperation::EnsureRule { path, .. } => Some(*path),
+        _ => None,
+    }
 }

@@ -901,6 +901,64 @@ fn rule_covers_publication(
     }
 }
 
+/// The allows effective for one attachment of a publication (an allow that
+/// covers it with no covering non-allow rule before it in `forward_rules`,
+/// which are in emitted order), and the doubts: an allow a covering rule
+/// precedes, or one that may not match it.
+#[allow(clippy::too_many_arguments)]
+fn attachment_coverage(
+    forward_rules: &[&PlanOperation],
+    family: AddressFamily,
+    protocol: Protocol,
+    host_address: Option<IpAddr>,
+    host_port: u16,
+    container_port: u16,
+    addresses: &[IpAddr],
+    bridges: Option<&BTreeSet<String>>,
+) -> (BTreeSet<String>, Vec<String>) {
+    let covering = forward_rules
+        .iter()
+        .filter_map(|operation| {
+            let covers = rule_covers_publication(
+                operation,
+                family,
+                protocol,
+                host_address,
+                host_port,
+                container_port,
+                addresses,
+                bridges,
+            );
+            match operation {
+                PlanOperation::EnsureRule {
+                    rule_id, action, ..
+                } if covers != Covers::No => Some((rule_id, *action, covers)),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut effective = BTreeSet::new();
+    let mut doubtful = Vec::new();
+    for (position, (rule_id, action, covers)) in covering.iter().enumerate() {
+        if *action != Action::Allow {
+            continue;
+        }
+        let preceding_deny = covering[..position]
+            .iter()
+            .find(|(_, other_action, _)| *other_action != Action::Allow);
+        match (covers, preceding_deny) {
+            (Covers::Yes, None) => {
+                effective.insert((*rule_id).clone());
+            }
+            (_, Some((deny, ..))) => {
+                doubtful.push(format!("rule {deny} precedes allow rule {rule_id}"))
+            }
+            (_, None) => doubtful.push(format!("allow rule {rule_id} may not match it")),
+        }
+    }
+    (effective, doubtful)
+}
+
 /// The publications a v2 FORWARD deny default closes (see
 /// [`PublicationClosure`]), by the effective first-match FORWARD rules;
 /// empty without a FORWARD deny default. Apply recomputes it on live Docker
@@ -935,10 +993,10 @@ pub fn publication_closures(
             )
         })
         .collect::<Vec<_>>();
-    forward_rules.sort_by_key(|operation| match operation {
-        PlanOperation::EnsureRule { priority, .. } => *priority,
-        _ => u32::MAX,
-    });
+    // The order the layout emits them in: the plan's operation order
+    // (priority, then rule id, then the rest of the key), so rules of equal
+    // priority are first-match ordered exactly as written.
+    forward_rules.sort_by_key(|operation| operation_sort_key(operation));
     let mut closures = Vec::new();
     for container in &docker.containers {
         if container.lifecycle != docker::LifecycleState::Running {
@@ -983,66 +1041,65 @@ pub fn publication_closures(
                     .iter()
                     .filter(|target| in_family(&target.address))
                     .collect::<Vec<_>>();
-                let bridges = docker.networks.as_ref().and_then(|networks| {
+                // Each attachment (address and the bridge of its own
+                // network) is evaluated on its own: a rule must hold the
+                // address and name the bridge of the same attachment.
+                let attachments = if targets.is_empty() {
+                    vec![(
+                        Vec::new(),
+                        docker.networks.as_ref().map(|_| BTreeSet::new()),
+                    )]
+                } else {
                     targets
                         .iter()
-                        .map(|target| networks.bridge_of(&target.network))
-                        .collect::<Option<BTreeSet<_>>>()
-                });
-                let addresses = targets
+                        .map(|target| {
+                            (
+                                vec![target.address],
+                                docker.networks.as_ref().and_then(|networks| {
+                                    networks
+                                        .bridge_of(&target.network)
+                                        .map(|bridge| BTreeSet::from([bridge]))
+                                }),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let per_attachment = attachments
                     .iter()
-                    .map(|target| target.address)
-                    .collect::<Vec<_>>();
-                let covering = forward_rules
-                    .iter()
-                    .filter_map(|operation| {
-                        let covers = rule_covers_publication(
-                            operation,
+                    .map(|(addresses, bridges)| {
+                        attachment_coverage(
+                            &forward_rules,
                             family,
                             protocol,
                             host_address,
                             endpoint.host.port,
                             endpoint.container_port,
-                            &addresses,
+                            addresses,
                             bridges.as_ref(),
-                        );
-                        match operation {
-                            PlanOperation::EnsureRule {
-                                rule_id,
-                                action,
-                                priority,
-                                ..
-                            } if covers != Covers::No => {
-                                Some((rule_id, *action, *priority, covers))
-                            }
-                            _ => None,
-                        }
+                        )
                     })
                     .collect::<Vec<_>>();
-                let mut effective = BTreeSet::new();
-                let mut doubtful = Vec::new();
-                for (rule_id, action, priority, covers) in &covering {
-                    if *action != Action::Allow {
-                        continue;
-                    }
-                    let preceding_deny =
-                        covering
-                            .iter()
-                            .find(|(_, other_action, other_priority, _)| {
-                                *other_action != Action::Allow && other_priority < priority
-                            });
-                    match (covers, preceding_deny) {
-                        (Covers::Yes, None) => {
-                            effective.insert((*rule_id).clone());
-                        }
-                        (_, Some((deny, ..))) => {
-                            doubtful.push(format!("rule {deny} precedes allow rule {rule_id}"))
-                        }
-                        (_, None) => {
-                            doubtful.push(format!("allow rule {rule_id} may not match it"))
-                        }
+                // Docker translates to one attachment; an allow effective
+                // for only some of them may not match the translated one.
+                let mut effective = per_attachment
+                    .first()
+                    .map(|(effective, _)| effective.clone())
+                    .unwrap_or_default();
+                for (other, _) in &per_attachment[1..] {
+                    effective = effective.intersection(other).cloned().collect();
+                }
+                let mut doubtful = per_attachment
+                    .iter()
+                    .flat_map(|(_, doubtful)| doubtful.iter().cloned())
+                    .collect::<BTreeSet<_>>();
+                for (partial, _) in &per_attachment {
+                    for rule_id in partial.difference(&effective) {
+                        doubtful.insert(format!(
+                            "allow rule {rule_id} covers only some of the container's network attachments"
+                        ));
                     }
                 }
+                let doubtful = doubtful.into_iter().collect::<Vec<_>>();
                 let allowed_by = effective.into_iter().collect::<Vec<_>>();
                 let coverage = if !doubtful.is_empty() {
                     ClosureCoverage::Uncertain {
@@ -1178,6 +1235,13 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     let docker_snapshot = observation.docker();
     let host_snapshot = observation.host();
     let verified_forward_drop_plan = is_verified_forward_drop_plan(&input.policy, &docker_snapshot);
+    // The historical carve-out from the chain-ordering gates (several
+    // foreign priorities on a hook, a repeated priority, iptables-save's
+    // missing priorities, unresolved foreign ownership) for a verified
+    // drop-only Docker FORWARD plan is schema v1's. A schema v2 plan, allow
+    // default and explicit drops included, keeps the gates unless its
+    // foreign ruleset is fully read (`ordered_by_analysis`).
+    let v1_ordering_carve_out = verified_forward_drop_plan && input.policy.version == 1;
     let policy_needs_docker = input
         .policy
         .rules
@@ -1364,7 +1428,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             .filter(|observation| observation.hook == hook)
             .filter_map(|observation| observation.priority)
             .collect::<BTreeSet<_>>();
-        if priorities.len() > 1 && !verified_forward_drop_plan {
+        if priorities.len() > 1 && !v1_ordering_carve_out {
             if ordered_by_analysis {
                 ordering_notes.insert(format!(
                     "foreign base chains at several priorities on the {hook:?} hook ({}) are ordered by the conflict analysis",
@@ -2028,7 +2092,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         });
         reasons.push(BlockReason::Unknown { detail });
     }
-    if !verified_forward_drop_plan {
+    if !v1_ordering_carve_out {
         let mut observed_priorities = BTreeSet::new();
         for hook in &backend.observation.hooks {
             if let Some(priority) = hook.priority {
@@ -2066,7 +2130,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             );
             continue;
         }
-        let non_blocking_for_forward_drop = verified_forward_drop_plan
+        let non_blocking_for_forward_drop = v1_ordering_carve_out
             && matches!(
                 limitation.as_str(),
                 IPTABLES_OBSERVATION_METADATA_LIMITATION | NFTABLES_OWNERSHIP_LIMITATION

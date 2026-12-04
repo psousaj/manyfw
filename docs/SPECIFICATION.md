@@ -461,10 +461,17 @@ that carries no destination networks.
   bridge, it admits one. The bridge must resolve from Docker's networks and
   correlate with its link (below); an allow whose bridge does not is
   refused. A publication that names no host address is verified only
-  through a DNAT that translates local destinations only (`fib daddr type
-  local` on every path to the rule, or iptables' `--dst-type LOCAL` guard on
-  every jump to `DOCKER`, as Docker emits); without that proof the mapping
-  is not verified and the allow is refused. A FORWARD *drop* never names the bridge or the target, so a
+  through a DNAT that translates local destinations only: the rule carries
+  `fib daddr type local`, or every control-flow transfer to its chain is a
+  plain `jump` preceded only by matches and counters and either guarded by
+  `fib daddr type local` or made from a chain that is itself reached only
+  that way (recursively); a `goto`, a verdict map (anonymous or named), or
+  an unguarded path through an intermediate chain leaves it unproven. In
+  iptables mode every transfer to `DOCKER` must be a `-j DOCKER` from
+  `PREROUTING` or `OUTPUT` with `-m addrtype --dst-type LOCAL`, as Docker
+  emits, and the nftables listing must show the same guard on the same
+  jump. Without that proof the mapping is not verified and the allow is
+  refused, by Apply's final check and by `forward-check` alike. A FORWARD *drop* never names the bridge or the target, so a
   recreated, readdressed, or re-networked container cannot escape it.
 - **Host-network containers.** A container in the host network namespace
   listens on this host's own addresses; an allow to it would be a host-wide
@@ -524,14 +531,23 @@ its `coverage`; absent without a FORWARD default), by the effective
 first-match FORWARD rules: a rule covers a publication when it is a
 `docker:` rule for it, or a `cidr:`/`zone:` rule whose networks hold its
 translated container address, whose ports admit its container port, and
-whose output interfaces (if any) include its bridge. `closed` means no allow
-covers it; `reopened` lists the allows no covering deny precedes;
+whose output interfaces (if any) include its bridge, address and bridge
+taken from the same network attachment (a container on several networks
+is evaluated per attachment, and an allow covering only some of them is
+`uncertain`). Rules are taken in the order the layout emits them
+(priority, then rule id), so of two rules of equal priority the one whose
+id sorts first matches first. `closed` means no allow covers it;
+`reopened` lists the allows no covering deny precedes;
 `uncertain` (with the reason) means a covering deny precedes an allow, or an
 allow may not match it (an interface pattern, an unresolved bridge), never
 "closed to every source". Apply and `apply --dry-run` recompute the list on
 live Docker and refuse a plan whose list differs, for example a publication
-added after planning on an unchanged bridge; Apply prints the list in its
-warning and in its JSON output (`forward_default_closures`).
+added after planning on an unchanged bridge. Apply also binds the reviewed
+list into the transaction (a `manyfw-forward-default-closures:`
+precondition), and the backend compares it with its own final Docker
+observation during admission, immediately before the first change, so a
+publication added after Apply's first check is refused too. Apply prints
+the list in its warning and in its JSON output (`forward_default_closures`).
 
 **Ordering of foreign chains.** A schema v2 plan whose foreign ruleset is
 fully read (structured, nothing unanalysable, and no unreadable statement:
@@ -543,7 +559,9 @@ missing priority metadata: its conflict analysis places every base chain by
 hook and priority (chains of the same or an unknown priority in either
 order), and Apply repeats that analysis on the live listing. The plan's
 explanations name each such hook. Every other plan keeps these gates,
-deny-only plans included, and Apply repeats the completeness test on the
+deny-only plans included, and so does a v2 plan with an allow default and
+explicit Docker drops: the historical carve-out of a verified drop-only
+plan from these gates is schema v1's alone. Apply repeats the completeness test on the
 live listing: a v2 plan meets a live ruleset that is not fully read with a
 hook holding more than one base chain (ManyFW's own included) and is
 refused.
@@ -557,8 +575,12 @@ or defaults). A checkpoint carrying any v2 rule must hold the emitted order
 whole: input established/related, invalid, loopback, at most one ICMPv6
 accept, the rules, then one default per family; forward established/related,
 invalid, the rules, the exemptions, then the defaults, with exactly one
-exemption and one default for each family with a FORWARD default. Apply and
-`apply --dry-run`:
+exemption and one default for each family with a FORWARD default. A deny
+default is one layout: while any input default survives, the forward chain
+must hold the exemption and default of both families (a checkpoint without
+the whole forward tail, or without one family's pair, is refused), and the
+typed admission of a v2 plan requires the same (an allow default plans
+neither). Apply and `apply --dry-run`:
 
 - revalidate the exempted bridges on live Docker and live links: the same
   correlation, the same names and ifindexes (a bridge deleted and recreated
@@ -573,9 +595,18 @@ exemption and one default for each family with a FORWARD default. Apply and
   priority (`docs/specs/nftables-by-default.md`, decision 9). Each check
   reads one consistent capture: the nftables listing, the legacy state, and
   the iptables-nft frontend dumps, each read once and replayed for every
-  consumer; the listing is read again last and must be unchanged (counters
-  aside), and each frontend nat dump must line up with the listing's nat
-  chains, otherwise Apply refuses and `forward-check` reports `unknown`. The
+  consumer (a failed read replays as that failure, never as an empty
+  state: a denied legacy table-name read leaves the legacy state unknown);
+  the listing is read again last and must be unchanged (counters aside).
+  The nat dump every consumer reads is the `*nat` section of the one
+  `iptables-save -c` read of each family. For an iptables-nft frontend it
+  must describe the listing's nat table rule by rule: the same chains (an
+  empty, accepting built-in chain that iptables-nft never created may
+  appear in the dump only), the same rules in the same order, and in each
+  the same predicates (addresses, interfaces, protocol, ports, the
+  address-type guard, connection state, comments, extensions and targets,
+  each as the listing shows it: native, or an `xt` match or target by
+  name). Otherwise Apply refuses and `forward-check` reports `unknown`. The
   search for other translations of a published port reads it by verdict: a
   translation to the publication's own container target and port by another
   manager is the same service and does not refuse a drop (v1 and v2, as
@@ -807,11 +838,11 @@ there is no repository-relative default policy path.
   readable ruleset holds another destination translation for the same
   protocol and host port: a native `dnat` or `redirect` statement in any
   foreign nftables table, or a `DNAT`, `REDIRECT`, or `NETMAP` rule in the
-  iptables-nft `nat` table (`iptables-save -t nat`) or in an active
+  iptables-nft `nat` table (the `*nat` section of `iptables-save -c`) or in an active
   iptables-legacy `nat` table. An xtables target listed in nft JSON (its
   tuple is opaque there) counts unless it correlates with a rule of the
   same chain, position, target, protocol, and port in that family's
-  `iptables-save -t nat` dump, which is then judged instead. Only a
+  nat dump, which is then judged instead. Only a
   translation to the publication's own container address and port is
   excepted, read from the same `addr`/`port` fields the NAT verifier reads:
   Docker's mapping, or the same translation made by another manager, which

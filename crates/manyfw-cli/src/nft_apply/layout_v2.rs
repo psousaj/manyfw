@@ -584,6 +584,19 @@ pub(super) fn validate_structure(
     if input_defaults.is_empty() {
         return Err(backend_error("plan must define an explicit input default"));
     }
+    // A v2 deny default closes INPUT and FORWARD together: with any input
+    // deny default, both families' FORWARD exemption and default; with an
+    // allow default, neither.
+    let both = BTreeSet::from([AddressFamily::Ipv4, AddressFamily::Ipv6]);
+    let denies = input_defaults
+        .values()
+        .any(|action| *action == Action::Deny);
+    let forward_tail = if denies { both } else { BTreeSet::new() };
+    if forward_defaults != forward_tail || exemptions != forward_tail {
+        return Err(backend_error(
+            "a schema v2 deny default needs the FORWARD exemption and default of both families, and an allow default neither",
+        ));
+    }
     // Every chain scope runs with its connection state; a forward default
     // always has its exemption, and an exemption only exists with one.
     if !scopes.iter().all(|scope| states.contains(scope))

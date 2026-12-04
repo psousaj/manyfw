@@ -352,6 +352,27 @@ Decisions from the stage-2 re-audit (2026-12-04; owner decisions marked):
   local-destination-only DNAT path (Docker's `fib daddr type local` /
   `--dst-type LOCAL` guard).
 
+Decisions from the stage-2 third audit (2026-12-04):
+
+- The local-destination proof covers every control-flow transfer to the
+  DNAT's chain, recursively; a `goto`, a verdict map, or an unguarded
+  intermediate path leaves a wildcard mapping unverified, in Apply's final
+  check and in `forward-check`.
+- One nat dump per family (the `*nat` section of the single
+  `iptables-save -c` read) feeds every consumer, and it must match the
+  nftables listing rule by rule and predicate by predicate, not by counts.
+  KVM run 47414055784 showed the count comparison refusing a genuine
+  Docker host: `iptables-save` declares built-in nat chains iptables-nft
+  never created. Only such an empty, accepting built-in chain may be
+  missing from the listing.
+- A failed capture read replays as that failure, never as an empty state.
+- A v2 deny default is one layout across INPUT and FORWARD, in the
+  checkpoint grammar and in typed admission.
+- The drop-only carve-out from the chain-ordering gates is schema v1's.
+- The reviewed closure list is bound into the transaction and compared with
+  the backend's final Docker observation; closures are computed per network
+  attachment, in emitted rule order.
+
 The output chain accepts `oifname "lo"` and established/related traffic, then
 runs the explicit rules, with chain policy `accept`. A new deny applies to
 *new* connections; established connections survive until they close, and

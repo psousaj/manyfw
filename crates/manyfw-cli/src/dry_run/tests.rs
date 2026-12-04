@@ -638,11 +638,6 @@ fn schema_v2_dry_run_runs_the_forward_checks_and_names_the_forward_default() {
 /// stale plan, by Apply and `apply --dry-run` alike.
 #[test]
 fn a_publication_added_after_planning_refuses_a_default_only_plan() {
-    use manyfw_core::docker::{
-        ContainerAddress, ContainerInstance, ContainerObservation, FieldProvenance, HostBinding,
-        IpFamily, LifecycleState, LogicalIdentity, NetworkMode, ObservedPublishedEndpoint,
-        OperationalStatus, PublicationMechanism, TransportProtocol,
-    };
     let input = schema_v2_input();
     let plan = Planner::plan(&input);
     assert_eq!(plan.applicability, PlanApplicability::Applicable);
@@ -656,38 +651,7 @@ fn a_publication_added_after_planning_refuses_a_default_only_plan() {
     crate::revalidate_forward_docker(&bundle, &planned).unwrap();
     // The same bridge, a new publication.
     let mut live = planned.clone();
-    live.containers.push(ContainerObservation {
-        logical_identity: Some(LogicalIdentity {
-            value: "docker:late".into(),
-            source: docker::IdentitySource::ManyfwLabel,
-        }),
-        instance: ContainerInstance {
-            id: "late-1".into(),
-            replica_key: "late".into(),
-        },
-        lifecycle: LifecycleState::Running,
-        operational_status: OperationalStatus::Running,
-        network_mode: NetworkMode::Bridge,
-        configured_publications: Vec::new(),
-        observed_endpoints: vec![ObservedPublishedEndpoint {
-            instance_id: "late-1".into(),
-            host: HostBinding {
-                address: None,
-                port: 9090,
-            },
-            container_port: 80,
-            container_addresses: vec![ContainerAddress {
-                network: "bridge".into(),
-                address: "172.17.0.9".parse().unwrap(),
-                provenance: FieldProvenance::DockerInspection,
-            }],
-            protocol: TransportProtocol::Tcp,
-            family: IpFamily::Ipv4,
-            network_mode: NetworkMode::Bridge,
-            mechanism: PublicationMechanism::Nat,
-            provenance: FieldProvenance::PortBinding,
-        }],
-    });
+    add_late_publication(&mut live);
     let error = crate::revalidate_forward_docker(&bundle, &live).unwrap_err();
     assert!(
         error.contains("publications the FORWARD default closes changed")
@@ -748,4 +712,122 @@ fn foreign_drift_is_reported_only_for_plans_that_observed_foreign_rules() {
     let mut same = observed.clone();
     same.backend.observation.rules = live.clone();
     assert!(!drift(&same), "the same rules as planned");
+}
+
+/// A publication added after planning: `docker:late`, host port 9090, on
+/// the planned `bridge` network.
+fn add_late_publication(docker: &mut manyfw_core::docker::DockerDiscoveryResult) {
+    use manyfw_core::docker::{
+        ContainerAddress, ContainerInstance, ContainerObservation, FieldProvenance, HostBinding,
+        IpFamily, LifecycleState, LogicalIdentity, NetworkMode, ObservedPublishedEndpoint,
+        OperationalStatus, PublicationMechanism, TransportProtocol,
+    };
+    docker.containers.push(ContainerObservation {
+        logical_identity: Some(LogicalIdentity {
+            value: "docker:late".into(),
+            source: docker::IdentitySource::ManyfwLabel,
+        }),
+        instance: ContainerInstance {
+            id: "late-1".into(),
+            replica_key: "late".into(),
+        },
+        lifecycle: LifecycleState::Running,
+        operational_status: OperationalStatus::Running,
+        network_mode: NetworkMode::Bridge,
+        configured_publications: Vec::new(),
+        observed_endpoints: vec![ObservedPublishedEndpoint {
+            instance_id: "late-1".into(),
+            host: HostBinding {
+                address: None,
+                port: 9090,
+            },
+            container_port: 80,
+            container_addresses: vec![ContainerAddress {
+                network: "bridge".into(),
+                address: "172.17.0.9".parse().unwrap(),
+                provenance: FieldProvenance::DockerInspection,
+            }],
+            protocol: TransportProtocol::Tcp,
+            family: IpFamily::Ipv4,
+            network_mode: NetworkMode::Bridge,
+            mechanism: PublicationMechanism::Nat,
+            provenance: FieldProvenance::PortBinding,
+        }],
+    });
+}
+
+/// #65 stage-2 third audit: the reviewed closure list is bound into the
+/// transaction and compared with the backend's own final Docker
+/// observation. A publication added between Apply's outer check and the
+/// backend's admission passes the first and is refused by the second.
+#[test]
+fn the_closure_inventory_is_revalidated_inside_backend_admission() {
+    let input = schema_v2_input();
+    let plan = Planner::plan(&input);
+    let bundle = crate::ApplyBundle {
+        input: input.clone(),
+        plan,
+        owned_state_binding: None,
+    };
+    let transaction = crate::bound_transaction_plan(
+        &bundle,
+        "owned-state",
+        "mfw-closures".into(),
+        "fingerprint".into(),
+        60,
+    )
+    .unwrap();
+    let bindings = transaction
+        .preconditions
+        .iter()
+        .filter(|entry| entry.starts_with(crate::nft_apply::FORWARD_CLOSURES_PRECONDITION_PREFIX))
+        .count();
+    assert_eq!(bindings, 1);
+    // The outer observation (Apply, before the transaction) is unchanged.
+    let planned = input.observation.docker();
+    crate::revalidate_forward_docker(&bundle, &planned).unwrap();
+    crate::nft_apply::validate_closure_inventory(&transaction, &planned).unwrap();
+    // The inner observation (backend admission) sees a new publication.
+    let mut inner = planned.clone();
+    add_late_publication(&mut inner);
+    let error = crate::nft_apply::validate_closure_inventory(&transaction, &inner).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("changed since review")
+            && format!("{error:?}").contains("docker:late"),
+        "{error:?}"
+    );
+    // Without its binding, or with a binding and no FORWARD default, the
+    // transaction is refused.
+    let mut unbound = transaction.clone();
+    unbound
+        .preconditions
+        .retain(|entry| !entry.starts_with(crate::nft_apply::FORWARD_CLOSURES_PRECONDITION_PREFIX));
+    assert!(crate::nft_apply::validate_closure_inventory(&unbound, &planned).is_err());
+    let mut doubled = transaction.clone();
+    doubled.preconditions.push(format!(
+        "{}[]",
+        crate::nft_apply::FORWARD_CLOSURES_PRECONDITION_PREFIX
+    ));
+    assert!(crate::nft_apply::validate_closure_inventory(&doubled, &planned).is_err());
+    let v1 = input_only();
+    let v1_bundle = crate::ApplyBundle {
+        plan: Planner::plan(&v1),
+        input: v1,
+        owned_state_binding: None,
+    };
+    let v1_transaction = crate::bound_transaction_plan(
+        &v1_bundle,
+        "owned-state",
+        "mfw-v1".into(),
+        "fingerprint".into(),
+        60,
+    )
+    .unwrap();
+    crate::nft_apply::validate_closure_inventory(&v1_transaction, &planned).unwrap();
+    let mut stray = v1_transaction;
+    stray.preconditions.push(format!(
+        "{}[]",
+        crate::nft_apply::FORWARD_CLOSURES_PRECONDITION_PREFIX
+    ));
+    assert!(crate::nft_apply::validate_closure_inventory(&stray, &planned).is_err());
 }

@@ -2065,3 +2065,116 @@ fn v2_a_wildcard_dnat_without_its_local_destination_proof_is_not_expected() {
         "{error:?}"
     );
 }
+
+/// #65 stage-2 third audit: the final allow check (and forward-check, which
+/// shares `verify_forward_nat`) verifies a wildcard publication only when
+/// every transfer to its DNAT's chain is accounted for. Each case adds one
+/// indirect edge to the native Docker host's ruleset, which keeps its own
+/// guarded jumps.
+#[test]
+fn v2_an_unaccounted_transfer_to_the_wildcard_dnat_chain_is_not_verified() {
+    let mapping = manyfw_linux::DockerNatMapping {
+        host_address: None,
+        host_port: 8080,
+        protocol: manyfw_core::docker::TransportProtocol::Tcp,
+        container_port: 80,
+        source_subnets: vec!["198.51.100.7/32".parse().unwrap()],
+        targets: vec!["172.17.0.2".parse().unwrap()],
+    };
+    let verified = |document: &serde_json::Value| {
+        let captured = manyfw_linux::CapturedFirewall {
+            outputs: BTreeMap::from([
+                (
+                    "nft -j list ruleset".to_owned(),
+                    serde_json::to_vec(document).unwrap(),
+                ),
+                ("iptables-save -c".to_owned(), Vec::new()),
+                ("ip6tables-save -c".to_owned(), Vec::new()),
+                (
+                    "ip -j address show".to_owned(),
+                    serde_json::to_vec(&serde_json::json!([
+                        {"ifname":"eth0","addr_info":[{"local":"192.0.2.10"}]}
+                    ]))
+                    .unwrap(),
+                ),
+            ]),
+            ..Default::default()
+        };
+        verify_forward_nat(&mapping, &captured).unwrap().verified
+    };
+    let child = "nat-prerouting-and-output";
+    // Without Docker's direct-routing drops (`raw-PREROUTING`), which a
+    // wildcard mapping cannot prove disjoint and which would refuse every
+    // case before the proof is reached.
+    let base = || {
+        let mut document = DOCKER_NFTABLES.document();
+        document["nftables"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|entry| entry["rule"]["chain"] != "raw-PREROUTING");
+        document
+    };
+    let with = |extra: Vec<serde_json::Value>| {
+        let mut document = base();
+        document["nftables"].as_array_mut().unwrap().extend(extra);
+        document
+    };
+    let rule = |chain: &str, handle: u64, expr: serde_json::Value| serde_json::json!({"rule":{"family":"ip","table":"docker-bridges","chain":chain,"handle":handle,"expr":expr}});
+    let fib = serde_json::json!({"match":{"op":"==","left":{"fib":{"result":"type","flags":["daddr"]}},"right":"local"}});
+    let mid =
+        serde_json::json!({"chain":{"family":"ip","table":"docker-bridges","name":"issue65-mid"}});
+    assert!(verified(&base()), "Docker's own shape");
+    // A guarded path through an intermediate chain stays accounted for.
+    assert!(verified(&with(vec![
+        mid.clone(),
+        rule(
+            "nat-PREROUTING",
+            900,
+            serde_json::json!([fib, {"jump":{"target":"issue65-mid"}}])
+        ),
+        rule(
+            "issue65-mid",
+            901,
+            serde_json::json!([{"jump":{"target":child}}])
+        ),
+    ])));
+    let cases = [
+        // Unguarded, directly.
+        vec![rule(
+            "nat-PREROUTING",
+            900,
+            serde_json::json!([{"jump":{"target":child}}]),
+        )],
+        // Through an unguarded intermediate chain.
+        vec![
+            mid.clone(),
+            rule(
+                "nat-PREROUTING",
+                900,
+                serde_json::json!([{"jump":{"target":"issue65-mid"}}]),
+            ),
+            rule(
+                "issue65-mid",
+                901,
+                serde_json::json!([{"jump":{"target":child}}]),
+            ),
+        ],
+        // A guarded goto.
+        vec![rule(
+            "nat-PREROUTING",
+            900,
+            serde_json::json!([fib, {"goto":{"target":child}}]),
+        )],
+        // A guarded anonymous verdict map.
+        vec![rule(
+            "nat-PREROUTING",
+            900,
+            serde_json::json!([fib, {"vmap":{"key":{"payload":{"protocol":"tcp","field":"dport"}},
+                "data":{"set":[[8080,{"jump":{"target":child}}]]}}}]),
+        )],
+    ];
+    for extra in cases {
+        let document = with(extra.clone());
+        assert!(!verified(&document), "{extra:?}");
+    }
+}

@@ -175,21 +175,25 @@ v2_probe_policy() {
 
 v2_trace_pid=/run/manyfw-issue24/issue65-trace.pid
 v2_trace_log=/run/manyfw-issue24/issue65-trace.log
-# Hook traversal, evidenced (not only connectivity): a harness-only table
-# marks the scenario's flows with nftrace, `nft monitor trace` records the
-# chains and rules they cross, and the trace must show ManyFW's FORWARD chain
-# accepting the published service by its allow rule, and container egress
-# and container-to-container traffic by its exemption arriving on the
-# container bridge (the br_netfilter assumption). The table is removed before
-# any later Apply: its nftrace statement would be unreadable to the conflict
-# analysis.
+# Hook traversal, evidenced (not only connectivity), per probe: a
+# harness-only table marks each probe's own packet tuple with nftrace (the
+# published connection from the planned source, the container's egress to the
+# planned source's listener, the peer's connection to the service container),
+# `nft monitor trace` records the chains and rules each traced packet
+# crosses, and evidence/check-hook-trace.py associates every trace with its
+# probe by tuple and requires that probe's own ManyFW FORWARD verdict: the
+# allow rule for the published service, the exemption arriving on the
+# container bridge for egress and container-to-container traffic (the
+# br_netfilter assumption). The table is removed before any later Apply: its
+# nftrace statements would be unreadable to the conflict analysis.
 v2_trace_hook_traversal() {
-    local name=$1 bridge=$2 address=$3
+    local name=$1 bridge=$2 address=$3 peer=$4
     vm_ssh sudo nft -f - <<TRACE
 add table inet issue65_trace
 add chain inet issue65_trace pre { type filter hook prerouting priority -500; policy accept; }
 add rule inet issue65_trace pre ip saddr $seam3_planned_source tcp dport 18080 meta nftrace set 1
-add rule inet issue65_trace pre ip saddr 172.31.66.0/24 meta nftrace set 1
+add rule inet issue65_trace pre ip saddr $address ip daddr $seam3_planned_source tcp dport $v2_egress_port meta nftrace set 1
+add rule inet issue65_trace pre ip saddr $peer ip daddr $address tcp dport 8080 meta nftrace set 1
 TRACE
     vm_ssh sudo bash -c 'nohup timeout 60 nft monitor trace >"$1" 2>&1 </dev/null &
 echo "$!" >"$2"' _ "$v2_trace_log" "$v2_trace_pid"
@@ -203,31 +207,10 @@ echo "$!" >"$2"' _ "$v2_trace_log" "$v2_trace_pid"
         _ "$v2_trace_pid" || true
     vm_ssh sudo cat "$v2_trace_log" >"$evidence/$name-hook-trace.txt"
     vm_ssh sudo nft delete table inet issue65_trace
-    python3 - "$evidence/$name-hook-trace.txt" "$bridge" <<'PY' \
-        || die "the trace does not show ManyFW's FORWARD chain deciding these flows: $name"
-import re, sys
-lines = open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines()
-bridge = sys.argv[2]
-def verdicts(comment_prefix):
-    return [line for line in lines
-            if " inet manyfw forward rule " in line
-            and f'comment "{comment_prefix}' in line
-            and "(verdict accept)" in line]
-allows = verdicts("manyfw-rule-v1-")
-exemptions = verdicts("manyfw-exemption-v2-")
-if not allows:
-    raise SystemExit("no published-service packet was accepted by a ManyFW FORWARD rule")
-if not exemptions:
-    raise SystemExit("no container packet was accepted by the FORWARD exemption")
-# The exempted packets entered FORWARD from the container bridge.
-traced = {match.group(1) for line in exemptions
-          if (match := re.search(r"trace id (\S+)", line))}
-bridged = [line for line in lines
-           if any(f"trace id {trace} " in line for trace in traced)
-           and f'iif "{bridge}"' in line]
-if not bridged:
-    raise SystemExit(f"no exempted packet is traced arriving on {bridge}")
-PY
+    python3 -B "$KVM_DIR/evidence/check-hook-trace.py" "$evidence/$name-hook-trace.txt" \
+        "$bridge" "$seam3_planned_source" "$address" "$peer" \
+        >"$evidence/$name-hook-trace-check.txt" 2>&1 \
+        || die "the trace does not show ManyFW's FORWARD chain deciding each probe: $name ($(cat "$evidence/$name-hook-trace-check.txt"))"
     if vm_ssh sudo nft list table inet issue65_trace >/dev/null 2>&1; then
         die "the harness trace table was not removed: $name"
     fi
@@ -274,7 +257,7 @@ v2_forward_default_scenario() {
         || die "the v2 Apply changed foreign nftables state: $name"
     issue51_snapshot_iptables "$name" after
     issue51_assert_iptables_unchanged "$name"
-    v2_trace_hook_traversal "$name" "$bridge" "$address"
+    v2_trace_hook_traversal "$name" "$bridge" "$address" "$peer"
     mark "v2_forward_default_docker_allow_$mode" Passed
 
     # Forward-chain rollback: an unconfirmed v1 plan replaces the confirmed v2

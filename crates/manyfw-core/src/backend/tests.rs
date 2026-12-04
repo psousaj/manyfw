@@ -4501,3 +4501,175 @@ fn closures_follow_the_effective_first_match_forward_rules() {
     let plan = Planner::plan(&with_docker_networks(after, &[("bridge", "docker0")]));
     assert_eq!(ipv4(&plan).coverage, ClosureCoverage::Reopened);
 }
+
+/// #65 stage-2 third audit: closure coverage evaluates address and bridge on
+/// the same attachment, and takes the rules in the order the layout emits
+/// them (equal priority: rule id).
+#[test]
+fn closures_use_one_attachment_at_a_time_and_the_emitted_rule_order() {
+    use crate::docker::{
+        CollectionOutcome, ContainerAddress, FieldProvenance, NetworkBridge, NetworkDiscovery,
+        NetworkObservation,
+    };
+    use crate::docker::{
+        ContainerInstance, ContainerObservation, HostBinding, IpFamily, LifecycleState,
+        LogicalIdentity, NetworkMode, ObservedPublishedEndpoint, OperationalStatus,
+        PublicationMechanism, TransportProtocol,
+    };
+    let container_port = 80;
+    let mut docker = crate::fixtures::docker_result();
+    // Two attachments: 172.20.0.5 on `front` (br-front), 172.21.0.5 on
+    // `back` (br-back).
+    docker.containers = vec![ContainerObservation {
+        logical_identity: Some(LogicalIdentity {
+            value: "docker:multi".into(),
+            source: crate::docker::IdentitySource::ManyfwLabel,
+        }),
+        instance: ContainerInstance {
+            id: "multi-1".into(),
+            replica_key: "multi".into(),
+        },
+        lifecycle: LifecycleState::Running,
+        operational_status: OperationalStatus::Running,
+        network_mode: NetworkMode::Bridge,
+        configured_publications: Vec::new(),
+        observed_endpoints: vec![ObservedPublishedEndpoint {
+            instance_id: "multi-1".into(),
+            host: HostBinding {
+                address: Some("198.18.51.1".parse().unwrap()),
+                port: 8080,
+            },
+            container_port,
+            container_addresses: vec![
+                ContainerAddress {
+                    network: "front".into(),
+                    address: "172.20.0.5".parse().unwrap(),
+                    provenance: FieldProvenance::DockerInspection,
+                },
+                ContainerAddress {
+                    network: "back".into(),
+                    address: "172.21.0.5".parse().unwrap(),
+                    provenance: FieldProvenance::DockerInspection,
+                },
+            ],
+            protocol: TransportProtocol::Tcp,
+            family: IpFamily::Ipv4,
+            network_mode: NetworkMode::Bridge,
+            mechanism: PublicationMechanism::Nat,
+            provenance: FieldProvenance::PortBinding,
+        }],
+    }];
+    docker.networks = Some(NetworkDiscovery {
+        outcome: CollectionOutcome::Complete,
+        networks: [
+            ("front", "br-front", "172.20.0.0/16"),
+            ("back", "br-back", "172.21.0.0/16"),
+        ]
+        .into_iter()
+        .map(|(name, bridge, subnet)| NetworkObservation {
+            name: name.into(),
+            driver: "bridge".into(),
+            bridge: NetworkBridge::Interface(bridge.into()),
+            subnets: vec![subnet.parse().unwrap()],
+            gateways: Vec::new(),
+        })
+        .collect(),
+    });
+    let rule = |id: &str, action: Action, priority: u32, subnet: &str, bridge: Option<&str>| {
+        PlanOperation::EnsureRule {
+            rule_id: id.into(),
+            source: Selector::Cidr("198.51.100.0/24".parse().unwrap()),
+            source_interfaces: Vec::new(),
+            source_subnets: Box::new(vec!["198.51.100.0/24".parse().unwrap()]),
+            destination: Selector::Cidr(subnet.parse().unwrap()),
+            priority,
+            requires_dnat_original_destination: false,
+            requires_conntrack: true,
+            path: PacketPath::Forward,
+            family: AddressFamily::Ipv4,
+            action,
+            protocol: Protocol::Tcp,
+            ports: PortScope::Any,
+            host_port: None,
+            container_port: None,
+            publication: None,
+            container_targets: Box::new(Vec::new()),
+            host_address: Box::new(None),
+            managed_resource: Some("manyfw-forward-ipv4".into()),
+            destination_subnets: Box::new(vec![subnet.parse().unwrap()]),
+            destination_interfaces: Box::new(
+                bridge
+                    .map(|bridge| vec![InterfaceSelector::Exact(bridge.into())])
+                    .unwrap_or_default(),
+            ),
+        }
+    };
+    let default = PlanOperation::SetManagedDefault {
+        action: Action::Deny,
+        path: PacketPath::Forward,
+        family: AddressFamily::Ipv4,
+        managed_resource: Some("manyfw-forward-ipv4".into()),
+    };
+    let closure = |rules: Vec<PlanOperation>| {
+        let mut operations = rules;
+        operations.push(default.clone());
+        let closures = publication_closures(&operations, &docker);
+        closures
+            .into_iter()
+            .find(|closure| {
+                closure.family == AddressFamily::Ipv4 && closure.container_port == container_port
+            })
+            .unwrap()
+    };
+    // Crossed: the front address with the back bridge matches neither
+    // attachment (a packet translated to 172.20.0.5 leaves on br-front).
+    assert_eq!(
+        closure(vec![rule(
+            "crossed",
+            Action::Allow,
+            10,
+            "172.20.0.5/32",
+            Some("br-back")
+        )])
+        .coverage,
+        ClosureCoverage::Closed
+    );
+    // The same attachment's address and bridge: it matches that attachment
+    // only, so it may not match the translated one.
+    let partial = closure(vec![rule(
+        "front",
+        Action::Allow,
+        10,
+        "172.20.0.5/32",
+        Some("br-front"),
+    )]);
+    assert!(
+        matches!(&partial.coverage, ClosureCoverage::Uncertain { reason }
+            if reason.contains("covers only some")),
+        "{partial:?}"
+    );
+    // Both attachments covered: reopened.
+    assert_eq!(
+        closure(vec![rule("both", Action::Allow, 10, "172.16.0.0/12", None)]).coverage,
+        ClosureCoverage::Reopened
+    );
+    // Equal priority: the deny whose rule id sorts first is emitted first and
+    // shadows the allow; one that sorts after does not.
+    let first = closure(vec![
+        rule("m-allow", Action::Allow, 10, "172.16.0.0/12", None),
+        rule("a-deny", Action::Deny, 10, "172.16.0.0/12", None),
+    ]);
+    assert!(
+        matches!(&first.coverage, ClosureCoverage::Uncertain { reason }
+            if reason.contains("a-deny precedes allow rule m-allow")),
+        "{first:?}"
+    );
+    assert_eq!(
+        closure(vec![
+            rule("m-allow", Action::Allow, 10, "172.16.0.0/12", None),
+            rule("z-deny", Action::Deny, 10, "172.16.0.0/12", None),
+        ])
+        .coverage,
+        ClosureCoverage::Reopened
+    );
+}

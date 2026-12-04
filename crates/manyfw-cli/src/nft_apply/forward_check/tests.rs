@@ -535,3 +535,72 @@ fn forward_check_help_documents_read_only_and_exit_status() {
     assert!(help.contains("Exits non-zero for drift or unknown"));
     assert!(!help.contains("experimental-forward"));
 }
+
+/// #65 stage-2 third audit: a capture whose legacy table-name read was
+/// denied replays that failure: Apply refuses (the legacy state is unknown)
+/// and forward-check reports `unknown`; an absent table-names file is the
+/// positive control.
+#[test]
+fn a_denied_legacy_table_read_refuses_apply_and_is_unknown_to_forward_check() {
+    let plan = forward_target_plan();
+    let listed = forward_listing(&plan);
+    let observation = forward_target_observation("172.18.0.20", explicit_forward_host());
+    let capture = |read: Result<Option<Vec<String>>, manyfw_linux::FirewallObservationError>| {
+        let mut captured = manyfw_linux::CapturedFirewall {
+            outputs: std::collections::BTreeMap::from([(
+                "nft -j list ruleset".to_owned(),
+                serde_json::to_vec(&json!({"nftables":[]})).unwrap(),
+            )]),
+            ..Default::default()
+        };
+        for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+            captured.set_legacy_table_names(family, read.clone());
+        }
+        captured
+    };
+    let denied = capture(Err(
+        manyfw_linux::FirewallObservationError::PermissionDenied,
+    ));
+    // Apply's conflict analysis refuses on the unknown legacy state.
+    let error = super::super::validate_foreign_rules_with(
+        &json!({"nftables":[]}),
+        &[],
+        &denied.legacy(),
+        &denied.dumps(),
+        None,
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("legacy firewall state is unknown"),
+        "{error}"
+    );
+    // forward-check: the publication cannot be verified, so `unknown`.
+    let report = check_confirmed_plan(
+        Ok(Some(confirmed(plan.clone()))),
+        |plan| NftBackend::verify_interrupted_plan(plan, &listed),
+        |plan| {
+            check_forward_docker_targets_with(
+                plan,
+                &observation,
+                |mapping| super::super::verify_forward_nat(mapping, &denied),
+                ForwardDrift::Publication,
+            )
+        },
+    );
+    assert_eq!(report.status, Status::Unknown, "{:?}", report.details);
+    // Positive control: no table-names file is no legacy state.
+    let absent = capture(Ok(None));
+    assert!(absent.legacy().limitations.is_empty());
+    super::super::validate_foreign_rules_with(
+        &json!({"nftables":[]}),
+        &[],
+        &absent.legacy(),
+        &absent.dumps(),
+        None,
+        &[],
+    )
+    .unwrap();
+}

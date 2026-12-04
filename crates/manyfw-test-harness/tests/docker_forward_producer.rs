@@ -538,3 +538,77 @@ fn an_unreadable_rule_keeps_the_gates_for_a_deny_only_v2_plan() {
         );
     }
 }
+
+/// #65 stage-2 third audit: the drop-only carve-out from the chain-ordering
+/// gates is schema v1's. A schema v2 plan with an allow default and explicit
+/// Docker drops (the shape the carve-out matches) keeps the gates once its
+/// ruleset holds an unreadable statement; the same v1 plan keeps its
+/// historical carve-out.
+#[test]
+fn an_unreadable_rule_keeps_the_gates_for_a_v2_allow_default_drop_plan() {
+    for mode in &MODES {
+        let mut input = producer_input(mode, |_| {});
+        input.policy = manyfw_test_harness::docker_forward::policy(
+            "issue51-web",
+            "198.18.51.2/32".parse().unwrap(),
+            CONTAINER_PORT,
+            None,
+        );
+        assert_eq!(input.policy.default_action, manyfw_core::Action::Allow);
+        // Published on the scenario's host address, as the verified drop
+        // plan requires.
+        let mut docker = input.observation.docker();
+        docker.containers[0].observed_endpoints[0].host.address =
+            Some("198.18.51.1".parse().unwrap());
+        input.observation =
+            manyfw_core::snapshot::ObservationSnapshot::compose(docker, input.observation.host());
+        // The same unreadable rule as the deny-only case, in a prerouting
+        // base chain of the capture.
+        let mut ruleset = input.backend.observation.ruleset.clone().unwrap();
+        assert!(ruleset.fully_read(), "{}", mode.name);
+        let chain = ruleset
+            .chains
+            .iter()
+            .position(|chain| {
+                chain
+                    .base
+                    .as_ref()
+                    .is_some_and(|base| base.hook == manyfw_core::backend::Hook::Prerouting)
+            })
+            .unwrap();
+        let (family, table, name) = (
+            ruleset.chains[chain].family.clone(),
+            ruleset.chains[chain].table.clone(),
+            ruleset.chains[chain].name.clone(),
+        );
+        let unreadable = manyfw_linux::nft_foreign_ruleset(
+            &serde_json::json!({"nftables":[
+                {"chain":{"family":family,"table":table,"name":name}},
+                {"rule":{"family":family,"table":table,"chain":name,"handle":9999,"expr":{"not":"a list"}}}
+            ]}),
+            &manyfw_linux::IptablesNftDumps::default(),
+        );
+        ruleset.chains[chain]
+            .rules
+            .extend(unreadable.chains[0].rules.iter().cloned());
+        assert!(!ruleset.fully_read());
+        input.backend.observation.ruleset = Some(ruleset);
+        // Schema v1: the historical carve-out still skips the ordering gates.
+        let v1 = Planner::plan(&input);
+        assert!(
+            !format!("{:?}", v1.applicability).contains("conflicting priorities observed"),
+            "{}: {:?}",
+            mode.name,
+            v1.applicability
+        );
+        // Schema v2, the same policy: the gates apply.
+        input.policy.version = 2;
+        let v2 = Planner::plan(&input);
+        assert!(
+            format!("{:?}", v2.applicability).contains("conflicting priorities observed"),
+            "{}: {:?}",
+            mode.name,
+            v2.applicability
+        );
+    }
+}

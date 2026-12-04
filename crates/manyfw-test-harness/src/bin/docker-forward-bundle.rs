@@ -179,24 +179,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ruleset = captured
         .listing()
         .map_err(|error| std::io::Error::other(format!("captured listing: {error:?}")))?;
-    // The `inet manyfw` objects of the captured listing.
-    let table_document = serde_json::json!({"nftables": ruleset
-        .get("nftables")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|entry| {
-            ["table", "chain", "rule"].iter().any(|kind| {
-                entry.get(*kind).is_some_and(|object| {
-                    object["family"] == "inet"
-                        && (object["table"] == "manyfw"
-                            || (*kind == "table" && object["name"] == "manyfw"))
-                })
-            })
-        })
-        .cloned()
-        .collect::<Vec<_>>()});
-    let owned_chains = verify_owned_table(&table_document)?;
+    // Every `inet manyfw` object of the captured listing, whatever its
+    // kind, is verified before any ownership is projected.
+    let owned_chains = verify_owned_table(&owned_table_objects(&ruleset))?;
     let colliding_tables = ruleset
         .get("nftables")
         .and_then(serde_json::Value::as_array)
@@ -516,6 +501,30 @@ fn nft_v2_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
     ]
 }
 
+/// Every object of the listing that belongs to `inet manyfw`: the table
+/// itself and every object naming it as its table (chains, rules, sets,
+/// maps, flowtables, elements, counters, quotas, ...). Kinds other than the
+/// table, its two chains, and its rules are then refused by
+/// [`verify_owned_table`]; none is left out of the check.
+fn owned_table_objects(ruleset: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"nftables": ruleset
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry.as_object().is_some_and(|fields| {
+                fields.iter().any(|(kind, object)| {
+                    object["family"] == "inet"
+                        && (object["table"] == "manyfw"
+                            || (kind == "table" && object["name"] == "manyfw"))
+                })
+            })
+        })
+        .cloned()
+        .collect::<Vec<_>>()})
+}
+
 fn verify_owned_table(
     document: &serde_json::Value,
 ) -> Result<std::collections::BTreeSet<String>, Box<dyn std::error::Error>> {
@@ -619,7 +628,58 @@ fn object_fields_are(value: &serde_json::Value, allowed: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{nft_forward_capability_probe, nft_v2_capability_rules};
+    use super::{
+        nft_forward_capability_probe, nft_v2_capability_rules, owned_table_objects,
+        verify_owned_table,
+    };
+
+    /// #65 stage-2 third audit: an object of `inet manyfw` other than its
+    /// table, chains, and rules (a named set here) is passed to the owned
+    /// table check and refused, before any ownership is projected.
+    #[test]
+    fn an_unexpected_owned_object_is_refused() {
+        let listing = |extra: Vec<serde_json::Value>| {
+            let mut entries = vec![
+                serde_json::json!({"metainfo":{"version":"1.0.9"}}),
+                serde_json::json!({"table":{"family":"inet","name":"manyfw","handle":7,"comment":"manyfw-owner-v1"}}),
+                serde_json::json!({"chain":{"family":"inet","table":"manyfw","name":"input","handle":1,"type":"filter","hook":"input","prio":-300,"policy":"accept"}}),
+                serde_json::json!({"rule":{"family":"inet","table":"manyfw","chain":"input","handle":2,"comment":"manyfw-default-v1-x","expr":[{"drop":null}]}}),
+                // Another table's set of the same name is not ManyFW's.
+                serde_json::json!({"set":{"family":"inet","table":"other","name":"allowed","type":"ipv4_addr","handle":3}}),
+            ];
+            entries.extend(extra);
+            serde_json::json!({ "nftables": entries })
+        };
+        let owned = owned_table_objects(&listing(Vec::new()));
+        assert_eq!(owned["nftables"].as_array().unwrap().len(), 3);
+        assert!(verify_owned_table(&owned).is_ok());
+        for (kind, object) in [
+            (
+                "set",
+                serde_json::json!({"family":"inet","table":"manyfw","name":"allowed","type":"ipv4_addr","handle":9}),
+            ),
+            (
+                "map",
+                serde_json::json!({"family":"inet","table":"manyfw","name":"jumps","type":"ifname","map":"verdict","handle":9}),
+            ),
+            (
+                "flowtable",
+                serde_json::json!({"family":"inet","table":"manyfw","name":"ft","hook":"ingress","prio":0,"dev":["eth0"],"handle":9}),
+            ),
+            (
+                "element",
+                serde_json::json!({"family":"inet","table":"manyfw","name":"allowed","elem":["10.0.0.1"]}),
+            ),
+        ] {
+            let owned = owned_table_objects(&listing(vec![serde_json::json!({ kind: object })]));
+            assert_eq!(owned["nftables"].as_array().unwrap().len(), 4, "{kind}");
+            let error = verify_owned_table(&owned).unwrap_err();
+            assert!(
+                error.to_string().contains("unverified object type"),
+                "{kind}: {error}"
+            );
+        }
+    }
 
     #[test]
     fn nft_v2_probe_covers_the_schema_v2_constructs() {

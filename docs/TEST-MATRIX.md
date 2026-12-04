@@ -512,7 +512,7 @@ Apply proves the allow is effective before it is confirmed.
 
 | Scenario | Proves | Status |
 | --- | --- | --- |
-| `issue55_docker_published_allow_applies` | Docker in iptables mode with a published port (`--publish 18081:8080`, DNAT verified in `iptables-save -t nat`): an INPUT allow on another port (tcp/22) applies, a new SSH connection passes it under default deny, and foreign nftables and Docker iptables state are unchanged | Passed (47245246082, `af6fb0c`) |
+| `issue55_docker_published_allow_applies` | Docker in iptables mode with a published port (`--publish 18081:8080`, DNAT verified in the nat section of `iptables-save -c`): an INPUT allow on another port (tcp/22) applies, a new SSH connection passes it under default deny, and foreign nftables and Docker iptables state are unchanged | Passed (47245246082, `af6fb0c`) |
 | `issue55_docker_published_port_allow_refused` | An allow for the published port itself is refused before mutation (`translates the allowed traffic to`), owned table unchanged | Passed (47245246082, `af6fb0c`) |
 | `issue55_foreign_drop_refuses_allow` | A guest listener on tcp/65436 is reached from the host through a temporary QEMU `hostfwd` (the guest sees the SSH peer as source). With a foreign `inet` input chain dropping tcp/65436 (the listener confirmed still listening) the connection is refused or times out, and the allow for it is refused before mutation (`conflicts with foreign rule table issue55_foreign chain input hook Input priority 0`), owned table unchanged; after the foreign table is removed the same allow applies under a ManyFW default deny (the bundle allows tcp/22 and tcp/65436 from the SSH peer, so SSH stays allowed) and the listener is reached before confirmation, so the allow itself admits the traffic | Passed (47245246082, `af6fb0c`) |
 | `issue55_ufw_permitted_allow_applies` | UFW active over iptables-nft (`default deny incoming`, `allow 22/tcp`): an allow UFW also permits applies and a new SSH connection passes it under default deny. | Passed (47245246082, `af6fb0c`) |
@@ -615,12 +615,31 @@ Stage-2 re-audit regressions (2026-12-04), each with negative tests:
 | Foreign-drift warning only for plans that observed foreign rules | `foreign_drift_is_reported_only_for_plans_that_observed_foreign_rules` |
 
 `v2_forward_default_docker_allow_{nftables,iptables}` also records hook
-traversal: a harness-only `issue65_trace` table marks the scenario's flows
-with nftrace, and `<name>-hook-trace.txt` (`nft monitor trace`) must show
-ManyFW's FORWARD chain accepting the published service by its allow rule and
-container egress and container-to-container traffic by its exemption,
-arriving on the container bridge (the `br_netfilter` assumption), not only
-connectivity.
+traversal per probe: a harness-only `issue65_trace` table marks each probe's
+own packet tuple with nftrace (the planned source to the published port,
+the container's egress to the planned source's listener, the peer to the
+service container), and `evidence/check-hook-trace.py` reads
+`<name>-hook-trace.txt` (`nft monitor trace`), associates each trace with
+its probe by tuple, and requires that probe's own verdict: the published
+service accepted by ManyFW's FORWARD allow rule, egress and
+container-to-container traffic accepted by the exemption arriving on the
+container bridge (the `br_netfilter` assumption), and no probe packet
+dropped by ManyFW. Its result is `<name>-hook-trace-check.txt`;
+`test_hook_trace.py` covers the checker (a capture with valid published and
+egress traces but no peer trace fails).
+
+Stage-2 third audit regressions (2026-12-04):
+
+| Finding | Tests |
+| --- | --- |
+| A failed legacy table-name read replays as a failure | `a_failed_legacy_table_read_is_replayed_as_a_failure`, `a_denied_legacy_table_read_refuses_apply_and_is_unknown_to_forward_check` |
+| The wildcard proof covers every transfer, recursively | `every_indirect_transfer_to_the_dnat_chain_must_be_accounted_for`, `every_iptables_transfer_to_docker_must_be_a_guarded_hook_jump`, `v2_an_unaccounted_transfer_to_the_wildcard_dnat_chain_is_not_verified` |
+| One nat dump, correlated by ordered predicates | `nat_correlation::*` (the six real captures correlate; equal-count replacement, reordering, changed guard, chains in one view only refused), `a_dump_that_does_not_line_up_with_the_listing_is_an_inconsistent_capture`, `a_real_docker_iptables_host_is_captured_consistently`, `iptables_wildcard_publications_need_the_local_address_type_guard` |
+| An input deny default needs the whole FORWARD tail | `v2_checkpoint_grammar_requires_the_whole_deny_layout`, `v2_typed_admission_requires_the_forward_tail_of_a_deny_default` |
+| Drop-only ordering carve-out is v1's | `an_unreadable_rule_keeps_the_gates_for_a_v2_allow_default_drop_plan` |
+| Closure list bound into backend admission | `the_closure_inventory_is_revalidated_inside_backend_admission` |
+| Closures per attachment, in emitted order | `closures_use_one_attachment_at_a_time_and_the_emitted_rule_order` |
+| The producer verifies every owned object | `an_unexpected_owned_object_is_refused` |
 
 `expired_token_refused` (production-recovery): KVM run 47407740598 failed
 there because Apply with a fixed 2 s deadline expired inside Apply itself on
