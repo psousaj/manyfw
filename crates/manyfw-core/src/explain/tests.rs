@@ -709,3 +709,141 @@ fn policy_summary_reports_distinct_endpoint_actions_instead_of_one_action() {
     assert!(summary.precedence.is_empty());
     assert_eq!(summary.static_conclusion, "per_path_evaluation");
 }
+
+#[test]
+fn only_delivering_routes_are_possible_paths() {
+    // Issue #63: a route containing the published address is a possible
+    // path only when its type can deliver unicast traffic there; any other
+    // type is an explicit unknown step that names why, never a path.
+    use crate::host::RouteType;
+    for route_type in [
+        RouteType::Unicast,
+        RouteType::Local,
+        RouteType::Broadcast,
+        RouteType::Multicast,
+        RouteType::Anycast,
+        RouteType::Blackhole,
+        RouteType::Unreachable,
+        RouteType::Prohibit,
+        RouteType::Throw,
+        RouteType::Other,
+    ] {
+        let (policy, snapshot) = explain_golden_scenario("nat");
+        let mut host = snapshot.host();
+        host.routes.records = vec![crate::host::NetworkRoute {
+            family: crate::host::IpFamily::Ipv4,
+            destination: "203.0.113.0".parse().unwrap(),
+            prefix_length: 24,
+            gateway: None,
+            interface_index: None,
+            interface_name: None,
+            table: Some(254),
+            metric: None,
+            route_type,
+        }];
+        let snapshot = snapshot::ObservationSnapshot::compose(snapshot.docker(), host);
+        let explanation = explain(&policy, &snapshot, "web").unwrap();
+        let path = &explanation.paths[0];
+        let step = path
+            .steps
+            .iter()
+            .find(|step| step.kind == PathStepKind::Route)
+            .unwrap_or_else(|| panic!("{route_type:?}: no route step"));
+        if matches!(route_type, RouteType::Unicast | RouteType::Local) {
+            assert_eq!(step.status, StepStatus::Potential, "{route_type:?}");
+            assert!(!step.detail.contains("deliver"), "{}", step.detail);
+            assert_eq!(
+                path.conclusion,
+                PathConclusion::PotentialPath,
+                "{route_type:?}"
+            );
+            assert_eq!(explanation.runtime.status, RuntimeStatus::Potential);
+        } else {
+            assert_eq!(step.status, StepStatus::Unknown, "{route_type:?}");
+            let note = match route_type {
+                RouteType::Throw => "does not deliver: a throw route continues the lookup",
+                RouteType::Other => "route type not classified",
+                RouteType::Broadcast | RouteType::Multicast | RouteType::Anycast => {
+                    "not a unicast delivery route"
+                }
+                _ => "does not deliver: this route type discards matching traffic",
+            };
+            assert!(
+                step.detail.contains(note),
+                "{route_type:?}: {}",
+                step.detail
+            );
+            assert_eq!(path.conclusion, PathConclusion::Unknown, "{route_type:?}");
+            assert_eq!(explanation.runtime.status, RuntimeStatus::Unknown);
+            assert_ne!(
+                explanation.runtime.statement,
+                "a possible local path was correlated"
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_snapshots_with_potential_non_delivering_routes_are_read_as_unknown() {
+    // Issue #63 review: a snapshot written before #63 stored an edge to a
+    // non-delivering route as Potential. Reading it applies today's rule, so
+    // neither the graph nor Explain treats that route as a possible path.
+    let (policy, snapshot) = explain_golden_scenario("nat");
+    let mut host = snapshot.host();
+    host.routes.records = vec![crate::host::NetworkRoute {
+        family: crate::host::IpFamily::Ipv4,
+        destination: "203.0.113.0".parse().unwrap(),
+        prefix_length: 24,
+        gateway: None,
+        interface_index: None,
+        interface_name: None,
+        table: Some(254),
+        metric: None,
+        route_type: crate::host::RouteType::Blackhole,
+    }];
+    let current = snapshot::ObservationSnapshot::compose(snapshot.docker(), host);
+    let mut legacy = serde_json::to_value(&current).unwrap();
+    let mut rewritten = 0;
+    for edge in legacy["correlations"]["edges"].as_array_mut().unwrap() {
+        if edge["target"]["HostRoute"].is_object() {
+            assert_eq!(edge["status"], "Unknown");
+            edge["status"] = "Potential".into();
+            rewritten += 1;
+        }
+    }
+    assert_eq!(rewritten, 1, "the fixture has one route edge");
+    let legacy: snapshot::ObservationSnapshot = serde_json::from_value(legacy).unwrap();
+    assert_eq!(legacy.version(), 1);
+    assert!(
+        legacy
+            .correlations()
+            .edges
+            .iter()
+            .filter(|edge| matches!(
+                edge.target,
+                Some(snapshot::CorrelationNode::HostRoute { .. })
+            ))
+            .all(|edge| edge.status == snapshot::CorrelationEdgeStatus::Unknown)
+    );
+    let explanation = explain(&policy, &legacy, "web").unwrap();
+    let step = explanation.paths[0]
+        .steps
+        .iter()
+        .find(|step| step.kind == PathStepKind::Route)
+        .unwrap();
+    assert_eq!(step.status, StepStatus::Unknown);
+    assert_eq!(explanation.paths[0].conclusion, PathConclusion::Unknown);
+    assert_ne!(
+        explanation.runtime.statement,
+        "a possible local path was correlated"
+    );
+    // The normalized graph is what a re-written snapshot stores.
+    let rewritten = serde_json::to_value(&legacy).unwrap();
+    assert!(
+        rewritten["correlations"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|edge| edge["status"] != "Potential" || !edge["target"]["HostRoute"].is_object())
+    );
+}

@@ -16,7 +16,7 @@ mod paths;
 pub use paths::{
     AddressType, BaseChainHook, Condition, ConntrackState, ForeignChain, ForeignRule,
     ForeignRuleset, LocalSources, MANAGED_INPUT_CHAIN_PRIORITY, RewriteField, RuleItem, Statement,
-    TranslationKind, VerdictMapEntry, host_local_sources, normalize_protocol,
+    TranslationKind, VerdictMapEntry, normalize_protocol, plan_local_sources,
 };
 
 pub const PLAN_VERSION: u32 = 1;
@@ -28,6 +28,32 @@ pub const IPTABLES_OBSERVATION_METADATA_LIMITATION: &str =
     "iptables-save does not expose reliable hook priority or chain ownership metadata";
 pub const NFTABLES_OWNERSHIP_LIMITATION: &str =
     "nftables resource ownership is not independently attributable";
+/// A family whose plan-time local sources are unknown while a planned allow
+/// uses it (issue #63). The planner records it only where its conflict
+/// analysis then used every allowed source of that family; Apply re-derives
+/// the local sources live. `unknowns` carries its [`rendered`] text.
+///
+/// [`rendered`]: LocalSourceAdvisory::rendered
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSourceAdvisory {
+    pub family: AddressFamily,
+    pub reason: String,
+}
+
+impl LocalSourceAdvisory {
+    /// The `unknowns` entry for this advisory.
+    pub fn rendered(&self) -> String {
+        format!(
+            "plan-time {} local sources are unknown: {}; locally generated traffic is analysed for every allowed source, and Apply re-reads them live",
+            match self.family {
+                AddressFamily::Ipv4 => "IPv4",
+                AddressFamily::Ipv6 => "IPv6",
+            },
+            self.reason
+        )
+    }
+}
+
 pub const FORWARD_DROP_HOST_ROUTES_LIMITATION: &str =
     "host route observations are partial; no Docker packet reachability is inferred";
 
@@ -545,12 +571,32 @@ pub struct DiagnosticPlan {
     pub ownership: Vec<OwnershipBoundary>,
     pub unknowns: Vec<String>,
     pub explanations: Vec<String>,
+    /// Typed provenance for the `unknowns` entries that only name a family
+    /// with unknown plan-time local sources (see [`LocalSourceAdvisory`]).
+    /// Absent from plans without one, so their JSON is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_source_advisories: Vec<LocalSourceAdvisory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConflictDiagnostic {
     pub code: String,
     pub detail: String,
+    /// Context that qualifies how the finding was reached (the
+    /// unknown-local-sources reason), kept apart from `detail` so equal
+    /// findings deduplicate whichever path produced them.
+    pub notes: Vec<String>,
+}
+
+impl ConflictDiagnostic {
+    /// The detail with its notes, as reported.
+    pub fn rendered(&self) -> String {
+        let mut text = self.detail.clone();
+        for note in &self.notes {
+            text.push_str(&format!(" [{note}]"));
+        }
+        text
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -559,7 +605,48 @@ pub struct ConflictAnalysis {
     pub informational: Vec<String>,
 }
 
+impl ConflictAnalysis {
+    /// The refusal for the first blocking finding, carrying every distinct
+    /// note of the analysis once, whichever finding sorts first.
+    pub fn refusal(&self) -> Option<String> {
+        let first = self.blocking.first()?;
+        let mut notes = self
+            .blocking
+            .iter()
+            .flat_map(|finding| finding.notes.iter())
+            .collect::<Vec<_>>();
+        notes.sort();
+        notes.dedup();
+        Some(
+            ConflictDiagnostic {
+                notes: notes.into_iter().cloned().collect(),
+                ..first.clone()
+            }
+            .rendered(),
+        )
+    }
+}
+
 impl DiagnosticPlan {
+    /// Whether an `unknowns` entry is exactly the rendering of one of this
+    /// plan's typed local-source advisories for a family a planned allow
+    /// uses. Any other text, whatever its wording, is a free-text unknown.
+    pub(crate) fn is_local_source_advisory(&self, unknown: &str) -> bool {
+        self.local_source_advisories.iter().any(|advisory| {
+            advisory.rendered() == unknown
+                && self.operations.iter().any(|operation| {
+                    matches!(
+                        operation,
+                        PlanOperation::EnsureRule {
+                            action: Action::Allow,
+                            family,
+                            ..
+                        } if *family == advisory.family
+                    )
+                })
+        })
+    }
+
     /// Returns whether the exact normalized input represented by this plan is
     /// still present. Any policy, discovery, backend, or capability change
     /// invalidates the comparison token. Future application must additionally
@@ -1227,48 +1314,45 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         .ruleset
         .clone()
         .unwrap_or_else(|| ForeignRuleset::from_flat(&backend.observation.rules));
-    // This host's local sources bound locally generated traffic, only when
-    // its addresses and routes (for AnyIP local routes) are completely
-    // observed. The planner cannot see the non-local bind sysctls; Apply
-    // re-reads all of this live and drops the bound when they allow it.
-    let complete = |completeness, outcome| {
-        completeness == crate::host::Completeness::Complete
-            && outcome == crate::host::CollectionOutcome::Complete
-    };
-    if foreign_ruleset.local_sources.is_none()
-        && complete(
-            host_snapshot.addresses.completeness,
-            host_snapshot.addresses.outcome,
-        )
-        && complete(
-            host_snapshot.routes.completeness,
-            host_snapshot.routes.outcome,
-        )
-    {
-        foreign_ruleset.local_sources = paths::host_local_sources(
-            &host_snapshot
-                .addresses
-                .records
-                .iter()
-                .map(|record| record.address)
-                .collect::<Vec<_>>(),
-            &host_snapshot.routes.records,
-        )
-        .map(paths::LocalSources::from);
+    // This host's local sources bound locally generated traffic per family,
+    // by the rule Apply applies live (see `paths::plan_local_sources`),
+    // also when the input already carries local sources.
+    let sources = paths::plan_local_sources(&host_snapshot, foreign_ruleset.local_sources.as_ref());
+    // Say so in the plan for every unknown family a planned allow uses.
+    let mut local_source_advisories = Vec::new();
+    for (family, reason) in &sources.unknown {
+        let used = operations.iter().any(|operation| {
+            matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    action: Action::Allow,
+                    family: planned,
+                    ..
+                } if planned == family
+            )
+        });
+        if used {
+            let advisory = LocalSourceAdvisory {
+                family: *family,
+                reason: reason.clone(),
+            };
+            unknowns.push(advisory.rendered());
+            local_source_advisories.push(advisory);
+        }
     }
+    foreign_ruleset.local_sources = Some(sources);
     let conflict_analysis = analyze_foreign_state(
         &operations,
         &backend.observation.rules,
         Some(&foreign_ruleset),
     );
     for diagnostic in conflict_analysis.blocking {
+        let detail = diagnostic.rendered();
         operations.push(PlanOperation::Diagnostic {
             code: diagnostic.code,
-            detail: diagnostic.detail.clone(),
+            detail: detail.clone(),
         });
-        reasons.push(BlockReason::Unknown {
-            detail: diagnostic.detail,
-        });
+        reasons.push(BlockReason::Unknown { detail });
     }
     if !verified_forward_drop_plan {
         let mut observed_priorities = BTreeSet::new();
@@ -1415,6 +1499,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         .push("foreign manager resources are preserved and global atomicity is not assumed".into());
     explanations.extend(conflict_analysis.informational);
     DiagnosticPlan {
+        local_source_advisories,
         version: PLAN_VERSION,
         applicability,
         operations,
@@ -1467,7 +1552,19 @@ pub fn analyze_foreign_state(
             .cmp(&right.code)
             .then(left.detail.cmp(&right.detail))
     });
-    analysis.blocking.dedup();
+    // Equal findings are one finding whatever their notes: merge the notes.
+    let mut merged: Vec<ConflictDiagnostic> = Vec::new();
+    for finding in std::mem::take(&mut analysis.blocking) {
+        match merged.last_mut() {
+            Some(last) if last.code == finding.code && last.detail == finding.detail => {
+                last.notes.extend(finding.notes);
+                last.notes.sort();
+                last.notes.dedup();
+            }
+            _ => merged.push(finding),
+        }
+    }
+    analysis.blocking = merged;
     analysis
 }
 

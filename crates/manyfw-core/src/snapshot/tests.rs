@@ -72,6 +72,7 @@ fn host_result(
         routes: dimension(routes),
         tailscale: dimension(Vec::new()),
         diagnostics: Vec::new(),
+        nonlocal_bind: Default::default(),
     }
 }
 
@@ -526,4 +527,53 @@ fn graph_order_is_deterministic() {
         serde_json::to_vec(&first).unwrap(),
         serde_json::to_vec(&second).unwrap()
     );
+}
+
+#[test]
+fn only_routes_that_may_deliver_give_potential_edges() {
+    // Issue #63: the route type decides whether a containing route is a
+    // possible path (`Potential`) or an unknown step.
+    for (route_type, expected) in [
+        (host::RouteType::Unicast, CorrelationEdgeStatus::Potential),
+        (host::RouteType::Local, CorrelationEdgeStatus::Potential),
+        (host::RouteType::Broadcast, CorrelationEdgeStatus::Unknown),
+        (host::RouteType::Multicast, CorrelationEdgeStatus::Unknown),
+        (host::RouteType::Anycast, CorrelationEdgeStatus::Unknown),
+        (host::RouteType::Blackhole, CorrelationEdgeStatus::Unknown),
+        (host::RouteType::Unreachable, CorrelationEdgeStatus::Unknown),
+        (host::RouteType::Prohibit, CorrelationEdgeStatus::Unknown),
+        (host::RouteType::Throw, CorrelationEdgeStatus::Unknown),
+        (host::RouteType::Other, CorrelationEdgeStatus::Unknown),
+    ] {
+        let snapshot = ObservationSnapshot::compose(
+            docker_result(endpoint(
+                Some("192.0.2.10"),
+                docker::IpFamily::Ipv4,
+                docker::TransportProtocol::Tcp,
+            )),
+            host_result(
+                Vec::new(),
+                Vec::new(),
+                vec![host::NetworkRoute {
+                    family: host::IpFamily::Ipv4,
+                    destination: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)),
+                    prefix_length: 24,
+                    gateway: None,
+                    interface_index: None,
+                    interface_name: None,
+                    table: Some(254),
+                    metric: None,
+                    route_type,
+                }],
+            ),
+        );
+        let route_edges = snapshot
+            .correlations
+            .edges
+            .iter()
+            .filter(|edge| matches!(edge.target, Some(CorrelationNode::HostRoute { .. })))
+            .map(|edge| edge.status)
+            .collect::<Vec<_>>();
+        assert_eq!(route_edges, vec![expected], "{route_type:?}");
+    }
 }

@@ -20,6 +20,9 @@ pub struct ObservationSnapshot {
     collected_at: ObservationInterval,
     docker: docker::DockerDiscoveryResult,
     host: host::HostNetworkObservation,
+    /// A stored snapshot is normalized on reading (see
+    /// [`CorrelationGraph::normalized`]).
+    #[serde(deserialize_with = "deserialize_normalized_graph")]
     correlations: CorrelationGraph,
     limitations: Vec<SnapshotLimitation>,
 }
@@ -37,8 +40,10 @@ impl ObservationSnapshot {
     pub fn host(&self) -> host::HostNetworkObservation {
         self.host.clone()
     }
+    /// The correlation graph, normalized: no consumer sees a route that
+    /// cannot deliver as a possible path, whatever produced the snapshot.
     pub fn correlations(&self) -> CorrelationGraph {
-        self.correlations.clone()
+        self.correlations.clone().normalized()
     }
     pub fn limitations(&self) -> Vec<SnapshotLimitation> {
         self.limitations.clone()
@@ -56,6 +61,36 @@ pub struct CorrelationGraph {
     pub version: u32,
     pub edges: Vec<CorrelationEdge>,
     pub limitations: Vec<SnapshotLimitation>,
+}
+
+impl CorrelationGraph {
+    /// Every edge to a route that cannot deliver unicast traffic is
+    /// `Unknown` (issue #63). Snapshots written before issue #63 stored such
+    /// edges as `Potential`; reading them applies today's rule.
+    pub fn normalized(mut self) -> Self {
+        for edge in &mut self.edges {
+            if edge_is_non_delivering_route(edge) {
+                edge.status = CorrelationEdgeStatus::Unknown;
+            }
+        }
+        self
+    }
+}
+
+/// Whether the edge targets a route whose type cannot deliver unicast
+/// traffic to the endpoint (see [`route_may_deliver`]).
+pub fn edge_is_non_delivering_route(edge: &CorrelationEdge) -> bool {
+    matches!(
+        &edge.target,
+        Some(CorrelationNode::HostRoute { route_type, .. }) if !route_may_deliver(*route_type)
+    )
+}
+
+fn deserialize_normalized_graph<'de, D>(deserializer: D) -> Result<CorrelationGraph, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    CorrelationGraph::deserialize(deserializer).map(CorrelationGraph::normalized)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,7 +454,13 @@ fn correlate_endpoint(
             edges.push(CorrelationEdge {
                 source: source.clone(),
                 target: Some(route_node(route)),
-                status: if endpoint_is_uncertain(container) || docker_uncertain || routes_uncertain
+                // Only a route that can deliver unicast traffic to this
+                // address is a possible path; any other type is recorded as
+                // an unknown step, never as a path.
+                status: if endpoint_is_uncertain(container)
+                    || docker_uncertain
+                    || routes_uncertain
+                    || !route_may_deliver(route.route_type)
                 {
                     CorrelationEdgeStatus::Unknown
                 } else {
@@ -516,6 +557,21 @@ fn route_node(route: &host::NetworkRoute) -> CorrelationNode {
         metric: route.metric,
         route_type: route.route_type,
     }
+}
+
+/// Whether a route of this type can deliver unicast traffic to an address it
+/// contains: `unicast` (forwarded or on-link) and `local` (delivered to this
+/// host). `blackhole`, `unreachable` and `prohibit` discard it; `throw`
+/// continues the lookup with the next policy-routing rule, which is not
+/// observed; `broadcast` and `multicast` routes contain only broadcast or
+/// multicast addresses, and `anycast` addresses, which a published
+/// endpoint's unicast binding does not establish as delivered; `Other` is
+/// unclassified.
+pub fn route_may_deliver(route_type: host::RouteType) -> bool {
+    matches!(
+        route_type,
+        host::RouteType::Unicast | host::RouteType::Local
+    )
 }
 
 fn route_contains(route: &host::NetworkRoute, address: IpAddr) -> bool {

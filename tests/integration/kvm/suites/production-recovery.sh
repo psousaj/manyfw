@@ -1614,9 +1614,58 @@ PY
 }
 # Whether an HTTP request from the host reaches the guest listener within the
 # given number of seconds.
+# firewalld's default zone and zone public's settings, for comparison across
+# a restart (`-zones-`), without the header line, whose active flag follows
+# runtime interface bindings. The full listing and the active zones (Docker
+# binds docker0 at runtime) are kept as evidence only.
+issue55_firewalld_zones() {
+    vm_ssh sudo bash -c 'firewall-cmd --get-default-zone && firewall-cmd --zone=public --list-all' \
+        >"$evidence/issue55-firewalld-list-all-$1.txt" \
+        || die "could not read firewalld's zones ($1)"
+    sed 2d "$evidence/issue55-firewalld-list-all-$1.txt" >"$evidence/issue55-firewalld-zones-$1.txt"
+    vm_ssh sudo firewall-cmd --get-active-zones >"$evidence/issue55-firewalld-active-zones-$1.txt" 2>&1 \
+        || true
+}
+# Every probe's outcome (label, curl exit code and error) is appended to
+# issue55-reachability.log, so a negative probe shows how it failed.
 issue55_reachable() {
-    local port=$1 seconds=$2
-    curl --fail --silent --max-time "$seconds" "http://127.0.0.1:$port/" >/dev/null 2>&1
+    local port=$1 seconds=$2 label=${3:-probe} rc=0 error
+    error=$(curl --fail --silent --show-error --max-time "$seconds" \
+        "http://127.0.0.1:$port/" 2>&1 >/dev/null) || rc=$?
+    printf '%s port=%s max_time=%s exit=%s error=%s\n' "$label" "$port" "$seconds" "$rc" \
+        "${error//$'\n'/ }" >>"$evidence/issue55-reachability.log"
+    return "$rc"
+}
+# A negative probe: only a refused connection (curl exit 7) or a timeout (28)
+# counts as the port being blocked. Reachable (0) dies with the given
+# message; any other outcome (an HTTP error, 22, or a probe setup error) is
+# inconclusive and dies too, so a broken probe is never read as a block.
+issue55_expect_blocked() {
+    local label=$1 seconds=$2 reachable_message=$3 rc=0
+    issue55_reachable "$issue55_forward_port" "$seconds" "$label" || rc=$?
+    case "$rc" in
+        # The probe goes through QEMU's user-network hostfwd, which accepts
+        # the host-side connection before it connects to the guest. A guest
+        # drop therefore times out (28) and a guest reject closes the
+        # accepted connection with no HTTP reply (52 empty reply, 56 reset);
+        # 7 is a plain refusal. An HTTP error (22) proves the listener
+        # answered, so it never counts as blocked. The caller has already
+        # confirmed the listener is listening.
+        7 | 28 | 52 | 56) return 0 ;;
+        0) die "$reachable_message" ;;
+        *) die "the tcp/65436 probe $label is inconclusive: curl exit $rc (see issue55-reachability.log); only a refused (7), timed-out (28), or closed-without-reply (52, 56) connection counts as blocked" ;;
+    esac
+}
+# Whether the guest's tcp/65436 listener is still listening (its unit active
+# and a listening socket): an unreachable port is attributed to a firewall
+# only when it is.
+issue55_listener_listening() {
+    local label=$1
+    vm_ssh sudo bash -c 'systemctl is-active --quiet mfw-issue55-listener.service && ss -Hltn "sport = :65436" | grep -q .' \
+        && return 0
+    vm_ssh sudo systemctl status mfw-issue55-listener.service --no-pager \
+        >"$evidence/issue55-listener-status-$label.txt" 2>&1 || true
+    return 1
 }
 # A guest listener on tcp/65436, reached from the host through a temporary
 # QEMU user-network forward: the guest sees the connection from the SSH peer
@@ -1655,7 +1704,7 @@ issue55_listener_stop() {
 issue55_expect_reachable() {
     local label=$1
     for _ in $(seq 1 5); do
-        if issue55_reachable "$issue55_forward_port" 5; then
+        if issue55_reachable "$issue55_forward_port" 5 "$label"; then
             return 0
         fi
         sleep 1
@@ -1721,10 +1770,11 @@ add chain inet issue55_foreign input { type filter hook input priority 0; policy
 add rule inet issue55_foreign input tcp dport 65436 drop
 NFT
     issue55_capture foreign-input-drop
-    # The foreign rule really drops it.
-    if issue55_reachable "$issue55_forward_port" 3; then
-        die 'tcp/65436 is still reachable through the foreign drop'
-    fi
+    # The foreign rule really drops it (the listener still listening).
+    issue55_listener_listening foreign-drop \
+        || die 'the tcp/65436 listener is not listening; its unreachability would not be the foreign drop'
+    issue55_expect_blocked foreign-drop-negative 3 \
+        'tcp/65436 is still reachable through the foreign drop'
     issue55_expect_refusal issue55-foreign-drop \
         'conflicts with foreign rule table issue55_foreign chain input hook Input priority 0'
     vm_ssh sudo /usr/sbin/nft delete table inet issue55_foreign
@@ -1997,21 +2047,48 @@ vm_ssh sudo ufw --force disable
 vm_ssh sudo firewall-offline-cmd --zone=public --add-service=ssh
 vm_ssh sudo systemctl enable --now firewalld
 # Issue #55: firewalld (nftables backend, zone public with ssh) owns INPUT
-# with a final reject. An allow it permits (tcp/22) applies and is
-# effective; one it rejects (tcp/65436) is refused before mutation.
-current_stage=issue55_firewalld_permitted_allow_applies
+# with a final reject. An allow it rejects (tcp/65436) is refused before
+# mutation; one it permits (tcp/22) applies and is effective.
 issue55_capture firewalld-with-docker-iptables
-# firewalld really rejects tcp/65436 from the SSH peer. Probe before any
-# issue #55 default-deny bundle is applied here: the ManyFW table still holds
-# the default-allow coexistence plan, so only firewalld can block the port.
-issue55_listener_start
-if issue55_reachable "$issue55_forward_port" 3; then
-    die 'tcp/65436 is reachable although firewalld does not permit it'
-fi
-issue55_bundle issue55-firewalld-ssh 22 "$issue55_guest_address" -
-issue55_apply_and_probe issue55-firewalld-ssh
-mark issue55_firewalld_permitted_allow_applies Passed
+# Issue #63: the reject is shown with a positive control in the same guest
+# state. No issue #55 default-deny bundle is applied yet, so the ManyFW
+# table holds the default-allow coexistence plan: with firewalld stopped
+# tcp/65436 from the SSH peer is reachable, and once firewalld runs again
+# only firewalld can block it. The refusal mutates nothing, so it is checked
+# in that same state, before the permitted allow below applies.
 current_stage=issue55_firewalld_dropped_allow_refused
+issue55_listener_start
+issue55_firewalld_zones before-stop
+vm_ssh sudo systemctl stop firewalld
+vm_ssh sudo nft list table inet firewalld >/dev/null 2>&1 \
+    && die 'firewalld left its table behind after being stopped for the positive control'
+issue55_expect_reachable firewalld-stopped
+vm_ssh sudo systemctl start firewalld
+firewalld_running=no
+for _ in $(seq 1 "$(scaled 20)"); do
+    if vm_ssh sudo firewall-cmd --state >/dev/null 2>&1 \
+        && vm_ssh sudo nft list table inet firewalld >/dev/null 2>&1; then
+        firewalld_running=yes
+        break
+    fi
+    sleep 1
+done
+[[ "$firewalld_running" == yes ]] || die 'firewalld did not run again after the positive control'
+# The restart reloads the permanent configuration the following scenarios
+# use: the default zone and zone public (with ssh) must be unchanged.
+issue55_firewalld_zones after-start
+cmp -s "$evidence/issue55-firewalld-zones-before-stop.txt" \
+    "$evidence/issue55-firewalld-zones-after-start.txt" \
+    || die 'restarting firewalld changed its default zone or zone public'
+grep -Eq '^[[:space:]]*services:.*(^|[[:space:]])ssh([[:space:]]|$)' \
+    "$evidence/issue55-firewalld-zones-after-start.txt" \
+    || die 'zone public lost the ssh service across the firewalld restart'
+# The listener still listens after the restart, so an unreachable port is
+# firewalld's doing.
+issue55_listener_listening firewalld-started \
+    || die 'the tcp/65436 listener stopped listening across the firewalld restart'
+issue55_expect_blocked firewalld-started-negative 3 \
+    'tcp/65436 is reachable although firewalld does not permit it'
 issue55_bundle issue55-firewalld-dropped 65436 "$issue55_guest_address" -
 # The refusal names the firewalld table on the input hook at firewalld's
 # priority (filter + 10) as a possible conflict; the chain and handle vary
@@ -2022,6 +2099,10 @@ issue55_expect_refusal issue55-firewalld-dropped \
     'the foreign rule cannot be fully analyzed, so resolve it in its owning tool before applying'
 issue55_listener_stop
 mark issue55_firewalld_dropped_allow_refused Passed
+current_stage=issue55_firewalld_permitted_allow_applies
+issue55_bundle issue55-firewalld-ssh 22 "$issue55_guest_address" -
+issue55_apply_and_probe issue55-firewalld-ssh
+mark issue55_firewalld_permitted_allow_applies Passed
 manager_coexistence firewalld
 manager_reload_preserves firewalld firewall-cmd --reload
 vm_ssh sudo systemctl disable --now firewalld

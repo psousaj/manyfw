@@ -259,6 +259,12 @@ impl Allow {
         local: &[std::net::IpAddr],
     ) -> PlannerInput {
         let mut host = manyfw_core::fixtures::host_observation();
+        // Apply is given known local sources here; the planner sees the
+        // same host, with non-local bind off for both families.
+        host.nonlocal_bind = manyfw_core::host::NonlocalBindObservation {
+            ipv4: manyfw_core::host::NonlocalBind::Value("0".into()),
+            ipv6: manyfw_core::host::NonlocalBind::Value("0".into()),
+        };
         let mut addresses = local.to_vec();
         addresses.push("127.0.0.1".parse().unwrap());
         addresses.push("::1".parse().unwrap());
@@ -1325,3 +1331,151 @@ fn anyip_local_routes_are_local_sources() {
 }
 
 mod captured;
+
+#[test]
+fn refusal_carries_the_local_sources_reason() {
+    // Issue #63: the INPUT drop is found on the remote path (no note) and on
+    // the local path (with the unknown-local-sources note). The reason was
+    // appended to the detail, so the plain remote copy sorted first and was
+    // the refusal. The copies are now one finding, and the refusal names why
+    // the local sources are unknown.
+    let entries = serde_json::json!({"nftables":[
+        chain_json("t", "in", "input", 0),
+        rule_json("t", "in", 1, serde_json::json!([port_match(443), {"drop":null}])),
+    ]});
+    let allow = allow(443, "192.0.2.0/24", Some("192.0.2.10"));
+    let mut sources: manyfw_core::backend::LocalSources =
+        vec!["192.0.2.10/32".parse().unwrap()].into();
+    sources.unknown = vec![(
+        AddressFamily::Ipv4,
+        "/proc/sys/net/ipv4/ip_nonlocal_bind is 1".into(),
+    )];
+    let error = validate_foreign_rules_with(
+        &entries,
+        &allow.operations(),
+        &manyfw_linux::LegacyFirewallObservation::default(),
+        &manyfw_linux::IptablesNftDumps::default(),
+        Some(sources),
+    )
+    .unwrap_err();
+    let message = backend_message(&error);
+    assert_eq!(
+        message,
+        "allow rule issue55-allow conflicts with foreign rule table t chain in hook Input priority 0 handle 1 owner unknown; resolve the foreign rule in its owning tool before applying [locally generated traffic was analysed for every allowed source: this host's IPv4 local sources are unknown: /proc/sys/net/ipv4/ip_nonlocal_bind is 1]"
+    );
+}
+
+#[test]
+fn equal_findings_deduplicate_whatever_their_notes() {
+    // Issue #63: the same drop found on both paths is one finding; the copy
+    // from the local path contributes its note instead of a second finding.
+    let entries = serde_json::json!({"nftables":[
+        chain_json("t", "in", "input", 0),
+        rule_json("t", "in", 1, serde_json::json!([port_match(443), {"drop":null}])),
+    ]});
+    let allow = allow(443, "192.0.2.0/24", Some("192.0.2.10"));
+    let mut structured =
+        manyfw_linux::nft_foreign_ruleset(&entries, &manyfw_linux::IptablesNftDumps::default());
+    structured.local_sources = Some(manyfw_core::backend::LocalSources {
+        unknown: vec![(AddressFamily::Ipv4, "the route dump failed".into())],
+        ..Default::default()
+    });
+    let analysis =
+        manyfw_core::backend::analyze_foreign_state(&allow.operations(), &[], Some(&structured));
+    assert_eq!(analysis.blocking.len(), 1, "{:?}", analysis.blocking);
+    assert_eq!(
+        analysis.blocking[0].notes,
+        vec![
+            "locally generated traffic was analysed for every allowed source: this host's IPv4 local sources are unknown: the route dump failed"
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn packet_suite_legacy_active_refusal_names_the_legacy_rule() {
+    // KVM packet-verdicts `legacy_active_refusal` (run 47352271698 failed
+    // before Apply's analysis, at the transaction gate): with the m24
+    // masquerade live and a legacy INPUT drop on tcp/65434, Apply's live
+    // analysis, with the target namespace's own addresses, refuses the
+    // suite's allow from the peer and names the legacy rule. Without the
+    // legacy rule the same allow applies.
+    let allow = allow(65434, "192.0.2.2/32", None);
+    let dumps = manyfw_linux::IptablesNftDumps::default();
+    validate(
+        m24nat(),
+        &allow,
+        &manyfw_linux::LegacyFirewallObservation::default(),
+        &dumps,
+        M24_TARGET_ADDRESSES,
+    )
+    .expect("the masquerade alone does not refuse the peer's allow");
+    let legacy = manyfw_linux::legacy_observation_from_dump(
+        b"*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n[0:0] -A INPUT -p tcp -m tcp --dport 65434 -j DROP\nCOMMIT\n",
+        AddressFamily::Ipv4,
+        &["filter".to_owned()],
+    )
+    .unwrap();
+    let error = validate(m24nat(), &allow, &legacy, &dumps, M24_TARGET_ADDRESSES).unwrap_err();
+    let message = backend_message(&error);
+    assert!(
+        message.contains("allow rule issue55-allow conflicts")
+            && message.contains("iptables-legacy/filter"),
+        "{message}"
+    );
+}
+
+#[test]
+fn supplied_local_sources_cannot_remove_a_conflict() {
+    // Third #63 review: this host holds A (198.51.100.5, not allowed); an
+    // OUTPUT rule rewrites A's source to B (192.0.2.7, allowed), so locally
+    // generated traffic may carry an allowed source the host does not hold
+    // and every allowed source is analysed: the separate OUTPUT drop for C
+    // (192.0.2.9) is a conflict. A planner input that supplies B as a local
+    // source must not remove it (supplied networks are ignored).
+    let document = serde_json::json!({"nftables":[
+        chain_json("t", "out", "output", 0),
+        rule_json("t", "out", 1, serde_json::json!([
+            ip_match("saddr", "198.51.100.5"),
+            {"mangle":{"key":{"payload":{"protocol":"ip","field":"saddr"}},"value":"192.0.2.7"}}
+        ])),
+        chain_json("t", "out2", "output", 10),
+        rule_json("t", "out2", 2, serde_json::json!([
+            ip_match("saddr", "192.0.2.9"), port_match(443), {"drop":null}
+        ])),
+    ]});
+    let allow = allow(443, "192.0.2.0/24", Some("10.0.0.5"));
+    let rules = manyfw_linux::parse_nft_rule_observations(document.to_string().as_bytes()).unwrap();
+    let plan = |supplied: Option<manyfw_core::backend::LocalSources>| {
+        let mut ruleset = manyfw_linux::nft_foreign_ruleset(
+            &document,
+            &manyfw_linux::IptablesNftDumps::default(),
+        );
+        ruleset.local_sources = supplied;
+        Planner::plan(&allow.planner_input(
+            rules.clone(),
+            ruleset,
+            &["198.51.100.5".parse().unwrap()],
+        ))
+    };
+    let names_c = |plan: &manyfw_core::backend::DiagnosticPlan| {
+        plan.operations.iter().any(|operation| {
+            matches!(operation, PlanOperation::Diagnostic { detail, .. }
+                if detail.contains("table t chain out2 hook Output"))
+        })
+    };
+    let without = plan(None);
+    assert!(
+        matches!(without.applicability, PlanApplicability::Blocked { .. }) && names_c(&without),
+        "{:#?}",
+        without.operations
+    );
+    let with_b = plan(Some(
+        vec!["192.0.2.7/32".parse::<ipnet::IpNet>().unwrap()].into(),
+    ));
+    assert!(
+        matches!(with_b.applicability, PlanApplicability::Blocked { .. }) && names_c(&with_b),
+        "{:#?}",
+        with_b.operations
+    );
+}

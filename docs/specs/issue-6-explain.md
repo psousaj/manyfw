@@ -46,6 +46,9 @@ without adding business logic.
   supplementary only.
 - Paths preserve Docker publication, host listener, DNAT/proxy when proven,
   interface/family, route, and unknown mechanisms as separate steps.
+- A route step is a possible path only for a `unicast` or `local` route; any
+  other route type (discarding, `throw`, broadcast/multicast/anycast, or
+  unclassified) is an `Unknown` step naming why (issue #63).
 - Policy evaluation describes declared rules, potential matches, precedence,
   static conflicts, and whether effective runtime enforcement was observed.
 - Runtime conclusion is a typed statement of exactly what was verified or

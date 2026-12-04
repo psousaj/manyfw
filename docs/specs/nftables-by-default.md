@@ -191,12 +191,47 @@ generated traffic).
   shows no local table, or its `ip_nonlocal_bind` sysctl does not read `0`
   (a missing `net.ipv6.ip_nonlocal_bind`, as when IPv6 is disabled at boot,
   is unknown for IPv6 only, never read as `0`). Every finding on the
-  local-origin path of an unknown family ends with the reason
+  local-origin path of an unknown family carries the reason as a note
   (`[locally generated traffic was analysed for every allowed source: this
-  host's IPv4 local sources are unknown: ...]`). The planner, which does
-  not read the sysctls, uses its snapshot's addresses and routes (`local`,
-  `anycast` and unclassified route types) only when both are complete;
-  Apply re-reads all of it live. When they are known, the local-origin path's allowed traffic is
+  host's IPv4 local sources are unknown: ...]`); a finding equal to one from
+  the remote path is the same finding with that note, and Apply's refusal
+  carries every note of the analysis once, whichever finding it reports
+  (issue #63). The planner derives
+  them per family by the same rule (`paths::plan_local_sources`): a family
+  is known only when the snapshot's addresses and routes are complete, every
+  route record of that family is well formed (its destination of that
+  family, its prefix length at most 32 or 128, as Apply's reader requires),
+  its routes include the local table, and the `ip_nonlocal_bind` sysctl the
+  host snapshot records read-only for it reads `0`; its sources are then its
+  addresses and its `local`, `anycast` and unclassified route prefixes. A
+  snapshot without the sysctls (taken before issue #63, or a diagnostic
+  input that omits them) leaves both families unknown. Local sources a
+  planner input already carries (nothing in this repository supplies them)
+  are ignored except that a family the input marks unknown is unknown: a
+  supplied source counted as this host's could stop the rewrite fallback
+  below and hide a conflict. The plan's `unknowns` name every unknown family
+  a planned allow uses (`plan-time IPv4 local sources are unknown:
+  <reasons>`), whatever made it unknown, and the plan records each as a
+  typed advisory (`local_source_advisories`: family and reasons) that only
+  the planner produces, where its conflict analysis used every allowed
+  source of that family. *Owner decision (2026-12-04):* such an advisory
+  does not keep the plan from being applied, unlike every other unknown:
+  that family was analysed for every allowed source (fail closed), and
+  Apply re-reads all of it live. Only planner provenance grants that
+  exception: Apply converts the plan with
+  `TransactionPlan::from_planner_input`, which computes the plan from the
+  bundle's input itself and sets aside an `unknowns` entry only when it is
+  exactly the rendering of one of that plan's typed advisories for a family
+  a planned allow uses. The raw `TransactionPlan::from_diagnostic_plan`
+  takes a plan as given, so every unknown blocks it, advisories included
+  (only the verified forward-drop limitations do not). Bind and Apply also
+  recompute the whole plan from the bundle's input and compare it, so a
+  bundle whose advisories are missing (written before the field) or forged
+  is refused as stale. (Before this decision every allow plan
+  from a snapshot without the evidence, such as the KVM harness bundles,
+  was refused as "transaction is not in an applicable state"; packet-verdicts
+  run 47352271698. Apply's refusal of a plan it cannot apply now lists the
+  plan's block reasons and blocking unknowns.) When they are known, the local-origin path's allowed traffic is
   analysed only for the allowed sources among them, and that analysis is
   skipped when there is none; but when a source rewrite on that path
   (`snat`, `masquerade`, a field set, or an unknown statement) can produce

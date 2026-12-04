@@ -934,8 +934,8 @@ fn validate_foreign_rules_with(
         &flat_rules,
         Some(&structured),
     );
-    if let Some(conflict) = conflicts.blocking.first() {
-        return Err(backend_error(&conflict.detail));
+    if let Some(refusal) = conflicts.refusal() {
+        return Err(backend_error(&refusal));
     }
     Ok(())
 }

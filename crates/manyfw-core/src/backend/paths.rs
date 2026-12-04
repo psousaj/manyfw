@@ -107,38 +107,106 @@ impl LocalSources {
 /// Linux's local routing table.
 const RT_TABLE_LOCAL: u32 = 255;
 
-/// This host's local sources: its addresses and the prefixes of routes that
-/// may deliver locally (`local`, `anycast`, or a type the observation does
-/// not classify) in any table (AnyIP), from a complete address and route
-/// observation. `None`
-/// when the routes show no local table at all: such a dump (a procfs
-/// fallback, for example) cannot tell that no AnyIP route exists.
-pub fn host_local_sources(
-    addresses: &[IpAddr],
-    routes: &[crate::host::NetworkRoute],
-) -> Option<Vec<ipnet::IpNet>> {
-    let local_table = routes
-        .iter()
-        .filter(|route| route.table == Some(RT_TABLE_LOCAL))
-        .collect::<Vec<_>>();
-    if local_table.is_empty() {
-        return None;
-    }
-    let mut sources = addresses
-        .iter()
-        .map(|address| ipnet::IpNet::from(*address))
-        .collect::<Vec<_>>();
-    for route in routes {
-        if matches!(
-            route.route_type,
-            crate::host::RouteType::Local
-                | crate::host::RouteType::Anycast
-                | crate::host::RouteType::Other
-        ) {
-            sources.push(ipnet::IpNet::new(route.destination, route.prefix_length).ok()?);
+/// Plan-time local sources, per family, by the rule Apply applies to its
+/// live reads (issue #63). A family is known only when the host snapshot's
+/// addresses and routes are complete, every route record of that family is
+/// well formed (its destination of that family, its prefix length at most 32
+/// or 128; Apply's reader makes a family unknown on a malformed record too),
+/// its routes include the local table (without it a dump cannot tell that no
+/// AnyIP route exists: a procfs fallback, for example), and its
+/// `ip_nonlocal_bind` was observed as `0`. Its sources are then its
+/// addresses and the prefixes of routes that may deliver locally (`local`,
+/// `anycast`, or unclassified) in any table (AnyIP). Every other family is
+/// unknown, with each reason.
+///
+/// `supplied` is the planner input's own `local_sources` (a structured
+/// ruleset that carries them; nothing in this repository supplies them).
+/// Their networks are ignored: a supplied source must not count as held by
+/// this host, since that would stop the rewrite fallback (a rewrite that can
+/// produce an allowed source this host does not hold analyses every allowed
+/// source). A family the input itself marks unknown is unknown.
+pub fn plan_local_sources(
+    host: &crate::host::HostNetworkObservation,
+    supplied: Option<&LocalSources>,
+) -> LocalSources {
+    use crate::host::{CollectionOutcome, Completeness, IpFamily, RouteType};
+    let complete = |completeness, outcome| {
+        completeness == Completeness::Complete && outcome == CollectionOutcome::Complete
+    };
+    let addresses_complete = complete(host.addresses.completeness, host.addresses.outcome);
+    let routes_complete = complete(host.routes.completeness, host.routes.outcome);
+    let mut sources = LocalSources::default();
+    for (family, host_family, name) in [
+        (AddressFamily::Ipv4, IpFamily::Ipv4, "IPv4"),
+        (AddressFamily::Ipv6, IpFamily::Ipv6, "IPv6"),
+    ] {
+        let ipv4 = family == AddressFamily::Ipv4;
+        let mut reasons = Vec::new();
+        if !addresses_complete {
+            reasons.push("the host address observation is incomplete".to_owned());
+        }
+        if !routes_complete {
+            reasons.push("the host route observation is incomplete".to_owned());
+        }
+        // Every record of this family is validated before any is used as
+        // local-table evidence or for its type.
+        let mut routes = Vec::new();
+        for route in host
+            .routes
+            .records
+            .iter()
+            .filter(|route| route.family == host_family)
+        {
+            match ipnet::IpNet::new(route.destination, route.prefix_length) {
+                Ok(network) if route.destination.is_ipv4() == ipv4 => {
+                    routes.push((route, network));
+                }
+                _ => reasons.push(format!(
+                    "a malformed {name} route record ({}/{})",
+                    route.destination, route.prefix_length
+                )),
+            }
+        }
+        if routes_complete
+            && !routes
+                .iter()
+                .any(|(route, _)| route.table == Some(RT_TABLE_LOCAL))
+        {
+            reasons.push("the host routes show no local table".to_owned());
+        }
+        let mut networks = host
+            .addresses
+            .records
+            .iter()
+            .filter(|record| record.address.is_ipv4() == ipv4)
+            .map(|record| ipnet::IpNet::from(record.address))
+            .collect::<Vec<_>>();
+        networks.extend(
+            routes
+                .iter()
+                .filter(|(route, _)| {
+                    matches!(
+                        route.route_type,
+                        RouteType::Local | RouteType::Anycast | RouteType::Other
+                    )
+                })
+                .map(|(_, network)| network.trunc()),
+        );
+        // Supplied networks are ignored: only the snapshot's evidence makes a
+        // source this host's (a supplied one could otherwise stop the
+        // rewrite fallback that analyses every allowed source).
+        if let Some(Err(reason)) = supplied.map(|supplied| supplied.of(family)) {
+            reasons.push(reason);
+        }
+        reasons.extend(host.nonlocal_bind.unknown_reason(host_family));
+        if reasons.is_empty() {
+            sources.networks.extend(networks);
+        } else {
+            sources.unknown.push((family, reasons.join("; ")));
         }
     }
-    Some(normalize_networks(sources))
+    sources.networks = normalize_networks(sources.networks);
+    sources
 }
 
 /// SCOPE DECISION CONFIRMED BY THE OWNER 2026-12-03 (issue #55, packet-verdicts
@@ -1169,6 +1237,7 @@ impl<'a> Exec<'a> {
             return;
         }
         self.findings.push(ConflictDiagnostic {
+            notes: Vec::new(),
             code: if definite {
                 "foreign_drop_conflict".into()
             } else {
@@ -1183,6 +1252,7 @@ impl<'a> Exec<'a> {
     fn report_converted(&mut self, location: &str) {
         let id = self.allow.rule_id;
         self.findings.push(ConflictDiagnostic {
+            notes: Vec::new(),
             code: "foreign_drop_possible_conflict".into(),
             detail: format!(
                 "allow rule {id} may conflict with {location}: it may drop traffic an earlier rewrite turned into the allowed traffic; resolve it in its owning tool before applying"
@@ -1981,6 +2051,7 @@ fn analyze_allow(
     if !ruleset.unanalysable.is_empty() {
         for reason in &ruleset.unanalysable {
             findings.push(ConflictDiagnostic {
+                notes: Vec::new(),
                 code: "foreign_drop_possible_conflict".into(),
                 detail: format!(
                     "allow rule {} may conflict with foreign firewall state: {reason}; resolve it in its owning tool before applying",
@@ -2277,6 +2348,7 @@ fn analyze_allow(
                         && drop.position.step == rewrite.position.step)
                 {
                     findings.push(ConflictDiagnostic {
+                        notes: Vec::new(),
                         code: "foreign_drop_possible_conflict".into(),
                         detail: format!(
                             "allow rule {} may conflict with {}: it may drop traffic that {} rewrites into the allowed traffic; resolve it in its owning tool before applying",
@@ -2288,6 +2360,7 @@ fn analyze_allow(
         }
         if exhausted {
             findings.push(ConflictDiagnostic {
+                notes: Vec::new(),
                 code: "foreign_drop_possible_conflict".into(),
                 detail: format!(
                     "allow rule {} may conflict with foreign rules: the path analysis exceeded its bound of {MAX_STEPS} evaluations; resolve the foreign rules in their owning tools before applying",
@@ -2303,9 +2376,7 @@ fn analyze_allow(
                 AddressFamily::Ipv6 => "IPv6",
             };
             for finding in &mut findings[path_findings..] {
-                finding.detail.push_str(&format!(
-                    " [locally generated traffic was analysed for every allowed source: this host's {family} local sources are unknown: {reason}]"
-                ));
+                finding.notes.push(local_sources_note(family, reason));
             }
         }
     }
@@ -2313,6 +2384,18 @@ fn analyze_allow(
 }
 
 /// Blocking findings for every planned allow.
+/// The note a finding of the local-origin path carries when the family's
+/// local sources are unknown (`family` is `IPv4` or `IPv6`, `reason` the
+/// family's reasons, as in its `LocalSourceAdvisory`). The packet suite
+/// rebuilds it (`LOCAL_SOURCES_NOTE` in
+/// tests/integration/kvm/guest/issue24-linux-packet-guest.py); a backend test
+/// pins both.
+pub(crate) fn local_sources_note(family: &str, reason: &str) -> String {
+    format!(
+        "locally generated traffic was analysed for every allowed source: this host's {family} local sources are unknown: {reason}"
+    )
+}
+
 pub(super) fn analyze_allows(
     operations: &[PlanOperation],
     ruleset: &ForeignRuleset,

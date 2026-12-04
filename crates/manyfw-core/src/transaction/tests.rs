@@ -998,6 +998,7 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         mode: crate::backend::BackendMode::NativeNftables,
     };
     let blocked = DiagnosticPlan {
+        local_source_advisories: Vec::new(),
         version: 1,
         applicability: PlanApplicability::Blocked {
             reasons: Vec::new(),
@@ -1076,6 +1077,104 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         serde_json::from_str(r#"{"resource":"owned","description":"legacy"}"#).unwrap();
     assert!(legacy_operation.planned_operation.is_none());
 
+    // Issue #63: the raw converter takes a plan as given, so every unknown
+    // blocks it, a local-source advisory and its rendering included: a
+    // caller could construct or deserialize them (the review's fixture is
+    // an advisory claiming "backend observation is incomplete"). Only
+    // `from_planner_input`, which computes the plan itself, sets aside the
+    // planner's own advisories (tested in backend::tests).
+    use crate::backend::LocalSourceAdvisory;
+    let advisory = |family, reason: &str| LocalSourceAdvisory {
+        family,
+        reason: reason.into(),
+    };
+    let ipv4 = advisory(
+        crate::backend::AddressFamily::Ipv4,
+        "/proc/sys/net/ipv4/ip_nonlocal_bind is 1",
+    );
+    let forged = advisory(
+        crate::backend::AddressFamily::Ipv4,
+        "backend observation is incomplete",
+    );
+    let with = |advisories: &[&LocalSourceAdvisory], unknowns: &[String]| DiagnosticPlan {
+        unknowns: unknowns.to_vec(),
+        local_source_advisories: advisories
+            .iter()
+            .map(|advisory| (*advisory).clone())
+            .collect(),
+        ..applicable.clone()
+    };
+    let convert = |plan: &DiagnosticPlan| {
+        TransactionPlan::from_diagnostic_plan(
+            plan,
+            "tx".into(),
+            "domain".into(),
+            "fingerprint".into(),
+            10,
+        )
+    };
+    for (label, plan) in [
+        ("the planner's shape", with(&[&ipv4], &[ipv4.rendered()])),
+        ("a forged advisory", with(&[&forged], &[forged.rendered()])),
+        (
+            "an exact-prefix look-alike",
+            with(
+                &[],
+                &[
+                    "plan-time IPv4 local sources are unknown: backend observation is incomplete"
+                        .to_owned(),
+                ],
+            ),
+        ),
+        (
+            "the bare prefix",
+            with(
+                &[],
+                &["plan-time IPv4 local sources are unknown: ".to_owned()],
+            ),
+        ),
+        (
+            "composite text",
+            with(
+                &[&ipv4],
+                &[format!(
+                    "{}; host routes coverage is incomplete",
+                    ipv4.rendered()
+                )],
+            ),
+        ),
+    ] {
+        assert!(
+            matches!(convert(&plan), Err(TransactionError::InvalidState)),
+            "{label}"
+        );
+        assert!(
+            TransactionPlan::refusal_reasons(&plan)
+                .iter()
+                .any(|reason| reason.starts_with("the plan has an unresolved unknown: ")),
+            "{label}"
+        );
+    }
+
+    // Apply's refusal says why (issue #63 packet-verdicts run 47352271698
+    // only showed "transaction is not in an applicable state").
+    let refused = DiagnosticPlan {
+        applicability: PlanApplicability::Blocked {
+            reasons: vec![crate::backend::BlockReason::Unknown {
+                detail: "allow rule r1 conflicts with foreign rule".into(),
+            }],
+        },
+        ownership: Vec::new(),
+        ..applicable.clone()
+    };
+    assert_eq!(
+        TransactionPlan::refusal_reasons(&refused),
+        vec![
+            "the plan is blocked: allow rule r1 conflicts with foreign rule".to_owned(),
+            "the plan has no ownership boundary".to_owned(),
+        ]
+    );
+
     let foreign = DiagnosticPlan {
         ownership: vec![crate::backend::OwnershipBoundary {
             resource: "manyfw-input-v4".into(),
@@ -1098,6 +1197,7 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
 
 fn forward_drop_plan(action: crate::Action) -> DiagnosticPlan {
     DiagnosticPlan {
+        local_source_advisories: Vec::new(),
         version: 1,
         applicability: PlanApplicability::Applicable,
         operations: vec![

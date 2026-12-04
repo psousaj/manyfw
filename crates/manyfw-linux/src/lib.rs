@@ -386,24 +386,19 @@ fn local_sources(
 ) -> manyfw_core::backend::LocalSources {
     use manyfw_core::backend::AddressFamily;
     let mut sources = manyfw_core::backend::LocalSources::default();
+    // The same per-family rule the planner applies to the host snapshot.
+    let nonlocal_bind = host::NonlocalBindObservation::read(read);
     for (family, routes) in [AddressFamily::Ipv4, AddressFamily::Ipv6]
         .into_iter()
         .zip(routes)
     {
         let ipv4 = family == AddressFamily::Ipv4;
         let mut reasons = Vec::new();
-        let sysctl = if ipv4 {
-            "/proc/sys/net/ipv4/ip_nonlocal_bind"
+        reasons.extend(nonlocal_bind.unknown_reason(if ipv4 {
+            host::IpFamily::Ipv4
         } else {
-            "/proc/sys/net/ipv6/ip_nonlocal_bind"
-        };
-        // A missing IPv6 file (IPv6 disabled at boot, or a kernel before
-        // 4.3) is not read as 0: it stays unknown, for IPv6 only.
-        match read(sysctl) {
-            Ok(value) if value.trim() == "0" => {}
-            Ok(value) => reasons.push(format!("{sysctl} is {}", value.trim())),
-            Err(error) => reasons.push(format!("{sysctl} cannot be read: {error}")),
-        }
+            host::IpFamily::Ipv6
+        }));
         let mut networks = Vec::new();
         match &addresses {
             Ok(addresses) => networks.extend(
@@ -442,7 +437,12 @@ fn local_sources(
 }
 
 pub fn collect() -> HostNetworkObservation {
-    host::HostDiscovery::new(LinuxHostSources::new(), SystemClock).collect()
+    let mut observation = host::HostDiscovery::new(LinuxHostSources::new(), SystemClock).collect();
+    // Read-only: the plan-time local sources use the same rule as Apply.
+    observation.nonlocal_bind = host::NonlocalBindObservation::read(&|path| {
+        std::fs::read_to_string(path).map_err(|error| error.to_string())
+    });
+    observation
 }
 
 struct SystemClock;

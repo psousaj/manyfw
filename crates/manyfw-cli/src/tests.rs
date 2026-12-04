@@ -622,3 +622,126 @@ fn a_lock_held_past_the_bound_raises_one_critical_diagnostic() {
         None
     );
 }
+
+#[test]
+fn bundles_carry_and_verify_the_typed_local_source_advisories() {
+    // Issue #63 review: the advisories that let a plan with unknown local
+    // sources reach a transaction are part of the plan, so bind and Apply,
+    // which recompute the plan from the bundle's input, refuse a bundle
+    // whose advisories are missing (written before the field existed) or
+    // forged.
+    let bundle = host_allow_bundle();
+    assert_eq!(
+        bundle["plan"]["applicability"], "Applicable",
+        "{}",
+        bundle["plan"]
+    );
+    let advisories = bundle["plan"]["local_source_advisories"].clone();
+    assert!(
+        advisories.as_array().is_some_and(|items| !items.is_empty()),
+        "an allow planned on an empty snapshot carries advisories: {}",
+        bundle["plan"]
+    );
+    let mut missing = bundle.clone();
+    missing["plan"]
+        .as_object_mut()
+        .unwrap()
+        .remove("local_source_advisories");
+    let mut forged = bundle.clone();
+    forged["plan"]["local_source_advisories"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"family": "ipv4", "reason": "forged"}));
+    for tampered in [missing, forged] {
+        let bytes = serde_json::to_vec(&tampered).unwrap();
+        let error =
+            bind_bundle(&bytes, crate::nft_apply::OWNED_STATE_ABSENT.to_owned()).unwrap_err();
+        assert!(error.contains("stale"), "{error}");
+        let mut bound = tampered.clone();
+        bound["owned_state_binding"] = serde_json::json!(
+            {"version": 1, "table": "inet manyfw", "state": crate::nft_apply::OWNED_STATE_ABSENT}
+        );
+        let Err(error) = parse_apply_bundle(&serde_json::to_vec(&bound).unwrap()) else {
+            panic!("a bundle with tampered advisories must be refused");
+        };
+        assert!(error.contains("stale"), "{error}");
+    }
+    // The intact bundle binds and is accepted.
+    let bound = bind_bundle(
+        &serde_json::to_vec(&bundle).unwrap(),
+        crate::nft_apply::OWNED_STATE_ABSENT.to_owned(),
+    )
+    .unwrap();
+    parse_apply_bundle(&serde_json::to_vec(&bound).unwrap()).unwrap();
+}
+
+/// A bundle planning one INPUT allow on a ManyFW-owned resource against an
+/// empty snapshot, whose local sources are therefore unknown.
+fn host_allow_bundle() -> serde_json::Value {
+    use manyfw_core::backend::{
+        AddressFamily, BackendCapabilityObservation, BackendKind, BackendMode, BackendObservation,
+        CapabilityState, Hook, HookObservation, Ownership, PacketPath, Planner, PlannerInput,
+        ResourceObservation,
+    };
+    let input = PlannerInput {
+        policy: manyfw_core::NormalizedPolicy {
+            version: 1,
+            default_action: manyfw_core::Action::Allow,
+            zones: std::collections::BTreeMap::from([(
+                "peers".to_owned(),
+                manyfw_core::Zone {
+                    interfaces: Vec::new(),
+                    subnets: vec!["192.0.2.0/24".parse().unwrap()],
+                },
+            )]),
+            rules: vec![manyfw_core::Rule {
+                id: "ssh".into(),
+                source: manyfw_core::Selector::Zone("peers".into()),
+                destination: manyfw_core::Selector::Host("local-host".into()),
+                protocol: manyfw_core::Protocol::Tcp,
+                ports: manyfw_core::PortScope::Specific(vec![manyfw_core::PortRange {
+                    start: 22,
+                    end: 22,
+                }]),
+                action: manyfw_core::Action::Allow,
+                priority: 10,
+            }],
+        },
+        observation: manyfw_core::fixtures::empty_snapshot(),
+        backend: BackendCapabilityObservation {
+            observation: BackendObservation {
+                backend: BackendKind::Nftables,
+                mode: BackendMode::NativeNftables,
+                identity: "nft".into(),
+                version: Some("1.0.9".into()),
+                generation: 1,
+                hooks: vec![HookObservation {
+                    hook: Hook::Input,
+                    priority: Some(-300),
+                    present: CapabilityState::Supported,
+                }],
+                resources: [AddressFamily::Ipv4, AddressFamily::Ipv6]
+                    .into_iter()
+                    .map(|family| ResourceObservation {
+                        name: match family {
+                            AddressFamily::Ipv4 => "manyfw-input-v4".into(),
+                            AddressFamily::Ipv6 => "manyfw-input-v6".into(),
+                        },
+                        ownership: Ownership::Manyfw,
+                        path: PacketPath::Input,
+                        family,
+                        hook: Some(Hook::Input),
+                    })
+                    .collect(),
+                rules: Vec::new(),
+                ruleset: None,
+                limitations: Vec::new(),
+            },
+            capabilities: manyfw_core::fixtures::capabilities(CapabilityState::Supported),
+            family_limitations: Default::default(),
+            nft_runtime: Some(manyfw_core::fixtures::healthy_nft_runtime()),
+        },
+    };
+    let plan = Planner::plan(&input);
+    serde_json::json!({"input": input, "plan": plan})
+}

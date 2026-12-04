@@ -415,7 +415,8 @@ pub fn explain(
                         }) => (
                             PathStepKind::Route,
                             format!(
-                                "route {destination}/{prefix_length} ({family:?}) gateway={gateway:?} via {interface_name:?} table={table:?} metric={metric:?} type={route_type:?}"
+                                "route {destination}/{prefix_length} ({family:?}) gateway={gateway:?} via {interface_name:?} table={table:?} metric={metric:?} type={route_type:?}{}",
+                                route_delivery_note(*route_type)
                             ),
                         ),
                         None | Some(snapshot::CorrelationNode::DockerEndpoint { .. }) => (
@@ -434,7 +435,12 @@ pub fn explain(
                     );
                     steps.push(PathStep {
                         kind,
+                        // A route that cannot deliver is never a path,
+                        // whatever status the edge carries.
                         status: match edge.status {
+                            _ if snapshot::edge_is_non_delivering_route(edge) => {
+                                StepStatus::Unknown
+                            }
                             snapshot::CorrelationEdgeStatus::Confirmed => StepStatus::Observed,
                             snapshot::CorrelationEdgeStatus::Potential => StepStatus::Potential,
                             _ => StepStatus::Unknown,
@@ -1073,6 +1079,25 @@ fn runtime_conclusion(paths: &[ObservedPath]) -> RuntimeConclusion {
             .iter()
             .flat_map(|path| path.evidence.iter().cloned())
             .collect(),
+    }
+}
+
+/// Why a correlated route of this type is not a possible path (empty for a
+/// route that may deliver).
+fn route_delivery_note(route_type: crate::host::RouteType) -> &'static str {
+    use crate::host::RouteType;
+    match route_type {
+        RouteType::Unicast | RouteType::Local => "",
+        RouteType::Blackhole | RouteType::Unreachable | RouteType::Prohibit => {
+            "; does not deliver: this route type discards matching traffic, and whether it decides this endpoint's path is not observed (policy routing)"
+        }
+        RouteType::Throw => {
+            "; does not deliver: a throw route continues the lookup with the next policy-routing rule, which is not observed"
+        }
+        RouteType::Broadcast | RouteType::Multicast | RouteType::Anycast => {
+            "; not a unicast delivery route: unicast delivery to this endpoint's binding is not established"
+        }
+        RouteType::Other => "; route type not classified: delivery is unknown",
     }
 }
 
