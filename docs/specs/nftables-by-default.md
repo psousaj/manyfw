@@ -196,15 +196,20 @@ generated traffic).
   host's IPv4 local sources are unknown: ...]`); a finding equal to one from
   the remote path is the same finding with that note, and Apply's refusal
   carries every note of the analysis once, whichever finding it reports
-  (issue #63). The planner uses its
-  snapshot's addresses and routes (`local`, `anycast` and unclassified route
-  types) only when both are complete, and applies the same per-family
-  `ip_nonlocal_bind` rule to the sysctls the host snapshot records
-  read-only (issue #63); a snapshot without them (taken before issue #63, or
-  a diagnostic input that omits them) leaves both families unknown, and the
-  plan's `unknowns` name every unknown family a planned allow uses
-  (`plan-time IPv4 local sources are unknown: ...`). Apply re-reads all of
-  it live. When they are known, the local-origin path's allowed traffic is
+  (issue #63). The planner derives
+  them per family by the same rule (`paths::plan_local_sources`): a family
+  is known only when the snapshot's addresses and routes are complete, its
+  routes include the local table for that family, every route prefix is
+  valid, and the `ip_nonlocal_bind` sysctl the host snapshot records
+  read-only for it reads `0`; its sources are then its addresses and its
+  `local`, `anycast` and unclassified route prefixes. A snapshot without the
+  sysctls (taken before issue #63, or a diagnostic input that omits them)
+  leaves both families unknown. Local sources a planner input already
+  carries are the input's claim: a family from them is trusted only when
+  the input marks it known and the snapshot's sysctl for it was observed as
+  `0`. The plan's `unknowns` name every unknown family a planned allow uses
+  (`plan-time IPv4 local sources are unknown: <reasons>`), whatever made it
+  unknown. Apply re-reads all of it live. When they are known, the local-origin path's allowed traffic is
   analysed only for the allowed sources among them, and that analysis is
   skipped when there is none; but when a source rewrite on that path
   (`snat`, `masquerade`, a field set, or an unknown statement) can produce

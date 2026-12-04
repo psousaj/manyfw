@@ -1626,9 +1626,26 @@ issue55_firewalld_zones() {
     vm_ssh sudo firewall-cmd --get-active-zones >"$evidence/issue55-firewalld-active-zones-$1.txt" 2>&1 \
         || true
 }
+# Every probe's outcome (label, curl exit code and error) is appended to
+# issue55-reachability.log, so a negative probe shows how it failed.
 issue55_reachable() {
-    local port=$1 seconds=$2
-    curl --fail --silent --max-time "$seconds" "http://127.0.0.1:$port/" >/dev/null 2>&1
+    local port=$1 seconds=$2 label=${3:-probe} rc=0 error
+    error=$(curl --fail --silent --show-error --max-time "$seconds" \
+        "http://127.0.0.1:$port/" 2>&1 >/dev/null) || rc=$?
+    printf '%s port=%s max_time=%s exit=%s error=%s\n' "$label" "$port" "$seconds" "$rc" \
+        "${error//$'\n'/ }" >>"$evidence/issue55-reachability.log"
+    return "$rc"
+}
+# Whether the guest's tcp/65436 listener is still listening (its unit active
+# and a listening socket): an unreachable port is attributed to a firewall
+# only when it is.
+issue55_listener_listening() {
+    local label=$1
+    vm_ssh sudo bash -c 'systemctl is-active --quiet mfw-issue55-listener.service && ss -Hltn "sport = :65436" | grep -q .' \
+        && return 0
+    vm_ssh sudo systemctl status mfw-issue55-listener.service --no-pager \
+        >"$evidence/issue55-listener-status-$label.txt" 2>&1 || true
+    return 1
 }
 # A guest listener on tcp/65436, reached from the host through a temporary
 # QEMU user-network forward: the guest sees the connection from the SSH peer
@@ -1667,7 +1684,7 @@ issue55_listener_stop() {
 issue55_expect_reachable() {
     local label=$1
     for _ in $(seq 1 5); do
-        if issue55_reachable "$issue55_forward_port" 5; then
+        if issue55_reachable "$issue55_forward_port" 5 "$label"; then
             return 0
         fi
         sleep 1
@@ -1733,8 +1750,10 @@ add chain inet issue55_foreign input { type filter hook input priority 0; policy
 add rule inet issue55_foreign input tcp dport 65436 drop
 NFT
     issue55_capture foreign-input-drop
-    # The foreign rule really drops it.
-    if issue55_reachable "$issue55_forward_port" 3; then
+    # The foreign rule really drops it (the listener still listening).
+    issue55_listener_listening foreign-drop \
+        || die 'the tcp/65436 listener is not listening; its unreachability would not be the foreign drop'
+    if issue55_reachable "$issue55_forward_port" 3 foreign-drop-negative; then
         die 'tcp/65436 is still reachable through the foreign drop'
     fi
     issue55_expect_refusal issue55-foreign-drop \
@@ -2045,7 +2064,11 @@ cmp -s "$evidence/issue55-firewalld-zones-before-stop.txt" \
 grep -Eq '^[[:space:]]*services:.*(^|[[:space:]])ssh([[:space:]]|$)' \
     "$evidence/issue55-firewalld-zones-after-start.txt" \
     || die 'zone public lost the ssh service across the firewalld restart'
-if issue55_reachable "$issue55_forward_port" 3; then
+# The listener still listens after the restart, so an unreachable port is
+# firewalld's doing.
+issue55_listener_listening firewalld-started \
+    || die 'the tcp/65436 listener stopped listening across the firewalld restart'
+if issue55_reachable "$issue55_forward_port" 3 firewalld-started-negative; then
     die 'tcp/65436 is reachable although firewalld does not permit it'
 fi
 issue55_bundle issue55-firewalld-dropped 65436 "$issue55_guest_address" -

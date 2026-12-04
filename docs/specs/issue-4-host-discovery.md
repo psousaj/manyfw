@@ -99,16 +99,20 @@ Consumers of the routes dimension and the fields they use:
 - **Planner completeness gate** (`backend::plan`): only the dimension's
   completeness, outcome and limitations. Incomplete routes block every plan
   except a verified Docker NAT FORWARD drop, which never uses routes.
-- **Plan-time local sources** (`paths::host_local_sources`, issue #55): the
-  type, table, destination and prefix of each record; `local`, `anycast` and
-  unclassified (`Other`) routes in any table are local sources, and a dump
-  without the local table gives none. Apply reads its own local sources
-  with a dedicated reader.
+- **Plan-time local sources** (`paths::plan_local_sources`, issues #55 and
+  #63): the family, type, table, destination and prefix of each record;
+  `local`, `anycast` and unclassified (`Other`) routes in any table are
+  local sources, and a family without a local-table route has unknown local
+  sources. Apply reads its own local sources with a dedicated reader and
+  the same per-family rule.
 - **Snapshot correlation** (`snapshot::correlate_endpoint`): destination and
-  prefix (whether a route contains a published host address) and the
+  prefix (whether a route contains a published host address), type, and the
   dimension's certainty; it creates `Potential` or `Unknown` edges, never a
-  reachability verdict. The edge shows gateway, interface, table, metric
-  and type.
+  reachability verdict, and only a `unicast` or `local` route may be
+  `Potential` (issue #63; a stored snapshot is normalized to this rule when
+  read). The edge shows gateway, interface, table, metric and type. Audit
+  counts an edge to a route that cannot deliver as unknown only when no
+  other edge confirms the endpoint.
 - **Audit coverage, Explain intervals, and CLI output**: completeness,
   limitations and interval; the CLI prints every record field and prints a
   record without a gateway as `direct`.

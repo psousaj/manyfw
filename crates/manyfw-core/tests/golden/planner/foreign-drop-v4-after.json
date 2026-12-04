@@ -5,7 +5,7 @@
       "reasons": [
         {
           "Unknown": {
-            "detail": "allow rule r1 may conflict with foreign rule table filter chain INPUT hook Input priority 1000 handle 42 owner unknown; the foreign rule cannot be fully analyzed, so resolve it in its owning tool before applying"
+            "detail": "allow rule r1 may conflict with foreign rule table filter chain INPUT hook Input priority 1000 handle 42 owner unknown; the foreign rule cannot be fully analyzed, so resolve it in its owning tool before applying [locally generated traffic was analysed for every allowed source: this host's IPv4 local sources are unknown: the host routes show no local table; /proc/sys/net/ipv4/ip_nonlocal_bind was not observed (a host snapshot without it, such as one taken before issue #63)]"
           }
         }
       ]
@@ -56,7 +56,7 @@
     {
       "Diagnostic": {
         "code": "foreign_drop_possible_conflict",
-        "detail": "allow rule r1 may conflict with foreign rule table filter chain INPUT hook Input priority 1000 handle 42 owner unknown; the foreign rule cannot be fully analyzed, so resolve it in its owning tool before applying"
+        "detail": "allow rule r1 may conflict with foreign rule table filter chain INPUT hook Input priority 1000 handle 42 owner unknown; the foreign rule cannot be fully analyzed, so resolve it in its owning tool before applying [locally generated traffic was analysed for every allowed source: this host's IPv4 local sources are unknown: the host routes show no local table; /proc/sys/net/ipv4/ip_nonlocal_bind was not observed (a host snapshot without it, such as one taken before issue #63)]"
       }
     }
   ],
@@ -89,7 +89,9 @@
       "reason": "ownership is explicitly observed"
     }
   ],
-  "unknowns": [],
+  "unknowns": [
+    "plan-time IPv4 local sources are unknown: the host routes show no local table; /proc/sys/net/ipv4/ip_nonlocal_bind was not observed (a host snapshot without it, such as one taken before issue #63); locally generated traffic is analysed for every allowed source, and Apply re-reads them live"
+  ],
   "explanations": [
     "plan generation is read-only and produces typed diagnostic operations",
     "native nftables mode is evaluated independently and does not require DOCKER-USER",

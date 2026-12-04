@@ -266,15 +266,27 @@ pub fn evaluate(
                         && mechanism == &endpoint.mechanism
                         && provenance == &endpoint.provenance)
             }).collect::<Vec<_>>();
-            let edge_uncertain = related
-                .iter()
-                .any(|edge| edge.status == snapshot::CorrelationEdgeStatus::Unknown);
-            let edge_potential = related
-                .iter()
-                .any(|edge| edge.status == snapshot::CorrelationEdgeStatus::Potential);
+            // A route that cannot deliver says nothing about the other
+            // evidence: it makes the endpoint unknown only when nothing
+            // confirms it (a confirmed listener still exposes it, issue #63).
+            let delivering =
+                |edge: &&&snapshot::CorrelationEdge| !snapshot::edge_is_non_delivering_route(edge);
             let edge_confirmed = related
                 .iter()
+                .filter(delivering)
                 .any(|edge| edge.status == snapshot::CorrelationEdgeStatus::Confirmed);
+            let non_delivering_route = related
+                .iter()
+                .any(|edge| snapshot::edge_is_non_delivering_route(edge));
+            let edge_uncertain = related
+                .iter()
+                .filter(delivering)
+                .any(|edge| edge.status == snapshot::CorrelationEdgeStatus::Unknown)
+                || (non_delivering_route && !edge_confirmed);
+            let edge_potential = related
+                .iter()
+                .filter(delivering)
+                .any(|edge| edge.status == snapshot::CorrelationEdgeStatus::Potential);
             let assessment = if edge_uncertain {
                 Assessment::Unknown
             } else if edge_potential {

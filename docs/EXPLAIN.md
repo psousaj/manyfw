@@ -48,7 +48,8 @@ matching traffic (whether such a route decides the endpoint's path depends on
 policy routing, which is not observed); a `throw` route continues the lookup
 with the next policy-routing rule; `broadcast`, `multicast` and `anycast`
 routes do not establish unicast delivery to the binding; an unclassified type
-is unknown.
+is unknown. A snapshot written before this rule, which may record such a route
+edge as potential, is read with the rule applied.
 
 For a container using host networking, host listeners remain separate host
 observations. Explain does not attribute a listener to a container unless the

@@ -107,38 +107,93 @@ impl LocalSources {
 /// Linux's local routing table.
 const RT_TABLE_LOCAL: u32 = 255;
 
-/// This host's local sources: its addresses and the prefixes of routes that
-/// may deliver locally (`local`, `anycast`, or a type the observation does
-/// not classify) in any table (AnyIP), from a complete address and route
-/// observation. `None`
-/// when the routes show no local table at all: such a dump (a procfs
-/// fallback, for example) cannot tell that no AnyIP route exists.
-pub fn host_local_sources(
-    addresses: &[IpAddr],
-    routes: &[crate::host::NetworkRoute],
-) -> Option<Vec<ipnet::IpNet>> {
-    let local_table = routes
-        .iter()
-        .filter(|route| route.table == Some(RT_TABLE_LOCAL))
-        .collect::<Vec<_>>();
-    if local_table.is_empty() {
-        return None;
-    }
-    let mut sources = addresses
-        .iter()
-        .map(|address| ipnet::IpNet::from(*address))
-        .collect::<Vec<_>>();
-    for route in routes {
-        if matches!(
-            route.route_type,
-            crate::host::RouteType::Local
-                | crate::host::RouteType::Anycast
-                | crate::host::RouteType::Other
-        ) {
-            sources.push(ipnet::IpNet::new(route.destination, route.prefix_length).ok()?);
+/// Plan-time local sources, per family, by the rule Apply applies to its
+/// live reads (issue #63). A family is known only when the host snapshot's
+/// addresses and routes are complete, its routes include the local table for
+/// that family (without it a dump cannot tell that no AnyIP route exists:
+/// a procfs fallback, for example), every route prefix is valid, and its
+/// `ip_nonlocal_bind` was observed as `0`. Its sources are then its
+/// addresses and the prefixes of routes that may deliver locally (`local`,
+/// `anycast`, or unclassified) in any table (AnyIP). Every other family is
+/// unknown, with each reason.
+///
+/// `prepopulated` is the planner input's own `local_sources` (a structured
+/// ruleset that carries them). A family from it is trusted only when the
+/// input marks it known and the snapshot's `ip_nonlocal_bind` for that family
+/// was observed as `0`; otherwise the family is unknown.
+pub fn plan_local_sources(
+    host: &crate::host::HostNetworkObservation,
+    prepopulated: Option<&LocalSources>,
+) -> LocalSources {
+    use crate::host::{CollectionOutcome, Completeness, IpFamily, RouteType};
+    let complete = |completeness, outcome| {
+        completeness == Completeness::Complete && outcome == CollectionOutcome::Complete
+    };
+    let addresses_complete = complete(host.addresses.completeness, host.addresses.outcome);
+    let routes_complete = complete(host.routes.completeness, host.routes.outcome);
+    let mut sources = LocalSources::default();
+    for (family, host_family) in [
+        (AddressFamily::Ipv4, IpFamily::Ipv4),
+        (AddressFamily::Ipv6, IpFamily::Ipv6),
+    ] {
+        let mut reasons = Vec::new();
+        let mut networks = Vec::new();
+        if let Some(prepopulated) = prepopulated {
+            match prepopulated.of(family) {
+                Ok(known) => networks = known,
+                Err(reason) => reasons.push(reason),
+            }
+        } else {
+            if !addresses_complete {
+                reasons.push("the host address observation is incomplete".to_owned());
+            }
+            if !routes_complete {
+                reasons.push("the host route observation is incomplete".to_owned());
+            }
+            let routes = host
+                .routes
+                .records
+                .iter()
+                .filter(|route| route.family == host_family)
+                .collect::<Vec<_>>();
+            if routes_complete
+                && !routes
+                    .iter()
+                    .any(|route| route.table == Some(RT_TABLE_LOCAL))
+            {
+                reasons.push("the host routes show no local table".to_owned());
+            }
+            networks.extend(
+                host.addresses
+                    .records
+                    .iter()
+                    .filter(|record| record.address.is_ipv4() == (family == AddressFamily::Ipv4))
+                    .map(|record| ipnet::IpNet::from(record.address)),
+            );
+            for route in routes {
+                if matches!(
+                    route.route_type,
+                    RouteType::Local | RouteType::Anycast | RouteType::Other
+                ) {
+                    match ipnet::IpNet::new(route.destination, route.prefix_length) {
+                        Ok(network) => networks.push(network),
+                        Err(_) => reasons.push(format!(
+                            "a route prefix length {} for {} is invalid",
+                            route.prefix_length, route.destination
+                        )),
+                    }
+                }
+            }
+        }
+        reasons.extend(host.nonlocal_bind.unknown_reason(host_family));
+        if reasons.is_empty() {
+            sources.networks.extend(networks);
+        } else {
+            sources.unknown.push((family, reasons.join("; ")));
         }
     }
-    Some(normalize_networks(sources))
+    sources.networks = normalize_networks(sources.networks);
+    sources
 }
 
 /// SCOPE DECISION CONFIRMED BY THE OWNER 2026-12-03 (issue #55, packet-verdicts

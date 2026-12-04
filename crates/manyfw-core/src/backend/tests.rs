@@ -2408,7 +2408,21 @@ fn complete_real_host_routes_give_the_plan_a_route_free_host_gives() {
     assert_eq!(plan.applicability, PlanApplicability::Applicable);
     assert_eq!(plan.applicability, expected.applicability);
     assert_eq!(plan.operations, expected.operations);
-    assert_eq!(plan.unknowns, expected.unknowns);
+    // The real host's local sources are known; the route-free host has no
+    // local table and no non-local bind observation, so its plan names both
+    // families as unknown (issue #63).
+    assert!(plan.unknowns.is_empty(), "{:?}", plan.unknowns);
+    assert_eq!(
+        expected
+            .unknowns
+            .iter()
+            .map(|detail| detail.split(':').next().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "plan-time IPv4 local sources are unknown",
+            "plan-time IPv6 local sources are unknown"
+        ]
+    );
 
     // The same routes with one the reader cannot represent (a multipath
     // route marks the dimension partial): the plan is blocked, as before.
@@ -2437,34 +2451,139 @@ fn complete_real_host_routes_give_the_plan_a_route_free_host_gives() {
 }
 
 #[test]
-fn plan_time_local_sources_count_anycast_and_unclassified_routes() {
+fn plan_time_local_sources_follow_apply_per_family() {
     use crate::host::{IpFamily, NetworkRoute, RouteType};
-    let route = |destination: &str, prefix_length: u8, route_type: RouteType| NetworkRoute {
-        family: IpFamily::Ipv6,
-        destination: destination.parse().unwrap(),
-        prefix_length,
-        gateway: None,
+    let route = |destination: &str, prefix_length: u8, route_type: RouteType| {
+        let address: std::net::IpAddr = destination.parse().unwrap();
+        NetworkRoute {
+            family: if address.is_ipv4() {
+                IpFamily::Ipv4
+            } else {
+                IpFamily::Ipv6
+            },
+            destination: address,
+            prefix_length,
+            gateway: None,
+            interface_index: None,
+            interface_name: None,
+            table: Some(255),
+            metric: None,
+            route_type,
+        }
+    };
+    let networks = |values: &[&str]| {
+        values
+            .iter()
+            .map(|value| value.parse().unwrap())
+            .collect::<Vec<ipnet::IpNet>>()
+    };
+    let mut host = crate::fixtures::host_observation();
+    host.addresses.records.push(crate::host::InterfaceAddress {
         interface_index: None,
         interface_name: None,
-        table: Some(255),
-        metric: None,
-        route_type,
-    };
-    let sources = super::host_local_sources(
-        &["::1".parse().unwrap()],
-        &[
-            route("fd00::", 128, RouteType::Anycast),
-            route("ff00::", 8, RouteType::Multicast),
-            route("2001:db8::", 64, RouteType::Other),
-            route("2001:db8:1::", 64, RouteType::Throw),
-        ],
-    )
-    .unwrap();
-    let expected: Vec<ipnet::IpNet> = ["::1/128", "2001:db8::/64", "fd00::/128"]
-        .iter()
-        .map(|value| value.parse().unwrap())
-        .collect();
-    assert_eq!(sources, expected);
+        address: "::1".parse().unwrap(),
+        prefix_length: Some(128),
+        scope: crate::host::AddressScope::Host,
+    });
+    host.routes.records = vec![
+        route("fd00::", 128, RouteType::Anycast),
+        route("ff00::", 8, RouteType::Multicast),
+        route("2001:db8::", 64, RouteType::Other),
+        route("2001:db8:1::", 64, RouteType::Throw),
+    ];
+    host.nonlocal_bind = nonlocal_bind("0", "0");
+    // Local-table evidence is per family, as at Apply: only IPv6 has it.
+    let sources = super::plan_local_sources(&host, None);
+    assert_eq!(
+        sources.networks,
+        networks(&["::1/128", "2001:db8::/64", "fd00::/128"])
+    );
+    assert_eq!(
+        sources.unknown,
+        vec![(
+            AddressFamily::Ipv4,
+            "the host routes show no local table".to_owned()
+        )]
+    );
+    host.routes
+        .records
+        .push(route("127.0.0.0", 8, RouteType::Local));
+    let sources = super::plan_local_sources(&host, None);
+    assert!(sources.unknown.is_empty(), "{:?}", sources.unknown);
+    assert!(sources.networks.contains(&"127.0.0.0/8".parse().unwrap()));
+    // Non-local bind on, unreadable or not observed: that family unknown.
+    for (bind, unknown) in [
+        (nonlocal_bind("1", "0"), vec![AddressFamily::Ipv4]),
+        (nonlocal_bind("0", "2"), vec![AddressFamily::Ipv6]),
+        (
+            crate::host::NonlocalBindObservation::default(),
+            vec![AddressFamily::Ipv4, AddressFamily::Ipv6],
+        ),
+    ] {
+        let mut host = host.clone();
+        host.nonlocal_bind = bind;
+        let sources = super::plan_local_sources(&host, None);
+        assert_eq!(
+            sources
+                .unknown
+                .iter()
+                .map(|(family, _)| *family)
+                .collect::<Vec<_>>(),
+            unknown
+        );
+        // An unknown family contributes no networks.
+        for family in unknown {
+            assert!(
+                !sources
+                    .networks
+                    .iter()
+                    .any(|network| network.addr().is_ipv4() == (family == AddressFamily::Ipv4))
+            );
+        }
+    }
+    // Incomplete routes: both families unknown, saying why.
+    let mut partial = host.clone();
+    partial.routes.completeness = crate::host::Completeness::Partial;
+    let sources = super::plan_local_sources(&partial, None);
+    assert_eq!(sources.unknown.len(), 2);
+    assert!(
+        sources
+            .unknown
+            .iter()
+            .all(|(_, reason)| reason == "the host route observation is incomplete")
+    );
+    // Prepopulated sources (the input's own claim) are trusted per family
+    // only where the snapshot shows non-local bind observed off.
+    let mut claimed: super::LocalSources = networks(&["10.0.0.5/32", "2001:db8::5/128"]).into();
+    let trusted = super::plan_local_sources(&host, Some(&claimed));
+    assert_eq!(
+        trusted.networks,
+        networks(&["10.0.0.5/32", "2001:db8::5/128"])
+    );
+    assert!(trusted.unknown.is_empty());
+    let mut bind_on = host.clone();
+    bind_on.nonlocal_bind = nonlocal_bind("1", "0");
+    let sources = super::plan_local_sources(&bind_on, Some(&claimed));
+    assert_eq!(sources.networks, networks(&["2001:db8::5/128"]));
+    assert_eq!(
+        sources.unknown,
+        vec![(
+            AddressFamily::Ipv4,
+            "/proc/sys/net/ipv4/ip_nonlocal_bind is 1".to_owned()
+        )]
+    );
+    let unobserved =
+        super::plan_local_sources(&crate::fixtures::host_observation(), Some(&claimed));
+    assert!(unobserved.networks.is_empty());
+    assert_eq!(unobserved.unknown.len(), 2);
+    // A family the input itself marks unknown stays unknown.
+    claimed.unknown = vec![(AddressFamily::Ipv6, "the route dump failed".into())];
+    let sources = super::plan_local_sources(&host, Some(&claimed));
+    assert_eq!(sources.networks, networks(&["10.0.0.5/32"]));
+    assert_eq!(
+        sources.unknown,
+        vec![(AddressFamily::Ipv6, "the route dump failed".to_owned())]
+    );
 }
 
 /// An observation of both `ip_nonlocal_bind` sysctls.
@@ -2503,4 +2622,55 @@ fn refusal_names_every_note_whichever_finding_sorts_first() {
         informational: Vec::new(),
     };
     assert_eq!(plain.refusal().as_deref(), Some("a remote finding"));
+}
+
+#[test]
+fn prepopulated_local_sources_still_follow_the_nonlocal_bind_rule() {
+    // Issue #63 review: a planner input whose structured ruleset already
+    // carries loopback-only local sources. The POSTROUTING drop is off the
+    // local path only while the snapshot shows IPv4 non-local bind off.
+    let mut fixture = input(CapabilityState::Supported);
+    fixture.policy.zones.get_mut("lan").unwrap().subnets = vec!["192.0.2.0/24".parse().unwrap()];
+    let mut foreign = observed_drop_rule(AddressFamily::Ipv4, 100);
+    foreign.hook = Hook::Postrouting;
+    fixture.backend.observation.rules = vec![foreign];
+    let mut ruleset = ForeignRuleset::from_flat(&fixture.backend.observation.rules);
+    ruleset.local_sources = Some(
+        vec![
+            "127.0.0.0/8".parse::<ipnet::IpNet>().unwrap(),
+            "::1/128".parse().unwrap(),
+        ]
+        .into(),
+    );
+    fixture.backend.observation.ruleset = Some(ruleset);
+    let with_bind = |bind: crate::host::NonlocalBindObservation| {
+        let mut fixture = fixture.clone();
+        let mut host = fixture.observation.host();
+        host.nonlocal_bind = bind;
+        fixture.observation =
+            snapshot::ObservationSnapshot::compose(fixture.observation.docker(), host);
+        Planner::plan(&fixture)
+    };
+    assert_eq!(
+        with_bind(nonlocal_bind("0", "0")).applicability,
+        PlanApplicability::Applicable
+    );
+    for bind in [
+        nonlocal_bind("1", "0"),
+        crate::host::NonlocalBindObservation::default(),
+    ] {
+        let plan = with_bind(bind.clone());
+        assert_ne!(
+            plan.applicability,
+            PlanApplicability::Applicable,
+            "{bind:?}"
+        );
+        assert!(
+            plan.unknowns
+                .iter()
+                .any(|detail| detail.starts_with("plan-time IPv4 local sources are unknown: ")),
+            "{:?}",
+            plan.unknowns
+        );
+    }
 }

@@ -126,7 +126,10 @@
       "reason": "foreign resources are never rewritten"
     }
   ],
-  "unknowns": [],
+  "unknowns": [
+    "plan-time IPv4 local sources are unknown: the host routes show no local table; /proc/sys/net/ipv4/ip_nonlocal_bind was not observed (a host snapshot without it, such as one taken before issue #63); locally generated traffic is analysed for every allowed source, and Apply re-reads them live",
+    "plan-time IPv6 local sources are unknown: the host routes show no local table; /proc/sys/net/ipv6/ip_nonlocal_bind was not observed (a host snapshot without it, such as one taken before issue #63); locally generated traffic is analysed for every allowed source, and Apply re-reads them live"
+  ],
   "explanations": [
     "plan generation is read-only and produces typed diagnostic operations",
     "native nftables mode is evaluated independently and does not require DOCKER-USER",

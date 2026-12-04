@@ -435,7 +435,12 @@ pub fn explain(
                     );
                     steps.push(PathStep {
                         kind,
+                        // A route that cannot deliver is never a path,
+                        // whatever status the edge carries.
                         status: match edge.status {
+                            _ if snapshot::edge_is_non_delivering_route(edge) => {
+                                StepStatus::Unknown
+                            }
                             snapshot::CorrelationEdgeStatus::Confirmed => StepStatus::Observed,
                             snapshot::CorrelationEdgeStatus::Potential => StepStatus::Potential,
                             _ => StepStatus::Unknown,

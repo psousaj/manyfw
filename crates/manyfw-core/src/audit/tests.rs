@@ -731,3 +731,83 @@ fn endpoint_assessment_is_deterministic_and_sanitized() {
     );
     assert!(!report.human().contains("secret"));
 }
+
+#[test]
+fn non_delivering_route_does_not_hide_a_confirmed_listener() {
+    // Issue #63 review: the published address also lies in a blackhole route
+    // (an Unknown edge since #63). The confirmed listener edge still exposes
+    // the endpoint, so the exposure findings are reported as on main (where
+    // that route edge was Potential and the assessment PotentialExposure).
+    let (_, snapshot) = docker_published_port_fixture();
+    let mut host_observation = snapshot.host();
+    host_observation.routes.records[0].route_type = host::RouteType::Blackhole;
+    let blackhole = snapshot::ObservationSnapshot::compose(snapshot.docker(), host_observation);
+    let statuses = blackhole
+        .correlations()
+        .edges
+        .iter()
+        .map(|edge| edge.status)
+        .collect::<Vec<_>>();
+    assert!(statuses.contains(&snapshot::CorrelationEdgeStatus::Confirmed));
+    assert!(statuses.contains(&snapshot::CorrelationEdgeStatus::Unknown));
+    let policy_with = |ports: &str, action: &str| {
+        crate::parse_and_normalize(&format!(
+            "version = 1\ndefault_action = \"deny\"\n[[rules]]\nid = \"r\"\nsource = \"cidr:192.0.2.0/24\"\ndestination = \"docker:demo/api\"\nports = [{ports}]\nprotocol = \"tcp\"\naction = \"{action}\"\npriority = 10\n"
+        ))
+        .unwrap()
+        .policy
+    };
+    let assessments = |report: &AuditReport| {
+        report
+            .findings
+            .iter()
+            .filter(|finding| finding.category == "PublishedPort")
+            .map(|finding| finding.assessment)
+            .collect::<Vec<_>>()
+    };
+    for (policy, category) in [
+        (policy_with("443", "allow"), "UnexpectedExposure"),
+        (policy_with("80", "deny"), "PolicyMismatch"),
+    ] {
+        let report = evaluate(&policy, &blackhole).unwrap();
+        // The same assessment as with the delivering (unicast) route.
+        let baseline = evaluate(&policy, &snapshot).unwrap();
+        assert_eq!(assessments(&report), assessments(&baseline));
+        assert!(
+            assessments(&report)
+                .iter()
+                .all(|assessment| *assessment == Assessment::PotentialExposure),
+            "{:#?}",
+            report.findings
+        );
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .filter(|finding| finding.category == category)
+                .count(),
+            3,
+            "{category}: {:#?}",
+            report.findings
+        );
+    }
+    // Without the listener the blackhole route is the only path evidence
+    // beside the address: the endpoint stays unknown, with no finding.
+    let mut no_listener = blackhole.host();
+    no_listener.listeners.records.clear();
+    let unknown = snapshot::ObservationSnapshot::compose(blackhole.docker(), no_listener);
+    let report = evaluate(&policy_with("443", "allow"), &unknown).unwrap();
+    assert!(
+        report
+            .findings
+            .iter()
+            .filter(|finding| finding.category == "PublishedPort")
+            .all(|finding| finding.assessment == Assessment::Unknown)
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|finding| finding.category == "UnexpectedExposure")
+    );
+}

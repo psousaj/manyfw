@@ -16,7 +16,7 @@ mod paths;
 pub use paths::{
     AddressType, BaseChainHook, Condition, ConntrackState, ForeignChain, ForeignRule,
     ForeignRuleset, LocalSources, MANAGED_INPUT_CHAIN_PRIORITY, RewriteField, RuleItem, Statement,
-    TranslationKind, VerdictMapEntry, host_local_sources, normalize_protocol,
+    TranslationKind, VerdictMapEntry, normalize_protocol, plan_local_sources,
 };
 
 pub const PLAN_VERSION: u32 = 1;
@@ -1264,74 +1264,33 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         .ruleset
         .clone()
         .unwrap_or_else(|| ForeignRuleset::from_flat(&backend.observation.rules));
-    // This host's local sources bound locally generated traffic, only when
-    // its addresses and routes (for AnyIP local routes) are completely
-    // observed, and per family only when the snapshot shows its non-local
-    // bind off; Apply re-reads all of this live with the same rule.
-    let complete = |completeness, outcome| {
-        completeness == crate::host::Completeness::Complete
-            && outcome == crate::host::CollectionOutcome::Complete
-    };
-    if foreign_ruleset.local_sources.is_none()
-        && complete(
-            host_snapshot.addresses.completeness,
-            host_snapshot.addresses.outcome,
-        )
-        && complete(
-            host_snapshot.routes.completeness,
-            host_snapshot.routes.outcome,
-        )
-    {
-        foreign_ruleset.local_sources = paths::host_local_sources(
-            &host_snapshot
-                .addresses
-                .records
-                .iter()
-                .map(|record| record.address)
-                .collect::<Vec<_>>(),
-            &host_snapshot.routes.records,
-        )
-        .map(|networks| {
-            // The per-family non-local bind rule Apply applies (issue #63).
-            let mut sources = paths::LocalSources::from(networks);
-            for (family, host_family) in [
-                (AddressFamily::Ipv4, crate::host::IpFamily::Ipv4),
-                (AddressFamily::Ipv6, crate::host::IpFamily::Ipv6),
-            ] {
-                if let Some(reason) = host_snapshot.nonlocal_bind.unknown_reason(host_family) {
-                    sources.networks.retain(|network| {
-                        network.addr().is_ipv4() != (family == AddressFamily::Ipv6)
-                    });
-                    sources.unknown.push((family, reason));
-                }
-            }
-            sources
+    // This host's local sources bound locally generated traffic per family,
+    // by the rule Apply applies live (see `paths::plan_local_sources`),
+    // also when the input already carries local sources.
+    let sources = paths::plan_local_sources(&host_snapshot, foreign_ruleset.local_sources.as_ref());
+    // Say so in the plan for every unknown family a planned allow uses.
+    for (family, reason) in &sources.unknown {
+        let used = operations.iter().any(|operation| {
+            matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    action: Action::Allow,
+                    family: planned,
+                    ..
+                } if planned == family
+            )
         });
-        // Say so in the plan for every family a planned allow uses.
-        if let Some(sources) = &foreign_ruleset.local_sources {
-            for (family, reason) in &sources.unknown {
-                let used = operations.iter().any(|operation| {
-                    matches!(
-                        operation,
-                        PlanOperation::EnsureRule {
-                            action: Action::Allow,
-                            family: planned,
-                            ..
-                        } if planned == family
-                    )
-                });
-                if used {
-                    unknowns.push(format!(
-                        "plan-time {} local sources are unknown: {reason}; locally generated traffic is analysed for every allowed source, and Apply re-reads them live",
-                        match family {
-                            AddressFamily::Ipv4 => "IPv4",
-                            AddressFamily::Ipv6 => "IPv6",
-                        }
-                    ));
+        if used {
+            unknowns.push(format!(
+                "plan-time {} local sources are unknown: {reason}; locally generated traffic is analysed for every allowed source, and Apply re-reads them live",
+                match family {
+                    AddressFamily::Ipv4 => "IPv4",
+                    AddressFamily::Ipv6 => "IPv6",
                 }
-            }
+            ));
         }
     }
+    foreign_ruleset.local_sources = Some(sources);
     let conflict_analysis = analyze_foreign_state(
         &operations,
         &backend.observation.rules,
