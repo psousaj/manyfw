@@ -31,6 +31,7 @@ fn allow(protocol: Protocol, port: u16, source: &str, host: Option<&str>) -> Pla
         managed_resource: Some("manyfw-input-v4".into()),
         destination_subnets: Box::default(),
         destination_interfaces: Box::default(),
+        excluded_source_interfaces: Box::default(),
     }
 }
 
@@ -1129,4 +1130,184 @@ fn unreadable_statements_are_not_opaque_predicates() {
             vec!["nftables inet site in rule 7".to_owned()]
         );
     }
+}
+
+/// A schema v2 FORWARD deny of tcp/80 to 203.0.113.0/24, from `lan0`.
+fn forward_deny() -> PlanOperation {
+    let destination: ipnet::IpNet = "203.0.113.0/24".parse().unwrap();
+    PlanOperation::EnsureRule {
+        rule_id: "d1".into(),
+        source: crate::Selector::Zone("lan".into()),
+        source_interfaces: vec![crate::InterfaceSelector::Exact("lan0".into())],
+        source_subnets: Box::default(),
+        destination: crate::Selector::Cidr(destination),
+        priority: 1,
+        requires_dnat_original_destination: false,
+        requires_conntrack: true,
+        path: PacketPath::Forward,
+        family: AddressFamily::Ipv4,
+        action: Action::Deny,
+        protocol: Protocol::Tcp,
+        ports: PortScope::Specific(vec![PortRange { start: 80, end: 80 }]),
+        host_port: None,
+        container_port: None,
+        publication: None,
+        container_targets: Box::default(),
+        host_address: Box::new(None),
+        managed_resource: Some("manyfw-forward-ipv4".into()),
+        destination_subnets: Box::new(vec![destination]),
+        destination_interfaces: Box::default(),
+        excluded_source_interfaces: Box::default(),
+    }
+}
+
+fn iif(name: &str) -> RuleItem {
+    m(Condition::InputInterface {
+        negated: false,
+        names: vec![name.into()],
+    })
+}
+
+fn redirect(port: u16) -> RuleItem {
+    s(Statement::Translate {
+        kind: TranslationKind::Redirect,
+        family: None,
+        address: None,
+        port: Some(port),
+        literal: true,
+    })
+}
+
+fn dnat_to(address: &str) -> RuleItem {
+    s(Statement::Translate {
+        kind: TranslationKind::Dnat,
+        family: None,
+        address: Some(address.parse().unwrap()),
+        port: Some(3128),
+        literal: true,
+    })
+}
+
+/// This host: 192.0.2.10, and an AnyIP local route for 198.18.0.0/24.
+fn host_local() -> Option<LocalSources> {
+    Some(
+        ["192.0.2.10/32", "198.18.0.0/24"]
+            .into_iter()
+            .map(|network| network.parse().unwrap())
+            .collect(),
+    )
+}
+
+fn bypasses(items: Vec<RuleItem>, local_sources: Option<LocalSources>) -> Vec<ConflictDiagnostic> {
+    let mut ruleset = ruleset(vec![base(
+        "PREROUTING",
+        Hook::Prerouting,
+        -100,
+        vec![rule(7, items)],
+    )]);
+    ruleset.local_sources = local_sources;
+    analyze_deny_bypasses(&[forward_deny()], &ruleset)
+}
+
+/// #65 stage-2 Opus audit, H1: a transparent proxy
+/// (`iptables -t nat -A PREROUTING -i lan0 -p tcp --dport 80 -j REDIRECT
+/// --to-ports 3128`) delivers the denied traffic to a local socket before
+/// FORWARD, past a v2 FORWARD deny to `cidr:`/`zone:` destinations.
+#[test]
+fn a_local_destination_translation_before_forward_bypasses_a_cidr_deny() {
+    let proxy = bypasses(
+        with(with(vec![iif("lan0")], dport(80)), vec![redirect(3128)]),
+        host_local(),
+    );
+    assert_eq!(
+        codes(&proxy),
+        BTreeSet::from(["foreign_translation_bypass"]),
+        "{proxy:?}"
+    );
+    assert!(proxy[0].detail.contains("deny rule d1") && proxy[0].detail.contains("a redirect"));
+    // Provably disjoint: another port, another destination network.
+    assert!(
+        bypasses(
+            with(with(vec![iif("lan0")], dport(8080)), vec![redirect(3128)]),
+            host_local()
+        )
+        .is_empty()
+    );
+    let elsewhere = m(Condition::DestinationAddress {
+        negated: false,
+        networks: vec!["198.51.100.0/24".parse().unwrap()],
+    });
+    assert!(
+        bypasses(
+            with(with(vec![elsewhere], dport(80)), vec![redirect(3128)]),
+            host_local()
+        )
+        .is_empty()
+    );
+    // Another input interface is not disjoint before routing: a VRF or
+    // similar device can still change the ingress interface the deny names
+    // (the model's rule for allows too), so it is refused.
+    assert!(
+        !bypasses(
+            with(with(vec![iif("lan1")], dport(80)), vec![redirect(3128)]),
+            host_local()
+        )
+        .is_empty()
+    );
+    // A redirect only for locally destined traffic (Docker's guard) never
+    // sees forwarded traffic.
+    let local_only = m(Condition::DestinationType {
+        negated: false,
+        types: vec![AddressType::Local],
+    });
+    assert!(bypasses(with(vec![local_only], vec![redirect(3128)]), host_local()).is_empty());
+    // A DNAT to one of this host's addresses, or into a local (AnyIP) route.
+    for local in ["192.0.2.10", "198.18.0.5", "127.0.0.1"] {
+        let found = bypasses(with(dport(80), vec![dnat_to(local)]), host_local());
+        assert_eq!(
+            codes(&found),
+            BTreeSet::from(["foreign_translation_bypass"]),
+            "{local}"
+        );
+    }
+    // A DNAT to another host forwards the traffic: not this finding.
+    assert!(bypasses(with(dport(80), vec![dnat_to("10.0.0.9")]), host_local()).is_empty());
+    // Unknown local addresses: any DNAT target may be local.
+    assert!(!bypasses(with(dport(80), vec![dnat_to("10.0.0.9")]), None).is_empty());
+    // An unknown target (NETMAP, an uncorrelated xtables target) counts as
+    // local.
+    let netmap = s(Statement::Unknown {
+        detail: "xt target NETMAP".into(),
+    });
+    assert!(!bypasses(with(dport(80), vec![netmap]), host_local()).is_empty());
+    // The same redirect in an iptables-legacy chain.
+    let mut legacy = base(
+        "PREROUTING",
+        Hook::Prerouting,
+        -100,
+        vec![rule(9, with(dport(80), vec![redirect(3128)]))],
+    );
+    legacy.source = "iptables-legacy".into();
+    legacy.table = "iptables-legacy/nat".into();
+    let mut rules = ruleset(vec![legacy]);
+    rules.local_sources = host_local();
+    assert!(!analyze_deny_bypasses(&[forward_deny()], &rules).is_empty());
+    // Through a jump into a regular chain.
+    let mut jumped = ruleset(vec![
+        base(
+            "PREROUTING",
+            Hook::Prerouting,
+            -100,
+            vec![rule(1, vec![iif("lan0"), jump("proxy")])],
+        ),
+        regular(
+            "proxy",
+            vec![rule(2, with(dport(80), vec![redirect(3128)]))],
+        ),
+    ]);
+    jumped.local_sources = host_local();
+    assert!(!analyze_deny_bypasses(&[forward_deny()], &jumped).is_empty());
+    // An allow is never analysed for this, and the allow analysis itself is
+    // unchanged.
+    assert!(analyze_deny_bypasses(&[tcp(80)], &jumped).is_empty());
 }

@@ -180,6 +180,8 @@ critical = [
     "v2_forward_default_docker_allow_nftables", "v2_forward_default_docker_allow_iptables",
     "v2_forward_default_rollback_nftables", "v2_forward_default_rollback_iptables",
     "v2_forward_default_reboot_restore_nftables", "v2_forward_default_reboot_restore_iptables",
+    # A wildcard publication's v2 allow excludes its DNAT's ingress bridge.
+    "v2_wildcard_docker_allow_nftables", "v2_wildcard_docker_allow_iptables",
 ]
 reported = {scenario: statuses.get(scenario, "NotRun") for scenario in critical}
 completed = len(sys.argv) > 3 and sys.argv[3] == "complete"
@@ -1489,6 +1491,7 @@ else
     # default deny; it also reboots the guest, so it runs after the Seam 3
     # reboot scenario.
     v2_forward_default_scenario nftables
+    v2_wildcard_allow_scenario nftables
     current_stage=docker_native_nftables
     vm_ssh sudo systemctl is-active --quiet docker
 fi
@@ -1519,6 +1522,7 @@ mark rollback_timeliness Passed
 seam3_forward_check_drift iptables
 mark forward_check_detects_drift Passed
 v2_forward_default_scenario iptables
+v2_wildcard_allow_scenario iptables
 
 # Issue #55: Apply analyses each planned allow along its packet path through
 # the live foreign rules. The allows below come from SSH's own peer under a

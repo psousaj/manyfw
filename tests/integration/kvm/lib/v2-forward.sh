@@ -30,23 +30,26 @@ v2_management_address() {
     vm_ssh ip -j -4 route get 10.0.2.2 \
         | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["prefsrc"])'
 }
+# Plans the v2 allow for the publication on HOST_PORT (default 18080; the
+# wildcard scenario publishes 18082 on every address).
 v2_plan_from_live_docker() {
-    local mode=$1 evidence_name=$2 management
+    local mode=$1 evidence_name=$2 host_port=${3:-18080} management
     management=$(v2_management_address)
     [[ -n "$management" ]] || die "cannot resolve the guest's management address: $evidence_name"
     vm_ssh sudo manyfw discover --output /tmp/issue65-observation.json
     vm_ssh sudo /usr/local/bin/docker-forward-bundle \
         /tmp/issue65-observation.json issue51-web "$seam3_planned_source/32" "$mode" \
         "/tmp/$evidence_name-verified-dnat-rule.json" v2-allow 10.0.2.2/32 "$management" \
-        >"$evidence/$evidence_name-input.json"
+        "$host_port" >"$evidence/$evidence_name-input.json"
     vm_ssh sudo cat "/tmp/$evidence_name-verified-dnat-rule.json" \
         >"$evidence/$evidence_name-verified-dnat-rule.json"
     vm_scp_to "$evidence/$evidence_name-input.json" /tmp/issue65-planner-input.json
     vm_ssh sudo manyfw plan --input /tmp/issue65-planner-input.json \
         >"$evidence/$evidence_name-plan.json"
-    python3 - "$evidence/$evidence_name-plan.json" <<'PY'
+    python3 - "$evidence/$evidence_name-plan.json" "$host_port" <<'PY'
 import json, sys
 bundle = json.load(open(sys.argv[1], encoding="utf-8"))
+host_port = int(sys.argv[2])
 plan = bundle["plan"]
 if plan["applicability"] != "Applicable":
     raise SystemExit(f"v2 planner input was not applicable: {plan['applicability']}")
@@ -56,14 +59,22 @@ forward = [rule for rule in kinds("EnsureRule") if rule["path"] == "forward"]
 if len(forward) != 1:
     raise SystemExit(f"expected one FORWARD allow, got {forward!r}")
 allow, = forward
-expected = {"action": "Allow", "publication": "Nat", "host_port": 18080,
+expected = {"action": "Allow", "publication": "Nat", "host_port": host_port,
             "container_port": 8080, "requires_conntrack": True}
 for key, value in expected.items():
     if allow.get(key) != value:
         raise SystemExit(f"unexpected FORWARD allow {key}: {allow.get(key)!r}")
 bridges = [interface["Exact"] for interface in allow.get("destination_interfaces", [])]
-if len(bridges) != 1 or not bridges[0].startswith("br-"):
+# The default network's bridge for the wildcard publication; a user-defined
+# network's otherwise.
+expected_prefix = "docker0" if host_port != 18080 else "br-"
+if len(bridges) != 1 or not bridges[0].startswith(expected_prefix):
     raise SystemExit(f"FORWARD allow does not name the container's bridge: {bridges!r}")
+# Its domain is the verified DNAT's: Docker excludes the container's bridge as
+# ingress, and so does the allow.
+if allow.get("excluded_source_interfaces") != bridges:
+    raise SystemExit(
+        f"FORWARD allow does not exclude its DNAT's ingress bridge: {allow.get('excluded_source_interfaces')!r}")
 exemptions = kinds("ForwardIngressExemption")
 if len(exemptions) != 2 or any(not {"lo", bridges[0]} <= set(e["interfaces"]) for e in exemptions):
     raise SystemExit(f"forward default exemption lacks lo or the container bridge: {exemptions!r}")
@@ -76,9 +87,13 @@ if ("forward", "ipv4") not in states or ("input", "ipv4") not in states:
 PY
     vm_scp_to "$evidence/$evidence_name-plan.json" "/tmp/issue65-plan-$evidence_name.json"
 }
+# The peer carries its own ManyFW identity: the guest is a fully identified
+# Docker host, as discovery requires before a plan that consumes Docker
+# (KVM run 47427430224: an unlabelled peer made discovery Partial).
 v2_start_peer() {
     local network=$1 address=$2 name=$3
     vm_ssh sudo docker run --detach --restart=no --name issue65-peer \
+        --label com.manyfw.service-id=issue65-peer \
         --network "$network" --ip "$address" python:3.12-alpine sleep infinity \
         >"$evidence/$name-peer-id.txt"
 }
@@ -214,6 +229,124 @@ echo "$!" >"$2"' _ "$v2_trace_log" "$v2_trace_pid"
     if vm_ssh sudo nft list table inet issue65_trace >/dev/null 2>&1; then
         die "the harness trace table was not removed: $name"
     fi
+}
+
+v2_wildcard_port=18082
+# The address a container got on the default `bridge` network (docker0).
+v2_default_bridge_address() {
+    local container=$1 name=$2 observed=""
+    for _ in $(seq 1 "$(scaled 20)"); do
+        observed=$(vm_ssh sudo docker inspect --format \
+            '{{if .State.Running}}{{.NetworkSettings.Networks.bridge.IPAddress}}{{end}}' \
+            "$container" 2>/dev/null || true)
+        [[ "$observed" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && break
+        sleep 1
+    done
+    printf '%s\n' "$observed" >"$evidence/$name-$container-address.txt"
+    [[ "$observed" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        || die "$container has no address on the default bridge: $name"
+    printf '%s\n' "$observed"
+}
+
+# #65 stage-2 Opus audit, wildcard allows (`docker run -p 18082:8080`, no host
+# address): the service publishes on every address from the default bridge,
+# whose Docker DNAT excludes docker0 as ingress. The v2 allow (deny default)
+# excludes docker0 too: it admits the planned source, while a peer container
+# on docker0 connecting to the published port is never accepted by it (the
+# trace shows what decides that connection instead).
+v2_wildcard_allow_scenario() {
+    local mode=$1 name="v2-wildcard-allow-$1" output transaction_id token address peer gateway
+    seam3_begin "v2_wildcard_docker_allow_$mode" "$name"
+    issue51_setup_client_namespace
+    vm_ssh sudo docker run --detach --restart=no --name issue51-forward \
+        --label com.manyfw.service-id=issue51-web \
+        --publish "$v2_wildcard_port:8080" python:3.12-alpine \
+        python3 -u -c "$seam3_container_program" >"$evidence/$name-container-id.txt"
+    vm_ssh sudo docker run --detach --restart=no --name issue65-peer \
+        --label com.manyfw.service-id=issue65-peer \
+        python:3.12-alpine sleep infinity >"$evidence/$name-peer-id.txt"
+    address=$(v2_default_bridge_address issue51-forward "$name")
+    peer=$(v2_default_bridge_address issue65-peer "$name")
+    gateway=$(vm_ssh sudo docker network inspect bridge \
+        --format '{{(index .IPAM.Config 0).Gateway}}')
+    [[ "$gateway" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        || die "the default bridge has no gateway address: $name"
+    vm_ssh sudo /usr/local/bin/issue51-forward-probe reachable \
+        "$seam3_published_address" "$seam3_planned_source" "$(scaled 30)" "$v2_wildcard_port" \
+        >"$evidence/$name-before-reachable.json" \
+        || die "the wildcard publication is unreachable before Apply: $name"
+    v2_plan_from_live_docker "$mode" "$name" "$v2_wildcard_port"
+    output=$(apply_plan "/tmp/issue65-plan-$name.json" 60)
+    save_apply "$name-apply" "$output"
+    transaction_id=$(seam3_json_field "$output" transaction_id)
+    token=$(seam3_json_field "$output" confirmation_token)
+    confirm_apply "$transaction_id" "$token" >"$evidence/$name-confirm.json"
+    wait_state confirmed 10 "$transaction_id" >/dev/null
+    seam3_owned_table_snapshot "$evidence/$name-confirmed.json"
+    python3 - "$evidence/$name-confirmed.json" <<'PY' \
+        || die "the applied allow does not exclude docker0 as ingress: $name"
+import json, sys
+rules = [e["rule"] for e in json.load(open(sys.argv[1], encoding="utf-8"))["nftables"]
+         if isinstance(e, dict) and "rule" in e]
+if not any(r.get("chain") == "forward"
+           and {"match": {"op": "!=", "left": {"meta": {"key": "iifname"}}, "right": "docker0"}}
+           in r.get("expr", []) for r in rules):
+    raise SystemExit("no forward rule excludes docker0")
+PY
+    vm_ssh sudo /usr/local/bin/issue51-forward-probe reachable \
+        "$seam3_published_address" "$seam3_planned_source" "$(scaled 30)" "$v2_wildcard_port" \
+        >"$evidence/$name-planned-reachable.json" \
+        || die "the wildcard v2 allow did not admit the planned source: $name"
+    vm_ssh sudo /usr/local/bin/issue51-forward-probe dropped \
+        "$seam3_published_address" "$seam3_outside_source" "$v2_wildcard_port" \
+        >"$evidence/$name-outside-dropped.json" \
+        || die "the forward default did not close the wildcard publication for another source: $name"
+    # The trace: the planned source's connection, and the docker0 peer's
+    # connection to the published port on the host's docker0 address.
+    vm_ssh sudo nft -f - <<TRACE
+add table inet issue65_trace
+add chain inet issue65_trace pre { type filter hook prerouting priority -500; policy accept; }
+add rule inet issue65_trace pre ip saddr $seam3_planned_source tcp dport $v2_wildcard_port meta nftrace set 1
+add rule inet issue65_trace pre ip saddr $peer tcp dport $v2_wildcard_port meta nftrace set 1
+TRACE
+    vm_ssh sudo bash -c 'nohup timeout 60 nft monitor trace >"$1" 2>&1 </dev/null &
+echo "$!" >"$2"' _ "$v2_trace_log" "$v2_trace_pid"
+    sleep 1
+    vm_ssh sudo /usr/local/bin/issue51-forward-probe reachable \
+        "$seam3_published_address" "$seam3_planned_source" "$(scaled 30)" "$v2_wildcard_port" \
+        >"$evidence/$name-traced-planned-reachable.json" \
+        || die "the traced wildcard probe was not admitted: $name"
+    # Whether the peer's connection succeeds is not this scenario's claim
+    # (the INPUT default decides a connection Docker did not translate);
+    # only that the ManyFW allow never accepts it.
+    vm_ssh sudo docker exec issue65-peer python3 -c \
+        "import socket
+try:
+    socket.create_connection(('$gateway',$v2_wildcard_port),3).close(); print('connected')
+except OSError as error:
+    print(type(error).__name__)" >"$evidence/$name-excluded-peer.txt" 2>&1 || true
+    sleep 1
+    vm_ssh sudo bash -c 'pid=$(<"$1"); if [[ "$pid" =~ ^[0-9]+$ ]] && tr "\0" " " <"/proc/$pid/cmdline" 2>/dev/null | grep -q -- "nft monitor trace"; then kill "$pid"; fi; rm -f "$1"' \
+        _ "$v2_trace_pid" || true
+    vm_ssh sudo cat "$v2_trace_log" >"$evidence/$name-hook-trace.txt"
+    vm_ssh sudo nft delete table inet issue65_trace
+    python3 -B "$KVM_DIR/evidence/check-hook-trace.py" --wildcard "$evidence/$name-hook-trace.txt" \
+        "$seam3_planned_source" "$peer" "$v2_wildcard_port" \
+        >"$evidence/$name-hook-trace-check.txt" 2>&1 \
+        || die "the trace does not show the wildcard allow excluding docker0: $name ($(cat "$evidence/$name-hook-trace-check.txt"))"
+    printf 'service=%s\npeer=%s\ngateway=%s\n' "$address" "$peer" "$gateway" \
+        >"$evidence/$name-addresses.txt"
+    mark "v2_wildcard_docker_allow_$mode" Passed
+    vm_ssh sudo docker rm --force issue65-peer issue51-forward >/dev/null
+    # Back to the suite's confirmed v1 baseline plan.
+    output=$(apply_plan /tmp/issue24-plan-v4.json 60)
+    save_apply "$name-baseline-apply" "$output"
+    transaction_id=$(seam3_json_field "$output" transaction_id)
+    token=$(seam3_json_field "$output" confirmation_token)
+    confirm_apply "$transaction_id" "$token" >"$evidence/$name-baseline-confirm.json"
+    wait_state confirmed 10 "$transaction_id" >/dev/null
+    issue51_clear_owned_forward_drops
+    seam3_end
 }
 
 v2_forward_default_scenario() {

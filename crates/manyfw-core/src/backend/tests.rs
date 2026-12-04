@@ -4602,6 +4602,7 @@ fn closures_use_one_attachment_at_a_time_and_the_emitted_rule_order() {
                     .map(|bridge| vec![InterfaceSelector::Exact(bridge.into())])
                     .unwrap_or_default(),
             ),
+            excluded_source_interfaces: Box::default(),
         }
     };
     let default = PlanOperation::SetManagedDefault {

@@ -13,6 +13,7 @@ fn native_nft_dnat_fixture() -> (
         container_port: 8080,
         source_subnets: vec![],
         targets: vec!["172.18.0.2".parse().unwrap()],
+        own_bridge: None,
     };
     let document = serde_json::json!({
         "nftables": [{
@@ -357,6 +358,7 @@ fn native_ipv6_dnat_source_exclusion_must_not_overlap_planned_sources() {
         container_port: 8080,
         source_subnets: vec!["2001:db8:51::2/128".parse().unwrap()],
         targets: vec!["fd00:51:1::2".parse().unwrap()],
+        own_bridge: None,
     };
     let document = serde_json::json!({"nftables":[
         {"chain":{
@@ -417,6 +419,7 @@ fn iptables_dnat_fixture() -> (
         container_port: 8080,
         source_subnets: vec![],
         targets: vec!["172.18.0.2".parse().unwrap()],
+        own_bridge: None,
     };
     let interfaces = std::collections::BTreeSet::from(["eth0".to_owned()]);
     (mapping, IPTABLES_EXACT_DNAT, interfaces)
@@ -580,6 +583,7 @@ fn iptables_nft_ipv6_dnat_target_is_parsed_without_address_ambiguity() {
         container_port: 8080,
         source_subnets: vec!["2001:db8:51::2/128".parse().unwrap()],
         targets: vec!["fd00:51:1::2".parse().unwrap()],
+        own_bridge: None,
     };
     let exact = ":PREROUTING ACCEPT [0:0]\n:DOCKER - [0:0]\n-A PREROUTING -j DOCKER\n-A DOCKER ! -s fe80::/10 -d 2001:db8:51::1/128 -p tcp -m tcp --dport 18080 -j DNAT --to-destination [fd00:51:1::2]:8080";
     assert!(
@@ -609,6 +613,7 @@ fn live_dnat_verifier_uses_read_only_adapter_and_falls_back_to_iptables_save() {
         container_port: 8080,
         source_subnets: vec![],
         targets: vec!["172.18.0.2".parse().unwrap()],
+        own_bridge: None,
     };
     let runner = FixtureRunner(BTreeMap::from([
             ("nft", Ok(br#"{"nftables":[]}"#.to_vec())),
@@ -642,6 +647,7 @@ fn live_dnat_verifier_rejects_a_partial_multi_target_mapping() {
         container_port: 8080,
         source_subnets: vec![],
         targets: vec!["172.18.0.2".parse().unwrap(), "172.18.0.3".parse().unwrap()],
+        own_bridge: None,
     };
     let nft_document = br#"{"nftables":[{"chain":{"family":"ip","table":"docker-bridges","name":"nat-prerouting-and-output","type":"nat","hook":"prerouting","prio":-100}},{"rule":{"family":"ip","table":"docker-bridges","chain":"nat-prerouting-and-output","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"198.18.51.1"}},{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":18080}},{"dnat":{"addr":"172.18.0.2","port":8080}}]}}]}"#;
     let runner = FixtureRunner(BTreeMap::from([
@@ -723,6 +729,7 @@ fn native_dnat_ingress_predicate_requires_a_matching_non_loopback_host_interface
         container_port: 8080,
         source_subnets: vec![],
         targets: vec!["172.18.0.2".parse().unwrap()],
+        own_bridge: None,
     };
     let runner = FixtureRunner(BTreeMap::from([(
             "ip",
@@ -2082,6 +2089,7 @@ fn translation_mapping() -> DockerNatMapping {
         container_port: 8080,
         source_subnets: vec![],
         targets: vec!["172.18.0.2".parse().unwrap()],
+        own_bridge: None,
     }
 }
 
@@ -2525,6 +2533,7 @@ fn own_target_exemption_accepts_the_fields_the_verifier_accepts() {
         targets: mapping.targets.clone(),
         container_port: 8080,
         local_only: false,
+        excluded_ingress: Vec::new(),
     };
     assert!(
         nft_translation_conflicts(
@@ -2912,6 +2921,7 @@ mod local_destination_proof {
             container_port: 8080,
             source_subnets: vec!["198.18.51.2/32".parse().unwrap()],
             targets: vec!["172.18.0.2".parse().unwrap()],
+            own_bridge: None,
         }
     }
 
@@ -3245,6 +3255,7 @@ mod single_capture {
             container_port: 8080,
             source_subnets: vec!["198.18.51.2/32".parse().unwrap()],
             targets: vec!["172.18.0.2".parse().unwrap()],
+            own_bridge: None,
         };
         let mut denied = runner(vec![listing(1)], DUMP);
         denied.legacy = Err(FirewallObservationError::PermissionDenied);
@@ -3414,6 +3425,7 @@ mod single_capture {
             container_port: 8080,
             source_subnets: vec!["198.51.100.7/32".parse().unwrap()],
             targets: vec!["172.17.0.2".parse().unwrap()],
+            own_bridge: None,
         };
         // The verifier runs on the capture without a capture error. (It does
         // not verify this wildcard mapping: docker0 holds an IPv4 address,
@@ -3450,6 +3462,32 @@ mod single_capture {
         );
     }
 
+    /// #65 stage-2 Opus audit, N1: an in-place `iptables -R` between the
+    /// dump's reads keeps the nft rule (and its handle; the xtables options
+    /// are opaque to nft), so only the dump read again shows it.
+    #[test]
+    fn a_dump_that_changes_between_reads_is_an_inconsistent_capture() {
+        let replaced = DUMP.replace("172.18.0.2:8080", "172.18.0.9:8080");
+        let sequence = |dumps: Vec<&str>| {
+            let mut live = runner(vec![listing(1)], DUMP);
+            live.outputs.insert(
+                "iptables-save -c".into(),
+                dumps.iter().map(|dump| dump.as_bytes().to_vec()).collect(),
+            );
+            live
+        };
+        assert!(matches!(
+            capture_firewall_with(&sequence(vec![DUMP, &replaced]), scope()),
+            Err(FirewallObservationError::Inconsistent { detail })
+                if detail.contains("iptables-save nat table changed")
+        ));
+        // Only counters moved (a rule's, a chain policy's): the same capture.
+        let busier = DUMP
+            .replace(":PREROUTING ACCEPT [0:0]", ":PREROUTING ACCEPT [12:720]")
+            .replace("-A DOCKER", "[3:180] -A DOCKER");
+        capture_firewall_with(&sequence(vec![DUMP, &busier]), scope()).unwrap();
+    }
+
     #[test]
     fn verification_and_the_translation_search_replay_one_capture() {
         let live = runner(vec![listing(1)], DUMP);
@@ -3473,6 +3511,7 @@ mod single_capture {
             container_port: 8080,
             source_subnets: vec!["198.18.51.2/32".parse().unwrap()],
             targets: vec!["172.18.0.2".parse().unwrap()],
+            own_bridge: None,
         };
         let reads_before = live.reads.borrow().clone();
         let identities = verify_docker_nat_captured(&mapping, &captured)
@@ -3547,6 +3586,199 @@ fn by_target_and_identity_readings_differ_only_for_same_target_rules() {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+}
+
+/// #65 stage-2 Opus audit, wildcard allows (`docker run -p 8080:80`): Docker
+/// excludes the target network's own bridge as ingress (`! -i docker0`,
+/// `iifname != "docker0"`), which holds an address of the family. The real
+/// KVM captures are exactly this case.
+mod wildcard_allow {
+    use super::*;
+
+    macro_rules! captured {
+        ($name:literal) => {
+            include_bytes!(concat!(
+                "../../../manyfw-cli/src/nft_apply/fixtures/conflicts/captured/",
+                $name
+            ))
+            .to_vec()
+        };
+    }
+
+    /// The local table of a host holding `addresses` (one local route each).
+    fn local_routes(addresses: &serde_json::Value) -> Vec<u8> {
+        let routes = addresses
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|link| link["addr_info"].as_array().cloned().unwrap_or_default())
+            .map(|address| serde_json::json!({"type":"local","dst":address["local"]}))
+            .collect::<Vec<_>>();
+        serde_json::to_vec(&routes).unwrap()
+    }
+
+    /// One capture of a real host: its listing, its dumps, and its `ip`
+    /// reads, with the edits `edit` makes (a changed exclusion).
+    fn capture(
+        ruleset: Vec<u8>,
+        v4: Vec<u8>,
+        v6: Vec<u8>,
+        addresses: Vec<u8>,
+        edit: &dyn Fn(String) -> String,
+    ) -> CapturedFirewall {
+        let text = |bytes: Vec<u8>| edit(String::from_utf8(bytes).unwrap()).into_bytes();
+        let addresses_json: serde_json::Value = serde_json::from_slice(&addresses).unwrap();
+        CapturedFirewall {
+            outputs: BTreeMap::from([
+                ("nft -j list ruleset".to_owned(), text(ruleset)),
+                ("iptables-save -c".to_owned(), text(v4)),
+                ("ip6tables-save -c".to_owned(), text(v6)),
+                (
+                    "iptables-save --version".to_owned(),
+                    b"iptables-save v1.8.10 (nf_tables)".to_vec(),
+                ),
+                (
+                    "ip6tables-save --version".to_owned(),
+                    b"ip6tables-save v1.8.10 (nf_tables)".to_vec(),
+                ),
+                ("ip -j address show".to_owned(), text(addresses.clone())),
+                (
+                    "ip -j route show table local".to_owned(),
+                    local_routes(&addresses_json),
+                ),
+            ]),
+            ..CapturedFirewall::default()
+        }
+    }
+
+    fn iptables_host(edit: &dyn Fn(String) -> String) -> CapturedFirewall {
+        capture(
+            captured!("docker-iptables-published-ruleset.json"),
+            captured!("docker-iptables-published-iptables-save-v4.txt"),
+            captured!("docker-iptables-published-ip6tables-save-v6.txt"),
+            captured!("docker-iptables-published-addresses.json"),
+            edit,
+        )
+    }
+
+    fn native_host(edit: &dyn Fn(String) -> String) -> CapturedFirewall {
+        capture(
+            captured!("docker-nftables-published-ruleset.json"),
+            captured!("docker-nftables-published-iptables-save-v4.txt"),
+            captured!("docker-nftables-published-ip6tables-save-v6.txt"),
+            captured!("docker-nftables-published-addresses.json"),
+            edit,
+        )
+    }
+
+    /// `-p 18081:8080` to 172.17.0.2, on every address; an allow passes
+    /// its bridge, a drop none.
+    fn wildcard(own_bridge: Option<&str>) -> DockerNatMapping {
+        DockerNatMapping {
+            host_address: None,
+            host_port: 18081,
+            protocol: TransportProtocol::Tcp,
+            container_port: 8080,
+            source_subnets: vec!["198.51.100.7/32".parse().unwrap()],
+            targets: vec!["172.17.0.2".parse().unwrap()],
+            own_bridge: own_bridge.map(str::to_owned),
+        }
+    }
+
+    fn unchanged(text: String) -> String {
+        text
+    }
+
+    #[test]
+    fn the_real_wildcard_publications_verify_for_an_allow_in_both_modes() {
+        for (mode, host) in [
+            ("iptables", iptables_host(&unchanged)),
+            ("nftables", native_host(&unchanged)),
+        ] {
+            let identities = verify_docker_nat_captured(&wildcard(Some("docker0")), &host)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{mode}: the wildcard allow's DNAT is not verified"));
+            assert_eq!(identities.len(), 1, "{mode}");
+            assert!(identities[0].local_only, "{mode}");
+            assert_eq!(identities[0].excluded_ingress, ["docker0"], "{mode}");
+            // A drop passes no bridge: unchanged, not verified.
+            assert_eq!(
+                verify_docker_nat_captured(&wildcard(None), &host),
+                Ok(None),
+                "{mode}"
+            );
+            // Another bridge passed as the target's own: docker0 stays an
+            // ingress interface the rule excludes, so not verified.
+            assert_eq!(
+                verify_docker_nat_captured(&wildcard(Some("br-other")), &host),
+                Ok(None),
+                "{mode}"
+            );
+        }
+    }
+
+    /// The rule excludes an interface the publication is reachable on that
+    /// is not the target's own bridge: `enp0s2` (the uplink), or another
+    /// network's bridge `br-x` holding its gateway address.
+    #[test]
+    fn excluding_another_ingress_interface_is_refused_in_both_modes() {
+        let br_x = |text: String| {
+            text.trim_start().replacen(
+                '[',
+                r#"[{"ifname":"br-x","addr_info":[{"family":"inet","local":"172.30.0.1"}]},"#,
+                1,
+            )
+        };
+        for excluded in ["enp0s2", "br-x"] {
+            let edit = |text: String| {
+                let text = if text.trim_start().starts_with('[') {
+                    br_x(text)
+                } else {
+                    text
+                };
+                text.replace("! -i docker0 -p tcp -m tcp --dport 18081", &format!("! -i {excluded} -p tcp -m tcp --dport 18081"))
+                    .replace(
+                        r#""right": "docker0"}}, {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 18081}"#,
+                        &format!(r#""right": "{excluded}"}}}}, {{"match": {{"op": "==", "left": {{"payload": {{"protocol": "tcp", "field": "dport"}}}}, "right": 18081}}"#),
+                    )
+            };
+            for (mode, host) in [
+                ("iptables", iptables_host(&edit)),
+                ("nftables", native_host(&edit)),
+            ] {
+                // The edit reached the listing (and the dump).
+                assert!(
+                    String::from_utf8_lossy(&host.outputs["nft -j list ruleset"])
+                        .contains(&format!(r#""right": "{excluded}""#)),
+                    "{mode} {excluded}: fixture edit"
+                );
+                if excluded == "br-x" {
+                    assert!(
+                        String::from_utf8_lossy(&host.outputs["ip -j address show"])
+                            .contains("br-x")
+                    );
+                }
+                assert_eq!(
+                    verify_docker_nat_captured(&wildcard(Some("docker0")), &host),
+                    Ok(None),
+                    "{mode}: ! -i {excluded}"
+                );
+            }
+        }
+    }
+
+    /// Unreadable local routes: nothing is proven disjoint from a wildcard
+    /// publication's local destination, so Docker's direct-routing drop in
+    /// native mode keeps it unverified.
+    #[test]
+    fn unknown_local_destinations_keep_the_native_wildcard_unverified() {
+        let mut host = native_host(&unchanged);
+        host.outputs.remove("ip -j route show table local");
+        assert_eq!(
+            verify_docker_nat_captured(&wildcard(Some("docker0")), &host),
+            Ok(None)
         );
     }
 }

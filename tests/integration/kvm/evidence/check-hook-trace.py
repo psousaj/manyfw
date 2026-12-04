@@ -18,7 +18,17 @@ FORWARD chain decides with that probe's expected verdict:
 No trace of a probe may be dropped by ManyFW. Reads the capture offline;
 never runs a guest or firewall command.
 
+With `--wildcard` (#65 stage-2 Opus audit: a publication on every address,
+`-p PORT:8080`, whose Docker DNAT excludes the container's bridge as ingress):
+
+- published: the planned source's connection to PORT is accepted by ManyFW's
+  FORWARD allow (`manyfw-rule-v1-*`);
+- excluded: the peer container's connection to PORT from the excluded bridge
+  is traced, and none of its packets is accepted by that allow (the allow
+  excludes the bridge, as Docker's DNAT does), whatever else decides it.
+
 Usage: check-hook-trace.py TRACE BRIDGE PLANNED_SOURCE CONTAINER PEER
+       check-hook-trace.py --wildcard TRACE PLANNED_SOURCE PEER PORT
 """
 
 import re
@@ -125,7 +135,48 @@ def check(lines, bridge, planned, container, peer):
     return failures
 
 
+def check_wildcard(lines, planned, peer, port):
+    """Failures of the wildcard-publication evidence (empty when it holds)."""
+    published, excluded = [], []
+    for trace_lines in traces(lines).values():
+        fields = packet_fields(trace_lines)
+        dports = {int(value) for value in fields["dport"]}
+        if fields["saddr"] == {planned} and port in dports:
+            published.append(trace_lines)
+        elif fields["saddr"] == {peer} and port in dports:
+            excluded.append(trace_lines)
+    failures = []
+    allow_prefix = EXPECTED["published"][0]
+    accepted_by_allow = lambda trace_lines: any(
+        verdict == "accept" and comment.startswith(allow_prefix)
+        for comment, verdict in manyfw_verdicts(trace_lines)
+    )
+    if not published:
+        failures.append("published: no traced packet of this probe")
+    elif not any(accepted_by_allow(trace_lines) for trace_lines in published):
+        failures.append(
+            f"published: no traced packet was accepted by a ManyFW FORWARD {allow_prefix}* rule"
+        )
+    if not excluded:
+        failures.append("excluded: no traced packet of the peer's connection")
+    for trace_lines in excluded:
+        if accepted_by_allow(trace_lines):
+            failures.append(
+                "excluded: a packet from the excluded bridge was accepted by the ManyFW allow"
+            )
+            break
+    return failures
+
+
 def main(argv):
+    if len(argv) == 6 and argv[1] == "--wildcard":
+        path, planned, peer, port = argv[2:]
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+        failures = check_wildcard(lines, planned, peer, int(port))
+        if failures:
+            raise SystemExit("\n".join(failures))
+        return
     if len(argv) != 6:
         raise SystemExit(__doc__.strip().splitlines()[-1])
     path, bridge, planned, container, peer = argv[1:]

@@ -578,10 +578,12 @@ producer per Docker mode over the captured hosts
 (`crates/manyfw-test-harness/tests/docker_forward_producer.rs`).
 
 The audit fixes change the schema v2 owned-table layout, so this build's
-recovery semantics are `publication-v1+fence-v1+chains-v3` (stage 2 before the
-audit, cd30296, was `chains-v2`): evidence from runs of cd30296, such as KVM
-run 47397801725, does not cover this build, and a pending cd30296 record is not
-recovered automatically by it (`recovery_semantics_mark_the_stage_two_audit_boundary`).
+recovery semantics are `publication-v1+fence-v1+chains-v4` (stage 2 before the
+audit, cd30296, was `chains-v2`; 53200fe was `chains-v3`, before a v2 allow could
+exclude its DNAT's ingress bridge): evidence from runs of earlier builds, such as
+KVM runs 47397801725 and 47427430224, does not cover this layout, and their
+pending records are not recovered automatically by it
+(`recovery_semantics_mark_the_stage_two_audit_boundary`).
 
 Stage-2 audit regressions (2026-12-04), each with negative tests:
 
@@ -640,6 +642,28 @@ Stage-2 third audit regressions (2026-12-04):
 | Closure list bound into backend admission | `the_closure_inventory_is_revalidated_inside_backend_admission` |
 | Closures per attachment, in emitted order | `closures_use_one_attachment_at_a_time_and_the_emitted_rule_order` |
 | The producer verifies every owned object | `an_unexpected_owned_object_is_refused` |
+
+Stage-2 Opus audit regressions (2026-12-04):
+
+| Finding | Tests |
+| --- | --- |
+| H1: a local translation before FORWARD bypasses a v2 `cidr:`/`zone:` deny | `a_local_destination_translation_before_forward_bypasses_a_cidr_deny` (transparent proxy, DNAT to a local address / AnyIP route / loopback, unknown local addresses, NETMAP, legacy, through a jump; another port or destination network admitted; another interface refused, VRF), `v2_a_transparent_proxy_before_forward_refuses_a_cidr_deny` (iptables-nft `REDIRECT` at Apply) |
+| N1: the dump read again at the end of the capture | `a_dump_that_changes_between_reads_is_an_inconsistent_capture` (in-place replacement refused, counter-only change admitted) |
+| N2: v2 rule operations in planner order | `v2_rule_operations_out_of_planner_order_are_refused` |
+| N3: the verifier's reason in the refusal | `the_verifier_reason_is_carried_into_the_refusal` |
+| Wildcard allows: the DNAT's excluded ingress bridge | `wildcard_allow::*` (`manyfw-linux`: the real captures verify for an allow in both modes and stay unverified for a drop or another bridge; excluding the uplink or another network's bridge refused; unknown local routes keep the native wildcard unverified), `the_v2_allow_excludes_the_ingress_its_dnat_excludes_in_both_modes`, `an_allow_from_only_the_excluded_bridge_is_refused`, `v2_allow_excluding_its_bridge_is_emitted_and_restorable`, `a_live_dnat_excluding_other_ingress_than_the_allow_is_drift`, `v2_wildcard_allow_excluding_its_bridge_passes_the_real_iptables_host` |
+
+`v2_wildcard_docker_allow_{nftables,iptables}` (production-recovery):
+the service publishes `-p 18082:8080` on every address from the default
+bridge, a labelled peer runs on docker0, and the v2 allow (deny default)
+must name and exclude docker0 (plan and applied table); the planned source
+reaches the publication, another source is dropped, and
+`check-hook-trace.py --wildcard` requires the planned source's traced
+connection accepted by the allow and the peer's traced connection from
+docker0 never accepted by it (`test_hook_trace.py`, `WildcardTraceTests`).
+KVM run 47427430224 blocked the v2 scenario because its peer container had
+no ManyFW identity (discovery `Partial`, `IdentityUnresolved`): the harness
+now labels it (`com.manyfw.service-id=issue65-peer`).
 
 `expired_token_refused` (production-recovery): KVM run 47407740598 failed
 there because Apply with a fixed 2 s deadline expired inside Apply itself on

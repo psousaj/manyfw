@@ -440,6 +440,15 @@ that carries no destination networks.
   add a source subnet of that family or remove the rule`.
 - `any` as a source matches every source of both families (no source
   match).
+- **A local translation before FORWARD.** A v2 deny or reject to a
+  `cidr:`/`zone:` destination is refused, by the planner and by Apply, while
+  a foreign translation before FORWARD that its traffic may reach could
+  deliver that traffic to a local socket instead: a `redirect`, a `dnat` to
+  one of this host's addresses or local routes (or to an unknown target), an
+  unknown statement such as `NETMAP`; native, iptables-nft, and legacy rules
+  alike. One provably disjoint from the denied traffic (another port or
+  destination network, a local destination type) is admitted
+  (`docs/specs/nftables-by-default.md`, decision 13).
 - **INPUT for `cidr:`/`zone:` destinations.** The rule is also planned on
   INPUT unless no destination network of the family overlaps what this host
   delivers locally: its addresses, the prefixes of `local`, `broadcast`,
@@ -471,7 +480,17 @@ that carries no destination networks.
   `PREROUTING` or `OUTPUT` with `-m addrtype --dst-type LOCAL`, as Docker
   emits, and the nftables listing must show the same guard on the same
   jump. Without that proof the mapping is not verified and the allow is
-  refused, by Apply's final check and by `forward-check` alike. A FORWARD *drop* never names the bridge or the target, so a
+  refused, by Apply's final check and by `forward-check` alike. Docker's
+  DNAT excludes the target network's bridge as ingress (`! -i docker0`); for
+  an allow, the verifier admits that exclusion when the bridge is the
+  allow's own (verified by name and ifindex) and another interface still
+  reaches the publication, and the allow excludes the same interface
+  (`meta iifname != <bridge>`), so `docker run -p 8080:80` is allowable in
+  both Docker modes. An allow whose source interfaces are all excluded is
+  refused, and a live DNAT excluding other interfaces than the reviewed
+  allow is drift (`docs/specs/nftables-by-default.md`, decision 14). A
+  FORWARD drop passes no bridge: a wildcard publication stays unverified for
+  it, as before. A FORWARD *drop* never names the bridge or the target, so a
   recreated, readdressed, or re-networked container cannot escape it.
 - **Host-network containers.** A container in the host network namespace
   listens on this host's own addresses; an allow to it would be a host-wide
@@ -558,7 +577,10 @@ because several foreign base chains share a hook, nor for iptables-save's
 missing priority metadata: its conflict analysis places every base chain by
 hook and priority (chains of the same or an unknown priority in either
 order), and Apply repeats that analysis on the live listing. The plan's
-explanations name each such hook. Every other plan keeps these gates,
+explanations name each such hook. Apply also refuses a v2 plan whose rule
+operations are not in the planner's order (priority, then rule id), the
+order the layout emits and the closure list assumes; and when an allow's
+DNAT is not verified, the refusal says why. Every other plan keeps these gates,
 deny-only plans included, and so does a v2 plan with an allow default and
 explicit Docker drops: the historical carve-out of a verified drop-only
 plan from these gates is schema v1's alone. Apply repeats the completeness test on the
@@ -599,7 +621,10 @@ neither). Apply and `apply --dry-run`:
   state: a denied legacy table-name read leaves the legacy state unknown);
   the listing is read again last and must be unchanged (counters aside).
   The nat dump every consumer reads is the `*nat` section of the one
-  `iptables-save -c` read of each family. For an iptables-nft frontend it
+  `iptables-save -c` read of each family; it is read again at the end of
+  the capture and its nat section must be unchanged, counters aside (an
+  in-place `iptables -R` can keep the nft rule and its handle while changing
+  options the listing shows only as an opaque `xt` expression). For an iptables-nft frontend it
   must describe the listing's nat table rule by rule: the same chains (an
   empty, accepting built-in chain that iptables-nft never created may
   appear in the dump only), the same rules in the same order, and in each
@@ -620,9 +645,10 @@ neither). Apply and `apply --dry-run`:
 links, allow bridges and targets, the INPUT derivation on live routes, the
 publications) and reports `drifted`, or `unknown` when one cannot be read;
 it never reports `in_sync` for one it did not check. Owned tables in this
-layout are a new recovery semantics (`publication-v1+fence-v1+chains-v3`;
-`chains-v2` was the stage-2 build before its audit, whose records this build
-does not recover automatically);
+layout are a new recovery semantics (`publication-v1+fence-v1+chains-v4`;
+`chains-v2` was the stage-2 build before its audit and `chains-v3` the build
+before a v2 allow could exclude its DNAT's ingress bridge, whose records this
+build does not recover automatically);
 upgrades stay quiescent.
 
 ### Migrating from v1
@@ -968,11 +994,12 @@ there is no repository-relative default policy path.
   Upgrades must be quiescent: no pending transaction, and the recovery
   supervisor restarted on the installed binary before the next Apply. Every
   transaction records the recovery semantics it was created under
-  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v3`; `chains-v2`
-  since #65 stage 2, when owned tables may carry the schema v2 layout, and
+  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v4`; `chains-v2`
+  since #65 stage 2, when owned tables may carry the schema v2 layout,
   `chains-v3` since its audit changed that layout: a v2 allow's translated
   target, the exemption's bound bridge links, the whole-order checkpoint
-  grammar), and the worker's
+  grammar, and `chains-v4` since a v2 allow may exclude its DNAT's ingress
+  bridge, `meta iifname != B`), and the worker's
   arm acknowledgement carries the same semantics with its package version
   and the SHA-256 of its running executable; Apply refuses, before changing
   anything, unless all three match its own. Automatic recovery does not

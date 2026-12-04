@@ -1035,12 +1035,12 @@ fn pending_record(plan: TransactionPlan, checkpoint: Checkpoint) -> TransactionR
     record
 }
 
-/// The #65 stage-2 audit changed the schema v2 owned-table layout: records
-/// of the stage-2 build (cd30296, `chains-v2`) and of v0.4.0 are not this
-/// build's recovery semantics.
+/// The #65 stage-2 audits changed the schema v2 owned-table layout: records
+/// of the stage-2 builds (cd30296 `chains-v2`, 53200fe `chains-v3`) and of
+/// v0.4.0 are not this build's recovery semantics.
 #[test]
 fn recovery_semantics_mark_the_stage_two_audit_boundary() {
-    assert_eq!(RECOVERY_SEMANTICS, "publication-v1+fence-v1+chains-v3");
+    assert_eq!(RECOVERY_SEMANTICS, "publication-v1+fence-v1+chains-v4");
     let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
     let plan = forward_target_plan();
     assert!(record_has_current_recovery_semantics(&pending_record(
@@ -2819,6 +2819,7 @@ pub(super) fn interrupted_fixture() -> (TransactionPlan, Checkpoint, serde_json:
         managed_resource: Some("owned".into()),
         destination_subnets: Box::default(),
         destination_interfaces: Box::default(),
+        excluded_source_interfaces: Box::default(),
     };
     let marker = format!(
         "manyfw-rule-v1-{}",
@@ -3753,4 +3754,54 @@ fn same_target_translations_refuse_allows_but_not_drops() {
     for plan in [&drop, &allow] {
         assert!(validate_forward_docker_targets_with(plan, &observation, check(false)).is_err());
     }
+}
+
+/// #65 stage-2 Opus audit, N3: why an allow's DNAT is unverified is carried
+/// into the refusal; a verifier that cannot read its evidence refuses with
+/// its own error.
+#[test]
+fn the_verifier_reason_is_carried_into_the_refusal() {
+    let mapping = manyfw_linux::DockerNatMapping {
+        host_address: None,
+        host_port: 18082,
+        protocol: manyfw_core::docker::TransportProtocol::Tcp,
+        container_port: 8080,
+        source_subnets: Vec::new(),
+        targets: vec!["172.17.0.2".parse().unwrap()],
+        own_bridge: None,
+    };
+    let mappings = [mapping];
+    let error = super::verified_allow_dnat(&mappings, |_| {
+        Err(manyfw_linux::FirewallObservationError::PermissionDenied)
+    })
+    .unwrap_err();
+    assert!(
+        format!("{error:?}")
+            .contains("tcp port 18082 to 172.17.0.2 port 8080 failed: PermissionDenied"),
+        "{error:?}"
+    );
+    let (verified, unverified) = super::verified_allow_dnat(&mappings, |_| Ok(None)).unwrap();
+    assert!(verified.is_empty());
+    let refusal = super::with_unverified_reasons(
+        backend_error("allow rule r1 conflicts with a translation"),
+        &unverified,
+    );
+    let TransactionError::Backend(message) = refusal else {
+        panic!("{refusal:?}");
+    };
+    assert!(
+        message
+            .starts_with("allow rule r1 conflicts with a translation (the DNAT of tcp port 18082")
+            && message.contains("is not verified in the live listing"),
+        "{message}"
+    );
+    // Nothing unverified, or another kind of error: unchanged.
+    assert_eq!(
+        super::with_unverified_reasons(backend_error("x"), &[]),
+        backend_error("x")
+    );
+    assert_eq!(
+        super::with_unverified_reasons(TransactionError::OwnershipChanged, &unverified),
+        TransactionError::OwnershipChanged
+    );
 }

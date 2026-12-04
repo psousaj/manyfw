@@ -373,6 +373,29 @@ Decisions from the stage-2 third audit (2026-12-04):
   the backend's final Docker observation; closures are computed per network
   attachment, in emitted rule order.
 
+Decisions from the stage-2 Opus audit (2026-12-04; owner decisions marked):
+
+- Owner decision (fix, not a named limit): a v2 FORWARD deny to `cidr:`/
+  `zone:` destinations is refused while a foreign translation before
+  FORWARD whose result may be local (redirect, dnat to a local address or
+  route, an unknown target) may reach its traffic. Interface disjointness
+  is not proven before routing (VRF), so only port, protocol, destination,
+  and destination-type disjointness admit such a translation.
+- Owner decision (product requirement: `docker run -p 8080:80` on a VPS must
+  be allowable): Docker's exclusion of the target network's bridge as
+  ingress is admitted for a v2 allow that excludes the same bridge (`meta
+  iifname != B`); drops and v1 are unchanged. Recovery semantics
+  `chains-v4`.
+- The capture re-reads each `iptables-save -c` and requires its nat section
+  unchanged; a v2 plan's rule operations must be in planner order; the
+  verifier's reason travels with an allow's refusal.
+- Owner-requested evaluation: an unidentified Docker container keeps making
+  discovery Partial and blocks plans that consume Docker. Relaxing it
+  needs the "identity unresolved only" case separated from every other
+  cause of Partial and argued per consumer (planner, Apply's publication
+  and closure revalidation, the dry-run, forward-check); it is a design
+  change of its own. The KVM harness labels its peer container instead.
+
 The output chain accepts `oifname "lo"` and established/related traffic, then
 runs the explicit rules, with chain policy `accept`. A new deny applies to
 *new* connections; established connections survive until they close, and

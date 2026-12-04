@@ -86,6 +86,12 @@ pub struct VerifiedDnat {
     /// expected only with it.
     #[serde(default)]
     pub local_only: bool,
+    /// The exact input interfaces the rule excludes (Docker's `! -i B` /
+    /// `iifname != "B"`, B the target network's bridge): traffic arriving on
+    /// them is not translated. A v2 allow to the publication excludes the
+    /// same interfaces, so its domain is the DNAT's (#65 stage-2 Opus audit).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_ingress: Vec<String>,
 }
 
 /// This host's local sources: its addresses and the prefixes of routes that
@@ -1093,6 +1099,11 @@ struct Allow<'a> {
     translated: Option<Class>,
     /// That publication's DNAT (container addresses and port).
     expected_dnat: Option<(Vec<IpAddr>, u16)>,
+    /// The traffic is a schema v2 FORWARD deny's, analysed only for what can
+    /// carry it past the deny before FORWARD (see
+    /// [`analyze_deny_bypasses`]): every ordinary allow finding is
+    /// suppressed.
+    bypass: bool,
     /// The occurrences of that DNAT the NAT verifier proved in this listing
     /// (see [`VerifiedDnat`]): the only rewrites such an allow expects, at
     /// their base chain's actual priority. Every other translation keeps its
@@ -1117,6 +1128,7 @@ impl<'a> Allow<'a> {
             container_targets,
             destination_subnets,
             destination_interfaces,
+            excluded_source_interfaces,
             ..
         } = operation
         else {
@@ -1181,6 +1193,25 @@ impl<'a> Allow<'a> {
             )
         } else {
             NameSet::AllExcept(BTreeSet::new())
+        };
+        // A v2 allow to a published service excludes the input interfaces
+        // its DNAT excludes (#65 stage-2 Opus audit): its traffic never
+        // arrives on them. An allow naming only excluded interfaces has none.
+        let excluded = excluded_source_interfaces
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let iif = if excluded.is_empty() {
+            iif
+        } else {
+            match iif {
+                NameSet::Only(names) => {
+                    NameSet::Only(names.difference(&excluded).cloned().collect())
+                }
+                NameSet::AllExcept(names) => {
+                    NameSet::AllExcept(names.union(&excluded).cloned().collect())
+                }
+            }
         };
         // A packet delivered to INPUT has a destination the local routing
         // table classifies as local, broadcast, or multicast. TCP accepts
@@ -1265,6 +1296,7 @@ impl<'a> Allow<'a> {
             initial,
             translated,
             expected_dnat,
+            bypass: false,
             verified_dnat: Vec::new(),
         })
     }
@@ -1315,7 +1347,7 @@ enum Mode {
     PreImage,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Taint {
     saddr: bool,
     daddr: bool,
@@ -1534,7 +1566,7 @@ impl<'a> Exec<'a> {
     }
 
     fn finding(&mut self, definite: bool, detail: String) {
-        if self.mode != Mode::Main {
+        if self.mode != Mode::Main || self.allow.bypass {
             return;
         }
         self.findings.push(ConflictDiagnostic {
@@ -1546,6 +1578,50 @@ impl<'a> Exec<'a> {
             },
             detail,
         });
+    }
+
+    /// A deny's traffic may reach `what` at `location` before FORWARD, which
+    /// may deliver it to a local socket instead of forwarding it past the
+    /// deny (#65 stage-2 Opus audit, H1).
+    fn report_bypass(&mut self, location: &str, what: &str) {
+        if self.mode != Mode::Main
+            || !self.allow.bypass
+            || !matches!(
+                self.stage,
+                Stage::Prerouting | Stage::Output | Stage::Unknown
+            )
+        {
+            return;
+        }
+        let id = self.allow.rule_id;
+        self.findings.push(ConflictDiagnostic {
+            notes: Vec::new(),
+            code: "foreign_translation_bypass".into(),
+            detail: format!(
+                "deny rule {id} may be bypassed by {location}: {what} may deliver the denied traffic to a local socket before FORWARD; resolve the foreign rule in its owning tool, or make it provably disjoint from the denied traffic, before applying"
+            ),
+        });
+    }
+
+    /// Whether a destination translated or rewritten to `address` (`None`:
+    /// not known) may be one of this host's: a local address, a local route
+    /// (AnyIP), loopback, or anything when the host's addresses are unknown.
+    fn may_be_local(&self, address: Option<IpAddr>) -> bool {
+        let Some(address) = address else {
+            return true;
+        };
+        if address.is_loopback() || address.is_unspecified() {
+            return true;
+        }
+        match self
+            .ruleset
+            .local_sources
+            .as_ref()
+            .map(|sources| sources.of(self.allow.family))
+        {
+            Some(Ok(local)) => local.iter().any(|network| network.contains(&address)),
+            _ => true,
+        }
     }
 
     /// Pre-image traffic a relevant rewrite turned into the allowed traffic
@@ -1629,6 +1705,10 @@ impl<'a> Exec<'a> {
             });
             return;
         }
+        self.report_bypass(
+            &location,
+            &format!("{detail}, which cannot be analyzed (it may translate its destination),"),
+        );
         let id = self.allow.rule_id;
         self.finding(
             false,
@@ -2203,6 +2283,23 @@ impl<'a> Exec<'a> {
             });
             return None;
         }
+        if self.allow.bypass {
+            let local = match kind {
+                TranslationKind::Redirect => true,
+                TranslationKind::Dnat => !literal || self.may_be_local(address),
+                TranslationKind::Snat | TranslationKind::Masquerade => false,
+            };
+            if local {
+                let what = match (kind, address) {
+                    (TranslationKind::Redirect, _) => "a redirect".to_owned(),
+                    (_, Some(address)) if literal => {
+                        format!("a destination translation to {address}, which may be local,")
+                    }
+                    _ => "a destination translation to an unobserved target".to_owned(),
+                };
+                self.report_bypass(&location, &what);
+            }
+        }
         let id = self.allow.rule_id;
         match kind {
             TranslationKind::Dnat | TranslationKind::Redirect => {
@@ -2300,6 +2397,12 @@ impl<'a> Exec<'a> {
             let mut next = output.uncertain();
             next.converted |= self.relevant.contains(&id);
             return Some(next);
+        }
+        if field == RewriteField::DestinationAddress && self.may_be_local(address) {
+            self.report_bypass(
+                &location,
+                &format!("{detail}, a destination rewrite that may make it local,"),
+            );
         }
         let constrained = match field {
             RewriteField::SourceAddress => !self.allow.source_any,
@@ -2851,6 +2954,166 @@ pub(crate) fn local_sources_note(family: &str, reason: &str) -> String {
     format!(
         "locally generated traffic was analysed for every allowed source: this host's {family} local sources are unknown: {reason}"
     )
+}
+
+/// Findings for every schema v2 FORWARD deny to `cidr:`/`zone:`
+/// destinations (#65 stage-2 Opus audit, H1): a foreign destination
+/// translation before FORWARD whose result may be local (a `redirect`, a
+/// `dnat` to one of this host's addresses or local routes, an unobserved
+/// target, an unknown statement) delivers the denied traffic to a local
+/// socket, past the deny. Each one the deny's traffic may reach, by the same
+/// path model as an allow's, is blocking; one the traffic provably cannot
+/// reach (another port, interface, or destination) is not. A FORWARD deny
+/// sees forwarded traffic only, which crosses PREROUTING (and hooks this
+/// model does not place) before FORWARD; OUTPUT carries locally generated
+/// traffic, which never reaches FORWARD.
+pub(super) fn analyze_deny_bypasses(
+    operations: &[PlanOperation],
+    ruleset: &ForeignRuleset,
+) -> Vec<ConflictDiagnostic> {
+    operations
+        .iter()
+        .filter(|operation| {
+            matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    action: Action::Deny | Action::Reject,
+                    path: PacketPath::Forward,
+                    destination: crate::Selector::Cidr(_) | crate::Selector::Zone(_),
+                    ..
+                }
+            )
+        })
+        .flat_map(|operation| analyze_deny_bypass(operation, ruleset))
+        .collect()
+}
+
+fn analyze_deny_bypass(
+    operation: &PlanOperation,
+    ruleset: &ForeignRuleset,
+) -> Vec<ConflictDiagnostic> {
+    let Some(mut deny) = Allow::from_operation(operation) else {
+        return Vec::new();
+    };
+    deny.bypass = true;
+    let deny = deny;
+    if !ruleset.unanalysable.is_empty() {
+        return ruleset
+            .unanalysable
+            .iter()
+            .map(|reason| ConflictDiagnostic {
+                notes: Vec::new(),
+                code: "foreign_translation_bypass".into(),
+                detail: format!(
+                    "deny rule {} may be bypassed: the foreign firewall state cannot be analysed ({reason}), so a translation to a local socket before FORWARD cannot be ruled out; resolve it in its owning tool before applying",
+                    deny.rule_id
+                ),
+            })
+            .collect();
+    }
+    let chains = ruleset
+        .chains
+        .iter()
+        .map(|chain| (chain.key(), chain))
+        .collect::<BTreeMap<_, _>>();
+    let stages = [Stage::Unknown, Stage::Prerouting];
+    let mut ordered = ruleset
+        .chains
+        .iter()
+        .filter(|chain| chain.families().contains(&deny.family))
+        .filter_map(|chain| {
+            let base = chain.base.as_ref()?;
+            let stage = stage_of(base.hook);
+            let rank = stages.iter().position(|candidate| *candidate == stage)?;
+            Some((rank, stage, base.priority, chain))
+        })
+        .collect::<Vec<_>>();
+    ordered.sort_by(|left, right| {
+        (left.0, left.2.unwrap_or(i32::MIN), left.3.key()).cmp(&(
+            right.0,
+            right.2.unwrap_or(i32::MIN),
+            right.3.key(),
+        ))
+    });
+    let none = BTreeSet::new();
+    let mut findings = Vec::new();
+    let mut exhausted = false;
+    // A rewrite in any chain widens its field for every chain (an
+    // over-approximation of their order); repeated until it no longer grows.
+    let mut taint = Taint::default();
+    let mut steps = 0;
+    for _ in 0..=(3 * ordered.len() + 1) {
+        let mut round = Vec::new();
+        let mut produced = taint;
+        for &(rank, stage, priority, chain) in &ordered {
+            let mut exec = Exec {
+                ruleset,
+                chains: &chains,
+                allow: &deny,
+                mode: Mode::Main,
+                stage,
+                decision: Stage::Forward,
+                before_managed: true,
+                base: chain,
+                position: Position {
+                    rank,
+                    priority,
+                    base: chain.key(),
+                    step: 0,
+                },
+                steps,
+                exhausted: false,
+                taint,
+                findings: Vec::new(),
+                drops: Vec::new(),
+                rewrites: Vec::new(),
+                relevant: &none,
+                host_sources: None,
+            };
+            let mut class = deny.initial.clone();
+            class.uncertain |= stage == Stage::Unknown;
+            if taint.saddr {
+                class.saddr = vec![any_network(deny.family)];
+                class.uncertain = true;
+            }
+            if taint.daddr {
+                class.daddr = vec![any_network(deny.family)];
+                class.uncertain = true;
+            }
+            if taint.ports {
+                class.ports = vec![(0, u16::MAX)];
+                class.uncertain = true;
+            }
+            exec.run_chain(chain, vec![class], 0);
+            steps = exec.steps;
+            exhausted |= exec.exhausted;
+            produced.saddr |= exec.taint.saddr;
+            produced.daddr |= exec.taint.daddr;
+            produced.ports |= exec.taint.ports;
+            round.extend(exec.findings);
+        }
+        findings = round;
+        let grown = produced.saddr != taint.saddr
+            || produced.daddr != taint.daddr
+            || produced.ports != taint.ports;
+        taint = produced;
+        if !grown || exhausted {
+            break;
+        }
+    }
+    if exhausted {
+        findings.push(ConflictDiagnostic {
+            notes: Vec::new(),
+            code: "foreign_translation_bypass".into(),
+            detail: format!(
+                "deny rule {} may be bypassed: the path analysis exceeded its bound of {MAX_STEPS} evaluations before FORWARD; resolve the foreign rules in their owning tools before applying",
+                deny.rule_id
+            ),
+        });
+    }
+    findings.sort_by(|left, right| left.detail.cmp(&right.detail));
+    findings.dedup();
+    findings
 }
 
 pub(super) fn analyze_allows(

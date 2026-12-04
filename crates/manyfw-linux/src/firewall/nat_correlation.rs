@@ -82,7 +82,26 @@ pub(super) fn nat_section(dump: &str) -> String {
             inside = false;
             continue;
         }
-        section.push_str(super::strip_save_counters(line));
+        // Rule counters lead (`[packets:bytes] -A ...`); a chain's policy
+        // counters trail (`:PREROUTING ACCEPT [packets:bytes]`).
+        let line = super::strip_save_counters(line);
+        let line = match line.strip_prefix(':') {
+            Some(_) => line
+                .rsplit_once(' ')
+                .filter(|(_, counters)| {
+                    counters
+                        .strip_prefix('[')
+                        .and_then(|rest| rest.strip_suffix(']'))
+                        .and_then(|rest| rest.split_once(':'))
+                        .is_some_and(|(packets, bytes)| {
+                            packets.bytes().all(|byte| byte.is_ascii_digit())
+                                && bytes.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                })
+                .map_or(line, |(declaration, _)| declaration),
+            None => line,
+        };
+        section.push_str(line);
         section.push('\n');
     }
     section
@@ -907,7 +926,7 @@ mod tests {
     fn chains_in_one_view_only_do_not_correlate() {
         let (listing, nat) = docker_published();
         // A user chain the listing does not hold.
-        let extra = nat.replace(":DOCKER - [0:0]", ":DOCKER - [0:0]\n:EXTRA - [0:0]");
+        let extra = nat.replace(":DOCKER -\n", ":DOCKER -\n:EXTRA -\n");
         assert!(correlate_nat(&extra, &listing, "ip").is_err());
         // A built-in chain the listing does not hold, with a rule or a drop
         // policy.

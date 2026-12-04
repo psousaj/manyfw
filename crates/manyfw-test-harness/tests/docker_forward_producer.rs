@@ -152,6 +152,7 @@ fn verified_dnat(
         container_port: CONTAINER_PORT,
         source_subnets: vec!["198.18.51.2/32".parse().unwrap()],
         targets: vec![TARGET.parse().unwrap()],
+        own_bridge: None,
     };
     let native = listing["nftables"]
         .as_array()
@@ -609,6 +610,68 @@ fn an_unreadable_rule_keeps_the_gates_for_a_v2_allow_default_drop_plan() {
             "{}: {:?}",
             mode.name,
             v2.applicability
+        );
+    }
+}
+
+/// #65 stage-2 Opus audit, wildcard allows: the captured hosts publish on
+/// every address (`-p 18081:8080`), and Docker's DNAT excludes the target
+/// network's bridge (`! -i docker0`, `iifname != "docker0"`). The v2 allow
+/// excludes the same ingress, so its domain is the DNAT's.
+#[test]
+fn the_v2_allow_excludes_the_ingress_its_dnat_excludes_in_both_modes() {
+    for mode in &MODES {
+        let input = producer_input(mode, |_| {});
+        let plan = Planner::plan(&input);
+        assert_eq!(
+            plan.applicability,
+            PlanApplicability::Applicable,
+            "{}: {:#?}",
+            mode.name,
+            plan.unknowns
+        );
+        let excluded = plan
+            .operations
+            .iter()
+            .filter_map(|operation| match operation {
+                manyfw_core::backend::PlanOperation::EnsureRule {
+                    path: manyfw_core::backend::PacketPath::Forward,
+                    action: manyfw_core::Action::Allow,
+                    excluded_source_interfaces,
+                    ..
+                } => Some(excluded_source_interfaces.as_slice().to_vec()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(excluded, [vec!["docker0".to_owned()]], "{}", mode.name);
+    }
+}
+
+/// An allow whose source interfaces are all excluded by the publication's
+/// DNAT admits nothing: the planner refuses it.
+#[test]
+fn an_allow_from_only_the_excluded_bridge_is_refused() {
+    for mode in &MODES {
+        let mut input = producer_input(mode, |_| {});
+        input.policy.zones.insert(
+            "containers".into(),
+            manyfw_core::Zone {
+                interfaces: vec![manyfw_core::InterfaceSelector::Exact("docker0".into())],
+                subnets: Vec::new(),
+            },
+        );
+        for rule in &mut input.policy.rules {
+            if rule.id == "issue65-published-docker-allow" {
+                rule.source = manyfw_core::Selector::Zone("containers".into());
+            }
+        }
+        let plan = Planner::plan(&input);
+        assert!(
+            format!("{:?}", plan.applicability)
+                .contains("every source interface it names is excluded by the publication's DNAT"),
+            "{}: {:?}",
+            mode.name,
+            plan.applicability
         );
     }
 }

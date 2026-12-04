@@ -536,6 +536,12 @@ pub enum PlanOperation {
         /// matched by output interface. Never set on INPUT.
         #[serde(default, skip_serializing_if = "boxed_vec_is_empty")]
         destination_interfaces: Box<Vec<InterfaceSelector>>,
+        /// Schema v2 FORWARD allow to a published Docker service: the input
+        /// interfaces its verified DNAT excludes (`! -i B`, B the target
+        /// network's bridge), matched `iifname != B`, so the allow's domain
+        /// is the DNAT's. Empty otherwise, and then omitted from JSON.
+        #[serde(default, skip_serializing_if = "boxed_vec_is_empty")]
+        excluded_source_interfaces: Box<Vec<String>>,
     },
     /// Schema v2 connection state for one owned filter chain (ADR-0007 4.5),
     /// in RouterOS order: `ct state established,related accept`, then
@@ -1786,10 +1792,79 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                     backend.capabilities.interface_matching,
                 );
             }
+            // A v2 allow to a published service excludes the input
+            // interfaces its verified DNAT excludes (#65 stage-2 Opus audit).
+            let excluded_source_interfaces = if input.policy.version == 2
+                && rule.action == Action::Allow
+                && path == PacketPath::Forward
+                && publication == Some(docker::PublicationMechanism::Nat)
+            {
+                let planned_targets = targets
+                    .iter()
+                    .map(|target| target.address)
+                    .collect::<BTreeSet<_>>();
+                let planned_address = host_address.filter(|address| !address.is_unspecified());
+                let exclusions = backend
+                    .observation
+                    .ruleset
+                    .iter()
+                    .flat_map(|ruleset| &ruleset.verified_dnat)
+                    .filter(|verified| {
+                        verified.family == family
+                            && verified.protocol == rule.protocol
+                            && Some(verified.host_port) == host_port
+                            && Some(verified.container_port) == container_port
+                            && verified.host_address == planned_address
+                            && !verified.targets.is_empty()
+                            && verified
+                                .targets
+                                .iter()
+                                .all(|target| planned_targets.contains(target))
+                    })
+                    .map(|verified| {
+                        verified
+                            .excluded_ingress
+                            .iter()
+                            .cloned()
+                            .collect::<BTreeSet<_>>()
+                    })
+                    .collect::<BTreeSet<_>>();
+                if exclusions.len() > 1 {
+                    let detail = format!(
+                        "allow rule {} matches a publication whose verified DNAT rules exclude different input interfaces ({exclusions:?}), so no one allow can match exactly what they translate",
+                        rule.id
+                    );
+                    unknowns.push(detail.clone());
+                    reasons.push(BlockReason::Unknown { detail });
+                }
+                exclusions.into_iter().next().unwrap_or_default()
+            } else {
+                BTreeSet::new()
+            };
+            let source_interfaces = rule_source_interfaces(&input.policy, &rule.source);
+            if !excluded_source_interfaces.is_empty()
+                && !source_interfaces.is_empty()
+                && source_interfaces.iter().all(|selector| {
+                    matches!(selector, InterfaceSelector::Exact(name)
+                        if excluded_source_interfaces.contains(name))
+                })
+            {
+                let detail = format!(
+                    "allow rule {}: every source interface it names is excluded by the publication's DNAT (traffic arriving on {} is not translated), so it can admit nothing; remove the rule or name another source",
+                    rule.id,
+                    excluded_source_interfaces
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                unknowns.push(detail.clone());
+                reasons.push(BlockReason::Unknown { detail });
+            }
             operations.push(PlanOperation::EnsureRule {
                 rule_id: rule.id.clone(),
                 source: rule.source.clone(),
-                source_interfaces: rule_source_interfaces(&input.policy, &rule.source),
+                source_interfaces,
                 source_subnets: Box::new(rule_source_subnets(&input.policy, &rule.source, family)),
                 destination: rule.destination.clone(),
                 priority: rule.priority,
@@ -1808,6 +1883,9 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 managed_resource: managed_resource_for_scope(&backend.observation, path, family),
                 destination_subnets: Box::new(destination_subnets),
                 destination_interfaces: Box::new(destination_interfaces),
+                excluded_source_interfaces: Box::new(
+                    excluded_source_interfaces.into_iter().collect(),
+                ),
             });
         }
     }
@@ -2300,6 +2378,9 @@ pub fn analyze_foreign_state(
     };
     let mut analysis = block_rule_notes(operations, foreign_rules);
     analysis.blocking = paths::analyze_allows(operations, ruleset);
+    analysis
+        .blocking
+        .extend(paths::analyze_deny_bypasses(operations, ruleset));
     analysis.blocking.sort_by(|left, right| {
         left.code
             .cmp(&right.code)
@@ -3378,7 +3459,10 @@ fn managed_resource_for_scope(
     (matching.len() == 1).then(|| matching.remove(0))
 }
 
-fn operation_sort_key(operation: &PlanOperation) -> String {
+/// The planner's operation order (and so the order the layout emits rules
+/// in: priority, then rule id, then the rest of the key). Apply refuses a
+/// schema v2 plan whose rule operations are not in this order.
+pub fn operation_sort_key(operation: &PlanOperation) -> String {
     match operation {
         PlanOperation::SetManagedDefault {
             action,

@@ -2,12 +2,15 @@
 //! published-port packet test. This is test tooling, not a production adapter.
 //!
 //! Usage: `docker-forward-bundle SNAPSHOT SERVICE SOURCE MODE EVIDENCE
-//! [v2-allow MANAGEMENT_SOURCE MANAGEMENT_ADDRESS]`. Without the optional
+//! [v2-allow MANAGEMENT_SOURCE MANAGEMENT_ADDRESS [HOST_PORT]]`. Without the optional
 //! arguments the policy is v1's FORWARD drop. With `v2-allow` (#65 stage 2)
 //! it is a schema v2 policy with a deny default: the published service is
 //! allowed for SOURCE (a FORWARD allow under the forward default), and the
 //! harness's management SSH (MANAGEMENT_SOURCE to MANAGEMENT_ADDRESS, TCP
-//! 22) is allowed on INPUT, so the guest stays reachable.
+//! 22) is allowed on INPUT, so the guest stays reachable. HOST_PORT (default
+//! 18080) selects the publication; it may be published on every address
+//! (`-p 18082:8080`, #65 stage-2 Opus audit), whose DNAT is then verified
+//! with the target network's bridge as the ingress Docker excludes.
 
 use manyfw_core::backend::{BackendKind, PlannerInput};
 use manyfw_core::docker::{
@@ -48,6 +51,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
         }
         Some(other) => return Err(format!("unknown policy mode {other:?}").into()),
+    };
+    let host_port: u16 = match args.next() {
+        Some(port) if v2.is_some() => port.parse()?,
+        Some(_) => return Err("a host port is accepted only with v2-allow".into()),
+        None => 18080,
     };
     let family = if source.addr().is_ipv4() {
         IpFamily::Ipv4
@@ -93,15 +101,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .find(|endpoint| {
             endpoint.family == family
                 && endpoint.protocol == TransportProtocol::Tcp
-                && endpoint.host.port == 18080
+                && endpoint.host.port == host_port
                 && endpoint.container_port == 8080
         })
-        .ok_or("published mapping TCP 18080 -> container TCP 8080 was not discovered")?
+        .ok_or(format!(
+            "published mapping TCP {host_port} -> container TCP 8080 was not discovered"
+        ))?
         .clone();
+    // A wildcard publication (every address) only for the v2 allow; v1's
+    // drop keeps requiring a concrete host binding.
     let host_address = endpoint
         .host
         .address
-        .ok_or("published endpoint has no concrete host binding")?;
+        .filter(|address| !address.is_unspecified());
+    if host_address.is_none() && v2.is_none() {
+        return Err("published endpoint has no concrete host binding".into());
+    }
     let targets = endpoint
         .container_addresses
         .iter()
@@ -121,13 +136,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         observation: true,
     })
     .map_err(|error| std::io::Error::other(format!("firewall capture failed: {error:?}")))?;
+    // A v2 allow names its target network's bridge, which Docker's DNAT
+    // excludes as ingress; v1's drop names none.
+    let own_bridge = if v2.is_some() {
+        let networks = docker
+            .networks
+            .as_ref()
+            .ok_or("schema v2 needs Docker's networks in the discovery snapshot")?;
+        let bridges = endpoint
+            .container_addresses
+            .iter()
+            .filter(|target| target.address.is_ipv4() == (family == IpFamily::Ipv4))
+            .map(|target| networks.bridge_of(&target.network))
+            .collect::<Option<std::collections::BTreeSet<_>>>()
+            .ok_or("the published container's network bridge cannot be resolved")?;
+        let [bridge] = bridges
+            .into_iter()
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| "the published container's targets are not on exactly one bridge")?;
+        Some(bridge)
+    } else {
+        None
+    };
     let mapping = manyfw_linux::DockerNatMapping {
-        host_address: Some(host_address),
+        host_address,
         host_port: endpoint.host.port,
         protocol: endpoint.protocol,
         container_port: endpoint.container_port,
         source_subnets: vec![source],
         targets: targets.clone(),
+        own_bridge,
     };
     let verified_rule = verified_dnat_evidence(&mapping, &captured)?;
     // The Engine reports host bindings but cannot identify DNAT vs a proxy.

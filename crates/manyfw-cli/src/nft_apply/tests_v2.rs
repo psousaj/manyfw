@@ -1344,3 +1344,192 @@ fn operation_path(operation: &PlanOperation) -> Option<manyfw_core::backend::Pac
         _ => None,
     }
 }
+
+/// #65 stage-2 Opus audit, N2: a v2 plan whose rule operations are not in
+/// the planner's order (priority, then rule id, then the rest of the key) is
+/// refused, so the emitted first-match order is the one the closure list was
+/// computed for.
+#[test]
+fn v2_rule_operations_out_of_planner_order_are_refused() {
+    let plan = golden_plan(CIDR_GOLDEN);
+    let empty = json!({"nftables":[]});
+    validate_plan_structure_against(&plan, &empty, false).unwrap();
+    let rules = plan
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, operation)| {
+            matches!(
+                operation.planned_operation,
+                Some(PlanOperation::EnsureRule { .. })
+            )
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    assert!(rules.len() >= 2);
+    // The forward r2 (priority 20) before the input r1 (priority 10).
+    let mut swapped = plan.clone();
+    swapped.operations.swap(rules[0], rules[rules.len() - 1]);
+    let error = validate_plan_structure_against(&swapped, &empty, false).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("not in the planner's order"),
+        "{error:?}"
+    );
+    // Equal priority: the rule id decides. r1's IPv6 operation renamed to
+    // sort after r2 but kept before it is out of order too.
+    let mut renamed = plan.clone();
+    if let Some(PlanOperation::EnsureRule { rule_id, .. }) =
+        renamed.operations[rules[0]].planned_operation.as_mut()
+    {
+        *rule_id = "z9".into();
+    }
+    let error = validate_plan_structure_against(&renamed, &empty, false).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("not in the planner's order"),
+        "{error:?}"
+    );
+}
+
+/// The Docker golden with its allows excluding their own bridge, as a plan
+/// over a verified `! -i <bridge>` DNAT carries it.
+fn excluding_plan() -> TransactionPlan {
+    let mut plan = golden_plan(DOCKER_GOLDEN);
+    for operation in &mut plan.operations {
+        if let Some(PlanOperation::EnsureRule {
+            action: Action::Allow,
+            destination_interfaces,
+            excluded_source_interfaces,
+            ..
+        }) = operation.planned_operation.as_mut()
+        {
+            let [manyfw_core::InterfaceSelector::Exact(bridge)] = destination_interfaces.as_slice()
+            else {
+                panic!("the golden allow names one bridge");
+            };
+            **excluded_source_interfaces = vec![bridge.clone()];
+        }
+    }
+    plan
+}
+
+/// #65 stage-2 Opus audit, wildcard allows: the emitted v2 allow excludes
+/// its DNAT's ingress bridge (`meta iifname != B`), the listing and
+/// checkpoint grammar accept exactly that, and only on a FORWARD accept.
+#[test]
+fn v2_allow_excluding_its_bridge_is_emitted_and_restorable() {
+    let plan = excluding_plan();
+    let empty = json!({"nftables":[]});
+    validate_plan_structure_against(&plan, &empty, false).unwrap();
+    let document = document(&plan);
+    let emitted = serde_json::to_string(&document).unwrap();
+    assert!(
+        emitted.contains(
+            r#"{"match":{"left":{"meta":{"key":"iifname"}},"op":"!=","right":"docker0"}}"#
+        ) || emitted.contains(
+            r#"{"match":{"op":"!=","left":{"meta":{"key":"iifname"}},"right":"docker0"}}"#
+        ),
+        "{emitted}"
+    );
+    let listing = listed(&plan);
+    validate_reboot_checkpoint_json(&listing.to_string()).unwrap();
+    ensure_restorable_owned_table(Some(&listing.to_string())).unwrap();
+    // The negated input interface on an INPUT rule is not a layout any
+    // plan emits (the `cidr:` golden's input rule here).
+    let negated = json!({"match":{"op":"!=","left":{"meta":{"key":"iifname"}},"right":"docker0"}});
+    let mut changed = listed(&golden_plan(CIDR_GOLDEN));
+    validate_reboot_checkpoint_json(&changed.to_string()).unwrap();
+    let rule = changed["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|object| {
+            object["rule"]["chain"] == "input"
+                && object["rule"]["comment"]
+                    .as_str()
+                    .is_some_and(|comment| comment.starts_with("manyfw-rule-v1-"))
+        })
+        .unwrap();
+    rule["rule"]["expr"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, negated);
+    assert_eq!(
+        validate_reboot_checkpoint_json(&changed.to_string()),
+        Err(TransactionError::CorruptCheckpoint)
+    );
+    // An exclusion other than the allow's own bridge, or two of them, is
+    // not emitted.
+    for excluded in [
+        vec!["br-other".to_owned()],
+        vec!["docker0".into(), "br-other".into()],
+    ] {
+        let mut other = plan.clone();
+        for operation in &mut other.operations {
+            if let Some(PlanOperation::EnsureRule {
+                action: Action::Allow,
+                excluded_source_interfaces,
+                ..
+            }) = operation.planned_operation.as_mut()
+            {
+                **excluded_source_interfaces = excluded.clone();
+            }
+        }
+        assert!(build_apply_document(&other, None).is_err(), "{excluded:?}");
+    }
+}
+
+/// Apply and forward-check: the live DNAT must exclude exactly the ingress
+/// the reviewed allow excludes.
+#[test]
+fn a_live_dnat_excluding_other_ingress_than_the_allow_is_drift() {
+    use manyfw_core::docker::CollectionOutcome;
+    let docker = |plan: &TransactionPlan| {
+        let mut docker = docker_with_networks(&["docker0"], CollectionOutcome::Complete);
+        docker.networks.as_mut().unwrap().networks[0].name = "bridge".into();
+        docker.containers = vec![published_containers(plan, &|_| "bridge".to_owned())];
+        docker
+    };
+    let identity = |excluded: &[&str]| manyfw_core::backend::VerifiedDnat {
+        table_family: "ip".into(),
+        table: "nat".into(),
+        chain: "DOCKER".into(),
+        handle: 9,
+        base_chain: "PREROUTING".into(),
+        priority: -100,
+        family: AddressFamily::Ipv4,
+        protocol: Protocol::Tcp,
+        host_address: None,
+        host_port: 8080,
+        targets: Vec::new(),
+        container_port: 80,
+        local_only: true,
+        excluded_ingress: excluded.iter().map(|name| (*name).to_owned()).collect(),
+    };
+    let check = |plan: &TransactionPlan, excluded: &[&str]| {
+        check_forward_docker_targets_with(
+            plan,
+            &docker(plan),
+            |_| {
+                let mut nat = NatCheck::verified(true);
+                nat.identities = vec![identity(excluded)];
+                Ok(nat)
+            },
+            ForwardDrift::Targets,
+        )
+        .unwrap()
+    };
+    let plan = excluding_plan();
+    assert_eq!(check(&plan, &["docker0"]), None);
+    for live in [&[][..], &["eth0"][..], &["docker0", "eth0"][..]] {
+        let detail = check(&plan, live);
+        assert!(
+            detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("excludes the input interfaces")),
+            "{live:?}: {detail:?}"
+        );
+    }
+    // A plan from before the exclusion over a DNAT that has one.
+    let detail = check(&golden_plan(DOCKER_GOLDEN), &["docker0"]);
+    assert!(detail.is_some(), "{detail:?}");
+}

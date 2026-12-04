@@ -91,5 +91,48 @@ class HookTraceTests(unittest.TestCase):
         self.assertEqual(len(check([])), 3)
 
 
+
+DOCKER0_PEER = '172.17.0.3'
+
+
+def wildcard_published(trace_id='w1', comment='manyfw-rule-v1-r1-forward'):
+    return trace(trace_id, 'mfw-host', PLANNED, '198.18.51.1', 18082, '172.17.0.2', 8080,
+                 comment)
+
+
+def excluded_peer(trace_id='x1', comment=None, verdict='accept'):
+    # The peer on docker0 to a host address: not translated (Docker
+    # excludes docker0), so not forwarded; or forwarded and accepted by
+    # whatever rule `comment` names.
+    return trace(trace_id, 'docker0', DOCKER0_PEER, '172.17.0.1', 18082, comment=comment,
+                 verdict=verdict)
+
+
+def check_wildcard(lines):
+    return hook_trace.check_wildcard(lines, PLANNED, DOCKER0_PEER, 18082)
+
+
+class WildcardTraceTests(unittest.TestCase):
+    def test_published_allowed_and_excluded_peer_not_counted_passes(self):
+        self.assertEqual(check_wildcard(wildcard_published() + excluded_peer()), [])
+        # The peer's packet decided by another rule (the exemption) is fine.
+        self.assertEqual(check_wildcard(
+            wildcard_published() + excluded_peer(comment='manyfw-exemption-v2-ipv4')), [])
+
+    def test_a_peer_packet_accepted_by_the_allow_fails(self):
+        failures = check_wildcard(wildcard_published() + excluded_peer(
+            comment='manyfw-rule-v1-r1-forward'))
+        self.assertTrue(any(failure.startswith('excluded:') for failure in failures), failures)
+
+    def test_an_untraced_peer_or_published_probe_fails(self):
+        self.assertTrue(any(f.startswith('excluded:') for f in check_wildcard(wildcard_published())))
+        self.assertTrue(any(f.startswith('published:') for f in check_wildcard(excluded_peer())))
+
+    def test_a_published_probe_not_accepted_by_the_allow_fails(self):
+        failures = check_wildcard(wildcard_published(comment='manyfw-exemption-v2-ipv4')
+                                  + excluded_peer())
+        self.assertTrue(any(failure.startswith('published:') for failure in failures), failures)
+
+
 if __name__ == '__main__':
     unittest.main()

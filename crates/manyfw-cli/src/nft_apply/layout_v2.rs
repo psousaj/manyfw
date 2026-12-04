@@ -584,6 +584,18 @@ pub(super) fn validate_structure(
     if input_defaults.is_empty() {
         return Err(backend_error("plan must define an explicit input default"));
     }
+    // The layout emits rules in plan order, and the reviewed closure list
+    // assumes the planner's order: rule operations out of it are refused
+    // (#65 stage-2 Opus audit, N2).
+    let rule_keys = typed(plan)
+        .filter(|operation| matches!(operation, PlanOperation::EnsureRule { .. }))
+        .map(manyfw_core::backend::operation_sort_key)
+        .collect::<Vec<_>>();
+    if rule_keys.windows(2).any(|pair| pair[0] > pair[1]) {
+        return Err(backend_error(
+            "the schema v2 plan's rule operations are not in the planner's order (priority, then rule id); re-plan instead of editing the plan",
+        ));
+    }
     // A v2 deny default closes INPUT and FORWARD together: with any input
     // deny default, both families' FORWARD exemption and default; with an
     // allow default, neither.

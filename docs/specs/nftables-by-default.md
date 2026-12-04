@@ -427,6 +427,8 @@ allows, and therefore every v1 plan, are analysed exactly as before.
 | 10 | Output interface | Modelled on FORWARD and POSTROUTING for FORWARD allows; opaque elsewhere, as before |
 | 11 | A publication that names no host address | Its original destination is this host's local addresses when they are known |
 | 12 | Forwarded destination type | Never local (that traffic takes INPUT, planned separately) |
+| 13 | A local translation before a v2 `cidr:`/`zone:` FORWARD deny | Fail closed: refused unless provably disjoint from the denied traffic |
+| 14 | Docker's DNAT excluding the target's bridge as ingress | Modelled: the v2 allow excludes the same interface |
 
 **9. The verified Docker DNAT (modelled, by identity).** A v2 allow to a
 published Docker service matches the conntrack original of a translated
@@ -501,6 +503,54 @@ disjoint from it. Unknown local addresses keep every address (fail closed).
 so its destination type is never local; a v2 destination that may hold one
 of this host's local sources is also planned on INPUT, where decisions 1-8
 analyse it as any INPUT allow.
+
+**13. Local translation past a FORWARD deny (fail closed; #65 stage-2 Opus
+audit, H1).** A v2 FORWARD deny (or reject) to a `cidr:`/`zone:`
+destination is decided on FORWARD; a foreign destination translation before
+it whose result is local delivers the denied traffic to a local socket
+instead (a transparent proxy: `iptables -t nat -A PREROUTING -i lan0 -p tcp
+--dport 80 -j REDIRECT --to-ports 3128`). The deny's traffic (its sources,
+input interfaces, destination networks, ports, a non-local destination type)
+is walked through PREROUTING (and chains on hooks the model does not place)
+by the same path model as an allow's, main pass only, every allow finding
+suppressed; a rewrite in any chain widens its field for every chain. Each
+statement that traffic may reach is refused when its result may be local: a
+`redirect` (native, xtables, legacy), a `dnat` to one of this host's
+addresses or local (AnyIP) routes, to loopback, or to an unobserved target,
+a destination-address rewrite that may be local, and every unknown
+statement or unresolvable transfer (NETMAP, an uncorrelated xtables target:
+its target is unknown, so it counts as local). A `dnat` to another host
+forwards the traffic and is not this finding. Unknown local addresses make
+every `dnat` count as local. Provably disjoint translations (another port or
+protocol, another destination network, a local destination type, as
+Docker's own DNAT is) are admitted; an input interface is not disjoint
+before routing (a VRF can change it, decision 1's rule for allows), so a
+redirect on another interface is still refused. OUTPUT carries locally
+generated traffic, which never reaches FORWARD. A FORWARD deny *default*
+leaves redirected traffic to the INPUT deny default of the same layout.
+
+**14. The DNAT's excluded ingress (modelled; #65 stage-2 Opus audit).**
+Docker's DNAT excludes the target network's own bridge as ingress (`! -i
+docker0`, `iifname != "docker0"`): a container on it reaching the published
+port is not translated. That bridge holds an address of the family, so for a
+publication on every address (`docker run -p 8080:80`) the exclusion used to
+leave the mapping unverified. The verifier now admits an exact excluded name
+when it is not an interface the publication is reachable on (as before), or
+when it is the target network's own bridge passed by a v2 allow (its bridge,
+verified by name and ifindex) and some other interface still reaches the
+publication; patterns never. Drops pass no bridge, so v1 and drops are
+unchanged. The located DNAT records what it excludes (`VerifiedDnat.
+excluded_ingress`); the planner copies it into the allow
+(`excluded_source_interfaces`), which the layout emits as `meta iifname !=
+B` (only on a v2 FORWARD allow to a published service, only its own bridge),
+so the allow's domain is the DNAT's; the analysis gives the allow's traffic
+every input interface but B. Apply and `forward-check` refuse (drift) a live
+DNAT excluding other interfaces than the reviewed allow, and the planner
+refuses an allow whose source interfaces are all excluded (it admits
+nothing). A wildcard publication still needs its local-destination proof,
+and a drop matching only a literal destination this host does not deliver
+locally (Docker's direct-routing drop of the container address) is disjoint
+from its traffic only when this host's addresses and local routes are known.
 
 Negative tests (`crates/manyfw-cli/src/nft_apply/conflict_fixtures.rs`,
 `v2_*`): a FORWARD drop of the translated traffic, a raw drop of the

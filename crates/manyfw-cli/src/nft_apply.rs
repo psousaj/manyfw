@@ -186,7 +186,13 @@ fn rollback_document(
 /// enforces the emitted order whole. A `chains-v2` record (build cd30296)
 /// describes a table this build would verify and restore differently, so it
 /// is not this build's to recover automatically.
-pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v3";
+///
+/// `chains-v4` (#65 stage-2 Opus audit): a schema v2 allow to a published
+/// service may also exclude the input interface its verified DNAT excludes
+/// (`meta iifname != B`, B the target network's bridge), a match `chains-v3`
+/// builds neither emit nor accept in a checkpoint. A `chains-v3` record
+/// (build 53200fe) is not this build's to recover automatically.
+pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v4";
 /// Transaction-plan precondition binding the reviewed list of publications
 /// a schema v2 FORWARD deny default closes (canonical JSON of
 /// `forward_default_closures`), which the backend compares with its own
@@ -697,14 +703,9 @@ impl NftBackend {
         }
         // The DNAT rules the verifier proves in this same listing are the
         // only expected rewrites of the v2 allows to published services.
-        let mut verified_dnat = Vec::new();
-        for mapping in allow_mappings {
-            if let Ok(Some(identities)) =
-                manyfw_linux::verify_docker_nat_captured(&mapping, &captured)
-            {
-                verified_dnat.extend(identities);
-            }
-        }
+        let (verified_dnat, unverified) = verified_allow_dnat(&allow_mappings, |mapping| {
+            manyfw_linux::verify_docker_nat_captured(mapping, &captured)
+        })?;
         validate_foreign_rules_with(
             &ruleset,
             &planned_operations,
@@ -713,6 +714,7 @@ impl NftBackend {
             Some(manyfw_linux::local_addresses()),
             &verified_dnat,
         )
+        .map_err(|error| with_unverified_reasons(error, &unverified))
     }
 
     /// Structural and ownership checks only. Recovery paths use this: a
@@ -1040,6 +1042,7 @@ fn allow_nat_mappings(operations: &[PlanOperation]) -> Vec<manyfw_linux::DockerN
                 host_address,
                 source_subnets,
                 container_targets,
+                destination_interfaces,
                 ..
             } => Some(manyfw_linux::DockerNatMapping {
                 host_address: (**host_address).filter(|address| !address.is_unspecified()),
@@ -1056,6 +1059,11 @@ fn allow_nat_mappings(operations: &[PlanOperation]) -> Vec<manyfw_linux::DockerN
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect(),
+                // The allow's bridge, which Docker's DNAT may exclude.
+                own_bridge: match destination_interfaces.as_slice() {
+                    [manyfw_core::InterfaceSelector::Exact(bridge)] => Some(bridge.clone()),
+                    _ => None,
+                },
             }),
             _ => None,
         })
@@ -1945,6 +1953,65 @@ impl NatCheck {
     }
 }
 
+/// The DNAT occurrences the verifier proves for the v2 allows' publications,
+/// and why each mapping it does not verify is unverified (#65 stage-2 Opus
+/// audit, N3: the reason is carried into the refusal, never dropped). A
+/// verifier that cannot read its evidence refuses with its error.
+fn verified_allow_dnat(
+    mappings: &[manyfw_linux::DockerNatMapping],
+    verify: impl Fn(
+        &manyfw_linux::DockerNatMapping,
+    ) -> Result<
+        Option<Vec<manyfw_core::backend::VerifiedDnat>>,
+        manyfw_linux::FirewallObservationError,
+    >,
+) -> TxResult<(Vec<manyfw_core::backend::VerifiedDnat>, Vec<String>)> {
+    let mut verified = Vec::new();
+    let mut unverified = Vec::new();
+    for mapping in mappings {
+        let publication = format!(
+            "the DNAT of {} port {}{} to {} port {}",
+            match mapping.protocol {
+                manyfw_core::docker::TransportProtocol::Tcp => "tcp",
+                manyfw_core::docker::TransportProtocol::Udp => "udp",
+            },
+            mapping.host_port,
+            mapping
+                .host_address
+                .map_or_else(String::new, |address| format!(" on {address}")),
+            mapping
+                .targets
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            mapping.container_port
+        );
+        match verify(mapping) {
+            Ok(Some(identities)) => verified.extend(identities),
+            Ok(None) => unverified.push(format!(
+                "{publication} is not verified in the live listing (no rule of Docker's shape, with its ingress and local-destination proofs, was found for it)"
+            )),
+            Err(error) => {
+                return Err(backend_error(&format!(
+                    "live Docker DNAT verification of {publication} failed: {error:?}"
+                )));
+            }
+        }
+    }
+    Ok((verified, unverified))
+}
+
+/// A refusal extended with why the allows' DNAT mappings are unverified.
+fn with_unverified_reasons(error: TransactionError, unverified: &[String]) -> TransactionError {
+    match error {
+        TransactionError::Backend(message) if !unverified.is_empty() => {
+            backend_error(&format!("{message} ({})", unverified.join("; ")))
+        }
+        other => other,
+    }
+}
+
 /// The publication's DNAT verified, and the other translations of its port
 /// searched, in the one capture `captured`: its nftables listing and the
 /// frontend dump that correlates with it, never two separate reads.
@@ -2113,12 +2180,22 @@ fn check_forward_docker_targets_with(
             container_targets,
             host_address,
             source_subnets,
+            destination_interfaces,
+            excluded_source_interfaces,
             ..
         } = operation
         else {
             return Err(backend_error(
                 "FORWARD operation is not bound to a supported published Docker mapping",
             ));
+        };
+        // An allow's bridge (verified by name and ifindex before this
+        // check): Docker's DNAT may exclude it as ingress. A drop names none.
+        let own_bridge = match (action, destination_interfaces.as_slice()) {
+            (Action::Allow, [manyfw_core::InterfaceSelector::Exact(bridge)]) => {
+                Some(bridge.clone())
+            }
+            _ => None,
         };
         let expected_protocol = match protocol {
             Protocol::Tcp => TransportProtocol::Tcp,
@@ -2194,6 +2271,7 @@ fn check_forward_docker_targets_with(
                 container_port,
                 source_subnets: (**source_subnets).clone(),
                 targets: targets.into_iter().collect(),
+                own_bridge: own_bridge.clone(),
             }
         };
         // An allow matches the translated container address and port:
@@ -2357,6 +2435,28 @@ fn check_forward_docker_targets_with(
                 return Err(backend_error(
                     "live firewall state does not verify the planned Docker DNAT mapping",
                 ));
+            }
+            // An allow excludes exactly the ingress its DNAT excludes: a
+            // live DNAT excluding other interfaces translates other traffic
+            // than the reviewed allow admits.
+            if *action == Action::Allow {
+                let planned = excluded_source_interfaces
+                    .iter()
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
+                if let Some(identity) = nat.identities.iter().find(|identity| {
+                    identity
+                        .excluded_ingress
+                        .iter()
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                        != planned
+                }) {
+                    return Ok(Some(format!(
+                        "the live DNAT of {selector} on host port {host_port} excludes the input interfaces {:?}, where the reviewed allow excludes {planned:?}; rediscover, re-plan, bind, and Apply",
+                        identity.excluded_ingress
+                    )));
+                }
             }
         }
     }
@@ -2995,6 +3095,7 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
     let PlanOperation::EnsureRule {
         source_subnets,
         source_interfaces,
+        excluded_source_interfaces,
         family,
         path,
         host_address,
@@ -3104,6 +3205,28 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
             json!({"meta":{"key":"iifname"}}),
             collection(names),
         ));
+    }
+    // A v2 allow to a published service excludes the one input interface
+    // its verified DNAT excludes (the target network's bridge, which is the
+    // allow's own output bridge), so it matches exactly the traffic the DNAT
+    // translates (#65 stage-2 Opus audit).
+    match excluded_source_interfaces.as_slice() {
+        [] => {}
+        [bridge]
+            if *path == manyfw_core::backend::PacketPath::Forward
+                && *action == Action::Allow
+                && publication.is_some()
+                && valid_interface_name(bridge)
+                && destination_interfaces.as_slice()
+                    == [manyfw_core::InterfaceSelector::Exact(bridge.clone())] =>
+        {
+            expressions.push(json!({"match":{
+                "op":"!=",
+                "left":{"meta":{"key":"iifname"}},
+                "right":bridge
+            }}));
+        }
+        _ => return Err(TransactionError::PostApplyFingerprintUnavailable),
     }
     let network_destination = !destination_subnets.is_empty();
     if *path == manyfw_core::backend::PacketPath::Forward && network_destination {
@@ -3952,6 +4075,13 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
             let mut has_transport = false;
             for expression in &expressions[..expressions.len() - 1] {
                 let matched = validate_checkpoint_match(expression)?;
+                // Only a v2 FORWARD accept (an allow to a published service)
+                // excludes an input interface.
+                if matched == CheckpointMatch::ExcludedInterface
+                    && !(in_forward_chain && action == CheckpointAction::Accept)
+                {
+                    return Err(invalid());
+                }
                 let (rank, observed_family, transport) = matched.details();
                 if ranks.last().is_some_and(|last| *last >= rank)
                     || observed_family.is_some_and(|value| family.is_some_and(|old| old != value))
@@ -4199,6 +4329,9 @@ enum CheckpointMatch {
     Source4,
     Source6,
     Interface,
+    /// `meta iifname != B`: a schema v2 allow's exclusion of the input
+    /// interface its publication's DNAT excludes (one exact name).
+    ExcludedInterface,
     OriginalDestination4,
     OriginalDestination6,
     Destination4,
@@ -4219,16 +4352,17 @@ impl CheckpointMatch {
             Self::Source4 => (1, Some(4), false),
             Self::Source6 => (1, Some(6), false),
             Self::Interface => (2, None, false),
-            Self::OriginalDestination4 => (3, Some(4), false),
-            Self::OriginalDestination6 => (3, Some(6), false),
-            Self::Destination4 => (4, Some(4), false),
-            Self::Destination6 => (4, Some(6), false),
-            Self::OutputInterface => (5, None, false),
-            Self::DnatStatus => (6, None, false),
-            Self::OriginalPort => (7, None, true),
-            Self::Transport4 => (8, Some(4), true),
-            Self::Transport6 => (8, Some(6), true),
-            Self::TransportEither => (8, None, true),
+            Self::ExcludedInterface => (3, None, false),
+            Self::OriginalDestination4 => (4, Some(4), false),
+            Self::OriginalDestination6 => (4, Some(6), false),
+            Self::Destination4 => (5, Some(4), false),
+            Self::Destination6 => (5, Some(6), false),
+            Self::OutputInterface => (6, None, false),
+            Self::DnatStatus => (7, None, false),
+            Self::OriginalPort => (8, None, true),
+            Self::Transport4 => (9, Some(4), true),
+            Self::Transport6 => (9, Some(6), true),
+            Self::TransportEither => (9, None, true),
         }
     }
 }
@@ -4300,6 +4434,12 @@ fn validate_checkpoint_match(expression: &serde_json::Value) -> TxResult<Checkpo
         && right == "dnat"
     {
         return Ok(CheckpointMatch::DnatStatus);
+    }
+    if matcher.get("op").and_then(serde_json::Value::as_str) == Some("!=")
+        && left.get("meta") == Some(&serde_json::json!({"key":"iifname"}))
+        && right.as_str().is_some_and(valid_interface_name)
+    {
+        return Ok(CheckpointMatch::ExcludedInterface);
     }
     if matcher.get("op").and_then(serde_json::Value::as_str) != Some("==") {
         return Err(invalid());

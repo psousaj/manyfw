@@ -252,6 +252,7 @@ impl Allow {
             }),
             destination_subnets: Box::default(),
             destination_interfaces: Box::default(),
+            excluded_source_interfaces: Box::default(),
         }]
     }
 
@@ -1537,6 +1538,7 @@ fn publication_allow(
                 .map(|bridge| vec![manyfw_core::InterfaceSelector::Exact(bridge.into())])
                 .unwrap_or_default(),
         ),
+        excluded_source_interfaces: Box::default(),
     }
 }
 
@@ -1569,6 +1571,7 @@ fn routed_allow(source: &str, destination: &str, port: u16) -> PlanOperation {
         managed_resource: Some("manyfw-forward-v4".into()),
         destination_subnets: Box::new(vec![destination]),
         destination_interfaces: Box::default(),
+        excluded_source_interfaces: Box::default(),
     }
 }
 
@@ -1589,6 +1592,7 @@ fn docker_dnat(
         container_port,
         source_subnets: Vec::new(),
         targets: vec![target.parse().unwrap()],
+        own_bridge: None,
     };
     let native = document["nftables"]
         .as_array()
@@ -2080,6 +2084,7 @@ fn v2_an_unaccounted_transfer_to_the_wildcard_dnat_chain_is_not_verified() {
         container_port: 80,
         source_subnets: vec!["198.51.100.7/32".parse().unwrap()],
         targets: vec!["172.17.0.2".parse().unwrap()],
+        own_bridge: None,
     };
     let verified = |document: &serde_json::Value| {
         let captured = manyfw_linux::CapturedFirewall {
@@ -2177,4 +2182,104 @@ fn v2_an_unaccounted_transfer_to_the_wildcard_dnat_chain_is_not_verified() {
         let document = with(extra.clone());
         assert!(!verified(&document), "{extra:?}");
     }
+}
+
+/// #65 stage-2 Opus audit, H1, at Apply: the transparent proxy written by
+/// iptables-nft (`iptables -t nat -A PREROUTING -i lan0 -p tcp --dport 80 -j
+/// REDIRECT --to-ports 3128`, an xtables target in the listing correlated
+/// with the dump) refuses a schema v2 FORWARD deny to a `cidr:` destination;
+/// the same redirect on another port does not.
+#[test]
+fn v2_a_transparent_proxy_before_forward_refuses_a_cidr_deny() {
+    let destination: ipnet::IpNet = "203.0.113.0/24".parse().unwrap();
+    let deny = PlanOperation::EnsureRule {
+        rule_id: "lan-web-deny".into(),
+        source: Selector::Zone("lan".into()),
+        source_interfaces: vec![manyfw_core::InterfaceSelector::Exact("lan0".into())],
+        source_subnets: Box::default(),
+        destination: Selector::Cidr(destination),
+        priority: 10,
+        requires_dnat_original_destination: false,
+        requires_conntrack: true,
+        path: PacketPath::Forward,
+        family: AddressFamily::Ipv4,
+        action: Action::Deny,
+        protocol: Protocol::Tcp,
+        ports: PortScope::Specific(vec![PortRange { start: 80, end: 80 }]),
+        host_port: None,
+        container_port: None,
+        publication: None,
+        container_targets: Box::default(),
+        host_address: Box::new(None),
+        managed_resource: Some("manyfw-forward-ipv4".into()),
+        destination_subnets: Box::new(vec![destination]),
+        destination_interfaces: Box::default(),
+        excluded_source_interfaces: Box::default(),
+    };
+    let proxy = |port: u16| {
+        let listing = serde_json::json!({"nftables":[
+            {"table":{"family":"ip","name":"nat","handle":1}},
+            {"chain":{"family":"ip","table":"nat","name":"PREROUTING","handle":1,"type":"nat","hook":"prerouting","prio":-100,"policy":"accept"}},
+            {"rule":{"family":"ip","table":"nat","chain":"PREROUTING","handle":2,"expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"lan0"}},
+                {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":port}},
+                {"counter":{"packets":0,"bytes":0}},
+                {"xt":{"type":"target","name":"REDIRECT"}}]}}
+        ]});
+        let dumps = manyfw_linux::IptablesNftDumps {
+            ipv4: Some(format!(
+                "*nat\n:PREROUTING ACCEPT [0:0]\n[0:0] -A PREROUTING -i lan0 -p tcp -m tcp --dport {port} -j REDIRECT --to-ports 3128\nCOMMIT\n"
+            )),
+            ipv6: None,
+        };
+        validate_foreign_rules_with(
+            &listing,
+            std::slice::from_ref(&deny),
+            &manyfw_linux::LegacyFirewallObservation::default(),
+            &dumps,
+            Some(
+                ["192.0.2.10/32".parse::<ipnet::IpNet>().unwrap()]
+                    .into_iter()
+                    .collect(),
+            ),
+            &[],
+        )
+    };
+    let error = proxy(80).unwrap_err();
+    assert!(
+        backend_message(&error).contains("deny rule lan-web-deny may be bypassed")
+            && backend_message(&error).contains("redirect"),
+        "{error:?}"
+    );
+    proxy(8080).unwrap();
+}
+
+/// #65 stage-2 Opus audit, wildcard allows: the v2 allow excluding its
+/// DNAT's ingress bridge (`iifname != docker0`) passes the analysis over the
+/// real Docker iptables host, whose located DNAT carries that exclusion.
+#[test]
+fn v2_wildcard_allow_excluding_its_bridge_passes_the_real_iptables_host() {
+    let fixture = &DOCKER_IPTABLES;
+    let document = fixture.document();
+    let verified = docker_dnat(fixture, &document, 18081, "172.17.0.2", 8080);
+    assert!(
+        verified
+            .iter()
+            .all(|identity| identity.excluded_ingress == ["docker0"])
+    );
+    let mut allow = publication_allow(
+        "198.51.100.0/24",
+        18081,
+        "172.17.0.2",
+        8080,
+        Some("docker0"),
+    );
+    if let PlanOperation::EnsureRule {
+        excluded_source_interfaces,
+        ..
+    } = &mut allow
+    {
+        **excluded_source_interfaces = vec!["docker0".into()];
+    }
+    validate_forward_verified(fixture, &document, allow, &fixture.dumps(), &verified).unwrap();
 }

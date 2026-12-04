@@ -1045,6 +1045,7 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         managed_resource: Some("manyfw-input-v4".into()),
         destination_subnets: Box::default(),
         destination_interfaces: Box::default(),
+        excluded_source_interfaces: Box::default(),
     };
     let applicable = DiagnosticPlan {
         applicability: PlanApplicability::Applicable,
@@ -1235,6 +1236,7 @@ fn forward_drop_plan(action: crate::Action) -> DiagnosticPlan {
                 managed_resource: Some("manyfw-forward-v4".into()),
                 destination_subnets: Box::default(),
                 destination_interfaces: Box::default(),
+                excluded_source_interfaces: Box::default(),
             },
             PlanOperation::SetManagedDefault {
                 action: crate::Action::Allow,
