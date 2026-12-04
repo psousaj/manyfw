@@ -6,6 +6,18 @@ ManyFW gives you one declarative policy, tells you what your host actually
 exposes and why (`audit`, `explain`), and is designed to coexist with Docker,
 UFW and firewalld instead of overwriting their rules.
 
+**Why it exists.** On a Docker host, `ufw deny 5432` does not close a published
+port. Docker publishes through DNAT in the `nat` table and the packet is then
+*forwarded* to the container, so it never crosses the INPUT chain that UFW
+filters. Every tool owns its own tables and none of them sees the whole path.
+
+ManyFW is inspired by the MikroTik RouterOS firewall, where one ordered rule
+list covers the whole packet flow (input, forward and NAT) using connection
+state, interface lists and address lists. It brings that way of thinking to a
+Linux host as a declarative policy: you name where traffic comes from and
+which service it reaches, and ManyFW works out which chains that traffic
+crosses, including Docker's.
+
 > **Status.** The latest release,
 > [v0.4.0](https://github.com/psousaj/manyfw/releases/tag/v0.4.0), adds an
 > opt-in **experimental** Apply that only runs inside marked disposable
