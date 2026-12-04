@@ -48,8 +48,10 @@ The policy schema is TOML `version = 1` or `version = 2`. Both versions are
 experimental and may receive breaking validation changes before a public
 stable contract exists. Version 1 keeps its exact semantics, refusals and
 output; version 2 is defined by [ADR-0007](adr/0007-host-enforcement.md#4-policy-model-schema-version-2)
-and specified [below](#schema-version-2). Any other version is an
-`UnsupportedSchema` error. The Rust TOML parser follows the current TOML
+and specified [below](#schema-version-2). Any other integer version is an
+`UnsupportedSchema` error, decided from the top-level `version` before any
+other field is decoded (so `version = 3` with `[[nat]]` is unsupported, not
+an unknown field). The Rust TOML parser follows the current TOML
 specification, but the parser version does not change the ManyFW policy
 schema version.
 
@@ -161,6 +163,14 @@ In schema v1 `interfaces` is required and non-empty. In schema v2 both
 `interfaces` and `subnets` are optional, but a zone must list at least one
 interface or subnet (an empty list counts as absent); when it lists both, a
 packet must match both.
+
+A zone without interfaces matches by subnet only. That is not new with v2:
+a planner input (JSON) has always been able to carry such a zone, and
+hand-built planner inputs and the KVM harness bundles use one, although v1
+TOML cannot express it. The planner and Apply keep planning and applying it
+for both versions; a compatibility test converts bundles the pre-v2 build
+generated with one (`base_generated_v1_subnet_only_zone_bundles_still_convert`
+in `crates/manyfw-test-harness/tests/bundles.rs`).
 
 The domain supports `*` (zero or more characters) and `?` (one character), but
 not regular expressions, character classes, shell expansion, or brace syntax.
@@ -318,7 +328,8 @@ construct. Differences from v1:
   bare word other than `any` is `InvalidSelector`.
 - **Host ids.** `host:self` (any address of this host) and
   `host:local-address:<ip>` (one observed local address) are the only host ids
-  v2 resolves. A `local-address` must be a unicast IPv4 or IPv6 address and is
+  v2 resolves. A `local-address` must be a unicast IPv4 or IPv6 address (not
+unspecified, multicast, or the limited broadcast `255.255.255.255`) and is
   stored in canonical form (`2001:DB8::1` becomes `2001:db8::1`); anything
   else is `InvalidSelector`. Other host ids are structurally valid, but the
   planner blocks them as unresolved. v1 keeps its behaviour: any host id is
@@ -360,8 +371,12 @@ NAT errors are `InvalidNat`, `MissingField`, `InvalidSelectorPosition`, and
 the shared port, protocol and id codes.
 
 Within one chain, two entries with the same match, priority and translation
-are `DuplicateRule`; a proven same-priority overlap with different
-translations is `Conflict`; an overlap that depends on symbolic selectors is
+are `DuplicateRule`; a proven same-priority overlap whose translations differ
+on some port both entries match is `Conflict`. Translations are compared as
+the effective mapping of each port of the overlap, not as written: `8000-8010`
+to `to_port = "9000-9010"` and `8005-8015` to the same `to_port` conflict
+(8005 becomes 9005 in one and 9000 in the other), while `8005-8015` to
+`"9005-9015"` agrees with the first on its whole overlap; an overlap that depends on symbolic selectors is
 an `UnknownOverlap` warning. Normalized NAT entries sort by chain (`dstnat`
 first), priority, source, destination, protocol, ports, action, translation,
 and id. Whether a target is a Docker container address, collisions with
@@ -374,7 +389,11 @@ The planner receives the normalized policy as JSON, so it judges the shapes
 themselves whatever version the input declares. Until the #65 stage that
 implements a shape, the plan is blocked with a typed
 `BlockReason::NotYetSupported { stage, detail }` whose detail says
-"not yet supported (#65 stage N)", and the rule is not planned:
+"not yet supported (#65 stage N)", and the rule is not planned. The same
+shape guard runs when a transaction is built, whether from the planner or
+from a plan taken as given, and when a transaction plan is validated for
+execution: an operation with one of these selector shapes never becomes a
+transaction, whatever its plan claims.
 
 | Shape | Stage |
 | --- | --- |
@@ -385,9 +404,12 @@ implements a shape, the plan is blocked with a typed
 | any `[[nat]]` entry | 4 |
 | `docker:` source | 5 |
 
-A v2 host id other than `host:self` or `host:local-address:<ip>` is blocked as
-an unresolved `BlockReason::Unknown`, and a policy version other than 1 or 2
-is blocked too. A v2 policy that uses only v1-expressible shapes with
+A blocked v2 deny default has no default operation in the plan: v1's
+INPUT-only default under a v2 label would describe less than the policy says.
+A hand-built v2 `reject` default (validation never produces one) is blocked as
+an invalid default, and a policy version other than 1 or 2 is blocked with no
+default operation. A v2 host id other than `host:self` or
+`host:local-address:<ip>` is blocked as an unresolved `BlockReason::Unknown`. A v2 policy that uses only v1-expressible shapes with
 `default_action = "allow"` (including `host:self` destinations and zones that
 list only subnets) produces exactly the plan of the equivalent v1 policy; only
 the input fingerprint differs, because it covers the version.

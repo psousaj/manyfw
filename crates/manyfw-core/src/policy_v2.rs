@@ -67,10 +67,7 @@ struct RawNat {
 pub(crate) fn normalize(raw: RawConfigV2) -> Result<ValidationReport, PolicyError> {
     let version = raw.version.ok_or_else(|| missing("version"))?;
     if version != 2 {
-        return Err(Validation {
-            code: ErrorCode::UnsupportedSchema,
-            message: "only schema versions 1 and 2 are supported".into(),
-        });
+        return Err(super::unsupported_schema());
     }
     if raw.services.is_some() {
         return Err(Validation {
@@ -194,7 +191,8 @@ fn canonical_host_id(id: &str) -> Result<String, PolicyError> {
         code: ErrorCode::InvalidSelector,
         message: format!("host:local-address requires an IP address, got {address:?}"),
     })?;
-    if parsed.is_unspecified() || parsed.is_multicast() {
+    let broadcast = matches!(parsed, IpAddr::V4(address) if address.is_broadcast());
+    if parsed.is_unspecified() || parsed.is_multicast() || broadcast {
         return Err(Validation {
             code: ErrorCode::InvalidSelector,
             message: format!("host:local-address must name a unicast local address, got {parsed}"),
@@ -617,6 +615,71 @@ fn same_translation(left: &NatRule, right: &NatRule) -> bool {
         && left.to_port == right.to_port
 }
 
+/// How an entry maps a matched destination port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortMap {
+    /// To `port + offset`: the port is kept (offset 0), or a `to_port` range
+    /// maps a `ports` range one to one.
+    Shift(i32),
+    /// Every matched port to one port.
+    To(u16),
+}
+
+fn port_map(entry: &NatRule) -> PortMap {
+    match (entry.to_port, &entry.ports) {
+        (None, _) => PortMap::Shift(0),
+        (Some(range), _) if range.start == range.end => PortMap::To(range.start),
+        // Validation admits a `to_port` range only with one `ports` range of
+        // the same length.
+        (Some(range), PortScope::Specific(ranges)) => {
+            PortMap::Shift(i32::from(range.start) - i32::from(ranges[0].start))
+        }
+        (Some(range), _) => PortMap::Shift(i32::from(range.start)),
+    }
+}
+
+/// The destination ports an entry matches; every port without a list.
+fn matched_ports(entry: &NatRule) -> Vec<(u16, u16)> {
+    match &entry.ports {
+        PortScope::Specific(ranges) => ranges
+            .iter()
+            .map(|range| (range.start, range.end))
+            .collect(),
+        PortScope::Any | PortScope::NotApplicable => vec![(1, u16::MAX)],
+    }
+}
+
+/// Whether two entries translate every port they both match the same way:
+/// the same action and address, and the same effective port for each port
+/// of the intersection (a one-to-one range mapping is compared per port, not
+/// by its written `to_port`).
+fn translations_agree(left: &NatRule, right: &NatRule) -> bool {
+    if left.action != right.action || left.to_address != right.to_address {
+        return false;
+    }
+    let (left_map, right_map) = (port_map(left), port_map(right));
+    let right_ports = matched_ports(right);
+    matched_ports(left)
+        .into_iter()
+        .all(|(left_start, left_end)| {
+            right_ports.iter().all(|&(right_start, right_end)| {
+                let start = left_start.max(right_start);
+                let end = left_end.min(right_end);
+                if start > end {
+                    return true;
+                }
+                match (left_map, right_map) {
+                    (PortMap::Shift(a), PortMap::Shift(b)) => a == b,
+                    (PortMap::To(a), PortMap::To(b)) => a == b,
+                    (PortMap::To(to), PortMap::Shift(offset))
+                    | (PortMap::Shift(offset), PortMap::To(to)) => {
+                        start == end && i32::from(start) + offset == i32::from(to)
+                    }
+                }
+            })
+        })
+}
+
 fn nat_ports_overlap(left: &NatRule, right: &NatRule) -> bool {
     match (left.protocol, right.protocol) {
         (Some(a), Some(b)) if a != b => false,
@@ -677,7 +740,7 @@ fn analyze_nat(nat: &[NatRule]) -> Result<Vec<Diagnostic>, PolicyError> {
             };
             match overlap {
                 Overlap::Proven
-                    if left.priority == right.priority && !same_translation(left, right) =>
+                    if left.priority == right.priority && !translations_agree(left, right) =>
                 {
                     return Err(Validation {
                         code: ErrorCode::Conflict,

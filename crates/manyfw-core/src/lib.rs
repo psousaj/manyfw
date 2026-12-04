@@ -284,22 +284,36 @@ enum Schema {
 }
 
 pub fn parse_and_normalize(input: &str) -> Result<ValidationReport, PolicyError> {
-    // Only a document that declares `version = 2` takes the v2 path. Every
-    // other input, malformed TOML included, is parsed exactly as before so
-    // v1 results and error messages stay unchanged.
-    if declares_schema_v2(input) {
-        let raw: policy_v2::RawConfigV2 = toml::from_str(input).map_err(toml_error)?;
-        return policy_v2::normalize(raw);
+    // Dispatch on the parsed top-level `version` before decoding the
+    // version's fields: `version = 2` takes the v2 path, and any other
+    // integer version is unsupported whatever else the document holds.
+    // Every other input (`version = 1`, a missing or non-integer version,
+    // malformed TOML) is parsed exactly as before, so v1 results and error
+    // messages stay unchanged.
+    match declared_version(input) {
+        Some(2) => {
+            let raw: policy_v2::RawConfigV2 = toml::from_str(input).map_err(toml_error)?;
+            return policy_v2::normalize(raw);
+        }
+        Some(1) | None => {}
+        Some(_) => return Err(unsupported_schema()),
     }
     let raw: RawConfig = toml::from_str(input).map_err(toml_error)?;
     normalize(raw)
 }
 
-fn declares_schema_v2(input: &str) -> bool {
+/// The integer `version` of a well-formed TOML document.
+fn declared_version(input: &str) -> Option<i64> {
     toml::from_str::<toml::Table>(input)
         .ok()
         .and_then(|table| table.get("version").and_then(toml::Value::as_integer))
-        == Some(2)
+}
+
+fn unsupported_schema() -> PolicyError {
+    Validation {
+        code: ErrorCode::UnsupportedSchema,
+        message: "only schema versions 1 and 2 are supported".into(),
+    }
 }
 
 fn toml_error(error: toml::de::Error) -> PolicyError {
@@ -312,10 +326,7 @@ fn toml_error(error: toml::de::Error) -> PolicyError {
 fn normalize(raw: RawConfig) -> Result<ValidationReport, PolicyError> {
     let version = raw.version.ok_or_else(|| missing("version"))?;
     if version != 1 {
-        return Err(Validation {
-            code: ErrorCode::UnsupportedSchema,
-            message: "only schema versions 1 and 2 are supported".into(),
-        });
+        return Err(unsupported_schema());
     }
     let has_legacy = !raw.services.is_empty();
     let default_action = parse_action(raw.default_action.as_deref().ok_or_else(|| {

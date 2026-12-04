@@ -1151,14 +1151,24 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         });
         unknowns.push("default action scope is unknown".into());
     }
-    operations.extend(managed_scopes.into_iter().map(|(path, family)| {
-        PlanOperation::SetManagedDefault {
+    // A default whose meaning this build does not plan (a v2 deny, which
+    // also covers forwarded traffic, or any default under an unsupported
+    // version) has no operation: emitting v1's INPUT-only default under that
+    // label would describe less than the policy says. The plan is blocked
+    // (see `block_v2_only_policy_constructs`).
+    let plans_default = match input.policy.version {
+        1 => true,
+        2 => input.policy.default_action == Action::Allow,
+        _ => false,
+    };
+    operations.extend(managed_scopes.into_iter().filter(|_| plans_default).map(
+        |(path, family)| PlanOperation::SetManagedDefault {
             action: input.policy.default_action,
             path,
             family,
             managed_resource: managed_resource_for_scope(&backend.observation, path, family),
-        }
-    }));
+        },
+    ));
     if verified_forward_drop_plan {
         for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
             let matching_defaults = operations
@@ -2293,11 +2303,21 @@ fn block_v2_only_policy_constructs(
             // Under v2 a deny default also closes inbound forwarded traffic
             // (ADR-0007 4.1, 4.5). Planning it with v1's INPUT-only scope
             // would silently enforce less than the policy says.
-            if policy.default_action != Action::Allow {
-                reasons.push(BlockReason::NotYetSupported {
+            match policy.default_action {
+                Action::Allow => {}
+                Action::Deny => reasons.push(BlockReason::NotYetSupported {
                     stage: 2,
                     detail: "schema v2 default_action = \"deny\" also closes inbound forwarded traffic, which is not yet supported (#65 stage 2)".into(),
-                });
+                }),
+                // Schema v2 validation never produces it: only a hand-built
+                // planner input can carry it.
+                Action::Reject => {
+                    let detail = "schema v2 default_action = \"reject\" is invalid: schema v2 accepts only \"allow\" or \"deny\"".to_owned();
+                    reasons.push(BlockReason::Unknown {
+                        detail: detail.clone(),
+                    });
+                    unknowns.push(detail);
+                }
             }
         }
         other => {
@@ -2319,7 +2339,31 @@ fn block_v2_only_policy_constructs(
 /// The #65 stage implementing a rule shape v1 could not express, with the
 /// refusal; `None` for a shape the v1 planner already handles.
 fn v2_only_rule_shape(rule: &crate::Rule) -> Option<(u32, String)> {
-    let (stage, shape) = match (&rule.source, &rule.destination) {
+    v2_only_selector_shape(&rule.id, &rule.source, &rule.destination)
+}
+
+/// The same guard for a planned operation, whatever produced it: transaction
+/// conversion and execution validation run it too, so a plan carrying a
+/// not-yet-supported shape can never become a transaction, even when it did
+/// not come from this planner.
+pub(crate) fn unsupported_operation_shape(operation: &PlanOperation) -> Option<(u32, String)> {
+    match operation {
+        PlanOperation::EnsureRule {
+            rule_id,
+            source,
+            destination,
+            ..
+        } => v2_only_selector_shape(rule_id, source, destination),
+        PlanOperation::SetManagedDefault { .. } | PlanOperation::Diagnostic { .. } => None,
+    }
+}
+
+fn v2_only_selector_shape(
+    rule_id: &str,
+    source: &Selector,
+    destination: &Selector,
+) -> Option<(u32, String)> {
+    let (stage, shape) = match (source, destination) {
         (Selector::Host(_), _) => (3, "a host: source (locally generated traffic, OUTPUT)"),
         (_, Selector::Any) => (3, "an any destination (OUTPUT)"),
         (Selector::Docker(_), _) => (5, "a docker: source"),
@@ -2330,10 +2374,7 @@ fn v2_only_rule_shape(rule: &crate::Rule) -> Option<(u32, String)> {
     };
     Some((
         stage,
-        format!(
-            "rule {}: {shape} is not yet supported (#65 stage {stage})",
-            rule.id
-        ),
+        format!("rule {rule_id}: {shape} is not yet supported (#65 stage {stage})"),
     ))
 }
 

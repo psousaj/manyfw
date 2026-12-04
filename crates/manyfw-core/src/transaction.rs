@@ -181,6 +181,11 @@ impl TransactionPlan {
         if plan.ownership.is_empty() {
             reasons.push("the plan has no ownership boundary".into());
         }
+        reasons.extend(
+            unsupported_shapes(&plan.operations)
+                .into_iter()
+                .map(|detail| format!("the plan is blocked: {detail}")),
+        );
         reasons
     }
 
@@ -246,6 +251,9 @@ impl TransactionPlan {
         {
             return Err(TransactionError::InvalidState);
         }
+        // Independent of the plan's applicability: a plan is taken as given
+        // here, and one carrying a not-yet-supported shape never converts.
+        refuse_unsupported_shapes(plan.operations.iter())?;
         for operation in &plan.operations {
             let resource = match operation {
                 PlanOperation::EnsureRule {
@@ -322,6 +330,11 @@ impl TransactionPlan {
         if self.operations.is_empty() {
             return Err(TransactionError::InvalidState);
         }
+        refuse_unsupported_shapes(
+            self.operations
+                .iter()
+                .filter_map(|operation| operation.planned_operation.as_ref()),
+        )?;
         for operation in &self.operations {
             let resource = match operation.planned_operation.as_ref() {
                 Some(PlanOperation::EnsureRule {
@@ -339,6 +352,30 @@ impl TransactionPlan {
             }
         }
         Ok(())
+    }
+}
+
+/// The refusals of every operation whose shape a later #65 stage implements
+/// (see `backend::unsupported_operation_shape`).
+fn unsupported_shapes(operations: &[PlanOperation]) -> Vec<String> {
+    operations
+        .iter()
+        .filter_map(crate::backend::unsupported_operation_shape)
+        .map(|(_, detail)| detail)
+        .collect()
+}
+
+fn refuse_unsupported_shapes<'a>(
+    operations: impl IntoIterator<Item = &'a PlanOperation>,
+) -> Result<()> {
+    match operations
+        .into_iter()
+        .find_map(crate::backend::unsupported_operation_shape)
+    {
+        Some((_, detail)) => Err(TransactionError::Backend(format!(
+            "the plan is blocked: {detail}"
+        ))),
+        None => Ok(()),
     }
 }
 

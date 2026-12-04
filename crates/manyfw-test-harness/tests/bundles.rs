@@ -191,3 +191,66 @@ fn production_recovery_legacy_allow_reaches_a_transaction() {
     input.policy.rules[0].action = manyfw_core::Action::Allow;
     assert_applies("legacy readable allow", &input);
 }
+
+/// Bundles that `input-apply-bundle issue55-allow 10.0.2.2/32 <port>
+/// 10.0.2.15 - <default>` generated at b54686e, the commit before policy
+/// schema v2 (#65 stage 1). Their zone lists only subnets: a planner input
+/// zone without interfaces matches by subnet only. v1 TOML cannot express
+/// that zone, but hand-built planner inputs and the KVM harness bundles have
+/// always used it, so this build must still plan and convert them unchanged.
+#[test]
+fn base_generated_v1_subnet_only_zone_bundles_still_convert() {
+    for (label, fixture) in [
+        (
+            "deny default",
+            include_str!("fixtures/base-v1-subnet-only-zone-deny.json"),
+        ),
+        (
+            "allow default",
+            include_str!("fixtures/base-v1-subnet-only-zone-allow.json"),
+        ),
+    ] {
+        let value: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let input: PlannerInput = serde_json::from_value(value["input"].clone()).unwrap();
+        let base_plan: DiagnosticPlan = serde_json::from_value(value["plan"].clone()).unwrap();
+        assert_eq!(input.policy.version, 1, "{label}");
+        let zone = &input.policy.zones["loopback"];
+        assert!(
+            zone.interfaces.is_empty() && !zone.subnets.is_empty(),
+            "{label}"
+        );
+        // The v1 input serializes exactly as the base build wrote it, so its
+        // input fingerprint is unchanged.
+        assert_eq!(
+            serde_json::to_value(&input).unwrap(),
+            value["input"],
+            "{label}"
+        );
+        // This build computes the base build's plan, byte for byte.
+        let plan = Planner::plan(&input);
+        assert_eq!(
+            serde_json::to_value(&plan).unwrap(),
+            value["plan"],
+            "{label}"
+        );
+        assert_eq!(plan, base_plan, "{label}");
+        assert!(base_plan.matches_input(&input), "{label}");
+        // ...and it still converts into a transaction whose rule matches by
+        // subnet only.
+        let (transaction, planned) =
+            convert(&input).unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(planned, base_plan, "{label}");
+        transaction.validate_for_execution().unwrap();
+        assert!(
+            transaction.operations.iter().any(|operation| matches!(
+                &operation.planned_operation,
+                Some(manyfw_core::backend::PlanOperation::EnsureRule {
+                    source_interfaces,
+                    source_subnets,
+                    ..
+                }) if source_interfaces.is_empty() && !source_subnets.is_empty()
+            )),
+            "{label}"
+        );
+    }
+}

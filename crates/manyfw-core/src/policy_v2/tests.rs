@@ -807,3 +807,102 @@ fn migration_diagnostic_targets_v1_only() {
             .is_empty()
     );
 }
+
+#[test]
+fn nat_conflicts_compare_effective_port_mappings_on_the_overlap() {
+    let entry = |id: &str, ports: &str, to_port: &str, priority: u32| {
+        format!(
+            "[[nat]]\nid = \"{id}\"\nchain = \"dstnat\"\naction = \"dnat\"\nsource = \"any\"\ndestination = \"host:self\"\nprotocol = \"tcp\"\nports = [{ports}]\nto_address = \"10.0.0.2\"\nto_port = {to_port}\npriority = {priority}\n"
+        )
+    };
+    let pair = |left: String, right: String| v2(&format!("{left}\n{right}"));
+    // The reviewer's case: the same written `to_port` range maps port 8005
+    // to 9005 in one entry and to 9000 in the other.
+    for (left, right) in [
+        (
+            entry("a", "\"8000-8010\"", "\"9000-9010\"", 1),
+            entry("b", "\"8005-8015\"", "\"9000-9010\"", 1),
+        ),
+        // A one-to-one range against a single target port, overlapping on
+        // more than the one port where they agree.
+        (
+            entry("a", "\"8000-8010\"", "\"9000-9010\"", 1),
+            entry("b", "\"8004-8006\"", "9005", 1),
+        ),
+        // Keeping the port against a single target port.
+        (
+            entry("a", "\"8000-8010\"", "\"8000-8010\"", 1),
+            entry("b", "\"8005-8006\"", "9000", 1),
+        ),
+    ] {
+        let input = pair(left, right);
+        assert_eq!(error(&input), ErrorCode::Conflict, "{input}");
+    }
+    for (left, right) in [
+        // Different written ranges, the same effective mapping (a shift of
+        // 1000) on the overlap 8005-8010.
+        (
+            entry("a", "\"8000-8010\"", "\"9000-9010\"", 1),
+            entry("b", "\"8005-8015\"", "\"9005-9015\"", 1),
+        ),
+        // A shift and a single port that agree on the one shared port.
+        (
+            entry("a", "\"8000-8010\"", "\"9000-9010\"", 1),
+            entry("b", "8005", "9005", 1),
+        ),
+        // A kept port written two ways.
+        (
+            entry("a", "\"8000-8010\"", "\"8000-8010\"", 1),
+            entry("b", "\"8005-8006\"", "\"8005-8006\"", 1),
+        ),
+        // Disjoint ports, or a different priority, never conflict.
+        (
+            entry("a", "\"8000-8010\"", "\"9000-9010\"", 1),
+            entry("b", "\"8011-8015\"", "9000", 1),
+        ),
+        (
+            entry("a", "\"8000-8010\"", "\"9000-9010\"", 1),
+            entry("b", "\"8005-8015\"", "\"9000-9010\"", 2),
+        ),
+    ] {
+        let input = pair(left, right);
+        assert!(parse_and_normalize(&input).is_ok(), "{input}");
+    }
+}
+
+#[test]
+fn host_local_address_refuses_the_limited_broadcast_address() {
+    assert_eq!(
+        error(&rule(
+            "zone:lan",
+            "host:local-address:255.255.255.255",
+            "allow"
+        )),
+        ErrorCode::InvalidSelector
+    );
+    assert!(
+        parse_and_normalize(&rule("zone:lan", "host:local-address:192.0.2.255", "allow")).is_ok()
+    );
+}
+
+#[test]
+fn an_unsupported_version_is_refused_before_its_fields_are_decoded() {
+    for input in [
+        "version = 3\ndefault_action = \"deny\"\n[[nat]]\nid = \"n\"\n",
+        "version = 3\ndefault_action = \"deny\"\nextra = true\n",
+        "version = 0\n",
+        "version = -1\n[services.x]\n",
+    ] {
+        assert_eq!(error(input), ErrorCode::UnsupportedSchema, "{input}");
+    }
+    // A missing or non-integer version keeps v1's errors.
+    assert_eq!(
+        error("default_action = \"deny\"\n[[nat]]\nid = \"n\"\n"),
+        ErrorCode::InvalidToml
+    );
+    assert_eq!(error("version = \"2\"\n"), ErrorCode::InvalidToml);
+    assert_eq!(
+        error("default_action = \"deny\"\n"),
+        ErrorCode::MissingField
+    );
+}

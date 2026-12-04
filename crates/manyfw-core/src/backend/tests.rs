@@ -2999,18 +2999,39 @@ fn v2_policies_with_v1_shapes_plan_exactly_like_v1() {
                 );
                 continue;
             }
-            // A v2 deny default also closes forwarded traffic: blocked, with
-            // every other part of the plan unchanged.
-            let mut expected = blocked_reasons(&v1_plan);
-            expected.push(BlockReason::NotYetSupported {
+            // A v2 deny default also closes forwarded traffic: blocked. Its
+            // default has no operation, because v1's INPUT-only default
+            // operation under a v2 label would describe less than the policy
+            // says; every rule operation is unchanged. Dropping the default
+            // operations can only remove a reason the v1 plan derived from
+            // them, never add one.
+            let v2_reasons = blocked_reasons(&v2_plan);
+            let stage_two = BlockReason::NotYetSupported {
                 stage: 2,
                 detail: "schema v2 default_action = \"deny\" also closes inbound forwarded traffic, which is not yet supported (#65 stage 2)".into(),
-            });
-            expected.sort_by_key(reason_key);
-            assert_eq!(blocked_reasons(&v2_plan), expected, "{name}");
-            assert_eq!(v2_plan.operations, v1_plan.operations, "{name}");
-            assert_eq!(v2_plan.unknowns, v1_plan.unknowns, "{name}");
-            assert_eq!(v2_plan.ownership, v1_plan.ownership, "{name}");
+            };
+            assert!(v2_reasons.contains(&stage_two), "{name}: {v2_reasons:?}");
+            let v1_reasons = blocked_reasons(&v1_plan);
+            assert!(
+                v2_reasons
+                    .iter()
+                    .all(|reason| *reason == stage_two || v1_reasons.contains(reason)),
+                "{name}: {v2_reasons:?}"
+            );
+            let rule_operations = v1_plan
+                .operations
+                .iter()
+                .filter(|operation| !matches!(operation, PlanOperation::SetManagedDefault { .. }))
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(v2_plan.operations, rule_operations, "{name}");
+            assert!(
+                v2_plan
+                    .unknowns
+                    .iter()
+                    .all(|unknown| v1_plan.unknowns.contains(unknown)),
+                "{name}"
+            );
         }
     }
     assert!(compared_applicable >= 3, "{compared_applicable}");
@@ -3149,10 +3170,49 @@ fn planner_blocks_nat_entries() {
 fn planner_blocks_v2_deny_default_and_unresolved_v2_host_ids() {
     let mut policy = v2_policy(&v2_rule("zone:lan", "host:self", "allow"));
     policy.default_action = Action::Deny;
-    assert!(blocked_reasons(&plan_v2(policy)).iter().any(|reason| matches!(
+    let plan = plan_v2(policy.clone());
+    assert!(blocked_reasons(&plan).iter().any(|reason| matches!(
         reason,
         BlockReason::NotYetSupported { stage: 2, detail } if detail.contains("default_action")
     )));
+    // The blocked default leaves no default operation behind.
+    assert!(
+        !plan
+            .operations
+            .iter()
+            .any(|operation| matches!(operation, PlanOperation::SetManagedDefault { .. })),
+        "{:?}",
+        plan.operations
+    );
+    assert!(
+        plan.operations
+            .iter()
+            .any(|operation| matches!(operation, PlanOperation::EnsureRule { .. }))
+    );
+
+    // A hand-built v2 `reject` default is invalid, not "not yet supported".
+    policy.default_action = Action::Reject;
+    let plan = plan_v2(policy);
+    let reasons = blocked_reasons(&plan);
+    let invalid = "schema v2 default_action = \"reject\" is invalid: schema v2 accepts only \"allow\" or \"deny\"";
+    assert!(
+        reasons.contains(&BlockReason::Unknown {
+            detail: invalid.into()
+        }),
+        "{reasons:?}"
+    );
+    assert!(
+        !reasons
+            .iter()
+            .any(|reason| matches!(reason, BlockReason::NotYetSupported { .. })),
+        "{reasons:?}"
+    );
+    assert!(
+        !plan
+            .operations
+            .iter()
+            .any(|operation| matches!(operation, PlanOperation::SetManagedDefault { .. }))
+    );
 
     let plan = plan_v2(v2_policy(&v2_rule("zone:lan", "host:service", "allow")));
     let detail = "rule r1: host selector host:service is unresolved; schema v2 resolves only host:self and host:local-address:<ip>";
@@ -3212,4 +3272,127 @@ fn planner_plans_v2_local_address_like_v1() {
         without_fingerprint(Planner::plan(&v2)),
         without_fingerprint(v1_plan)
     );
+}
+
+/// Every v2-only selector shape, as (source, destination, stage).
+fn v2_only_shapes() -> Vec<(Selector, Selector, u32)> {
+    let cidr = || Selector::Cidr("192.0.2.0/24".parse().unwrap());
+    let zone = || Selector::Zone("lan".into());
+    let host = || Selector::Host("self".into());
+    let docker = || Selector::Docker("web".into());
+    vec![
+        (Selector::Any, host(), 2),
+        (Selector::Any, docker(), 2),
+        (zone(), zone(), 2),
+        (zone(), cidr(), 2),
+        (cidr(), cidr(), 2),
+        (host(), cidr(), 3),
+        (host(), zone(), 3),
+        (host(), docker(), 3),
+        (host(), Selector::Any, 3),
+        (zone(), Selector::Any, 3),
+        (docker(), host(), 5),
+        (docker(), cidr(), 5),
+    ]
+}
+
+#[test]
+fn no_v2_only_shape_becomes_a_transaction_under_either_version_label() {
+    use crate::transaction::{TransactionError, TransactionPlan};
+    let convert_plan = |plan: &DiagnosticPlan| {
+        TransactionPlan::from_diagnostic_plan(
+            plan,
+            "tx".into(),
+            "domain".into(),
+            "fingerprint".into(),
+            10,
+        )
+    };
+    for version in [1, 2] {
+        // A plan this build applies: a v1 shape under this version label.
+        let mut base = input(CapabilityState::Supported);
+        base.policy.version = version;
+        base.policy.default_action = Action::Allow;
+        base.policy.rules[0].destination = Selector::Host("self".into());
+        let mut base_plan = Planner::plan(&base);
+        assert_eq!(
+            base_plan.applicability,
+            PlanApplicability::Applicable,
+            "v{version}"
+        );
+        // The empty snapshot leaves local sources unknown; the raw converter
+        // refuses those advisories, which this test is not about.
+        base_plan.unknowns.clear();
+        base_plan.local_source_advisories.clear();
+        let base_transaction = convert_plan(&base_plan).unwrap();
+        base_transaction.validate_for_execution().unwrap();
+
+        for (source, destination, stage) in v2_only_shapes() {
+            let label = format!("v{version} {source:?} -> {destination:?}");
+            let refusal = format!("not yet supported (#65 stage {stage})");
+            let refused = |result: Result<TransactionPlan, TransactionError>| match result {
+                Err(TransactionError::Backend(detail)) => {
+                    assert!(detail.contains(&refusal), "{label}: {detail}");
+                }
+                other => panic!("{label}: {other:?}"),
+            };
+
+            // The planner path: the planner blocks it and conversion refuses.
+            let mut shaped = base.clone();
+            shaped.policy.rules[0].source = source.clone();
+            shaped.policy.rules[0].destination = destination.clone();
+            assert!(
+                TransactionPlan::from_planner_input(
+                    &shaped,
+                    "tx".into(),
+                    "domain".into(),
+                    "fingerprint".into(),
+                    10,
+                )
+                .is_err(),
+                "{label}"
+            );
+
+            // Direct conversion of a plan that claims to be applicable.
+            let mut forged = base_plan.clone();
+            for operation in &mut forged.operations {
+                if let PlanOperation::EnsureRule {
+                    source: planned_source,
+                    destination: planned_destination,
+                    ..
+                } = operation
+                {
+                    *planned_source = source.clone();
+                    *planned_destination = destination.clone();
+                }
+            }
+            assert_eq!(forged.applicability, PlanApplicability::Applicable);
+            refused(convert_plan(&forged));
+            assert!(
+                TransactionPlan::refusal_reasons(&forged)
+                    .iter()
+                    .any(|reason| reason.contains(&refusal)),
+                "{label}"
+            );
+
+            // Execution validation of a transaction plan carrying it.
+            let mut transaction = base_transaction.clone();
+            for operation in &mut transaction.operations {
+                if let Some(PlanOperation::EnsureRule {
+                    source: planned_source,
+                    destination: planned_destination,
+                    ..
+                }) = operation.planned_operation.as_mut()
+                {
+                    *planned_source = source.clone();
+                    *planned_destination = destination.clone();
+                }
+            }
+            refused(
+                transaction
+                    .validate_for_execution()
+                    .map(|()| transaction.clone()),
+            );
+        }
+    }
 }
