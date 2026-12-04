@@ -130,10 +130,10 @@ fn kvm_foreign_input_drop() {
 
 #[test]
 fn kvm_ufw_with_docker_iptables() {
-    // `apt-get install ufw firewalld` also started firewalld: this capture
-    // (and the KVM UFW scenarios) ran with firewalld's table present too.
+    // Captured in run 47250152268 with firewalld stopped for the UFW phase:
+    // UFW and Docker own the ruleset alone.
     assert!(
-        UFW_DOCKER_CAPTURED
+        !UFW_DOCKER_CAPTURED
             .ruleset
             .contains("\"table\": \"firewalld\"")
     );
