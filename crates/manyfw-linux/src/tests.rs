@@ -149,92 +149,417 @@ fn unavailable_socket_diagnostics_uses_an_explicit_procfs_fallback() {
 
 mod issue55_local_sources {
     use super::super::local_sources;
-    use manyfw_core::host::{AddressScope, InterfaceAddress, IpFamily, NetworkRoute, RouteType};
+    use crate::netlink::{LocalRouteDump, local_route_fact, map_route};
+    use manyfw_core::backend::AddressFamily;
+    use manyfw_core::host::{AddressScope, InterfaceAddress};
+    use netlink_packet_route::{
+        AddressFamily as KernelFamily,
+        route::{
+            RouteAddress, RouteAttribute, RouteCacheInfo, RouteMessage, RouteNextHop,
+            RoutePreference, RouteType,
+        },
+    };
+    use std::net::IpAddr;
+
+    const MAIN: u8 = 254;
+    const LOCAL: u8 = 255;
 
     fn address(value: &str) -> InterfaceAddress {
         InterfaceAddress {
-            interface_index: None,
+            interface_index: Some(2),
             interface_name: None,
             address: value.parse().unwrap(),
             prefix_length: Some(24),
-            scope: AddressScope::Global,
+            scope: AddressScope::Universe,
         }
     }
 
-    fn route(
-        destination: &str,
-        prefix_length: u8,
-        table: u32,
-        route_type: RouteType,
-    ) -> NetworkRoute {
-        NetworkRoute {
-            family: IpFamily::Ipv4,
-            destination: destination.parse().unwrap(),
-            prefix_length,
-            gateway: None,
-            interface_index: None,
-            interface_name: None,
-            table: Some(table),
-            metric: None,
-            route_type,
+    fn route_address(value: &str) -> RouteAddress {
+        match value.parse::<IpAddr>().unwrap() {
+            IpAddr::V4(value) => RouteAddress::Inet(value),
+            IpAddr::V6(value) => RouteAddress::Inet6(value),
         }
+    }
+
+    /// A route as the kernel dumps it: the table in the header and in
+    /// `RTA_TABLE`, the destination, the output interface, and the extras.
+    fn route(
+        kind: RouteType,
+        table: u8,
+        destination: &str,
+        prefix: u8,
+        extras: Vec<RouteAttribute>,
+    ) -> RouteMessage {
+        let mut message = RouteMessage::default();
+        let ipv4 = destination.contains('.');
+        message.header.address_family = if ipv4 {
+            KernelFamily::Inet
+        } else {
+            KernelFamily::Inet6
+        };
+        message.header.table = table;
+        message.header.kind = kind;
+        message.header.destination_prefix_length = prefix;
+        message.attributes = vec![RouteAttribute::Table(u32::from(table))];
+        if prefix > 0 {
+            message
+                .attributes
+                .push(RouteAttribute::Destination(route_address(destination)));
+        }
+        message.attributes.push(RouteAttribute::Oif(2));
+        message.attributes.extend(extras);
+        message
+    }
+
+    fn prefsrc(value: &str) -> Vec<RouteAttribute> {
+        vec![RouteAttribute::PrefSource(route_address(value))]
+    }
+
+    /// What every IPv6 route carries: metric, preference, cache information.
+    fn ipv6_extras(metric: u32) -> Vec<RouteAttribute> {
+        vec![
+            RouteAttribute::Priority(metric),
+            RouteAttribute::Preference(RoutePreference::Medium),
+            RouteAttribute::CacheInfo(RouteCacheInfo::parse(&[0; 32]).unwrap()),
+        ]
+    }
+
+    /// `ip -4 route show table all` in the packet suite's target namespace
+    /// (Ubuntu 24.04, kernel 6.8): kernel routes with a preferred source,
+    /// local and broadcast entries in the local table, and a multipath
+    /// route.
+    fn ubuntu_ipv4_routes() -> Vec<RouteMessage> {
+        let mut hop = RouteNextHop::default();
+        hop.interface_index = 2;
+        vec![
+            route(
+                RouteType::Unicast,
+                MAIN,
+                "192.0.2.0",
+                24,
+                prefsrc("192.0.2.1"),
+            ),
+            route(
+                RouteType::Unicast,
+                MAIN,
+                "192.0.3.0",
+                24,
+                prefsrc("192.0.3.1"),
+            ),
+            route(
+                RouteType::Unicast,
+                MAIN,
+                "198.51.100.0",
+                24,
+                prefsrc("198.51.100.1"),
+            ),
+            route(
+                RouteType::Unicast,
+                MAIN,
+                "203.0.113.0",
+                24,
+                vec![RouteAttribute::MultiPath(vec![hop.clone(), hop])],
+            ),
+            route(
+                RouteType::Local,
+                LOCAL,
+                "127.0.0.0",
+                8,
+                prefsrc("127.0.0.1"),
+            ),
+            route(
+                RouteType::Local,
+                LOCAL,
+                "127.0.0.1",
+                32,
+                prefsrc("127.0.0.1"),
+            ),
+            route(
+                RouteType::Broadcast,
+                LOCAL,
+                "127.255.255.255",
+                32,
+                prefsrc("127.0.0.1"),
+            ),
+            route(
+                RouteType::Local,
+                LOCAL,
+                "192.0.2.1",
+                32,
+                prefsrc("192.0.2.1"),
+            ),
+            route(
+                RouteType::Local,
+                LOCAL,
+                "192.0.2.9",
+                32,
+                prefsrc("192.0.2.1"),
+            ),
+            route(
+                RouteType::Broadcast,
+                LOCAL,
+                "192.0.2.255",
+                32,
+                prefsrc("192.0.2.1"),
+            ),
+            route(
+                RouteType::Local,
+                LOCAL,
+                "192.0.3.1",
+                32,
+                prefsrc("192.0.3.1"),
+            ),
+            route(
+                RouteType::Broadcast,
+                LOCAL,
+                "192.0.3.255",
+                32,
+                prefsrc("192.0.3.1"),
+            ),
+            route(
+                RouteType::Local,
+                LOCAL,
+                "198.51.100.1",
+                32,
+                prefsrc("198.51.100.1"),
+            ),
+            route(
+                RouteType::Broadcast,
+                LOCAL,
+                "198.51.100.255",
+                32,
+                prefsrc("198.51.100.1"),
+            ),
+        ]
+    }
+
+    /// `ip -6 route show table all` there: kernel and link-local routes,
+    /// local entries (with an anycast one, as with forwarding on), and the
+    /// multicast route, all with metric, preference and cache information.
+    fn ubuntu_ipv6_routes() -> Vec<RouteMessage> {
+        vec![
+            route(RouteType::Unicast, MAIN, "fd24::", 64, ipv6_extras(256)),
+            route(RouteType::Unicast, MAIN, "fd24:1::", 64, ipv6_extras(256)),
+            route(RouteType::Unicast, MAIN, "fe80::", 64, ipv6_extras(256)),
+            route(RouteType::Local, LOCAL, "::1", 128, ipv6_extras(0)),
+            route(RouteType::Local, LOCAL, "fd24::1", 128, ipv6_extras(0)),
+            route(RouteType::Local, LOCAL, "fd24::9", 128, ipv6_extras(0)),
+            route(RouteType::Anycast, LOCAL, "fd24::", 128, ipv6_extras(0)),
+            route(RouteType::Local, LOCAL, "fd24:1::1", 128, ipv6_extras(0)),
+            route(
+                RouteType::Local,
+                LOCAL,
+                "fe80::8c3a:4dff:fe11:2201",
+                128,
+                ipv6_extras(0),
+            ),
+            route(RouteType::Multicast, LOCAL, "ff00::", 8, ipv6_extras(256)),
+        ]
+    }
+
+    fn facts(messages: Vec<RouteMessage>) -> LocalRouteDump {
+        messages.iter().map(local_route_fact).collect()
     }
 
     fn sysctls(
-        v4: Option<&'static str>,
-        v6: Option<&'static str>,
-    ) -> impl Fn(&str) -> Option<String> {
-        move |path| if path.contains("ipv4") { v4 } else { v6 }.map(str::to_owned)
+        v4: Result<&'static str, &'static str>,
+        v6: Result<&'static str, &'static str>,
+    ) -> impl Fn(&str) -> Result<String, String> {
+        move |path| {
+            if path.contains("ipv4") { v4 } else { v6 }
+                .map(str::to_owned)
+                .map_err(str::to_owned)
+        }
     }
 
-    #[test]
-    fn local_sources_include_anyip_local_routes_from_the_local_table() {
-        let routes = vec![
-            route("127.0.0.0", 8, 255, RouteType::Local),
-            route("203.0.113.0", 24, 255, RouteType::Local),
-            // A local-type route outside the local table is not consulted
-            // first, and a unicast route is not local delivery.
-            route("198.51.100.0", 24, 100, RouteType::Local),
-            route("0.0.0.0", 0, 254, RouteType::Unicast),
-        ];
-        let sources = local_sources(
-            Some(vec![address("192.0.2.10")]),
-            Some(routes),
-            &sysctls(Some("0\n"), Some("0\n")),
-        )
-        .unwrap();
-        let expected: Vec<ipnet::IpNet> = ["127.0.0.0/8", "192.0.2.10/32", "203.0.113.0/24"]
+    fn addresses() -> Result<Vec<InterfaceAddress>, String> {
+        Ok([
+            "127.0.0.1",
+            "192.0.2.1",
+            "192.0.2.9",
+            "192.0.3.1",
+            "198.51.100.1",
+            "::1",
+            "fd24::1",
+            "fd24::9",
+            "fd24:1::1",
+        ]
+        .into_iter()
+        .map(address)
+        .collect())
+    }
+
+    fn networks(values: &[&str]) -> Vec<ipnet::IpNet> {
+        let mut networks = values
             .iter()
             .map(|value| value.parse().unwrap())
-            .collect();
-        assert_eq!(sources, expected);
+            .collect::<Vec<ipnet::IpNet>>();
+        networks.sort();
+        networks
     }
 
     #[test]
-    fn unknown_or_permissive_inputs_drop_the_source_bound() {
-        let routes = || Some(vec![route("127.0.0.0", 8, 255, RouteType::Local)]);
-        let addresses = || Some(vec![address("192.0.2.10")]);
-        // A non-local bind is allowed, or a sysctl cannot be read.
-        for (v4, v6) in [
-            (Some("1"), Some("0")),
-            (Some("0"), Some("1")),
-            (None, Some("0")),
-            (Some("0"), None),
-        ] {
-            assert_eq!(local_sources(addresses(), routes(), &sysctls(v4, v6)), None);
+    fn the_general_route_reader_marks_these_dumps_partial() {
+        // Why the local sources have their own reader: every route here
+        // carries an attribute the host observation does not represent
+        // (KVM run 47238659502 analysed the target's own traffic with every
+        // source).
+        for message in ubuntu_ipv4_routes()
+            .into_iter()
+            .chain(ubuntu_ipv6_routes())
+            .filter(|message| message.header.table == LOCAL)
+        {
+            let (_, incomplete) = map_route(message, &Default::default()).unwrap();
+            assert!(incomplete);
         }
-        let off = sysctls(Some("0"), Some("0"));
-        // A failed or partial dump.
-        assert_eq!(local_sources(None, routes(), &off), None);
-        assert_eq!(local_sources(addresses(), None, &off), None);
-        // A route dump that shows no local table.
+    }
+
+    #[test]
+    fn ubuntu_namespace_routes_give_the_local_sources() {
+        let sources = local_sources(
+            addresses(),
+            [facts(ubuntu_ipv4_routes()), facts(ubuntu_ipv6_routes())],
+            &sysctls(Ok("0\n"), Ok("0\n")),
+        );
+        assert_eq!(sources.unknown, Vec::new());
+        // Local and anycast routes and the addresses; never a broadcast,
+        // multicast or unicast route, and never the peer 192.0.2.2.
         assert_eq!(
-            local_sources(
-                addresses(),
-                Some(vec![route("0.0.0.0", 0, 254, RouteType::Unicast)]),
-                &off
-            ),
-            None
+            sources.networks,
+            networks(&[
+                "127.0.0.0/8",
+                "127.0.0.1/32",
+                "192.0.2.1/32",
+                "192.0.2.9/32",
+                "192.0.3.1/32",
+                "198.51.100.1/32",
+                "::1/128",
+                "fd24::/128",
+                "fd24::1/128",
+                "fd24::9/128",
+                "fd24:1::1/128",
+                "fe80::8c3a:4dff:fe11:2201/128",
+            ])
+        );
+    }
+
+    #[test]
+    fn anyip_and_unnamed_route_types_are_local_sources_in_any_table() {
+        let mut ipv4 = ubuntu_ipv4_routes();
+        // AnyIP in the local table, a local route in a VRF-style table,
+        // and a type this reader does not name (it only widens).
+        ipv4.push(route(
+            RouteType::Local,
+            LOCAL,
+            "203.0.113.0",
+            24,
+            Vec::new(),
+        ));
+        ipv4.push(route(RouteType::Local, 100, "198.18.0.0", 15, Vec::new()));
+        ipv4.push(route(RouteType::Nat, MAIN, "100.64.0.0", 10, Vec::new()));
+        let sources = local_sources(
+            addresses(),
+            [facts(ipv4), facts(ubuntu_ipv6_routes())],
+            &sysctls(Ok("0"), Ok("0")),
+        );
+        for network in ["203.0.113.0/24", "198.18.0.0/15", "100.64.0.0/10"] {
+            assert!(
+                sources.networks.contains(&network.parse().unwrap()),
+                "{network}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_unknown_family_names_its_reason_and_leaves_the_other_known() {
+        let routes = || [facts(ubuntu_ipv4_routes()), facts(ubuntu_ipv6_routes())];
+        let unknown = |sources: manyfw_core::backend::LocalSources| sources.unknown;
+        // A non-local bind allowed, or a sysctl that cannot be read (the
+        // IPv6 file is absent when IPv6 is disabled at boot): that family
+        // only.
+        let sources = local_sources(addresses(), routes(), &sysctls(Ok("1\n"), Ok("0\n")));
+        assert!(sources.networks.contains(&"fd24::1/128".parse().unwrap()));
+        assert!(
+            !sources
+                .networks
+                .iter()
+                .any(|network| network.addr().is_ipv4())
+        );
+        assert_eq!(
+            unknown(sources),
+            vec![(
+                AddressFamily::Ipv4,
+                "/proc/sys/net/ipv4/ip_nonlocal_bind is 1".to_owned()
+            )]
+        );
+        let sources = local_sources(
+            addresses(),
+            routes(),
+            &sysctls(Ok("0"), Err("No such file or directory (os error 2)")),
+        );
+        assert!(sources.networks.contains(&"192.0.2.1/32".parse().unwrap()));
+        assert_eq!(
+            unknown(sources),
+            vec![(
+                AddressFamily::Ipv6,
+                "/proc/sys/net/ipv6/ip_nonlocal_bind cannot be read: No such file or directory (os error 2)"
+                    .to_owned()
+            )]
+        );
+        // A failed or malformed route dump, or one without the local
+        // table: that family only.
+        let off = sysctls(Ok("0"), Ok("0"));
+        let sources = local_sources(
+            addresses(),
+            [
+                facts(ubuntu_ipv4_routes()),
+                Err("the route dump failed: EAFNOSUPPORT".into()),
+            ],
+            &off,
+        );
+        assert_eq!(
+            unknown(sources),
+            vec![(
+                AddressFamily::Ipv6,
+                "the route dump failed: EAFNOSUPPORT".to_owned()
+            )]
+        );
+        let mut bad = ubuntu_ipv4_routes();
+        bad[0].header.destination_prefix_length = 40;
+        let sources = local_sources(addresses(), [facts(bad), facts(ubuntu_ipv6_routes())], &off);
+        assert_eq!(sources.unknown.len(), 1);
+        assert!(sources.unknown[0].1.contains("route prefix length 40"));
+        let main_only = ubuntu_ipv4_routes()
+            .into_iter()
+            .filter(|message| message.header.table == MAIN)
+            .collect();
+        let sources = local_sources(
+            addresses(),
+            [facts(main_only), facts(ubuntu_ipv6_routes())],
+            &off,
+        );
+        assert_eq!(
+            unknown(sources),
+            vec![(
+                AddressFamily::Ipv4,
+                "the route dump shows no local table".to_owned()
+            )]
+        );
+        // A partial address dump: both families.
+        let sources = local_sources(Err("the address dump is partial".into()), routes(), &off);
+        assert_eq!(sources.networks, Vec::new());
+        assert_eq!(
+            unknown(sources),
+            vec![
+                (
+                    AddressFamily::Ipv4,
+                    "the address dump is partial".to_owned()
+                ),
+                (
+                    AddressFamily::Ipv6,
+                    "the address dump is partial".to_owned()
+                ),
+            ]
         );
     }
 }

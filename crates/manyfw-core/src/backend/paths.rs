@@ -46,22 +46,72 @@ pub struct ForeignRuleset {
     /// malformed listing, a table in a family this model does not read).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unanalysable: Vec<String>,
-    /// This host's local sources (its addresses and the prefixes of `local`
-    /// routes in the local table), when completely observed and no
-    /// non-local bind is allowed. Locally generated traffic is then analysed
-    /// with these sources (see [`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`]); `None`
-    /// keeps every source.
+    /// This host's local sources, when observed (see [`LocalSources`] and
+    /// [`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`]); `None` keeps every source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_addresses: Option<Vec<ipnet::IpNet>>,
+    pub local_sources: Option<LocalSources>,
+}
+
+/// This host's local sources: its addresses and the prefixes of routes that
+/// deliver locally (AnyIP), for each family whose observation is complete
+/// and allows no non-local bind. Locally generated traffic of such a family
+/// is analysed with these sources only; a family in `unknown` keeps every
+/// source, and the findings on its local-origin path say why.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSources {
+    /// The local sources of every known family.
+    pub networks: Vec<ipnet::IpNet>,
+    /// Families whose local sources are unknown, each with the reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown: Vec<(AddressFamily, String)>,
+}
+
+impl From<Vec<ipnet::IpNet>> for LocalSources {
+    /// Known sources for both families.
+    fn from(networks: Vec<ipnet::IpNet>) -> Self {
+        Self {
+            networks,
+            unknown: Vec::new(),
+        }
+    }
+}
+
+impl FromIterator<ipnet::IpNet> for LocalSources {
+    /// Known sources for both families.
+    fn from_iter<T: IntoIterator<Item = ipnet::IpNet>>(networks: T) -> Self {
+        networks.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl LocalSources {
+    /// One family's local sources, or why they are unknown.
+    fn of(&self, family: AddressFamily) -> Result<Vec<ipnet::IpNet>, String> {
+        let reasons = self
+            .unknown
+            .iter()
+            .filter(|(unknown, _)| *unknown == family)
+            .map(|(_, reason)| reason.as_str())
+            .collect::<Vec<_>>();
+        if !reasons.is_empty() {
+            return Err(reasons.join("; "));
+        }
+        Ok(self
+            .networks
+            .iter()
+            .copied()
+            .filter(|network| network_family(network) == family)
+            .collect())
+    }
 }
 
 /// Linux's local routing table.
 const RT_TABLE_LOCAL: u32 = 255;
 
-/// This host's local sources: its addresses and the prefixes of `local`
-/// routes in the local routing table (AnyIP), from a complete address and
-/// route observation. `None` when the routes show no local table at all: a
-/// dump without it cannot tell that no AnyIP route exists.
+/// This host's local sources: its addresses and the prefixes of routes that
+/// may deliver locally (`local`, or a type the observation does not name) in
+/// any table (AnyIP), from a complete address and route observation. `None`
+/// when the routes show no local table at all: such a dump (a procfs
+/// fallback, for example) cannot tell that no AnyIP route exists.
 pub fn host_local_sources(
     addresses: &[IpAddr],
     routes: &[crate::host::NetworkRoute],
@@ -77,8 +127,11 @@ pub fn host_local_sources(
         .iter()
         .map(|address| ipnet::IpNet::from(*address))
         .collect::<Vec<_>>();
-    for route in local_table {
-        if route.route_type == crate::host::RouteType::Local {
+    for route in routes {
+        if matches!(
+            route.route_type,
+            crate::host::RouteType::Local | crate::host::RouteType::Other
+        ) {
             sources.push(ipnet::IpNet::new(route.destination, route.prefix_length).ok()?);
         }
     }
@@ -87,9 +140,9 @@ pub fn host_local_sources(
 
 /// SCOPE DECISION CONFIRMED BY THE OWNER 2026-12-03 (issue #55, packet-verdicts
 /// run 47208229015): locally generated traffic carries a source address this
-/// host holds. A process can send from another address only by forging it
-/// (`IP_FREEBIND`, `IP_TRANSPARENT`, raw sockets, or the `ip_nonlocal_bind`
-/// sysctl); such traffic is not the traffic an allow scoped to another host's
+/// host holds. A process can send from another address only through a
+/// non-local bind (`IP_FREEBIND`, which needs no privilege, `IP_TRANSPARENT`,
+/// raw sockets, or the `ip_nonlocal_bind` sysctl); such traffic is not the traffic an allow scoped to another host's
 /// address admits. When the host's addresses are observed, the local-origin
 /// path is analysed only for allowed sources among them and loopback; set to
 /// `false` to analyse every allowed source there.
@@ -404,7 +457,7 @@ impl ForeignRuleset {
             statements_observed: false,
             chains,
             unanalysable: Vec::new(),
-            local_addresses: None,
+            local_sources: None,
         }
     }
 }
@@ -1941,10 +1994,17 @@ fn analyze_allow(
         .collect::<BTreeMap<_, _>>();
     for stages in paths_for(path) {
         let local_origin = stages.contains(&Stage::Output);
+        let path_findings = findings.len();
         // This host's local sources, which bound locally generated traffic
         // and what a `masquerade` can pick.
-        let host_sources = match (&ruleset.local_addresses, local_origin) {
-            (Some(addresses), true) if LOCAL_ORIGIN_SOURCES_ONLY_LOCAL => {
+        let observed = match (&ruleset.local_sources, local_origin) {
+            (Some(sources), true) if LOCAL_ORIGIN_SOURCES_ONLY_LOCAL => {
+                Some(sources.of(allow.family))
+            }
+            _ => None,
+        };
+        let host_sources = match &observed {
+            Some(Ok(addresses)) => {
                 let mut held = addresses.clone();
                 held.push(match allow.family {
                     AddressFamily::Ipv4 => "127.0.0.0/8".parse().expect("valid network"),
@@ -2231,6 +2291,19 @@ fn analyze_allow(
                     allow.rule_id
                 ),
             });
+        }
+        // Say why the local-origin path kept every allowed source when this
+        // host's local sources were observed but are unknown for the family.
+        if let Some(Err(reason)) = &observed {
+            let family = match allow.family {
+                AddressFamily::Ipv4 => "IPv4",
+                AddressFamily::Ipv6 => "IPv6",
+            };
+            for finding in &mut findings[path_findings..] {
+                finding.detail.push_str(&format!(
+                    " [locally generated traffic was analysed for every allowed source: this host's {family} local sources are unknown: {reason}]"
+                ));
+            }
         }
     }
     findings

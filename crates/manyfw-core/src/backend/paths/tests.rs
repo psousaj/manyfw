@@ -111,7 +111,7 @@ fn ruleset(chains: Vec<ForeignChain>) -> ForeignRuleset {
         statements_observed: true,
         chains,
         unanalysable: Vec::new(),
-        local_addresses: None,
+        local_sources: None,
     }
 }
 
@@ -856,10 +856,13 @@ fn destination_then_source_translation_on_the_local_path() {
             ));
         }
         let mut ruleset = ruleset(chains);
-        ruleset.local_addresses = Some(vec![
-            "10.0.0.5/32".parse().unwrap(),
-            "192.0.2.99/32".parse().unwrap(),
-        ]);
+        ruleset.local_sources = Some(
+            vec![
+                "10.0.0.5/32".parse().unwrap(),
+                "192.0.2.99/32".parse().unwrap(),
+            ]
+            .into(),
+        );
         ruleset
     };
     let operation = allow(Protocol::Tcp, 443, "10.0.0.0/24", Some("10.0.0.5"));

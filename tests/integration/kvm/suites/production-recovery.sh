@@ -1602,7 +1602,12 @@ while True:
     if "error" in response:
         raise SystemExit(response["error"])
     if "return" in response:
-        if response["return"].strip():
+        text = response["return"].strip()
+        # hostfwd_add prints nothing on success; hostfwd_remove confirms
+        # with "host forwarding rule for ... removed". Anything else failed.
+        if text and not (sys.argv[2].startswith("hostfwd_remove ")
+                         and text.startswith("host forwarding rule for ")
+                         and text.endswith(" removed")):
             raise SystemExit(f"QEMU refused {sys.argv[2]!r}: {response['return']!r}")
         break
 PY
@@ -1991,16 +1996,18 @@ vm_ssh sudo systemctl enable --now firewalld
 # effective; one it rejects (tcp/65436) is refused before mutation.
 current_stage=issue55_firewalld_permitted_allow_applies
 issue55_capture firewalld-with-docker-iptables
+# firewalld really rejects tcp/65436 from the SSH peer. Probe before any
+# issue #55 default-deny bundle is applied here: the ManyFW table still holds
+# the default-allow coexistence plan, so only firewalld can block the port.
+issue55_listener_start
+if issue55_reachable "$issue55_forward_port" 3; then
+    die 'tcp/65436 is reachable although firewalld does not permit it'
+fi
 issue55_bundle issue55-firewalld-ssh 22 "$issue55_guest_address" -
 issue55_apply_and_probe issue55-firewalld-ssh
 mark issue55_firewalld_permitted_allow_applies Passed
 current_stage=issue55_firewalld_dropped_allow_refused
 issue55_bundle issue55-firewalld-dropped 65436 "$issue55_guest_address" -
-# firewalld really rejects tcp/65436 from the SSH peer.
-issue55_listener_start
-if issue55_reachable "$issue55_forward_port" 3; then
-    die 'tcp/65436 is reachable although firewalld does not permit it'
-fi
 # The refusal names the firewalld table on the input hook at firewalld's
 # priority (filter + 10) as a possible conflict; the chain and handle vary
 # with the firewalld version.

@@ -15,7 +15,7 @@ use std::net::IpAddr;
 mod paths;
 pub use paths::{
     AddressType, BaseChainHook, Condition, ConntrackState, ForeignChain, ForeignRule,
-    ForeignRuleset, MANAGED_INPUT_CHAIN_PRIORITY, RewriteField, RuleItem, Statement,
+    ForeignRuleset, LocalSources, MANAGED_INPUT_CHAIN_PRIORITY, RewriteField, RuleItem, Statement,
     TranslationKind, VerdictMapEntry, host_local_sources, normalize_protocol,
 };
 
@@ -1235,7 +1235,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         completeness == crate::host::Completeness::Complete
             && outcome == crate::host::CollectionOutcome::Complete
     };
-    if foreign_ruleset.local_addresses.is_none()
+    if foreign_ruleset.local_sources.is_none()
         && complete(
             host_snapshot.addresses.completeness,
             host_snapshot.addresses.outcome,
@@ -1245,7 +1245,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             host_snapshot.routes.outcome,
         )
     {
-        foreign_ruleset.local_addresses = paths::host_local_sources(
+        foreign_ruleset.local_sources = paths::host_local_sources(
             &host_snapshot
                 .addresses
                 .records
@@ -1253,7 +1253,8 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 .map(|record| record.address)
                 .collect::<Vec<_>>(),
             &host_snapshot.routes.records,
-        );
+        )
+        .map(paths::LocalSources::from);
     }
     let conflict_analysis = analyze_foreign_state(
         &operations,

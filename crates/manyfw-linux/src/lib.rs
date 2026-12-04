@@ -359,43 +359,86 @@ impl From<LinuxHostSources> for HostSources {
 }
 
 /// This host's local sources for the local-origin path of the conflict
-/// analysis, read-only: its addresses and the prefixes of `local` routes in
-/// the local table (AnyIP) through rtnetlink. `None` (every source) when a
-/// dump fails or is partial, when the routes show no local table, or when a
-/// non-local bind is allowed or cannot be read
-/// (`/proc/sys/net/ipv{4,6}/ip_nonlocal_bind`): any process may then send
-/// from an address this host does not hold.
-pub fn local_addresses() -> Option<Vec<ipnet::IpNet>> {
-    fn complete<T>(dump: SourceDump<T>) -> Option<Vec<T>> {
-        (!dump.partial && dump.limitations.is_empty()).then_some(dump.records)
-    }
-    local_sources(
-        netlink::addresses().ok().and_then(complete),
-        netlink::routes().ok().and_then(complete),
-        &|path| std::fs::read_to_string(path).ok(),
-    )
+/// analysis, read-only, per family: its addresses and the prefixes of routes
+/// that may deliver locally (AnyIP) through rtnetlink. A family is unknown
+/// (every source, with the reason) when the address dump fails or is
+/// partial, its route dump fails or shows no local table, or its
+/// `ip_nonlocal_bind` sysctl is not `0` or cannot be read: any process may
+/// then send from an address this host does not hold.
+pub fn local_addresses() -> manyfw_core::backend::LocalSources {
+    let routes = netlink::local_routes().unwrap_or_else(|error| {
+        let reason = format!("the route dumps failed: {error:?}");
+        [Err(reason.clone()), Err(reason)]
+    });
+    local_sources(netlink::local_address_dump(), routes, &|path| {
+        std::fs::read_to_string(path).map_err(|error| error.to_string())
+    })
 }
+
+/// Linux's local routing table.
+const RT_TABLE_LOCAL: u32 = 255;
 
 /// [`local_addresses`] from already-read inputs.
 fn local_sources(
-    addresses: Option<Vec<InterfaceAddress>>,
-    routes: Option<Vec<NetworkRoute>>,
-    read: &dyn Fn(&str) -> Option<String>,
-) -> Option<Vec<ipnet::IpNet>> {
-    let nonlocal_bind_off = [
-        "/proc/sys/net/ipv4/ip_nonlocal_bind",
-        "/proc/sys/net/ipv6/ip_nonlocal_bind",
-    ]
-    .iter()
-    .all(|path| read(path).is_some_and(|value| value.trim() == "0"));
-    if !nonlocal_bind_off {
-        return None;
-    }
-    let addresses = addresses?
+    addresses: Result<Vec<InterfaceAddress>, String>,
+    routes: [netlink::LocalRouteDump; 2],
+    read: &dyn Fn(&str) -> Result<String, String>,
+) -> manyfw_core::backend::LocalSources {
+    use manyfw_core::backend::AddressFamily;
+    let mut sources = manyfw_core::backend::LocalSources::default();
+    for (family, routes) in [AddressFamily::Ipv4, AddressFamily::Ipv6]
         .into_iter()
-        .map(|record| record.address)
-        .collect::<Vec<_>>();
-    manyfw_core::backend::host_local_sources(&addresses, &routes?)
+        .zip(routes)
+    {
+        let ipv4 = family == AddressFamily::Ipv4;
+        let mut reasons = Vec::new();
+        let sysctl = if ipv4 {
+            "/proc/sys/net/ipv4/ip_nonlocal_bind"
+        } else {
+            "/proc/sys/net/ipv6/ip_nonlocal_bind"
+        };
+        // A missing IPv6 file (IPv6 disabled at boot, or a kernel before
+        // 4.3) is not read as 0: it stays unknown, for IPv6 only.
+        match read(sysctl) {
+            Ok(value) if value.trim() == "0" => {}
+            Ok(value) => reasons.push(format!("{sysctl} is {}", value.trim())),
+            Err(error) => reasons.push(format!("{sysctl} cannot be read: {error}")),
+        }
+        let mut networks = Vec::new();
+        match &addresses {
+            Ok(addresses) => networks.extend(
+                addresses
+                    .iter()
+                    .filter(|record| record.address.is_ipv4() == ipv4)
+                    .map(|record| ipnet::IpNet::from(record.address)),
+            ),
+            Err(reason) => reasons.push(reason.clone()),
+        }
+        match routes {
+            Ok(routes) => {
+                // A dump without the local table cannot tell that no AnyIP
+                // route exists.
+                if !routes.iter().any(|route| route.table == RT_TABLE_LOCAL) {
+                    reasons.push("the route dump shows no local table".into());
+                }
+                networks.extend(
+                    routes
+                        .iter()
+                        .filter(|route| route.may_be_local)
+                        .map(|route| route.destination.trunc()),
+                );
+            }
+            Err(reason) => reasons.push(reason),
+        }
+        if reasons.is_empty() {
+            sources.networks.extend(networks);
+        } else {
+            sources.unknown.push((family, reasons.join("; ")));
+        }
+    }
+    sources.networks.sort();
+    sources.networks.dedup();
+    sources
 }
 
 pub fn collect() -> HostNetworkObservation {

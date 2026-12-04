@@ -654,7 +654,7 @@ impl NftBackend {
             &planned_operations,
             &legacy,
             &manyfw_linux::observe_iptables_nft_dumps(),
-            manyfw_linux::local_addresses(),
+            Some(manyfw_linux::local_addresses()),
         )
     }
 
@@ -905,7 +905,7 @@ fn validate_foreign_rules_with(
     planned_operations: &[PlanOperation],
     legacy: &manyfw_linux::LegacyFirewallObservation,
     dumps: &manyfw_linux::IptablesNftDumps,
-    local_addresses: Option<Vec<ipnet::IpNet>>,
+    local_sources: Option<manyfw_core::backend::LocalSources>,
 ) -> TxResult<()> {
     if !legacy.limitations.is_empty() {
         return Err(backend_error(&format!(
@@ -920,7 +920,7 @@ fn validate_foreign_rules_with(
         .ok_or_else(|| backend_error("cannot analyze current nftables rule state"))?;
     flat_rules.extend(legacy.rules.iter().cloned());
     let mut structured = manyfw_linux::nft_foreign_ruleset(ruleset, dumps);
-    structured.local_addresses = local_addresses;
+    structured.local_sources = local_sources;
     if legacy.chains.is_empty() {
         // An observation that carries legacy rules only in flat form.
         structured

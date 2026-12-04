@@ -177,22 +177,35 @@ generated traffic).
   own (an `accept` ends only its own base chain). Chains on a hook this model
   cannot place are on every path and make every finding possible. *Scope
   decision, confirmed by the owner (2026-12-03):* locally generated traffic carries a
-  source address this host holds; sending from another one needs a forged
-  bind (`IP_FREEBIND`, `IP_TRANSPARENT`, raw sockets, `ip_nonlocal_bind`),
-  which is not the traffic an allow scoped to another host's address
+  source address this host holds; sending from another one needs a
+  non-local bind (`IP_FREEBIND`, which any process may set on its own
+  socket, or `IP_TRANSPARENT`, raw sockets, `ip_nonlocal_bind`), which is not the traffic an allow scoped to another host's address
   admits. This host's local sources are its addresses, the prefixes of
-  `local` routes in the local table (AnyIP), and loopback. They are known
-  only when the address and route dumps are complete, the routes show the
-  local table, and `net.ipv4.ip_nonlocal_bind` and
-  `net.ipv6.ip_nonlocal_bind` both read `0`; the planner, which does not read
-  the sysctls, uses its snapshot's addresses and routes, and Apply re-reads
-  all of it. When they are known, the local-origin path's allowed traffic is
+  routes that may deliver locally in any table (`local`, `anycast`, or a
+  type the reader does not name; AnyIP), and loopback. Apply reads them per
+  family: from routes it takes only the type, table, destination and
+  prefix (a preferred source, preference, cache information, metrics, next
+  hops and the like select a path and never make a prefix local, so they
+  never make a family unknown). A family is unknown when the address dump
+  fails or is partial, its route dump fails, holds a malformed record, or
+  shows no local table, or its `ip_nonlocal_bind` sysctl does not read `0`
+  (a missing `net.ipv6.ip_nonlocal_bind`, as when IPv6 is disabled at boot,
+  is unknown for IPv6 only, never read as `0`). Every finding on the
+  local-origin path of an unknown family ends with the reason
+  (`[locally generated traffic was analysed for every allowed source: this
+  host's IPv4 local sources are unknown: ...]`). The planner, which does
+  not read the sysctls, uses its snapshot's addresses and routes only when
+  both are complete. When they are known, the local-origin path's allowed traffic is
   analysed only for the allowed sources among them, and that analysis is
   skipped when there is none; but when a source rewrite on that path
   (`snat`, `masquerade`, a field set, or an unknown statement) can produce
   an allowed source this host does not hold, for every allowed source. Its pre-image passes always
-  run, with the local sources. When the local sources are not known, every
-  allowed source is analysed (`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`).
+  run, with the local sources. When a family's local sources are not known,
+  every allowed source of it is analysed (`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`).
+  Packet-verdicts run 47238659502 still refused the suite's allow: the host
+  observation's route reader marks every route with such an attribute
+  partial, so every live Linux route dump was partial and the target's
+  local sources were unknown; Apply now reads them with the reader above.
 - **Evaluation.** The traffic is carried rule by rule and split exactly on
   every modelled match: protocol, source and destination networks,
   destination ports, input interface names, conntrack state, and destination
@@ -366,7 +379,7 @@ and no-op statements is skipped whatever it matches.
 - Decision 4: re-injection and local delivery outside the local routing
   table are not modelled.
 - The two owner-confirmed scope decisions above: a foreign drop of `invalid`
-  or `untracked` TCP/UDP packets, and traffic sent from a forged local source
+  or `untracked` TCP/UDP packets, and traffic sent from a non-local (non-host) source
   address, are outside the analysis.
 - Unmodelled read-only matches (`ct status`, `fib` other than the
   destination type, `meta mark`, set lookups, `oifname`, ICMP types, source

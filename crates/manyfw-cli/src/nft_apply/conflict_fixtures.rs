@@ -823,6 +823,41 @@ fn packet_suite_routed_masquerade_does_not_refuse_an_allow_from_another_host() {
         backend_message(&error).contains("may conflict"),
         "{error:?}"
     );
+    // KVM run 47238659502: the live observation was attempted, but this
+    // host's IPv4 local sources are unknown. The refusal stays (fail
+    // closed) and says why, for the next run's evidence.
+    let observed = |unknown: Vec<(manyfw_core::backend::AddressFamily, String)>| {
+        let mut sources: manyfw_core::backend::LocalSources = M24_TARGET_ADDRESSES
+            .iter()
+            .map(|address| ipnet::IpNet::from(address.parse::<std::net::IpAddr>().unwrap()))
+            .collect();
+        sources.unknown = unknown;
+        validate_foreign_rules_with(
+            &m24nat(),
+            &allow(65434, "192.0.2.2/32", None).operations(),
+            &legacy,
+            &dumps,
+            Some(sources),
+        )
+    };
+    let error = observed(vec![(
+        manyfw_core::backend::AddressFamily::Ipv4,
+        "the route dump failed: EPERM".into(),
+    )])
+    .unwrap_err();
+    assert!(
+        backend_message(&error).contains("table m24nat chain post")
+            && backend_message(&error).ends_with(
+                " [locally generated traffic was analysed for every allowed source: this host's IPv4 local sources are unknown: the route dump failed: EPERM]"
+            ),
+        "{error:?}"
+    );
+    // Only the allow's own family matters: an unknown IPv6 leaves it.
+    observed(vec![(
+        manyfw_core::backend::AddressFamily::Ipv6,
+        "/proc/sys/net/ipv6/ip_nonlocal_bind cannot be read".into(),
+    )])
+    .expect("the IPv6 local sources do not bound an IPv4 allow");
 }
 
 #[test]
@@ -1234,7 +1269,7 @@ fn anyip_local_routes_are_local_sources() {
             &allow.operations(),
             &manyfw_linux::LegacyFirewallObservation::default(),
             &manyfw_linux::IptablesNftDumps::default(),
-            Some(local),
+            Some(local.into()),
         )
     };
     run(vec!["192.0.2.10/32".parse().unwrap()])

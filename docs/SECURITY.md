@@ -54,13 +54,14 @@ admits, so a foreign drop of `invalid` or `untracked` packets does not refuse
 it (`TRANSPORT_CONNTRACK_SCOPE`; ICMP and ICMPv6 allows are analysed in every
 state, since conntrack leaves neighbour discovery untracked and unmatched
 errors invalid); and locally generated traffic is analysed only with the
-allowed sources among this host's local sources (its addresses, AnyIP
-`local` routes in the local table, loopback), when they are completely
-observed and `ip_nonlocal_bind` is off for both families, since a local
-process sends from another address only by forging it; a source rewrite on
-that path that can produce an allowed source the host does not hold restores
-every allowed source
-(`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`).
+allowed sources among this host's local sources (its addresses, routes
+that may deliver locally such as AnyIP, loopback), for each family whose
+addresses and routes are completely observed and whose `ip_nonlocal_bind` is
+off; an unknown family keeps every source and its refusals say why, since a local
+process sends from another address only through a non-local bind
+(`IP_FREEBIND` needs no privilege); a source rewrite on that path that can
+produce an allowed source the host does not hold restores every allowed
+source (`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`).
 What remains: a packet is judged within one traversal of the hooks and the
 destination route type comes from the local routing table, so re-injection
 (veth pairs between VRFs), VRF devices, and local delivery through routes
