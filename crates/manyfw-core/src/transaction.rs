@@ -24,11 +24,14 @@ fn unknowns_are_limited_to_verified_forward_drop_exceptions(plan: &DiagnosticPla
     // A plan-time unknown local-source family does not block: the planner
     // already analysed every allowed source of it (fail closed), and Apply
     // re-derives the local sources live before mutation (owner decision
-    // 2026-12-04, issue #63). Every other unknown still blocks.
+    // 2026-12-04, issue #63). Only an entry that is exactly the rendering of
+    // one of the plan's typed advisories counts (see
+    // `DiagnosticPlan::is_local_source_advisory`); every other unknown,
+    // whatever its wording, still blocks.
     let unknowns = plan
         .unknowns
         .iter()
-        .filter(|unknown| !crate::backend::is_plan_time_local_sources_unknown(unknown))
+        .filter(|unknown| !plan.is_local_source_advisory(unknown))
         .collect::<Vec<_>>();
     if unknowns.is_empty() {
         return true;
@@ -141,7 +144,7 @@ impl TransactionPlan {
             reasons.extend(
                 plan.unknowns
                     .iter()
-                    .filter(|unknown| !crate::backend::is_plan_time_local_sources_unknown(unknown))
+                    .filter(|unknown| !plan.is_local_source_advisory(unknown))
                     .map(|unknown| format!("the plan has an unresolved unknown: {unknown}")),
             );
         }

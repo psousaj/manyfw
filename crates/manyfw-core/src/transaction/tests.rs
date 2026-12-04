@@ -998,6 +998,7 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         mode: crate::backend::BackendMode::NativeNftables,
     };
     let blocked = DiagnosticPlan {
+        local_source_advisories: Vec::new(),
         version: 1,
         applicability: PlanApplicability::Blocked {
             reasons: Vec::new(),
@@ -1077,58 +1078,121 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
     assert!(legacy_operation.planned_operation.is_none());
 
     // Issue #63 (owner decision 2026-12-04): a plan-time unknown local-source
-    // family does not block conversion; the planner analysed every allowed
-    // source of it and Apply re-derives the sources live. Any other unknown
-    // beside it still blocks, and so does a look-alike entry.
-    let convert = |unknowns: &[&str]| {
+    // family does not block conversion, but only through the planner's typed
+    // advisory for a family a planned allow uses (this plan's allow is
+    // IPv4). Free text never counts, whatever its wording.
+    use crate::backend::LocalSourceAdvisory;
+    let advisory = |family, reason: &str| LocalSourceAdvisory {
+        family,
+        reason: reason.into(),
+    };
+    let ipv4 = advisory(
+        crate::backend::AddressFamily::Ipv4,
+        "/proc/sys/net/ipv4/ip_nonlocal_bind is 1",
+    );
+    let ipv6 = advisory(
+        crate::backend::AddressFamily::Ipv6,
+        "the host routes show no local table",
+    );
+    let with = |advisories: &[&LocalSourceAdvisory], unknowns: &[String]| DiagnosticPlan {
+        unknowns: unknowns.to_vec(),
+        local_source_advisories: advisories
+            .iter()
+            .map(|advisory| (*advisory).clone())
+            .collect(),
+        ..applicable.clone()
+    };
+    let convert = |plan: &DiagnosticPlan| {
         TransactionPlan::from_diagnostic_plan(
-            &DiagnosticPlan {
-                unknowns: unknowns
-                    .iter()
-                    .map(|unknown| (*unknown).to_owned())
-                    .collect(),
-                ..applicable.clone()
-            },
+            plan,
             "tx".into(),
             "domain".into(),
             "fingerprint".into(),
             10,
         )
     };
-    let ipv4 = "plan-time IPv4 local sources are unknown: /proc/sys/net/ipv4/ip_nonlocal_bind is 1; locally generated traffic is analysed for every allowed source, and Apply re-reads them live";
-    let ipv6 = "plan-time IPv6 local sources are unknown: the host routes show no local table; locally generated traffic is analysed for every allowed source, and Apply re-reads them live";
-    assert!(convert(&[ipv4, ipv6]).is_ok());
-    for blocking in [
-        "host routes coverage is incomplete",
-        "plan-time IPv4 local sources were unknown: spoofed",
-        "IPv4 local sources are unknown: no plan-time prefix",
-    ] {
-        assert!(
-            matches!(
-                convert(&[ipv4, blocking]),
-                Err(TransactionError::InvalidState)
+    let blocked =
+        |plan: &DiagnosticPlan| matches!(convert(plan), Err(TransactionError::InvalidState));
+    // The planner's own shape: the advisory and its rendering.
+    assert!(convert(&with(&[&ipv4], &[ipv4.rendered()])).is_ok());
+    assert!(TransactionPlan::refusal_reasons(&with(&[&ipv4], &[ipv4.rendered()])).is_empty());
+    for (label, plan) in [
+        // An exact-prefix look-alike without a typed advisory.
+        (
+            "look-alike",
+            with(
+                &[],
+                &[
+                    "plan-time IPv4 local sources are unknown: backend observation is incomplete"
+                        .to_owned(),
+                ],
             ),
-            "{blocking}"
+        ),
+        // The bare prefix, with or without an advisory.
+        (
+            "bare prefix",
+            with(
+                &[],
+                &["plan-time IPv4 local sources are unknown: ".to_owned()],
+            ),
+        ),
+        (
+            "bare prefix beside an advisory",
+            with(
+                &[&ipv4],
+                &[
+                    ipv4.rendered(),
+                    "plan-time IPv4 local sources are unknown: ".to_owned(),
+                ],
+            ),
+        ),
+        // Composite text: the rendering with more appended.
+        (
+            "composite",
+            with(
+                &[&ipv4],
+                &[format!(
+                    "{}; host routes coverage is incomplete",
+                    ipv4.rendered()
+                )],
+            ),
+        ),
+        // An advisory for a family no planned allow uses.
+        (
+            "family without an allow",
+            with(&[&ipv6], &[ipv6.rendered()]),
+        ),
+        // A free-text unknown beside a valid advisory.
+        (
+            "free text beside an advisory",
+            with(
+                &[&ipv4],
+                &[
+                    ipv4.rendered(),
+                    "host routes coverage is incomplete".to_owned(),
+                ],
+            ),
+        ),
+    ] {
+        assert!(blocked(&plan), "{label}");
+        assert!(
+            !TransactionPlan::refusal_reasons(&plan).is_empty(),
+            "{label}"
         );
     }
+    assert_eq!(
+        TransactionPlan::refusal_reasons(&with(
+            &[&ipv4],
+            &[
+                ipv4.rendered(),
+                "host routes coverage is incomplete".to_owned()
+            ]
+        )),
+        vec!["the plan has an unresolved unknown: host routes coverage is incomplete".to_owned()]
+    );
 
     // Apply's refusal says why (issue #63 packet-verdicts run 47352271698
     // only showed "transaction is not in an applicable state").
-    let with_unknowns = |unknowns: &[&str]| DiagnosticPlan {
-        unknowns: unknowns
-            .iter()
-            .map(|unknown| (*unknown).to_owned())
-            .collect(),
-        ..applicable.clone()
-    };
-    assert!(TransactionPlan::refusal_reasons(&with_unknowns(&[ipv4, ipv6])).is_empty());
-    assert_eq!(
-        TransactionPlan::refusal_reasons(&with_unknowns(&[
-            ipv4,
-            "host routes coverage is incomplete"
-        ])),
-        vec!["the plan has an unresolved unknown: host routes coverage is incomplete".to_owned()]
-    );
     let refused = DiagnosticPlan {
         applicability: PlanApplicability::Blocked {
             reasons: vec![crate::backend::BlockReason::Unknown {
@@ -1168,6 +1232,7 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
 
 fn forward_drop_plan(action: crate::Action) -> DiagnosticPlan {
     DiagnosticPlan {
+        local_source_advisories: Vec::new(),
         version: 1,
         applicability: PlanApplicability::Applicable,
         operations: vec![

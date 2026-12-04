@@ -28,20 +28,30 @@ pub const IPTABLES_OBSERVATION_METADATA_LIMITATION: &str =
     "iptables-save does not expose reliable hook priority or chain ownership metadata";
 pub const NFTABLES_OWNERSHIP_LIMITATION: &str =
     "nftables resource ownership is not independently attributable";
-/// Opens the plan's `unknowns` entry naming a family whose plan-time local
-/// sources are unknown (`plan-time IPv4 local sources are unknown: ...`).
-const PLAN_TIME_LOCAL_SOURCES_UNKNOWN: [&str; 2] = [
-    "plan-time IPv4 local sources are unknown: ",
-    "plan-time IPv6 local sources are unknown: ",
-];
+/// A family whose plan-time local sources are unknown while a planned allow
+/// uses it (issue #63). The planner records it only where its conflict
+/// analysis then used every allowed source of that family; Apply re-derives
+/// the local sources live. `unknowns` carries its [`rendered`] text.
+///
+/// [`rendered`]: LocalSourceAdvisory::rendered
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSourceAdvisory {
+    pub family: AddressFamily,
+    pub reason: String,
+}
 
-/// Whether an `unknowns` entry only names a family whose plan-time local
-/// sources are unknown. Such a family was analysed for every allowed source,
-/// so the entry does not keep the plan from being applied.
-pub fn is_plan_time_local_sources_unknown(unknown: &str) -> bool {
-    PLAN_TIME_LOCAL_SOURCES_UNKNOWN
-        .iter()
-        .any(|prefix| unknown.starts_with(prefix))
+impl LocalSourceAdvisory {
+    /// The `unknowns` entry for this advisory.
+    pub fn rendered(&self) -> String {
+        format!(
+            "plan-time {} local sources are unknown: {}; locally generated traffic is analysed for every allowed source, and Apply re-reads them live",
+            match self.family {
+                AddressFamily::Ipv4 => "IPv4",
+                AddressFamily::Ipv6 => "IPv6",
+            },
+            self.reason
+        )
+    }
 }
 
 pub const FORWARD_DROP_HOST_ROUTES_LIMITATION: &str =
@@ -561,6 +571,11 @@ pub struct DiagnosticPlan {
     pub ownership: Vec<OwnershipBoundary>,
     pub unknowns: Vec<String>,
     pub explanations: Vec<String>,
+    /// Typed provenance for the `unknowns` entries that only name a family
+    /// with unknown plan-time local sources (see [`LocalSourceAdvisory`]).
+    /// Absent from plans without one, so their JSON is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_source_advisories: Vec<LocalSourceAdvisory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -613,6 +628,25 @@ impl ConflictAnalysis {
 }
 
 impl DiagnosticPlan {
+    /// Whether an `unknowns` entry is exactly the rendering of one of this
+    /// plan's typed local-source advisories for a family a planned allow
+    /// uses. Any other text, whatever its wording, is a free-text unknown.
+    pub fn is_local_source_advisory(&self, unknown: &str) -> bool {
+        self.local_source_advisories.iter().any(|advisory| {
+            advisory.rendered() == unknown
+                && self.operations.iter().any(|operation| {
+                    matches!(
+                        operation,
+                        PlanOperation::EnsureRule {
+                            action: Action::Allow,
+                            family,
+                            ..
+                        } if *family == advisory.family
+                    )
+                })
+        })
+    }
+
     /// Returns whether the exact normalized input represented by this plan is
     /// still present. Any policy, discovery, backend, or capability change
     /// invalidates the comparison token. Future application must additionally
@@ -1285,6 +1319,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     // also when the input already carries local sources.
     let sources = paths::plan_local_sources(&host_snapshot, foreign_ruleset.local_sources.as_ref());
     // Say so in the plan for every unknown family a planned allow uses.
+    let mut local_source_advisories = Vec::new();
     for (family, reason) in &sources.unknown {
         let used = operations.iter().any(|operation| {
             matches!(
@@ -1297,13 +1332,12 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             )
         });
         if used {
-            unknowns.push(format!(
-                "{}{reason}; locally generated traffic is analysed for every allowed source, and Apply re-reads them live",
-                match family {
-                    AddressFamily::Ipv4 => PLAN_TIME_LOCAL_SOURCES_UNKNOWN[0],
-                    AddressFamily::Ipv6 => PLAN_TIME_LOCAL_SOURCES_UNKNOWN[1],
-                }
-            ));
+            let advisory = LocalSourceAdvisory {
+                family: *family,
+                reason: reason.clone(),
+            };
+            unknowns.push(advisory.rendered());
+            local_source_advisories.push(advisory);
         }
     }
     foreign_ruleset.local_sources = Some(sources);
@@ -1465,6 +1499,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         .push("foreign manager resources are preserved and global atomicity is not assumed".into());
     explanations.extend(conflict_analysis.informational);
     DiagnosticPlan {
+        local_source_advisories,
         version: PLAN_VERSION,
         applicability,
         operations,

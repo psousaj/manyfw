@@ -60,8 +60,11 @@ addresses and routes are completely observed and whose `ip_nonlocal_bind` is
 off (Apply reads it live; the host snapshot records it read-only so the
 planner applies the same rule, and a snapshot without it leaves the family
 unknown; a plan naming such an unknown family is still applicable, since
-that family was analysed for every allowed source, while every other plan
-unknown blocks Apply, owner decision 2026-12-04); an unknown family keeps every source and its refusals say why, since a local
+that family was analysed for every allowed source, owner decision
+2026-12-04: the transaction gate accepts only the planner's typed
+local-source advisory for a family a planned allow uses, verified with the
+rest of the plan, and every other plan unknown, any free-text one included,
+blocks Apply); an unknown family keeps every source and its refusals say why, since a local
 process sends from another address only through a non-local bind
 (`IP_FREEBIND` needs no privilege); a source rewrite on that path that can
 produce an allowed source the host does not hold restores every allowed

@@ -120,5 +120,15 @@
     "nft runtime: nf_tables=Supported, nft_binary=Supported, nft_version=nftables v1.1.3 (stable), kernel_version=6.8.0",
     "managed INPUT default-deny exceptions: established/related return traffic, loopback ingress, and ICMPv6 neighbor discovery/router advertisements",
     "foreign manager resources are preserved and global atomicity is not assumed"
+  ],
+  "local_source_advisories": [
+    {
+      "family": "ipv4",
+      "reason": "the host routes show no local table; /proc/sys/net/ipv4/ip_nonlocal_bind was not observed (a host snapshot without it, such as one taken before issue #63)"
+    },
+    {
+      "family": "ipv6",
+      "reason": "the host routes show no local table; /proc/sys/net/ipv6/ip_nonlocal_bind was not observed (a host snapshot without it, such as one taken before issue #63)"
+    }
   ]
 }

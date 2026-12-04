@@ -503,8 +503,17 @@ class Suite:
             'resolve the foreign rule in its owning tool',
         ):
             assert expected_detail in error, (expected_detail, error)
-        assert error.removeprefix('backend: ') == plan_diagnostic['detail'], (
-            error, plan_diagnostic['detail'])
+        # The plan and the live Apply must name the same conflict. The plan
+        # is computed from a synthetic host observation without local-source
+        # evidence, so its finding may carry the planner's note saying the
+        # local path was analysed for every source; Apply reads the namespace
+        # live and needs no such note. Nothing else may differ.
+        apply_detail = error.removeprefix('backend: ')
+        plan_detail = plan_diagnostic['detail']
+        note = ' [locally generated traffic was analysed for every allowed source: '
+        assert plan_detail == apply_detail or (
+            plan_detail.startswith(apply_detail + note) and plan_detail.endswith(']')
+        ), (error, plan_detail)
         assert evidence['before'] == before_state == evidence['after']
         assert self.ns('m24target', 'nft', '-j', 'list', 'table', 'inet', 'manyfw',
                        check=False).returncode != 0

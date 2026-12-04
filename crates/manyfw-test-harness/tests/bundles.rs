@@ -7,9 +7,7 @@
 //! analysed every allowed source of them, and Apply re-derives the local
 //! sources live); they must not keep the bundle from being applied.
 
-use manyfw_core::backend::{
-    DiagnosticPlan, PlanApplicability, Planner, PlannerInput, is_plan_time_local_sources_unknown,
-};
+use manyfw_core::backend::{DiagnosticPlan, PlanApplicability, Planner, PlannerInput};
 use manyfw_core::transaction::{TransactionError, TransactionPlan};
 use std::process::Command;
 
@@ -53,7 +51,7 @@ fn assert_applies(label: &str, plan: &DiagnosticPlan) {
     assert!(
         plan.unknowns
             .iter()
-            .all(|unknown| is_plan_time_local_sources_unknown(unknown)),
+            .all(|unknown| plan.is_local_source_advisory(unknown)),
         "{label}: {:#?}",
         plan.unknowns
     );
@@ -151,7 +149,7 @@ fn packet_suite_allow_bundles_reach_a_transaction() {
         assert!(
             plan.unknowns
                 .iter()
-                .any(|unknown| is_plan_time_local_sources_unknown(unknown)),
+                .any(|unknown| plan.is_local_source_advisory(unknown)),
             "{:#?}",
             plan.unknowns
         );
