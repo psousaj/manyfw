@@ -1160,7 +1160,12 @@ mark corrupt_transaction_store_blocks_apply Passed
 
 # A transaction-bound token mismatch must not confirm or disarm the request;
 # the independently supervised deadline must still roll it back.
+# Apply's wall time (bind and SSH included, so an upper bound of the
+# deadline window it needs) sizes the expired-token deadline below.
+wrong_token_started_ns=$(date +%s%N)
 wrong_token_output=$(apply_plan /tmp/issue24-plan-v4.json 8)
+wrong_token_apply_ms=$(( ($(date +%s%N) - wrong_token_started_ns) / 1000000 ))
+printf 'wrong_token_apply_ms=%s\n' "$wrong_token_apply_ms" >"$evidence/apply-duration.txt"
 save_apply wrong-token-apply "$wrong_token_output"
 wrong_token_id=$(APPLY_OUTPUT="$wrong_token_output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["transaction_id"])')
 set +e
@@ -1176,12 +1181,21 @@ wait_table_absent "$wrong_token_id" 5 || die 'wrong-token refusal path failed to
 mark wrong_token_refused Passed
 
 # An expired confirmation token must be rejected after the independent worker
-# has restored the scoped checkpoint.
-expired_output=$(apply_plan /tmp/issue24-plan-v4.json 2)
+# has restored the scoped checkpoint. The deadline is the smallest that
+# reliably covers Apply on this runner: Apply's measured wall time, rounded
+# up, plus a scaled margin, and never under the scaled floor (KVM run
+# 47407740598: a fixed 2 s expired inside Apply itself on the hosted runner).
+expired_deadline=$(( (wrong_token_apply_ms + 999) / 1000 + $(scaled 2) ))
+(( expired_deadline >= $(scaled 3) )) || expired_deadline=$(scaled 3)
+printf 'expired_token_deadline_s=%s\n' "$expired_deadline" >>"$evidence/apply-duration.txt"
+expired_started_ns=$(date +%s%N)
+expired_output=$(apply_plan /tmp/issue24-plan-v4.json "$expired_deadline")
+printf 'expired_token_apply_ms=%s\n' "$(( ($(date +%s%N) - expired_started_ns) / 1000000 ))" \
+    >>"$evidence/apply-duration.txt"
 save_apply expired-token-apply "$expired_output"
 expired_id=$(APPLY_OUTPUT="$expired_output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["transaction_id"])')
 expired_token=$(APPLY_OUTPUT="$expired_output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["confirmation_token"])')
-wait_state rolled_back 12 "$expired_id" >/dev/null
+wait_state rolled_back $(( expired_deadline + 10 )) "$expired_id" >/dev/null
 wait_table_absent "$expired_id" 5 || die 'expired confirmation did not restore the checkpoint'
 set +e
 expired_response=$(printf '%s\n' "$expired_token" | vm_ssh sudo manyfw confirm "$expired_id" 2>&1)

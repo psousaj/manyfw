@@ -2520,6 +2520,7 @@ fn own_target_exemption_accepts_the_fields_the_verifier_accepts() {
         host_port: 18080,
         targets: mapping.targets.clone(),
         container_port: 8080,
+        local_only: false,
     };
     assert!(
         nft_translation_conflicts(
@@ -2679,7 +2680,13 @@ fn live_translation_check_reads_nft_iptables_and_active_legacy_nat() {
     // LegacyRunner lists no iptables-save nat table, so this read fails:
     // an unreadable source is an error, never "no conflict".
     assert!(
-        conflicting_port_translations_with(AddressFamily::Ipv4, &mapping, &[], &runner).is_err()
+        conflicting_port_translations_with(
+            AddressFamily::Ipv4,
+            &mapping,
+            OwnTranslation::Identity(&[]),
+            &runner
+        )
+        .is_err()
     );
 
     let runner = FixtureRunner(BTreeMap::from([
@@ -2689,8 +2696,13 @@ fn live_translation_check_reads_nft_iptables_and_active_legacy_nat() {
             Ok(b"*nat\n-A PREROUTING -p tcp --dport 18080 -j DNAT --to-destination 10.9.9.9:8080\nCOMMIT\n".to_vec()),
         ),
     ]));
-    let conflicts =
-        conflicting_port_translations_with(AddressFamily::Ipv4, &mapping, &[], &runner).unwrap();
+    let conflicts = conflicting_port_translations_with(
+        AddressFamily::Ipv4,
+        &mapping,
+        OwnTranslation::Identity(&[]),
+        &runner,
+    )
+    .unwrap();
     assert_eq!(conflicts, ["iptables-save nat PREROUTING: DNAT target"]);
 }
 
@@ -2883,4 +2895,370 @@ fn output_interfaces_are_conditions_not_opaque_matches() {
     let structured =
         super::structured::nft_foreign_ruleset(&ruleset, &super::IptablesNftDumps::default());
     assert!(has_output_interface(&structured.chains, "docker0"));
+}
+
+/// #65 stage-2 re-audit: a wildcard publication (no host address) is
+/// verified only through a path that translates local destinations only.
+mod local_destination_proof {
+    use super::*;
+
+    fn wildcard() -> DockerNatMapping {
+        DockerNatMapping {
+            host_address: None,
+            host_port: 18080,
+            protocol: TransportProtocol::Tcp,
+            container_port: 8080,
+            source_subnets: vec!["198.18.51.2/32".parse().unwrap()],
+            targets: vec!["172.18.0.2".parse().unwrap()],
+        }
+    }
+
+    fn fib_local() -> serde_json::Value {
+        serde_json::json!({"match":{"op":"==","left":{"fib":{"result":"type","flags":["daddr"]}},"right":"local"}})
+    }
+
+    fn dnat_rule(chain: &str, handle: u64) -> serde_json::Value {
+        serde_json::json!({"rule":{"family":"ip","table":"docker-bridges","chain":chain,"handle":handle,"expr":[
+            {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":18080}},
+            {"dnat":{"addr":"172.18.0.2","port":8080}}
+        ]}})
+    }
+
+    fn base(name: &str) -> serde_json::Value {
+        serde_json::json!({"chain":{"family":"ip","table":"docker-bridges","name":name,"type":"nat","hook":"prerouting","prio":-100,"policy":"accept"}})
+    }
+
+    fn jump(from: &str, to: &str, handle: u64, guarded: bool) -> serde_json::Value {
+        let mut expr = Vec::new();
+        if guarded {
+            expr.push(fib_local());
+        }
+        expr.push(serde_json::json!({"jump":{"target":to}}));
+        serde_json::json!({"rule":{"family":"ip","table":"docker-bridges","chain":from,"handle":handle,"expr":expr}})
+    }
+
+    /// Docker's shape: the base chain jumps, guarded, to the child chain
+    /// holding the DNAT.
+    fn guarded_child() -> serde_json::Value {
+        serde_json::json!({"nftables":[
+            base("nat-PREROUTING"),
+            {"chain":{"family":"ip","table":"docker-bridges","name":"nat-prerouting-and-output"}},
+            jump("nat-PREROUTING", "nat-prerouting-and-output", 1, true),
+            dnat_rule("nat-prerouting-and-output", 2)
+        ]})
+    }
+
+    #[test]
+    fn a_guarded_child_chain_verifies_a_wildcard_publication() {
+        let interfaces = std::collections::BTreeSet::new();
+        let document = guarded_child();
+        let rule = nft_json_docker_dnat(&document, &wildcard(), &interfaces).unwrap();
+        let identities = docker_dnat_identity(
+            &document,
+            "",
+            &wildcard(),
+            &DockerNatEvidence::NftRules(vec![rule]),
+        )
+        .unwrap();
+        assert!(identities.iter().all(|identity| identity.local_only));
+        // The guard on the DNAT rule itself is a proof too.
+        let mut own_guard = serde_json::json!({"nftables":[base("nat-PREROUTING"), dnat_rule("nat-PREROUTING", 3)]});
+        own_guard["nftables"][1]["rule"]["expr"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, fib_local());
+        assert!(nft_json_docker_dnat(&own_guard, &wildcard(), &interfaces).is_some());
+    }
+
+    #[test]
+    fn an_unguarded_direct_base_chain_rule_does_not_verify_a_wildcard_publication() {
+        let interfaces = std::collections::BTreeSet::new();
+        // The DNAT directly in the prerouting base chain, without the guard:
+        // it would translate forwarded traffic to any destination.
+        let direct = serde_json::json!({"nftables":[base("nat-PREROUTING"), dnat_rule("nat-PREROUTING", 3)]});
+        assert!(nft_json_docker_dnat(&direct, &wildcard(), &interfaces).is_none());
+        let identities = docker_dnat_identity(
+            &direct,
+            "",
+            &wildcard(),
+            &DockerNatEvidence::NftRules(vec![direct["nftables"][1]["rule"].clone()]),
+        )
+        .unwrap();
+        assert!(identities.iter().all(|identity| !identity.local_only));
+        // A child chain also reached by an unguarded jump.
+        let mut twice = guarded_child();
+        twice["nftables"].as_array_mut().unwrap().push(jump(
+            "nat-PREROUTING",
+            "nat-prerouting-and-output",
+            4,
+            false,
+        ));
+        assert!(nft_json_docker_dnat(&twice, &wildcard(), &interfaces).is_none());
+        // A publication that names its host address matches it exactly: the
+        // direct rule with that address still verifies.
+        let mut addressed = direct.clone();
+        addressed["nftables"][1]["rule"]["expr"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"198.18.51.1"}}));
+        let mapping = DockerNatMapping {
+            host_address: Some("198.18.51.1".parse().unwrap()),
+            ..wildcard()
+        };
+        assert!(nft_json_docker_dnat(&addressed, &mapping, &interfaces).is_some());
+    }
+
+    #[test]
+    fn iptables_wildcard_publications_need_the_local_address_type_guard() {
+        let interfaces = std::collections::BTreeSet::from(["eth0".to_owned()]);
+        let dump = |prerouting: &str| {
+            format!(
+                ":PREROUTING ACCEPT [0:0]\n:DOCKER - [0:0]\n{prerouting}\n-A DOCKER ! -i br-test -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.18.0.2:8080"
+            )
+        };
+        let guarded = dump("-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER");
+        assert!(iptables_save_docker_dnat(&guarded, &wildcard(), true, &interfaces).is_some());
+        let unguarded = dump("-A PREROUTING -j DOCKER");
+        assert!(iptables_save_docker_dnat(&unguarded, &wildcard(), true, &interfaces).is_none());
+        // The identity carries the proof only for the guarded dump.
+        let listing = serde_json::json!({"nftables":[
+            {"chain":{"family":"ip","table":"nat","name":"PREROUTING","type":"nat","hook":"prerouting","prio":-100,"policy":"accept"}},
+            {"rule":{"family":"ip","table":"nat","chain":"PREROUTING","handle":1,"expr":[{"jump":{"target":"DOCKER"}}]}},
+            {"rule":{"family":"ip","table":"nat","chain":"DOCKER","handle":2,"expr":[{"xt":{"type":"target","name":"DNAT"}}]}}
+        ]});
+        let line = "-A DOCKER ! -i br-test -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.18.0.2:8080";
+        let evidence = DockerNatEvidence::IptablesSaveRules {
+            program: "iptables-save".into(),
+            rules: vec![line.into()],
+        };
+        let proved = |saved: &str| {
+            docker_dnat_identity(&listing, saved, &wildcard(), &evidence)
+                .unwrap()
+                .iter()
+                .all(|identity| identity.local_only)
+        };
+        assert!(proved(&guarded));
+        assert!(!proved(&unguarded));
+    }
+}
+
+/// #65 stage-2 re-audit: the NAT verifier and the translation search read
+/// one consistent capture.
+mod single_capture {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// Outputs per exact invocation, each a sequence (the last repeats).
+    struct SequenceRunner {
+        outputs: BTreeMap<String, Vec<Vec<u8>>>,
+        reads: RefCell<BTreeMap<String, usize>>,
+    }
+
+    impl SequenceRunner {
+        fn new(outputs: &[(&str, Vec<Vec<u8>>)]) -> Self {
+            Self {
+                outputs: outputs
+                    .iter()
+                    .map(|(key, values)| ((*key).to_owned(), values.clone()))
+                    .collect(),
+                reads: RefCell::new(BTreeMap::new()),
+            }
+        }
+    }
+
+    impl ReadOnlyRunner for SequenceRunner {
+        fn run(
+            &self,
+            program: &'static str,
+            args: &[&str],
+        ) -> Result<Vec<u8>, FirewallObservationError> {
+            let key = invocation(program, args);
+            let values = self
+                .outputs
+                .get(&key)
+                .ok_or(FirewallObservationError::Unavailable { program })?;
+            let mut reads = self.reads.borrow_mut();
+            let read = reads.entry(key).or_default();
+            let value = values[(*read).min(values.len() - 1)].clone();
+            *read += 1;
+            Ok(value)
+        }
+
+        fn kernel_release(&self) -> Result<String, FirewallObservationError> {
+            Ok("6.8.0".into())
+        }
+    }
+
+    const DUMP: &str = "*nat\n:PREROUTING ACCEPT [0:0]\n:DOCKER - [0:0]\n-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER\n-A DOCKER -d 198.18.51.1/32 ! -i br-test -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.18.0.2:8080\nCOMMIT\n";
+
+    fn listing(docker_rules: usize) -> Vec<u8> {
+        let mut entries = vec![
+            serde_json::json!({"chain":{"family":"ip","table":"nat","name":"PREROUTING","type":"nat","hook":"prerouting","prio":-100,"policy":"accept"}}),
+            serde_json::json!({"chain":{"family":"ip","table":"nat","name":"DOCKER"}}),
+            serde_json::json!({"rule":{"family":"ip","table":"nat","chain":"PREROUTING","handle":1,"expr":[
+                {"match":{"op":"==","left":{"fib":{"result":"type","flags":["daddr"]}},"right":"local"}},
+                {"counter":{"packets":0,"bytes":0}},
+                {"jump":{"target":"DOCKER"}}
+            ]}}),
+        ];
+        for handle in 0..docker_rules {
+            entries.push(serde_json::json!({"rule":{"family":"ip","table":"nat","chain":"DOCKER","handle":10 + handle,"expr":[
+                {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":18080}},
+                {"xt":{"type":"target","name":"DNAT"}}
+            ]}}));
+        }
+        serde_json::to_vec(&serde_json::json!({"nftables": entries})).unwrap()
+    }
+
+    fn runner(listings: Vec<Vec<u8>>, nat_dump: &str) -> SequenceRunner {
+        SequenceRunner::new(&[
+            ("nft -j list ruleset", listings),
+            ("iptables-save -t nat", vec![nat_dump.as_bytes().to_vec()]),
+            (
+                "iptables-save --version",
+                vec![b"iptables-save v1.8.10 (nf_tables)".to_vec()],
+            ),
+            ("iptables-save -c", vec![nat_dump.as_bytes().to_vec()]),
+        ])
+    }
+
+    fn scope() -> CaptureScope {
+        CaptureScope {
+            nat: true,
+            observation: false,
+        }
+    }
+
+    #[test]
+    fn a_listing_that_changes_between_reads_is_an_inconsistent_capture() {
+        // The DNAT rule removed while the dumps were read.
+        let removed = runner(vec![listing(1), listing(0)], DUMP);
+        assert!(matches!(
+            capture_firewall_with(&removed, scope()),
+            Err(FirewallObservationError::Inconsistent { detail })
+                if detail.contains("changed while it was captured")
+        ));
+        // Only counters moved: the same capture.
+        let mut busier: serde_json::Value = serde_json::from_slice(&listing(1)).unwrap();
+        busier["nftables"][2]["rule"]["expr"][1]["counter"]["packets"] = serde_json::json!(9);
+        let counters = runner(vec![listing(1), serde_json::to_vec(&busier).unwrap()], DUMP);
+        assert!(capture_firewall_with(&counters, scope()).is_ok());
+    }
+
+    #[test]
+    fn a_dump_that_does_not_line_up_with_the_listing_is_an_inconsistent_capture() {
+        // The listing has no DOCKER rule (removed), or two (replaced by a
+        // different rule set), while the dump shows one.
+        for docker_rules in [0, 2] {
+            let mismatched = runner(vec![listing(docker_rules)], DUMP);
+            assert!(
+                matches!(
+                    capture_firewall_with(&mismatched, scope()),
+                    Err(FirewallObservationError::Inconsistent { detail })
+                        if detail.contains("does not match the nftables listing")
+                ),
+                "{docker_rules}"
+            );
+        }
+    }
+
+    #[test]
+    fn verification_and_the_translation_search_replay_one_capture() {
+        let live = runner(vec![listing(1)], DUMP);
+        let mut captured = capture_firewall_with(&live, scope()).unwrap();
+        // Hermetic: the host network reads the verifier makes are part of
+        // the fixture, never the test host's.
+        captured.live_ip = false;
+        captured.outputs.insert(
+            "ip -j address show".into(),
+            br#"[{"ifname":"eth0","addr_info":[{"family":"inet","local":"198.18.51.1"}]}]"#
+                .to_vec(),
+        );
+        captured.outputs.insert(
+            "ip -j route get 198.18.51.1".into(),
+            br#"[{"type":"local","dst":"198.18.51.1"}]"#.to_vec(),
+        );
+        let mapping = DockerNatMapping {
+            host_address: Some("198.18.51.1".parse().unwrap()),
+            host_port: 18080,
+            protocol: TransportProtocol::Tcp,
+            container_port: 8080,
+            source_subnets: vec!["198.18.51.2/32".parse().unwrap()],
+            targets: vec!["172.18.0.2".parse().unwrap()],
+        };
+        let reads_before = live.reads.borrow().clone();
+        let identities = verify_docker_nat_captured(&mapping, &captured)
+            .unwrap()
+            .unwrap();
+        assert_eq!(identities.len(), 1);
+        assert_eq!(identities[0].handle, 10);
+        assert!(identities[0].local_only);
+        let conflicts = conflicting_port_translations_captured(
+            AddressFamily::Ipv4,
+            &mapping,
+            OwnTranslation::Identity(&identities),
+            &captured,
+        )
+        .unwrap();
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+        // Neither read the live firewall again.
+        assert_eq!(*live.reads.borrow(), reads_before);
+    }
+}
+
+/// #65 stage-2 re-audit: the by-target reading (publication drops) exempts a
+/// same-target translation of another rule; the identity reading (v2
+/// allows) does not.
+#[test]
+fn by_target_and_identity_readings_differ_only_for_same_target_rules() {
+    let mapping = translation_mapping();
+    let (_, mut native, _) = native_nft_dnat_fixture();
+    native["nftables"][1]["rule"]["handle"] = serde_json::json!(7);
+    let evidence = DockerNatEvidence::NftRules(vec![native["nftables"][1]["rule"].clone()]);
+    let identities = docker_dnat_identity(&native, "", &mapping, &evidence).unwrap();
+    let mut other = native["nftables"][1].clone();
+    other["rule"]["handle"] = serde_json::json!(8);
+    other["rule"]["expr"][0]["match"]["right"] = serde_json::json!("203.0.113.9");
+    native["nftables"].as_array_mut().unwrap().push(other);
+    let captured = CapturedFirewall {
+        outputs: BTreeMap::from([
+            (
+                "nft -j list ruleset".to_owned(),
+                serde_json::to_vec(&native).unwrap(),
+            ),
+            ("iptables-save -t nat".to_owned(), Vec::new()),
+        ]),
+        ..CapturedFirewall::default()
+    };
+    let read = |own| {
+        conflicting_port_translations_captured(AddressFamily::Ipv4, &mapping, own, &captured)
+            .unwrap()
+    };
+    assert_eq!(read(OwnTranslation::Identity(&identities)).len(), 1);
+    assert!(read(OwnTranslation::Target).is_empty());
+    // A translation to another target is a conflict in both readings.
+    let mut foreign = native.clone();
+    foreign["nftables"][2]["rule"]["expr"][2] =
+        serde_json::json!({"dnat":{"addr":"10.9.9.9","port":8080}});
+    let captured = CapturedFirewall {
+        outputs: BTreeMap::from([
+            (
+                "nft -j list ruleset".to_owned(),
+                serde_json::to_vec(&foreign).unwrap(),
+            ),
+            ("iptables-save -t nat".to_owned(), Vec::new()),
+        ]),
+        ..CapturedFirewall::default()
+    };
+    for own in [
+        OwnTranslation::Identity(&identities),
+        OwnTranslation::Target,
+    ] {
+        assert_eq!(
+            conflicting_port_translations_captured(AddressFamily::Ipv4, &mapping, own, &captured)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }

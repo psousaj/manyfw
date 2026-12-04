@@ -481,6 +481,9 @@ impl NftBackend {
         record: &TransactionRecord,
         artifact: Option<&'a ChangeArtifact>,
     ) -> TxResult<&'a ChangeArtifact> {
+        // One full admission inside the deadline window (it stays before the
+        // first change); the artifact is then rebuilt for comparison without
+        // admitting the plan a second time.
         self.validate_plan(&record.plan)?;
         let artifact = artifact
             .ok_or_else(|| backend_error("transaction has no persisted nftables artifact"))?;
@@ -492,7 +495,7 @@ impl NftBackend {
         if artifact.format != "nftables-json" || artifact.version != 1 {
             return Err(backend_error("unsupported nftables change artifact"));
         }
-        if self.change_artifact_for(&record.plan)? != *artifact {
+        if self.change_artifact_after_admission(&record.plan)? != *artifact {
             return Err(TransactionError::OwnershipChanged);
         }
         Ok(artifact)
@@ -658,19 +661,40 @@ impl NftBackend {
     /// Full admission check for new mutations: structure, ownership, and
     /// foreign-conflict analysis (including iptables-legacy state).
     fn validate_plan(&self, plan: &TransactionPlan) -> TxResult<()> {
-        let (ruleset, planned_operations) = self.validate_plan_structure(plan)?;
+        // One consistent capture (#65 stage-2 re-audit): the structure, the
+        // conflict analysis, and the DNAT identities read the same listing
+        // and the dumps that correlate with it. The NAT dumps are read only
+        // for plans with a v2 allow to a published service.
+        let typed = plan
+            .operations
+            .iter()
+            .filter_map(|operation| operation.planned_operation.clone())
+            .collect::<Vec<_>>();
+        let allow_mappings = allow_nat_mappings(&typed);
+        let captured = capture(manyfw_linux::CaptureScope {
+            nat: !allow_mappings.is_empty(),
+            observation: false,
+        })?;
+        let ruleset = captured.listing().map_err(capture_error)?;
+        let planned_operations = validate_plan_structure_against(
+            plan,
+            &ruleset,
+            owned_table_in_ruleset(&ruleset)?.is_some(),
+        )?;
         refuse_forward_bypass_chains(plan, &ruleset)?;
-        let legacy = manyfw_linux::observe_legacy_firewall();
+        let legacy = captured.legacy();
         refuse_legacy_forward_diversion(plan, &legacy)?;
+        let dumps = captured.dumps();
+        refuse_unordered_foreign_chains(plan, &ruleset, &dumps, &legacy)?;
         if layout_v2::is_v2_plan(plan) {
             refuse_stale_input_derivation(&planned_operations, &manyfw_linux::local_delivery())?;
         }
         // The DNAT rules the verifier proves in this same listing are the
         // only expected rewrites of the v2 allows to published services.
         let mut verified_dnat = Vec::new();
-        for mapping in allow_nat_mappings(&planned_operations) {
+        for mapping in allow_mappings {
             if let Ok(Some(identities)) =
-                manyfw_linux::verify_docker_nat_mapping_in(&mapping, &ruleset)
+                manyfw_linux::verify_docker_nat_captured(&mapping, &captured)
             {
                 verified_dnat.extend(identities);
             }
@@ -679,7 +703,7 @@ impl NftBackend {
             &ruleset,
             &planned_operations,
             &legacy,
-            &manyfw_linux::observe_iptables_nft_dumps(),
+            &dumps,
             Some(manyfw_linux::local_addresses()),
             &verified_dnat,
         )
@@ -698,6 +722,62 @@ impl NftBackend {
         let planned_operations = validate_plan_structure_against(plan, &ruleset, owned_present)?;
         Ok((ruleset, planned_operations))
     }
+}
+
+/// The planner orders several foreign base chains on one hook by its
+/// conflict analysis only when the ruleset is fully read (schema v2 plans;
+/// see `ForeignRuleset::fully_read`). Apply repeats that completeness test
+/// on the live listing: when it holds an unreadable statement, a hook with
+/// more than one base chain (ManyFW's own included) is refused, as the
+/// planner's priority gates refuse it.
+fn refuse_unordered_foreign_chains(
+    plan: &TransactionPlan,
+    ruleset: &serde_json::Value,
+    dumps: &manyfw_linux::IptablesNftDumps,
+    legacy: &manyfw_linux::LegacyFirewallObservation,
+) -> TxResult<()> {
+    if !layout_v2::is_v2_plan(plan) {
+        return Ok(());
+    }
+    let mut structured = manyfw_linux::nft_foreign_ruleset(ruleset, dumps);
+    structured.chains.extend(legacy.chains.iter().cloned());
+    if structured.fully_read() {
+        return Ok(());
+    }
+    let mut chains_per_hook = BTreeMap::<String, usize>::new();
+    for base in structured
+        .chains
+        .iter()
+        .filter_map(|chain| chain.base.as_ref())
+    {
+        *chains_per_hook
+            .entry(format!("{:?}", base.hook))
+            .or_default() += 1;
+    }
+    *chains_per_hook.entry("Input".into()).or_default() += 1;
+    if layout_v2::has_forward_chain(plan) {
+        *chains_per_hook.entry("Forward".into()).or_default() += 1;
+    }
+    if let Some((hook, count)) = chains_per_hook.iter().find(|(_, count)| **count > 1) {
+        let mut unreadable = structured.unreadable_statements();
+        unreadable.extend(structured.unanalysable.iter().cloned());
+        return Err(backend_error(&format!(
+            "the live ruleset holds statements this analysis cannot read ({}), so the {count} base chains on the {hook} hook cannot be ordered; resolve them in their owning tool, then rediscover, re-plan, bind, and Apply",
+            unreadable.join("; ")
+        )));
+    }
+    Ok(())
+}
+
+/// One consistent firewall capture, or a refusal saying why there is none.
+fn capture(scope: manyfw_linux::CaptureScope) -> TxResult<manyfw_linux::CapturedFirewall> {
+    manyfw_linux::capture_firewall(scope).map_err(capture_error)
+}
+
+fn capture_error(error: manyfw_linux::FirewallObservationError) -> TransactionError {
+    backend_error(&format!(
+        "the firewall state cannot be captured consistently: {error:?}"
+    ))
 }
 
 /// Pure structural/ownership validation of a plan against an observed ruleset.
@@ -891,13 +971,20 @@ impl NftBackend {
                     &value, plan, checkpoint, &request, &identity,
                 );
             }
-            std::thread::sleep(Duration::from_millis(100));
+            // The deadline already runs: poll finely, so the wait for the
+            // acknowledgement adds little to the mutation window.
+            std::thread::sleep(Duration::from_millis(20));
         }
         Err(backend_error("recovery supervisor did not arm transaction"))
     }
 
     fn change_artifact_for(&self, plan: &TransactionPlan) -> TxResult<ChangeArtifact> {
         self.validate_plan(plan)?;
+        self.change_artifact_after_admission(plan)
+    }
+
+    /// The artifact of a plan the caller has just admitted.
+    fn change_artifact_after_admission(&self, plan: &TransactionPlan) -> TxResult<ChangeArtifact> {
         let replaced_owned_table = match self.inspect_owned_table()? {
             Some(table) => Some(table.handle.ok_or_else(|| {
                 backend_error(
@@ -1377,13 +1464,43 @@ pub(crate) type LiveLinks = Result<
 >;
 
 fn validate_live_forward_targets(plan: &TransactionPlan) -> TxResult<()> {
+    // A plan without a FORWARD chain (every v1 INPUT plan) has no Docker or
+    // bridge binding to revalidate: no Docker discovery, no link dump.
+    if !plan_has_forward_rules(plan) {
+        return Ok(());
+    }
     let docker = discover_live_docker();
     let links = manyfw_linux::link_dumps();
     validate_forward_exemptions(plan, &docker, &links)?;
     if let Some(detail) = check_allow_bridges(plan, &docker, &links)? {
         return Err(backend_error(&detail));
     }
-    validate_forward_docker_targets_with(plan, &docker, verify_forward_nat)
+    // Every publication is verified, and searched for other translations,
+    // in one capture (#65 stage-2 re-audit).
+    if !plan_has_docker_forward_rules(plan) {
+        return Ok(());
+    }
+    let captured = capture(manyfw_linux::CaptureScope {
+        nat: true,
+        observation: false,
+    })?;
+    validate_forward_docker_targets_with(plan, &docker, |mapping| {
+        verify_forward_nat(mapping, &captured)
+    })
+}
+
+/// Whether the plan has a FORWARD rule bound to a Docker publication.
+fn plan_has_docker_forward_rules(plan: &TransactionPlan) -> bool {
+    plan.operations.iter().any(|operation| {
+        matches!(
+            operation.planned_operation,
+            Some(PlanOperation::EnsureRule {
+                path: manyfw_core::backend::PacketPath::Forward,
+                destination: Selector::Docker(_),
+                ..
+            })
+        )
+    })
 }
 
 /// A schema v2 forward default exempts the container bridges planned from
@@ -1500,9 +1617,66 @@ pub(crate) fn check_forward_exemptions(
     }
 }
 
+/// The live attachments `(network, address)` of the publication a schema v2
+/// allow is planned for: the running containers of its identity publishing
+/// its protocol, host address and port, and container port, the addresses
+/// of its family.
+fn live_allow_attachments(
+    operation: &PlanOperation,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+) -> BTreeSet<(String, std::net::IpAddr)> {
+    use manyfw_core::docker::{IpFamily, LifecycleState, OperationalStatus, TransportProtocol};
+    let PlanOperation::EnsureRule {
+        destination: Selector::Docker(selector),
+        family,
+        protocol,
+        host_port: Some(host_port),
+        container_port: Some(container_port),
+        host_address,
+        ..
+    } = operation
+    else {
+        return BTreeSet::new();
+    };
+    let expected_protocol = match protocol {
+        Protocol::Udp => TransportProtocol::Udp,
+        _ => TransportProtocol::Tcp,
+    };
+    let expected_family = match family {
+        AddressFamily::Ipv4 => IpFamily::Ipv4,
+        AddressFamily::Ipv6 => IpFamily::Ipv6,
+    };
+    docker
+        .containers
+        .iter()
+        .filter(|container| {
+            container.operational_status == OperationalStatus::Running
+                && container.lifecycle == LifecycleState::Running
+                && container.logical_identity.as_ref().is_some_and(|identity| {
+                    identity.value == *selector || identity.value == format!("docker:{selector}")
+                })
+        })
+        .flat_map(|container| {
+            container.observed_endpoints.iter().filter(move |endpoint| {
+                endpoint.instance_id == container.instance.id
+                    && endpoint.protocol == expected_protocol
+                    && endpoint.host.port == *host_port
+                    && endpoint.container_port == *container_port
+                    && endpoint.host.address == **host_address
+                    && endpoint.family == expected_family
+            })
+        })
+        .flat_map(|endpoint| endpoint.container_addresses.iter())
+        .filter(|target| target.address.is_ipv4() == (*family == AddressFamily::Ipv4))
+        .map(|target| (target.network.clone(), target.address))
+        .collect()
+}
+
 /// Every schema v2 allow to a published service names its container's
-/// bridge: `Some` when the live bridge of a planned target's network (its
-/// link correlated with the network) is not the planned one.
+/// bridge: `Some` when the bridge of the network the live container is
+/// attached to (its link correlated with that network), or the live
+/// attachment itself, is not the planned one. The live attachment decides:
+/// a container that kept its address on another network has moved.
 pub(crate) fn check_allow_bridges(
     plan: &TransactionPlan,
     docker: &manyfw_core::docker::DockerDiscoveryResult,
@@ -1512,15 +1686,22 @@ pub(crate) fn check_allow_bridges(
         .operations
         .iter()
         .filter_map(|operation| match operation.planned_operation.as_ref() {
-            Some(PlanOperation::EnsureRule {
+            Some(
+                operation @ PlanOperation::EnsureRule {
+                    rule_id,
+                    path: manyfw_core::backend::PacketPath::Forward,
+                    destination: Selector::Docker(_),
+                    action: Action::Allow,
+                    container_targets,
+                    destination_interfaces,
+                    ..
+                },
+            ) => Some((
+                operation,
                 rule_id,
-                path: manyfw_core::backend::PacketPath::Forward,
-                destination: Selector::Docker(_),
-                action: Action::Allow,
                 container_targets,
                 destination_interfaces,
-                ..
-            }) => Some((rule_id, container_targets, destination_interfaces)),
+            )),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -1551,12 +1732,35 @@ pub(crate) fn check_allow_bridges(
             )));
         }
     };
-    for (rule_id, targets, planned) in allows {
-        let live = targets
+    for (operation, rule_id, targets, planned) in allows {
+        let attachments = live_allow_attachments(operation, docker);
+        let planned_attachments = targets
             .iter()
-            .map(|target| {
+            .map(|target| (target.network.clone(), target.address))
+            .collect::<BTreeSet<_>>();
+        if attachments != planned_attachments {
+            let render = |attachments: &BTreeSet<(String, std::net::IpAddr)>| {
+                if attachments.is_empty() {
+                    "none".to_owned()
+                } else {
+                    attachments
+                        .iter()
+                        .map(|(network, address)| format!("{address} on {network}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            };
+            return Ok(Some(format!(
+                "the containers allow rule {rule_id} admits changed their network attachment since planning (planned {}, live {}); Rediscover, re-plan, bind, and Apply",
+                render(&planned_attachments),
+                render(&attachments)
+            )));
+        }
+        let live = attachments
+            .iter()
+            .map(|(network, _)| {
                 networks
-                    .bridge_of(&target.network)
+                    .bridge_of(network)
                     .filter(|bridge| correlated.iter().any(|link| link.name == *bridge))
             })
             .collect::<Option<BTreeSet<_>>>();
@@ -1634,6 +1838,11 @@ pub(crate) struct NatCheck {
     /// the only occurrences exempt from `conflicting` (a translation to the
     /// same target elsewhere is listed there).
     pub(crate) identities: Vec<manyfw_core::backend::VerifiedDnat>,
+    /// The entries of `conflicting` that translate to the publication's own
+    /// container target and port: the same service, whichever manager
+    /// translated it. A drop matches them too and is not refused for them
+    /// (the historical reading); an allow is (#65 stage-2 re-audit).
+    pub(crate) same_target: Vec<String>,
 }
 
 impl NatCheck {
@@ -1643,14 +1852,20 @@ impl NatCheck {
             verified,
             conflicting: Vec::new(),
             identities: Vec::new(),
+            same_target: Vec::new(),
         }
     }
 }
 
-fn verify_forward_nat(mapping: &manyfw_linux::DockerNatMapping) -> TxResult<NatCheck> {
-    let listing = NftBackend.ruleset()?;
+/// The publication's DNAT verified, and the other translations of its port
+/// searched, in the one capture `captured`: its nftables listing and the
+/// frontend dump that correlates with it, never two separate reads.
+fn verify_forward_nat(
+    mapping: &manyfw_linux::DockerNatMapping,
+    captured: &manyfw_linux::CapturedFirewall,
+) -> TxResult<NatCheck> {
     let identities =
-        manyfw_linux::verify_docker_nat_mapping_in(mapping, &listing).map_err(|error| {
+        manyfw_linux::verify_docker_nat_captured(mapping, captured).map_err(|error| {
             backend_error(&format!("live Docker DNAT verification failed: {error:?}"))
         })?;
     let verified = identities.is_some();
@@ -1664,16 +1879,28 @@ fn verify_forward_nat(mapping: &manyfw_linux::DockerNatMapping) -> TxResult<NatC
     } else {
         AddressFamily::Ipv6
     };
-    let conflicting = manyfw_linux::conflicting_port_translations(family, mapping, &identities)
-        .map_err(|error| {
-            backend_error(&format!(
-                "cannot read the destination translations for the published port: {error:?}"
-            ))
-        })?;
+    let translations = |own| {
+        manyfw_linux::conflicting_port_translations_captured(family, mapping, own, captured)
+            .map_err(|error| {
+                backend_error(&format!(
+                    "cannot read the destination translations for the published port: {error:?}"
+                ))
+            })
+    };
+    // Both readings over the same capture: by identity (strict), and by
+    // target (the publication's own target, whichever rule).
+    let conflicting = translations(manyfw_linux::OwnTranslation::Identity(&identities))?;
+    let other_targets = translations(manyfw_linux::OwnTranslation::Target)?;
+    let same_target = conflicting
+        .iter()
+        .filter(|translation| !other_targets.contains(translation))
+        .cloned()
+        .collect();
     Ok(NatCheck {
         verified,
         conflicting,
         identities,
+        same_target,
     })
 }
 
@@ -1892,7 +2119,16 @@ fn check_forward_docker_targets_with(
                     })
                     .flat_map(|endpoint| family_addresses(endpoint))
                     .collect::<BTreeSet<_>>();
-                if observed_targets != planned_targets {
+                // An allow names its container's bridge: its targets'
+                // network attachments must hold too, not only their
+                // addresses.
+                let attachments_moved = *action == Action::Allow
+                    && live_allow_attachments(operation, observed)
+                        != container_targets
+                            .iter()
+                            .map(|target| (target.network.clone(), target.address))
+                            .collect::<BTreeSet<_>>();
+                if observed_targets != planned_targets || attachments_moved {
                     return Ok(Some(format!(
                         "Docker identity, publication, or target addresses changed for {selector} on host port {host_port} since planning; rediscover, re-plan, bind, and Apply"
                     )));
@@ -2003,7 +2239,17 @@ fn check_forward_docker_targets_with(
         };
         for mapping in mappings {
             let nat = verify_nat(&mapping)?;
-            if let Some(translation) = nat.conflicting.first() {
+            // A drop covers the same service whichever manager translated to
+            // its own target (v1's historical reading, kept for every drop);
+            // an allow admits only Docker's verified translation.
+            let conflicting = nat
+                .conflicting
+                .iter()
+                .filter(|translation| {
+                    *action == Action::Allow || !nat.same_target.contains(translation)
+                })
+                .collect::<Vec<_>>();
+            if let Some(translation) = conflicting.first() {
                 return Ok(Some(format!(
                     "another destination translation may apply to {} port {host_port} published by {selector} ({translation}); a FORWARD drop matches every connection translated to that port, whichever manager translated it, so it would block that one too. Remove the translation, then re-plan, bind, and Apply",
                     match expected_protocol {
@@ -3744,13 +3990,25 @@ fn validate_v2_checkpoint_order(objects: &[serde_json::Value]) -> TxResult<()> {
         }
         position += 1;
     }
-    if input.get(position).map(|rule| comment(rule)).as_deref() == Some(layout_v2::INPUT_ICMPV6) {
+    let ipv6_control =
+        input.get(position).map(|rule| comment(rule)).as_deref() == Some(layout_v2::INPUT_ICMPV6);
+    if ipv6_control {
         position += 1;
     }
-    while input
+    // The families the input rules match (a rule names its family through
+    // its family, address, or transport matches).
+    let mut input_rule_families = BTreeSet::new();
+    while let Some(rule) = input
         .get(position)
-        .is_some_and(|rule| comment(rule).starts_with("manyfw-rule-v1-"))
+        .filter(|rule| comment(rule).starts_with("manyfw-rule-v1-"))
     {
+        for expression in rule["expr"].as_array().into_iter().flatten() {
+            if expression.get("match").is_some() {
+                if let Some(family) = validate_checkpoint_match(expression)?.details().1 {
+                    input_rule_families.insert(family);
+                }
+            }
+        }
         position += 1;
     }
     let mut input_defaults = BTreeSet::new();
@@ -3761,9 +4019,32 @@ fn validate_v2_checkpoint_order(objects: &[serde_json::Value]) -> TxResult<()> {
             return Err(invalid());
         }
     }
+    // A deny layout (any default): ManyFW emits the default of every input
+    // family it has a scope for, and its ICMPv6 neighbour-discovery accept
+    // exactly when it has an IPv6 input scope. A checkpoint missing one of
+    // them is not the emitted layout.
+    let family_name = |family: u8| {
+        format!(
+            "{:?}",
+            if family == 4 {
+                CheckpointMatch::Family4
+            } else {
+                CheckpointMatch::Family6
+            }
+        )
+    };
+    let deny_input = |input_defaults: &BTreeSet<String>| {
+        input_defaults.contains(&family_name(6)) == ipv6_control
+            && input_rule_families
+                .iter()
+                .all(|family| input_defaults.contains(&family_name(*family)))
+    };
     // forward
     let forward = chain("forward");
     if forward.is_empty() {
+        if !input_defaults.is_empty() && !deny_input(&input_defaults) {
+            return Err(invalid());
+        }
         return Ok(());
     }
     let mut position = 0;
@@ -3798,6 +4079,16 @@ fn validate_v2_checkpoint_order(objects: &[serde_json::Value]) -> TxResult<()> {
         }
     }
     if exemptions != defaults {
+        return Err(invalid());
+    }
+    // A FORWARD deny default is emitted for both families, with its input
+    // deny layout: removing a whole family's exemption/default pair, or an
+    // input default, does not restore the emitted table.
+    let both = BTreeSet::from([family_name(4), family_name(6)]);
+    if (!defaults.is_empty() && defaults != both)
+        || ((!defaults.is_empty() || !input_defaults.is_empty())
+            && (input_defaults.is_empty() || !deny_input(&input_defaults)))
+    {
         return Err(invalid());
     }
     Ok(())

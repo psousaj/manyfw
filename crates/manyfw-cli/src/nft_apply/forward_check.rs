@@ -51,10 +51,17 @@ pub(crate) fn forward_check() -> Report {
                 &manyfw_linux::link_dumps(),
                 &manyfw_linux::local_delivery(),
                 |docker| {
+                    // One capture for every publication's verification and
+                    // translation search; an inconsistent one is unknown.
+                    let captured = manyfw_linux::capture_firewall(manyfw_linux::CaptureScope {
+                        nat: true,
+                        observation: false,
+                    })
+                    .map_err(super::capture_error)?;
                     check_forward_docker_targets_with(
                         plan,
                         docker,
-                        verify_forward_nat,
+                        |mapping| verify_forward_nat(mapping, &captured),
                         ForwardDrift::Publication,
                     )
                 },

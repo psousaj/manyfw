@@ -94,8 +94,14 @@ ports, and interfaces outside INPUT never rule a rule out there, and neither
 do sources where an unseen source translation may have run first (OUTPUT,
 POSTROUTING, INPUT after priority 100, unplaced hooks). Apply always
 analyses the structured live state.
-A FORWARD allow is rejected by pre-mutation validation even when
-presented in a stale or crafted plan.
+Under schema v1, a FORWARD allow is rejected by pre-mutation validation
+even when presented in a stale or crafted plan. Schema v2 (#65 stage 2)
+plans FORWARD allows, still only in disposable KVM guests and only in the
+v2 layout (a plan carrying connection state). Pre-mutation validation
+admits one only as that layout writes it: a published-service allow
+naming its correlated container bridge and its verified translated
+target, or a `cidr:`/`zone:` allow naming its destination networks. A v1
+plan, or a v2 operation outside that layout, is still rejected.
 
 ## Threat boundaries
 

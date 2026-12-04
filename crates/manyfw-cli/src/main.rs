@@ -809,6 +809,41 @@ fn revalidate_forward_docker(
     bundle: &ApplyBundle,
     current: &manyfw_core::docker::DockerDiscoveryResult,
 ) -> Result<(), String> {
+    // The publications a v2 deny default closes are part of the reviewed
+    // plan (#65 stage-2 re-audit): one published after planning, even on an
+    // unchanged bridge, would be closed without being listed. Recompute
+    // the list on live Docker; any difference is a stale plan.
+    if bundle_has_forward_default(bundle) {
+        if !matches!(
+            current.outcome,
+            manyfw_core::docker::CollectionOutcome::Complete
+                | manyfw_core::docker::CollectionOutcome::Unavailable
+        ) {
+            return Err(
+                "live Docker cannot be observed completely, so the publications the FORWARD default closes cannot be revalidated; rediscover and re-plan"
+                    .into(),
+            );
+        }
+        let live = manyfw_core::backend::publication_closures(&bundle.plan.operations, current);
+        if live != bundle.plan.forward_default_closures {
+            let render = |closures: &[manyfw_core::backend::PublicationClosure]| {
+                if closures.is_empty() {
+                    "none".to_owned()
+                } else {
+                    closures
+                        .iter()
+                        .map(manyfw_core::backend::PublicationClosure::rendered)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                }
+            };
+            return Err(format!(
+                "the Docker publications the FORWARD default closes changed since planning (planned: {}; live: {}); rediscover and re-plan",
+                render(&bundle.plan.forward_default_closures),
+                render(&live)
+            ));
+        }
+    }
     // A FORWARD default and its exemption alone are revalidated by the
     // backend (`validate_live_forward_targets`), which also covers a host
     // without Docker; the publication revalidation below needs Docker.
@@ -846,10 +881,16 @@ fn apply_warnings(
     has_forward_rules: bool,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
+    // Only a plan that observed this host's foreign rules can say they
+    // changed: a planner input built without a firewall observation (no
+    // structured ruleset and no rule, as the synthetic test bundles) never
+    // saw them, and "changed since planning" would be false on an unchanged
+    // host. Apply analyses the live rules either way.
+    let observation = &bundle.input.backend.observation;
+    let observed_foreign_rules = observation.ruleset.is_some() || !observation.rules.is_empty();
     match live_foreign_rules {
-        Ok(live)
-            if nft_apply::foreign_rules_drift(&bundle.input.backend.observation.rules, &live) =>
-        {
+        _ if !observed_foreign_rules => {}
+        Ok(live) if nft_apply::foreign_rules_drift(&observation.rules, &live) => {
             warnings.push(
                 "foreign firewall rules changed since planning; Apply re-checked conflicts against the live state, but the reviewed plan diagnostics may be outdated: rediscover and re-plan to review them"
                     .to_owned(),

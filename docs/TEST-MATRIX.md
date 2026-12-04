@@ -600,6 +600,39 @@ Stage-2 audit regressions (2026-12-04), each with negative tests:
 | Capabilities of generated operations | `v2_generated_operations_require_conntrack_and_interface_matching` |
 | Publications a deny default closes | `v2_deny_default_lists_the_publications_it_closes` |
 
+Stage-2 re-audit regressions (2026-12-04), each with negative tests:
+
+| Finding | Tests |
+| --- | --- |
+| Wildcard DNAT needs a local-destination-only proof | `local_destination_proof::*` (`manyfw-linux`: guarded child chain accepted, unguarded direct base-chain rule and unguarded extra jump refused, iptables `--dst-type LOCAL`), `v2_a_wildcard_dnat_without_its_local_destination_proof_is_not_expected` |
+| NAT verification and translation search on one capture | `single_capture::*` (`manyfw-linux`: listing changed between reads, a nat dump that no longer lines up, replay without further firewall reads) |
+| Unreadable statements keep the chain-ordering gates | `an_unreadable_rule_keeps_the_gates_for_a_deny_only_v2_plan`, `unreadable_statements_are_not_opaque_predicates`, `apply_refuses_unordered_foreign_chains_on_an_unreadable_live_ruleset` |
+| v1 ICMPv6-from-IPv4-only-zone refusal (documented exception) | `v1_icmpv6_from_an_ipv4_only_zone_is_refused_as_a_safety_exception` |
+| Drops keep the same-target reading; v2 allows are strict | `same_target_translations_refuse_allows_but_not_drops`, `by_target_and_identity_readings_differ_only_for_same_target_rules` |
+| Whole deny layout in v2 checkpoints | `v2_checkpoint_grammar_requires_the_whole_deny_layout` |
+| Live network attachment of allow targets | `v2_docker_allow_drift_refuses_apply_and_is_forward_check_drift` |
+| Closures by first-match rules; publication inventory at Apply | `closures_follow_the_effective_first_match_forward_rules`, `a_publication_added_after_planning_refuses_a_default_only_plan` |
+| Foreign-drift warning only for plans that observed foreign rules | `foreign_drift_is_reported_only_for_plans_that_observed_foreign_rules` |
+
+`v2_forward_default_docker_allow_{nftables,iptables}` also records hook
+traversal: a harness-only `issue65_trace` table marks the scenario's flows
+with nftrace, and `<name>-hook-trace.txt` (`nft monitor trace`) must show
+ManyFW's FORWARD chain accepting the published service by its allow rule and
+container egress and container-to-container traffic by its exemption,
+arriving on the container bridge (the `br_netfilter` assumption), not only
+connectivity.
+
+`expired_token_refused` (production-recovery): KVM run 47407740598 failed
+there because Apply with a fixed 2 s deadline expired inside Apply itself on
+the hosted runner. The deadline is now the smallest that covers Apply on the
+runner: the preceding wrong-token Apply's measured wall time (bind and SSH
+included), rounded up, plus `scaled 2`, at least `scaled 3`; both Apply
+durations and the deadline are recorded in `apply-duration.txt`. Apply also
+does less inside the deadline window: the persisted plan is admitted once
+there (it was admitted twice), the recovery-arm acknowledgement is polled
+every 20 ms instead of 100 ms, and plans without a FORWARD chain skip Docker
+discovery and link reads in preflight.
+
 Residual risks the KVM runs must address: the forward exemption assumes that
 `br_netfilter` presents bridged container traffic to the IP forward hook with
 the bridge (not the port) as `iifname`, and that a container's routed egress

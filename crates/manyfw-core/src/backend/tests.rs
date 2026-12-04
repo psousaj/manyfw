@@ -4378,3 +4378,126 @@ fn v2_planner_scenarios_match_versioned_golden_artifacts() {
         crate::test_support::assert_golden("planner", name, &actual);
     }
 }
+
+/// v1 safety exception (owner decision 2026-12-04, #65 stage-2 re-audit):
+/// an ICMPv6 rule from a zone whose subnets are IPv4 only is refused under
+/// schema v1 too. The earlier v1 operation matched only the zone's
+/// interface for IPv6, admitting every IPv6 source on it, more than the
+/// policy names.
+#[test]
+fn v1_icmpv6_from_an_ipv4_only_zone_is_refused_as_a_safety_exception() {
+    let mut fixture = input(CapabilityState::Supported);
+    assert_eq!(fixture.policy.version, 1);
+    let zone = fixture.policy.zones.get_mut("lan").unwrap();
+    zone.subnets = vec!["192.0.2.0/24".parse().unwrap()];
+    assert!(!zone.interfaces.is_empty());
+    let rule = &mut fixture.policy.rules[0];
+    rule.protocol = Protocol::Icmpv6;
+    rule.ports = PortScope::NotApplicable;
+    rule.action = Action::Allow;
+    let plan = Planner::plan(&fixture);
+    assert!(rule_operations(&plan, "r1").is_empty());
+    assert!(
+        blocked_reasons(&plan).contains(&BlockReason::Unknown {
+            detail: "rule r1: protocol icmpv6 (IPv6) and the subnets of its source share no address family, so it matches nothing; add a source subnet of that family or remove the rule".into(),
+        }),
+        "{:?}",
+        plan.applicability
+    );
+    // ICMP from the same zone stays planned, restricted to its subnets.
+    let mut icmp = fixture.clone();
+    icmp.policy.rules[0].protocol = Protocol::Icmp;
+    let plan = Planner::plan(&icmp);
+    assert!(
+        rule_operations(&plan, "r1")
+            .iter()
+            .all(|operation| matches!(
+                operation,
+                PlanOperation::EnsureRule { family: AddressFamily::Ipv4, source_subnets, .. }
+                    if !source_subnets.is_empty()
+            ))
+    );
+    assert!(!rule_operations(&plan, "r1").is_empty());
+}
+
+/// #65 stage-2 re-audit: the closure list follows the effective first-match
+/// FORWARD rules: a `cidr:` allow holding the translated target reopens the
+/// publication, and a higher-priority deny makes it uncertain, never
+/// "closed to every source" or reopened by an allow it shadows.
+#[test]
+fn closures_follow_the_effective_first_match_forward_rules() {
+    let base = || {
+        let mut fixture = planner_golden_input("docker-native-nftables");
+        fixture.policy.version = 2;
+        fixture.policy.default_action = Action::Deny;
+        fixture.policy.rules[0].action = Action::Allow;
+        fixture
+    };
+    let ipv4 = |plan: &DiagnosticPlan| {
+        plan.forward_default_closures
+            .iter()
+            .find(|closure| closure.family == AddressFamily::Ipv4)
+            .cloned()
+            .unwrap()
+    };
+    let target_network = |cidr: &str, action: Action, priority: u32, id: &str| Rule {
+        id: id.into(),
+        source: Selector::Cidr("198.51.100.0/24".parse().unwrap()),
+        destination: Selector::Cidr(cidr.parse().unwrap()),
+        protocol: Protocol::Tcp,
+        ports: PortScope::Specific(vec![crate::PortRange {
+            start: 8080,
+            end: 8080,
+        }]),
+        action,
+        priority,
+    };
+    // A cidr: allow holding the container address, with no docker: allow.
+    let mut cidr = base();
+    cidr.policy.rules = vec![target_network(
+        "172.18.0.0/16",
+        Action::Allow,
+        10,
+        "cidr-allow",
+    )];
+    let plan = Planner::plan(&with_docker_networks(cidr, &[("bridge", "docker0")]));
+    let closure = ipv4(&plan);
+    assert_eq!(closure.allowed_by, vec!["cidr-allow".to_owned()]);
+    assert_eq!(closure.coverage, ClosureCoverage::Reopened);
+    // A cidr: allow for another network does not reopen it.
+    let mut elsewhere = base();
+    elsewhere.policy.rules = vec![target_network("10.9.0.0/16", Action::Allow, 10, "other")];
+    let plan = Planner::plan(&with_docker_networks(elsewhere, &[("bridge", "docker0")]));
+    assert_eq!(ipv4(&plan).coverage, ClosureCoverage::Closed);
+    // A higher-priority deny covering the target shadows the docker: allow
+    // (at least for the sources they share): uncertain, not reopened.
+    let mut shadowed = base();
+    shadowed.policy.rules[0].priority = 20;
+    shadowed.policy.rules.push(target_network(
+        "172.18.0.0/16",
+        Action::Deny,
+        10,
+        "deny-first",
+    ));
+    let plan = Planner::plan(&with_docker_networks(shadowed, &[("bridge", "docker0")]));
+    let closure = ipv4(&plan);
+    assert!(
+        matches!(&closure.coverage, ClosureCoverage::Uncertain { reason }
+            if reason.contains("deny-first") && reason.contains("r1")),
+        "{closure:?}"
+    );
+    assert!(closure.allowed_by.is_empty());
+    assert!(closure.rendered().contains("coverage uncertain"));
+    assert!(!closure.rendered().contains("closed to every source"));
+    // The same deny after the allow: the allow reopens it.
+    let mut after = base();
+    after.policy.rules[0].priority = 10;
+    after.policy.rules.push(target_network(
+        "172.18.0.0/16",
+        Action::Deny,
+        20,
+        "deny-after",
+    ));
+    let plan = Planner::plan(&with_docker_networks(after, &[("bridge", "docker0")]));
+    assert_eq!(ipv4(&plan).coverage, ClosureCoverage::Reopened);
+}

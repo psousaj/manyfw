@@ -431,7 +431,13 @@ that carries no destination networks.
   without subnets (an interface-only zone, `any`) has no subnet constraint
   and spans both. A rule whose protocol and source subnets share no family
   (ICMPv6 from a zone of IPv4 subnets) is refused; it is never planned
-  without a source match.
+  without a source match. This applies to schema v1 too, as a documented
+  safety exception to "v1 keeps its refusals and output exactly" (owner
+  decision 2026-12-04): the earlier v1 operation matched only the zone's
+  interface for IPv6 and so admitted every IPv6 source on it, more than the
+  policy names. Its refusal reads `rule <id>: protocol icmpv6 (IPv6) and the
+  subnets of its source share no address family, so it matches nothing;
+  add a source subnet of that family or remove the rule`.
 - `any` as a source matches every source of both families (no source
   match).
 - **INPUT for `cidr:`/`zone:` destinations.** The rule is also planned on
@@ -454,7 +460,11 @@ that carries no destination networks.
   connections translated to its own container: of two services on one
   bridge, it admits one. The bridge must resolve from Docker's networks and
   correlate with its link (below); an allow whose bridge does not is
-  refused. A FORWARD *drop* never names the bridge or the target, so a
+  refused. A publication that names no host address is verified only
+  through a DNAT that translates local destinations only (`fib daddr type
+  local` on every path to the rule, or iptables' `--dst-type LOCAL` guard on
+  every jump to `DOCKER`, as Docker emits); without that proof the mapping
+  is not verified and the allow is refused. A FORWARD *drop* never names the bridge or the target, so a
   recreated, readdressed, or re-networked container cannot escape it.
 - **Host-network containers.** A container in the host network namespace
   listens on this host's own addresses; an allow to it would be a host-wide
@@ -509,18 +519,34 @@ they close; ManyFW never flushes conntrack.
 
 The plan lists every observed Docker publication a v2 deny default closes
 (`forward_default_closures`: identity, family, protocol, host address and
-port, container port, and the allow rules that reopen it for their sources;
-absent without a FORWARD default). Apply prints the same list in its
+port, container port, the allow rules that reopen it for their sources, and
+its `coverage`; absent without a FORWARD default), by the effective
+first-match FORWARD rules: a rule covers a publication when it is a
+`docker:` rule for it, or a `cidr:`/`zone:` rule whose networks hold its
+translated container address, whose ports admit its container port, and
+whose output interfaces (if any) include its bridge. `closed` means no allow
+covers it; `reopened` lists the allows no covering deny precedes;
+`uncertain` (with the reason) means a covering deny precedes an allow, or an
+allow may not match it (an interface pattern, an unresolved bridge), never
+"closed to every source". Apply and `apply --dry-run` recompute the list on
+live Docker and refuse a plan whose list differs, for example a publication
+added after planning on an unchanged bridge; Apply prints the list in its
 warning and in its JSON output (`forward_default_closures`).
 
 **Ordering of foreign chains.** A schema v2 plan whose foreign ruleset is
-fully observed (structured, every statement read, nothing unanalysable) is
-not refused because several foreign base chains share a hook, nor for
-iptables-save's missing priority metadata: its conflict analysis places
-every base chain by hook and priority (chains of the same or an unknown
-priority in either order), and Apply repeats that analysis on the live
-listing. The plan's explanations name each such hook. Every other plan
-keeps these gates.
+fully read (structured, nothing unanalysable, and no unreadable statement:
+an unreadable expression list or expression, an unknown statement kind, an
+uncorrelated xtables target, an unreadable verdict map or match; a read
+predicate the analysis takes both ways does not count) is not refused
+because several foreign base chains share a hook, nor for iptables-save's
+missing priority metadata: its conflict analysis places every base chain by
+hook and priority (chains of the same or an unknown priority in either
+order), and Apply repeats that analysis on the live listing. The plan's
+explanations name each such hook. Every other plan keeps these gates,
+deny-only plans included, and Apply repeats the completeness test on the
+live listing: a v2 plan meets a live ruleset that is not fully read with a
+hook holding more than one base chain (ManyFW's own included) and is
+refused.
 
 **Apply and verification.** The v1 layout and every v1 refusal are
 unchanged for plans without connection state. Live verification,
@@ -538,11 +564,22 @@ exemption and one default for each family with a FORWARD default. Apply and
   correlation, the same names and ifindexes (a bridge deleted and recreated
   under its name is refused); a plan that exempted only `lo` needs Docker
   still unavailable and no live link that looks like a Docker bridge;
-- revalidate the bridge of every v2 allow, and its exact container targets;
+- revalidate the live network attachment `(network, address)` of every v2
+  allow's targets and the bridge of that live network (a container that
+  kept its address on another network has moved);
 - verify the live DNAT of every Docker FORWARD rule, allows included, and
   locate the verified rules in the listing the conflict analysis reads: only
   those occurrences are the expected rewrite, at their base chain's
-  priority (`docs/specs/nftables-by-default.md`, decision 9);
+  priority (`docs/specs/nftables-by-default.md`, decision 9). Each check
+  reads one consistent capture: the nftables listing, the legacy state, and
+  the iptables-nft frontend dumps, each read once and replayed for every
+  consumer; the listing is read again last and must be unchanged (counters
+  aside), and each frontend nat dump must line up with the listing's nat
+  chains, otherwise Apply refuses and `forward-check` reports `unknown`. The
+  search for other translations of a published port reads it by verdict: a
+  translation to the publication's own container target and port by another
+  manager is the same service and does not refuse a drop (v1 and v2, as
+  before stage 2), while a v2 allow admits only Docker's located DNAT;
 - compare Docker's networks with the planned observation only when the
   plan's operations consume them (a v2 exemption, or an allow naming a
   bridge): a network created between planning and Apply never refuses a v1

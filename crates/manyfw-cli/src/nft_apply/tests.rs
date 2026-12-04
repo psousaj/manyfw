@@ -3706,3 +3706,51 @@ fn goto_to_an_empty_chain_still_refuses_an_allow() {
     validate_foreign_rules(&jumped, &input_allow, &no_legacy())
         .expect("the accept after the jump shadows the drop");
 }
+
+/// #65 stage-2 re-audit, owner decision: a translation to the publication's
+/// own target by another manager is the same service. A drop (v1 and v2
+/// alike) is not refused for it, as before stage 2; a v2 allow is, since it
+/// admits only Docker's verified translation. The same observations go
+/// through both admission paths.
+#[test]
+fn same_target_translations_refuse_allows_but_not_drops() {
+    let observation = forward_target_observation("172.18.0.20", explicit_forward_host());
+    let same_target = "nft ip other-nat pre: dnat".to_owned();
+    let check = |same: bool| {
+        let translation = same_target.clone();
+        move |_: &manyfw_linux::DockerNatMapping| {
+            Ok(NatCheck {
+                verified: true,
+                conflicting: vec![translation.clone()],
+                identities: Vec::new(),
+                same_target: if same {
+                    vec![translation.clone()]
+                } else {
+                    Vec::new()
+                },
+            })
+        }
+    };
+    let drop = forward_target_plan();
+    let mut allow = drop.clone();
+    for operation in &mut allow.operations {
+        if let Some(PlanOperation::EnsureRule { action, .. }) = operation.planned_operation.as_mut()
+        {
+            *action = Action::Allow;
+        }
+    }
+    // The same-target translation: the drop passes, the allow is refused.
+    validate_forward_docker_targets_with(&drop, &observation, check(true)).unwrap();
+    let error =
+        validate_forward_docker_targets_with(&allow, &observation, check(true)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("another destination translation"),
+        "{error}"
+    );
+    // A translation to another target refuses both.
+    for plan in [&drop, &allow] {
+        assert!(validate_forward_docker_targets_with(plan, &observation, check(false)).is_err());
+    }
+}

@@ -80,6 +80,12 @@ pub struct VerifiedDnat {
     pub host_port: u16,
     pub targets: Vec<IpAddr>,
     pub container_port: u16,
+    /// Proof that the rule translates locally destined traffic only (a
+    /// `fib daddr type local` / `--dst-type LOCAL` guard on every path to it,
+    /// as Docker emits). A publication that names no host address is
+    /// expected only with it.
+    #[serde(default)]
+    pub local_only: bool,
 }
 
 /// This host's local sources: its addresses and the prefixes of routes that
@@ -570,6 +576,53 @@ impl ForeignChain {
 type ChainKey = (String, String, String, String);
 
 impl ForeignRuleset {
+    /// Where the listing holds something the parser could not read (#65
+    /// stage-2 re-audit): a statement of unknown effect (an unreadable
+    /// expression list or expression, an unknown statement kind, an
+    /// uncorrelated xtables target, an unreadable verdict map), or a match
+    /// the parser could not read at all (its detail starts with "an
+    /// unreadable"). A predicate that was read but is not modelled
+    /// (`Condition::Opaque` otherwise) is taken both ways by the analysis
+    /// and is not listed.
+    pub fn unreadable_statements(&self) -> Vec<String> {
+        let unreadable_item = |item: &RuleItem| {
+            match item {
+            RuleItem::Statement(Statement::Unknown { .. }) => true,
+            RuleItem::Statement(Statement::VerdictMap { entries }) => entries.iter().any(|entry| {
+                matches!(entry.verdict, Statement::Unknown { .. })
+                    || matches!(&entry.key, Condition::Opaque { detail } if detail.starts_with("an unreadable"))
+            }),
+            RuleItem::Match(Condition::Opaque { detail }) => detail.starts_with("an unreadable"),
+            _ => false,
+        }
+        };
+        let mut found = Vec::new();
+        for chain in &self.chains {
+            for (position, rule) in chain.rules.iter().enumerate() {
+                if rule.items.iter().any(unreadable_item) {
+                    found.push(format!(
+                        "{} {} {} {} rule {}",
+                        chain.source,
+                        chain.family,
+                        chain.table,
+                        chain.name,
+                        rule.handle
+                            .map_or_else(|| format!("#{position}"), |handle| handle.to_string())
+                    ));
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether every statement of every listed rule was read: observed
+    /// statements, nothing unanalysable, nothing unreadable.
+    pub fn fully_read(&self) -> bool {
+        self.statements_observed
+            && self.unanalysable.is_empty()
+            && self.unreadable_statements().is_empty()
+    }
+
     /// Lifts flat rule observations (planner inputs that carry no structured
     /// ruleset) into one base chain per rule. Rewrites are not represented in
     /// such inputs, so the result keeps `statements_observed` false.
@@ -2090,7 +2143,8 @@ impl<'a> Exec<'a> {
             && literal
             && chain.source == "nftables"
             && self.allow.verified_dnat.iter().any(|expected| {
-                expected.table_family == chain.family
+                (expected.local_only || expected.host_address.is_some())
+                    && expected.table_family == chain.family
                     && expected.table == chain.table
                     && expected.chain == chain.name
                     && rule.handle == Some(expected.handle)
@@ -2378,7 +2432,16 @@ fn analyze_allow(
             .cloned()
             .collect();
     }
-    if allow.expected_dnat.is_some() && !allow.destination_known {
+    // Only when every located DNAT proves it translates local destinations
+    // only (otherwise the original destination may be any address).
+    if allow.expected_dnat.is_some()
+        && !allow.destination_known
+        && !allow.verified_dnat.is_empty()
+        && allow
+            .verified_dnat
+            .iter()
+            .all(|expected| expected.local_only)
+    {
         if let Some(Ok(local)) = ruleset
             .local_sources
             .as_ref()

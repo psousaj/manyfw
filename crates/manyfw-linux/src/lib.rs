@@ -7,12 +7,12 @@ mod procfs;
 mod trust;
 
 pub use firewall::{
-    CapturedFirewall, DockerNatEvidence, DockerNatMapping, FirewallObservationError,
-    IptablesNftDumps, LegacyFirewallObservation, conflicting_port_translations,
-    docker_dnat_identity, legacy_observation_from_dump, nft_foreign_ruleset,
-    observe_captured_firewall, observe_firewall, observe_iptables_nft_dumps,
-    observe_legacy_firewall, parse_nft_rule_observations, verify_docker_nat_mapping,
-    verify_docker_nat_mapping_in,
+    CaptureScope, CapturedFirewall, DockerNatEvidence, DockerNatMapping, FirewallObservationError,
+    IptablesNftDumps, LegacyFirewallObservation, OwnTranslation, capture_firewall,
+    conflicting_port_translations_captured, docker_dnat_identity, legacy_observation_from_dump,
+    nft_foreign_ruleset, observe_captured_firewall, observe_firewall, observe_iptables_nft_dumps,
+    observe_legacy_firewall, parse_nft_rule_observations, verify_docker_nat_captured,
+    verify_docker_nat_evidence_captured, verify_docker_nat_mapping,
 };
 pub use trust::executable_trust_violation;
 

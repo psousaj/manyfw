@@ -356,7 +356,13 @@ fn each_probe_refusal_propagates_and_stops_later_checks() {
         (input_only(), INPUT_ONLY_CALLS.as_slice()),
         (with_forward_drop(input_only()), FORWARD_CALLS.as_slice()),
     ];
-    for (input, calls) in cases {
+    for (mut input, calls) in cases {
+        // A plan that observed the host's foreign rules (an empty, fully
+        // observed ruleset), so Apply compares them with the live ones.
+        input.backend.observation.ruleset = Some(manyfw_core::backend::ForeignRuleset {
+            statements_observed: true,
+            ..Default::default()
+        });
         let bundle = bind(&input);
         for (index, failing) in calls.iter().enumerate() {
             let probe = RecordingProbe::new(input.observation.docker()).failing(failing);
@@ -624,4 +630,122 @@ fn schema_v2_dry_run_runs_the_forward_checks_and_names_the_forward_default() {
             .iter()
             .any(|warning| warning.contains("FORWARD drops match"))
     );
+}
+
+/// #65 stage-2 re-audit: a default-only plan (a v2 deny default with no
+/// Docker FORWARD rule) revalidates the publications its default closes. A
+/// publication added after planning on an unchanged bridge is refused as a
+/// stale plan, by Apply and `apply --dry-run` alike.
+#[test]
+fn a_publication_added_after_planning_refuses_a_default_only_plan() {
+    use manyfw_core::docker::{
+        ContainerAddress, ContainerInstance, ContainerObservation, FieldProvenance, HostBinding,
+        IpFamily, LifecycleState, LogicalIdentity, NetworkMode, ObservedPublishedEndpoint,
+        OperationalStatus, PublicationMechanism, TransportProtocol,
+    };
+    let input = schema_v2_input();
+    let plan = Planner::plan(&input);
+    assert_eq!(plan.applicability, PlanApplicability::Applicable);
+    let bundle = crate::ApplyBundle {
+        input: input.clone(),
+        plan,
+        owned_state_binding: None,
+    };
+    assert!(!crate::bundle_has_docker_forward_rules(&bundle, None));
+    let planned = input.observation.docker();
+    crate::revalidate_forward_docker(&bundle, &planned).unwrap();
+    // The same bridge, a new publication.
+    let mut live = planned.clone();
+    live.containers.push(ContainerObservation {
+        logical_identity: Some(LogicalIdentity {
+            value: "docker:late".into(),
+            source: docker::IdentitySource::ManyfwLabel,
+        }),
+        instance: ContainerInstance {
+            id: "late-1".into(),
+            replica_key: "late".into(),
+        },
+        lifecycle: LifecycleState::Running,
+        operational_status: OperationalStatus::Running,
+        network_mode: NetworkMode::Bridge,
+        configured_publications: Vec::new(),
+        observed_endpoints: vec![ObservedPublishedEndpoint {
+            instance_id: "late-1".into(),
+            host: HostBinding {
+                address: None,
+                port: 9090,
+            },
+            container_port: 80,
+            container_addresses: vec![ContainerAddress {
+                network: "bridge".into(),
+                address: "172.17.0.9".parse().unwrap(),
+                provenance: FieldProvenance::DockerInspection,
+            }],
+            protocol: TransportProtocol::Tcp,
+            family: IpFamily::Ipv4,
+            network_mode: NetworkMode::Bridge,
+            mechanism: PublicationMechanism::Nat,
+            provenance: FieldProvenance::PortBinding,
+        }],
+    });
+    let error = crate::revalidate_forward_docker(&bundle, &live).unwrap_err();
+    assert!(
+        error.contains("publications the FORWARD default closes changed")
+            && error.contains("docker:late"),
+        "{error}"
+    );
+    // Live Docker not completely observed: cannot revalidate.
+    let mut partial = planned.clone();
+    partial.outcome = docker::CollectionOutcome::Partial;
+    assert!(crate::revalidate_forward_docker(&bundle, &partial).is_err());
+}
+
+/// KVM run 47407740598: Apply warned "foreign firewall rules changed since
+/// planning" on an unchanged guest. The plan (a synthetic bundle) had never
+/// observed the guest's foreign rules; only a plan that did compares them.
+#[test]
+fn foreign_drift_is_reported_only_for_plans_that_observed_foreign_rules() {
+    let live = vec![ObservedFirewallRule {
+        family: AddressFamily::Ipv4,
+        table: "filter".into(),
+        chain: "FORWARD".into(),
+        hook: Hook::Forward,
+        priority: Some(0),
+        handle: Some(4),
+        owner: Ownership::Unknown,
+        verdict: manyfw_core::backend::ObservedRuleVerdict::PolicyDrop,
+        source_subnets: Vec::new(),
+        destination_subnets: Vec::new(),
+        protocol: None,
+        destination_ports: Vec::new(),
+        input_interfaces: Vec::new(),
+        address_family: None,
+        analyzable: true,
+    }];
+    let drift = |input: &PlannerInput| {
+        let bundle = crate::ApplyBundle {
+            input: input.clone(),
+            plan: Planner::plan(input),
+            owned_state_binding: None,
+        };
+        crate::apply_warnings(&bundle, Ok(live.clone()), false)
+            .iter()
+            .any(|warning| warning.contains("changed since planning"))
+    };
+    let mut unobserved = input_only();
+    unobserved.backend.observation.ruleset = None;
+    unobserved.backend.observation.rules.clear();
+    assert!(
+        !drift(&unobserved),
+        "a synthetic bundle never saw these rules"
+    );
+    let mut observed = unobserved.clone();
+    observed.backend.observation.ruleset = Some(manyfw_core::backend::ForeignRuleset {
+        statements_observed: true,
+        ..Default::default()
+    });
+    assert!(drift(&observed), "an observed plan that saw none of them");
+    let mut same = observed.clone();
+    same.backend.observation.rules = live.clone();
+    assert!(!drift(&same), "the same rules as planned");
 }

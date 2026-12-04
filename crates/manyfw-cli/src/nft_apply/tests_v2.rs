@@ -785,32 +785,130 @@ fn v2_docker_allow_matches_its_translated_target_not_the_bridge_alone() {
 fn v2_docker_allow_drift_refuses_apply_and_is_forward_check_drift() {
     use manyfw_core::docker::CollectionOutcome;
     let plan = golden_plan(DOCKER_GOLDEN);
-    // The golden's containers are on network `bridge` (docker0).
-    let docker = |bridge: &str| {
-        let mut docker = docker_with_networks(&[bridge], CollectionOutcome::Complete);
-        docker.networks.as_mut().unwrap().networks[0].name = "bridge".into();
+    // Docker with the golden's publications live, each target attached to
+    // `network_of(address)`, and networks `bridge` (docker0) and `other`
+    // (br-0123456789ab).
+    let docker = |network_of: &dyn Fn(std::net::IpAddr) -> String| {
+        let mut docker =
+            docker_with_networks(&["docker0", "br-0123456789ab"], CollectionOutcome::Complete);
+        let networks = &mut docker.networks.as_mut().unwrap().networks;
+        networks[0].name = "bridge".into();
+        networks[1].name = "other".into();
+        docker.containers = vec![published_containers(&plan, network_of)];
         docker
     };
+    let links = || links(&["docker0", "br-0123456789ab"], &[100, 101]);
+    let on_bridge = |_: std::net::IpAddr| "bridge".to_owned();
     assert_eq!(
-        check_allow_bridges(&plan, &docker("docker0"), &links(&["docker0"], &[100])).unwrap(),
+        check_allow_bridges(&plan, &docker(&on_bridge), &links()).unwrap(),
         None
     );
-    let moved = check_allow_bridges(
-        &plan,
-        &docker("br-0123456789ab"),
-        &links(&["br-0123456789ab"], &[100]),
-    )
-    .unwrap();
+    // The same addresses, now attached to `other`, both networks present:
+    // the planned network's bridge would still resolve, the live one is
+    // another.
+    let on_other = |_: std::net::IpAddr| "other".to_owned();
+    let moved = check_allow_bridges(&plan, &docker(&on_other), &links()).unwrap();
     assert!(
-        moved
-            .as_deref()
-            .is_some_and(|detail| detail.contains("planned docker0")),
+        moved.as_deref().is_some_and(
+            |detail| detail.contains("network attachment") && detail.contains("on other")
+        ),
         "{moved:?}"
     );
-    assert!(check_allow_bridges(&plan, &docker("docker0"), &Err("unreadable".into())).is_err());
-    let mut unobserved = docker("docker0");
+    // The publication check (Apply and forward-check) sees it too.
+    for drift in [ForwardDrift::Targets, ForwardDrift::Publication] {
+        let detail = check_forward_docker_targets_with(
+            &plan,
+            &docker(&on_other),
+            |_| Ok(NatCheck::verified(true)),
+            drift,
+        )
+        .unwrap();
+        assert!(detail.is_some(), "{drift:?}");
+        assert_eq!(
+            check_forward_docker_targets_with(
+                &plan,
+                &docker(&on_bridge),
+                |_| Ok(NatCheck::verified(true)),
+                drift,
+            )
+            .unwrap(),
+            None,
+            "{drift:?}"
+        );
+    }
+    assert!(check_allow_bridges(&plan, &docker(&on_bridge), &Err("unreadable".into())).is_err());
+    let mut unobserved = docker(&on_bridge);
     unobserved.networks = None;
-    assert!(check_allow_bridges(&plan, &unobserved, &links(&["docker0"], &[100])).is_err());
+    assert!(check_allow_bridges(&plan, &unobserved, &links()).is_err());
+}
+
+/// A running container publishing every Docker FORWARD rule of `plan`, each
+/// target attached to `network_of(address)`.
+fn published_containers(
+    plan: &TransactionPlan,
+    network_of: &dyn Fn(std::net::IpAddr) -> String,
+) -> manyfw_core::docker::ContainerObservation {
+    use manyfw_core::docker::{
+        ContainerAddress, ContainerInstance, ContainerObservation, FieldProvenance, HostBinding,
+        IpFamily, LifecycleState, LogicalIdentity, NetworkMode, ObservedPublishedEndpoint,
+        OperationalStatus, PublicationMechanism, TransportProtocol,
+    };
+    let endpoints = plan
+        .operations
+        .iter()
+        .filter_map(|operation| match operation.planned_operation.as_ref() {
+            Some(PlanOperation::EnsureRule {
+                path: PacketPath::Forward,
+                destination: Selector::Docker(_),
+                family,
+                host_port: Some(host_port),
+                container_port: Some(container_port),
+                host_address,
+                container_targets,
+                ..
+            }) => Some(ObservedPublishedEndpoint {
+                instance_id: "web-1".into(),
+                host: HostBinding {
+                    address: **host_address,
+                    port: *host_port,
+                },
+                container_port: *container_port,
+                container_addresses: container_targets
+                    .iter()
+                    .map(|target| ContainerAddress {
+                        network: network_of(target.address),
+                        address: target.address,
+                        provenance: FieldProvenance::DockerInspection,
+                    })
+                    .collect(),
+                protocol: TransportProtocol::Tcp,
+                family: if *family == AddressFamily::Ipv4 {
+                    IpFamily::Ipv4
+                } else {
+                    IpFamily::Ipv6
+                },
+                network_mode: NetworkMode::Bridge,
+                mechanism: PublicationMechanism::Nat,
+                provenance: FieldProvenance::PortBinding,
+            }),
+            _ => None,
+        })
+        .collect();
+    ContainerObservation {
+        logical_identity: Some(LogicalIdentity {
+            value: "docker:web".into(),
+            source: manyfw_core::docker::IdentitySource::ManyfwLabel,
+        }),
+        instance: ContainerInstance {
+            id: "web-1".into(),
+            replica_key: "web".into(),
+        },
+        lifecycle: LifecycleState::Running,
+        operational_status: OperationalStatus::Running,
+        network_mode: NetworkMode::Bridge,
+        configured_publications: Vec::new(),
+        observed_endpoints: endpoints,
+    }
 }
 
 /// #65 stage-2 audit: a v2 `docker:` destination is on INPUT only for a
@@ -1031,4 +1129,101 @@ fn forward_check_verifies_the_v2_bindings() {
             .unwrap()
             .is_some_and(|detail| detail.contains("stale"))
     );
+}
+
+/// #65 stage-2 re-audit: Apply repeats the planner's completeness test on
+/// the live listing; with an unreadable statement, a hook with more than one
+/// base chain is refused for a v2 plan.
+#[test]
+fn apply_refuses_unordered_foreign_chains_on_an_unreadable_live_ruleset() {
+    let plan = golden_plan(CIDR_GOLDEN);
+    let dumps = manyfw_linux::IptablesNftDumps::default();
+    let legacy = manyfw_linux::LegacyFirewallObservation::default();
+    let listing = |expr: Value| {
+        json!({"nftables":[
+            {"table":{"family":"inet","name":"site","handle":3}},
+            {"chain":{"family":"inet","table":"site","name":"in","hook":"input","prio":0,"type":"filter","policy":"accept"}},
+            {"rule":{"family":"inet","table":"site","chain":"in","handle":4,"expr":expr}}
+        ]})
+    };
+    // Read, and a match taken both ways (a named set): fully read.
+    let read = listing(json!([
+        {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":"@ports"}},
+        {"accept":null}
+    ]));
+    refuse_unordered_foreign_chains(&plan, &read, &dumps, &legacy).unwrap();
+    // An unreadable expression list: the foreign input chain and ManyFW's
+    // own share the hook, refused.
+    let unreadable = listing(json!({"not":"a list"}));
+    let error = refuse_unordered_foreign_chains(&plan, &unreadable, &dumps, &legacy).unwrap_err();
+    assert!(error.to_string().contains("cannot be ordered"), "{error}");
+    // A v1 plan keeps its own gates; this check is for v2 plans only.
+    let mut v1 = plan.clone();
+    v1.operations.retain(|operation| {
+        !matches!(
+            operation.planned_operation,
+            Some(PlanOperation::ConnectionState { .. })
+        )
+    });
+    refuse_unordered_foreign_chains(&v1, &unreadable, &dumps, &legacy).unwrap();
+}
+
+/// #65 stage-2 re-audit: a deny layout's checkpoint holds every family's
+/// FORWARD exemption/default pair and its input defaults; an allow-default
+/// layout (no defaults) stays admissible.
+#[test]
+fn v2_checkpoint_grammar_requires_the_whole_deny_layout() {
+    let plan = golden_plan(CIDR_GOLDEN);
+    let listing = listed(&plan);
+    ensure_restorable_owned_table(Some(&listing.to_string())).unwrap();
+    let without = |listing: &Value, drop: &dyn Fn(&Value) -> bool| {
+        let mut listing = listing.clone();
+        listing["nftables"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|object| !drop(&object["rule"]));
+        listing
+    };
+    let comment = |rule: &Value| rule["comment"].as_str().unwrap_or_default().to_owned();
+    let family6 = |rule: &Value| rule["expr"][0]["match"]["right"] == "ipv6";
+    let refused = |listing: &Value, label: &str| {
+        assert_eq!(
+            validate_reboot_checkpoint_json(&listing.to_string()),
+            Err(TransactionError::CorruptCheckpoint),
+            "{label}"
+        );
+        assert!(
+            ensure_restorable_owned_table(Some(&listing.to_string())).is_err(),
+            "{label}"
+        );
+    };
+    // The whole IPv6 pair removed: exemptions and defaults still agree, but
+    // the emitted layout has both families.
+    let no_ipv6_pair = without(&listing, &|rule| {
+        rule["chain"] == "forward"
+            && (comment(rule).starts_with(EXEMPTION_PREFIX)
+                || comment(rule).starts_with("manyfw-default-v1-"))
+            && family6(rule)
+    });
+    refused(&no_ipv6_pair, "a whole IPv6 exemption/default pair removed");
+    // An input default removed from the deny layout (each family alone).
+    for ipv6 in [false, true] {
+        let no_input_default = without(&listing, &|rule| {
+            rule["chain"] == "input"
+                && comment(rule).starts_with("manyfw-default-v1-")
+                && family6(rule) == ipv6
+        });
+        refused(
+            &no_input_default,
+            &format!("input default removed (ipv6: {ipv6})"),
+        );
+    }
+    // Every default and exemption removed: an allow-default v2 layout,
+    // still admissible.
+    let allow_default = without(&listing, &|rule| {
+        comment(rule).starts_with(EXEMPTION_PREFIX)
+            || comment(rule).starts_with("manyfw-default-v1-")
+    });
+    validate_reboot_checkpoint_json(&allow_default.to_string()).unwrap();
+    ensure_restorable_owned_table(Some(&allow_default.to_string())).unwrap();
 }

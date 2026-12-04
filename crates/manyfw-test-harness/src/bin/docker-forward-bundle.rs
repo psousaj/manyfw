@@ -113,14 +113,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             format!("published endpoint has no observed {family:?} container target").into(),
         );
     }
-    let verified_rule = verify_live_nft_dnat(
-        host_address,
-        endpoint.host.port,
-        endpoint.protocol,
-        endpoint.container_port,
-        source,
-        &targets,
-    )?;
+    // One consistent capture (#65 stage-2 re-audit): the DNAT evidence, the
+    // backend observation, the owned table, and the located DNAT identities
+    // all come from the same listing and the dumps that line up with it.
+    let captured = manyfw_linux::capture_firewall(manyfw_linux::CaptureScope {
+        nat: true,
+        observation: true,
+    })
+    .map_err(|error| std::io::Error::other(format!("firewall capture failed: {error:?}")))?;
+    let mapping = manyfw_linux::DockerNatMapping {
+        host_address: Some(host_address),
+        host_port: endpoint.host.port,
+        protocol: endpoint.protocol,
+        container_port: endpoint.container_port,
+        source_subnets: vec![source],
+        targets: targets.clone(),
+    };
+    let verified_rule = verified_dnat_evidence(&mapping, &captured)?;
     // The Engine reports host bindings but cannot identify DNAT vs a proxy.
     // Only enrich this test planner input after the exact live nftables DNAT
     // rule has been verified above; production discovery remains conservative.
@@ -155,7 +164,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let snapshot: manyfw_core::snapshot::ObservationSnapshot =
         serde_json::from_value(snapshot_value)?;
 
-    let mut backend = manyfw_linux::observe_firewall()
+    let mut backend = manyfw_linux::observe_captured_firewall(&captured)
         .capability_observations()
         .into_iter()
         .find(|candidate| candidate.observation.backend == BackendKind::Nftables)
@@ -167,21 +176,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("live nftables runtime capability is incomplete".into());
     }
-    let table_output = Command::new("nft")
-        .args(["--json", "list", "table", "inet", "manyfw"])
-        .output()?;
-    if !table_output.status.success() {
-        return Err("the live ManyFW table could not be verified".into());
-    }
-    let table_document: serde_json::Value = serde_json::from_slice(&table_output.stdout)?;
+    let ruleset = captured
+        .listing()
+        .map_err(|error| std::io::Error::other(format!("captured listing: {error:?}")))?;
+    // The `inet manyfw` objects of the captured listing.
+    let table_document = serde_json::json!({"nftables": ruleset
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            ["table", "chain", "rule"].iter().any(|kind| {
+                entry.get(*kind).is_some_and(|object| {
+                    object["family"] == "inet"
+                        && (object["table"] == "manyfw"
+                            || (*kind == "table" && object["name"] == "manyfw"))
+                })
+            })
+        })
+        .cloned()
+        .collect::<Vec<_>>()});
     let owned_chains = verify_owned_table(&table_document)?;
-    let ruleset_output = Command::new("nft")
-        .args(["--json", "list", "ruleset"])
-        .output()?;
-    if !ruleset_output.status.success() {
-        return Err("the live nftables ruleset could not be verified".into());
-    }
-    let ruleset: serde_json::Value = serde_json::from_slice(&ruleset_output.stdout)?;
     let colliding_tables = ruleset
         .get("nftables")
         .and_then(serde_json::Value::as_array)
@@ -203,19 +218,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The verified DNAT rule, located in the listing the plan's analysis
     // reads, is the expected rewrite of the v2 allow (#65 stage-2 audit).
     let verified_dnat = if v2.is_some() {
-        manyfw_linux::verify_docker_nat_mapping_in(
-            &manyfw_linux::DockerNatMapping {
-                host_address: Some(host_address),
-                host_port: endpoint.host.port,
-                protocol: endpoint.protocol,
-                container_port: endpoint.container_port,
-                source_subnets: vec![source],
-                targets: targets.clone(),
-            },
-            &ruleset,
-        )
-        .map_err(|error| std::io::Error::other(format!("DNAT location failed: {error:?}")))?
-        .ok_or("the verified Docker DNAT rule cannot be located in the live listing")?
+        manyfw_linux::verify_docker_nat_captured(&mapping, &captured)
+            .map_err(|error| std::io::Error::other(format!("DNAT location failed: {error:?}")))?
+            .ok_or("the verified Docker DNAT rule cannot be located in the captured listing")?
     } else {
         Vec::new()
     };
@@ -254,23 +259,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn verify_live_nft_dnat(
-    host: IpAddr,
-    host_port: u16,
-    protocol: TransportProtocol,
-    container_port: u16,
-    source: ipnet::IpNet,
-    targets: &[IpAddr],
+fn verified_dnat_evidence(
+    mapping: &manyfw_linux::DockerNatMapping,
+    captured: &manyfw_linux::CapturedFirewall,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    let evidence = manyfw_linux::verify_docker_nat_mapping(&manyfw_linux::DockerNatMapping {
-        host_address: Some(host),
-        host_port,
-        protocol,
-        container_port,
-        source_subnets: vec![source],
-        targets: targets.to_vec(),
-    })
-    .map_err(|error| std::io::Error::other(format!("DNAT verification failed: {error:?}")))?;
+    let evidence = manyfw_linux::verify_docker_nat_evidence_captured(mapping, captured)
+        .map_err(|error| std::io::Error::other(format!("DNAT verification failed: {error:?}")))?;
     evidence
         .map(|evidence| match evidence {
             manyfw_linux::DockerNatEvidence::NftRules(rules) => {

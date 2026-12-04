@@ -262,7 +262,8 @@
       "container_port": 8080,
       "allowed_by": [
         "r1"
-      ]
+      ],
+      "coverage": "reopened"
     },
     {
       "identity": "docker:web",
@@ -273,7 +274,8 @@
       "container_port": 8443,
       "allowed_by": [
         "r1"
-      ]
+      ],
+      "coverage": "reopened"
     }
   ]
 }

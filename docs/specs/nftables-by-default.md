@@ -461,11 +461,15 @@ container tuple through every chain after it, and a chain whose order
 relative to it is unknown sees both; that DNAT's pre-image is the
 publication traffic itself (it keeps the source and turns exactly the
 publication tuple into the container tuple), which the main pass already
-follows, so skipping it as a rewrite loses no packet. The same identities
-bound Apply's search for other translations of the published port and
-protocol (`conflicting_port_translations`): only the located occurrences are
-exempt, so another rule translating to the same target, for drops as for
-allows, is another translation and refuses.
+follows, so skipping it as a rewrite loses no packet. Apply's search for
+other translations of the published port and protocol
+(`conflicting_port_translations_captured`, over the same capture as the
+verifier) reads them by verdict (owner decision, #65 stage-2 re-audit): for
+a v2 *allow* only the located occurrences are exempt, so another rule
+translating to the same target is another translation and refuses; for a
+*drop* (v1 and v2 alike) every translation to the publication's own
+container target and port is exempt, as before stage 2, since the drop
+covers that same service whichever manager translated to it.
 
 **10. Output interface (modelled for FORWARD allows).** `oifname` and
 iptables `-o` are read as an output-interface condition (patterns and sets

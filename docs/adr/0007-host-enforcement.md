@@ -333,6 +333,25 @@ Decisions and interpretations from the stage-2 adversarial audit
   metadata; their conflict analysis orders the chains and Apply repeats it
   live. Other plans keep these gates.
 
+Decisions from the stage-2 re-audit (2026-12-04; owner decisions marked):
+
+- Owner decision, v1 exception to "v1 keeps its refusals exactly": a v1
+  ICMPv6 rule from a zone whose subnets are IPv4 only is refused, as in v2.
+  Reason: the earlier v1 operation matched only the zone's interface for
+  IPv6 and admitted every IPv6 source on it, more than the policy names
+  (over-admission). The refusal and its message are pinned by a v1
+  regression test.
+- Owner decision: publication drops (v1, and v2 drops alike) keep the
+  historical reading of another manager's translation to the publication's
+  own container target: the same service, not a conflict. v2 allows admit
+  only Docker's verified, located DNAT.
+- "Fully observed" means fully read: an unreadable statement anywhere keeps
+  the chain-ordering gates, also for deny-only plans, and Apply repeats the
+  test on the live listing.
+- A wildcard publication (no host address) is verified only through a
+  local-destination-only DNAT path (Docker's `fib daddr type local` /
+  `--dst-type LOCAL` guard).
+
 The output chain accepts `oifname "lo"` and established/related traffic, then
 runs the explicit rules, with chain policy `accept`. A new deny applies to
 *new* connections; established connections survive until they close, and

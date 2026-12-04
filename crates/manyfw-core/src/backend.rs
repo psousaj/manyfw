@@ -747,8 +747,25 @@ pub struct PublicationClosure {
     pub host_address: Option<IpAddr>,
     pub host_port: u16,
     pub container_port: u16,
-    /// The allow rules that admit it for their sources.
+    /// The allow rules that admit it for their sources, by effective first
+    /// match: no covering deny precedes them.
     pub allowed_by: Vec<String>,
+    /// What the first-match FORWARD rules leave of it.
+    pub coverage: ClosureCoverage,
+}
+
+/// What the FORWARD rules leave of a publication the deny default closes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosureCoverage {
+    /// No allow covers it: closed to every source.
+    Closed,
+    /// Reopened for the sources of `allowed_by`.
+    Reopened,
+    /// An allow that may cover it is preceded by a covering deny, or may
+    /// not cover it (an interface pattern, an unresolved bridge): which
+    /// sources still reach it is not proved.
+    Uncertain { reason: String },
 }
 
 impl PublicationClosure {
@@ -771,24 +788,125 @@ impl PublicationClosure {
                 IpAddr::V4(address) => address.to_string(),
             },
         );
-        let reopened = if self.allowed_by.is_empty() {
-            "closed to every source".to_owned()
-        } else {
-            format!(
+        let state = match &self.coverage {
+            ClosureCoverage::Closed => "closed to every source".to_owned(),
+            ClosureCoverage::Reopened => format!(
                 "closed except to the sources of rule(s) {}",
                 self.allowed_by.join(", ")
-            )
+            ),
+            ClosureCoverage::Uncertain { reason } => format!(
+                "coverage uncertain ({reason}){}",
+                if self.allowed_by.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; reopened at least for the sources of rule(s) {}",
+                        self.allowed_by.join(", ")
+                    )
+                }
+            ),
         };
         format!(
-            "{} {address}:{}/{protocol} (container port {}): {reopened}",
+            "{} {address}:{}/{protocol} (container port {}): {state}",
             self.identity, self.host_port, self.container_port
         )
     }
 }
 
+/// Whether a FORWARD rule matches a publication's forwarded traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Covers {
+    Yes,
+    Maybe,
+    No,
+}
+
+/// Whether FORWARD `operation` matches the publication's translated
+/// traffic: a Docker rule for that exact publication, or a `cidr:`/`zone:`
+/// rule whose networks hold a container address, whose protocol and ports
+/// admit the container port, and whose output interfaces (if any) include
+/// the container's bridge (`bridges`; `None` when unresolved).
+#[allow(clippy::too_many_arguments)]
+fn rule_covers_publication(
+    operation: &PlanOperation,
+    family: AddressFamily,
+    protocol: Protocol,
+    host_address: Option<IpAddr>,
+    host_port: u16,
+    container_port: u16,
+    targets: &[IpAddr],
+    bridges: Option<&BTreeSet<String>>,
+) -> Covers {
+    let PlanOperation::EnsureRule {
+        path: PacketPath::Forward,
+        family: rule_family,
+        protocol: rule_protocol,
+        destination,
+        host_port: rule_host_port,
+        container_port: rule_container_port,
+        host_address: rule_host_address,
+        ports,
+        destination_subnets,
+        destination_interfaces,
+        ..
+    } = operation
+    else {
+        return Covers::No;
+    };
+    if *rule_family != family || *rule_protocol != protocol {
+        return Covers::No;
+    }
+    if matches!(destination, Selector::Docker(_)) && destination_subnets.is_empty() {
+        let same = *rule_host_port == Some(host_port)
+            && *rule_container_port == Some(container_port)
+            && (**rule_host_address).filter(|address| !address.is_unspecified()) == host_address;
+        return if same { Covers::Yes } else { Covers::No };
+    }
+    if destination_subnets.is_empty()
+        || !targets.iter().any(|target| {
+            destination_subnets
+                .iter()
+                .any(|network| network.contains(target))
+        })
+    {
+        return Covers::No;
+    }
+    let port_admitted = match ports {
+        PortScope::Any => true,
+        PortScope::Specific(ranges) => ranges
+            .iter()
+            .any(|range| range.start <= container_port && container_port <= range.end),
+        PortScope::NotApplicable => false,
+    };
+    if !port_admitted {
+        return Covers::No;
+    }
+    if destination_interfaces.is_empty() {
+        return Covers::Yes;
+    }
+    let Some(bridges) = bridges else {
+        return Covers::Maybe;
+    };
+    if destination_interfaces.iter().any(
+        |interface| matches!(interface, InterfaceSelector::Exact(name) if bridges.contains(name)),
+    ) {
+        Covers::Yes
+    } else if destination_interfaces
+        .iter()
+        .any(|interface| matches!(interface, InterfaceSelector::Glob(_)))
+    {
+        Covers::Maybe
+    } else {
+        Covers::No
+    }
+}
+
 /// The publications a v2 FORWARD deny default closes (see
-/// [`PublicationClosure`]); empty without a FORWARD deny default.
-fn forward_default_closures(
+/// [`PublicationClosure`]), by the effective first-match FORWARD rules;
+/// empty without a FORWARD deny default. Apply recomputes it on live Docker
+/// and refuses a plan whose list differs (a publication added after
+/// planning, even on an unchanged bridge).
+pub fn publication_closures(
     operations: &[PlanOperation],
     docker: &docker::DockerDiscoveryResult,
 ) -> Vec<PublicationClosure> {
@@ -805,6 +923,22 @@ fn forward_default_closures(
     if !closes {
         return Vec::new();
     }
+    let mut forward_rules = operations
+        .iter()
+        .filter(|operation| {
+            matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    path: PacketPath::Forward,
+                    ..
+                }
+            )
+        })
+        .collect::<Vec<_>>();
+    forward_rules.sort_by_key(|operation| match operation {
+        PlanOperation::EnsureRule { priority, .. } => *priority,
+        _ => u32::MAX,
+    });
     let mut closures = Vec::new();
     for container in &docker.containers {
         if container.lifecycle != docker::LifecycleState::Running {
@@ -837,39 +971,88 @@ fn forward_default_closures(
                 .host
                 .address
                 .filter(|address| !address.is_unspecified());
+            let protocol = match endpoint.protocol {
+                docker::TransportProtocol::Tcp => Protocol::Tcp,
+                docker::TransportProtocol::Udp => Protocol::Udp,
+            };
             for family in families {
-                let protocol = match endpoint.protocol {
-                    docker::TransportProtocol::Tcp => Protocol::Tcp,
-                    docker::TransportProtocol::Udp => Protocol::Udp,
-                };
-                let mut allowed_by = operations
+                let in_family =
+                    |address: &IpAddr| address.is_ipv4() == (family == AddressFamily::Ipv4);
+                let targets = endpoint
+                    .container_addresses
                     .iter()
-                    .filter_map(|operation| match operation {
-                        PlanOperation::EnsureRule {
-                            rule_id,
-                            path: PacketPath::Forward,
-                            action: Action::Allow,
-                            destination: Selector::Docker(_),
-                            family: planned_family,
-                            protocol: planned_protocol,
-                            host_port: Some(planned_port),
-                            container_port: Some(planned_container_port),
-                            host_address: planned_address,
-                            ..
-                        } if *planned_family == family
-                            && *planned_protocol == protocol
-                            && *planned_port == endpoint.host.port
-                            && *planned_container_port == endpoint.container_port
-                            && (**planned_address).filter(|address| !address.is_unspecified())
-                                == host_address =>
-                        {
-                            Some(rule_id.clone())
+                    .filter(|target| in_family(&target.address))
+                    .collect::<Vec<_>>();
+                let bridges = docker.networks.as_ref().and_then(|networks| {
+                    targets
+                        .iter()
+                        .map(|target| networks.bridge_of(&target.network))
+                        .collect::<Option<BTreeSet<_>>>()
+                });
+                let addresses = targets
+                    .iter()
+                    .map(|target| target.address)
+                    .collect::<Vec<_>>();
+                let covering = forward_rules
+                    .iter()
+                    .filter_map(|operation| {
+                        let covers = rule_covers_publication(
+                            operation,
+                            family,
+                            protocol,
+                            host_address,
+                            endpoint.host.port,
+                            endpoint.container_port,
+                            &addresses,
+                            bridges.as_ref(),
+                        );
+                        match operation {
+                            PlanOperation::EnsureRule {
+                                rule_id,
+                                action,
+                                priority,
+                                ..
+                            } if covers != Covers::No => {
+                                Some((rule_id, *action, *priority, covers))
+                            }
+                            _ => None,
                         }
-                        _ => None,
                     })
                     .collect::<Vec<_>>();
-                allowed_by.sort();
-                allowed_by.dedup();
+                let mut effective = BTreeSet::new();
+                let mut doubtful = Vec::new();
+                for (rule_id, action, priority, covers) in &covering {
+                    if *action != Action::Allow {
+                        continue;
+                    }
+                    let preceding_deny =
+                        covering
+                            .iter()
+                            .find(|(_, other_action, other_priority, _)| {
+                                *other_action != Action::Allow && other_priority < priority
+                            });
+                    match (covers, preceding_deny) {
+                        (Covers::Yes, None) => {
+                            effective.insert((*rule_id).clone());
+                        }
+                        (_, Some((deny, ..))) => {
+                            doubtful.push(format!("rule {deny} precedes allow rule {rule_id}"))
+                        }
+                        (_, None) => {
+                            doubtful.push(format!("allow rule {rule_id} may not match it"))
+                        }
+                    }
+                }
+                let allowed_by = effective.into_iter().collect::<Vec<_>>();
+                let coverage = if !doubtful.is_empty() {
+                    ClosureCoverage::Uncertain {
+                        reason: doubtful.join("; "),
+                    }
+                } else if allowed_by.is_empty() {
+                    ClosureCoverage::Closed
+                } else {
+                    ClosureCoverage::Reopened
+                };
                 closures.push(PublicationClosure {
                     identity: identity.clone(),
                     family,
@@ -878,6 +1061,7 @@ fn forward_default_closures(
                     host_port: endpoint.host.port,
                     container_port: endpoint.container_port,
                     allowed_by,
+                    coverage,
                 });
             }
         }
@@ -1153,21 +1337,24 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     let mut required_hooks = BTreeSet::new();
     let mut required_priorities = BTreeSet::new();
     let mut policy_priorities = BTreeSet::new();
-    // A schema v2 plan analysed on a fully observed structured ruleset
-    // (every statement read, nothing unanalysable): its conflict analysis
-    // places every foreign base chain by hook and priority, with chains of
-    // the same or an unknown priority in either order (`Position::
-    // may_precede`), and Apply repeats that analysis on the live listing.
-    // Several chains on one hook, and iptables-save's missing priority
-    // metadata (the iptables-nft chains are read from the nft listing, with
-    // their priorities), are then ordered by the analysis instead of refused
-    // here (#65 stage-2 audit, decision 2026-12-04). They stay visible in the
-    // explanations. Every other plan keeps these gates.
-    let ordered_by_analysis =
-        input.policy.version == 2
-            && backend.observation.ruleset.as_ref().is_some_and(|ruleset| {
-                ruleset.statements_observed && ruleset.unanalysable.is_empty()
-            });
+    // A schema v2 plan analysed on a fully read structured ruleset (every
+    // statement of every rule read, nothing unanalysable: see
+    // `ForeignRuleset::fully_read`, which Apply repeats on the live
+    // listing): its conflict analysis places every foreign base chain by
+    // hook and priority, with chains of the same or an unknown priority in
+    // either order (`Position::may_precede`), and Apply repeats that
+    // analysis live. Several chains on one hook, and iptables-save's missing
+    // priority metadata (the iptables-nft chains are read from the nft
+    // listing, with their priorities), are then ordered by the analysis
+    // instead of refused here (#65 stage-2 audit, decision 2026-12-04). They
+    // stay visible in the explanations. Every other plan, and any plan whose
+    // ruleset holds an unreadable statement, keeps these gates.
+    let ordered_by_analysis = input.policy.version == 2
+        && backend
+            .observation
+            .ruleset
+            .as_ref()
+            .is_some_and(ForeignRuleset::fully_read);
     let mut ordering_notes = BTreeSet::new();
     for hook in [Hook::Input, Hook::Forward, Hook::Prerouting, Hook::Output] {
         let priorities = backend
@@ -1998,7 +2185,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         .push("foreign manager resources are preserved and global atomicity is not assumed".into());
     explanations.extend(conflict_analysis.informational);
     explanations.extend(ordering_notes);
-    let forward_default_closures = forward_default_closures(&operations, &docker_snapshot);
+    let forward_default_closures = publication_closures(&operations, &docker_snapshot);
     DiagnosticPlan {
         local_source_advisories,
         forward_default_closures,

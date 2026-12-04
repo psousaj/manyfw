@@ -2031,3 +2031,37 @@ fn v2_dnat_priority_is_the_verified_base_chain_priority() {
     )
     .unwrap();
 }
+
+#[test]
+fn v2_a_wildcard_dnat_without_its_local_destination_proof_is_not_expected() {
+    // Docker's located DNAT, as for the captured native host, but without
+    // the proof that it translates local destinations only: for a
+    // publication that names no host address it is not the expected
+    // rewrite, and the allow is refused.
+    let document = DOCKER_NFTABLES.document();
+    let mut verified = docker_dnat(&DOCKER_NFTABLES, &document, 8080, "172.17.0.2", 80);
+    assert!(verified.iter().all(|identity| identity.local_only));
+    validate_forward_verified(
+        &DOCKER_NFTABLES,
+        &document,
+        docker_nftables_allow(),
+        &DOCKER_NFTABLES.dumps(),
+        &verified,
+    )
+    .unwrap();
+    for identity in &mut verified {
+        identity.local_only = false;
+    }
+    let error = validate_forward_verified(
+        &DOCKER_NFTABLES,
+        &document,
+        docker_nftables_allow(),
+        &DOCKER_NFTABLES.dumps(),
+        &verified,
+    )
+    .unwrap_err();
+    assert!(
+        backend_message(&error).contains("translates the allowed traffic"),
+        "{error:?}"
+    );
+}

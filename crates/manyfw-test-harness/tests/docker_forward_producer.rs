@@ -118,6 +118,7 @@ fn captured_backend(
         .map(|(key, value)| (key.to_owned(), value))
         .collect(),
         legacy_tables: [legacy("v4"), legacy("v6")],
+        ..Default::default()
     };
     let backend = manyfw_linux::observe_captured_firewall(&captured)
         .capability_observations()
@@ -454,4 +455,86 @@ fn v1_plans_keep_the_hook_priority_gates() {
         "{:?}",
         plan.applicability
     );
+}
+
+/// #65 stage-2 re-audit: an unreadable statement keeps both gates, also for
+/// a deny-only plan (v2 deny default, no allow), which has no allow for the
+/// conflict analysis to analyse at all.
+#[test]
+fn an_unreadable_rule_keeps_the_gates_for_a_deny_only_v2_plan() {
+    for mode in &MODES {
+        let mut input = producer_input(mode, |_| {});
+        input
+            .policy
+            .rules
+            .retain(|rule| rule.action != manyfw_core::Action::Allow);
+        input.policy.rules.push(manyfw_core::Rule {
+            id: "issue65-deny-telnet".into(),
+            source: manyfw_core::Selector::Cidr("198.18.51.0/24".parse().unwrap()),
+            destination: manyfw_core::Selector::Host("self".into()),
+            protocol: manyfw_core::Protocol::Tcp,
+            ports: manyfw_core::PortScope::Specific(vec![manyfw_core::PortRange {
+                start: 23,
+                end: 23,
+            }]),
+            action: manyfw_core::Action::Deny,
+            priority: 20,
+        });
+        assert_eq!(input.policy.default_action, manyfw_core::Action::Deny);
+        assert!(
+            input
+                .policy
+                .rules
+                .iter()
+                .all(|rule| rule.action != manyfw_core::Action::Allow)
+        );
+        let plan = Planner::plan(&input);
+        assert_eq!(
+            plan.applicability,
+            PlanApplicability::Applicable,
+            "{}: {:#?}",
+            mode.name,
+            plan.unknowns
+        );
+        // The same capture plus one rule whose expression list is
+        // unreadable, parsed as the live listing would be: the ruleset is no
+        // longer fully read, and the gates apply.
+        let mut ruleset = input.backend.observation.ruleset.clone().unwrap();
+        assert!(ruleset.fully_read(), "{}", mode.name);
+        let chain = ruleset
+            .chains
+            .iter()
+            .position(|chain| {
+                chain
+                    .base
+                    .as_ref()
+                    .is_some_and(|base| base.hook == manyfw_core::backend::Hook::Prerouting)
+            })
+            .unwrap();
+        let (family, table, name) = (
+            ruleset.chains[chain].family.clone(),
+            ruleset.chains[chain].table.clone(),
+            ruleset.chains[chain].name.clone(),
+        );
+        let unreadable = manyfw_linux::nft_foreign_ruleset(
+            &serde_json::json!({"nftables":[
+                {"chain":{"family":family,"table":table,"name":name}},
+                {"rule":{"family":family,"table":table,"chain":name,"handle":9999,"expr":{"not":"a list"}}}
+            ]}),
+            &manyfw_linux::IptablesNftDumps::default(),
+        );
+        ruleset.chains[chain]
+            .rules
+            .extend(unreadable.chains[0].rules.iter().cloned());
+        assert!(!ruleset.fully_read());
+        assert_eq!(ruleset.unreadable_statements().len(), 1, "{}", mode.name);
+        input.backend.observation.ruleset = Some(ruleset);
+        let plan = Planner::plan(&input);
+        assert!(
+            format!("{:?}", plan.applicability).contains("conflicting priorities observed"),
+            "{}: {:?}",
+            mode.name,
+            plan.applicability
+        );
+    }
 }

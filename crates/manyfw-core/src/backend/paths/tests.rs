@@ -1085,3 +1085,48 @@ fn rewrite_relevance_search_fails_closed_when_its_budget_runs_out() {
     let events = vec![event(1, 8000, 9000), event(2, 9000, 443)];
     assert_eq!(relevant_rewrites(&allow, &events), vec![true, true]);
 }
+
+/// #65 stage-2 re-audit: unreadable statements are told apart from read
+/// predicates the analysis takes both ways.
+#[test]
+fn unreadable_statements_are_not_opaque_predicates() {
+    let chain = |items: Vec<RuleItem>| ForeignChain {
+        source: "nftables".into(),
+        family: "inet".into(),
+        table: "site".into(),
+        name: "in".into(),
+        base: None,
+        rules: vec![ForeignRule {
+            handle: Some(7),
+            items,
+        }],
+    };
+    let modelled = ruleset(vec![chain(vec![
+        RuleItem::Match(Condition::Opaque {
+            detail: "a named set".into(),
+        }),
+        RuleItem::Statement(Statement::Accept),
+    ])]);
+    assert!(modelled.fully_read());
+    for items in [
+        vec![RuleItem::Statement(Statement::Unknown {
+            detail: "an unreadable rule expression list".into(),
+        })],
+        vec![RuleItem::Statement(Statement::Unknown {
+            detail: "xt target MARK".into(),
+        })],
+        vec![
+            RuleItem::Match(Condition::Opaque {
+                detail: "an unreadable match".into(),
+            }),
+            RuleItem::Statement(Statement::Accept),
+        ],
+    ] {
+        let unreadable = ruleset(vec![chain(items)]);
+        assert!(!unreadable.fully_read());
+        assert_eq!(
+            unreadable.unreadable_statements(),
+            vec!["nftables inet site in rule 7".to_owned()]
+        );
+    }
+}
