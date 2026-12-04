@@ -419,7 +419,13 @@ fn correlate_endpoint(
             edges.push(CorrelationEdge {
                 source: source.clone(),
                 target: Some(route_node(route)),
-                status: if endpoint_is_uncertain(container) || docker_uncertain || routes_uncertain
+                // Only a route that can deliver unicast traffic to this
+                // address is a possible path; any other type is recorded as
+                // an unknown step, never as a path.
+                status: if endpoint_is_uncertain(container)
+                    || docker_uncertain
+                    || routes_uncertain
+                    || !route_may_deliver(route.route_type)
                 {
                     CorrelationEdgeStatus::Unknown
                 } else {
@@ -516,6 +522,21 @@ fn route_node(route: &host::NetworkRoute) -> CorrelationNode {
         metric: route.metric,
         route_type: route.route_type,
     }
+}
+
+/// Whether a route of this type can deliver unicast traffic to an address it
+/// contains: `unicast` (forwarded or on-link) and `local` (delivered to this
+/// host). `blackhole`, `unreachable` and `prohibit` discard it; `throw`
+/// continues the lookup with the next policy-routing rule, which is not
+/// observed; `broadcast` and `multicast` routes contain only broadcast or
+/// multicast addresses, and `anycast` addresses, which a published
+/// endpoint's unicast binding does not establish as delivered; `Other` is
+/// unclassified.
+pub fn route_may_deliver(route_type: host::RouteType) -> bool {
+    matches!(
+        route_type,
+        host::RouteType::Unicast | host::RouteType::Local
+    )
 }
 
 fn route_contains(route: &host::NetworkRoute, address: IpAddr) -> bool {

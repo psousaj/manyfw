@@ -709,3 +709,76 @@ fn policy_summary_reports_distinct_endpoint_actions_instead_of_one_action() {
     assert!(summary.precedence.is_empty());
     assert_eq!(summary.static_conclusion, "per_path_evaluation");
 }
+
+#[test]
+fn only_delivering_routes_are_possible_paths() {
+    // Issue #63: a route containing the published address is a possible
+    // path only when its type can deliver unicast traffic there; any other
+    // type is an explicit unknown step that names why, never a path.
+    use crate::host::RouteType;
+    for route_type in [
+        RouteType::Unicast,
+        RouteType::Local,
+        RouteType::Broadcast,
+        RouteType::Multicast,
+        RouteType::Anycast,
+        RouteType::Blackhole,
+        RouteType::Unreachable,
+        RouteType::Prohibit,
+        RouteType::Throw,
+        RouteType::Other,
+    ] {
+        let (policy, snapshot) = explain_golden_scenario("nat");
+        let mut host = snapshot.host();
+        host.routes.records = vec![crate::host::NetworkRoute {
+            family: crate::host::IpFamily::Ipv4,
+            destination: "203.0.113.0".parse().unwrap(),
+            prefix_length: 24,
+            gateway: None,
+            interface_index: None,
+            interface_name: None,
+            table: Some(254),
+            metric: None,
+            route_type,
+        }];
+        let snapshot = snapshot::ObservationSnapshot::compose(snapshot.docker(), host);
+        let explanation = explain(&policy, &snapshot, "web").unwrap();
+        let path = &explanation.paths[0];
+        let step = path
+            .steps
+            .iter()
+            .find(|step| step.kind == PathStepKind::Route)
+            .unwrap_or_else(|| panic!("{route_type:?}: no route step"));
+        if matches!(route_type, RouteType::Unicast | RouteType::Local) {
+            assert_eq!(step.status, StepStatus::Potential, "{route_type:?}");
+            assert!(!step.detail.contains("deliver"), "{}", step.detail);
+            assert_eq!(
+                path.conclusion,
+                PathConclusion::PotentialPath,
+                "{route_type:?}"
+            );
+            assert_eq!(explanation.runtime.status, RuntimeStatus::Potential);
+        } else {
+            assert_eq!(step.status, StepStatus::Unknown, "{route_type:?}");
+            let note = match route_type {
+                RouteType::Throw => "does not deliver: a throw route continues the lookup",
+                RouteType::Other => "route type not classified",
+                RouteType::Broadcast | RouteType::Multicast | RouteType::Anycast => {
+                    "not a unicast delivery route"
+                }
+                _ => "does not deliver: this route type discards matching traffic",
+            };
+            assert!(
+                step.detail.contains(note),
+                "{route_type:?}: {}",
+                step.detail
+            );
+            assert_eq!(path.conclusion, PathConclusion::Unknown, "{route_type:?}");
+            assert_eq!(explanation.runtime.status, RuntimeStatus::Unknown);
+            assert_ne!(
+                explanation.runtime.statement,
+                "a possible local path was correlated"
+            );
+        }
+    }
+}

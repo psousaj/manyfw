@@ -259,6 +259,12 @@ impl Allow {
         local: &[std::net::IpAddr],
     ) -> PlannerInput {
         let mut host = manyfw_core::fixtures::host_observation();
+        // Apply is given known local sources here; the planner sees the
+        // same host, with non-local bind off for both families.
+        host.nonlocal_bind = manyfw_core::host::NonlocalBindObservation {
+            ipv4: manyfw_core::host::NonlocalBind::Value("0".into()),
+            ipv6: manyfw_core::host::NonlocalBind::Value("0".into()),
+        };
         let mut addresses = local.to_vec();
         addresses.push("127.0.0.1".parse().unwrap());
         addresses.push("::1".parse().unwrap());
@@ -1325,3 +1331,63 @@ fn anyip_local_routes_are_local_sources() {
 }
 
 mod captured;
+
+#[test]
+fn refusal_carries_the_local_sources_reason() {
+    // Issue #63: the INPUT drop is found on the remote path (no note) and on
+    // the local path (with the unknown-local-sources note). The reason was
+    // appended to the detail, so the plain remote copy sorted first and was
+    // the refusal. The copies are now one finding, and the refusal names why
+    // the local sources are unknown.
+    let entries = serde_json::json!({"nftables":[
+        chain_json("t", "in", "input", 0),
+        rule_json("t", "in", 1, serde_json::json!([port_match(443), {"drop":null}])),
+    ]});
+    let allow = allow(443, "192.0.2.0/24", Some("192.0.2.10"));
+    let mut sources: manyfw_core::backend::LocalSources =
+        vec!["192.0.2.10/32".parse().unwrap()].into();
+    sources.unknown = vec![(
+        AddressFamily::Ipv4,
+        "/proc/sys/net/ipv4/ip_nonlocal_bind is 1".into(),
+    )];
+    let error = validate_foreign_rules_with(
+        &entries,
+        &allow.operations(),
+        &manyfw_linux::LegacyFirewallObservation::default(),
+        &manyfw_linux::IptablesNftDumps::default(),
+        Some(sources),
+    )
+    .unwrap_err();
+    let message = backend_message(&error);
+    assert_eq!(
+        message,
+        "allow rule issue55-allow conflicts with foreign rule table t chain in hook Input priority 0 handle 1 owner unknown; resolve the foreign rule in its owning tool before applying [locally generated traffic was analysed for every allowed source: this host's IPv4 local sources are unknown: /proc/sys/net/ipv4/ip_nonlocal_bind is 1]"
+    );
+}
+
+#[test]
+fn equal_findings_deduplicate_whatever_their_notes() {
+    // Issue #63: the same drop found on both paths is one finding; the copy
+    // from the local path contributes its note instead of a second finding.
+    let entries = serde_json::json!({"nftables":[
+        chain_json("t", "in", "input", 0),
+        rule_json("t", "in", 1, serde_json::json!([port_match(443), {"drop":null}])),
+    ]});
+    let allow = allow(443, "192.0.2.0/24", Some("192.0.2.10"));
+    let mut structured =
+        manyfw_linux::nft_foreign_ruleset(&entries, &manyfw_linux::IptablesNftDumps::default());
+    structured.local_sources = Some(manyfw_core::backend::LocalSources {
+        unknown: vec![(AddressFamily::Ipv4, "the route dump failed".into())],
+        ..Default::default()
+    });
+    let analysis =
+        manyfw_core::backend::analyze_foreign_state(&allow.operations(), &[], Some(&structured));
+    assert_eq!(analysis.blocking.len(), 1, "{:?}", analysis.blocking);
+    assert_eq!(
+        analysis.blocking[0].notes,
+        vec![
+            "locally generated traffic was analysed for every allowed source: this host's IPv4 local sources are unknown: the route dump failed"
+                .to_owned()
+        ]
+    );
+}

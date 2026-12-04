@@ -104,6 +104,74 @@ pub struct HostNetworkObservation {
     pub routes: DimensionObservation<NetworkRoute>,
     pub tailscale: DimensionObservation<TailscaleObservation>,
     pub diagnostics: Vec<DiscoveryDiagnostic>,
+    /// The `ip_nonlocal_bind` sysctls, read-only (issue #63). Absent from
+    /// older snapshots and injected sources, which read as not observed.
+    #[serde(
+        default,
+        skip_serializing_if = "NonlocalBindObservation::is_not_observed"
+    )]
+    pub nonlocal_bind: NonlocalBindObservation,
+}
+
+/// One `ip_nonlocal_bind` sysctl as read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NonlocalBind {
+    /// Not part of this observation.
+    #[default]
+    NotObserved,
+    /// The value read, trimmed.
+    Value(String),
+    /// Why the read failed.
+    Unreadable(String),
+}
+
+/// `net.ipv4.ip_nonlocal_bind` and `net.ipv6.ip_nonlocal_bind`. Unless a
+/// family's reads `0`, any process may send from an address this host does
+/// not hold, so that family's local sources are unknown (see
+/// `backend::LocalSources`). Planner and Apply apply the same rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonlocalBindObservation {
+    pub ipv4: NonlocalBind,
+    pub ipv6: NonlocalBind,
+}
+
+impl NonlocalBindObservation {
+    pub const IPV4_PATH: &'static str = "/proc/sys/net/ipv4/ip_nonlocal_bind";
+    pub const IPV6_PATH: &'static str = "/proc/sys/net/ipv6/ip_nonlocal_bind";
+
+    /// Both sysctls through `read` (the file contents, or why not).
+    pub fn read(read: &dyn Fn(&str) -> Result<String, String>) -> Self {
+        let one = |path| match read(path) {
+            Ok(value) => NonlocalBind::Value(value.trim().to_owned()),
+            Err(error) => NonlocalBind::Unreadable(error),
+        };
+        Self {
+            ipv4: one(Self::IPV4_PATH),
+            ipv6: one(Self::IPV6_PATH),
+        }
+    }
+
+    pub fn is_not_observed(&self) -> bool {
+        self.ipv4 == NonlocalBind::NotObserved && self.ipv6 == NonlocalBind::NotObserved
+    }
+
+    /// Why this family's local sources are unknown, or `None` when its
+    /// non-local bind is off. A missing IPv6 file (IPv6 disabled at boot) is
+    /// unknown for IPv6 only, never read as `0`.
+    pub fn unknown_reason(&self, family: IpFamily) -> Option<String> {
+        let (path, value) = match family {
+            IpFamily::Ipv4 => (Self::IPV4_PATH, &self.ipv4),
+            IpFamily::Ipv6 => (Self::IPV6_PATH, &self.ipv6),
+        };
+        match value {
+            NonlocalBind::Value(value) if value == "0" => None,
+            NonlocalBind::Value(value) => Some(format!("{path} is {value}")),
+            NonlocalBind::Unreadable(error) => Some(format!("{path} cannot be read: {error}")),
+            NonlocalBind::NotObserved => Some(format!(
+                "{path} was not observed (a host snapshot without it, such as one taken before issue #63)"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,6 +454,7 @@ impl HostDiscovery {
             routes,
             tailscale,
             diagnostics,
+            nonlocal_bind: Default::default(),
         };
         add_namespace_limitation(&mut result.interfaces, namespace_is_current);
         add_namespace_limitation(&mut result.addresses, namespace_is_current);

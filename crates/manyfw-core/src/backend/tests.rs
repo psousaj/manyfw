@@ -305,11 +305,69 @@ fn postrouting_drop_is_relevant_to_forward_and_locally_generated_input_allows() 
         metric: None,
         route_type: crate::host::RouteType::Local,
     });
+    // Non-local bind is off for both families.
+    host.nonlocal_bind = nonlocal_bind("0", "0");
     fixture.observation =
-        snapshot::ObservationSnapshot::compose(fixture.observation.docker(), host);
+        snapshot::ObservationSnapshot::compose(fixture.observation.docker(), host.clone());
     assert_eq!(
         Planner::plan(&fixture).applicability,
         PlanApplicability::Applicable
+    );
+    // Issue #63: the planner applies Apply's per-family rule. With IPv4
+    // non-local bind on, or the sysctl not observed (an older snapshot), the
+    // IPv4 local sources are unknown: the drop is back on the path, and the
+    // refusal and the plan's unknowns say why. IPv6 does not bound IPv4.
+    for (bind, expected) in [
+        (
+            nonlocal_bind("1", "0"),
+            "/proc/sys/net/ipv4/ip_nonlocal_bind is 1",
+        ),
+        (
+            crate::host::NonlocalBindObservation::default(),
+            "/proc/sys/net/ipv4/ip_nonlocal_bind was not observed",
+        ),
+    ] {
+        let mut unknown = fixture.clone();
+        let mut host = host.clone();
+        host.nonlocal_bind = bind;
+        unknown.observation =
+            snapshot::ObservationSnapshot::compose(unknown.observation.docker(), host);
+        let plan = Planner::plan(&unknown);
+        let PlanApplicability::Blocked { reasons } = &plan.applicability else {
+            panic!("{:?}", plan.applicability);
+        };
+        assert!(
+            reasons.iter().any(|reason| matches!(
+                reason,
+                BlockReason::Unknown { detail } if detail.contains(&format!(
+                    "this host's IPv4 local sources are unknown: {expected}"
+                ))
+            )),
+            "{reasons:?}"
+        );
+        assert!(
+            plan.unknowns.iter().any(|detail| detail
+                .starts_with("plan-time IPv4 local sources are unknown: ")
+                && detail.contains(expected)),
+            "{:?}",
+            plan.unknowns
+        );
+    }
+    let mut ipv6_only = fixture.clone();
+    let mut ipv6_host = host.clone();
+    ipv6_host.nonlocal_bind = nonlocal_bind("0", "1");
+    ipv6_only.observation =
+        snapshot::ObservationSnapshot::compose(ipv6_only.observation.docker(), ipv6_host);
+    let plan = Planner::plan(&ipv6_only);
+    assert_eq!(plan.applicability, PlanApplicability::Applicable);
+    // No planned allow is IPv6, so no unknown is reported for it.
+    assert!(
+        !plan
+            .unknowns
+            .iter()
+            .any(|detail| detail.contains("local sources")),
+        "{:?}",
+        plan.unknowns
     );
     // This host holds an allowed source address.
     let mut host = fixture.observation.host();
@@ -2343,6 +2401,7 @@ fn complete_real_host_routes_give_the_plan_a_route_free_host_gives() {
     let mut real = baseline.clone();
     let mut host = real.observation.host();
     host.routes = crate::fixtures::host_dimension(real_host_routes());
+    host.nonlocal_bind = nonlocal_bind("0", "0");
     real.observation =
         crate::snapshot::ObservationSnapshot::compose(real.observation.docker(), host);
     let (expected, plan) = (Planner::plan(&baseline), Planner::plan(&real));
@@ -2406,4 +2465,42 @@ fn plan_time_local_sources_count_anycast_and_unclassified_routes() {
         .map(|value| value.parse().unwrap())
         .collect();
     assert_eq!(sources, expected);
+}
+
+/// An observation of both `ip_nonlocal_bind` sysctls.
+fn nonlocal_bind(ipv4: &str, ipv6: &str) -> crate::host::NonlocalBindObservation {
+    crate::host::NonlocalBindObservation {
+        ipv4: crate::host::NonlocalBind::Value(ipv4.into()),
+        ipv6: crate::host::NonlocalBind::Value(ipv6.into()),
+    }
+}
+
+#[test]
+fn refusal_names_every_note_whichever_finding_sorts_first() {
+    // Issue #63: the first finding (here a remote-path one, without a note)
+    // is reported with the notes of the whole analysis, once each.
+    let finding = |detail: &str, notes: &[&str]| ConflictDiagnostic {
+        code: "foreign_drop_conflict".into(),
+        detail: detail.into(),
+        notes: notes.iter().map(|note| (*note).to_owned()).collect(),
+    };
+    let analysis = ConflictAnalysis {
+        blocking: vec![
+            finding("a remote finding", &[]),
+            finding("b local finding", &["IPv4 local sources are unknown"]),
+            finding("c local finding", &["IPv4 local sources are unknown"]),
+        ],
+        informational: Vec::new(),
+    };
+    assert_eq!(
+        analysis.refusal().as_deref(),
+        Some("a remote finding [IPv4 local sources are unknown]")
+    );
+    assert_eq!(ConflictAnalysis::default().refusal(), None);
+    // Without notes the refusal is the first finding's detail.
+    let plain = ConflictAnalysis {
+        blocking: vec![finding("a remote finding", &[])],
+        informational: Vec::new(),
+    };
+    assert_eq!(plain.refusal().as_deref(), Some("a remote finding"));
 }

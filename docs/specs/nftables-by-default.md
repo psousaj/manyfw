@@ -191,12 +191,20 @@ generated traffic).
   shows no local table, or its `ip_nonlocal_bind` sysctl does not read `0`
   (a missing `net.ipv6.ip_nonlocal_bind`, as when IPv6 is disabled at boot,
   is unknown for IPv6 only, never read as `0`). Every finding on the
-  local-origin path of an unknown family ends with the reason
+  local-origin path of an unknown family carries the reason as a note
   (`[locally generated traffic was analysed for every allowed source: this
-  host's IPv4 local sources are unknown: ...]`). The planner, which does
-  not read the sysctls, uses its snapshot's addresses and routes (`local`,
-  `anycast` and unclassified route types) only when both are complete;
-  Apply re-reads all of it live. When they are known, the local-origin path's allowed traffic is
+  host's IPv4 local sources are unknown: ...]`); a finding equal to one from
+  the remote path is the same finding with that note, and Apply's refusal
+  carries every note of the analysis once, whichever finding it reports
+  (issue #63). The planner uses its
+  snapshot's addresses and routes (`local`, `anycast` and unclassified route
+  types) only when both are complete, and applies the same per-family
+  `ip_nonlocal_bind` rule to the sysctls the host snapshot records
+  read-only (issue #63); a snapshot without them (taken before issue #63, or
+  a diagnostic input that omits them) leaves both families unknown, and the
+  plan's `unknowns` name every unknown family a planned allow uses
+  (`plan-time IPv4 local sources are unknown: ...`). Apply re-reads all of
+  it live. When they are known, the local-origin path's allowed traffic is
   analysed only for the allowed sources among them, and that analysis is
   skipped when there is none; but when a source rewrite on that path
   (`snat`, `masquerade`, a field set, or an unknown statement) can produce

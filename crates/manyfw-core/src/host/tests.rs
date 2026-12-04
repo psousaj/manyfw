@@ -526,3 +526,55 @@ fn tailscale_states_are_normalized_deterministically_without_peer_claims() {
     assert_eq!(records[2].state, TailscaleState::Present);
     assert!(records.iter().all(|record| record.addresses.is_empty()));
 }
+
+#[test]
+fn nonlocal_bind_rule_is_per_family_and_fails_closed() {
+    // Issue #63: the rule Apply and the planner share.
+    let observed = NonlocalBindObservation::read(&|path| {
+        if path.contains("ipv4") {
+            Ok("0\n".into())
+        } else {
+            Err("No such file or directory (os error 2)".into())
+        }
+    });
+    assert_eq!(observed.ipv4, NonlocalBind::Value("0".into()));
+    assert_eq!(observed.unknown_reason(IpFamily::Ipv4), None);
+    assert_eq!(
+        observed.unknown_reason(IpFamily::Ipv6).as_deref(),
+        Some(
+            "/proc/sys/net/ipv6/ip_nonlocal_bind cannot be read: No such file or directory (os error 2)"
+        )
+    );
+    let on = NonlocalBindObservation::read(&|_| Ok("1".into()));
+    assert_eq!(
+        on.unknown_reason(IpFamily::Ipv4).as_deref(),
+        Some("/proc/sys/net/ipv4/ip_nonlocal_bind is 1")
+    );
+    // Not observed (an older snapshot): unknown, never read as off.
+    let missing = NonlocalBindObservation::default();
+    assert!(missing.is_not_observed());
+    assert!(
+        missing
+            .unknown_reason(IpFamily::Ipv4)
+            .is_some_and(|reason| reason.contains("was not observed"))
+    );
+}
+
+#[test]
+fn snapshots_without_nonlocal_bind_still_read_and_are_written_unchanged() {
+    let host = crate::fixtures::host_observation();
+    let json = serde_json::to_value(&host).unwrap();
+    // Not observed is not written, so older readers and goldens see no change.
+    assert!(json.get("nonlocal_bind").is_none());
+    let read: HostNetworkObservation = serde_json::from_value(json).unwrap();
+    assert!(read.nonlocal_bind.is_not_observed());
+    let mut observed = host;
+    observed.nonlocal_bind = NonlocalBindObservation::read(&|_| Ok("0".into()));
+    let json = serde_json::to_value(&observed).unwrap();
+    assert_eq!(
+        json["nonlocal_bind"],
+        serde_json::json!({"ipv4": {"Value": "0"}, "ipv6": {"Value": "0"}})
+    );
+    let read: HostNetworkObservation = serde_json::from_value(json).unwrap();
+    assert_eq!(read.nonlocal_bind, observed.nonlocal_bind);
+}

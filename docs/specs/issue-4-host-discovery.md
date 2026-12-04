@@ -72,6 +72,17 @@ source limitations, temporal inconsistencies, and unknown process ownership.
   family/interface/address/prefix; listeners by protocol/family/address/port;
   routes by family/destination/prefix/table/metric.
 
+## Non-local bind
+
+The host observation also records `net.ipv4.ip_nonlocal_bind` and
+`net.ipv6.ip_nonlocal_bind` (`nonlocal_bind`: each a value read, the read
+error, or not observed), read-only from `/proc/sys/net`, so plan-time local
+sources apply Apply's per-family rule: only a family whose sysctl reads `0`
+has known local sources (issue #63). The field is optional in snapshots:
+older snapshots and injected sources read as not observed, which leaves both
+families' plan-time local sources unknown (fail closed), and a not-observed
+field is not written.
+
 ## Route record completeness
 
 *Owner decision, 2026-12-04 (issue #55 follow-up).* A route record is

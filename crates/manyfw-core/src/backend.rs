@@ -551,12 +551,49 @@ pub struct DiagnosticPlan {
 pub struct ConflictDiagnostic {
     pub code: String,
     pub detail: String,
+    /// Context that qualifies how the finding was reached (the
+    /// unknown-local-sources reason), kept apart from `detail` so equal
+    /// findings deduplicate whichever path produced them.
+    pub notes: Vec<String>,
+}
+
+impl ConflictDiagnostic {
+    /// The detail with its notes, as reported.
+    pub fn rendered(&self) -> String {
+        let mut text = self.detail.clone();
+        for note in &self.notes {
+            text.push_str(&format!(" [{note}]"));
+        }
+        text
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConflictAnalysis {
     pub blocking: Vec<ConflictDiagnostic>,
     pub informational: Vec<String>,
+}
+
+impl ConflictAnalysis {
+    /// The refusal for the first blocking finding, carrying every distinct
+    /// note of the analysis once, whichever finding sorts first.
+    pub fn refusal(&self) -> Option<String> {
+        let first = self.blocking.first()?;
+        let mut notes = self
+            .blocking
+            .iter()
+            .flat_map(|finding| finding.notes.iter())
+            .collect::<Vec<_>>();
+        notes.sort();
+        notes.dedup();
+        Some(
+            ConflictDiagnostic {
+                notes: notes.into_iter().cloned().collect(),
+                ..first.clone()
+            }
+            .rendered(),
+        )
+    }
 }
 
 impl DiagnosticPlan {
@@ -1229,8 +1266,8 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         .unwrap_or_else(|| ForeignRuleset::from_flat(&backend.observation.rules));
     // This host's local sources bound locally generated traffic, only when
     // its addresses and routes (for AnyIP local routes) are completely
-    // observed. The planner cannot see the non-local bind sysctls; Apply
-    // re-reads all of this live and drops the bound when they allow it.
+    // observed, and per family only when the snapshot shows its non-local
+    // bind off; Apply re-reads all of this live with the same rule.
     let complete = |completeness, outcome| {
         completeness == crate::host::Completeness::Complete
             && outcome == crate::host::CollectionOutcome::Complete
@@ -1254,7 +1291,46 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 .collect::<Vec<_>>(),
             &host_snapshot.routes.records,
         )
-        .map(paths::LocalSources::from);
+        .map(|networks| {
+            // The per-family non-local bind rule Apply applies (issue #63).
+            let mut sources = paths::LocalSources::from(networks);
+            for (family, host_family) in [
+                (AddressFamily::Ipv4, crate::host::IpFamily::Ipv4),
+                (AddressFamily::Ipv6, crate::host::IpFamily::Ipv6),
+            ] {
+                if let Some(reason) = host_snapshot.nonlocal_bind.unknown_reason(host_family) {
+                    sources.networks.retain(|network| {
+                        network.addr().is_ipv4() != (family == AddressFamily::Ipv6)
+                    });
+                    sources.unknown.push((family, reason));
+                }
+            }
+            sources
+        });
+        // Say so in the plan for every family a planned allow uses.
+        if let Some(sources) = &foreign_ruleset.local_sources {
+            for (family, reason) in &sources.unknown {
+                let used = operations.iter().any(|operation| {
+                    matches!(
+                        operation,
+                        PlanOperation::EnsureRule {
+                            action: Action::Allow,
+                            family: planned,
+                            ..
+                        } if planned == family
+                    )
+                });
+                if used {
+                    unknowns.push(format!(
+                        "plan-time {} local sources are unknown: {reason}; locally generated traffic is analysed for every allowed source, and Apply re-reads them live",
+                        match family {
+                            AddressFamily::Ipv4 => "IPv4",
+                            AddressFamily::Ipv6 => "IPv6",
+                        }
+                    ));
+                }
+            }
+        }
     }
     let conflict_analysis = analyze_foreign_state(
         &operations,
@@ -1262,13 +1338,12 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         Some(&foreign_ruleset),
     );
     for diagnostic in conflict_analysis.blocking {
+        let detail = diagnostic.rendered();
         operations.push(PlanOperation::Diagnostic {
             code: diagnostic.code,
-            detail: diagnostic.detail.clone(),
+            detail: detail.clone(),
         });
-        reasons.push(BlockReason::Unknown {
-            detail: diagnostic.detail,
-        });
+        reasons.push(BlockReason::Unknown { detail });
     }
     if !verified_forward_drop_plan {
         let mut observed_priorities = BTreeSet::new();
@@ -1467,7 +1542,19 @@ pub fn analyze_foreign_state(
             .cmp(&right.code)
             .then(left.detail.cmp(&right.detail))
     });
-    analysis.blocking.dedup();
+    // Equal findings are one finding whatever their notes: merge the notes.
+    let mut merged: Vec<ConflictDiagnostic> = Vec::new();
+    for finding in std::mem::take(&mut analysis.blocking) {
+        match merged.last_mut() {
+            Some(last) if last.code == finding.code && last.detail == finding.detail => {
+                last.notes.extend(finding.notes);
+                last.notes.sort();
+                last.notes.dedup();
+            }
+            _ => merged.push(finding),
+        }
+    }
+    analysis.blocking = merged;
     analysis
 }
 

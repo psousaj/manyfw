@@ -39,6 +39,17 @@ identifies its host `INPUT` path even if the firewall mode is unknown.
 Configured policy and observed Docker publication are not evidence of effective
 firewall enforcement or external reachability.
 
+A `route` step appears for each observed route whose destination contains the
+published host address. It is `potential` only for a `unicast` or `local`
+route, which can deliver unicast traffic there. Any other type gives an
+`unknown` step whose detail says why, so the path conclusion is `unknown` and
+never a possible path: `blackhole`, `unreachable` and `prohibit` routes discard
+matching traffic (whether such a route decides the endpoint's path depends on
+policy routing, which is not observed); a `throw` route continues the lookup
+with the next policy-routing rule; `broadcast`, `multicast` and `anycast`
+routes do not establish unicast delivery to the binding; an unclassified type
+is unknown.
+
 For a container using host networking, host listeners remain separate host
 observations. Explain does not attribute a listener to a container unless the
 snapshot contains a supported correlation; without process-ownership evidence,

@@ -1169,6 +1169,7 @@ impl<'a> Exec<'a> {
             return;
         }
         self.findings.push(ConflictDiagnostic {
+            notes: Vec::new(),
             code: if definite {
                 "foreign_drop_conflict".into()
             } else {
@@ -1183,6 +1184,7 @@ impl<'a> Exec<'a> {
     fn report_converted(&mut self, location: &str) {
         let id = self.allow.rule_id;
         self.findings.push(ConflictDiagnostic {
+            notes: Vec::new(),
             code: "foreign_drop_possible_conflict".into(),
             detail: format!(
                 "allow rule {id} may conflict with {location}: it may drop traffic an earlier rewrite turned into the allowed traffic; resolve it in its owning tool before applying"
@@ -1981,6 +1983,7 @@ fn analyze_allow(
     if !ruleset.unanalysable.is_empty() {
         for reason in &ruleset.unanalysable {
             findings.push(ConflictDiagnostic {
+                notes: Vec::new(),
                 code: "foreign_drop_possible_conflict".into(),
                 detail: format!(
                     "allow rule {} may conflict with foreign firewall state: {reason}; resolve it in its owning tool before applying",
@@ -2277,6 +2280,7 @@ fn analyze_allow(
                         && drop.position.step == rewrite.position.step)
                 {
                     findings.push(ConflictDiagnostic {
+                        notes: Vec::new(),
                         code: "foreign_drop_possible_conflict".into(),
                         detail: format!(
                             "allow rule {} may conflict with {}: it may drop traffic that {} rewrites into the allowed traffic; resolve it in its owning tool before applying",
@@ -2288,6 +2292,7 @@ fn analyze_allow(
         }
         if exhausted {
             findings.push(ConflictDiagnostic {
+                notes: Vec::new(),
                 code: "foreign_drop_possible_conflict".into(),
                 detail: format!(
                     "allow rule {} may conflict with foreign rules: the path analysis exceeded its bound of {MAX_STEPS} evaluations; resolve the foreign rules in their owning tools before applying",
@@ -2303,8 +2308,8 @@ fn analyze_allow(
                 AddressFamily::Ipv6 => "IPv6",
             };
             for finding in &mut findings[path_findings..] {
-                finding.detail.push_str(&format!(
-                    " [locally generated traffic was analysed for every allowed source: this host's {family} local sources are unknown: {reason}]"
+                finding.notes.push(format!(
+                    "locally generated traffic was analysed for every allowed source: this host's {family} local sources are unknown: {reason}"
                 ));
             }
         }
