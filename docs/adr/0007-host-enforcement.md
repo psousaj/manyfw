@@ -1,0 +1,510 @@
+# Host enforcement: Apply on authorized real hosts with a RouterOS-style policy
+
+**Status: Proposed (2026-12-04).** Tracks [#65](https://github.com/psousaj/manyfw/issues/65).
+Once accepted, this ADR replaces the guest-only *scope* of
+[ADR-0005](0005-scoped-experimental-nftables-apply.md). It keeps every
+transaction, recovery, ownership and conflict mechanism of ADR-0004, ADR-0005
+and ADR-0006. It also amends [ADR-0001](0001-versioned-policy-schema.md) with
+policy schema version 2.
+
+Acceptance requires all of the following:
+
+- the decisions recorded below (taken 2026-12-04 under the owner's delegation);
+- candidate-bound KVM evidence for every stage (section 6);
+- an independent Architecture/Security audit, cross-family or covered by an
+  owner-approved exception;
+- release through the version-bump trigger (#59).
+
+Until then, Apply stays limited to marked disposable KVM guests.
+
+## Context
+
+v0.4.0 Apply refuses to run outside a marked disposable KVM guest.
+`NftBackend::require_guest_environment` (`crates/manyfw-cli/src/nft_apply.rs`)
+requires `/etc/manyfw-disposable-vm` and a KVM CPUID signature. The packaged
+systemd recovery service carries the same condition
+(`ConditionPathExists=/etc/manyfw-disposable-vm`). The guest gate is used by
+Apply and confirm (`require_isolated_guest`), recovery, `forward-check` and
+the dry-run probe.
+
+Only the test harness produces a planner input. In `crates/manyfw-test-harness`,
+`input-apply-bundle` declares ManyFW-owned input resources that do not exist
+yet, and `docker-forward-bundle` forces capabilities to `Supported` after its
+own probes. The owned-state binding therefore dates the bind, not the
+observation (ADR-0005 residual risk, #56 → #54 → #65).
+
+The enforceable model is narrow: INPUT rules from `zone:`/`cidr:` sources to
+`host:` destinations; a managed INPUT default; and FORWARD *drops* only, for
+published Docker destinations. Selector positions are source-only for
+`zone:`/`cidr:` and destination-only for `docker:`/`host:`
+(`docs/SPECIFICATION.md`). OUTPUT, NAT, FORWARD allows and FORWARD defaults
+are refused (`validate_plan_structure_against`).
+
+Owner direction for #65 (2026-12-04):
+
+- **Model.** RouterOS-inspired, declarative in ManyFW's idiom, accurate.
+- **OUTPUT.** In scope. Output is accepted unless a rule says otherwise, and
+  `default_action` (deny|allow) governs inbound and forwarded traffic only.
+- **NAT.** In scope (dstnat, srcnat, masquerade), written only in ManyFW's
+  table. A collision with a foreign translation refuses.
+- **Container-to-container traffic.** Out of scope.
+- **Interfaces.** Interface-agnostic.
+- **Delivery.** One PR built in verified stages.
+
+## Decision
+
+### 1. Host authorization replaces the guest marker
+
+1.1 **The operator authorizes a host explicitly** with
+`sudo manyfw enable --acknowledge-host-enforcement`. It writes
+`/etc/manyfw/host-authorization.toml`:
+
+```toml
+version = 1
+machine_id_sha256 = "<sha256 of /etc/machine-id, else /var/lib/dbus/machine-id>"
+authorized_at = "<RFC 3339>"
+manyfw_version = "<version that wrote it>"
+acknowledgement = "ManyFW may change this host's firewall in its own nftables table; recovery restores only that table"
+```
+
+The file and every directory up to `/` must be root-owned, regular (not
+symlinks) and not writable by group or others, the same check as
+`manyfw_linux::executable_trust_violation`.
+
+When neither machine-id exists, `enable` refuses and says how to create one
+(`systemd-machine-id-setup` or `dbus-uuidgen --ensure=/etc/machine-id`);
+ManyFW never writes the host's identity itself.
+
+`enable` also refuses when the process is not in the initial network
+namespace (`/proc/self/ns/net` differs from `/proc/1/ns/net`), or when a
+container marker is present (`/.dockerenv`, `/run/.containerenv`, or
+`container=` in pid 1's environment). Firewalling a container's own namespace
+is out of scope.
+
+1.2 **The gate.** `require_guest_environment` becomes
+`require_enforcement_environment`. It requires root plus either the existing
+marked KVM guest (harness and evidence path, unchanged) or a valid host
+authorization whose machine-id digest matches the live one, so a cloned image
+or a copied file does not carry authorization. This is a consent artifact, not
+a defence against root (root stays trusted, as in the ADR-0005 supervisor
+boundary).
+
+The gate applies to Apply, the dry run, `confirm`, `recover`, `forward-check`
+and the new `status`. Recovery keeps its existing rule: it only warns about an
+untrusted executable, so a rollback is never withheld.
+
+1.3 **Everything else stays mandatory, unchanged:**
+
+- effective root, and ManyFW never elevates itself;
+- a root-owned executable no other user can replace, not on FUSE;
+- an enabled, active recovery supervisor (systemd or OpenRC) whose
+  acknowledgement matches this build's semantics, version and executable
+  digest;
+- writes only to the marked `inet manyfw` table: exclusive creation, and
+  delete only by verified kernel handle;
+- no flush, rewrite or reorder of foreign state;
+- whole-plan refusal on any conflict or possible conflict (#55 analysis,
+  re-run live before mutation and under the lock);
+- an owned-state binding;
+- a confirmation deadline (1–300 s) with independent rollback on crash, SSH
+  loss or reboot;
+- quiescent upgrades. The new chain and set shapes are a new recovery
+  semantics value (`…+host-v1`). Records from v0.4.0 are left to
+  `recover --rollback`, and Apply refuses a worker of another build.
+
+1.4 **`manyfw disable`** reverses `enable`. It refuses while any transaction
+is pending or in `rollback_failure`. Under the transaction lock it deletes only
+the verified marked `inet manyfw` table, by kernel handle; it stops and
+disables the ManyFW services, removes the unit files ManyFW installed
+(identified by a marker line), and removes the authorization. It keeps
+`/var/lib/manyfw` for audit, and prints that this opens the host to whatever
+the foreign managers allow.
+
+1.5 **Production support starts only at acceptance.** Host enforcement becomes
+supported only after the section 6 gates pass on the release candidate and the
+owner accepts this ADR.
+
+Decided (2026-12-04, coordinator, under the owner's delegation to decide): on an authorized host the authorization file is the opt-in, and
+`--experimental` stays accepted as a deprecated no-op that prints a warning.
+On a marked guest, nothing changes.
+
+### 2. Remote-management lockout protection
+
+2.1 **The management connection.** The caller's management connection is the
+inbound TCP connection held by its nearest process ancestor. ManyFW walks
+`/proc/<pid>/stat` parent links from the CLI, reads each ancestor's
+`/proc/<pid>/fd` socket inodes, matches them against a read-only sock_diag dump
+of non-listening TCP sockets, and keeps the first socket whose local port has a
+listening socket on this host. This finds OpenSSH (`sshd`/`sshd-session`) and
+Dropbear sessions without naming them.
+
+2.2 **Confirmation must come over a new connection.** Right after its nft batch
+commits, still under the transaction lock, Apply records the 4-tuples of every
+non-listening TCP socket, SYN_RECV included, in a root-only sidecar
+`/var/lib/manyfw/transactions/<id>.connections` bound into the record's
+integrity.
+
+`manyfw confirm <id>` refuses unless one of these holds:
+
+- **New connection.** The caller's management connection is absent from that
+  set, so its first SYN traversed the applied ruleset. The refusal names the
+  connection and tells the operator to open a new SSH connection with
+  multiplexing disabled (`-o ControlPath=none`), because a ControlMaster
+  session reuses the old connection.
+- **Console.** The caller has no management connection and passes `--console`.
+  `--console` refuses when a management connection is detected.
+
+The rule is set membership against a post-commit snapshot: it needs no
+conntrack timestamps and can be unit-tested on injected `/proc` and sock_diag
+data.
+
+Decided (2026-12-04, coordinator, under the owner's delegation to decide): the `--console` escape exists, because a host managed only through a
+serial or cloud console could otherwise never confirm. It is narrowed beyond
+the absent management connection: the caller's controlling terminal must be a
+console device (a virtual console `/dev/ttyN`, a serial `/dev/ttyS*`,
+`/dev/ttyAMA*`, or a hypervisor console `/dev/hvc*`), never a pseudo-terminal
+(`/dev/pts/*`). A tmux or screen session started over the old SSH connection
+runs on a pseudo-terminal and is refused. Residual risk: a console session
+opened before Apply can still confirm; that is an operator at the console.
+
+2.3 **Pre-mutation lockout refusal.** When a management connection is
+detected, the dry run and Apply simulate a *new* connection with its tuple
+(client address to local address and port, TCP; ingress interface = the
+interface holding the local address, unknown when ambiguous and the plan
+matches interfaces) against ManyFW's planned owned chains, with ManyFW's own
+dstnat applied first, using a pure evaluator in `manyfw-core` over the typed
+operations (priority order, first match, then the default).
+
+A drop, reject or unknown result refuses before any mutation, unless the
+operator passes `--allow-management-change`. That flag only skips this check:
+the new-connection confirmation still applies, so a wrong override rolls back
+at the deadline. When no connection is detected but sshd/dropbear listeners
+are observed, dropping new connections to them from every source is a warning.
+
+Decided (2026-12-04, coordinator, under the owner's delegation to decide): the override exists, for operators who move management to a bastion
+within the same change; the new-connection confirmation still applies.
+
+### 3. One-step end-user command
+
+3.1 **The policy-driven commands.**
+
+```
+sudo manyfw apply -f manyfw.toml [--dry-run] [-t N] [--allow-management-change]
+sudo manyfw plan  -f manyfw.toml --observe [--bind]
+```
+
+`apply -f` accepts either a bound planner bundle (JSON object) or a TOML
+policy, told apart by parsing; anything else is refused. With a policy,
+`apply` in one process:
+
+1. reads the owned-table digest (`live_owned_state_binding`);
+2. observes Docker, the host (`manyfw_linux::collect`) and the backend
+   (`manyfw_linux::observe_firewall`);
+3. establishes capabilities from live evidence instead of declaring them: the
+   nft runtime gate (≥ 1.0.9, kernel ≥ 5.10); an `nft --check` probe of the
+   exact chain and rule constructs the plan needs, which never commits; and
+   publication mechanisms upgraded to NAT only after
+   `manyfw_linux::verify_docker_nat_mapping` verifies the live DNAT;
+4. plans, binds and prints the reviewable plan;
+5. runs the existing transaction.
+
+The owned state is read before the observation and re-checked under the lock,
+so the binding dates the observation.
+
+3.2 **Absent owned table.** The planner gets a typed "owned table absent:
+ManyFW creates it exclusively" state, replacing the fake ownership resources
+the harness declares today.
+
+3.3 **Review workflows stay.** `plan --input [--bind]`, `bind`,
+`apply -f <bundle>` and `apply --dry-run` stay unchanged;
+`plan -f … --observe --bind` is the reviewable form of the one-step command.
+
+3.4 **Apply's output before confirmation** includes every operation by chain;
+warnings (output cuts, published ports a default deny closes, NAT
+derivations); and the confirmation instructions (new connection).
+
+### 4. Policy model (schema version 2)
+
+4.1 **Schema version.** Decided (2026-12-04, coordinator, under the owner's delegation to decide): `version = 2`. Under v2, `default_action = "deny"` also
+closes inbound *forwarded* traffic, including Docker-published ports. That
+silently changes what an existing valid v1 policy does, and the schema contract
+and ADR-0001 require a version for breaking configuration changes. Under the
+recommendation, `version = 1` keeps its exact current semantics and refusals;
+`manyfw check` adds a `Migration` diagnostic pointing to v2; v2 removes the
+deprecated `[services]` syntax; and v2 restricts `default_action` to `allow` or
+`deny`.
+
+4.2 **Selectors and positions (v2).**
+
+| Selector | Source | Destination |
+| --- | --- | --- |
+| `zone:` | yes | yes (new) |
+| `cidr:` | yes | yes (new) |
+| `identity:` | yes | yes (unresolvable → blocked, unchanged) |
+| `docker:` | yes (new, allow only; 4.6) | yes |
+| `host:` | yes (new: traffic from the host itself) | yes |
+| `any` (new) | yes | only with a `host:` source |
+
+- `any` is a reserved bare selector meaning every IPv4 and IPv6 address.
+- `host:` resolves to exactly two forms: `host:self` (any address of this
+  host; the hook decides locality) and `host:local-address:<ip>` (an observed
+  local address). Any other host id is blocked as unresolved; harness fixtures
+  change from `host:local-host` to `host:self`.
+- A "service on the host" is `host:self` plus the rule's protocol and ports.
+
+4.3 **Named groups.** Zones are the interface lists *and* the address lists:
+in v2, `interfaces` becomes optional; a zone needs at least one of
+`interfaces` or `subnets`; the two are ANDed. A destination zone matches
+`oifname` (FORWARD and OUTPUT) and `daddr` (all chains). On INPUT, a
+destination zone that only lists interfaces is refused: name `host:` instead.
+
+4.4 **Chain derivation.** The policy never names chains. The planner emits one
+typed operation per chain the packet can take.
+
+| Source \ Destination | `host:` | `docker:` | `cidr:`/`zone:` | `any` |
+| --- | --- | --- | --- | --- |
+| `zone:`/`cidr:`/`any` | input | forward on the DNAT'd publication (`ct status dnat` + `ct original` tuple); input for host-network containers | forward, plus input when the destination may contain a local source | refused (name `host:self` or a destination) |
+| `docker:` | input | refused (container-to-container, out of scope) | forward (container egress) | refused |
+| `host:` | refused (local to local) | output | output | output |
+
+`PacketPath` gains `Output`. Input and forward keep priority -300. The new
+`output` filter chain runs at priority **-180**: after conntrack (-200), so
+`ct state` works, and before mangle (-150) and dstnat (-100), so it sees the
+destination the process addressed.
+
+4.5 **Connection state and defaults (RouterOS order).** Every owned filter
+chain starts with `ct state established,related accept`; the input and forward
+chains then have `ct state invalid drop`. The input chain keeps its loopback
+and ICMPv6 ND/RA exceptions, then the rules in priority order (first match
+wins), then the family-scoped default.
+
+The forward chain applies `default_action` only to *inbound* forwarded traffic
+and first accepts traffic arriving from a container network bridge observed by
+Docker discovery. Docker discovery gains each network's bridge name; a host
+with Docker whose bridges cannot be resolved refuses a forward default.
+
+Decided (2026-12-04, coordinator, under the owner's delegation to decide): "forwarded traffic" for `default_action` means traffic whose ingress
+interface is not an observed container bridge, nor `lo`. It mirrors RouterOS's "drop all from WAN not
+DSTNATed" without breaking container networking; a non-container bridge
+(libvirt, LXD, WireGuard) counts as inbound.
+
+The output chain accepts `oifname "lo"` and established/related traffic, then
+runs the explicit rules, with chain policy `accept`. A new deny applies to
+*new* connections; established connections survive until they close, and
+ManyFW never flushes conntrack. The plan states this.
+
+4.6 **`docker:` as a source** uses owned nftables sets. A bridge-interface
+match was rejected because one bridge carries every container on that network.
+Each referenced identity gets per-family sets in `inet manyfw`
+(`docker_src_<digest>_v4` and `_v6`); the rule matches the observed bridge(s)
+by `iifname` and `saddr` by `@set`.
+
+A new `manyfw docker-sync --watch` service follows Docker's event stream and
+may only add or delete elements of those sets, never an address outside the
+subnets of the planned networks. If Docker is unreachable, the event stream
+breaks, a planned bridge disappears, or the network is recreated, it flushes
+the sets (fail closed: nobody is admitted). The sets' declarations are part of
+the owned state, their elements are volatile: the binding, checkpoint,
+rollback and verification exclude the elements of these sets only. Conflict
+analysis treats the source as the planned networks' subnets, a sound superset.
+
+Only `allow` is accepted, because only that direction fails closed under
+churn; a `deny` from a `docker:` source is refused, since a new container
+address would escape it.
+
+Decided (2026-12-04, coordinator, under the owner's delegation to decide): the separate sync service and the allow-only restriction are accepted.
+The alternative, populating at Apply only, fails open when Docker reuses an
+address.
+
+4.7 **NAT.** A new `[[nat]]` array:
+
+```toml
+[[nat]]
+id = "game"
+chain = "dstnat"              # dstnat | srcnat
+action = "dnat"               # dstnat: dnat|redirect ; srcnat: snat|masquerade
+source = "any"
+destination = "host:local-address:203.0.113.10"
+protocol = "udp"
+ports = [27015]
+to_address = "10.8.0.2"       # dnat/snat
+to_port = 27015               # dnat/redirect
+priority = 10
+```
+
+- **Chains.** Written only in `inet manyfw`: a `nat` chain on prerouting at
+  priority **-110** (dstnat) and one on postrouting at **90** (srcnat). The
+  kernel keeps the first NAT mapping, so ManyFW's translation runs before
+  Docker's (-100 and 100) and always does what it says.
+- **Targets.** A dstnat to a Docker container address is refused: use Docker's
+  publish.
+- **Derived accept.** Each dnat or redirect derives the matching filter accept
+  for its translated tuple (forward or input); the plan lists it.
+- **Conflict analysis.** ManyFW's own translations become exact, known rewrite
+  events in `paths.rs`.
+- **Collisions refuse:** another destination translation for the same protocol
+  and port anywhere readable (generalizing
+  `manyfw_linux::conflicting_port_translations`), and a foreign snat or
+  masquerade whose match may overlap a ManyFW srcnat (undecidable counts as
+  overlap).
+- **Forwarding sysctls.** A dnat to a non-local target with the family's
+  forwarding sysctl off is blocked. The host snapshot records
+  `net.ipv4.ip_forward` and `net.ipv6.conf.all.forwarding` read-only; ManyFW
+  never changes sysctls.
+
+Decided (2026-12-04, coordinator, under the owner's delegation to decide): NAT is IPv4-only in this release, and IPv6 `[[nat]]` entries are
+refused; IPv6 NAT is uncommon on VPS hosts and doubles the evidence surface.
+
+4.8 **OUTPUT warnings.** An explicit output deny is reported before mutation
+(plan, dry run, Apply output) when it may cut DNS (TCP/UDP 53 to the
+nameservers in `/etc/resolv.conf`, or to any address when the stub is local),
+NTP (UDP 123), or HTTP/HTTPS package and registry pulls (TCP 80/443). The
+recovery path needs no network. These are warnings, not refusals: the operator
+wrote the deny.
+
+### 5. Supported hosts and packaging
+
+5.1 **Supported hosts:** Linux x86_64 or aarch64 with systemd or OpenRC;
+nftables ≥ 1.0.9 and kernel ≥ 5.10 (ADR-0006, unchanged); the initial network
+namespace; not a container. Examples: Ubuntu 24.04, Debian 13, Alpine ≥ 3.19.
+Debian 12 and Ubuntu 22.04 ship older nft and are refused by the existing
+runtime gate.
+
+5.2 **Install flow.** `install.sh` stays binary-only. `manyfw enable` installs
+the unit files embedded in the binary (so the unit always matches the build),
+then enables, starts and verifies `manyfw-recovery`, `manyfw-docker-sync`
+(only when the policy needs it) and `manyfw-restore` (5.3). Unit conditions
+become an OR of the guest marker and the host authorization, with the OpenRC
+equivalent. This replaces ADR-0005's "the CLI never installs a service" with
+"the CLI installs services only in the explicit `enable` command".
+
+Decided (2026-12-04, coordinator, under the owner's delegation to decide): `enable` installs the units, so the unit always matches the running
+build; the rejected alternative was shipping units in the release archive with
+an installer `--with-services`.
+
+5.3 **The confirmed policy survives reboot.** A oneshot
+`manyfw recover --boot-restore` runs before network-pre (OpenRC: `before
+net`). When no transaction is pending, it exclusively recreates `inet manyfw`
+from the latest confirmed transaction's stored JSON artifact after integrity
+checks; a pending transaction keeps the existing reboot-recovery path. Foreign
+managers load later, so `manyfw status` (read-only) re-runs the conflict
+analysis against the confirmed plan, reports Docker publication drift (it
+absorbs `forward-check`), docker-sync health and the boot-restore result.
+
+Decided (2026-12-04, coordinator, under the owner's delegation to decide): boot persistence is in this release; without it a rebooted VPS is
+silently unprotected.
+
+### 6. Evidence and review gates
+
+All mutation happens in disposable KVM guests (hosted runners).
+
+**VPS-like images:** Ubuntu 24.04 cloud with systemd, Debian 13 cloud, Alpine
+cloud with OpenRC, each with cloud-init, one NIC and SSH-only management,
+running without the guest marker so the host-authorization path is exercised.
+Variants: none, Docker (iptables and native nftables modes), UFW, firewalld.
+
+**Required scenarios:**
+
+- **Lifecycle:** enable/disable; refusal without authorization, with a
+  mismatched machine-id, in a container, or in a non-initial namespace.
+- **Confirmation and lockout:** one-step apply confirmed from a new SSH
+  connection; confirmation refused from the old session and through a
+  ControlMaster connection; the console path; lockout refusal; the override
+  plus confirmation from an allowed alternative source.
+- **Rollback and reboot:** timeout rollback restoring SSH; SIGKILL and reboot
+  during confirmation; reboot after confirmation (boot restore).
+- **Foreign state:** preserved, by normalized before/after comparison.
+- **Version gate:** refusal on an nft older than 1.0.9.
+- **New rule shapes:** destination CIDR (forward and input); Docker-published
+  allow under a forward default deny in both Docker modes, with container
+  egress and container-to-container traffic unaffected; `docker:` source
+  (right container allowed, others denied, after recreate/readdress, address
+  reuse, daemon stop); output deny with its warning; dstnat, redirect and
+  masquerade, with refusal on collision with Docker and with a foreign nft
+  dnat; rollback of each new chain or set from its checkpoint.
+- **Existing suites** stay green on the same candidate binary.
+
+**Review:** every stage reviewed; a final independent audit of the whole
+candidate, cross-family or covered by an owner-approved exception; release via
+version bump (0.5.0, #59).
+
+## Alternatives considered
+
+- **Keep guest-only and add a `--i-know` flag.** Rejected: no host binding, no
+  recorded consent.
+- **Authorization by environment variable or CLI flag only.** Rejected: no
+  durable record, and recovery could not tell an authorized host.
+- **Confirm by conntrack entry age.** Rejected: `nf_conntrack_timestamp` is off
+  by default, and ManyFW never changes sysctls.
+- **Confirm by the `SSH_CONNECTION` variable.** Rejected: sudo's `env_reset`
+  drops it.
+- **Confirm by process start time.** Rejected: a SYN that arrived before the
+  commit but was accepted later passes.
+- **Stay on schema v1.** Rejected: it silently changes existing policies.
+- **NAT after Docker's priorities.** Rejected: a later foreign translation
+  would silently shadow ManyFW's.
+- **Implicit `docker:` source through the bridge interface.** Rejected: too
+  broad.
+- **OUTPUT at priority -300.** Rejected: conntrack state is unavailable before
+  -200 on output.
+
+## Consequences
+
+- New user-facing surface: `enable`, `disable`, `status`,
+  `docker-sync --watch`, `recover --boot-restore`; `apply -f <policy>`,
+  `plan --observe`, `confirm --console`, `--allow-management-change`; schema
+  v2; three ManyFW services.
+- Owned state grows (input, forward and output filter chains, dstnat and
+  srcnat chains, source sets). The checkpoint grammar, restore document,
+  `verify_owned_table_json`, `verify_interrupted_plan` and the binding
+  canonical form widen. That is a recovery-semantics change: a new
+  `RECOVERY_SEMANTICS` value, quiescent upgrade from v0.4.0, and the full
+  recovery suite again.
+- The #55 analysis gains the output path, forward allows (with the verified
+  Docker DNAT as an expected rewrite), and ManyFW's own NAT rewrites as exact
+  events.
+- A v2 `default_action = "deny"` closes Docker-published ports unless the
+  policy allows them, which is the accurate result `ufw deny` fails to give.
+  The plan lists every publication it closes.
+- `forward-check` becomes part of `status`; the old command stays as an alias.
+- SECURITY, AGENTS, ARCHITECTURE, SPECIFICATION, ROADMAP, README, EXPLAIN and
+  TEST-MATRIX are updated together. The AGENTS hard rule keeps forbidding
+  *agents* from mutating development, WSL or production hosts; operator use
+  on authorized hosts is the product.
+
+## Residual risks
+
+- Root is trusted; the authorization file and machine-id express consent and
+  are not tamper-proof.
+- A console session opened before Apply can confirm with `--console`.
+- Established connections survive a new deny until they close.
+- Units that bring networking up before `manyfw-restore` are not covered.
+- Foreign drops added after Apply can make an allow ineffective; only `status`
+  reports it.
+- Docker address reuse between a container's death and docker-sync's
+  processing of the event can briefly admit another container on the same
+  planned network.
+- docker-sync failure flushes the sets, cutting allowed container-to-host flows
+  (availability, never exposure).
+- A foreign translation added later on a ManyFW NAT port is shadowed by
+  ManyFW and visible only through `status`.
+- Cloud security groups, upstream NAT, re-injection/VRF (#55 decision 4) and
+  offload paths stay outside the model.
+
+## Out of scope
+
+Container-to-container traffic; per-interface validation pipelines (#42/#54
+closed); IPv6 NAT; NAT of locally generated
+traffic; address groups as a separate type; `reject` as a default; ICMP type
+filters; rate limits; netlink-native submission; multi-host, Podman,
+Kubernetes; unknown init systems.
+
+## Delivery
+
+One pull request, in stages, each its own verified commit (owner decision,
+2026-12-04): 0 ADR and spec; 1 schema v2 (inert); 2 chain derivation, FORWARD
+allows and default, connection state; 3 OUTPUT; 4 NAT; 5 `docker:` source and
+docker-sync; 6 live observation and the one-step command; 7 lockout
+protection; 8 host authorization, enable/disable, boot restore, status (first
+commit that enables the host path, after lockout protection); 9 VPS KVM suite;
+10 docs consolidation; 11 candidate run, audit, release.
