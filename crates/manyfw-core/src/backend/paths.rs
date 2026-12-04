@@ -30,6 +30,8 @@ const CONNTRACK_PRIORITY: i32 = -200;
 const MAX_DEPTH: usize = 32;
 /// Bound on packet-class evaluations per allow and path.
 const MAX_STEPS: usize = 200_000;
+/// Bound on the main pass's evaluations over all its widening rounds.
+const MAX_MAIN_STEPS: usize = 4 * MAX_STEPS;
 
 /// Ordered, structured foreign firewall state for path analysis.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,11 +46,43 @@ pub struct ForeignRuleset {
     /// malformed listing, a table in a family this model does not read).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unanalysable: Vec<String>,
-    /// This host's addresses, when completely observed. Locally generated
-    /// traffic is then analysed only with these sources (see
-    /// [`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`]); `None` keeps every source.
+    /// This host's local sources (its addresses and the prefixes of `local`
+    /// routes in the local table), when completely observed and no
+    /// non-local bind is allowed. Locally generated traffic is then analysed
+    /// with these sources (see [`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`]); `None`
+    /// keeps every source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_addresses: Option<Vec<IpAddr>>,
+    pub local_addresses: Option<Vec<ipnet::IpNet>>,
+}
+
+/// Linux's local routing table.
+const RT_TABLE_LOCAL: u32 = 255;
+
+/// This host's local sources: its addresses and the prefixes of `local`
+/// routes in the local routing table (AnyIP), from a complete address and
+/// route observation. `None` when the routes show no local table at all: a
+/// dump without it cannot tell that no AnyIP route exists.
+pub fn host_local_sources(
+    addresses: &[IpAddr],
+    routes: &[crate::host::NetworkRoute],
+) -> Option<Vec<ipnet::IpNet>> {
+    let local_table = routes
+        .iter()
+        .filter(|route| route.table == Some(RT_TABLE_LOCAL))
+        .collect::<Vec<_>>();
+    if local_table.is_empty() {
+        return None;
+    }
+    let mut sources = addresses
+        .iter()
+        .map(|address| ipnet::IpNet::from(*address))
+        .collect::<Vec<_>>();
+    for route in local_table {
+        if route.route_type == crate::host::RouteType::Local {
+            sources.push(ipnet::IpNet::new(route.destination, route.prefix_length).ok()?);
+        }
+    }
+    Some(normalize_networks(sources))
 }
 
 /// SCOPE DECISION CONFIRMED BY THE OWNER 2026-12-03 (issue #55, packet-verdicts
@@ -892,6 +926,9 @@ impl Position {
 }
 
 struct Event {
+    /// The statement's identity (its address in the ruleset; 0 for a drop
+    /// policy).
+    id: usize,
     position: Position,
     class: Class,
     location: String,
@@ -933,30 +970,42 @@ const MAX_REWRITE_CHAIN: usize = 6;
 
 /// Whether `class`, produced by event `from`, may become the allowed traffic
 /// through the rewrites that may follow `from`.
+/// Bound on the steps of the whole relevance search for one pass; reaching it
+/// counts every remaining question as relevant (fail closed).
+const MAX_RELEVANCE_STEPS: usize = 200_000;
+
 fn may_become_allowed(
     allow: &Allow,
     events: &[RewriteEvent],
     from: usize,
     class: &Class,
     depth: usize,
+    budget: &std::cell::Cell<usize>,
 ) -> bool {
     if allow.intersects(class) {
         return true;
     }
-    if depth == 0 {
+    if depth == 0 || budget.get() == 0 {
         return true;
     }
+    budget.set(budget.get() - 1);
     events.iter().enumerate().any(|(next, event)| {
         next != from
             && events[from].position.may_precede(&event.position)
             && class.intersection(&event.input).is_some_and(|input| {
-                may_become_allowed(allow, events, next, &event.apply(&input), depth - 1)
+                may_become_allowed(allow, events, next, &event.apply(&input), depth - 1, budget)
             })
     })
 }
 
 /// Per event: whether its result may become the allowed traffic.
 fn relevant_rewrites(allow: &Allow, events: &[RewriteEvent]) -> Vec<bool> {
+    relevant_rewrites_within(allow, events, MAX_RELEVANCE_STEPS)
+}
+
+/// [`relevant_rewrites`] with a given search budget.
+fn relevant_rewrites_within(allow: &Allow, events: &[RewriteEvent], steps: usize) -> Vec<bool> {
+    let budget = std::cell::Cell::new(steps);
     (0..events.len())
         .map(|index| {
             may_become_allowed(
@@ -965,6 +1014,7 @@ fn relevant_rewrites(allow: &Allow, events: &[RewriteEvent]) -> Vec<bool> {
                 index,
                 &events[index].output,
                 MAX_REWRITE_CHAIN,
+                &budget,
             )
         })
         .collect()
@@ -989,6 +1039,8 @@ struct Exec<'a> {
     rewrites: Vec<RewriteEvent>,
     /// Rewrites (by identity) whose result may become the allowed traffic.
     relevant: &'a BTreeSet<usize>,
+    /// This host's local sources, when known: what `masquerade` picks from.
+    host_sources: Option<&'a Vec<ipnet::IpNet>>,
 }
 
 struct Outcome {
@@ -1082,12 +1134,13 @@ impl<'a> Exec<'a> {
         });
     }
 
-    fn report_drop(&mut self, class: &Class, location: String) {
+    fn report_drop(&mut self, id: usize, class: &Class, location: String) {
         if self.mode == Mode::PreImage {
             if class.converted && self.before_managed {
                 self.report_converted(&location);
             }
             self.drops.push(Event {
+                id,
                 position: self.position.clone(),
                 class: class.clone(),
                 location,
@@ -1123,7 +1176,12 @@ impl<'a> Exec<'a> {
             if class.converted && self.before_managed {
                 self.report_converted(&location);
             }
+            // Each recorded event has its own step, so events of one rule
+            // keep their order.
+            self.position.step += 1;
+            let id = std::ptr::from_ref(statement) as usize;
             self.drops.push(Event {
+                id,
                 position: self.position.clone(),
                 class: class.clone(),
                 location: location.clone(),
@@ -1135,7 +1193,7 @@ impl<'a> Exec<'a> {
             output.ports = vec![(0, u16::MAX)];
             output.dtype = TYPE_ALL;
             self.rewrites.push(RewriteEvent {
-                id: std::ptr::from_ref(statement) as usize,
+                id,
                 position: self.position.clone(),
                 input: class.clone(),
                 output,
@@ -1228,8 +1286,9 @@ impl<'a> Exec<'a> {
                     (Stage::Postrouting, _) => {
                         priority.is_none_or(|priority| priority <= SRCNAT_PRIORITY)
                     }
+                    // At the srcnat priority itself the order is unspecified.
                     (Stage::Input | Stage::Forward, _) => {
-                        priority.is_none_or(|priority| priority > SRCNAT_PRIORITY)
+                        priority.is_none_or(|priority| priority >= SRCNAT_PRIORITY)
                     }
                     (Stage::Prerouting, _) => false,
                 };
@@ -1491,7 +1550,7 @@ impl<'a> Exec<'a> {
             Statement::Accept => None,
             Statement::Drop | Statement::Reject => {
                 let location = self.location(chain, rule.handle);
-                self.report_drop(&class, location);
+                self.report_drop(std::ptr::from_ref(statement) as usize, &class, location);
                 None
             }
             Statement::Return => {
@@ -1519,6 +1578,7 @@ impl<'a> Exec<'a> {
                         location,
                         "a transfer to an unobserved chain",
                     );
+                    self.continue_after_unknown(&class, flow);
                     return None;
                 };
                 if depth >= MAX_DEPTH {
@@ -1529,6 +1589,7 @@ impl<'a> Exec<'a> {
                         location,
                         "a transfer chain deeper than the analysis bound",
                     );
+                    self.continue_after_unknown(&class, flow);
                     return None;
                 }
                 let fallthrough = self.run_chain(target_chain, vec![class], depth + 1);
@@ -1588,8 +1649,18 @@ impl<'a> Exec<'a> {
             Statement::Unknown { detail } => {
                 let location = self.location(chain, rule.handle);
                 self.report_unknown(statement, &class, location, detail);
+                self.continue_after_unknown(&class, flow);
                 None
             }
+        }
+    }
+
+    /// In the pre-image pass an unknown statement may also have done nothing
+    /// to the traffic: it then continues with the next rule, where a later
+    /// rewrite may still reach it. (The main pass already reported it.)
+    fn continue_after_unknown(&self, class: &Class, flow: &mut Flow) {
+        if self.mode == Mode::PreImage {
+            flow.next.push(class.clone().uncertain());
         }
     }
 
@@ -1623,15 +1694,24 @@ impl<'a> Exec<'a> {
                         output.ports = vec![(0, u16::MAX)];
                     }
                 }
-                TranslationKind::Snat | TranslationKind::Masquerade => {
+                TranslationKind::Snat => {
                     output.saddr = match address {
                         Some(address) if literal => vec![ipnet::IpNet::from(address)],
                         _ => vec![any_network(self.allow.family)],
                     };
                 }
+                // `masquerade` picks an address of the outgoing interface:
+                // one of this host's, when they are known.
+                TranslationKind::Masquerade => {
+                    output.saddr = self
+                        .host_sources
+                        .cloned()
+                        .unwrap_or_else(|| vec![any_network(self.allow.family)]);
+                }
             }
             // NAT ends the base chain for the translated traffic.
             let destination = matches!(kind, TranslationKind::Dnat | TranslationKind::Redirect);
+            self.position.step += 1;
             self.rewrites.push(RewriteEvent {
                 id: std::ptr::from_ref(statement) as usize,
                 position: self.position.clone(),
@@ -1722,6 +1802,8 @@ impl<'a> Exec<'a> {
                 return Some(class.uncertain());
             }
             let id = std::ptr::from_ref(statement) as usize;
+            // Its own step: a later rewrite in the same rule follows it.
+            self.position.step += 1;
             self.rewrites.push(RewriteEvent {
                 id,
                 position: self.position.clone(),
@@ -1859,28 +1941,23 @@ fn analyze_allow(
         .collect::<BTreeMap<_, _>>();
     for stages in paths_for(path) {
         let local_origin = stages.contains(&Stage::Output);
-        // The allowed sources locally generated traffic can carry.
-        let local_sources = match (&ruleset.local_addresses, local_origin) {
+        // This host's local sources, which bound locally generated traffic
+        // and what a `masquerade` can pick.
+        let host_sources = match (&ruleset.local_addresses, local_origin) {
             (Some(addresses), true) if LOCAL_ORIGIN_SOURCES_ONLY_LOCAL => {
-                let mut held = addresses
-                    .iter()
-                    .map(|address| ipnet::IpNet::from(*address))
-                    .collect::<Vec<_>>();
+                let mut held = addresses.clone();
                 held.push(match allow.family {
                     AddressFamily::Ipv4 => "127.0.0.0/8".parse().expect("valid network"),
                     AddressFamily::Ipv6 => "::1/128".parse().expect("valid network"),
                 });
-                Some(normalize_networks(held))
+                Some(normalize_networks(
+                    held.into_iter()
+                        .filter(|network| network_family(network) == allow.family)
+                        .collect(),
+                ))
             }
             _ => None,
         };
-        let restricted_sources = local_sources
-            .as_ref()
-            .map(|held| intersect_networks(&allow.initial.saddr, held));
-        if restricted_sources.as_ref().is_some_and(Vec::is_empty) {
-            // No allowed source is an address of this host.
-            continue;
-        }
         let mut ordered = ruleset
             .chains
             .iter()
@@ -1899,139 +1976,86 @@ fn analyze_allow(
                 right.3.key(),
             ))
         });
-        let exec =
-            |mode: Mode, index: usize, steps: usize, taint: Taint, relevant: &BTreeSet<usize>| {
-                let (rank, stage, priority, chain) = ordered[index];
-                let mut exec = Exec {
-                    ruleset,
-                    chains: &chains,
-                    allow: &allow,
-                    mode,
-                    stage,
-                    decision,
-                    before_managed: before_managed(stage, decision, priority),
-                    base: chain,
-                    position: Position {
-                        rank,
-                        priority,
-                        base: chain.key(),
-                        step: 0,
-                    },
-                    steps,
-                    exhausted: false,
-                    taint,
-                    findings: Vec::new(),
-                    drops: Vec::new(),
-                    rewrites: Vec::new(),
-                    relevant,
-                };
-                let start = match mode {
-                    Mode::Main => {
-                        let mut class = allow.initial.clone();
-                        if let Some(sources) = &restricted_sources {
-                            class.saddr = sources.clone();
-                        }
-                        class.uncertain |= stage == Stage::Unknown;
-                        if exec.taint.saddr {
-                            class.saddr = vec![any_network(allow.family)];
-                            class.uncertain = true;
-                        }
-                        if exec.taint.daddr {
-                            class.daddr = vec![any_network(allow.family)];
-                            class.uncertain = true;
-                        }
-                        if exec.taint.ports {
-                            class.ports = vec![(0, u16::MAX)];
-                            class.uncertain = true;
-                        }
-                        class
+        let exec = |mode: Mode,
+                    index: usize,
+                    steps: usize,
+                    taint: Taint,
+                    relevant: &BTreeSet<usize>,
+                    sources: Option<&Vec<ipnet::IpNet>>| {
+            let (rank, stage, priority, chain) = ordered[index];
+            let mut exec = Exec {
+                ruleset,
+                chains: &chains,
+                allow: &allow,
+                mode,
+                stage,
+                decision,
+                before_managed: before_managed(stage, decision, priority),
+                base: chain,
+                position: Position {
+                    rank,
+                    priority,
+                    base: chain.key(),
+                    step: 0,
+                },
+                steps,
+                exhausted: false,
+                taint,
+                findings: Vec::new(),
+                drops: Vec::new(),
+                rewrites: Vec::new(),
+                relevant,
+                host_sources: host_sources.as_ref(),
+            };
+            let start = match mode {
+                Mode::Main => {
+                    let mut class = allow.initial.clone();
+                    if let Some(sources) = sources {
+                        class.saddr = sources.clone();
                     }
-                    Mode::PreImage => {
-                        let mut class = allow.initial.clone();
-                        class.saddr = local_sources
-                            .clone()
-                            .unwrap_or_else(|| vec![any_network(allow.family)]);
+                    class.uncertain |= stage == Stage::Unknown;
+                    if exec.taint.saddr {
+                        class.saddr = vec![any_network(allow.family)];
+                        class.uncertain = true;
+                    }
+                    if exec.taint.daddr {
                         class.daddr = vec![any_network(allow.family)];
+                        class.uncertain = true;
+                    }
+                    if exec.taint.ports {
                         class.ports = vec![(0, u16::MAX)];
-                        class.dtype = TYPE_ALL;
-                        class.uncertain |= stage == Stage::Unknown;
-                        class
+                        class.uncertain = true;
                     }
-                };
-                let fallthrough = exec.run_chain(chain, vec![start], 0);
-                if chain.base.as_ref().is_some_and(|base| base.policy_drop) {
-                    for class in &fallthrough {
-                        let location = exec.policy_location();
-                        exec.report_drop(class, location);
-                    }
+                    class
                 }
-                Outcome {
-                    steps: exec.steps,
-                    exhausted: exec.exhausted,
-                    taint: exec.taint,
-                    findings: exec.findings,
-                    drops: exec.drops,
-                    rewrites: exec.rewrites,
+                Mode::PreImage => {
+                    let mut class = allow.initial.clone();
+                    class.saddr = host_sources
+                        .clone()
+                        .unwrap_or_else(|| vec![any_network(allow.family)]);
+                    class.daddr = vec![any_network(allow.family)];
+                    class.ports = vec![(0, u16::MAX)];
+                    class.dtype = TYPE_ALL;
+                    class.uncertain |= stage == Stage::Unknown;
+                    class
                 }
             };
-        let none = BTreeSet::new();
-        // The allowed traffic itself. A rewrite after ManyFW's chain widens
-        // the rewritten field for every chain that may run after it: a later
-        // hook, a higher priority, or the same priority (unordered); a chain
-        // of unknown priority or hook receives every chain's widening. The
-        // widening only grows, so this reaches a fixpoint.
-        let count = ordered.len();
-        let may_follow = |from: usize, to: usize| {
-            let (rank_from, stage_from, priority_from, chain_from) = ordered[from];
-            let (rank_to, stage_to, priority_to, chain_to) = ordered[to];
-            if chain_from.key() == chain_to.key() {
-                return false;
-            }
-            if priority_to.is_none() || stage_to == Stage::Unknown {
-                return true;
-            }
-            if priority_from.is_none() || stage_from == Stage::Unknown {
-                return true;
-            }
-            rank_from < rank_to || (rank_from == rank_to && priority_from <= priority_to)
-        };
-        let mut produced = vec![Taint::default(); count];
-        let mut exhausted = false;
-        let mut main_findings = Vec::new();
-        for _ in 0..=(3 * count + 1) {
-            let mut steps = 0;
-            let mut changed = false;
-            let mut round = Vec::new();
-            exhausted = false;
-            for index in 0..count {
-                let mut taint = Taint::default();
-                for (from, produced) in produced.iter().enumerate() {
-                    if may_follow(from, index) {
-                        taint.saddr |= produced.saddr;
-                        taint.daddr |= produced.daddr;
-                        taint.ports |= produced.ports;
-                    }
+            let fallthrough = exec.run_chain(chain, vec![start], 0);
+            if chain.base.as_ref().is_some_and(|base| base.policy_drop) {
+                for class in &fallthrough {
+                    let location = exec.policy_location();
+                    exec.report_drop(0, class, location);
                 }
-                let done = exec(Mode::Main, index, steps, taint, &none);
-                steps = done.steps;
-                exhausted |= done.exhausted;
-                let grown = Taint {
-                    saddr: produced[index].saddr || done.taint.saddr,
-                    daddr: produced[index].daddr || done.taint.daddr,
-                    ports: produced[index].ports || done.taint.ports,
-                };
-                changed |= grown.saddr != produced[index].saddr
-                    || grown.daddr != produced[index].daddr
-                    || grown.ports != produced[index].ports;
-                produced[index] = grown;
-                round.extend(done.findings);
             }
-            main_findings = round;
-            if !changed {
-                break;
+            Outcome {
+                steps: exec.steps,
+                exhausted: exec.exhausted,
+                taint: exec.taint,
+                findings: exec.findings,
+                drops: exec.drops,
+                rewrites: exec.rewrites,
             }
-        }
-        findings.extend(main_findings);
+        };
         // Traffic a rewrite before ManyFW's chain could turn into the allowed
         // traffic. First every field rewrite pre-image traffic reaches is
         // recorded; a rewrite is relevant when its result overlaps the
@@ -2040,21 +2064,112 @@ fn analyze_allow(
         // relevant rewrite converted makes any later drop a finding, and a
         // drop that may reach the input of a relevant rewrite before it is
         // one too.
+        let count = ordered.len();
         let before = (0..count)
             .filter(|&index| {
                 let (_, stage, priority, _) = ordered[index];
                 before_managed(stage, decision, priority)
             })
             .collect::<Vec<_>>();
+        let none = BTreeSet::new();
+        let mut exhausted = false;
         let mut steps = 0;
         let mut first = Vec::new();
         for &index in &before {
-            let done = exec(Mode::PreImage, index, steps, Taint::default(), &none);
+            let done = exec(Mode::PreImage, index, steps, Taint::default(), &none, None);
             steps = done.steps;
             exhausted |= done.exhausted;
             first.extend(done.rewrites);
         }
         let relevant_events = relevant_rewrites(&allow, &first);
+        // The sources of the main pass. On the local path with this host's
+        // sources known, the allowed traffic is generated locally only from
+        // those among them, unless a source rewrite there (snat, masquerade,
+        // a field set, or an unknown statement) can produce an allowed
+        // source this host does not hold: then every allowed source.
+        let main_sources = host_sources.as_ref().and_then(|held| {
+            let produces_allowed_source = first.iter().any(|event| {
+                event.fields.0
+                    && !subtract_networks(
+                        &intersect_networks(&event.output.saddr, &allow.initial.saddr),
+                        held,
+                    )
+                    .is_empty()
+            });
+            (!produces_allowed_source).then(|| intersect_networks(&allow.initial.saddr, held))
+        });
+        let run_main = !main_sources.as_ref().is_some_and(Vec::is_empty);
+        if run_main {
+            // The allowed traffic itself. A rewrite after ManyFW's chain widens
+            // the rewritten field for every chain that may run after it: a later
+            // hook, a higher priority, or the same priority (unordered); a chain
+            // of unknown priority or hook receives every chain's widening. The
+            // widening only grows, so this reaches a fixpoint.
+            let may_follow = |from: usize, to: usize| {
+                let (rank_from, stage_from, priority_from, chain_from) = ordered[from];
+                let (rank_to, stage_to, priority_to, chain_to) = ordered[to];
+                if chain_from.key() == chain_to.key() {
+                    return false;
+                }
+                if priority_to.is_none() || stage_to == Stage::Unknown {
+                    return true;
+                }
+                if priority_from.is_none() || stage_from == Stage::Unknown {
+                    return true;
+                }
+                rank_from < rank_to || (rank_from == rank_to && priority_from <= priority_to)
+            };
+            let mut produced = vec![Taint::default(); count];
+            let mut main_findings = Vec::new();
+            // The widening fixpoint repeats the pass; its total work is bounded
+            // too, and running out is a possible conflict.
+            let mut total_steps = 0;
+            for _ in 0..=(3 * count + 1) {
+                let mut steps = 0;
+                let mut changed = false;
+                let mut round = Vec::new();
+                for index in 0..count {
+                    let mut taint = Taint::default();
+                    for (from, produced) in produced.iter().enumerate() {
+                        if may_follow(from, index) {
+                            taint.saddr |= produced.saddr;
+                            taint.daddr |= produced.daddr;
+                            taint.ports |= produced.ports;
+                        }
+                    }
+                    let done = exec(
+                        Mode::Main,
+                        index,
+                        steps,
+                        taint,
+                        &none,
+                        main_sources.as_ref(),
+                    );
+                    steps = done.steps;
+                    exhausted |= done.exhausted;
+                    let grown = Taint {
+                        saddr: produced[index].saddr || done.taint.saddr,
+                        daddr: produced[index].daddr || done.taint.daddr,
+                        ports: produced[index].ports || done.taint.ports,
+                    };
+                    changed |= grown.saddr != produced[index].saddr
+                        || grown.daddr != produced[index].daddr
+                        || grown.ports != produced[index].ports;
+                    produced[index] = grown;
+                    round.extend(done.findings);
+                }
+                main_findings = round;
+                total_steps += steps;
+                if total_steps > MAX_MAIN_STEPS {
+                    exhausted = true;
+                    break;
+                }
+                if !changed {
+                    break;
+                }
+            }
+            findings.extend(main_findings);
+        }
         let relevant = first
             .iter()
             .zip(&relevant_events)
@@ -2065,7 +2180,14 @@ fn analyze_allow(
         let mut rewrites = Vec::new();
         if !relevant.is_empty() {
             for &index in &before {
-                let done = exec(Mode::PreImage, index, steps, Taint::default(), &relevant);
+                let done = exec(
+                    Mode::PreImage,
+                    index,
+                    steps,
+                    Taint::default(),
+                    &relevant,
+                    None,
+                );
                 steps = done.steps;
                 exhausted |= done.exhausted;
                 findings.extend(done.findings);
@@ -2085,7 +2207,11 @@ fn analyze_allow(
             for drop in &drops {
                 if drop.position.may_precede(&rewrite.position)
                     && drop.class.intersects(&rewrite.input)
-                    && drop.location != rewrite.location
+                    // An unknown statement is recorded as both; it is not
+                    // paired with itself.
+                    && !(drop.id == rewrite.id
+                        && drop.position.base == rewrite.position.base
+                        && drop.position.step == rewrite.position.step)
                 {
                     findings.push(ConflictDiagnostic {
                         code: "foreign_drop_possible_conflict".into(),

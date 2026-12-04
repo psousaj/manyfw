@@ -16,7 +16,7 @@ mod paths;
 pub use paths::{
     AddressType, BaseChainHook, Condition, ConntrackState, ForeignChain, ForeignRule,
     ForeignRuleset, MANAGED_INPUT_CHAIN_PRIORITY, RewriteField, RuleItem, Statement,
-    TranslationKind, VerdictMapEntry, normalize_protocol,
+    TranslationKind, VerdictMapEntry, host_local_sources, normalize_protocol,
 };
 
 pub const PLAN_VERSION: u32 = 1;
@@ -1227,19 +1227,32 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         .ruleset
         .clone()
         .unwrap_or_else(|| ForeignRuleset::from_flat(&backend.observation.rules));
-    // This host's addresses bound the sources of locally generated traffic,
-    // only when completely observed.
+    // This host's local sources bound locally generated traffic, only when
+    // its addresses and routes (for AnyIP local routes) are completely
+    // observed. The planner cannot see the non-local bind sysctls; Apply
+    // re-reads all of this live and drops the bound when they allow it.
+    let complete = |completeness, outcome| {
+        completeness == crate::host::Completeness::Complete
+            && outcome == crate::host::CollectionOutcome::Complete
+    };
     if foreign_ruleset.local_addresses.is_none()
-        && host_snapshot.addresses.completeness == crate::host::Completeness::Complete
-        && host_snapshot.addresses.outcome == crate::host::CollectionOutcome::Complete
+        && complete(
+            host_snapshot.addresses.completeness,
+            host_snapshot.addresses.outcome,
+        )
+        && complete(
+            host_snapshot.routes.completeness,
+            host_snapshot.routes.outcome,
+        )
     {
-        foreign_ruleset.local_addresses = Some(
-            host_snapshot
+        foreign_ruleset.local_addresses = paths::host_local_sources(
+            &host_snapshot
                 .addresses
                 .records
                 .iter()
                 .map(|record| record.address)
-                .collect(),
+                .collect::<Vec<_>>(),
+            &host_snapshot.routes.records,
         );
     }
     let conflict_analysis = analyze_foreign_state(

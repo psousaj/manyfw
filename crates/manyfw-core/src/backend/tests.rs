@@ -99,8 +99,8 @@ fn observed_drop_rule(family: AddressFamily, priority: i32) -> ObservedFirewallR
 
 #[test]
 fn foreign_drop_blocks_allow_at_any_priority_with_actionable_location() {
-    // Before and after ManyFW's chain, up to the srcnat priority 100.
-    for priority in [-400, 100] {
+    // Before and after ManyFW's chain, before the srcnat priority 100.
+    for priority in [-400, 50] {
         let mut fixture = input(CapabilityState::Supported);
         fixture.policy.zones.get_mut("lan").unwrap().subnets =
             vec!["192.0.2.0/24".parse().unwrap()];
@@ -159,9 +159,17 @@ fn flat_source_match_after_srcnat_is_never_proof_of_a_difference() {
             plan.operations
         );
     }
-    // At or before srcnat the comparison stays exact: disjoint, no refusal.
+    // At the srcnat priority itself the order is unspecified: still no
+    // proof of a difference.
     let mut foreign = observed_drop_rule(AddressFamily::Ipv4, 100);
     foreign.source_subnets = vec!["198.51.100.0/24".parse().unwrap()];
+    fixture.backend.observation.rules = vec![foreign.clone()];
+    assert!(matches!(
+        Planner::plan(&fixture).applicability,
+        PlanApplicability::Blocked { .. }
+    ));
+    // Before srcnat the comparison stays exact: disjoint, no refusal.
+    foreign.priority = Some(50);
     fixture.backend.observation.rules = vec![foreign];
     assert_eq!(
         Planner::plan(&fixture).applicability,
@@ -276,8 +284,29 @@ fn postrouting_drop_is_relevant_to_forward_and_locally_generated_input_allows() 
     let mut foreign = observed_drop_rule(AddressFamily::Ipv4, 100);
     foreign.hook = Hook::Postrouting;
     fixture.backend.observation.rules = vec![foreign.clone()];
-    // With no address of this host among the allowed sources, no allowed
-    // traffic is locally generated: the POSTROUTING drop is off its path.
+    // Without the local routing table this host's sources are unknown:
+    // every allowed source may be local.
+    assert!(matches!(
+        Planner::plan(&fixture).applicability,
+        PlanApplicability::Blocked { .. }
+    ));
+    // The local table holds only loopback: no address of this host is an
+    // allowed source, so no allowed traffic is locally generated and the
+    // POSTROUTING drop is off its path.
+    let mut host = fixture.observation.host();
+    host.routes.records.push(crate::host::NetworkRoute {
+        family: crate::host::IpFamily::Ipv4,
+        destination: "127.0.0.0".parse().unwrap(),
+        prefix_length: 8,
+        gateway: None,
+        interface_index: None,
+        interface_name: Some("lo".into()),
+        table: Some(255),
+        metric: None,
+        route_type: crate::host::RouteType::Local,
+    });
+    fixture.observation =
+        snapshot::ObservationSnapshot::compose(fixture.observation.docker(), host);
     assert_eq!(
         Planner::plan(&fixture).applicability,
         PlanApplicability::Applicable

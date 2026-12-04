@@ -142,7 +142,7 @@ impl Fixture {
                         .host
                         .map(|address| address.parse::<std::net::IpAddr>().unwrap()),
                 );
-                addresses
+                addresses.into_iter().map(ipnet::IpNet::from).collect()
             }),
         )
     }
@@ -240,6 +240,22 @@ impl Allow {
                     prefix_length: None,
                     scope: manyfw_core::host::AddressScope::Global,
                 });
+            // The kernel's local-table route for each address.
+            host.routes.records.push(manyfw_core::host::NetworkRoute {
+                family: if address.is_ipv4() {
+                    manyfw_core::host::IpFamily::Ipv4
+                } else {
+                    manyfw_core::host::IpFamily::Ipv6
+                },
+                destination: address,
+                prefix_length: if address.is_ipv4() { 32 } else { 128 },
+                gateway: None,
+                interface_index: None,
+                interface_name: None,
+                table: Some(255),
+                metric: None,
+                route_type: manyfw_core::host::RouteType::Local,
+            });
         }
         PlannerInput {
             policy: manyfw_core::NormalizedPolicy {
@@ -433,7 +449,13 @@ fn docker_iptables_host_refuses_an_allow_a_foreign_rule_really_drops() {
         &allow.operations(),
         &manyfw_linux::LegacyFirewallObservation::default(),
         &DOCKER_IPTABLES.dumps(),
-        Some(DOCKER_IPTABLES.addresses()),
+        Some(
+            DOCKER_IPTABLES
+                .addresses()
+                .into_iter()
+                .map(ipnet::IpNet::from)
+                .collect(),
+        ),
     )
     .unwrap_err();
     assert!(
@@ -713,7 +735,7 @@ fn validate(
         Some(
             local
                 .iter()
-                .map(|address| address.parse().unwrap())
+                .map(|address| ipnet::IpNet::from(address.parse::<std::net::IpAddr>().unwrap()))
                 .collect(),
         ),
     )
@@ -1013,4 +1035,214 @@ fn verdict_map_flags_and_standalone_elements() {
         backend_message(&error).contains("standalone set or map elements"),
         "{error:?}"
     );
+}
+
+fn chain_json(table: &str, name: &str, hook: &str, prio: i32) -> serde_json::Value {
+    serde_json::json!({"chain":{"family":"ip","table":table,"name":name,"hook":hook,"prio":prio,
+        "type":"filter","policy":"accept"}})
+}
+
+fn rule_json(table: &str, chain: &str, handle: u64, expr: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"rule":{"family":"ip","table":table,"chain":chain,"handle":handle,"expr":expr}})
+}
+
+fn ip_match(field: &str, value: &str) -> serde_json::Value {
+    serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":field}},"right":value}})
+}
+
+fn port_match(port: u16) -> serde_json::Value {
+    serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":port}})
+}
+
+#[test]
+fn local_path_pre_image_runs_even_when_no_allowed_source_is_local() {
+    // R1 (a): this host holds only 10.0.0.5. Its own traffic to 10.0.0.5:443
+    // is dropped in OUTPUT, though a POSTROUTING SNAT would have turned it
+    // into the allowed source 192.0.2.7.
+    let legacy = manyfw_linux::LegacyFirewallObservation::default();
+    let dumps = manyfw_linux::IptablesNftDumps::default();
+    let snat = |prio: i32| {
+        vec![
+            chain_json("t", "post", "postrouting", prio),
+            rule_json(
+                "t",
+                "post",
+                2,
+                serde_json::json!([ip_match("daddr", "10.0.0.5"),
+                    {"snat":{"family":"ip","addr":"192.0.2.7"}}]),
+            ),
+        ]
+    };
+    let mut entries = vec![
+        chain_json("t", "out", "output", 0),
+        rule_json(
+            "t",
+            "out",
+            1,
+            serde_json::json!([ip_match("daddr", "10.0.0.5"), port_match(443), {"drop":null}]),
+        ),
+    ];
+    entries.extend(snat(100));
+    let allow = allow(443, "192.0.2.0/24", Some("10.0.0.5"));
+    let error = validate(
+        serde_json::json!({ "nftables": entries }),
+        &allow,
+        &legacy,
+        &dumps,
+        &["10.0.0.5"],
+    )
+    .unwrap_err();
+    // Refused: the SNAT can produce an allowed source, so the main pass also
+    // runs with every allowed source and meets the OUTPUT drop itself.
+    assert!(backend_message(&error).contains("chain out"), "{error:?}");
+    // R1 (b): this host also holds the allowed 192.0.2.1. The main pass then
+    // runs with every allowed source, because the SNAT can produce one: a
+    // POSTROUTING drop after the SNAT on the translated source refuses.
+    let mut entries = snat(100);
+    entries.push(chain_json("t", "late", "postrouting", 200));
+    entries.push(rule_json(
+        "t",
+        "late",
+        3,
+        serde_json::json!([ip_match("saddr", "192.0.2.7"), {"drop":null}]),
+    ));
+    let error = validate(
+        serde_json::json!({ "nftables": entries }),
+        &allow,
+        &legacy,
+        &dumps,
+        &["10.0.0.5", "192.0.2.1"],
+    )
+    .unwrap_err();
+    assert!(backend_message(&error).contains("chain late"), "{error:?}");
+    // Control: without the SNAT nothing local can carry 192.0.2.7.
+    let entries = vec![
+        chain_json("t", "late", "postrouting", 200),
+        rule_json(
+            "t",
+            "late",
+            3,
+            serde_json::json!([ip_match("saddr", "192.0.2.7"), {"drop":null}]),
+        ),
+    ];
+    validate(
+        serde_json::json!({ "nftables": entries }),
+        &allow,
+        &legacy,
+        &dumps,
+        &["10.0.0.5", "192.0.2.1"],
+    )
+    .expect("no local traffic carries 192.0.2.7 without the SNAT");
+}
+
+#[test]
+fn several_rewrites_in_one_rule_keep_their_order() {
+    // R2: one rule rewrites both the destination and the port into the
+    // allowed traffic; a raw drop on the original fields precedes it.
+    let legacy = manyfw_linux::LegacyFirewallObservation::default();
+    let dumps = manyfw_linux::IptablesNftDumps::default();
+    let raw = vec![
+        chain_json("t", "raw", "prerouting", -300),
+        rule_json(
+            "t",
+            "raw",
+            1,
+            serde_json::json!([ip_match("daddr", "203.0.113.9"), port_match(8443), {"drop":null}]),
+        ),
+    ];
+    let set_daddr = serde_json::json!({"mangle":{"key":{"payload":{"protocol":"ip","field":"daddr"}},"value":"192.0.2.10"}});
+    let set_port = serde_json::json!({"mangle":{"key":{"payload":{"protocol":"tcp","field":"dport"}},"value":443}});
+    let allow = allow(443, "198.51.100.0/24", Some("192.0.2.10"));
+    for rewrite in [
+        serde_json::json!([
+            ip_match("daddr", "203.0.113.9"),
+            port_match(8443),
+            set_daddr,
+            set_port
+        ]),
+        // A field set followed by a translation in the same rule.
+        serde_json::json!([ip_match("daddr", "203.0.113.9"), port_match(8443), set_daddr,
+            {"redirect":{"port":443}}]),
+        serde_json::json!([ip_match("daddr", "203.0.113.9"), port_match(8443), set_port,
+            {"dnat":{"family":"ip","addr":"192.0.2.10"}}]),
+    ] {
+        let mut entries = raw.clone();
+        entries.push(chain_json("t", "mangle", "prerouting", -150));
+        entries.push(rule_json("t", "mangle", 2, rewrite.clone()));
+        let error = validate(
+            serde_json::json!({ "nftables": entries }),
+            &allow,
+            &legacy,
+            &dumps,
+            &["192.0.2.10"],
+        )
+        .unwrap_err();
+        assert!(
+            backend_message(&error).contains("chain raw")
+                && backend_message(&error).contains("rewrites into the allowed traffic"),
+            "{rewrite}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn events_with_the_same_location_text_are_still_paired() {
+    // R3: legacy rules have no handle, so a hashlimit RETURN and a DNAT in
+    // the same chain print the same location. The hashlimit (an unverified
+    // extension: a possible drop) precedes the DNAT of 8443 into the allow.
+    let dump = "*nat\n:PREROUTING ACCEPT [0:0]\n:INPUT ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n\
+        :POSTROUTING ACCEPT [0:0]\n\
+        [0:0] -A PREROUTING -p tcp -m tcp --dport 8443 -m hashlimit --hashlimit-above 10/sec --hashlimit-name x -j RETURN\n\
+        [0:0] -A PREROUTING -p tcp -m tcp --dport 8443 -j DNAT --to-destination 192.0.2.10:443\nCOMMIT\n";
+    let legacy = manyfw_linux::legacy_observation_from_dump(
+        dump.as_bytes(),
+        AddressFamily::Ipv4,
+        &["nat".to_owned()],
+    )
+    .unwrap();
+    let error = validate(
+        serde_json::json!({"nftables":[]}),
+        &allow(443, "198.51.100.0/24", Some("192.0.2.10")),
+        &legacy,
+        &manyfw_linux::IptablesNftDumps::default(),
+        &["192.0.2.10"],
+    )
+    .unwrap_err();
+    assert!(
+        backend_message(&error).contains("rewrites into the allowed traffic"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn anyip_local_routes_are_local_sources() {
+    // R4: an AnyIP local route makes 203.0.113.0/24 sources of this host, so
+    // the local path carries an allow from that range through OUTPUT.
+    let entries = vec![
+        chain_json("t", "out", "output", 0),
+        rule_json(
+            "t",
+            "out",
+            1,
+            serde_json::json!([port_match(443), {"drop":null}]),
+        ),
+    ];
+    let allow = allow(443, "203.0.113.0/24", Some("192.0.2.10"));
+    let run = |local: Vec<ipnet::IpNet>| {
+        validate_foreign_rules_with(
+            &serde_json::json!({ "nftables": entries.clone() }),
+            &allow.operations(),
+            &manyfw_linux::LegacyFirewallObservation::default(),
+            &manyfw_linux::IptablesNftDumps::default(),
+            Some(local),
+        )
+    };
+    run(vec!["192.0.2.10/32".parse().unwrap()])
+        .expect("no allowed source is local without the AnyIP route");
+    let error = run(vec![
+        "192.0.2.10/32".parse().unwrap(),
+        "203.0.113.0/24".parse().unwrap(),
+    ])
+    .unwrap_err();
+    assert!(backend_message(&error).contains("chain out"), "{error:?}");
 }

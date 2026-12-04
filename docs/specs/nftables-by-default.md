@@ -148,8 +148,9 @@ generated traffic).
 - **Input.** The adapter turns `nft -j list ruleset` (ManyFW's own table
   excluded) and every readable iptables-legacy dump into ordered chains: each
   rule is its matches and statements in evaluation order. Apply reads the
-  same live state again before mutation, together with this host's addresses
-  (rtnetlink, read-only). A listing that is not a single readable object
+  same live state again before mutation, together with this host's local
+  sources (below; rtnetlink addresses and routes and the
+  `ip_nonlocal_bind` sysctls, read-only). A listing that is not a single readable object
   list, a chain declared twice, a rule in an undeclared chain, set or map
   elements listed outside their set or map, or a table in a family this
   model does not read (`arp`, `bridge`, `netdev`) gives no path to follow:
@@ -179,10 +180,19 @@ generated traffic).
   source address this host holds; sending from another one needs a forged
   bind (`IP_FREEBIND`, `IP_TRANSPARENT`, raw sockets, `ip_nonlocal_bind`),
   which is not the traffic an allow scoped to another host's address
-  admits. When this host's addresses are observed, the local-origin path is
-  analysed only for allowed sources among them and loopback, and not at all
-  when there is none; when they are not observed, for every allowed source
-  (`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`).
+  admits. This host's local sources are its addresses, the prefixes of
+  `local` routes in the local table (AnyIP), and loopback. They are known
+  only when the address and route dumps are complete, the routes show the
+  local table, and `net.ipv4.ip_nonlocal_bind` and
+  `net.ipv6.ip_nonlocal_bind` both read `0`; the planner, which does not read
+  the sysctls, uses its snapshot's addresses and routes, and Apply re-reads
+  all of it. When they are known, the local-origin path's allowed traffic is
+  analysed only for the allowed sources among them, and that analysis is
+  skipped when there is none; but when a source rewrite on that path
+  (`snat`, `masquerade`, a field set, or an unknown statement) can produce
+  an allowed source this host does not hold, for every allowed source. Its pre-image passes always
+  run, with the local sources. When the local sources are not known, every
+  allowed source is analysed (`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`).
 - **Evaluation.** The traffic is carried rule by rule and split exactly on
   every modelled match: protocol, source and destination networks,
   destination ports, input interface names, conntrack state, and destination
@@ -202,8 +212,11 @@ generated traffic).
   ends the rule; a policy drop applies to whatever reaches the end of a base
   chain. A drop or reject that some traffic reaches is a conflict when the
   traffic is certain and a possible conflict otherwise. Nesting deeper than
-  32 levels, a transfer to an unobserved or base chain, and more than 200 000
-  evaluations per allow and path are possible conflicts.
+  32 levels, a transfer to an unobserved or base chain, more than 200 000
+  evaluations per allow and path in one pass (800 000 over the repeated
+  passes of the allowed traffic), and more than 200 000 steps of the
+  rewrite-relevance search (each remaining rewrite then counts as relevant)
+  are possible conflicts.
 - **Statements.** Counters, logging, comments, and set or map updates change
   nothing. Every other statement either rewrites (`dnat`, `redirect`,
   `snat`, `masquerade`, field or mark set, `notrack`, xtables `DNAT`, `SNAT`,
@@ -255,10 +268,16 @@ unspecified order, both ways), and every chain whose priority or hook is
 unknown (which also widens every other chain). Every finding there is
 possible. (c) Every field rewrite that traffic which is not the allowed
 traffic reaches before that point is recorded with what it reads and what
-it produces. A rewrite is relevant when what it produces, followed through
+it produces; a `masquerade` produces one of this host's local sources when
+they are known (any source otherwise), and several rewrites in one rule are
+ordered events of their own, so a field set followed by a second set or a
+translation chains. A rewrite is relevant when what it produces, followed through
 the rewrites that may run after it (up to six; reaching the bound counts as
 relevant), may become the allowed traffic. A drop or unknown statement that
-may reach the input of a relevant rewrite before it refuses the allow, and
+may reach the input of a relevant rewrite before it refuses the allow (each
+event is identified by its statement and step, so rules printed with the
+same location, such as handle-less iptables-legacy rules, are still paired;
+an unknown statement, recorded as both, is not paired with itself), and
 so does one that traffic a relevant rewrite has already turned into the
 allowed traffic reaches later in the same chain. Soundness: a packet's
 fields change only through a statement; by induction along the path order,

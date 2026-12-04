@@ -26,12 +26,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         65434
     };
     let (docker, mut host) = complete_empty_sources();
-    // Issue #55: `issue55-allow <source-cidr> <port> <host-address|-> <interface|-> <allow|deny>`
-    // plans one TCP allow under the given default action, to be applied next
-    // to a real foreign firewall manager (Docker, UFW) whose rules Apply
-    // analyses live.
+    // Issue #55: `issue55-allow <source-cidr> <port[,port...]> <host-address|-> <interface|-> <allow|deny>`
+    // plans one TCP allow of the listed ports under the given default action,
+    // to be applied next to a real foreign firewall manager (Docker, UFW,
+    // firewalld) whose rules Apply analyses live.
     let issue55 = if mode == "issue55-allow" {
-        let port: u16 = arguments.next().ok_or("missing port")?.parse()?;
+        let port = arguments
+            .next()
+            .ok_or("missing port")?
+            .split(',')
+            .map(|port| {
+                let port: u16 = port.parse()?;
+                Ok(PortRange {
+                    start: port,
+                    end: port,
+                })
+            })
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
         let address = arguments.next().ok_or("missing host address (or -)")?;
         let interface = arguments.next().ok_or("missing interface (or -)")?;
         let default = match arguments.next().as_deref() {
@@ -231,10 +242,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let rule = &mut input.policy.rules[0];
         rule.id = "issue55-allow".into();
         rule.action = Action::Allow;
-        rule.ports = PortScope::Specific(vec![PortRange {
-            start: port,
-            end: port,
-        }]);
+        rule.ports = PortScope::Specific(port);
         if let Some(address) = address {
             rule.destination = Selector::Host(format!("local-address:{address}"));
         }

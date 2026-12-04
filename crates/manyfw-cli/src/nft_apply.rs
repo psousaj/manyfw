@@ -905,7 +905,7 @@ fn validate_foreign_rules_with(
     planned_operations: &[PlanOperation],
     legacy: &manyfw_linux::LegacyFirewallObservation,
     dumps: &manyfw_linux::IptablesNftDumps,
-    local_addresses: Option<Vec<std::net::IpAddr>>,
+    local_addresses: Option<Vec<ipnet::IpNet>>,
 ) -> TxResult<()> {
     if !legacy.limitations.is_empty() {
         return Err(backend_error(&format!(

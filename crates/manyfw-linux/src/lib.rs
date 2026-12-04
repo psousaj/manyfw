@@ -358,19 +358,44 @@ impl From<LinuxHostSources> for HostSources {
     }
 }
 
-/// This host's addresses, read-only through rtnetlink, for the local-origin
-/// path of the conflict analysis. `None` when the dump fails or is partial.
-pub fn local_addresses() -> Option<Vec<std::net::IpAddr>> {
-    let dump = netlink::addresses().ok()?;
-    if dump.partial || !dump.limitations.is_empty() {
+/// This host's local sources for the local-origin path of the conflict
+/// analysis, read-only: its addresses and the prefixes of `local` routes in
+/// the local table (AnyIP) through rtnetlink. `None` (every source) when a
+/// dump fails or is partial, when the routes show no local table, or when a
+/// non-local bind is allowed or cannot be read
+/// (`/proc/sys/net/ipv{4,6}/ip_nonlocal_bind`): any process may then send
+/// from an address this host does not hold.
+pub fn local_addresses() -> Option<Vec<ipnet::IpNet>> {
+    fn complete<T>(dump: SourceDump<T>) -> Option<Vec<T>> {
+        (!dump.partial && dump.limitations.is_empty()).then_some(dump.records)
+    }
+    local_sources(
+        netlink::addresses().ok().and_then(complete),
+        netlink::routes().ok().and_then(complete),
+        &|path| std::fs::read_to_string(path).ok(),
+    )
+}
+
+/// [`local_addresses`] from already-read inputs.
+fn local_sources(
+    addresses: Option<Vec<InterfaceAddress>>,
+    routes: Option<Vec<NetworkRoute>>,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<Vec<ipnet::IpNet>> {
+    let nonlocal_bind_off = [
+        "/proc/sys/net/ipv4/ip_nonlocal_bind",
+        "/proc/sys/net/ipv6/ip_nonlocal_bind",
+    ]
+    .iter()
+    .all(|path| read(path).is_some_and(|value| value.trim() == "0"));
+    if !nonlocal_bind_off {
         return None;
     }
-    Some(
-        dump.records
-            .into_iter()
-            .map(|record| record.address)
-            .collect(),
-    )
+    let addresses = addresses?
+        .into_iter()
+        .map(|record| record.address)
+        .collect::<Vec<_>>();
+    manyfw_core::backend::host_local_sources(&addresses, &routes?)
 }
 
 pub fn collect() -> HostNetworkObservation {

@@ -857,8 +857,8 @@ fn destination_then_source_translation_on_the_local_path() {
         }
         let mut ruleset = ruleset(chains);
         ruleset.local_addresses = Some(vec![
-            "10.0.0.5".parse().unwrap(),
-            "192.0.2.99".parse().unwrap(),
+            "10.0.0.5/32".parse().unwrap(),
+            "192.0.2.99/32".parse().unwrap(),
         ]);
         ruleset
     };
@@ -1041,4 +1041,41 @@ fn analysis_bounds_fail_closed() {
             .any(|finding| finding.detail.contains("exceeded its bound")),
         "{found:?}"
     );
+}
+
+#[test]
+fn rewrite_relevance_search_fails_closed_when_its_budget_runs_out() {
+    // Non-blocking 1: the relevance search is bounded; running out counts
+    // every remaining rewrite as relevant, never as irrelevant.
+    let operation = tcp(443);
+    let allow = Allow::from_operation(&operation).unwrap();
+    let with_port = |port: u16| {
+        let mut class = allow.initial.clone();
+        class.ports = vec![(port, port)];
+        class
+    };
+    let event = |step: usize, from: u16, to: u16| RewriteEvent {
+        id: step,
+        position: Position {
+            rank: 0,
+            priority: Some(-150),
+            base: ("nftables".into(), "ip".into(), "t".into(), "mangle".into()),
+            step,
+        },
+        input: with_port(from),
+        output: with_port(to),
+        fields: (false, false, true),
+        location: format!("event {step}"),
+    };
+    // 8000 -> 9000 never becomes the allowed 443 (the next rewrite reads
+    // 7000); 7000 -> 443 does.
+    let events = vec![event(1, 8000, 9000), event(2, 7000, 443)];
+    assert_eq!(relevant_rewrites(&allow, &events), vec![false, true]);
+    assert_eq!(
+        relevant_rewrites_within(&allow, &events, 0),
+        vec![true, true]
+    );
+    // A chain of rewrites through the next one is followed within budget.
+    let events = vec![event(1, 8000, 9000), event(2, 9000, 443)];
+    assert_eq!(relevant_rewrites(&allow, &events), vec![true, true]);
 }

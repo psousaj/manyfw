@@ -1506,11 +1506,12 @@ address = ipaddress.ip_address(sys.argv[1])
 if address.version != 4 or address.is_unspecified or address.is_loopback:
     raise SystemExit("issue #55 scenarios require the guest's own IPv4 SSH address")
 PY
-# The default action is deny only for SSH's own port, whose allow keeps the
-# harness connected; every other bundle keeps the default allow.
+# The default action is deny only when the allowed ports (comma-separated)
+# include SSH's own, whose allow keeps the harness connected; every other
+# bundle keeps the default allow.
 issue55_bundle() {
     local name=$1 port=$2 address=$3 interface=$4 default=allow
-    [[ "$port" == 22 ]] && default=deny
+    [[ ",$port," == *,22,* ]] && default=deny
     MANYFW_TEST_NFT_VERSION="$runtime_nft_version" \
         MANYFW_TEST_KERNEL_VERSION="$runtime_kernel_version" \
         TMPDIR="$VM_ROOT/tmp" cargo run --locked --quiet -p manyfw-test-harness \
@@ -1546,7 +1547,7 @@ PY
 # Under a default deny that proves the allow is effective. Without the
 # confirmation the deadline restores the table.
 issue55_apply_and_probe() {
-    local name=$1 output transaction_id token
+    local name=$1 reach=${2:-no} output transaction_id token
     output=$(apply_plan "/tmp/issue55-$name-bundle.json" 60 2>"$evidence/$name-apply-error.txt") \
         || die "Apply refused the issue #55 allow $name (see $name-apply-error.txt)"
     save_apply "$name-apply" "$output"
@@ -1554,17 +1555,26 @@ issue55_apply_and_probe() {
     token=$(APPLY_OUTPUT="$output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["confirmation_token"])')
     vm_ssh_probe 20 2>"$evidence/$name-ssh-probe.txt" \
         || die "a new SSH connection did not pass the applied issue #55 allow $name"
+    # Optionally the tcp/65436 listener must be reached through the allow
+    # before confirming (without the confirmation the deadline rolls back).
+    if [[ "$reach" == yes ]]; then
+        issue55_expect_reachable "$name"
+    fi
     confirm_apply "$transaction_id" "$token" >"$evidence/$name-confirm.json"
     wait_state confirmed 10 "$transaction_id" >/dev/null
 }
+# Every further argument must appear in the refusal.
 issue55_expect_refusal() {
-    local name=$1 expected=$2 status=0
+    local name=$1 status=0 expected
+    shift
     seam3_owned_table_snapshot "$evidence/$name-owned-before.json"
     apply_plan "/tmp/issue55-$name-bundle.json" 60 >"$evidence/$name-refusal.txt" 2>&1 \
         || status=$?
     [[ "$status" -ne 0 ]] || die "Apply accepted the issue #55 allow $name that must be refused"
-    grep -F -- "$expected" "$evidence/$name-refusal.txt" >/dev/null \
-        || die "issue #55 refusal of $name does not name: $expected"
+    for expected in "$@"; do
+        grep -F -- "$expected" "$evidence/$name-refusal.txt" >/dev/null \
+            || die "issue #55 refusal of $name does not name: $expected"
+    done
     seam3_owned_table_snapshot "$evidence/$name-owned-after.json"
     assert_same_json_ignoring_counters "$evidence/$name-owned-before.json" \
         "$evidence/$name-owned-after.json" \
@@ -1602,6 +1612,53 @@ PY
 issue55_reachable() {
     local port=$1 seconds=$2
     curl --fail --silent --max-time "$seconds" "http://127.0.0.1:$port/" >/dev/null 2>&1
+}
+# A guest listener on tcp/65436, reached from the host through a temporary
+# QEMU user-network forward: the guest sees the connection from the SSH peer
+# address, the source the allows name.
+issue55_listener_start() {
+    local listening=no
+    issue55_listener_started=yes
+    vm_ssh sudo systemd-run --unit=mfw-issue55-listener --property=Restart=no \
+        /usr/bin/python3 -m http.server 65436 --bind 0.0.0.0 --directory /tmp >/dev/null
+    issue55_forward_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    issue55_hostfwd add "$issue55_forward_port"
+    issue55_hostfwd_added=yes
+    # The listener starts asynchronously; wait until it listens before the
+    # first reachability probe, and record the guest's view on failure.
+    for _ in $(seq 1 "$(scaled 20)"); do
+        if vm_ssh sudo ss -Hltn 'sport = :65436' | grep -q .; then
+            listening=yes
+            break
+        fi
+        sleep 1
+    done
+    [[ "$listening" == yes ]] || {
+        vm_ssh sudo systemctl status mfw-issue55-listener.service --no-pager \
+            >"$evidence/issue55-listener-status.txt" 2>&1 || true
+        die 'the issue #55 listener on tcp/65436 did not start'
+    }
+}
+issue55_listener_stop() {
+    issue55_hostfwd remove "$issue55_forward_port"
+    issue55_hostfwd_added=no
+    vm_ssh sudo systemctl stop mfw-issue55-listener.service
+    issue55_listener_started=no
+}
+# Require the listener to be reached from the host (a few attempts), keeping
+# the guest's ruleset and the client's error on failure.
+issue55_expect_reachable() {
+    local label=$1
+    for _ in $(seq 1 5); do
+        if issue55_reachable "$issue55_forward_port" 5; then
+            return 0
+        fi
+        sleep 1
+    done
+    vm_ssh sudo nft --json list ruleset >"$evidence/issue55-unreachable-$label-ruleset.json" 2>&1 || true
+    curl --silent --show-error --max-time 5 "http://127.0.0.1:$issue55_forward_port/" \
+        >"$evidence/issue55-unreachable-$label-curl.txt" 2>&1 || true
+    die "the issue #55 listener on tcp/65436 is not reachable ($label)"
 }
 issue55_docker_scenarios() {
     current_stage=issue55_docker_published_allow_applies
@@ -1644,48 +1701,14 @@ issue55_docker_scenarios() {
     mark issue55_docker_published_port_allow_refused Passed
 
     # (b) The same kind of allow is refused when a foreign rule really drops
-    # it, and applies once that rule is gone (default allow: the control
-    # shows the refusal came from that rule).
+    # it. Once that rule is gone the allow applies, and under a ManyFW
+    # default deny (the bundle allows tcp/22 and tcp/65436 from the SSH peer,
+    # so SSH stays allowed) the listener is reached through it: the allow
+    # itself admits the traffic.
     current_stage=issue55_foreign_drop_refuses_allow
-    issue55_bundle issue55-foreign-drop 65436 "$issue55_guest_address" -
-    # A guest listener on 65436, reached from the host through a temporary
-    # QEMU user-network forward: the guest sees the connection from the SSH
-    # peer address, the source the allow names.
-    issue55_listener_started=yes
-    vm_ssh sudo systemd-run --unit=mfw-issue55-listener --property=Restart=no \
-        /usr/bin/python3 -m http.server 65436 --bind 0.0.0.0 --directory /tmp >/dev/null
-    issue55_forward_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-    issue55_hostfwd add "$issue55_forward_port"
-    issue55_hostfwd_added=yes
-    # The listener starts asynchronously; wait until it listens before the
-    # first reachability probe, and record the guest's view on failure.
-    issue55_listening=no
-    for _ in $(seq 1 "$(scaled 20)"); do
-        if vm_ssh sudo ss -Hltn 'sport = :65436' | grep -q .; then
-            issue55_listening=yes
-            break
-        fi
-        sleep 1
-    done
-    [[ "$issue55_listening" == yes ]] || {
-        vm_ssh sudo systemctl status mfw-issue55-listener.service --no-pager \
-            >"$evidence/issue55-listener-status.txt" 2>&1 || true
-        die 'the issue #55 listener on tcp/65436 did not start'
-    }
-    issue55_reachable_before=no
-    for _ in $(seq 1 5); do
-        if issue55_reachable "$issue55_forward_port" 5; then
-            issue55_reachable_before=yes
-            break
-        fi
-        sleep 1
-    done
-    [[ "$issue55_reachable_before" == yes ]] || {
-        vm_ssh sudo nft --json list ruleset >"$evidence/issue55-unreachable-ruleset.json" 2>&1 || true
-        curl --silent --show-error --max-time 5 "http://127.0.0.1:$issue55_forward_port/" \
-            >"$evidence/issue55-unreachable-curl.txt" 2>&1 || true
-        die 'the issue #55 listener on tcp/65436 is not reachable before the foreign drop'
-    }
+    issue55_bundle issue55-foreign-drop 22,65436 "$issue55_guest_address" -
+    issue55_listener_start
+    issue55_expect_reachable before-foreign-drop
     issue55_foreign_table_added=yes
     vm_ssh sudo /usr/sbin/nft -f - <<'NFT'
 add table inet issue55_foreign
@@ -1701,15 +1724,8 @@ NFT
         'conflicts with foreign rule table issue55_foreign chain input hook Input priority 0'
     vm_ssh sudo /usr/sbin/nft delete table inet issue55_foreign
     issue55_foreign_table_added=no
-    issue55_apply_and_probe issue55-foreign-drop
-    # With the foreign rule gone and the allow applied, tcp/65436 is
-    # reachable end to end.
-    issue55_reachable "$issue55_forward_port" 20 \
-        || die 'tcp/65436 is not reachable after the allow was applied'
-    issue55_hostfwd remove "$issue55_forward_port"
-    issue55_hostfwd_added=no
-    vm_ssh sudo systemctl stop mfw-issue55-listener.service
-    issue55_listener_started=no
+    issue55_apply_and_probe issue55-foreign-drop yes
+    issue55_listener_stop
     manager_coexistence issue55-foreign-baseline
     mark issue55_foreign_drop_refuses_allow Passed
 
@@ -1980,7 +1996,19 @@ issue55_apply_and_probe issue55-firewalld-ssh
 mark issue55_firewalld_permitted_allow_applies Passed
 current_stage=issue55_firewalld_dropped_allow_refused
 issue55_bundle issue55-firewalld-dropped 65436 "$issue55_guest_address" -
-issue55_expect_refusal issue55-firewalld-dropped 'may conflict with foreign rule table firewalld'
+# firewalld really rejects tcp/65436 from the SSH peer.
+issue55_listener_start
+if issue55_reachable "$issue55_forward_port" 3; then
+    die 'tcp/65436 is reachable although firewalld does not permit it'
+fi
+# The refusal names the firewalld table on the input hook at firewalld's
+# priority (filter + 10) as a possible conflict; the chain and handle vary
+# with the firewalld version.
+issue55_expect_refusal issue55-firewalld-dropped \
+    'allow rule issue55-allow may conflict with foreign rule table firewalld chain ' \
+    ' hook Input priority 10 handle ' \
+    'the foreign rule cannot be fully analyzed, so resolve it in its owning tool before applying'
+issue55_listener_stop
 mark issue55_firewalld_dropped_allow_refused Passed
 manager_coexistence firewalld
 manager_reload_preserves firewalld firewall-cmd --reload
