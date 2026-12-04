@@ -1023,7 +1023,7 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         rule_id: "allow-web".into(),
         source: crate::Selector::Cidr("192.0.2.0/24".parse().unwrap()),
         source_interfaces: Vec::new(),
-        source_subnets: vec!["192.0.2.0/24".parse().unwrap()],
+        source_subnets: Box::new(vec!["192.0.2.0/24".parse().unwrap()]),
         destination: crate::Selector::Host("web".into()),
         priority: 10,
         requires_dnat_original_destination: false,
@@ -1042,6 +1042,8 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         publication: None,
         container_targets: Box::default(),
         managed_resource: Some("manyfw-input-v4".into()),
+        destination_subnets: Box::default(),
+        destination_interfaces: Box::default(),
     };
     let applicable = DiagnosticPlan {
         applicability: PlanApplicability::Applicable,
@@ -1205,7 +1207,7 @@ fn forward_drop_plan(action: crate::Action) -> DiagnosticPlan {
                 rule_id: "deny-published-web".into(),
                 source: crate::Selector::Cidr("198.18.51.2/32".parse().unwrap()),
                 source_interfaces: Vec::new(),
-                source_subnets: vec!["198.18.51.2/32".parse().unwrap()],
+                source_subnets: Box::new(vec!["198.18.51.2/32".parse().unwrap()]),
                 destination: crate::Selector::Docker("web".into()),
                 priority: 10,
                 requires_dnat_original_destination: false,
@@ -1228,6 +1230,8 @@ fn forward_drop_plan(action: crate::Action) -> DiagnosticPlan {
                 }]),
                 host_address: Box::new(Some("198.18.51.1".parse().unwrap())),
                 managed_resource: Some("manyfw-forward-v4".into()),
+                destination_subnets: Box::default(),
+                destination_interfaces: Box::default(),
             },
             PlanOperation::SetManagedDefault {
                 action: crate::Action::Allow,

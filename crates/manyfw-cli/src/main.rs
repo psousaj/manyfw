@@ -749,11 +749,52 @@ fn check_apply_opt_in(experimental: bool, timeout: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the bundle writes ManyFW's forward chain: a FORWARD rule, or a
+/// schema v2 FORWARD default, exemption, or connection state.
 fn bundle_has_forward_rules(bundle: &ApplyBundle) -> bool {
+    use manyfw_core::backend::{PacketPath, PlanOperation};
+    bundle.plan.operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PlanOperation::EnsureRule {
+                path: PacketPath::Forward,
+                ..
+            } | PlanOperation::SetManagedDefault {
+                path: PacketPath::Forward,
+                ..
+            } | PlanOperation::ConnectionState {
+                path: PacketPath::Forward,
+                ..
+            } | PlanOperation::ForwardIngressExemption { .. }
+        )
+    })
+}
+
+/// FORWARD rules bound to a Docker publication with `action` (drops or
+/// schema v2 allows).
+fn bundle_has_docker_forward_rules(
+    bundle: &ApplyBundle,
+    action: Option<manyfw_core::Action>,
+) -> bool {
     bundle.plan.operations.iter().any(|operation| {
         matches!(
             operation,
             manyfw_core::backend::PlanOperation::EnsureRule {
+                path: manyfw_core::backend::PacketPath::Forward,
+                destination: manyfw_core::Selector::Docker(_),
+                action: planned,
+                ..
+            } if action.is_none_or(|action| action == *planned)
+        )
+    })
+}
+
+/// Whether the bundle has a schema v2 FORWARD default.
+fn bundle_has_forward_default(bundle: &ApplyBundle) -> bool {
+    bundle.plan.operations.iter().any(|operation| {
+        matches!(
+            operation,
+            manyfw_core::backend::PlanOperation::SetManagedDefault {
                 path: manyfw_core::backend::PacketPath::Forward,
                 ..
             }
@@ -767,6 +808,12 @@ fn revalidate_forward_docker(
     bundle: &ApplyBundle,
     current: &manyfw_core::docker::DockerDiscoveryResult,
 ) -> Result<(), String> {
+    // A FORWARD default and its exemption alone are revalidated by the
+    // backend (`validate_live_forward_targets`), which also covers a host
+    // without Docker; the publication revalidation below needs Docker.
+    if !bundle_has_docker_forward_rules(bundle, None) {
+        return Ok(());
+    }
     let observed = bundle.input.observation.docker();
     if observed.completeness != manyfw_core::docker::Completeness::Complete
         || current.completeness != manyfw_core::docker::Completeness::Complete
@@ -809,7 +856,14 @@ fn apply_warnings(
                 .to_owned(),
         ),
     }
-    if has_forward_rules {
+    if has_forward_rules && bundle_has_forward_default(bundle) {
+        warnings.push(
+            "the schema v2 deny default also drops inbound forwarded traffic: every Docker-published port and every routed destination no allow names is closed, while established connections and traffic arriving from the exempted container bridges and lo are kept. Established connections survive until they close; ManyFW never flushes conntrack."
+                .to_owned(),
+        );
+    }
+    if has_forward_rules && bundle_has_docker_forward_rules(bundle, Some(manyfw_core::Action::Deny))
+    {
         warnings.push(
             "FORWARD drops match forwarded connections whose original destination was translated (DNAT) to the published host port and protocol (and host address, when the publication names one), whichever manager translated them, not container addresses, so they keep covering a recreated or readdressed container. Apply refused the other translations for that port and protocol it could read, except those to the publication's own container address and port (Docker's mapping, or the same translation made by another manager), which the drops match too. A translation added later is matched as well, and the drops stop covering the service if it moves to another host port or address: run `manyfw forward-check` to report either, then re-plan, bind, and Apply."
                 .to_owned(),
@@ -893,6 +947,11 @@ fn docker_observations_match_for_forward(
 ) -> bool {
     let mut observed = observed.clone();
     let mut current = current.clone();
+    // Networks are compared only when the plan observed them (schema v2): a
+    // planner input built without them (v1) is revalidated as before.
+    if observed.networks.is_none() {
+        current.networks = None;
+    }
     if observed.containers.len() != current.containers.len() {
         return false;
     }

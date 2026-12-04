@@ -176,6 +176,10 @@ critical = [
     "issue55_foreign_drop_refuses_allow", "issue55_ufw_permitted_allow_applies",
     "issue55_ufw_dropped_allow_refused", "issue55_firewalld_permitted_allow_applies",
     "issue55_firewalld_dropped_allow_refused",
+    # Schema v2 FORWARD scenarios (#65 stage 2), in both Docker modes.
+    "v2_forward_default_docker_allow_nftables", "v2_forward_default_docker_allow_iptables",
+    "v2_forward_default_rollback_nftables", "v2_forward_default_rollback_iptables",
+    "v2_forward_default_reboot_restore_nftables", "v2_forward_default_reboot_restore_iptables",
 ]
 reported = {scenario: statuses.get(scenario, "NotRun") for scenario in critical}
 completed = len(sys.argv) > 3 and sys.argv[3] == "complete"
@@ -650,6 +654,8 @@ issue55_capture() {
 source "$KVM_DIR/lib/docker-forward.sh"
 # shellcheck source=../lib/docker-forward-recovery.sh
 source "$KVM_DIR/lib/docker-forward-recovery.sh"
+# shellcheck source=../lib/v2-forward.sh
+source "$KVM_DIR/lib/v2-forward.sh"
 confirm_apply() {
     local transaction_id=$1 token=$2
     printf '%s\n' "$token" | vm_ssh sudo manyfw confirm "$transaction_id"
@@ -1465,6 +1471,10 @@ else
     seam3_forward_check_drift nftables
     seam3_forward_reboot_restore nftables
     mark docker_forward_reboot_restore Passed
+    # Schema v2 (#65 stage 2): a Docker-published allow under the v2 forward
+    # default deny; it also reboots the guest, so it runs after the Seam 3
+    # reboot scenario.
+    v2_forward_default_scenario nftables
     current_stage=docker_native_nftables
     vm_ssh sudo systemctl is-active --quiet docker
 fi
@@ -1494,6 +1504,7 @@ mark docker_forward_timeout_rollback Passed
 mark rollback_timeliness Passed
 seam3_forward_check_drift iptables
 mark forward_check_detects_drift Passed
+v2_forward_default_scenario iptables
 
 # Issue #55: Apply analyses each planned allow along its packet path through
 # the live foreign rules. The allows below come from SSH's own peer under a

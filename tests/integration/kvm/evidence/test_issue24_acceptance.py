@@ -1,6 +1,7 @@
 """Synthetic receipts only; never runs a guest or firewall command."""
 import hashlib
 import ast
+import copy
 import io
 import importlib.util
 import json
@@ -227,6 +228,10 @@ class AcceptanceTests(unittest.TestCase):
                    'manyfw-exception-v1-loopback',
                    'manyfw-exception-v1-icmpv6-control', 'manyfw-default-v1-v6'],
         )
+        # Schema v2 routed FORWARD allow (#65 stage 2): one probe per path.
+        self.results['cases'][acceptance.ROUTED_V2_CASE] = {
+            label: {'outcome': outcome, 'wire_events': []}
+            for label, outcome in acceptance.ROUTED_V2_OUTCOMES.items()}
         self.results['cases']['default-Reject'] = {
             'stage': 'apply', 'returncode': 2, 'error': 'default Reject is unsupported',
             'before': {'nftables': []}, 'after': {'nftables': []}}
@@ -380,13 +385,29 @@ class AcceptanceTests(unittest.TestCase):
                 self.assertEqual(
                     acceptance.expected_outcome(f'iptables-nft-{family}-{external}'), 'drop')
 
+    def test_routed_v2_forward_case_requires_each_probe_outcome(self):
+        self.assertIn(acceptance.ROUTED_V2_CASE, acceptance.packet_cases())
+        self.assertTrue(self.result()['evidence_gates_passed'])
+        for label, wrong in (('allowed', 'drop'), ('other-source', 'allow'),
+                             ('input-still-open', 'drop')):
+            with self.subTest(label=label):
+                saved = copy.deepcopy(self.results['cases'][acceptance.ROUTED_V2_CASE])
+                self.results['cases'][acceptance.ROUTED_V2_CASE][label]['outcome'] = wrong
+                self.sync_packet()
+                result = self.result()
+                self.assertFalse(result['evidence_gates_passed'])
+                self.assertIn('routed destination-CIDR forward allow evidence mismatch',
+                              result['blockers'])
+                self.results['cases'][acceptance.ROUTED_V2_CASE] = saved
+                self.sync_packet()
+
     def test_cross_family_and_protocol_composition_cases_are_required(self):
         cases = {f'composition-{family}-{protocol}-{priority}-{verdict}'
                  for family, protocol in (('v6', 'Tcp'), ('v4', 'Udp'))
                  for priority in (-400, 100) for verdict in ('accept', 'drop')}
         self.assertTrue(cases <= acceptance.packet_cases())
         self.assertEqual(len(cases), 8)
-        self.assertEqual(len(acceptance.packet_cases()), 108)
+        self.assertEqual(len(acceptance.packet_cases()), 109)
         self.assertTrue(all(acceptance.expected_outcome(case) == 'drop' for case in cases))
 
     def test_success_receipt_never_authorizes_production(self):
@@ -794,6 +815,7 @@ class RecoverySuiteContractTests(unittest.TestCase):
     KVM = pathlib.Path(__file__).resolve().parents[1]
     SUITE = KVM / 'suites' / 'production-recovery.sh'
     LIBRARY = KVM / 'lib' / 'docker-forward-recovery.sh'
+    V2_LIBRARY = KVM / 'lib' / 'v2-forward.sh'
 
     def suite_text(self):
         return self.SUITE.read_text(encoding='utf-8')
@@ -806,10 +828,11 @@ class RecoverySuiteContractTests(unittest.TestCase):
         return ast.literal_eval('\n'.join(lines))
 
     def marked_scenarios(self):
-        text = self.suite_text() + self.LIBRARY.read_text(encoding='utf-8')
+        text = (self.suite_text() + self.LIBRARY.read_text(encoding='utf-8')
+                + self.V2_LIBRARY.read_text(encoding='utf-8'))
         marked = set(re.findall(r'^\s*mark ([a-z0-9_]+) Passed$', text, re.M))
         per_mode = re.findall(r'mark "([a-z0-9_]+)_\$mode" Passed', text)
-        modes = set(re.findall(r'^\s*seam3_[a-z_]+ (nftables|iptables)$', text, re.M))
+        modes = set(re.findall(r'^\s*(?:seam3|v2)_[a-z_]+ (nftables|iptables)$', text, re.M))
         marked.update(f'{prefix}_{mode}' for prefix in per_mode for mode in modes)
         if 'mark "${name}_reload_preserves_manyfw" Passed' in text:
             marked.update(f'{manager}_reload_preserves_manyfw' for manager in
@@ -833,6 +856,11 @@ class RecoverySuiteContractTests(unittest.TestCase):
         self.assertTrue(acceptance.ISSUE55_RECOVERY <= acceptance.RECOVERY)
         self.assertEqual(acceptance.ISSUE55_RECOVERY - set(self.suite_critical()), set())
         self.assertEqual(acceptance.ISSUE55_RECOVERY - self.marked_scenarios(), set())
+
+    def test_v2_forward_scenarios_are_required_critical_and_marked(self):
+        self.assertTrue(acceptance.V2_FORWARD_RECOVERY <= acceptance.RECOVERY)
+        self.assertEqual(acceptance.V2_FORWARD_RECOVERY - set(self.suite_critical()), set())
+        self.assertEqual(acceptance.V2_FORWARD_RECOVERY - self.marked_scenarios(), set())
 
     def test_submitter_death_scenario_is_required_and_marked(self):
         name = 'cli_kill_before_commit_kills_submitter'

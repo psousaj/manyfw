@@ -24,8 +24,10 @@ scope only for explicit deny rules for published Docker services (#51
 amendment, accepted 2026-12-03): an owned accept-policy chain accepts
 established/related traffic first, then drops matching published flows by
 their conntrack original publication (`ct status dnat`, original host address
-when named, host port, protocol). FORWARD allows,
-FORWARD default actions, and OUTPUT rules remain refused. The earlier
+when named, host port, protocol). For schema v1 plans, FORWARD allows,
+FORWARD default actions, and OUTPUT rules remain refused; schema v2 plans
+FORWARD allows and the FORWARD default (#65 stage 2, below), still only in
+disposable KVM guests, and OUTPUT stays refused. The earlier
 `experimental-forward` build feature is gone: the default build applies these
 drops under the same guest, root, supervisor, and confirmation gates as INPUT
 rules. This
@@ -39,8 +41,8 @@ details below describe that accepted experimental shape, not broader
 acceptance. In schema v1, CIDR
 selectors remain source-only; arbitrary destination CIDRs are unsupported and
 refused. [Schema version 2](#schema-version-2) adds destination CIDRs and
-other shapes to the schema only; the planner refuses every one of them until
-the #65 stage that implements it.
+other shapes; the planner plans those of #65 stage 2 (INPUT and FORWARD) and
+refuses the others until the stage that implements them.
 
 ## Schema version
 
@@ -272,11 +274,13 @@ major schema version; schema v2 removes it.
 ## Schema version 2
 
 Schema version 2 is the policy model of
-[ADR-0007](adr/0007-host-enforcement.md) (#65). This release implements its
-**stage 1**: parsing, validation, and normalization only. The planner blocks
-every v2 construct that v1 cannot express (see
-[Planning v2 policies](#planning-v2-policies)), so a v2 policy cannot change
-what Apply does yet.
+[ADR-0007](adr/0007-host-enforcement.md) (#65). Stage 1 added its parsing,
+validation, and normalization; stage 2 plans and applies its INPUT and
+FORWARD shapes (chain derivation, FORWARD allows, the FORWARD default, and
+connection state). The planner still blocks the shapes of later stages
+(OUTPUT, NAT, `docker:` sources; see
+[Planning v2 policies](#planning-v2-policies)). Apply stays restricted to
+marked disposable KVM guests.
 
 ```toml
 version = 2
@@ -388,33 +392,93 @@ stage.
 ### Planning v2 policies
 
 The planner receives the normalized policy as JSON, so it judges the shapes
-themselves whatever version the input declares. Until the #65 stage that
-implements a shape, the plan is blocked with a typed
-`BlockReason::NotYetSupported { stage, detail }` whose detail says
-"not yet supported (#65 stage N)", and the rule is not planned. The same
-shape guard runs when a transaction is built, whether from the planner or
-from a plan taken as given, and when a transaction plan is validated for
-execution: an operation with one of these selector shapes never becomes a
-transaction, whatever its plan claims.
+themselves whatever version the input declares.
+
+**Shapes of later stages.** Until the #65 stage that implements a shape, the
+plan is blocked with a typed `BlockReason::NotYetSupported { stage, detail }`
+whose detail says "not yet supported (#65 stage N)", and the rule is not
+planned. The same shape guard runs when a transaction is built, whether from
+the planner or from a plan taken as given, and when a transaction plan is
+validated for execution: an operation with one of these selector shapes never
+becomes a transaction, whatever its plan claims.
 
 | Shape | Stage |
 | --- | --- |
-| v2 `default_action = "deny"` (also covers forwarded traffic) | 2 |
-| `any` source | 2 |
-| `zone:` or `cidr:` destination | 2 |
 | `host:` source, or `any` destination (OUTPUT) | 3 |
 | any `[[nat]]` entry | 4 |
 | `docker:` source | 5 |
 
-A blocked v2 deny default has no default operation in the plan: v1's
-INPUT-only default under a v2 label would describe less than the policy says.
-A hand-built v2 `reject` default (validation never produces one) is blocked as
-an invalid default, and a policy version other than 1 or 2 is blocked with no
-default operation. A v2 host id other than `host:self` or
-`host:local-address:<ip>` is blocked as an unresolved `BlockReason::Unknown`. A v2 policy that uses only v1-expressible shapes with
-`default_action = "allow"` (including `host:self` destinations and zones that
-list only subnets) produces exactly the plan of the equivalent v1 policy; only
-the input fingerprint differs, because it covers the version.
+A stage-2 shape (an `any` source, a `zone:` or `cidr:` destination) under a
+v1 label is refused as needing schema version 2: v1 has no chain layout for
+it. A hand-built v2 `reject` default (validation never produces one) is
+blocked as an invalid default with no default operation, and so is any
+default under a policy version other than 1 or 2. A v2 host id other than
+`host:self` or `host:local-address:<ip>` is blocked as an unresolved
+`BlockReason::Unknown`. Transaction conversion and execution validation also
+refuse a schema v2 operation in a plan without the v2 chain layout (no
+`ConnectionState` operation), and a `zone:`/`cidr:` destination operation
+that carries no destination networks.
+
+**Chain derivation (ADR-0007 4.4, stage 2).** The policy never names chains:
+
+| Source \ destination | `host:` | `docker:` | `cidr:` / `zone:` |
+| --- | --- | --- | --- |
+| `zone:`, `cidr:`, `any` | INPUT, as v1 | FORWARD on each DNAT'd publication (`ct status dnat`, `ct original` host address when named, `ct original proto-dst`); INPUT for the identity's host-network containers | FORWARD, matched by the destination's networks of the family and (zone) its interfaces as output interfaces; plus INPUT, matched by the destination networks, when they may hold one of this host's local sources (`plan_local_sources`) or those are unknown |
+
+- `any` as a source matches every source of both families (no source
+  match).
+- A FORWARD allow to a published Docker service also names the
+  container's bridge as its output interface (resolved from Docker's
+  networks; empty when they were not observed, and the conflict analysis
+  then refuses it under Docker's own FORWARD rules). A FORWARD drop never
+  names it, so a container moved to another network cannot escape it.
+- ADR-0007 4.3: a destination zone that lists only interfaces names every
+  address, this host's own among them, and INPUT cannot match an output
+  interface; the rule is refused (name `host:` instead, or add subnets).
+- A source and destination with no address family in common are refused.
+- FORWARD `reject` is unsupported (use `deny`).
+
+**Chain layout and connection state (ADR-0007 4.5, stage 2).** A v2 plan
+carries a typed `ConnectionState` operation per chain scope (path and
+family); its presence selects the v2 layout of `inet manyfw`, both chains
+`policy accept` base chains at priority -300, in RouterOS order:
+
+- input: `ct state established,related accept`, `ct state invalid drop`,
+  `iifname "lo" accept`, the ICMPv6 neighbour-discovery accept (with an IPv6
+  input scope), the rules in priority order (first match wins), then the
+  family-scoped default;
+- forward (when the plan has a FORWARD rule or default):
+  `ct state established,related accept`, `ct state invalid drop`, the rules
+  in priority order, then, with a deny default, per family the ingress
+  exemption (`meta nfproto <family> iifname { lo, <container bridges> }
+  accept`) and the family-scoped default drop.
+
+Under a v2 deny default the FORWARD default closes inbound forwarded traffic,
+Docker-published ports included unless an allow names them; it is planned
+only when Docker's networks were observed completely and every bridge-driver
+network's bridge resolved (`com.docker.network.bridge.name`, else `docker0`
+for the default network, else `br-` and the first 12 characters of the
+network id; `host`, `null`, `overlay`, `macvlan`, and `ipvlan` have none). A
+network whose bridge cannot be resolved, or Docker's networks not observed,
+blocks the forward default; only a host where Docker is unavailable and no
+interface looks like a Docker bridge (`docker0`, `br-` and 12 hex digits)
+exempts `lo` alone. The exemption follows the rules (ADR-0007 4.5
+interpretation): a rule can still restrict traffic from a container bridge,
+and the default never applies to it. A v2 allow default plans no FORWARD
+default. Established connections survive a new deny until they close;
+ManyFW never flushes conntrack.
+
+The v1 layout and every v1 refusal are unchanged for plans without connection
+state. Live verification, interrupted-recovery verification, the checkpoint
+and restore grammar, and the owned-table ownership check accept the v2
+layout (and only with its forward invalid drop present may a forward chain
+hold accepts, exemptions, or defaults). Apply and `apply --dry-run`
+revalidate the planned container bridges against live Docker (a plan that
+exempted only `lo` needs Docker still unavailable) and verify the live DNAT
+of every Docker FORWARD rule, allows included. Apply warns that the v2 deny
+default closes inbound forwarded traffic. Owned tables in this layout are a
+new recovery semantics (`publication-v1+fence-v1+chains-v2`); upgrades stay
+quiescent.
 
 ### Migrating from v1
 
@@ -517,7 +581,10 @@ there is no repository-relative default policy path.
   while `-v/--verbose` includes per-record detail in human mode. File output is
   always JSON. Docker socket, permission, and partial-source
   failures remain represented in the report or snapshot; discovery never reads
-  or writes firewall rules.
+  or writes firewall rules. The Docker observation also records Docker's
+  networks (name, driver, and resolved bridge interface, from the Engine's
+  network listing) when the Engine was reached; older snapshots without them
+  stay valid.
 - `manyfw plan --input <planner-input.json> [--bind]` emits a versioned JSON
   planner bundle (`--diagnostic-input` remains an accepted alias). Without
   `--bind` it does not inspect live firewall state, needs no privilege, and
@@ -755,7 +822,8 @@ there is no repository-relative default policy path.
   Upgrades must be quiescent: no pending transaction, and the recovery
   supervisor restarted on the installed binary before the next Apply. Every
   transaction records the recovery semantics it was created under
-  (`manyfw-recovery-semantics:publication-v1+fence-v1`), and the worker's
+  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v2`; `chains-v2`
+  since #65 stage 2, when owned tables may carry the schema v2 layout), and the worker's
   arm acknowledgement carries the same semantics with its package version
   and the SHA-256 of its running executable; Apply refuses, before changing
   anything, unless all three match its own. Automatic recovery does not
@@ -856,8 +924,10 @@ stable.
   disposable-KVM scope described in the security and architecture documents;
   it is not supported on development or production hosts.
 - Reachability proofs or claims that a policy protects a host.
-- Planning or enforcing schema v2 constructs that v1 cannot express (FORWARD
-  allows and defaults, OUTPUT, NAT, `docker:` sources): #65 stages 2–5.
+- Planning or enforcing the schema v2 constructs of later stages (OUTPUT,
+  NAT, `docker:` sources): #65 stages 3–5. Stage 2 (INPUT and FORWARD
+  derivation, FORWARD allows and default, connection state) is implemented
+  for disposable KVM guests only; its KVM evidence is pending.
 
 Future planners must verify target resolution, backend capabilities, effective
 managed scope, unresolved overlaps, and ownership boundaries before producing

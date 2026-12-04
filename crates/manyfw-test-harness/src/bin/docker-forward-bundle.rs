@@ -1,5 +1,13 @@
 //! Build a live-observation-bound planner input for Issue #51's disposable-VM
 //! published-port packet test. This is test tooling, not a production adapter.
+//!
+//! Usage: `docker-forward-bundle SNAPSHOT SERVICE SOURCE MODE EVIDENCE
+//! [v2-allow MANAGEMENT_SOURCE MANAGEMENT_ADDRESS]`. Without the optional
+//! arguments the policy is v1's FORWARD drop. With `v2-allow` (#65 stage 2)
+//! it is a schema v2 policy with a deny default: the published service is
+//! allowed for SOURCE (a FORWARD allow under the forward default), and the
+//! harness's management SSH (MANAGEMENT_SOURCE to MANAGEMENT_ADDRESS, TCP
+//! 22) is allowed on INPUT, so the guest stays reachable.
 
 use manyfw_core::backend::{BackendKind, BackendMode, CapabilityState, PlannerInput};
 use manyfw_core::docker::{
@@ -24,6 +32,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path_evidence_path = args
         .next()
         .ok_or("missing verified DNAT evidence output path")?;
+    let v2 = match args.next().as_deref() {
+        None => None,
+        Some("v2-allow") => {
+            let management_source: ipnet::IpNet = args
+                .next()
+                .ok_or("missing management source CIDR")?
+                .parse()?;
+            let management_address: IpAddr = args
+                .next()
+                .ok_or("missing management host address")?
+                .parse()?;
+            Some((management_source, management_address))
+        }
+        Some(other) => return Err(format!("unknown policy mode {other:?}").into()),
+    };
     let family = if source.addr().is_ipv4() {
         IpFamily::Ipv4
     } else {
@@ -186,7 +209,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The current policy adds the FORWARD chain on first apply. Probe the
     // exact chain/rule constructs without mutation instead of requiring the
     // not-yet-created ManyFW chain to appear in discovery.
-    verify_nft_forward_capabilities()?;
+    verify_nft_forward_capabilities(v2.is_some())?;
     backend.capabilities.ipv4 = CapabilityState::Supported;
     backend.capabilities.ipv6 = CapabilityState::Supported;
     backend.capabilities.forward_hook = CapabilityState::Supported;
@@ -194,8 +217,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     backend.capabilities.conntrack = CapabilityState::Supported;
     backend.capabilities.ownership_boundary = CapabilityState::Supported;
     backend.capabilities.hook_priorities = CapabilityState::Supported;
-    let input = PlannerInput {
-        policy: NormalizedPolicy {
+    let policy = match v2 {
+        None => NormalizedPolicy {
             version: 1,
             default_action: Action::Allow,
             zones: BTreeMap::new(),
@@ -210,6 +233,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }],
             nat: Vec::new(),
         },
+        Some((management_source, management_address)) => {
+            if snapshot.docker().networks.is_none() {
+                return Err("schema v2 needs Docker's networks in the discovery snapshot".into());
+            }
+            let port = |port: u16| {
+                PortScope::Specific(vec![manyfw_core::PortRange {
+                    start: port,
+                    end: port,
+                }])
+            };
+            NormalizedPolicy {
+                version: 2,
+                default_action: Action::Deny,
+                zones: BTreeMap::new(),
+                rules: vec![
+                    Rule {
+                        id: "issue65-management-ssh".into(),
+                        source: Selector::Cidr(management_source),
+                        destination: Selector::Host(format!("local-address:{management_address}")),
+                        protocol: Protocol::Tcp,
+                        ports: port(22),
+                        action: Action::Allow,
+                        priority: 5,
+                    },
+                    Rule {
+                        id: "issue65-published-docker-allow".into(),
+                        source: Selector::Cidr(source),
+                        destination: Selector::Docker(service_id),
+                        protocol: Protocol::Tcp,
+                        ports: port(endpoint.container_port),
+                        action: Action::Allow,
+                        priority: 10,
+                    },
+                ],
+                nat: Vec::new(),
+            }
+        }
+    };
+    let input = PlannerInput {
+        policy,
         observation: snapshot,
         backend,
     };
@@ -262,9 +325,15 @@ fn verify_live_nft_dnat(
         .ok_or_else(|| "no live DNAT rule verifies the published Docker mapping".into())
 }
 
-fn verify_nft_forward_capabilities() -> Result<(), Box<dyn std::error::Error>> {
+fn verify_nft_forward_capabilities(v2: bool) -> Result<(), Box<dyn std::error::Error>> {
     let probe_table = format!("manyfw_issue51_probe_{}", std::process::id());
-    let probe = nft_forward_capability_probe(probe_table.clone());
+    let mut probe = nft_forward_capability_probe(probe_table.clone());
+    if v2 {
+        probe["nftables"]
+            .as_array_mut()
+            .ok_or("capability probe is malformed")?
+            .extend(nft_v2_capability_rules(&probe_table));
+    }
     let mut child = Command::new("nft")
         .args(["--check", "--json", "--file", "-"])
         .stdin(Stdio::piped())
@@ -457,6 +526,40 @@ fn nft_forward_capability_probe(probe_table: String) -> serde_json::Value {
     })
 }
 
+/// The schema v2 constructs (#65 stage 2): the invalid drop, a FORWARD
+/// accept naming an output interface, the ingress exemption, and a
+/// family-scoped forward default.
+fn nft_v2_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
+    let rule = |expr: serde_json::Value| {
+        serde_json::json!({"add": {"rule": {
+            "family": "inet", "table": probe_table, "chain": "forward", "expr": expr
+        }}})
+    };
+    vec![
+        rule(serde_json::json!([
+            {"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": "invalid"}},
+            {"drop": null}
+        ])),
+        rule(serde_json::json!([
+            {"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": "ipv4"}},
+            {"match": {"op": "in", "left": {"ct": {"key": "status"}}, "right": "dnat"}},
+            {"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "docker0"}},
+            {"match": {"op": "==", "left": {"ct": {"dir": "original", "key": "proto-dst"}}, "right": 18080}},
+            {"match": {"op": "==", "left": {"meta": {"key": "l4proto"}}, "right": "tcp"}},
+            {"accept": null}
+        ])),
+        rule(serde_json::json!([
+            {"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": "ipv6"}},
+            {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": {"set": ["docker0", "lo"]}}},
+            {"accept": null}
+        ])),
+        rule(serde_json::json!([
+            {"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": "ipv4"}},
+            {"drop": null}
+        ])),
+    ]
+}
+
 fn verify_owned_table(
     document: &serde_json::Value,
 ) -> Result<std::collections::BTreeSet<String>, Box<dyn std::error::Error>> {
@@ -511,13 +614,20 @@ fn verify_owned_table(
             chains.insert(name.to_owned());
         } else if let Some(rule) = object.get("rule") {
             let comment = rule["comment"].as_str().unwrap_or_default();
+            // Schema v2 tables (#65 stage 2) add the invalid drops, the
+            // ingress exemptions, and forward defaults; the CLI's own
+            // ownership verification checks their expressions.
             let valid_input = rule["chain"] == "input"
                 && (comment.starts_with("manyfw-rule-v1-")
                     || comment.starts_with("manyfw-default-v1-")
-                    || comment.starts_with("manyfw-exception-v1-"));
+                    || comment.starts_with("manyfw-exception-v1-")
+                    || comment == "manyfw-exception-v2-invalid");
             let valid_forward = rule["chain"] == "forward"
                 && (comment.starts_with("manyfw-rule-v1-")
-                    || comment == "manyfw-forward-exception-v1-established-related");
+                    || comment.starts_with("manyfw-default-v1-")
+                    || comment.starts_with("manyfw-exemption-v2-")
+                    || comment == "manyfw-forward-exception-v1-established-related"
+                    || comment == "manyfw-forward-exception-v2-invalid");
             if rule["family"] != "inet"
                 || rule["table"] != "manyfw"
                 || !(valid_input || valid_forward)
@@ -553,7 +663,20 @@ fn object_fields_are(value: &serde_json::Value, allowed: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::nft_forward_capability_probe;
+    use super::{nft_forward_capability_probe, nft_v2_capability_rules};
+
+    #[test]
+    fn nft_v2_probe_covers_the_schema_v2_constructs() {
+        let serialized =
+            serde_json::to_string(&nft_v2_capability_rules("manyfw_issue65_test_probe")).unwrap();
+        for construct in [
+            r#""right":"invalid""#,
+            r#""key":"oifname""#,
+            r#""accept":null"#,
+        ] {
+            assert!(serialized.contains(construct), "{construct}");
+        }
+    }
 
     #[test]
     fn nft_forward_probe_covers_ipv6_original_destination_and_udp() {

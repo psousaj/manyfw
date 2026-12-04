@@ -20,6 +20,147 @@ pub struct DockerDiscoveryResult {
     pub diagnostics: Vec<DiscoveryDiagnostic>,
     pub provenance: Provenance,
     pub limitations: Vec<Limitation>,
+    /// Docker networks and the host bridge interface of each, from network
+    /// inspection (#65 stage 2). `None` when the transport does not observe
+    /// networks; omitted from JSON then, so older snapshots are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub networks: Option<NetworkDiscovery>,
+}
+
+/// Docker's networks as observed, with their bridge resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkDiscovery {
+    pub outcome: CollectionOutcome,
+    pub networks: Vec<NetworkObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkObservation {
+    /// The network name (sanitized).
+    pub name: String,
+    pub driver: String,
+    pub bridge: NetworkBridge,
+}
+
+/// The host interface a network's containers reach the host through.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NetworkBridge {
+    /// A Linux bridge (driver `bridge`): `com.docker.network.bridge.name`,
+    /// else `docker0` for the default `bridge` network, else
+    /// `br-<first 12 characters of the network id>`.
+    Interface(String),
+    /// A driver whose containers have no host bridge on this host: `host`,
+    /// `null`, `none`, `overlay` (its egress uses `docker_gwbridge`, itself a
+    /// bridge network), `macvlan`, and `ipvlan`.
+    NotApplicable,
+    /// The bridge cannot be resolved (an unknown driver, a malformed id or
+    /// name); a forward default must not be planned.
+    Unresolved(String),
+}
+
+/// One network as a transport reports it, before resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkRecord {
+    pub name: String,
+    pub id: String,
+    pub driver: String,
+    /// The `com.docker.network.bridge.name` option, when set.
+    pub bridge_name_option: Option<String>,
+}
+
+/// A Linux interface name ManyFW can match exactly.
+pub fn valid_bridge_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < 16
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+/// Resolves the host bridge of one network (see [`NetworkBridge`]).
+pub fn resolve_network(record: &NetworkRecord) -> NetworkObservation {
+    let driver = record.driver.trim().to_ascii_lowercase();
+    let bridge = match driver.as_str() {
+        "bridge" => {
+            let candidate = match record.bridge_name_option.as_deref() {
+                Some(name) => Some(name.to_owned()),
+                None if record.name == "bridge" => Some("docker0".to_owned()),
+                None => {
+                    let id = record.id.as_bytes();
+                    (id.len() >= 12 && id[..12].iter().all(u8::is_ascii_hexdigit))
+                        .then(|| format!("br-{}", &record.id[..12]))
+                }
+            };
+            match candidate {
+                Some(name) if valid_bridge_name(&name) => NetworkBridge::Interface(name),
+                _ => NetworkBridge::Unresolved(
+                    "its bridge interface name is missing or invalid".into(),
+                ),
+            }
+        }
+        "host" | "null" | "none" | "overlay" | "macvlan" | "ipvlan" => NetworkBridge::NotApplicable,
+        _ => NetworkBridge::Unresolved(format!(
+            "driver {:?} has no known host bridge",
+            sanitize_token(&driver)
+        )),
+    };
+    NetworkObservation {
+        name: sanitize_token(&record.name),
+        driver: sanitize_token(&driver),
+        bridge,
+    }
+}
+
+impl NetworkDiscovery {
+    /// The bridge interface of the network a container address names, when
+    /// the observation is complete and resolves it.
+    pub fn bridge_of(&self, network: &str) -> Option<String> {
+        if self.outcome != CollectionOutcome::Complete {
+            return None;
+        }
+        let name = sanitize_token(network);
+        let mut matching = self
+            .networks
+            .iter()
+            .filter(|observed| observed.name == name);
+        match (matching.next(), matching.next()) {
+            (
+                Some(NetworkObservation {
+                    bridge: NetworkBridge::Interface(bridge),
+                    ..
+                }),
+                None,
+            ) => Some(bridge.clone()),
+            _ => None,
+        }
+    }
+
+    /// Every resolved bridge, sorted; `Err` names the first network whose
+    /// bridge cannot be resolved, or an incomplete observation.
+    pub fn bridges(&self) -> Result<Vec<String>, String> {
+        if self.outcome != CollectionOutcome::Complete {
+            return Err(format!(
+                "the Docker network observation is {:?}",
+                self.outcome
+            ));
+        }
+        let mut bridges = Vec::new();
+        for network in &self.networks {
+            match &network.bridge {
+                NetworkBridge::Interface(name) => bridges.push(name.clone()),
+                NetworkBridge::NotApplicable => {}
+                NetworkBridge::Unresolved(reason) => {
+                    return Err(format!(
+                        "the bridge of Docker network {} cannot be resolved: {reason}",
+                        network.name
+                    ));
+                }
+            }
+        }
+        bridges.sort();
+        bridges.dedup();
+        Ok(bridges)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +489,11 @@ pub trait DockerTransport: Send + Sync {
     fn firewall_mode(&self) -> DockerFirewallMode {
         DockerFirewallMode::Unknown
     }
+
+    /// Docker's networks; `None` when this transport does not observe them.
+    fn list_networks(&self) -> Option<Result<Vec<NetworkRecord>, TransportError>> {
+        None
+    }
 }
 
 pub trait Clock: Send + Sync {
@@ -421,6 +567,22 @@ impl DockerDiscovery {
         let started_at = self.clock.now();
         let list = self.transport.list_containers();
         let firewall_mode = self.transport.firewall_mode();
+        let networks = self.transport.list_networks().map(|listed| match listed {
+            Ok(records) => {
+                let mut networks = records.iter().map(resolve_network).collect::<Vec<_>>();
+                networks.sort_by(|left, right| {
+                    (&left.name, &left.driver).cmp(&(&right.name, &right.driver))
+                });
+                NetworkDiscovery {
+                    outcome: CollectionOutcome::Complete,
+                    networks,
+                }
+            }
+            Err(error) => NetworkDiscovery {
+                outcome: self.errors.convert(error),
+                networks: Vec::new(),
+            },
+        });
         let finished_at = self.clock.now();
         let interval = CollectionInterval {
             started_at,
@@ -450,6 +612,7 @@ impl DockerDiscovery {
                     }],
                     provenance: provenance("list"),
                     limitations: vec![limitation_for(outcome)],
+                    networks,
                 };
             }
         };
@@ -601,6 +764,7 @@ impl DockerDiscovery {
             diagnostics,
             provenance: provenance("list-and-project"),
             limitations,
+            networks,
         }
     }
 

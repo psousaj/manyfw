@@ -33,7 +33,13 @@ ISSUE55_RECOVERY = set('''issue55_docker_published_allow_applies
 issue55_docker_published_port_allow_refused issue55_foreign_drop_refuses_allow
 issue55_ufw_permitted_allow_applies issue55_ufw_dropped_allow_refused
 issue55_firewalld_permitted_allow_applies issue55_firewalld_dropped_allow_refused'''.split())
-RECOVERY = SEAM3_RECOVERY | ISSUE55_RECOVERY | set('''partial_apply ambiguous_apply_commit_recovered cli_kill_after_batch
+# Issue #65 stage 2: schema v2 FORWARD (a Docker-published allow under the v2
+# forward default deny, container egress and container-to-container traffic
+# unaffected; forward-chain rollback and reboot restore), in both Docker modes.
+V2_FORWARD_RECOVERY = {f'v2_forward_default_{scenario}_{mode}'
+                       for scenario in ('docker_allow', 'rollback', 'reboot_restore')
+                       for mode in ('nftables', 'iptables')}
+RECOVERY = SEAM3_RECOVERY | ISSUE55_RECOVERY | V2_FORWARD_RECOVERY | set('''partial_apply ambiguous_apply_commit_recovered cli_kill_after_batch
 cli_kill_before_commit_kills_submitter
 ssh_loss_and_recovery successful_confirmation rollback_failure_and_retry
 ambiguous_rollback_commit_retry corrupt_checkpoint_refusal_and_retry
@@ -56,6 +62,7 @@ outbound-return-default-deny loopback-default-deny
 icmpv6-neighbor-discovery-default-deny routed-nat-preserved
 output-only-backend-refusal forward-only-backend-refusal default-Reject
 unresolved-source-refusal unknown-capability-refusal arbitrary-destination-cidr-refusal
+routed-destination-cidr-forward-allow
 opt-in-bypass-refusal non-systemd-refusal incompatible-foreign-input-refusal
 nft-flowtable-offload-refusal iptables-legacy-active-refusal'''.split())
     names.update(f'iptables-nft-{f}-{v}' for f in ('v4', 'v6') for v in ('ACCEPT', 'DROP'))
@@ -226,6 +233,11 @@ def safe_relative(name):
     return path
 
 
+ROUTED_V2_CASE = 'routed-destination-cidr-forward-allow'
+ROUTED_V2_OUTCOMES = {'allowed': 'allow', 'other-source': 'drop', 'other-protocol': 'drop',
+                      'other-port': 'drop', 'input-still-open': 'allow'}
+
+
 def expected_outcome(name):
     if name in {
         'outbound-return-default-deny',
@@ -298,7 +310,8 @@ def archive_evidence(data, results):
         'icmpv6-neighbor-discovery-default-deny',
     }
     ordinary = {name for name in packet_cases() if name not in {
-        'interface-timeout', 'established-stream', 'routed-nat-preserved', 'default-Reject'}
+        'interface-timeout', 'established-stream', 'routed-nat-preserved', 'default-Reject',
+        ROUTED_V2_CASE}
         and name not in exception_cases
         and not (name.startswith('composition-') and name.endswith('-drop'))
         and not name.endswith('-refusal')}
@@ -317,6 +330,17 @@ def archive_evidence(data, results):
                 'missing case effective rules: ' + name)
         if name + '-rulesets' in cases:
             require('applied' in cases[name + '-rulesets'], 'missing applied ruleset: ' + name)
+    # Schema v2 routed FORWARD allow (#65 stage 2): one wire-observed probe
+    # per path, the allowed one admitted and the others dropped by the v2
+    # forward default, with INPUT still open.
+    routed = cases.get(ROUTED_V2_CASE)
+    require(isinstance(routed, dict) and set(routed) == set(ROUTED_V2_OUTCOMES) and all(
+        isinstance(routed[label], dict) and routed[label].get('outcome') == outcome and
+        isinstance(routed[label].get('wire_events'), list)
+        for label, outcome in ROUTED_V2_OUTCOMES.items()),
+        'routed destination-CIDR forward allow evidence mismatch')
+    require(ROUTED_V2_CASE + '-nft' in cases,
+            'missing case effective rules: ' + ROUTED_V2_CASE)
     foreign_drop_refusals = {
         name for name in packet_cases()
         if name.startswith('composition-') and name.endswith('-drop')

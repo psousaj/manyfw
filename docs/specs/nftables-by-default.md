@@ -413,6 +413,83 @@ allow is analysed in every state, and those matches carry the protocol
 dependency the allow's own protocol decides). A rule made only of matches
 and no-op statements is skipped whatever it matches.
 
+### Schema v2 FORWARD allows (#65 stage 2)
+
+Schema v2 plans FORWARD allows (ADR-0007 4.4). Each is analysed on the
+forward path (PREROUTING, FORWARD, POSTROUTING, and unplaced chains first),
+decided by ManyFW's forward chain at priority -300, with decisions 1-8
+unchanged. Four further decisions apply to FORWARD allows only; INPUT
+allows, and therefore every v1 plan, are analysed exactly as before.
+
+| # | Limit | Decision |
+| --- | --- | --- |
+| 9 | Docker's DNAT of a published service | Modelled: the one expected rewrite of an allow to that publication |
+| 10 | Output interface | Modelled on FORWARD and POSTROUTING for FORWARD allows; opaque elsewhere, as before |
+| 11 | A publication that names no host address | Its original destination is this host's local addresses when they are known |
+| 12 | Forwarded destination type | Never local (that traffic takes INPUT, planned separately) |
+
+**9. The verified Docker DNAT (modelled).** A v2 allow to a published Docker
+service matches the conntrack original of a translated connection (`ct
+status dnat`, `ct original` host address when the publication names one,
+`ct original proto-dst`), so the allowed traffic has two forms: the
+publication tuple before Docker's DNAT, and the container tuple after it
+(the container addresses and port, routed out of the container's bridge).
+Chains before the DNAT priority (-100) on PREROUTING see the first form;
+FORWARD, POSTROUTING, and PREROUTING after -100 the second; a chain of the
+same or an unknown priority or hook both. A `dnat` to one of the planned
+container addresses and the planned container port, on PREROUTING, is the
+expected rewrite: the traffic leaves the chain translated, without a
+finding, and in the pre-image pass it is not a rewrite to follow. Every
+other translation keeps decisions 1 and 3: a `dnat` to another target
+refuses (`translates the allowed traffic to ...`), and an opaque xtables
+`DNAT` (no iptables-nft dump) fails closed. Soundness: the main pass
+follows the publication tuple through every chain before the DNAT and the
+container tuple through every chain after it, and a chain whose order
+relative to the DNAT is unknown sees both; the expected DNAT's pre-image is
+the publication traffic itself (it keeps the source and turns exactly the
+publication tuple into the container tuple), which the main pass already
+follows, so skipping it as a rewrite loses no packet. That the live DNAT is
+this one is not assumed: Apply verifies it (`verify_docker_nat_mapping`)
+and refuses any other destination translation for the protocol and host
+port, for allows as for drops.
+
+**10. Output interface (modelled for FORWARD allows).** `oifname` and
+iptables `-o` are read as an output-interface condition (patterns and sets
+stay opaque). For a FORWARD allow the class carries its output interfaces:
+the destination zone's interfaces, or the container's bridge for a
+published service (the v2 allow names it, and so matches it, so the class
+is exact); every interface otherwise. The condition is decided only on
+FORWARD and POSTROUTING of a FORWARD allow, where the routed output
+interface exists; on every other chain and for every INPUT allow it stays
+opaque (both branches, possible findings), exactly as before it was
+modelled, so no v1 result changes. This is what lets an allow to a
+published service pass Docker's iptables `DOCKER` chain (`-d <container>
+! -i <bridge> -o <bridge> ... -j ACCEPT` then `! -i <bridge> -o <bridge>
+-j DROP`) and native mode's `oifname` verdict map: a v2 allow without the
+bridge (Docker's networks not observed) meets the FORWARD policy drop for
+the other interfaces and is refused.
+
+**11. Local original destination (modelled).** Docker translates a
+publication only for a local destination (`--dst-type LOCAL`, `fib daddr
+type local`), and Apply refuses any other destination translation for the
+publication's protocol and host port. When this host's local addresses are
+known (Apply reads them live; the planner when the snapshot proves them),
+the original destination of a publication that names no host address is one
+of them, so Docker's per-container raw drop of the container address is
+disjoint from it. Unknown local addresses keep every address (fail closed).
+
+**12. Forwarded destination type.** A FORWARD allow's traffic is routed,
+so its destination type is never local; a v2 destination that may hold one
+of this host's local sources is also planned on INPUT, where decisions 1-8
+analyse it as any INPUT allow.
+
+Negative tests (`crates/manyfw-cli/src/nft_apply/conflict_fixtures.rs`,
+`v2_*`): a FORWARD drop of the translated traffic, a raw drop of the
+publication before the DNAT, a DNAT to another container, a missing
+bridge, a missing iptables-nft dump, and a routed allow under UFW's or
+Docker's FORWARD drop policy each refuse; Docker's own iptables and native
+nftables rules admit the allow.
+
 ### What remains
 
 - Decision 4: re-injection and local delivery outside the local routing

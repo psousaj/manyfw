@@ -122,7 +122,10 @@ fn unknowns_are_limited_to_verified_forward_drop_exceptions(
             input_default_count += 1;
             input_default_families.insert(*family)
         }
-        PlanOperation::SetManagedDefault { .. } | PlanOperation::Diagnostic { .. } => false,
+        PlanOperation::SetManagedDefault { .. }
+        | PlanOperation::ConnectionState { .. }
+        | PlanOperation::ForwardIngressExemption { .. }
+        | PlanOperation::Diagnostic { .. } => false,
     });
 
     !forward_families.is_empty()
@@ -263,6 +266,12 @@ impl TransactionPlan {
                     .ok_or(TransactionError::OwnershipChanged)?,
                 PlanOperation::SetManagedDefault {
                     managed_resource, ..
+                }
+                | PlanOperation::ConnectionState {
+                    managed_resource, ..
+                }
+                | PlanOperation::ForwardIngressExemption {
+                    managed_resource, ..
                 } => managed_resource
                     .clone()
                     .ok_or(TransactionError::OwnershipChanged)?,
@@ -301,6 +310,33 @@ impl TransactionPlan {
                         .clone()
                         .ok_or(TransactionError::OwnershipChanged)?,
                     description: format!("set ManyFW-managed default action to {action:?}"),
+                    planned_operation: Some(operation.clone()),
+                }),
+                PlanOperation::ConnectionState {
+                    path,
+                    managed_resource,
+                    ..
+                } => Ok(Operation {
+                    resource: managed_resource
+                        .clone()
+                        .ok_or(TransactionError::OwnershipChanged)?,
+                    description: format!(
+                        "ensure ManyFW-owned {path:?} connection state (established/related accept, invalid drop)"
+                    ),
+                    planned_operation: Some(operation.clone()),
+                }),
+                PlanOperation::ForwardIngressExemption {
+                    interfaces,
+                    managed_resource,
+                    ..
+                } => Ok(Operation {
+                    resource: managed_resource
+                        .clone()
+                        .ok_or(TransactionError::OwnershipChanged)?,
+                    description: format!(
+                        "accept forwarded traffic arriving from {} before the FORWARD default",
+                        interfaces.join(", ")
+                    ),
                     planned_operation: Some(operation.clone()),
                 }),
                 PlanOperation::Diagnostic { detail, .. } => {
@@ -344,6 +380,14 @@ impl TransactionPlan {
                 | Some(PlanOperation::SetManagedDefault {
                     managed_resource: Some(resource),
                     ..
+                })
+                | Some(PlanOperation::ConnectionState {
+                    managed_resource: Some(resource),
+                    ..
+                })
+                | Some(PlanOperation::ForwardIngressExemption {
+                    managed_resource: Some(resource),
+                    ..
                 }) => resource,
                 _ => return Err(TransactionError::OwnershipChanged),
             };
@@ -356,23 +400,38 @@ impl TransactionPlan {
 }
 
 /// The refusals of every operation whose shape a later #65 stage implements
-/// (see `backend::unsupported_operation_shape`).
+/// (see `backend::unsupported_operation_shape`), of a schema v2 shape in a
+/// plan without the v2 chain layout, and of a `cidr:`/`zone:` destination
+/// without its networks. Every path to a transaction runs it.
 fn unsupported_shapes(operations: &[PlanOperation]) -> Vec<String> {
-    operations
+    let v2_layout = operations
         .iter()
-        .filter_map(crate::backend::unsupported_operation_shape)
-        .map(|(_, detail)| detail)
-        .collect()
+        .any(|operation| matches!(operation, PlanOperation::ConnectionState { .. }));
+    let mut refusals = Vec::new();
+    for operation in operations {
+        if let Some((_, detail)) = crate::backend::unsupported_operation_shape(operation) {
+            refusals.push(detail);
+        }
+        if let Some(detail) = crate::backend::missing_destination_match(operation) {
+            refusals.push(detail);
+        }
+        if !v2_layout {
+            if let Some(shape) = crate::backend::v2_layout_operation(operation) {
+                refusals.push(format!(
+                    "{shape} requires the schema v2 chain layout, which this plan does not have"
+                ));
+            }
+        }
+    }
+    refusals
 }
 
 fn refuse_unsupported_shapes<'a>(
     operations: impl IntoIterator<Item = &'a PlanOperation>,
 ) -> Result<()> {
-    match operations
-        .into_iter()
-        .find_map(crate::backend::unsupported_operation_shape)
-    {
-        Some((_, detail)) => Err(TransactionError::Backend(format!(
+    let operations = operations.into_iter().cloned().collect::<Vec<_>>();
+    match unsupported_shapes(&operations).into_iter().next() {
+        Some(detail) => Err(TransactionError::Backend(format!(
             "the plan is blocked: {detail}"
         ))),
         None => Ok(()),

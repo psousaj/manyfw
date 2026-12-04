@@ -292,7 +292,7 @@ fn forward_ipv6_udp_rule_renders_original_destination_and_transport_port() {
         unreachable!()
     };
     *destination = Selector::Docker("web".into());
-    *source_subnets = vec!["2001:db8:51::1/128".parse().unwrap()];
+    **source_subnets = vec!["2001:db8:51::1/128".parse().unwrap()];
     *path = manyfw_core::backend::PacketPath::Forward;
     *family = manyfw_core::backend::AddressFamily::Ipv6;
     *action = Action::Deny;
@@ -2315,7 +2315,7 @@ fn exact_interface_verification_refuses_changed_expression() {
                 }
                 if protocol == Protocol::Icmpv6 {
                     *family = AddressFamily::Ipv6;
-                    *source_subnets = vec!["::1/128".parse().unwrap()];
+                    **source_subnets = vec!["::1/128".parse().unwrap()];
                 }
             }
             state["nftables"][2]["rule"]["expr"] = expected_rule_expression(typed).unwrap();
@@ -2407,7 +2407,7 @@ fn any_transport_ports_keep_protocol_and_refuse_broadening() {
                 *ports = PortScope::Any;
                 *actual_family = family;
                 if family == AddressFamily::Ipv6 {
-                    *source_subnets = vec!["::1/128".parse().unwrap()];
+                    **source_subnets = vec!["::1/128".parse().unwrap()];
                 }
             }
             state["nftables"][2]["rule"]["expr"] = expected_rule_expression(typed).unwrap();
@@ -2511,7 +2511,7 @@ fn reject_json_matches_actual_nft_1_0_9_kvm_listings() {
             *p = protocol;
             *f = family;
             *action = Action::Reject;
-            *source_subnets = vec![
+            **source_subnets = vec![
                 if family == AddressFamily::Ipv4 {
                     "192.0.2.2/32"
                 } else {
@@ -2773,7 +2773,7 @@ pub(super) fn interrupted_fixture() -> (TransactionPlan, Checkpoint, serde_json:
         rule_id: "deny-loopback".into(),
         source: Selector::Cidr("127.0.0.1/32".parse().unwrap()),
         source_interfaces: vec![],
-        source_subnets: vec!["127.0.0.1/32".parse().unwrap()],
+        source_subnets: Box::new(vec!["127.0.0.1/32".parse().unwrap()]),
         destination: Selector::Host("host".into()),
         priority: 1,
         requires_dnat_original_destination: false,
@@ -2792,6 +2792,8 @@ pub(super) fn interrupted_fixture() -> (TransactionPlan, Checkpoint, serde_json:
         container_targets: Box::default(),
         host_address: Box::default(),
         managed_resource: Some("owned".into()),
+        destination_subnets: Box::default(),
+        destination_interfaces: Box::default(),
     };
     let marker = format!(
         "manyfw-rule-v1-{}",

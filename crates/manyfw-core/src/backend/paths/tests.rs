@@ -6,7 +6,7 @@ fn allow(protocol: Protocol, port: u16, source: &str, host: Option<&str>) -> Pla
         rule_id: "a1".into(),
         source: crate::Selector::Cidr(source),
         source_interfaces: Vec::new(),
-        source_subnets: vec![source],
+        source_subnets: Box::new(vec![source]),
         destination: crate::Selector::Host("local-host".into()),
         priority: 1,
         requires_dnat_original_destination: false,
@@ -29,6 +29,8 @@ fn allow(protocol: Protocol, port: u16, source: &str, host: Option<&str>) -> Pla
         container_targets: Box::default(),
         host_address: Box::new(host.map(|value| value.parse().unwrap())),
         managed_resource: Some("manyfw-input-v4".into()),
+        destination_subnets: Box::default(),
+        destination_interfaces: Box::default(),
     }
 }
 

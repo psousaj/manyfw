@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 mod admission;
 mod forward_check;
+mod layout_v2;
 pub(crate) use forward_check::forward_check;
 
 const TABLE: &str = "manyfw";
@@ -173,7 +174,12 @@ fn rollback_document(
 /// publication, and every nft batch runs in a child that holds the
 /// transaction lock. Recorded in each transaction plan and in the worker's
 /// acknowledgement; Apply and recovery require them to match.
-pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1";
+///
+/// `chains-v2` (#65 stage 2): an owned table may carry the schema v2 layout
+/// (connection state in both chains, FORWARD allows, the FORWARD default and
+/// its container-bridge exemption), which earlier builds cannot verify or
+/// restore. Upgrades stay quiescent.
+pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v2";
 /// Transaction-plan precondition recording [`RECOVERY_SEMANTICS`].
 pub(crate) const RECOVERY_SEMANTICS_PRECONDITION_PREFIX: &str = "manyfw-recovery-semantics:";
 /// The one ownership domain this backend manages (`inet manyfw`). Keep the
@@ -680,6 +686,11 @@ fn validate_plan_structure_against(
     ruleset: &serde_json::Value,
     owned_present: bool,
 ) -> TxResult<Vec<PlanOperation>> {
+    // A schema v2 plan (#65 stage 2) has its own layout and checks; every
+    // other plan keeps the v1 checks below, every v1 refusal included.
+    if layout_v2::is_v2_plan(plan) {
+        return layout_v2::validate_structure(plan, ruleset, owned_present);
+    }
     if plan.operations.is_empty() {
         return Err(backend_error("empty operation list"));
     }
@@ -955,6 +966,9 @@ fn build_apply_document(
     commands.push(json!({"create":{"table":{
         "family":"inet", "name":TABLE, "comment":TABLE_MARKER
     }}}));
+    if layout_v2::is_v2_plan(plan) {
+        return build_v2_apply_document(plan, commands);
+    }
     commands.push(json!({"add":{"chain":{
         "family":"inet",
         "table":TABLE,
@@ -1055,6 +1069,12 @@ fn build_apply_document(
             PlanOperation::Diagnostic { .. } => {
                 return Err(backend_error("diagnostic operation cannot be applied"));
             }
+            PlanOperation::ConnectionState { .. }
+            | PlanOperation::ForwardIngressExemption { .. } => {
+                return Err(backend_error(
+                    "schema v2 operation outside the schema v2 layout",
+                ));
+            }
         }
     }
     if !default_denied_families.is_empty() {
@@ -1082,6 +1102,46 @@ fn build_apply_document(
         commands.extend(forward_rules);
     }
 
+    serde_json::to_string(&json!({"nftables":commands}))
+        .map_err(|error| backend_error(&format!("cannot serialize nftables JSON: {error}")))
+}
+
+/// The v2 apply batch: the table, its two `policy accept` chains (forward
+/// only when the layout has one), then every rule in layout order.
+fn build_v2_apply_document(
+    plan: &TransactionPlan,
+    mut commands: Vec<serde_json::Value>,
+) -> TxResult<String> {
+    use serde_json::json;
+    commands.push(json!({"add":{"chain":{
+        "family":"inet",
+        "table":TABLE,
+        "name":"input",
+        "type":"filter",
+        "hook":"input",
+        "prio":CHAIN_PRIORITY,
+        "policy":"accept"
+    }}}));
+    if layout_v2::has_forward_chain(plan) {
+        commands.push(json!({"add":{"chain":{
+            "family":"inet",
+            "table":TABLE,
+            "name":"forward",
+            "type":"filter",
+            "hook":"forward",
+            "prio":FORWARD_CHAIN_PRIORITY,
+            "policy":"accept"
+        }}}));
+    }
+    for rule in layout_v2::owned_rules(plan)? {
+        commands.push(json!({"add":{"rule":{
+            "family":"inet",
+            "table":TABLE,
+            "chain":rule.chain,
+            "expr":rule.expr,
+            "comment":rule.comment
+        }}}));
+    }
     serde_json::to_string(&json!({"nftables":commands}))
         .map_err(|error| backend_error(&format!("cannot serialize nftables JSON: {error}")))
 }
@@ -1161,6 +1221,8 @@ fn default_deny_exception_rules(
     rules
 }
 
+/// Whether the plan writes ManyFW's forward chain: a FORWARD rule (v1 or
+/// v2), or a schema v2 FORWARD default, exemption, or connection state.
 fn plan_has_forward_rules(plan: &TransactionPlan) -> bool {
     plan.operations
         .iter()
@@ -1171,7 +1233,13 @@ fn plan_has_forward_rules(plan: &TransactionPlan) -> bool {
                 PlanOperation::EnsureRule {
                     path: manyfw_core::backend::PacketPath::Forward,
                     ..
-                }
+                } | PlanOperation::SetManagedDefault {
+                    path: manyfw_core::backend::PacketPath::Forward,
+                    ..
+                } | PlanOperation::ConnectionState {
+                    path: manyfw_core::backend::PacketPath::Forward,
+                    ..
+                } | PlanOperation::ForwardIngressExemption { .. }
             )
         })
 }
@@ -1185,7 +1253,69 @@ fn discover_live_docker() -> manyfw_core::docker::DockerDiscoveryResult {
 }
 
 fn validate_live_forward_targets(plan: &TransactionPlan) -> TxResult<()> {
-    validate_forward_docker_targets_with(plan, &discover_live_docker(), verify_forward_nat)
+    let docker = discover_live_docker();
+    validate_forward_exemptions(plan, &docker)?;
+    validate_forward_docker_targets_with(plan, &docker, verify_forward_nat)
+}
+
+/// A schema v2 forward default exempts the container bridges planned from
+/// Docker's networks. Apply refuses when the live bridges differ: a new
+/// network's containers would lose their egress (or, the other way, a
+/// removed bridge's name could be reused by another interface). A plan that
+/// exempted only `lo` (no Docker) still requires Docker to be absent.
+fn validate_forward_exemptions(
+    plan: &TransactionPlan,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+) -> TxResult<()> {
+    let planned = plan
+        .operations
+        .iter()
+        .filter_map(|operation| match operation.planned_operation.as_ref() {
+            Some(PlanOperation::ForwardIngressExemption { interfaces, .. }) => Some(
+                interfaces
+                    .iter()
+                    .filter(|name| name.as_str() != "lo")
+                    .cloned()
+                    .collect::<BTreeSet<_>>(),
+            ),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let Some(first) = planned.first() else {
+        return Ok(());
+    };
+    if planned.iter().any(|bridges| bridges != first) {
+        return Err(backend_error(
+            "the planned FORWARD exemptions differ between families",
+        ));
+    }
+    let live = match docker.networks.as_ref() {
+        Some(networks) if networks.outcome == manyfw_core::docker::CollectionOutcome::Complete => {
+            networks
+                .bridges()
+                .map_err(|reason| backend_error(&format!("live Docker networks: {reason}")))?
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        }
+        _ if first.is_empty()
+            && docker.outcome == manyfw_core::docker::CollectionOutcome::Unavailable =>
+        {
+            BTreeSet::new()
+        }
+        _ => {
+            return Err(backend_error(
+                "live Docker networks cannot be observed, so the FORWARD default's container-bridge exemption cannot be revalidated",
+            ));
+        }
+    };
+    if &live != first {
+        return Err(backend_error(&format!(
+            "Docker's container bridges changed since planning (planned {}, live {}); a FORWARD default would cut the containers of a bridge it does not exempt. Rediscover, re-plan, bind, and Apply",
+            first.iter().cloned().collect::<Vec<_>>().join(", "),
+            live.iter().cloned().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    Ok(())
 }
 
 fn run_after_forward_revalidation<T>(
@@ -1354,13 +1484,16 @@ fn check_forward_docker_targets_with(
         .operations
         .iter()
         .filter_map(|operation| operation.planned_operation.as_ref())
+        // FORWARD rules bound to a Docker publication (v1 drops, schema v2
+        // drops and allows); a v2 `cidr:`/`zone:` destination names none.
         .filter(|operation| {
             matches!(
                 operation,
                 PlanOperation::EnsureRule {
                     path: manyfw_core::backend::PacketPath::Forward,
+                    destination_subnets,
                     ..
-                }
+                } if destination_subnets.is_empty()
             )
         })
         .collect::<Vec<_>>();
@@ -1377,7 +1510,7 @@ fn check_forward_docker_targets_with(
     for operation in forward_rules.iter().copied() {
         let PlanOperation::EnsureRule {
             destination: Selector::Docker(selector),
-            action: Action::Deny,
+            action: Action::Deny | Action::Allow,
             family,
             path: manyfw_core::backend::PacketPath::Forward,
             host_port: Some(host_port),
@@ -1466,7 +1599,7 @@ fn check_forward_docker_targets_with(
                 host_port: *host_port,
                 protocol: expected_protocol,
                 container_port,
-                source_subnets: source_subnets.clone(),
+                source_subnets: (**source_subnets).clone(),
                 targets: targets.into_iter().collect(),
             }
         };
@@ -2005,6 +2138,9 @@ pub(crate) fn recovery_arm_matches_record(
 impl NftBackend {
     fn verify_interrupted_plan(plan: &TransactionPlan, state: &serde_json::Value) -> TxResult<()> {
         verify_owned_table_json(state)?;
+        if layout_v2::is_v2_plan(plan) {
+            return layout_v2::verify_listing(plan, state);
+        }
         let mut expected = Vec::new();
         let mut forward_expected = Vec::new();
         let mut defaults = Vec::new();
@@ -2248,6 +2384,9 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
         protocol,
         ports,
         action,
+        publication,
+        destination_subnets,
+        destination_interfaces,
         ..
     } = operation
     else {
@@ -2268,6 +2407,42 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
     } else {
         "ip6"
     };
+    let networks = |networks: &[ipnet::IpNet]| -> Value {
+        collection(
+            networks
+                .iter()
+                .map(|network| {
+                    if network.prefix_len() == if network.addr().is_ipv4() { 32 } else { 128 } {
+                        json!(network.addr().to_string())
+                    } else {
+                        json!({"prefix":{"addr":network.network().to_string(),"len":network.prefix_len()}})
+                    }
+                })
+                .collect(),
+        )
+    };
+    let interface_names = |interfaces: &[manyfw_core::InterfaceSelector]| -> TxResult<Value> {
+        Ok(collection(
+            interfaces
+                .iter()
+                .map(|interface| match interface {
+                    manyfw_core::InterfaceSelector::Exact(name) if valid_interface_name(name) => {
+                        Ok(json!(name))
+                    }
+                    _ => Err(TransactionError::PostApplyFingerprintUnavailable),
+                })
+                .collect::<TxResult<Vec<_>>>()?,
+        ))
+    };
+    // Schema v2: a destination network match (rank Destination) and, on
+    // FORWARD, an output interface match (rank OutputInterface).
+    if destination_subnets
+        .iter()
+        .any(|network| network.addr().is_ipv4() != (*family == AddressFamily::Ipv4))
+        || (*path == manyfw_core::backend::PacketPath::Input && !destination_interfaces.is_empty())
+    {
+        return Err(TransactionError::PostApplyFingerprintUnavailable);
+    }
     let mut expressions = Vec::new();
     if source_subnets.is_empty() {
         // nft 1.0.9 removes this redundant family dependency when an
@@ -2310,8 +2485,31 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
             collection(names),
         ));
     }
-    if *path == manyfw_core::backend::PacketPath::Forward {
-        if *action != Action::Deny || container_targets.is_empty() || host_port.is_none() {
+    let network_destination = !destination_subnets.is_empty();
+    if *path == manyfw_core::backend::PacketPath::Forward && network_destination {
+        // A v2 `cidr:`/`zone:` destination: the forwarded packet's own
+        // destination address and output interface.
+        if !matches!(action, Action::Allow | Action::Deny) || publication.is_some() {
+            return Err(TransactionError::PostApplyFingerprintUnavailable);
+        }
+        expressions.push(condition(
+            json!({"payload":{"protocol":address_protocol,"field":"daddr"}}),
+            networks(destination_subnets),
+        ));
+        if !destination_interfaces.is_empty() {
+            expressions.push(condition(
+                json!({"meta":{"key":"oifname"}}),
+                interface_names(destination_interfaces)?,
+            ));
+        }
+    } else if *path == manyfw_core::backend::PacketPath::Forward {
+        // A v2 allow is planned only from a v2 policy; the v1 layout keeps
+        // refusing it before this point.
+        if !matches!(action, Action::Allow | Action::Deny)
+            || container_targets.is_empty()
+            || host_port.is_none()
+            || (*action == Action::Deny && !destination_interfaces.is_empty())
+        {
             return Err(TransactionError::PostApplyFingerprintUnavailable);
         }
         let host_port = host_port.ok_or(TransactionError::PostApplyFingerprintUnavailable)?;
@@ -2331,6 +2529,13 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
         {
             return Err(TransactionError::PostApplyFingerprintUnavailable);
         }
+        // A v2 allow also names the container's bridge.
+        if !destination_interfaces.is_empty() {
+            expressions.push(condition(
+                json!({"meta":{"key":"oifname"}}),
+                interface_names(destination_interfaces)?,
+            ));
+        }
         expressions.push(json!({"match":{
             "op":"in",
             "left":{"ct":{"key":"status"}},
@@ -2340,6 +2545,12 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
             json!({"ct":{"dir":"original","key":"proto-dst"}}),
             json!(host_port),
         ));
+    } else if network_destination {
+        // A v2 `cidr:`/`zone:` destination planned on INPUT.
+        expressions.push(condition(
+            json!({"payload":{"protocol":address_protocol,"field":"daddr"}}),
+            networks(destination_subnets),
+        ));
     } else if let Some(address) = host_address.as_ref() {
         expressions.push(condition(
             json!({"payload":{"protocol":address_protocol,"field":"daddr"}}),
@@ -2347,7 +2558,9 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
         ));
     }
     match protocol {
-        Protocol::Tcp | Protocol::Udp if *path == manyfw_core::backend::PacketPath::Forward => {
+        Protocol::Tcp | Protocol::Udp
+            if *path == manyfw_core::backend::PacketPath::Forward && !network_destination =>
+        {
             container_port.ok_or(TransactionError::PostApplyFingerprintUnavailable)?;
             expressions.push(condition(
                 json!({"meta":{"key":"l4proto"}}),
@@ -2581,6 +2794,14 @@ fn verify_owned_table_json(value: &serde_json::Value) -> TxResult<()> {
     let mut input_chain_count = 0;
     let mut forward_chain_count = 0;
     let mut forward_rule_count = 0;
+    // Forward accepts, exemptions, and defaults exist only in the schema v2
+    // layout, recognized by its forward invalid drop; a v1 forward chain
+    // stays drop-only.
+    let v2_forward = objects.iter().any(|object| {
+        object["rule"]["chain"] == "forward"
+            && object["rule"]["comment"] == layout_v2::FORWARD_INVALID
+            && layout_v2::verified_invalid_expression(&object["rule"]["expr"])
+    });
     for object in objects {
         if object.as_object().is_none_or(|fields| fields.len() != 1) {
             return Err(TransactionError::OwnershipChanged);
@@ -2622,29 +2843,41 @@ fn verify_owned_table_json(value: &serde_json::Value) -> TxResult<()> {
             }
         } else if let Some(rule) = object.get("rule") {
             let comment = rule["comment"].as_str().unwrap_or_default();
+            let verdict = rule["expr"]
+                .as_array()
+                .and_then(|expressions| expressions.last())
+                .cloned()
+                .unwrap_or_default();
+            let ends_with = |expected: serde_json::Value| verdict == expected;
             let valid_input_comment = rule["chain"] == "input"
                 && (comment.starts_with("manyfw-rule-v1-")
                     || comment.starts_with("manyfw-default-v1-")
-                    || comment.starts_with("manyfw-exception-v1-"));
+                    || comment.starts_with("manyfw-exception-v1-")
+                    || (comment == layout_v2::INPUT_INVALID
+                        && layout_v2::verified_invalid_expression(&rule["expr"])));
+            // The forward chain: v1 drops and their established/related
+            // exception; schema v2 also accepts, the invalid drop, the
+            // ingress exemptions (accept), and the defaults (drop).
             let valid_forward_comment = rule["chain"] == "forward"
-                && (comment.starts_with("manyfw-rule-v1-")
+                && ((comment.starts_with("manyfw-rule-v1-")
+                    && (ends_with(serde_json::json!({"drop": null}))
+                        || (v2_forward && ends_with(serde_json::json!({"accept": null})))))
                     || (comment == "manyfw-forward-exception-v1-established-related"
-                        && verified_established_related_expression(&rule["expr"])));
+                        && verified_established_related_expression(&rule["expr"]))
+                    || (comment == layout_v2::FORWARD_INVALID
+                        && layout_v2::verified_invalid_expression(&rule["expr"]))
+                    || (v2_forward
+                        && comment.starts_with(layout_v2::EXEMPTION_PREFIX)
+                        && ends_with(serde_json::json!({"accept": null})))
+                    || (v2_forward
+                        && comment.starts_with("manyfw-default-v1-")
+                        && ends_with(serde_json::json!({"drop": null}))));
             if rule["chain"] == "forward" {
                 forward_rule_count += 1;
             }
-            // FORWARD is drop-only: an owned forward rule ending in anything
-            // else is not state ManyFW wrote.
-            let forward_rule_drops = !comment.starts_with("manyfw-rule-v1-")
-                || rule["chain"] != "forward"
-                || rule["expr"]
-                    .as_array()
-                    .and_then(|expressions| expressions.last())
-                    .is_some_and(|verdict| *verdict == serde_json::json!({"drop": null}));
             if rule["family"] != "inet"
                 || rule["table"] != TABLE
                 || !(valid_input_comment || valid_forward_comment)
-                || !forward_rule_drops
                 || !only_object_fields(
                     rule,
                     &["family", "table", "chain", "comment", "expr", "handle"],
@@ -2696,6 +2929,13 @@ fn verify_change_artifact_binding(
 }
 
 fn expected_owned_comments(plan: &TransactionPlan) -> BTreeSet<String> {
+    if layout_v2::is_v2_plan(plan) {
+        // A plan whose layout cannot be built has no expected rules, so a
+        // listed table never matches it.
+        return layout_v2::owned_rules(plan)
+            .map(|rules| rules.into_iter().map(|rule| rule.comment).collect())
+            .unwrap_or_default();
+    }
     let mut comments = plan
         .operations
         .iter()
@@ -2926,6 +3166,15 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
     let mut forward_exception_positions = Vec::new();
     let mut default_positions = Vec::new();
     let mut forward_rule_positions = Vec::new();
+    // Schema v2 (#65 stage 2): the invalid drops, the forward ingress
+    // exemptions and defaults, and forward accepts.
+    let mut input_invalid_positions = Vec::new();
+    let mut forward_invalid_positions = Vec::new();
+    let mut input_rule_positions = Vec::new();
+    let mut forward_tail_positions = Vec::new();
+    let mut exemption_positions = Vec::new();
+    let mut forward_default_positions = Vec::new();
+    let mut forward_accepts = false;
     for (position, object) in objects.iter().enumerate() {
         if let Some(chain) = object.get("chain") {
             if chain["prio"].as_i64() != Some(i64::from(CHAIN_PRIORITY)) {
@@ -2942,6 +3191,39 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
             {
                 return Err(invalid());
             }
+            continue;
+        }
+        if comment == layout_v2::INPUT_INVALID || comment == layout_v2::FORWARD_INVALID {
+            let chain = if comment == layout_v2::INPUT_INVALID {
+                input_invalid_positions.push(position);
+                "input"
+            } else {
+                forward_invalid_positions.push(position);
+                "forward"
+            };
+            if rule["chain"] != chain || !layout_v2::verified_invalid_expression(&rule["expr"]) {
+                return Err(invalid());
+            }
+            continue;
+        }
+        if let Some(digest) = comment.strip_prefix(layout_v2::EXEMPTION_PREFIX) {
+            // Exactly: the family, the exempted ingress interfaces, accept.
+            let expressions = rule["expr"].as_array().ok_or_else(invalid)?;
+            if rule["chain"] != "forward"
+                || digest.len() != 64
+                || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || expressions.len() != 3
+                || !matches!(
+                    validate_checkpoint_match(&expressions[0])?,
+                    CheckpointMatch::Family4 | CheckpointMatch::Family6
+                )
+                || validate_checkpoint_match(&expressions[1])? != CheckpointMatch::Interface
+                || validate_checkpoint_verdict(&expressions[2])? != CheckpointAction::Accept
+            {
+                return Err(invalid());
+            }
+            exemption_positions.push(position);
+            forward_tail_positions.push(position);
             continue;
         }
         // The forward chain carries only its established/related exception
@@ -2985,13 +3267,23 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
         }
         let verdict = expressions.last().ok_or_else(invalid)?;
         let action = validate_checkpoint_verdict(verdict)?;
-        if in_forward_chain
-            && (action != CheckpointAction::Drop || comment.starts_with("manyfw-default-v1-"))
-        {
+        // FORWARD: drops (v1 and v2), accepts and defaults (v2); never a
+        // reject.
+        if in_forward_chain && action == CheckpointAction::Reject {
             return Err(invalid());
         }
+        if in_forward_chain && comment.starts_with("manyfw-default-v1-") {
+            forward_default_positions.push(position);
+            forward_tail_positions.push(position);
+        } else if in_forward_chain && action == CheckpointAction::Accept {
+            forward_accepts = true;
+        } else if !in_forward_chain && comment.starts_with("manyfw-rule-v1-") {
+            input_rule_positions.push(position);
+        }
         if comment.starts_with("manyfw-default-v1-") {
-            default_positions.push(position);
+            if !in_forward_chain {
+                default_positions.push(position);
+            }
             if expressions.len() != 2
                 || validate_checkpoint_match(&expressions[0])? != CheckpointMatch::Family4
                     && validate_checkpoint_match(&expressions[0])? != CheckpointMatch::Family6
@@ -3038,6 +3330,50 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
     {
         return Err(invalid());
     }
+    // A schema v2 forward chain: its established/related accept, then its
+    // invalid drop, then the rules, then the exemptions, then the defaults.
+    let v2_forward = !forward_invalid_positions.is_empty()
+        || !forward_tail_positions.is_empty()
+        || forward_accepts;
+    if v2_forward {
+        let first_after_state = forward_rule_positions
+            .iter()
+            .chain(&forward_tail_positions)
+            .min()
+            .copied()
+            .unwrap_or(usize::MAX);
+        if forward_exception_positions.len() != 1
+            || forward_invalid_positions.len() != 1
+            || forward_exception_positions[0] >= forward_invalid_positions[0]
+            || forward_invalid_positions[0] >= first_after_state
+            || forward_rule_positions
+                .iter()
+                .any(|rule| forward_tail_positions.iter().any(|tail| tail < rule))
+            || exemption_positions.iter().any(|exemption| {
+                forward_default_positions
+                    .iter()
+                    .any(|default| default < exemption)
+            })
+        {
+            return Err(invalid());
+        }
+    }
+    // A schema v2 input chain: its invalid drop follows the established/
+    // related accept and precedes every rule and default.
+    if !input_invalid_positions.is_empty() {
+        let established = objects.iter().position(|object| {
+            object["rule"]["comment"] == "manyfw-exception-v1-established-related"
+        });
+        if input_invalid_positions.len() != 1
+            || established.is_none_or(|established| established >= input_invalid_positions[0])
+            || input_rule_positions
+                .iter()
+                .chain(&default_positions)
+                .any(|position| *position < input_invalid_positions[0])
+        {
+            return Err(invalid());
+        }
+    }
     Ok(value)
 }
 
@@ -3052,6 +3388,7 @@ enum CheckpointMatch {
     OriginalDestination6,
     Destination4,
     Destination6,
+    OutputInterface,
     DnatStatus,
     OriginalPort,
     Transport4,
@@ -3071,11 +3408,12 @@ impl CheckpointMatch {
             Self::OriginalDestination6 => (3, Some(6), false),
             Self::Destination4 => (4, Some(4), false),
             Self::Destination6 => (4, Some(6), false),
-            Self::DnatStatus => (5, None, false),
-            Self::OriginalPort => (6, None, true),
-            Self::Transport4 => (7, Some(4), true),
-            Self::Transport6 => (7, Some(6), true),
-            Self::TransportEither => (7, None, true),
+            Self::OutputInterface => (5, None, false),
+            Self::DnatStatus => (6, None, false),
+            Self::OriginalPort => (7, None, true),
+            Self::Transport4 => (8, Some(4), true),
+            Self::Transport6 => (8, Some(6), true),
+            Self::TransportEither => (8, None, true),
         }
     }
 }
@@ -3222,6 +3560,10 @@ fn validate_checkpoint_match(expression: &serde_json::Value) -> TxResult<Checkpo
         Some("iifname") => {
             validate_checkpoint_interfaces(right)?;
             Ok(CheckpointMatch::Interface)
+        }
+        Some("oifname") => {
+            validate_checkpoint_interfaces(right)?;
+            Ok(CheckpointMatch::OutputInterface)
         }
         Some("l4proto") if right == "ipv6-icmp" => Ok(CheckpointMatch::Transport6),
         Some("l4proto") if matches!(right.as_str(), Some("tcp" | "udp")) => {
@@ -3801,3 +4143,5 @@ fn reject_forward_allow(operation: &PlanOperation) -> TxResult<()> {
 mod conflict_fixtures;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v2;

@@ -32,6 +32,7 @@ pub fn docker_result() -> docker::DockerDiscoveryResult {
             operation: "fixture".into(),
         },
         limitations: Vec::new(),
+        networks: None,
     }
 }
 

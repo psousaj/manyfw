@@ -238,6 +238,7 @@ class Suite:
                  'routed-nat-preserved', 'output-only-backend-refusal',
                  'forward-only-backend-refusal', 'default-Reject', 'unresolved-source-refusal',
                  'unknown-capability-refusal', 'arbitrary-destination-cidr-refusal',
+                 'routed-destination-cidr-forward-allow',
                   'opt-in-bypass-refusal', 'non-systemd-refusal', 'incompatible-foreign-input-refusal',
                   'nft-flowtable-offload-refusal', 'iptables-legacy-active-refusal'}
         names.update(f'iptables-nft-{family}-{verdict}' for family in ('v4', 'v6') for verdict in ('ACCEPT', 'DROP'))
@@ -906,6 +907,7 @@ class Suite:
         self.rollback(transaction)
         assert self.state() == before, 'NAT/foreign state changed'
         self.passed_case('routed-nat-preserved')
+        self.routed_destination_cidr_forward_allow()
         # The diagnostic schema has no OUTPUT PacketPath. Supply only the
         # unsupported hook capability instead of inventing an OUTPUT policy or
         # editing generated operations. Both lack the required INPUT contract.
@@ -953,6 +955,76 @@ class Suite:
         })
         self.results['missing_coverage'] = sorted(self.expected-self.passed)
         self.results['complete'] = self.passed == self.expected
+
+    def v2_routed_bundle(self):
+        # Schema v2 (#65 stage 2): a routed destination-CIDR FORWARD allow
+        # under the v2 deny default, which also closes the namespace's other
+        # forwarded traffic. INPUT is left open (allow rules from any source)
+        # so only FORWARD is under test. Docker's networks are what live
+        # discovery in this namespace reports: the forward default exempts
+        # their bridges, and Apply revalidates them.
+        data = copy.deepcopy(self.seed)
+        policy = data['policy']
+        policy.update(version=2, default_action='Deny',
+                      zones={'peer': {'interfaces': [], 'subnets': ['192.0.2.2/32']}})
+        open_input = [
+            {'id': f'v2-input-open-{protocol.lower()}', 'source': 'Any',
+             'destination': {'Host': 'self'}, 'protocol': protocol,
+             'ports': 'Any' if protocol in ('Tcp', 'Udp') else 'NotApplicable',
+             'action': 'Allow', 'priority': 5}
+            for protocol in ('Tcp', 'Udp', 'Icmp', 'Icmpv6')]
+        policy['rules'] = open_input + [{
+            'id': 'v2-routed-allow', 'source': {'Zone': 'peer'},
+            'destination': {'Cidr': '198.51.100.0/24'}, 'protocol': 'Tcp',
+            'ports': {'Specific': [{'start': 65434, 'end': 65434}]},
+            'action': 'Allow', 'priority': 10}]
+        discovered = json.loads(self.ns('m24target', 'manyfw', 'discover', '--format', 'json').stdout)
+        data['observation']['docker'] = discovered['docker']
+        backend = data['backend']
+        if not any(hook['hook'] == 'forward' for hook in backend['observation']['hooks']):
+            backend['observation']['hooks'].append(
+                {'hook': 'forward', 'priority': 0, 'present': 'supported'})
+        backend['capabilities']['forward_hook'] = 'supported'
+        return data
+
+    def routed_destination_cidr_forward_allow(self):
+        name = 'routed-destination-cidr-forward-allow'
+        allowed = {'protocol': 'Tcp', 'address': '198.51.100.2', 'port': 65434, 'source': '192.0.2.2'}
+        probes = {
+            'allowed': allowed,
+            'other-source': dict(allowed, source='192.0.2.3'),
+            'other-protocol': dict(allowed, protocol='Udp'),
+            'other-port': dict(allowed, port=65435),
+            'input-still-open': {'protocol': 'Tcp', 'address': '192.0.2.1', 'port': 65434,
+                                 'source': '192.0.2.2'},
+        }
+        before = self.state()
+        for label, packet in probes.items():
+            control = self.packet(**packet)
+            self.results['cases'][f'{name}-precontrol-{label}'] = control
+            assert control['outcome'] == 'allow', (label, control)
+        data = self.v2_routed_bundle()
+        generated = self.diagnostic_plan(data, name+'-plan')
+        assert generated['plan']['applicability'] == 'Applicable', generated['plan']
+        operations = generated['plan']['operations']
+        forward = [op['EnsureRule'] for op in operations
+                   if 'EnsureRule' in op and op['EnsureRule']['path'] == 'forward']
+        assert len(forward) == 1 and forward[0]['action'] == 'Allow', forward
+        assert forward[0]['destination_subnets'] == ['198.51.100.0/24'], forward
+        assert any('ForwardIngressExemption' in op for op in operations), operations
+        transaction = self.apply(data, name)
+        outcomes = {label: self.packet(**packet) for label, packet in probes.items()}
+        self.results['cases'][name+'-nft'] = self.ns('m24target', 'nft', '-j', 'list', 'ruleset').stdout
+        self.results['cases'][name] = outcomes
+        self.save()
+        expected = {'allowed': 'allow', 'other-source': 'drop', 'other-protocol': 'drop',
+                    'other-port': 'drop', 'input-still-open': 'allow'}
+        assert {label: result['outcome'] for label, result in outcomes.items()} == expected, outcomes
+        self.rollback(transaction)
+        assert self.state() == before, 'routed v2 checkpoint not restored'
+        for label, packet in probes.items():
+            assert self.packet(**packet)['outcome'] == 'allow', ('post-rollback control', label)
+        self.passed_case(name)
 
     def nat_packets(self):
         value = json.loads(self.ns('m24target', 'nft', '-j', 'list', 'table', 'ip', 'm24nat').stdout)

@@ -5,7 +5,8 @@ use bollard::{
     API_DEFAULT_VERSION, Docker,
     container::ListContainersOptions,
     errors::Error as BollardError,
-    models::{ContainerInspectResponse, ContainerSummary},
+    models::{ContainerInspectResponse, ContainerSummary, Network},
+    network::ListNetworksOptions,
 };
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
@@ -14,7 +15,7 @@ use hyperlocal::{UnixClientExt, UnixConnector, Uri as UnixUri};
 use manyfw_core::docker::{
     self, BindingRecord, ConfiguredHostBindingRecord, ConfiguredPortRecord, ContainerAddressRecord,
     ContainerList, ContainerRecord, DockerFirewallMode, DockerTransport, IdentityLabels,
-    InspectionFailure, TransportError,
+    InspectionFailure, NetworkRecord, TransportError,
 };
 use std::{io, path::PathBuf, time::SystemTime};
 use tokio::runtime::{Builder, Runtime};
@@ -37,6 +38,12 @@ trait DockerEngineApi: Send + Sync {
     fn inspect_container(&self, id: &str) -> Result<ContainerInspectResponse, DockerApiError>;
     fn firewall_mode(&self) -> Result<DockerFirewallMode, DockerApiError> {
         Ok(DockerFirewallMode::Unknown)
+    }
+    /// Docker's networks as the Engine's network listing reports them (the
+    /// same `Network` objects `docker network inspect` returns, with their
+    /// driver options); `None` when this API does not observe networks.
+    fn list_networks(&self) -> Option<Result<Vec<Network>, DockerApiError>> {
+        None
     }
 }
 
@@ -96,6 +103,37 @@ impl<A: DockerEngineApi> DockerTransport for DockerEngineTransport<A> {
             .firewall_mode()
             .unwrap_or(DockerFirewallMode::Unknown)
     }
+
+    fn list_networks(&self) -> Option<Result<Vec<NetworkRecord>, TransportError>> {
+        self.api.list_networks().map(|listed| {
+            listed
+                .map_err(to_transport_error)
+                .and_then(|networks| networks.iter().map(project_network).collect())
+        })
+    }
+}
+
+/// Only the fields bridge resolution needs cross into the core. A network
+/// without a name, id, or driver is malformed: its bridge could not be
+/// resolved, so the whole listing is refused rather than partly trusted.
+fn project_network(network: &Network) -> Result<NetworkRecord, TransportError> {
+    let field = |value: &Option<String>| {
+        value
+            .as_ref()
+            .filter(|value| !value.is_empty())
+            .cloned()
+            .ok_or_else(|| TransportError::Malformed("Docker returned a malformed network".into()))
+    };
+    Ok(NetworkRecord {
+        name: field(&network.name)?,
+        id: field(&network.id)?,
+        driver: field(&network.driver)?,
+        bridge_name_option: network
+            .options
+            .as_ref()
+            .and_then(|options| options.get("com.docker.network.bridge.name"))
+            .cloned(),
+    })
 }
 
 struct LocalDockerEngine {
@@ -196,6 +234,19 @@ impl DockerEngineApi for LocalDockerEngine {
     fn firewall_mode(&self) -> Result<DockerFirewallMode, DockerApiError> {
         let bytes = self.read_firewall_info()?;
         Ok(parse_firewall_mode(&bytes))
+    }
+
+    fn list_networks(&self) -> Option<Result<Vec<Network>, DockerApiError>> {
+        Some(
+            self.client
+                .as_ref()
+                .map_err(|error| *error)
+                .and_then(|(docker, runtime)| {
+                    runtime
+                        .block_on(docker.list_networks(None::<ListNetworksOptions<String>>))
+                        .map_err(classify_bollard_error)
+                }),
+        )
     }
 }
 

@@ -22,6 +22,7 @@ fn docker(outcome: docker::CollectionOutcome) -> docker::DockerDiscoveryResult {
             operation: "test".into(),
         },
         limitations: Vec::new(),
+        networks: None,
     }
 }
 

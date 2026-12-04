@@ -224,7 +224,7 @@ impl Allow {
             rule_id: "issue55-allow".into(),
             source: Selector::Cidr(source),
             source_interfaces: Vec::new(),
-            source_subnets: vec![source],
+            source_subnets: Box::new(vec![source]),
             destination: Selector::Host(match self.host {
                 Some(address) => format!("local-address:{address}"),
                 None => "local-host".into(),
@@ -249,6 +249,8 @@ impl Allow {
                 AddressFamily::Ipv4 => "manyfw-input-v4".into(),
                 AddressFamily::Ipv6 => "manyfw-input-v6".into(),
             }),
+            destination_subnets: Box::default(),
+            destination_interfaces: Box::default(),
         }]
     }
 
@@ -1479,4 +1481,285 @@ fn supplied_local_sources_cannot_remove_a_conflict() {
         "{:#?}",
         with_b.operations
     );
+}
+
+// Schema v2 FORWARD allows (#65 stage 2): the forward path, Docker's
+// verified DNAT as the one expected rewrite, and the output interface.
+
+/// A v2 FORWARD allow from `source` to a published Docker service: host
+/// port, container address and port, the container's bridge.
+fn publication_allow(
+    source: &str,
+    host_port: u16,
+    target: &str,
+    container_port: u16,
+    bridge: Option<&str>,
+) -> PlanOperation {
+    use manyfw_core::docker::{ContainerAddress, FieldProvenance, PublicationMechanism};
+    let source: ipnet::IpNet = source.parse().unwrap();
+    PlanOperation::EnsureRule {
+        rule_id: "v2-publication".into(),
+        source: Selector::Cidr(source),
+        source_interfaces: Vec::new(),
+        source_subnets: Box::new(vec![source]),
+        destination: Selector::Docker("web".into()),
+        priority: 10,
+        requires_dnat_original_destination: false,
+        requires_conntrack: true,
+        path: PacketPath::Forward,
+        family: AddressFamily::Ipv4,
+        action: Action::Allow,
+        protocol: Protocol::Tcp,
+        ports: PortScope::Specific(vec![PortRange {
+            start: container_port,
+            end: container_port,
+        }]),
+        host_port: Some(host_port),
+        container_port: Some(container_port),
+        publication: Some(PublicationMechanism::Nat),
+        container_targets: Box::new(vec![ContainerAddress {
+            network: "bridge".into(),
+            address: target.parse().unwrap(),
+            provenance: FieldProvenance::DockerInspection,
+        }]),
+        host_address: Box::new(None),
+        managed_resource: Some("manyfw-forward-v4".into()),
+        destination_subnets: Box::default(),
+        destination_interfaces: Box::new(
+            bridge
+                .map(|bridge| vec![manyfw_core::InterfaceSelector::Exact(bridge.into())])
+                .unwrap_or_default(),
+        ),
+    }
+}
+
+/// A v2 FORWARD allow from `source` to the routed network `destination`.
+fn routed_allow(source: &str, destination: &str, port: u16) -> PlanOperation {
+    let source: ipnet::IpNet = source.parse().unwrap();
+    let destination: ipnet::IpNet = destination.parse().unwrap();
+    PlanOperation::EnsureRule {
+        rule_id: "v2-routed".into(),
+        source: Selector::Cidr(source),
+        source_interfaces: Vec::new(),
+        source_subnets: Box::new(vec![source]),
+        destination: Selector::Cidr(destination),
+        priority: 10,
+        requires_dnat_original_destination: false,
+        requires_conntrack: false,
+        path: PacketPath::Forward,
+        family: AddressFamily::Ipv4,
+        action: Action::Allow,
+        protocol: Protocol::Tcp,
+        ports: PortScope::Specific(vec![PortRange {
+            start: port,
+            end: port,
+        }]),
+        host_port: None,
+        container_port: None,
+        publication: None,
+        container_targets: Box::default(),
+        host_address: Box::new(None),
+        managed_resource: Some("manyfw-forward-v4".into()),
+        destination_subnets: Box::new(vec![destination]),
+        destination_interfaces: Box::default(),
+    }
+}
+
+fn validate_forward(
+    fixture: &Fixture,
+    document: &serde_json::Value,
+    operation: PlanOperation,
+    dumps: &manyfw_linux::IptablesNftDumps,
+) -> TxResult<()> {
+    validate_foreign_rules_with(
+        document,
+        &[operation],
+        &fixture.legacy(),
+        dumps,
+        Some(
+            fixture
+                .addresses()
+                .into_iter()
+                .map(ipnet::IpNet::from)
+                .collect(),
+        ),
+    )
+}
+
+#[test]
+fn v2_publication_allow_passes_dockers_own_iptables_rules() {
+    // Captured Docker in iptables mode: 18081 -> 172.17.0.2:8080 on
+    // docker0, a FORWARD chain with policy drop, DOCKER-CT/DOCKER-BRIDGE/
+    // DOCKER (accept the publication, drop the rest to docker0), and a raw
+    // drop of traffic to the container address from outside docker0. The
+    // allow's traffic is translated by the publication's own DNAT and then
+    // accepted by Docker's chains: no conflict.
+    let fixture = &DOCKER_IPTABLES;
+    validate_forward(
+        fixture,
+        &fixture.document(),
+        publication_allow(
+            "198.51.100.0/24",
+            18081,
+            "172.17.0.2",
+            8080,
+            Some("docker0"),
+        ),
+        &fixture.dumps(),
+    )
+    .unwrap();
+    // Without the container's bridge the allow names no output interface:
+    // traffic it admits out of another interface meets Docker's FORWARD
+    // policy drop, so it is refused (fail closed).
+    let error = validate_forward(
+        fixture,
+        &fixture.document(),
+        publication_allow("198.51.100.0/24", 18081, "172.17.0.2", 8080, None),
+        &fixture.dumps(),
+    )
+    .unwrap_err();
+    assert!(
+        backend_message(&error).contains("table filter chain FORWARD"),
+        "{error:?}"
+    );
+    // Without the iptables-nft dumps Docker's DNAT target is opaque: it is
+    // not the verified publication DNAT, so it fails closed.
+    assert!(
+        validate_forward(
+            fixture,
+            &fixture.document(),
+            publication_allow(
+                "198.51.100.0/24",
+                18081,
+                "172.17.0.2",
+                8080,
+                Some("docker0")
+            ),
+            &manyfw_linux::IptablesNftDumps::default(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn v2_publication_allow_passes_dockers_own_nftables_rules() {
+    validate_forward(
+        &DOCKER_NFTABLES,
+        &DOCKER_NFTABLES.document(),
+        publication_allow("198.51.100.0/24", 8080, "172.17.0.2", 80, Some("docker0")),
+        &DOCKER_NFTABLES.dumps(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn v2_publication_allow_refuses_other_translations_and_real_drops() {
+    let fixture = &DOCKER_IPTABLES;
+    // The DNAT goes to another container than the planned one: it takes
+    // the allowed traffic away from the allow's path.
+    let error = validate_forward(
+        fixture,
+        &fixture.document(),
+        publication_allow(
+            "198.51.100.0/24",
+            18081,
+            "172.17.0.9",
+            8080,
+            Some("docker0"),
+        ),
+        &fixture.dumps(),
+    )
+    .unwrap_err();
+    assert!(
+        backend_message(&error).contains("conflicts with"),
+        "{error:?}"
+    );
+    // A foreign FORWARD drop of the translated traffic is a conflict.
+    let mut document = fixture.document();
+    let entries = document["nftables"].as_array_mut().unwrap();
+    entries.push(serde_json::json!({"table":{"family":"inet","name":"site","handle":900}}));
+    entries.push(chain_json("site", "forward", "forward", 0));
+    entries.push(rule_json(
+        "site",
+        "forward",
+        902,
+        serde_json::json!([ip_match("daddr", "172.17.0.2"), port_match(8080), {"drop":null}]),
+    ));
+    let error = validate_forward(
+        fixture,
+        &document,
+        publication_allow(
+            "198.51.100.0/24",
+            18081,
+            "172.17.0.2",
+            8080,
+            Some("docker0"),
+        ),
+        &fixture.dumps(),
+    )
+    .unwrap_err();
+    assert!(
+        backend_message(&error)
+            .contains("table site chain forward hook Forward priority 0 handle 902"),
+        "{error:?}"
+    );
+    // A drop of the publication before the DNAT is one too.
+    let mut document = fixture.document();
+    let entries = document["nftables"].as_array_mut().unwrap();
+    entries.push(serde_json::json!({"table":{"family":"inet","name":"site","handle":900}}));
+    entries.push(chain_json("site", "raw", "prerouting", -300));
+    entries.push(rule_json(
+        "site",
+        "raw",
+        903,
+        serde_json::json!([port_match(18081), {"drop":null}]),
+    ));
+    let error = validate_forward(
+        fixture,
+        &document,
+        publication_allow(
+            "198.51.100.0/24",
+            18081,
+            "172.17.0.2",
+            8080,
+            Some("docker0"),
+        ),
+        &fixture.dumps(),
+    )
+    .unwrap_err();
+    assert!(backend_message(&error).contains("handle 903"), "{error:?}");
+}
+
+#[test]
+fn v2_routed_allow_is_analysed_on_the_forward_path() {
+    // UFW's default routed policy drops forwarded traffic after ManyFW's
+    // accept: the allow would not take effect.
+    let error = validate_forward(
+        &UFW,
+        &UFW.document(),
+        routed_allow("198.51.100.0/24", "203.0.113.0/24", 443),
+        &UFW.dumps(),
+    )
+    .unwrap_err();
+    assert!(backend_message(&error).contains("FORWARD"), "{error:?}");
+    // Docker in iptables mode: its FORWARD policy drop refuses a routed
+    // allow it does not accept itself.
+    assert!(
+        validate_forward(
+            &DOCKER_IPTABLES,
+            &DOCKER_IPTABLES.document(),
+            routed_allow("198.51.100.0/24", "203.0.113.0/24", 443),
+            &DOCKER_IPTABLES.dumps(),
+        )
+        .is_err()
+    );
+    // A host whose forward hook only has ManyFW: admitted.
+    let empty = serde_json::json!({"nftables":[{"metainfo":{"version":"1.1.3"}}]});
+    validate_forward(
+        &FIREWALLD,
+        &empty,
+        routed_allow("198.51.100.0/24", "203.0.113.0/24", 443),
+        &manyfw_linux::IptablesNftDumps::default(),
+    )
+    .unwrap();
 }

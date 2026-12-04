@@ -456,6 +456,16 @@ fn nft_key_condition(
                 }
                 Some(vec![Condition::InputInterface { negated, names }])
             }
+            "oifname" => {
+                let names = json_strings(right)?;
+                if names
+                    .iter()
+                    .any(|name| name.is_empty() || name.contains('*') || name.starts_with('@'))
+                {
+                    return None;
+                }
+                Some(vec![Condition::OutputInterface { negated, names }])
+            }
             _ => None,
         };
     }
@@ -646,14 +656,21 @@ fn nft_verdict_map(
         let pair = element.as_array().filter(|pair| pair.len() == 2)?;
         let verdict = nft_verdict(&pair[1])?;
         if output_interface {
-            // The output interface is never modelled; the key is opaque.
-            pair[0].as_str()?;
-            entries.push(VerdictMapEntry {
-                key: Condition::Opaque {
+            // An exact name is an output-interface key (decided only on a
+            // FORWARD allow's FORWARD and POSTROUTING chains); a pattern or
+            // anything else stays opaque.
+            let name = pair[0].as_str()?;
+            let key = if name.is_empty() || name.contains('*') || name.starts_with('@') {
+                Condition::Opaque {
                     detail: "output interface".into(),
-                },
-                verdict,
-            });
+                }
+            } else {
+                Condition::OutputInterface {
+                    negated: false,
+                    names: vec![name.to_owned()],
+                }
+            };
+            entries.push(VerdictMapEntry { key, verdict });
             continue;
         }
         let conditions = nft_key_condition(key, &pair[0], false)?;
@@ -1017,7 +1034,17 @@ fn save_rule_items(
                     })
                 }
             }
-            "-o" | "--out-interface" => opaque("an output interface"),
+            "-o" | "--out-interface" => {
+                let value = single_arg(option)?;
+                if value.contains('+') || value.is_empty() {
+                    opaque("an output interface pattern")
+                } else {
+                    RuleItem::Match(Condition::OutputInterface {
+                        negated,
+                        names: vec![value.to_owned()],
+                    })
+                }
+            }
             "-f" | "--fragment" => opaque("a fragment match"),
             "-c" | "--set-counters" => continue,
             _ => unknown(format!("option {name}")),

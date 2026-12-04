@@ -547,3 +547,38 @@ sources), `crates/manyfw-cli/src/nft_apply/conflict_fixtures.rs` (the
 synthesized rulesets in `nft_apply/fixtures/conflicts/`, for shapes the
 captures lack) and `crates/manyfw-core/src/backend/paths/tests.rs`.
 
+
+## Issue #65 stage 2: schema v2 INPUT and FORWARD (pending KVM evidence)
+
+ADR-0007 requires candidate-bound KVM evidence for every stage. Stage 2
+(chain derivation, FORWARD allows and default, connection state) adds the
+scenarios below. They are registered (`issue24-acceptance.py`:
+`V2_FORWARD_RECOVERY` and the packet case `routed-destination-cidr-forward-allow`;
+the contract labels stay `issue24-linux-packets-v5`/`-v4`, and a report
+without them fails acceptance) but have **not run** yet: no candidate has
+evidence for them, and earlier passing runs no longer satisfy acceptance.
+
+| Scenario | Suite | Proves | Status |
+| --- | --- | --- | --- |
+| `routed-destination-cidr-forward-allow` | packet-verdicts (`m24target` routed namespace) | A v2 `zone:` (192.0.2.2/32) to `cidr:198.51.100.0/24` TCP 65434 FORWARD allow under the v2 deny default: the allowed flow is routed (and masqueraded by the namespace's own NAT); another source, UDP, and another port are dropped by the forward default; INPUT left open still admits; rollback restores the checkpoint and every positive control | Pending |
+| `v2_forward_default_docker_allow_{nftables,iptables}` | production-recovery | A v2 policy (deny default; management SSH from 10.0.2.2 allowed on INPUT; the published service allowed for 198.18.51.2): the planned source reaches the published port, 198.18.51.3 is dropped by the forward default, before and after confirmation over new SSH connections; container egress (container to the client namespace) and container-to-container traffic on the same network keep working; the owned forward chain has the v2 layout and names the container bridge; foreign nftables and iptables state unchanged | Pending |
+| `v2_forward_default_rollback_{nftables,iptables}` | production-recovery | An unconfirmed v1 plan replaces the confirmed v2 table (its checkpoint passes the v2 restore grammar) and rolls back at its deadline to exactly that table, which is effective again | Pending |
+| `v2_forward_default_reboot_restore_{nftables,iptables}` | production-recovery | Reboot during a pending Apply restores the v2 checkpoint exactly, forward chain included; once Docker and the containers are back the allow, the default, egress, and container-to-container traffic hold | Pending |
+
+Local coverage: planner (`crates/manyfw-core/src/backend/tests.rs`, `v2_*`
+and the goldens `v2-forward-cidr-deny-default`,
+`v2-docker-allow-deny-default`), the v2 owned-table layout
+(`crates/manyfw-cli/src/nft_apply/tests_v2.rs`), forward-path conflict
+analysis over the captured Docker, UFW, and firewalld rulesets
+(`conflict_fixtures.rs`, `v2_*`), dry-run parity
+(`crates/manyfw-cli/src/dry_run/tests.rs`), and Docker network discovery
+(`crates/manyfw-core/src/docker/tests.rs`,
+`crates/manyfw-cli/src/docker_engine/tests.rs`).
+
+Residual risks the KVM runs must address: the forward exemption assumes that
+`br_netfilter` presents bridged container traffic to the IP forward hook with
+the bridge (not the port) as `iifname`, and that a container's routed egress
+leaves through its bridge; Docker networks created after planning lose their
+egress until re-plan (fail closed, Apply refuses changed bridges); a live
+host route observation that is incomplete blocks a v2 plan (no v1
+forward-drop exception applies).

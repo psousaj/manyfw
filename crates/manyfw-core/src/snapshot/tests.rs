@@ -31,6 +31,7 @@ fn docker_result(endpoint: docker::ObservedPublishedEndpoint) -> docker::DockerD
             operation: "read".into(),
         },
         limitations: Vec::new(),
+        networks: None,
     }
 }
 

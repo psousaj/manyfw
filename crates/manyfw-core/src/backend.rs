@@ -509,7 +509,8 @@ pub enum PlanOperation {
         rule_id: String,
         source: Selector,
         source_interfaces: Vec<InterfaceSelector>,
-        source_subnets: Vec<ipnet::IpNet>,
+        /// Boxed only to keep the operation small; serialized as a list.
+        source_subnets: Box<Vec<ipnet::IpNet>>,
         destination: Selector,
         priority: u32,
         requires_dnat_original_destination: bool,
@@ -525,12 +526,49 @@ pub enum PlanOperation {
         container_targets: Box<Vec<docker::ContainerAddress>>,
         host_address: Box<Option<IpAddr>>,
         managed_resource: Option<String>,
+        /// Schema v2 `cidr:`/`zone:` destination (#65 stage 2): its networks
+        /// of this family, matched by destination address. Empty otherwise,
+        /// and then omitted from JSON so v1 operations are unchanged.
+        #[serde(default, skip_serializing_if = "boxed_vec_is_empty")]
+        destination_subnets: Box<Vec<ipnet::IpNet>>,
+        /// Schema v2 `zone:` destination on FORWARD: the zone's interfaces,
+        /// matched by output interface. Never set on INPUT.
+        #[serde(default, skip_serializing_if = "boxed_vec_is_empty")]
+        destination_interfaces: Box<Vec<InterfaceSelector>>,
+    },
+    /// Schema v2 connection state for one owned filter chain (ADR-0007 4.5),
+    /// in RouterOS order: `ct state established,related accept`, then
+    /// `ct state invalid drop`, then (INPUT) the loopback and ICMPv6
+    /// neighbour-discovery exceptions, before the rules and the default. Its
+    /// presence selects the v2 chain layout; a v1 plan never has one.
+    ConnectionState {
+        path: PacketPath,
+        family: AddressFamily,
+        managed_resource: Option<String>,
+    },
+    /// Schema v2 forward default exemption (ADR-0007 4.5): traffic arriving
+    /// from an observed container network bridge, or `lo`, is accepted after
+    /// the rules and before the forward default, so the default governs
+    /// inbound forwarded traffic only.
+    ForwardIngressExemption {
+        family: AddressFamily,
+        interfaces: Vec<String>,
+        managed_resource: Option<String>,
     },
     Diagnostic {
         code: String,
         detail: String,
     },
 }
+
+/// Serde predicate for the boxed, optional lists of an operation.
+#[allow(clippy::borrowed_box)]
+fn boxed_vec_is_empty<T>(values: &Box<Vec<T>>) -> bool {
+    values.is_empty()
+}
+
+/// A schema v2 path's destination match: networks and output interfaces.
+type DestinationMatch = (Vec<ipnet::IpNet>, Vec<InterfaceSelector>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockReason {
@@ -866,11 +904,32 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             unknowns.push(format!("{:?} hook priority is conflicting", hook));
         }
     }
+    let v2 = input.policy.version == 2;
+    // This host's local sources, by the rule Apply applies live: a v2
+    // destination network that may hold one is also planned on INPUT.
+    let planning_local_sources = paths::plan_local_sources(
+        &host_snapshot,
+        backend
+            .observation
+            .ruleset
+            .as_ref()
+            .and_then(|ruleset| ruleset.local_sources.as_ref()),
+    );
     for rule in &input.policy.rules {
         policy_priorities.insert(rule.priority);
-        if let Some((stage, detail)) = v2_only_rule_shape(rule) {
-            reasons.push(BlockReason::NotYetSupported { stage, detail });
-            continue;
+        match v2_only_rule_shape(&input.policy, rule) {
+            Some((Some(stage), detail)) => {
+                reasons.push(BlockReason::NotYetSupported { stage, detail });
+                continue;
+            }
+            Some((None, detail)) => {
+                reasons.push(BlockReason::Unknown {
+                    detail: detail.clone(),
+                });
+                unknowns.push(detail);
+                continue;
+            }
+            None => {}
         }
         if let Some(detail) = unresolved_v2_host(&input.policy, rule) {
             reasons.push(BlockReason::Unknown {
@@ -879,6 +938,9 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             unknowns.push(detail);
             continue;
         }
+        // Destination matches of each path (schema v2 `cidr:`/`zone:`
+        // destinations only); empty for every other path.
+        let mut destinations: Vec<DestinationMatch> = Vec::new();
         let paths = match &rule.destination {
             Selector::Host(selector) if selector.starts_with("local-address:") => {
                 let address = selector
@@ -933,6 +995,14 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                     }
                 }
             }
+            Selector::Docker(selector) if v2 => v2_docker_paths(
+                rule,
+                selector,
+                &docker_snapshot.containers,
+                &rule_families(&input.policy, rule),
+                &mut reasons,
+                &mut unknowns,
+            ),
             Selector::Docker(selector) => docker_rule_paths(
                 rule,
                 selector,
@@ -941,6 +1011,17 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 &mut reasons,
                 &mut unknowns,
             ),
+            Selector::Cidr(_) | Selector::Zone(_) if v2 => {
+                let (paths, matches) = v2_network_destination_paths(
+                    &input.policy,
+                    rule,
+                    &planning_local_sources,
+                    &mut reasons,
+                    &mut unknowns,
+                );
+                destinations = matches;
+                paths
+            }
             _ => {
                 let families = rule_families(&input.policy, rule);
                 if families.is_empty() {
@@ -975,17 +1056,60 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 }
             }
         };
-        for (family, path, host_port, container_port, publication, host_address, targets) in paths {
+        if destinations.is_empty() {
+            destinations = paths
+                .iter()
+                .map(|(_, path, _, _, publication, _, targets)| {
+                    // A v2 FORWARD allow to a published service also names
+                    // the container's bridge as its output interface: it
+                    // admits nothing routed elsewhere, and the conflict
+                    // analysis follows it through Docker's own FORWARD rules,
+                    // which match that interface. A drop keeps v1's
+                    // publication-only match, so a container moved to another
+                    // network cannot escape it.
+                    let interfaces = match (v2, &rule.destination, path, publication) {
+                        (
+                            true,
+                            Selector::Docker(_),
+                            PacketPath::Forward,
+                            Some(docker::PublicationMechanism::Nat),
+                        ) if rule.action == Action::Allow => {
+                            container_bridges(&docker_snapshot, targets)
+                        }
+                        _ => Vec::new(),
+                    };
+                    (Vec::new(), interfaces)
+                })
+                .collect();
+        }
+        for (
+            (family, path, host_port, container_port, publication, host_address, targets),
+            (destination_subnets, destination_interfaces),
+        ) in paths.into_iter().zip(destinations)
+        {
+            // v1 keeps refusing every FORWARD allow; schema v2 plans allows
+            // and drops there (ADR-0007 4.4), but not rejects.
             if path == PacketPath::Forward && rule.action != Action::Deny {
-                let detail = format!(
-                    "FORWARD allows are unsupported for rule {}; only published-Docker drop rules are supported",
-                    rule.id
-                );
-                reasons.push(BlockReason::Unknown {
-                    detail: detail.clone(),
-                });
-                unknowns.push(detail);
-                continue;
+                let detail = if !v2 {
+                    format!(
+                        "FORWARD allows are unsupported for rule {}; only published-Docker drop rules are supported",
+                        rule.id
+                    )
+                } else if rule.action == Action::Reject {
+                    format!(
+                        "rule {}: reject is unsupported on FORWARD; use deny",
+                        rule.id
+                    )
+                } else {
+                    String::new()
+                };
+                if !detail.is_empty() {
+                    reasons.push(BlockReason::Unknown {
+                        detail: detail.clone(),
+                    });
+                    unknowns.push(detail);
+                    continue;
+                }
             }
             let family_capability = match family {
                 AddressFamily::Ipv4 => backend.capabilities.ipv4,
@@ -1089,7 +1213,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                     backend.capabilities.conntrack,
                 );
             }
-            if rule.uses_interface_selector(&input.policy) {
+            if rule.uses_interface_selector(&input.policy) || !destination_interfaces.is_empty() {
                 require_capability(
                     &mut reasons,
                     &mut unknowns,
@@ -1101,7 +1225,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 rule_id: rule.id.clone(),
                 source: rule.source.clone(),
                 source_interfaces: rule_source_interfaces(&input.policy, &rule.source),
-                source_subnets: rule_source_subnets(&input.policy, &rule.source, family),
+                source_subnets: Box::new(rule_source_subnets(&input.policy, &rule.source, family)),
                 destination: rule.destination.clone(),
                 priority: rule.priority,
                 requires_dnat_original_destination: false,
@@ -1117,6 +1241,8 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 container_targets: Box::new(targets),
                 host_address: Box::new(host_address),
                 managed_resource: managed_resource_for_scope(&backend.observation, path, family),
+                destination_subnets: Box::new(destination_subnets),
+                destination_interfaces: Box::new(destination_interfaces),
             });
         }
     }
@@ -1160,14 +1286,13 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         });
         unknowns.push("default action scope is unknown".into());
     }
-    // A default whose meaning this build does not plan (a v2 deny, which
-    // also covers forwarded traffic, or any default under an unsupported
-    // version) has no operation: emitting v1's INPUT-only default under that
-    // label would describe less than the policy says. The plan is blocked
-    // (see `block_v2_only_policy_constructs`).
+    // A default whose meaning this build does not plan (a hand-built v2
+    // reject, or any default under an unsupported version) has no
+    // operation; the plan is blocked (see `block_v2_only_policy_constructs`).
+    // A v2 deny also gets its FORWARD default below.
     let plans_default = match input.policy.version {
         1 => true,
-        2 => input.policy.default_action == Action::Allow,
+        2 => input.policy.default_action != Action::Reject,
         _ => false,
     };
     operations.extend(managed_scopes.into_iter().filter(|_| plans_default).map(
@@ -1224,6 +1349,19 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             }
         }
     }
+    if v2 {
+        plan_v2_chain_state(
+            &input.policy,
+            &docker_snapshot,
+            &host_snapshot,
+            backend,
+            &mut operations,
+            &mut required_hooks,
+            &mut required_priorities,
+            &mut reasons,
+            &mut unknowns,
+        );
+    }
     // Policy normalization normally orders rules, but the planner is also a
     // public seam and must not make its artifact depend on declaration order.
     // The typed operation remains the source of truth; the debug strings are
@@ -1236,11 +1374,15 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 operation_scope(operation) == Some((resource.path, resource.family))
             })
             .collect::<Vec<_>>();
+        // ManyFW's FORWARD operations are written in its own forward chain
+        // (`manyfw-forward-*`), never into an observed foreign FORWARD
+        // resource: v1 only for drops, schema v2 for every one of them.
         let drop_only_forward_scope = resource.path == PacketPath::Forward
             && !matching_operations.is_empty()
-            && matching_operations
-                .iter()
-                .all(|operation| is_forward_drop_operation(operation));
+            && matching_operations.iter().all(|operation| {
+                is_forward_drop_operation(operation)
+                    || (v2 && is_owned_forward_operation(operation))
+            });
         if resource.ownership != Ownership::Manyfw
             && !matching_operations.is_empty()
             && !drop_only_forward_scope
@@ -1280,7 +1422,8 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             let new_forward_chain = path == PacketPath::Forward
                 && operations.iter().any(|operation| {
                     operation_scope(operation) == Some((path, family))
-                        && is_forward_drop_operation(operation)
+                        && (is_forward_drop_operation(operation)
+                            || (v2 && is_owned_forward_operation(operation)))
                 })
                 && backend.capabilities.ownership_boundary == CapabilityState::Supported;
             if matches == 0 && !new_forward_chain {
@@ -1307,7 +1450,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         .resources
         .iter()
         .any(|resource| resource.ownership == Ownership::Manyfw);
-    let forward_drop_creates_owned_scope = verified_forward_drop_plan
+    let forward_drop_creates_owned_scope = (verified_forward_drop_plan || v2)
         && backend.capabilities.ownership_boundary == CapabilityState::Supported
         && operations.iter().any(|operation| {
             matches!(
@@ -1325,15 +1468,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         unknowns.push("backend ownership target is not observed".into());
     }
     for operation in &operations {
-        let boundary_name = match operation {
-            PlanOperation::EnsureRule {
-                managed_resource, ..
-            } => managed_resource.clone(),
-            PlanOperation::SetManagedDefault {
-                managed_resource, ..
-            } => managed_resource.clone(),
-            PlanOperation::Diagnostic { .. } => None,
-        };
+        let boundary_name = operation_managed_resource(operation).map(str::to_owned);
         if let Some(resource) = boundary_name {
             if !ownership
                 .iter()
@@ -1917,9 +2052,12 @@ fn rule_families(policy: &NormalizedPolicy, rule: &crate::Rule) -> Vec<AddressFa
                 }
             }
         }
-        // `any` is blocked before planning (v2_only_rule_shape); it never
-        // narrows a family here.
-        Selector::Identity(_) | Selector::Docker(_) | Selector::Host(_) | Selector::Any => {}
+        // Schema v2 `any`: every IPv4 and IPv6 address.
+        Selector::Any => {
+            families.insert(AddressFamily::Ipv4);
+            families.insert(AddressFamily::Ipv6);
+        }
+        Selector::Identity(_) | Selector::Docker(_) | Selector::Host(_) => {}
     }
     families.into_iter().collect()
 }
@@ -1967,6 +2105,332 @@ type RulePath = (
     Option<IpAddr>,
     Vec<docker::ContainerAddress>,
 );
+
+/// Schema v2 `docker:` destinations (ADR-0007 4.4): FORWARD on each DNAT'd
+/// publication, as in v1, and INPUT for the identity's host-network
+/// containers, whose services listen on this host's own addresses.
+fn v2_docker_paths(
+    rule: &crate::Rule,
+    selector: &str,
+    containers: &[docker::ContainerObservation],
+    source_families: &[AddressFamily],
+    reasons: &mut Vec<BlockReason>,
+    unknowns: &mut Vec<String>,
+) -> Vec<RulePath> {
+    let identity = |container: &&docker::ContainerObservation| {
+        container.operational_status == docker::OperationalStatus::Running
+            && container.lifecycle == docker::LifecycleState::Running
+            && container.logical_identity.as_ref().is_some_and(|identity| {
+                identity.value == selector || identity.value == format!("docker:{selector}")
+            })
+    };
+    let host_network = containers
+        .iter()
+        .filter(identity)
+        .any(|container| container.network_mode == docker::NetworkMode::Host);
+    let published = containers
+        .iter()
+        .filter(identity)
+        .any(|container| container.network_mode != docker::NetworkMode::Host);
+    let mut paths = if published || !host_network {
+        docker_rule_paths(
+            rule,
+            selector,
+            containers,
+            source_families,
+            reasons,
+            unknowns,
+        )
+    } else {
+        Vec::new()
+    };
+    if host_network {
+        if source_families.is_empty() {
+            let detail = format!("address family for rule {} is unknown", rule.id);
+            reasons.push(BlockReason::Unknown {
+                detail: detail.clone(),
+            });
+            unknowns.push(detail);
+        }
+        for family in source_families {
+            paths.push((
+                *family,
+                PacketPath::Input,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+            ));
+        }
+    }
+    paths
+}
+
+/// Schema v2 `cidr:`/`zone:` destinations (ADR-0007 4.3, 4.4): FORWARD for
+/// each family the source and destination share, matched by the
+/// destination's networks of that family and (FORWARD only) the zone's
+/// interfaces; plus INPUT, matched by the destination networks, when they
+/// may hold one of this host's local sources (or those are unknown). A zone
+/// that lists only interfaces names every address, this host's own among
+/// them, and INPUT cannot match an output interface: it is refused.
+fn v2_network_destination_paths(
+    policy: &NormalizedPolicy,
+    rule: &crate::Rule,
+    local_sources: &LocalSources,
+    reasons: &mut Vec<BlockReason>,
+    unknowns: &mut Vec<String>,
+) -> (Vec<RulePath>, Vec<DestinationMatch>) {
+    let mut refuse = |detail: String| {
+        reasons.push(BlockReason::Unknown {
+            detail: detail.clone(),
+        });
+        unknowns.push(detail);
+    };
+    let (subnets, interfaces) = match &rule.destination {
+        Selector::Cidr(network) => (vec![*network], Vec::new()),
+        Selector::Zone(name) => match policy.zones.get(name) {
+            Some(zone) if zone.subnets.is_empty() => {
+                refuse(format!(
+                    "rule {}: destination zone {name} lists only interfaces; it names every address, this host's own among them, and on INPUT an output interface cannot be matched (ADR-0007 4.3): add the zone's subnets, or name host:self for this host's services",
+                    rule.id
+                ));
+                return (Vec::new(), Vec::new());
+            }
+            Some(zone) => (zone.subnets.clone(), zone.interfaces.clone()),
+            None => {
+                refuse(format!(
+                    "rule {}: destination zone {name} is unknown",
+                    rule.id
+                ));
+                return (Vec::new(), Vec::new());
+            }
+        },
+        _ => return (Vec::new(), Vec::new()),
+    };
+    let mut paths = Vec::new();
+    let mut matches = Vec::new();
+    for family in rule_families(policy, rule) {
+        let family_subnets = subnets
+            .iter()
+            .filter(|network| network.addr().is_ipv4() == (family == AddressFamily::Ipv4))
+            .copied()
+            .collect::<Vec<_>>();
+        if family_subnets.is_empty() {
+            continue;
+        }
+        paths.push((
+            family,
+            PacketPath::Forward,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+        ));
+        matches.push((family_subnets.clone(), interfaces.clone()));
+        let may_hold_local_source = match local_sources.of(family) {
+            Ok(local) => local.iter().any(|source| {
+                family_subnets.iter().any(|destination| {
+                    destination.contains(&source.network())
+                        || source.contains(&destination.network())
+                })
+            }),
+            Err(_) => true,
+        };
+        if may_hold_local_source {
+            paths.push((
+                family,
+                PacketPath::Input,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+            ));
+            matches.push((family_subnets, Vec::new()));
+        }
+    }
+    if paths.is_empty() {
+        refuse(format!(
+            "rule {}: its source and destination share no address family",
+            rule.id
+        ));
+    }
+    (paths, matches)
+}
+
+/// Schema v2 chain state (ADR-0007 4.5): with a deny default, a FORWARD
+/// default per family preceded by the container-bridge/`lo` exemption, so
+/// the default governs inbound forwarded traffic only; then the connection
+/// state of every owned chain scope the plan uses.
+#[allow(clippy::too_many_arguments)]
+fn plan_v2_chain_state(
+    policy: &NormalizedPolicy,
+    docker: &docker::DockerDiscoveryResult,
+    host: &crate::host::HostNetworkObservation,
+    backend: &BackendCapabilityObservation,
+    operations: &mut Vec<PlanOperation>,
+    required_hooks: &mut BTreeSet<Hook>,
+    required_priorities: &mut BTreeSet<i32>,
+    reasons: &mut Vec<BlockReason>,
+    unknowns: &mut Vec<String>,
+) {
+    if policy.default_action == Action::Deny {
+        match forward_exemption_interfaces(docker, host) {
+            Ok(bridges) => {
+                required_hooks.insert(Hook::Forward);
+                require_capability(
+                    reasons,
+                    unknowns,
+                    "forward_hook",
+                    backend.capabilities.forward_hook,
+                );
+                match backend
+                    .observation
+                    .hooks
+                    .iter()
+                    .find(|hook| hook.hook == Hook::Forward)
+                {
+                    Some(hook) if hook.present == CapabilityState::Supported => match hook.priority
+                    {
+                        Some(priority) => {
+                            required_priorities.insert(priority);
+                        }
+                        None => reasons.push(BlockReason::MissingPriority {
+                            hook: Hook::Forward,
+                        }),
+                    },
+                    _ => reasons.push(BlockReason::MissingHook {
+                        hook: Hook::Forward,
+                    }),
+                }
+                let mut interfaces = bridges;
+                interfaces.push("lo".into());
+                interfaces.sort();
+                interfaces.dedup();
+                for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+                    require_capability(
+                        reasons,
+                        unknowns,
+                        if family == AddressFamily::Ipv4 {
+                            "ipv4"
+                        } else {
+                            "ipv6"
+                        },
+                        match family {
+                            AddressFamily::Ipv4 => backend.capabilities.ipv4,
+                            AddressFamily::Ipv6 => backend.capabilities.ipv6,
+                        },
+                    );
+                    let managed_resource = managed_resource_for_scope(
+                        &backend.observation,
+                        PacketPath::Forward,
+                        family,
+                    );
+                    operations.push(PlanOperation::ForwardIngressExemption {
+                        family,
+                        interfaces: interfaces.clone(),
+                        managed_resource: managed_resource.clone(),
+                    });
+                    operations.push(PlanOperation::SetManagedDefault {
+                        action: Action::Deny,
+                        path: PacketPath::Forward,
+                        family,
+                        managed_resource,
+                    });
+                }
+            }
+            Err(reason) => {
+                let detail = format!(
+                    "a schema v2 deny default also closes inbound forwarded traffic, but its exemption for container traffic cannot be planned: {reason}"
+                );
+                reasons.push(BlockReason::Unknown {
+                    detail: detail.clone(),
+                });
+                unknowns.push(detail);
+            }
+        }
+    }
+    let scopes = operations
+        .iter()
+        .filter_map(operation_scope)
+        .collect::<BTreeSet<_>>();
+    for (path, family) in scopes {
+        operations.push(PlanOperation::ConnectionState {
+            path,
+            family,
+            managed_resource: managed_resource_for_scope(&backend.observation, path, family),
+        });
+    }
+}
+
+/// The bridges of the networks `targets` are on, when every one resolves;
+/// empty otherwise (the allow then names no output interface).
+fn container_bridges(
+    docker: &docker::DockerDiscoveryResult,
+    targets: &[docker::ContainerAddress],
+) -> Vec<InterfaceSelector> {
+    let Some(networks) = docker.networks.as_ref() else {
+        return Vec::new();
+    };
+    let bridges = targets
+        .iter()
+        .map(|target| networks.bridge_of(&target.network))
+        .collect::<Option<BTreeSet<_>>>();
+    bridges
+        .map(|bridges| bridges.into_iter().map(InterfaceSelector::Exact).collect())
+        .unwrap_or_default()
+}
+
+/// The ingress interfaces a v2 forward default exempts besides `lo`: every
+/// observed Docker container bridge. Docker's networks must be observed
+/// completely, each bridge resolved; only a host where Docker is unavailable
+/// and no interface looks like a Docker bridge (`docker0`, `br-` and twelve
+/// hex digits) counts as a host without Docker.
+fn forward_exemption_interfaces(
+    docker: &docker::DockerDiscoveryResult,
+    host: &crate::host::HostNetworkObservation,
+) -> Result<Vec<String>, String> {
+    if let Some(networks) = docker
+        .networks
+        .as_ref()
+        .filter(|networks| networks.outcome == docker::CollectionOutcome::Complete)
+    {
+        return networks.bridges();
+    }
+    let docker_unavailable = docker.outcome == docker::CollectionOutcome::Unavailable
+        && docker
+            .networks
+            .as_ref()
+            .is_none_or(|networks| networks.outcome == docker::CollectionOutcome::Unavailable);
+    let interfaces_complete = host.interfaces.completeness == crate::host::Completeness::Complete
+        && host.interfaces.outcome == crate::host::CollectionOutcome::Complete;
+    let looks_like_docker_bridge = |name: &str| {
+        name == "docker0"
+            || name
+                .strip_prefix("br-")
+                .is_some_and(|id| id.len() == 12 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    };
+    if docker_unavailable
+        && interfaces_complete
+        && !host
+            .interfaces
+            .records
+            .iter()
+            .any(|interface| looks_like_docker_bridge(&interface.name))
+    {
+        return Ok(Vec::new());
+    }
+    Err(match &docker.networks {
+        Some(networks) => format!(
+            "the Docker network observation is {:?}, so the container bridges cannot be resolved",
+            networks.outcome
+        ),
+        None => "Docker's networks were not observed, so the container bridges cannot be resolved"
+            .into(),
+    })
+}
 
 fn docker_rule_paths(
     rule: &crate::Rule,
@@ -2164,7 +2628,11 @@ fn docker_user_path_status(backend: &BackendCapabilityObservation) -> &'static s
 fn operation_scope(operation: &PlanOperation) -> Option<(PacketPath, AddressFamily)> {
     match operation {
         PlanOperation::SetManagedDefault { path, family, .. }
-        | PlanOperation::EnsureRule { path, family, .. } => Some((*path, *family)),
+        | PlanOperation::EnsureRule { path, family, .. }
+        | PlanOperation::ConnectionState { path, family, .. } => Some((*path, *family)),
+        PlanOperation::ForwardIngressExemption { family, .. } => {
+            Some((PacketPath::Forward, *family))
+        }
         PlanOperation::Diagnostic { .. } => None,
     }
 }
@@ -2175,6 +2643,12 @@ fn operation_managed_resource(operation: &PlanOperation) -> Option<&str> {
             managed_resource, ..
         }
         | PlanOperation::EnsureRule {
+            managed_resource, ..
+        }
+        | PlanOperation::ConnectionState {
+            managed_resource, ..
+        }
+        | PlanOperation::ForwardIngressExemption {
             managed_resource, ..
         } => managed_resource.as_deref(),
         PlanOperation::Diagnostic { .. } => None,
@@ -2191,6 +2665,13 @@ fn is_forward_drop_operation(operation: &PlanOperation) -> bool {
         }
     ) && operation_managed_resource(operation)
         .is_some_and(|managed| managed.starts_with("manyfw-forward-"))
+}
+
+/// An operation of ManyFW's own forward chain (any kind, schema v2).
+fn is_owned_forward_operation(operation: &PlanOperation) -> bool {
+    operation_scope(operation).is_some_and(|(path, _)| path == PacketPath::Forward)
+        && operation_managed_resource(operation)
+            .is_some_and(|managed| managed.starts_with("manyfw-forward-"))
 }
 
 fn managed_resource_for_scope(
@@ -2243,6 +2724,16 @@ fn operation_sort_key(operation: &PlanOperation) -> String {
         } => format!(
             "1:{priority:010}:{rule_id}:{path:?}:{family:?}:{host_address:?}:{host_port:?}:{container_port:?}:{publication:?}:{managed_resource:?}"
         ),
+        PlanOperation::ConnectionState {
+            path,
+            family,
+            managed_resource,
+        } => format!("0:{path:?}:{family:?}:{managed_resource:?}"),
+        PlanOperation::ForwardIngressExemption {
+            family,
+            interfaces,
+            managed_resource,
+        } => format!("2:Forward:{family:?}:exemption:{interfaces:?}:{managed_resource:?}"),
         PlanOperation::Diagnostic { code, detail } => format!("3:{code}:{detail}"),
     }
 }
@@ -2313,11 +2804,9 @@ fn block_v2_only_policy_constructs(
             // (ADR-0007 4.1, 4.5). Planning it with v1's INPUT-only scope
             // would silently enforce less than the policy says.
             match policy.default_action {
-                Action::Allow => {}
-                Action::Deny => reasons.push(BlockReason::NotYetSupported {
-                    stage: 2,
-                    detail: "schema v2 default_action = \"deny\" also closes inbound forwarded traffic, which is not yet supported (#65 stage 2)".into(),
-                }),
+                // A v2 deny also closes inbound forwarded traffic: its FORWARD
+                // default is planned by `plan_v2_chain_state`.
+                Action::Allow | Action::Deny => {}
                 // Schema v2 validation never produces it: only a hand-built
                 // planner input can carry it.
                 Action::Reject => {
@@ -2345,10 +2834,88 @@ fn block_v2_only_policy_constructs(
     }
 }
 
-/// The #65 stage implementing a rule shape v1 could not express, with the
-/// refusal; `None` for a shape the v1 planner already handles.
-fn v2_only_rule_shape(rule: &crate::Rule) -> Option<(u32, String)> {
-    v2_only_selector_shape(&rule.id, &rule.source, &rule.destination)
+/// The refusal of a rule shape this planner does not plan under the
+/// policy's version: a shape a later #65 stage implements (`Some(stage)`),
+/// or a schema v2 shape under a v1 label (`None`): v1 has no chain layout
+/// for it, and planning it there would drop its destination match.
+fn v2_only_rule_shape(
+    policy: &NormalizedPolicy,
+    rule: &crate::Rule,
+) -> Option<(Option<u32>, String)> {
+    if let Some((stage, detail)) = v2_only_selector_shape(&rule.id, &rule.source, &rule.destination)
+    {
+        return Some((Some(stage), detail));
+    }
+    if policy.version != 2 {
+        if let Some(shape) = v2_schema_shape(&rule.source, &rule.destination) {
+            return Some((
+                None,
+                format!("rule {}: {shape} requires policy schema version 2", rule.id),
+            ));
+        }
+    }
+    None
+}
+
+/// A selector shape only schema v2 plans (ADR-0007 4.4, #65 stage 2).
+fn v2_schema_shape(source: &Selector, destination: &Selector) -> Option<&'static str> {
+    match (source, destination) {
+        (Selector::Any, _) => Some("an any source"),
+        (_, Selector::Zone(_)) => Some("a zone: destination"),
+        (_, Selector::Cidr(_)) => Some("a cidr: destination"),
+        _ => None,
+    }
+}
+
+/// Why `operation` needs the schema v2 chain layout (connection state, the
+/// RouterOS order), when it does: a v1-layout plan (no `ConnectionState`
+/// operation) must not carry it. A `cidr:`/`zone:` destination must also
+/// carry its destination networks, or it would match every destination.
+pub(crate) fn v2_layout_operation(operation: &PlanOperation) -> Option<String> {
+    match operation {
+        PlanOperation::EnsureRule {
+            rule_id,
+            source,
+            destination,
+            path,
+            action,
+            destination_subnets,
+            destination_interfaces,
+            ..
+        } => {
+            if let Some(shape) = v2_schema_shape(source, destination) {
+                return Some(format!("rule {rule_id}: {shape}"));
+            }
+            if !destination_subnets.is_empty() || !destination_interfaces.is_empty() {
+                return Some(format!("rule {rule_id}: a destination network match"));
+            }
+            (*path == PacketPath::Forward && *action != Action::Deny)
+                .then(|| format!("rule {rule_id}: a FORWARD {action:?}"))
+        }
+        PlanOperation::SetManagedDefault {
+            path: PacketPath::Forward,
+            ..
+        } => Some("a FORWARD default".into()),
+        PlanOperation::ForwardIngressExemption { .. } => Some("a FORWARD ingress exemption".into()),
+        PlanOperation::ConnectionState { .. } => Some("connection state".into()),
+        PlanOperation::SetManagedDefault { .. } | PlanOperation::Diagnostic { .. } => None,
+    }
+}
+
+/// A `cidr:`/`zone:` destination operation without its destination networks
+/// would match every destination: never valid, whatever the layout.
+pub(crate) fn missing_destination_match(operation: &PlanOperation) -> Option<String> {
+    match operation {
+        PlanOperation::EnsureRule {
+            rule_id,
+            destination: Selector::Cidr(_) | Selector::Zone(_),
+            destination_subnets,
+            ..
+        } if destination_subnets.is_empty() => Some(format!(
+            "rule {rule_id}: its cidr:/zone: destination carries no destination networks"
+        )),
+        _ => None,
+    }
 }
 
 /// The same guard for a planned operation, whatever produced it: transaction
@@ -2363,7 +2930,10 @@ pub(crate) fn unsupported_operation_shape(operation: &PlanOperation) -> Option<(
             destination,
             ..
         } => v2_only_selector_shape(rule_id, source, destination),
-        PlanOperation::SetManagedDefault { .. } | PlanOperation::Diagnostic { .. } => None,
+        PlanOperation::SetManagedDefault { .. }
+        | PlanOperation::ConnectionState { .. }
+        | PlanOperation::ForwardIngressExemption { .. }
+        | PlanOperation::Diagnostic { .. } => None,
     }
 }
 
@@ -2376,9 +2946,8 @@ fn v2_only_selector_shape(
         (Selector::Host(_), _) => (3, "a host: source (locally generated traffic, OUTPUT)"),
         (_, Selector::Any) => (3, "an any destination (OUTPUT)"),
         (Selector::Docker(_), _) => (5, "a docker: source"),
-        (Selector::Any, _) => (2, "an any source"),
-        (_, Selector::Zone(_)) => (2, "a zone: destination"),
-        (_, Selector::Cidr(_)) => (2, "a cidr: destination"),
+        // Stage 2 (an `any` source, a `zone:`/`cidr:` destination) is
+        // planned for schema v2 policies.
         _ => return None,
     };
     Some((

@@ -1,0 +1,261 @@
+# shellcheck shell=bash
+# Schema v2 FORWARD scenarios (#65 stage 2) for production-recovery.sh.
+# Sourced after lib/docker-forward.sh and lib/docker-forward-recovery.sh;
+# relies on the suite's globals and helpers (evidence, vm_ssh, mark, die,
+# apply_plan, confirm_apply, wait_state, reboot_guest, save_apply, ...) and on
+# the seam3_* helpers, resolved when these functions run. Every mutation
+# happens in the disposable guest; container addresses use the test-only
+# subnet 172.31.66.0/24.
+#
+# A v2 policy with a deny default: the published service is allowed for the
+# planned source only (a FORWARD allow under the v2 forward default), the
+# harness's own SSH is allowed on INPUT, and every other inbound forwarded
+# connection is dropped by the forward default. Container egress and
+# container-to-container traffic arrive from the container bridge, which the
+# forward default exempts, so they keep working.
+
+v2_egress_port=18090
+v2_listener_program='import socket
+s=socket.socket()
+s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(("198.18.51.2",18090))
+s.listen()
+while True:
+ c,_=s.accept()
+ c.sendall(b"egress\n")
+ c.close()'
+
+# The management peer and guest address SSH uses (QEMU user networking).
+v2_management_address() {
+    vm_ssh ip -j -4 route get 10.0.2.2 \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["prefsrc"])'
+}
+v2_plan_from_live_docker() {
+    local mode=$1 evidence_name=$2 management
+    management=$(v2_management_address)
+    [[ -n "$management" ]] || die "cannot resolve the guest's management address: $evidence_name"
+    vm_ssh sudo manyfw discover --output /tmp/issue65-observation.json
+    vm_ssh sudo /usr/local/bin/docker-forward-bundle \
+        /tmp/issue65-observation.json issue51-web "$seam3_planned_source/32" "$mode" \
+        "/tmp/$evidence_name-verified-dnat-rule.json" v2-allow 10.0.2.2/32 "$management" \
+        >"$evidence/$evidence_name-input.json"
+    vm_ssh sudo cat "/tmp/$evidence_name-verified-dnat-rule.json" \
+        >"$evidence/$evidence_name-verified-dnat-rule.json"
+    vm_scp_to "$evidence/$evidence_name-input.json" /tmp/issue65-planner-input.json
+    vm_ssh sudo manyfw plan --input /tmp/issue65-planner-input.json \
+        >"$evidence/$evidence_name-plan.json"
+    python3 - "$evidence/$evidence_name-plan.json" <<'PY'
+import json, sys
+bundle = json.load(open(sys.argv[1], encoding="utf-8"))
+plan = bundle["plan"]
+if plan["applicability"] != "Applicable":
+    raise SystemExit(f"v2 planner input was not applicable: {plan['applicability']}")
+operations = plan["operations"]
+kinds = lambda name: [op[name] for op in operations if name in op]
+forward = [rule for rule in kinds("EnsureRule") if rule["path"] == "forward"]
+if len(forward) != 1:
+    raise SystemExit(f"expected one FORWARD allow, got {forward!r}")
+allow, = forward
+expected = {"action": "Allow", "publication": "Nat", "host_port": 18080,
+            "container_port": 8080, "requires_conntrack": True}
+for key, value in expected.items():
+    if allow.get(key) != value:
+        raise SystemExit(f"unexpected FORWARD allow {key}: {allow.get(key)!r}")
+bridges = [interface["Exact"] for interface in allow.get("destination_interfaces", [])]
+if len(bridges) != 1 or not bridges[0].startswith("br-"):
+    raise SystemExit(f"FORWARD allow does not name the container's bridge: {bridges!r}")
+exemptions = kinds("ForwardIngressExemption")
+if len(exemptions) != 2 or any(not {"lo", bridges[0]} <= set(e["interfaces"]) for e in exemptions):
+    raise SystemExit(f"forward default exemption lacks lo or the container bridge: {exemptions!r}")
+defaults = [d for d in kinds("SetManagedDefault") if d["path"] == "forward"]
+if sorted(d["family"] for d in defaults) != ["ipv4", "ipv6"] or any(d["action"] != "Deny" for d in defaults):
+    raise SystemExit(f"expected a FORWARD deny default per family: {defaults!r}")
+states = sorted((s["path"], s["family"]) for s in kinds("ConnectionState"))
+if ("forward", "ipv4") not in states or ("input", "ipv4") not in states:
+    raise SystemExit(f"connection state missing: {states!r}")
+PY
+    vm_scp_to "$evidence/$evidence_name-plan.json" "/tmp/issue65-plan-$evidence_name.json"
+}
+v2_start_peer() {
+    local network=$1 address=$2 name=$3
+    vm_ssh sudo docker run --detach --restart=no --name issue65-peer \
+        --network "$network" --ip "$address" python:3.12-alpine sleep infinity \
+        >"$evidence/$name-peer-id.txt"
+}
+v2_start_egress_listener() {
+    vm_ssh sudo bash -c 'pkill -f "issue65-egress-listener" 2>/dev/null || true; nohup ip netns exec issue51-client python3 -c "$1" issue65-egress-listener >/run/manyfw-issue24/issue65-egress.log 2>&1 </dev/null &' \
+        _ "$v2_listener_program"
+    sleep 1
+}
+# Container egress: the container opens a connection to the client namespace
+# (through its bridge, FORWARD, and Docker's masquerade).
+v2_assert_egress() {
+    local name=$1
+    vm_ssh sudo docker exec issue51-forward python3 -c \
+        "import socket; c=socket.create_connection(('$seam3_planned_source',$v2_egress_port),5); assert c.recv(16)==b'egress\\n'" \
+        >"$evidence/$name.txt" 2>&1 \
+        || die "container egress did not work: $name"
+}
+# Container to container on the same network (bridged, FORWARD with
+# br_netfilter): the peer reaches the service container directly.
+v2_assert_container_to_container() {
+    local name=$1 address=$2
+    vm_ssh sudo docker exec issue65-peer python3 -c \
+        "import socket; c=socket.create_connection(('$address',8080),5); c.sendall(b'x\\n'); assert c.recv(16)==b'reply\\n'" \
+        >"$evidence/$name.txt" 2>&1 \
+        || die "container-to-container traffic did not work: $name"
+}
+v2_assert_owned_layout() {
+    local snapshot=$1 bridge=$2 name=$3
+    python3 - "$snapshot" "$bridge" <<'PY' || die "owned table lacks the schema v2 forward layout: $name"
+import json, sys
+entries = json.load(open(sys.argv[1], encoding="utf-8")).get("nftables", [])
+rules = [e["rule"] for e in entries if isinstance(e, dict) and "rule" in e]
+forward = [r["comment"] for r in rules if r.get("chain") == "forward"]
+if forward[:2] != ["manyfw-forward-exception-v1-established-related",
+                   "manyfw-forward-exception-v2-invalid"]:
+    raise SystemExit(f"forward chain does not start with its connection state: {forward!r}")
+if not any(c.startswith("manyfw-exemption-v2-") for c in forward):
+    raise SystemExit("forward chain has no ingress exemption")
+if not any(c.startswith("manyfw-default-v1-") for c in forward):
+    raise SystemExit("forward chain has no default")
+if sys.argv[2] not in json.dumps(rules):
+    raise SystemExit("owned rules do not name the container bridge")
+PY
+}
+v2_container_bridge() {
+    python3 - "$1" <<'PY'
+import json, sys
+plan = json.load(open(sys.argv[1], encoding="utf-8"))["plan"]
+for operation in plan["operations"]:
+    rule = operation.get("EnsureRule")
+    if rule and rule["path"] == "forward":
+        print(rule["destination_interfaces"][0]["Exact"])
+        break
+PY
+}
+v2_probe_policy() {
+    local name=$1
+    seam3_probe "$name-planned-reachable" reachable "$seam3_planned_source" \
+        || die "the v2 FORWARD allow did not admit the planned source: $name"
+    seam3_probe "$name-outside-dropped" dropped "$seam3_outside_source" \
+        || die "the v2 forward default did not close the published port for another source: $name"
+}
+
+v2_forward_default_scenario() {
+    local mode=$1 name="v2-forward-default-$1" network="v2-fd-$1"
+    local address=172.31.66.10 peer=172.31.66.11 output transaction_id token bridge
+    local pending_id old_boot new_boot
+    seam3_begin "v2_forward_default_docker_allow_$mode" "$name"
+    issue51_setup_client_namespace
+    seam3_start_container "$network" 172.31.66.0/24 "$address" "$name"
+    v2_start_peer "$network" "$peer" "$name"
+    v2_start_egress_listener
+    # Positive controls before Apply.
+    seam3_probe "$name-before-planned-reachable" reachable "$seam3_planned_source" \
+        || die "published port unreachable before Apply: $name"
+    seam3_probe "$name-before-outside-reachable" reachable "$seam3_outside_source" \
+        || die "published port unreachable for the outside source before Apply: $name"
+    v2_assert_egress "$name-before-egress"
+    v2_assert_container_to_container "$name-before-c2c" "$address"
+
+    v2_plan_from_live_docker "$mode" "$name"
+    bridge=$(v2_container_bridge "$evidence/$name-plan.json")
+    seam3_owned_table_snapshot "$evidence/$name-checkpoint-before.json"
+    vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-before.json"
+    issue51_snapshot_iptables "$name" before
+    output=$(apply_plan "/tmp/issue65-plan-$name.json" 60)
+    save_apply "$name-apply" "$output"
+    transaction_id=$(seam3_json_field "$output" transaction_id)
+    token=$(seam3_json_field "$output" confirmation_token)
+    # Effective before confirmation, reached over a new SSH connection.
+    v2_probe_policy "$name-pending"
+    confirm_apply "$transaction_id" "$token" >"$evidence/$name-confirm.json"
+    wait_state confirmed 10 "$transaction_id" >/dev/null
+    v2_probe_policy "$name-confirmed"
+    v2_assert_egress "$name-confirmed-egress"
+    v2_assert_container_to_container "$name-confirmed-c2c" "$address"
+    seam3_owned_table_snapshot "$evidence/$name-confirmed.json"
+    v2_assert_owned_layout "$evidence/$name-confirmed.json" "$bridge" "$name"
+    vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-after.json"
+    assert_foreign_rules_preserved "$evidence/$name-ruleset-before.json" \
+        "$evidence/$name-ruleset-after.json" \
+        || die "the v2 Apply changed foreign nftables state: $name"
+    issue51_snapshot_iptables "$name" after
+    issue51_assert_iptables_unchanged "$name"
+    mark "v2_forward_default_docker_allow_$mode" Passed
+
+    # Forward-chain rollback: an unconfirmed v1 plan replaces the confirmed v2
+    # table and rolls back at its deadline to exactly that v2 table, which is
+    # effective again.
+    current_stage="v2_forward_default_rollback_$mode"
+    output=$(apply_plan /tmp/issue24-plan-v4.json 30)
+    save_apply "$name-replacement-apply" "$output"
+    pending_id=$(seam3_json_field "$output" transaction_id)
+    wait_state confirmation 10 "$pending_id" >/dev/null
+    seam3_owned_table_snapshot "$evidence/$name-replaced.json"
+    seam3_assert_owned_tables_differ "$evidence/$name-confirmed.json" \
+        "$evidence/$name-replaced.json" \
+        "the replacement Apply did not change the owned table; the rollback would be vacuous: $name"
+    wait_state rolled_back 60 "$pending_id" >/dev/null
+    seam3_owned_table_snapshot "$evidence/$name-rolled-back.json"
+    assert_same_json_ignoring_counters "$evidence/$name-confirmed.json" \
+        "$evidence/$name-rolled-back.json" \
+        || die "the rollback did not restore the v2 forward chain exactly: $name"
+    v2_probe_policy "$name-after-rollback"
+    v2_assert_egress "$name-after-rollback-egress"
+    mark "v2_forward_default_rollback_$mode" Passed
+
+    # Reboot during a pending Apply: recovery restores the v2 checkpoint,
+    # forward chain included, and it is effective once Docker is back.
+    current_stage="v2_forward_default_reboot_restore_$mode"
+    output=$(apply_plan /tmp/issue24-plan-v4.json 300)
+    save_apply "$name-pending-apply" "$output"
+    pending_id=$(seam3_json_field "$output" transaction_id)
+    wait_state confirmation 10 "$pending_id" >/dev/null
+    old_boot=$(vm_ssh sudo cat /proc/sys/kernel/random/boot_id)
+    reboot_guest
+    new_boot=$(vm_ssh sudo cat /proc/sys/kernel/random/boot_id)
+    [[ "$old_boot" != "$new_boot" ]] || die "v2 reboot restore did not change boot ID: $name"
+    printf '%s\n%s\n' "$old_boot" "$new_boot" >"$evidence/$name-boot-ids.txt"
+    wait_state rolled_back 60 "$pending_id" >/dev/null
+    seam3_capture_record "$pending_id" "$evidence/$name-record.json"
+    seam3_owned_table_snapshot "$evidence/$name-after-reboot.json"
+    assert_same_json_ignoring_counters "$evidence/$name-confirmed.json" \
+        "$evidence/$name-after-reboot.json" \
+        || die "reboot recovery did not exactly restore the v2 checkpoint: $name"
+    issue51_setup_client_namespace
+    seam3_reapply_native_forward_baseline
+    local docker_ready=no
+    for _ in $(seq 1 "$(scaled 60)"); do
+        if vm_ssh sudo docker info >/dev/null 2>&1; then docker_ready=yes; break; fi
+        sleep 1
+    done
+    if [[ "$docker_ready" != yes ]]; then
+        seam3_capture_docker_diagnostics "$name"
+        die "Docker daemon did not become ready after reboot: $name"
+    fi
+    vm_ssh sudo docker start issue51-forward issue65-peer \
+        >"$evidence/$name-docker-start-after-reboot.txt" 2>&1 \
+        || { seam3_capture_docker_diagnostics "$name"; die "Docker could not restart the containers after reboot: $name"; }
+    seam3_wait_container_address "$network" "$address" "$name-after-reboot"
+    v2_start_egress_listener
+    v2_probe_policy "$name-after-reboot"
+    v2_assert_egress "$name-after-reboot-egress"
+    v2_assert_container_to_container "$name-after-reboot-c2c" "$address"
+    mark "v2_forward_default_reboot_restore_$mode" Passed
+
+    vm_ssh sudo pkill -f issue65-egress-listener >/dev/null 2>&1 || true
+    vm_ssh sudo docker rm --force issue65-peer >/dev/null
+    seam3_remove_container "$network"
+    # Later scenarios must not start under this v2 table (its INPUT and
+    # FORWARD defaults): return to the suite's confirmed v1 baseline plan.
+    output=$(apply_plan /tmp/issue24-plan-v4.json 60)
+    save_apply "$name-baseline-apply" "$output"
+    transaction_id=$(seam3_json_field "$output" transaction_id)
+    token=$(seam3_json_field "$output" confirmation_token)
+    confirm_apply "$transaction_id" "$token" >"$evidence/$name-baseline-confirm.json"
+    wait_state confirmed 10 "$transaction_id" >/dev/null
+    issue51_clear_owned_forward_drops
+    seam3_end
+}

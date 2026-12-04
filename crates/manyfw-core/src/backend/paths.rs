@@ -24,6 +24,9 @@ use std::net::IpAddr;
 pub const MANAGED_INPUT_CHAIN_PRIORITY: i32 = -300;
 /// Netfilter's source NAT priority (NF_IP_PRI_NAT_SRC).
 const SRCNAT_PRIORITY: i32 = 100;
+/// Netfilter's destination NAT priority (NF_IP_PRI_NAT_DST), where Docker
+/// translates a publication.
+const DSTNAT_PRIORITY: i32 = -100;
 /// Netfilter's conntrack priority (NF_IP_PRI_CONNTRACK).
 const CONNTRACK_PRIORITY: i32 = -200;
 /// Bound on nested `jump`/`goto` (the kernel's own stack holds 16 levels).
@@ -85,7 +88,7 @@ impl FromIterator<ipnet::IpNet> for LocalSources {
 
 impl LocalSources {
     /// One family's local sources, or why they are unknown.
-    fn of(&self, family: AddressFamily) -> Result<Vec<ipnet::IpNet>, String> {
+    pub(crate) fn of(&self, family: AddressFamily) -> Result<Vec<ipnet::IpNet>, String> {
         let reasons = self
             .unknown
             .iter()
@@ -278,6 +281,13 @@ pub enum Condition {
     },
     /// Exact input interface names.
     InputInterface {
+        negated: bool,
+        names: Vec<String>,
+    },
+    /// Exact output interface names. Decided only where a FORWARD allow's
+    /// output interface is known (its FORWARD and POSTROUTING chains); it is
+    /// opaque everywhere else, as before it was modelled.
+    OutputInterface {
         negated: bool,
         names: Vec<String>,
     },
@@ -658,6 +668,8 @@ struct Class {
     daddr: Vec<ipnet::IpNet>,
     ports: Vec<(u16, u16)>,
     iif: NameSet,
+    /// Output interfaces; every interface unless a FORWARD allow names them.
+    oif: NameSet,
     ct: u8,
     dtype: u8,
     /// Set once an unknown predicate or a widening narrowed this class: a
@@ -679,6 +691,7 @@ impl Class {
         let daddr = intersect_networks(&self.daddr, &other.daddr);
         let ports = intersect_ports(&self.ports, &other.ports);
         let iif = self.iif.intersection(&other.iif)?;
+        let oif = self.oif.intersection(&other.oif)?;
         let (ct, dtype) = (self.ct & other.ct, self.dtype & other.dtype);
         if saddr.is_empty() || daddr.is_empty() || ports.is_empty() || ct == 0 || dtype == 0 {
             return None;
@@ -688,6 +701,7 @@ impl Class {
             daddr,
             ports,
             iif,
+            oif,
             ct,
             dtype,
             uncertain: self.uncertain || other.uncertain,
@@ -700,6 +714,7 @@ impl Class {
             && !intersect_networks(&self.daddr, &other.daddr).is_empty()
             && !intersect_ports(&self.ports, &other.ports).is_empty()
             && self.iif.intersects(&other.iif)
+            && self.oif.intersects(&other.oif)
             && self.ct & other.ct != 0
             && self.dtype & other.dtype != 0
     }
@@ -874,7 +889,18 @@ struct Allow<'a> {
     protocol: Protocol,
     source_any: bool,
     destination_known: bool,
+    /// The allowed traffic as the packet enters the stack: for a FORWARD
+    /// allow to a published Docker service, the publication tuple before
+    /// Docker's DNAT (the conntrack original the allow matches).
     initial: Class,
+    /// For a FORWARD allow to a published Docker service: the same traffic
+    /// after the publication's DNAT (container address and port, routed out
+    /// of the container's bridge), what FORWARD and POSTROUTING see.
+    translated: Option<Class>,
+    /// That publication's DNAT (container addresses and port): the one
+    /// rewrite such an allow expects. Any other translation keeps its
+    /// meaning.
+    expected_dnat: Option<(Vec<IpAddr>, u16)>,
 }
 
 impl<'a> Allow<'a> {
@@ -887,10 +913,26 @@ impl<'a> Allow<'a> {
             family,
             protocol,
             ports,
+            path,
+            host_port,
+            container_port,
+            publication,
+            container_targets,
+            destination_subnets,
+            destination_interfaces,
             ..
         } = operation
         else {
             return None;
+        };
+        let forward = *path == PacketPath::Forward;
+        // A FORWARD allow to a published Docker service matches the
+        // conntrack original of a translated connection.
+        let publication = match (forward, publication, host_port, container_port) {
+            (true, Some(crate::docker::PublicationMechanism::Nat), Some(host), Some(container)) => {
+                Some((*host, *container))
+            }
+            _ => None,
         };
         let saddr = {
             let filtered = source_subnets
@@ -905,13 +947,19 @@ impl<'a> Allow<'a> {
             }
         };
         let source_any = saddr == vec![any_network(*family)];
+        let destinations = destination_subnets
+            .iter()
+            .filter(|network| network_family(network) == *family)
+            .copied()
+            .collect::<Vec<_>>();
         let daddr = match host_address.as_ref() {
+            _ if !destinations.is_empty() => normalize_networks(destinations),
             Some(address) if (address.is_ipv4()) == (*family == AddressFamily::Ipv4) => {
                 vec![ipnet::IpNet::from(*address)]
             }
             _ => vec![any_network(*family)],
         };
-        let destination_known = host_address.is_some();
+        let destination_known = host_address.is_some() || !destination_subnets.is_empty();
         let port_ranges = match ports {
             PortScope::Specific(ranges) if !ranges.is_empty() => normalize_ports(
                 ranges
@@ -941,10 +989,74 @@ impl<'a> Allow<'a> {
         // table classifies as local, broadcast, or multicast. TCP accepts
         // only packets addressed to this host.
         let dtype = match host_address.as_ref() {
+            // A published service's original destination is local.
+            _ if publication.is_some() => TYPE_LOCAL,
+            // Forwarded traffic is not addressed to this host (that traffic
+            // takes INPUT, planned separately).
+            _ if forward => TYPE_ALL & !TYPE_LOCAL,
             Some(address) if address.is_multicast() => TYPE_MULTICAST,
             Some(_) => TYPE_LOCAL,
             None if *protocol == Protocol::Tcp => TYPE_LOCAL,
             None => TYPE_LOCAL | TYPE_BROADCAST | TYPE_MULTICAST,
+        };
+        // The output interfaces a FORWARD allow names (a destination zone's,
+        // or the bridge of the published container); every interface else.
+        let oif = if forward
+            && !destination_interfaces.is_empty()
+            && destination_interfaces
+                .iter()
+                .all(|selector| matches!(selector, InterfaceSelector::Exact(_)))
+        {
+            NameSet::Only(
+                destination_interfaces
+                    .iter()
+                    .filter_map(|selector| match selector {
+                        InterfaceSelector::Exact(name) => Some(name.clone()),
+                        InterfaceSelector::Glob(_) => None,
+                    })
+                    .collect(),
+            )
+        } else {
+            NameSet::AllExcept(BTreeSet::new())
+        };
+        let initial = Class {
+            saddr,
+            daddr,
+            // A publication is matched by its host port.
+            ports: match publication {
+                Some((host, _)) => vec![(host, host)],
+                None => port_ranges,
+            },
+            iif,
+            oif,
+            // Connection-tracked traffic of the connections the allow
+            // admits; see the conntrack decision in the spec.
+            ct: analysed_conntrack_states(*protocol),
+            dtype,
+            uncertain: false,
+            converted: false,
+        };
+        let targets = container_targets
+            .iter()
+            .map(|target| target.address)
+            .filter(|address| address.is_ipv4() == (*family == AddressFamily::Ipv4))
+            .collect::<Vec<_>>();
+        let (translated, expected_dnat) = match publication {
+            Some((_, container)) if !targets.is_empty() => (
+                Some(Class {
+                    daddr: normalize_networks(
+                        targets
+                            .iter()
+                            .map(|address| ipnet::IpNet::from(*address))
+                            .collect(),
+                    ),
+                    ports: vec![(container, container)],
+                    dtype: TYPE_ALL & !TYPE_LOCAL,
+                    ..initial.clone()
+                }),
+                Some((targets, container)),
+            ),
+            _ => (None, None),
         };
         Some(Self {
             rule_id,
@@ -953,18 +1065,9 @@ impl<'a> Allow<'a> {
             protocol: *protocol,
             source_any,
             destination_known,
-            initial: Class {
-                saddr,
-                daddr,
-                ports: port_ranges,
-                iif,
-                // Connection-tracked traffic of the connections the allow
-                // admits; see the conntrack decision in the spec.
-                ct: analysed_conntrack_states(*protocol),
-                dtype,
-                uncertain: false,
-                converted: false,
-            },
+            initial,
+            translated,
+            expected_dnat,
         })
     }
 
@@ -1492,6 +1595,30 @@ impl<'a> Exec<'a> {
                 };
                 (with(matching), with(other))
             }
+            Condition::OutputInterface { negated, names } => {
+                // Only a FORWARD allow's FORWARD and POSTROUTING chains see
+                // the output interface the allow is routed to; everywhere
+                // else it stays opaque, as before it was modelled.
+                let comparable = self.decision == Stage::Forward
+                    && matches!(self.stage, Stage::Forward | Stage::Postrouting);
+                if names.is_empty() || !comparable {
+                    return opaque();
+                }
+                let listed = names.iter().cloned().collect::<BTreeSet<_>>();
+                let (inside, outside) = class.oif.split(&listed);
+                let (matching, other) = if *negated {
+                    (outside, inside)
+                } else {
+                    (inside, outside)
+                };
+                let with = |oif: Option<NameSet>| {
+                    oif.map(|oif| Class {
+                        oif,
+                        ..class.clone()
+                    })
+                };
+                (with(matching), with(other))
+            }
             Condition::ConntrackState { negated, states } => {
                 if states.is_empty() || self.before_conntrack() {
                     return opaque();
@@ -1803,6 +1930,22 @@ impl<'a> Exec<'a> {
         class: Class,
     ) -> Option<Class> {
         let location = self.location(chain, rule.handle);
+        // The published service's own DNAT, to one of its container
+        // addresses and its container port (the translation forward-check and
+        // Apply verify live): the traffic leaves this base chain translated,
+        // which is what the allow expects. In the pre-image pass it is not a
+        // rewrite to follow: what it turns into the allowed traffic is the
+        // publication traffic itself, which the main pass follows before it.
+        if let Some((targets, container_port)) = self.allow.expected_dnat.as_ref() {
+            let to_container = kind == TranslationKind::Dnat
+                && literal
+                && self.stage == Stage::Prerouting
+                && address.is_some_and(|address| targets.contains(&address))
+                && port == Some(*container_port);
+            if to_container {
+                return None;
+            }
+        }
         if self.mode == Mode::PreImage {
             let mut output = class.clone();
             match kind {
@@ -2039,9 +2182,26 @@ fn analyze_allow(
     path: PacketPath,
     ruleset: &ForeignRuleset,
 ) -> Vec<ConflictDiagnostic> {
-    let Some(allow) = Allow::from_operation(operation) else {
+    let Some(mut allow) = Allow::from_operation(operation) else {
         return Vec::new();
     };
+    // A publication that names no host address is translated only for a
+    // local destination (Docker's DNAT matches the local address type), and
+    // Apply refuses any other destination translation for its port and
+    // protocol: when this host's addresses are known, the original
+    // destination is one of them.
+    if allow.expected_dnat.is_some() && !allow.destination_known {
+        if let Some(Ok(local)) = ruleset
+            .local_sources
+            .as_ref()
+            .map(|sources| sources.of(allow.family))
+        {
+            if !local.is_empty() {
+                allow.initial.daddr = normalize_networks(local);
+            }
+        }
+    }
+    let allow = allow;
     let decision = match path {
         PacketPath::Input => Stage::Input,
         PacketPath::Forward => Stage::Forward,
@@ -2143,24 +2303,46 @@ fn analyze_allow(
             };
             let start = match mode {
                 Mode::Main => {
-                    let mut class = allow.initial.clone();
-                    if let Some(sources) = sources {
-                        class.saddr = sources.clone();
-                    }
-                    class.uncertain |= stage == Stage::Unknown;
-                    if exec.taint.saddr {
-                        class.saddr = vec![any_network(allow.family)];
-                        class.uncertain = true;
-                    }
-                    if exec.taint.daddr {
-                        class.daddr = vec![any_network(allow.family)];
-                        class.uncertain = true;
-                    }
-                    if exec.taint.ports {
-                        class.ports = vec![(0, u16::MAX)];
-                        class.uncertain = true;
-                    }
-                    class
+                    // A FORWARD allow to a published service: chains before
+                    // the publication's DNAT see the publication tuple,
+                    // chains after it the translated one, and a chain whose
+                    // order relative to it is unknown (the same priority, an
+                    // unknown priority or hook) sees both.
+                    let phases = match &allow.translated {
+                        None => vec![allow.initial.clone()],
+                        Some(translated) => match (stage, priority) {
+                            (Stage::Forward | Stage::Postrouting, _) => vec![translated.clone()],
+                            (Stage::Prerouting, Some(value)) if value < DSTNAT_PRIORITY => {
+                                vec![allow.initial.clone()]
+                            }
+                            (Stage::Prerouting, Some(value)) if value > DSTNAT_PRIORITY => {
+                                vec![translated.clone()]
+                            }
+                            _ => vec![allow.initial.clone(), translated.clone()],
+                        },
+                    };
+                    phases
+                        .into_iter()
+                        .map(|mut class| {
+                            if let Some(sources) = sources {
+                                class.saddr = sources.clone();
+                            }
+                            class.uncertain |= stage == Stage::Unknown;
+                            if exec.taint.saddr {
+                                class.saddr = vec![any_network(allow.family)];
+                                class.uncertain = true;
+                            }
+                            if exec.taint.daddr {
+                                class.daddr = vec![any_network(allow.family)];
+                                class.uncertain = true;
+                            }
+                            if exec.taint.ports {
+                                class.ports = vec![(0, u16::MAX)];
+                                class.uncertain = true;
+                            }
+                            class
+                        })
+                        .collect::<Vec<_>>()
                 }
                 Mode::PreImage => {
                     let mut class = allow.initial.clone();
@@ -2171,10 +2353,10 @@ fn analyze_allow(
                     class.ports = vec![(0, u16::MAX)];
                     class.dtype = TYPE_ALL;
                     class.uncertain |= stage == Stage::Unknown;
-                    class
+                    vec![class]
                 }
             };
-            let fallthrough = exec.run_chain(chain, vec![start], 0);
+            let fallthrough = exec.run_chain(chain, start, 0);
             if chain.base.as_ref().is_some_and(|base| base.policy_drop) {
                 for class in &fallthrough {
                     let location = exec.policy_location();

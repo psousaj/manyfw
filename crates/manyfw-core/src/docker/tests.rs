@@ -513,3 +513,124 @@ fn response_order_is_stable() {
     let right = discovery(vec![b, a]).collect();
     assert_eq!(left.containers, right.containers);
 }
+
+fn network(name: &str, id: &str, driver: &str, option: Option<&str>) -> NetworkRecord {
+    NetworkRecord {
+        name: name.into(),
+        id: id.into(),
+        driver: driver.into(),
+        bridge_name_option: option.map(str::to_owned),
+    }
+}
+
+#[test]
+fn network_bridges_resolve_from_docker_naming() {
+    let resolved = |record: NetworkRecord| resolve_network(&record).bridge;
+    // The default network names its bridge in its options; without the
+    // option it is still docker0.
+    assert_eq!(
+        resolved(network("bridge", "f00dbabe", "bridge", Some("docker0"))),
+        NetworkBridge::Interface("docker0".into())
+    );
+    assert_eq!(
+        resolved(network("bridge", "f00dbabe", "bridge", None)),
+        NetworkBridge::Interface("docker0".into())
+    );
+    // A user network: br- and the first twelve characters of its id, unless
+    // `com.docker.network.bridge.name` overrides it.
+    assert_eq!(
+        resolved(network("app_net", "0123456789abcdef0123", "bridge", None)),
+        NetworkBridge::Interface("br-0123456789ab".into())
+    );
+    assert_eq!(
+        resolved(network(
+            "app_net",
+            "0123456789abcdef0123",
+            "bridge",
+            Some("appbr0")
+        )),
+        NetworkBridge::Interface("appbr0".into())
+    );
+    for driver in ["host", "null", "overlay", "macvlan", "ipvlan"] {
+        assert_eq!(
+            resolved(network("n", "0123456789ab", driver, None)),
+            NetworkBridge::NotApplicable,
+            "{driver}"
+        );
+    }
+    // Unknown drivers, short or non-hex ids, and invalid names never resolve.
+    for record in [
+        network("n", "0123456789ab", "weave", None),
+        network("n", "0123", "bridge", None),
+        network("n", "zzzzzzzzzzzzzz", "bridge", None),
+        network(
+            "n",
+            "0123456789ab",
+            "bridge",
+            Some("a name too long for linux"),
+        ),
+        network("n", "0123456789ab", "bridge", Some("br/0")),
+    ] {
+        assert!(
+            matches!(resolved(record.clone()), NetworkBridge::Unresolved(_)),
+            "{record:?}"
+        );
+    }
+}
+
+struct NetworkFake {
+    networks: Option<Result<Vec<NetworkRecord>, TransportError>>,
+}
+impl DockerTransport for NetworkFake {
+    fn list_containers(&self) -> Result<ContainerList, TransportError> {
+        Ok(ContainerList {
+            collected_at: 10,
+            containers: Vec::new(),
+            inspection_failures: Vec::new(),
+            inspected_at: Some(10),
+        })
+    }
+    fn list_networks(&self) -> Option<Result<Vec<NetworkRecord>, TransportError>> {
+        self.networks.clone()
+    }
+}
+
+#[test]
+fn discovery_records_networks_only_when_the_transport_observes_them() {
+    let collect = |networks| {
+        DockerDiscovery::new(NetworkFake { networks }, T(10))
+            .collect()
+            .networks
+    };
+    // A transport that does not observe networks leaves the result as
+    // before (no `networks` in JSON).
+    assert_eq!(collect(None), None);
+    let observed = collect(Some(Ok(vec![
+        network("bridge", "f00dbabe", "bridge", Some("docker0")),
+        network("app_net", "0123456789abcdef", "bridge", None),
+        network("host", "aaaa", "host", None),
+    ])))
+    .unwrap();
+    assert_eq!(observed.outcome, CollectionOutcome::Complete);
+    assert_eq!(
+        observed.bridges().unwrap(),
+        vec!["br-0123456789ab".to_owned(), "docker0".to_owned()]
+    );
+    assert_eq!(
+        observed.bridge_of("app_net"),
+        Some("br-0123456789ab".into())
+    );
+    assert_eq!(observed.bridge_of("host"), None);
+    // A failed listing is recorded, and its bridges are not trusted.
+    let failed = collect(Some(Err(TransportError::PermissionDenied))).unwrap();
+    assert_eq!(failed.outcome, CollectionOutcome::PermissionDenied);
+    assert!(failed.bridges().is_err());
+    assert_eq!(failed.bridge_of("bridge"), None);
+    // One unresolved bridge makes the whole set unknown.
+    let unresolved = collect(Some(Ok(vec![
+        network("bridge", "f00dbabe", "bridge", Some("docker0")),
+        network("plugin", "0123456789ab", "weave", None),
+    ])))
+    .unwrap();
+    assert!(unresolved.bridges().unwrap_err().contains("plugin"));
+}

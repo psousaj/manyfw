@@ -514,3 +514,93 @@ fn dry_run_sources_reference_no_mutation_entry_points() {
         }
     }
 }
+
+/// A schema v2 planner input: a deny default (FORWARD default with the
+/// container-bridge exemption), an INPUT allow, and a routed FORWARD allow,
+/// with Docker's networks observed.
+fn schema_v2_input() -> PlannerInput {
+    let mut input = input_only();
+    input.policy = manyfw_core::parse_and_normalize(
+        r#"
+version = 2
+default_action = "deny"
+
+[zones.lan]
+interfaces = ["wan0"]
+subnets = ["198.18.1.0/24"]
+
+[zones.dmz]
+subnets = ["203.0.113.0/24"]
+
+[[rules]]
+id = "lan-ssh"
+source = "zone:lan"
+destination = "host:self"
+ports = [22]
+protocol = "tcp"
+action = "allow"
+priority = 100
+
+[[rules]]
+id = "lan-to-dmz-web"
+source = "zone:lan"
+destination = "zone:dmz"
+ports = [443]
+protocol = "tcp"
+action = "allow"
+priority = 200
+"#,
+    )
+    .unwrap()
+    .policy;
+    let mut observed = input.observation.docker();
+    observed.networks = Some(docker::NetworkDiscovery {
+        outcome: docker::CollectionOutcome::Complete,
+        networks: vec![docker::NetworkObservation {
+            name: "bridge".into(),
+            driver: "bridge".into(),
+            bridge: docker::NetworkBridge::Interface("docker0".into()),
+        }],
+    });
+    input.observation =
+        manyfw_core::snapshot::ObservationSnapshot::compose(observed, input.observation.host());
+    input.backend.observation.hooks.push(HookObservation {
+        hook: Hook::Forward,
+        priority: Some(0),
+        present: CapabilityState::Supported,
+    });
+    input
+}
+
+#[test]
+fn schema_v2_dry_run_runs_the_forward_checks_and_names_the_forward_default() {
+    let input = schema_v2_input();
+    let bundle = bind(&input);
+    let probe = RecordingProbe::new(input.observation.docker());
+    let report = dry_run_apply(&probe, true, 60, || Ok(bundle.clone())).unwrap();
+    assert_eq!(report.status, "would_apply");
+    // The forward chain is written: Docker and the exemption are revalidated.
+    assert_eq!(probe.calls(), FORWARD_CALLS);
+    let status = |name: &str| {
+        report
+            .checks
+            .iter()
+            .find(|check| check.name == name)
+            .map(|check| check.status)
+    };
+    assert_eq!(status("forward_docker_revalidation"), Some("passed"));
+    assert_eq!(status("forward_targets"), Some("passed"));
+    assert!(
+        report.warnings.iter().any(|warning| warning
+            .contains("schema v2 deny default also drops inbound forwarded traffic")),
+        "{:?}",
+        report.warnings
+    );
+    // No FORWARD drop: the drop-matching warning is not printed.
+    assert!(
+        !report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("FORWARD drops match"))
+    );
+}

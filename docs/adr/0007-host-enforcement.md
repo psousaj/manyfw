@@ -288,6 +288,24 @@ interface is not an observed container bridge, nor `lo`. It mirrors RouterOS's "
 DSTNATed" without breaking container networking; a non-container bridge
 (libvirt, LXD, WireGuard) counts as inbound.
 
+Interpretations recorded by #65 stage 2 (2026-12-04, implementation; for
+the stage review):
+
+- The container-bridge/`lo` accept is part of the default: it follows the
+  rules and precedes the default drop, so an explicit rule can still
+  restrict traffic from a container bridge ("first accepts" read as "before
+  the default").
+- 4.3: a destination zone that lists only interfaces names every address,
+  this host's own among them, so it always needs the INPUT derivation, where
+  it is refused; such a zone cannot be a destination at all.
+- 4.4: a FORWARD *allow* to a published service also matches the
+  container's bridge as its output interface (so the conflict analysis can
+  follow Docker's own `-o <bridge>` FORWARD rules); a *drop* does not, so a
+  container moved to another network cannot escape it.
+- Bridges come from Docker's network listing (the same objects `docker
+  network inspect` returns); Apply refuses when the live bridges differ from
+  the planned ones.
+
 The output chain accepts `oifname "lo"` and established/related traffic, then
 runs the explicit rules, with chain policy `accept`. A new deny applies to
 *new* connections; established connections survive until they close, and

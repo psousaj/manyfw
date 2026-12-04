@@ -562,3 +562,68 @@ fn bollard_errors_are_reduced_to_safe_categories() {
         DockerApiError::Unavailable
     );
 }
+
+struct NetworkApi(Option<Result<Vec<bollard::models::Network>, DockerApiError>>);
+
+impl DockerEngineApi for NetworkApi {
+    fn list_containers(&self) -> Result<Vec<ContainerSummary>, DockerApiError> {
+        Ok(Vec::new())
+    }
+    fn inspect_container(&self, _: &str) -> Result<ContainerInspectResponse, DockerApiError> {
+        Err(DockerApiError::Unavailable)
+    }
+    fn list_networks(&self) -> Option<Result<Vec<bollard::models::Network>, DockerApiError>> {
+        self.0.clone()
+    }
+}
+
+#[test]
+fn network_listing_projects_only_the_bridge_resolution_fields() {
+    let networks: Vec<bollard::models::Network> = serde_json::from_value(json!([
+        {"Name":"bridge","Id":"f00dbabe","Driver":"bridge",
+         "Options":{"com.docker.network.bridge.name":"docker0","com.docker.network.bridge.enable_icc":"true"},
+         "Labels":{"secret":"not-allowlisted"}},
+        {"Name":"app_net","Id":"0123456789abcdef","Driver":"bridge"}
+    ]))
+    .unwrap();
+    let transport = DockerEngineTransport::new(NetworkApi(Some(Ok(networks))));
+    let records = transport.list_networks().unwrap().unwrap();
+    assert_eq!(
+        records,
+        vec![
+            NetworkRecord {
+                name: "bridge".into(),
+                id: "f00dbabe".into(),
+                driver: "bridge".into(),
+                bridge_name_option: Some("docker0".into()),
+            },
+            NetworkRecord {
+                name: "app_net".into(),
+                id: "0123456789abcdef".into(),
+                driver: "bridge".into(),
+                bridge_name_option: None,
+            },
+        ]
+    );
+    // A network without its id is malformed: the listing is refused whole.
+    let malformed: Vec<bollard::models::Network> =
+        serde_json::from_value(json!([{"Name":"x","Driver":"bridge"}])).unwrap();
+    assert!(matches!(
+        DockerEngineTransport::new(NetworkApi(Some(Ok(malformed))))
+            .list_networks()
+            .unwrap(),
+        Err(TransportError::Malformed(_))
+    ));
+    assert!(matches!(
+        DockerEngineTransport::new(NetworkApi(Some(Err(DockerApiError::PermissionDenied))))
+            .list_networks()
+            .unwrap(),
+        Err(TransportError::PermissionDenied)
+    ));
+    // An API that does not list networks observes none.
+    assert!(
+        DockerEngineTransport::new(NetworkApi(None))
+            .list_networks()
+            .is_none()
+    );
+}

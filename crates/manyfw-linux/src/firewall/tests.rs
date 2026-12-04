@@ -2673,3 +2673,46 @@ mod issue55_dump_variant {
         assert!(legacy_save.ipv4.is_none() && legacy_save.ipv6.is_none());
     }
 }
+
+#[test]
+fn output_interfaces_are_conditions_not_opaque_matches() {
+    use manyfw_core::backend::{Condition, RuleItem};
+    let has_output_interface = |chains: &[manyfw_core::backend::ForeignChain], name: &str| {
+        chains.iter().flat_map(|chain| &chain.rules).any(|rule| {
+            rule.items.iter().any(|item| {
+                matches!(item, RuleItem::Match(Condition::OutputInterface { names, .. }) if names == &[name.to_owned()])
+            })
+        })
+    };
+    // iptables `-o docker0` (a `+` pattern stays opaque).
+    let dump = "*filter\n:FORWARD DROP [0:0]\n-A FORWARD -o docker0 -j ACCEPT\n-A FORWARD -o veth+ -j ACCEPT\nCOMMIT\n";
+    let legacy = super::legacy_observation_from_dump(
+        dump.as_bytes(),
+        manyfw_core::backend::AddressFamily::Ipv4,
+        &["filter".to_owned()],
+    )
+    .unwrap();
+    assert!(has_output_interface(&legacy.chains, "docker0"));
+    assert!(
+        legacy
+            .chains
+            .iter()
+            .flat_map(|chain| &chain.rules)
+            .any(|rule| {
+                rule.items
+                    .iter()
+                    .any(|item| matches!(item, RuleItem::Match(Condition::Opaque { .. })))
+            })
+    );
+    // nft `oifname "docker0"`.
+    let ruleset = serde_json::json!({"nftables":[
+        {"table":{"family":"inet","name":"site","handle":1}},
+        {"chain":{"family":"inet","table":"site","name":"forward","handle":2,"type":"filter","hook":"forward","prio":0,"policy":"accept"}},
+        {"rule":{"family":"inet","table":"site","chain":"forward","handle":3,"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"docker0"}},
+            {"accept":null}]}}
+    ]});
+    let structured =
+        super::structured::nft_foreign_ruleset(&ruleset, &super::IptablesNftDumps::default());
+    assert!(has_output_interface(&structured.chains, "docker0"));
+}
