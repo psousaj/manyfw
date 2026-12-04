@@ -12,7 +12,7 @@ UFW and firewalld instead of overwriting their rules.
 > QEMU/KVM guests; everywhere else it refuses, and the rest of ManyFW is
 > read-only (v0.3.0 and earlier never change firewall rules). Nothing here
 > protects a host yet, and production use is unauthorized. See
-> [Experimental Apply](#experimental-apply-v040).
+> [Experimental Apply](#experimental-apply).
 
 ## A policy
 
@@ -92,10 +92,11 @@ These reports describe **observed** state with explicit unknowns. They are
 not proof of external reachability, which also depends on IPv6, forwarding
 paths, upstream security groups and other firewall managers.
 
-## Experimental Apply (v0.4.0)
+## Experimental Apply
 
-Included in the v0.4.0 release binaries. It is opt-in (`--experimental`) and
-refuses to run unless all of these hold:
+Available since v0.4.0. This section describes `main`; the conflict analysis
+below (#55) is newer than v0.4.0 and ships in the next release. It is opt-in
+(`--experimental`) and refuses to run unless all of these hold:
 
 - root, inside a **marked disposable QEMU/KVM guest**. ManyFW never elevates
   itself: run `sudo manyfw …` using the root-owned copy from the
@@ -147,9 +148,9 @@ Current limits:
   naming no destination next to Docker's per-container drops, and allows from
   a source a local NAT rule rewrites. It assumes one traversal of the hooks
   and local delivery through the local routing table (no VRF or re-injected
-  traffic), and two scope choices await confirmation: `invalid`/`untracked`
-  TCP and UDP packets, and locally generated traffic from a source this host
-  does not hold, are outside an allow's traffic ([spec](docs/specs/nftables-by-default.md#conflict-analysis-path-model-and-decisions-issue-55),
+  traffic), and by owner decision `invalid`/`untracked` TCP and UDP packets,
+  and locally generated traffic from a source this host does not hold, are
+  outside an allow's traffic ([spec](docs/specs/nftables-by-default.md#conflict-analysis-path-model-and-decisions-issue-55),
   [#55](https://github.com/psousaj/manyfw/issues/55));
 - planner inputs are produced by the integration harness today; there is no
   end-user command yet that builds one from a policy and a snapshot;
