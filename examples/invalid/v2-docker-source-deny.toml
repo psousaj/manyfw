@@ -1,0 +1,12 @@
+# A docker: source accepts only allow: a deny could not cover a new address.
+version = 2
+default_action = "deny"
+
+[[rules]]
+id = "app-no-ssh"
+source = "docker:homelab/app"
+destination = "host:self"
+protocol = "tcp"
+ports = [22]
+action = "deny"
+priority = 10

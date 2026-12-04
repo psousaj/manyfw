@@ -107,6 +107,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 priority: 20,
             },
         ],
+        nat: Vec::new(),
     };
     let expect_blocked = args.iter().any(|argument| argument == "--blocked");
     let state = if expect_blocked {

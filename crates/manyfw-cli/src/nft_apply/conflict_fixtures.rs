@@ -326,6 +326,7 @@ impl Allow {
                     action: Action::Allow,
                     priority: 10,
                 }],
+                nat: Vec::new(),
             },
             observation: manyfw_core::snapshot::ObservationSnapshot::compose(
                 manyfw_core::fixtures::docker_result(),

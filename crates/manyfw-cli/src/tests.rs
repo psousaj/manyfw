@@ -706,6 +706,7 @@ fn host_allow_bundle() -> serde_json::Value {
                 action: manyfw_core::Action::Allow,
                 priority: 10,
             }],
+            nat: Vec::new(),
         },
         observation: manyfw_core::fixtures::empty_snapshot(),
         backend: BackendCapabilityObservation {

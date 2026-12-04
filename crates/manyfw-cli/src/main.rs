@@ -306,11 +306,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::Check { .. } => {
+            let nat_summary = if policy.nat.is_empty() {
+                String::new()
+            } else {
+                format!(", {} NAT entries", policy.nat.len())
+            };
             println!(
                 "{}",
                 paint(
                     &format!(
-                        "Valid schema v{} — {} zones, {} rules",
+                        "Valid schema v{} — {} zones, {} rules{nat_summary}",
                         policy.version,
                         policy.zones.len(),
                         policy.rules.len()
@@ -320,6 +325,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 )
             );
             print_diagnostics(&diagnostics, use_color);
+            // Only `check` points v1 policies to v2: the normalized report
+            // and `plan` output stay unchanged for v1.
+            if let Some(migration) = manyfw_core::migration_diagnostic(&policy) {
+                print_diagnostics(&[migration], use_color);
+            }
         }
         Command::Plan { .. } => {
             println!(
@@ -335,6 +345,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "  {}",
                     manyfw_core::backend::MANAGED_DEFAULT_DENY_EXPLANATION
+                );
+            }
+            if policy.version >= 2 {
+                println!(
+                    "  schema v2 constructs are validated only: the planner blocks every shape v1 could not express until #65 implements it"
                 );
             }
             for rule in policy.rules {
@@ -357,6 +372,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         },
                         use_color
                     )
+                );
+            }
+            for entry in &policy.nat {
+                println!(
+                    "  nat  {:<28} priority={:<5} {}",
+                    paint(&escape_terminal_text(&entry.id), "1", use_color),
+                    entry.priority,
+                    nat_label(entry)
                 );
             }
         }
@@ -1794,7 +1817,38 @@ fn selector_label(selector: &manyfw_core::Selector) -> String {
         Selector::Identity(identity) => format!("identity:{}", escape_terminal_text(identity)),
         Selector::Docker(service) => format!("docker:{}", escape_terminal_text(service)),
         Selector::Host(resource) => format!("host:{}", escape_terminal_text(resource)),
+        Selector::Any => "any".into(),
     }
+}
+
+fn nat_label(entry: &manyfw_core::NatRule) -> String {
+    let chain = match entry.chain {
+        manyfw_core::NatChain::Dstnat => "dstnat",
+        manyfw_core::NatChain::Srcnat => "srcnat",
+    };
+    let action = match entry.action {
+        manyfw_core::NatAction::Dnat => "dnat",
+        manyfw_core::NatAction::Redirect => "redirect",
+        manyfw_core::NatAction::Snat => "snat",
+        manyfw_core::NatAction::Masquerade => "masquerade",
+    };
+    let protocol = entry.protocol.map_or("any protocol", protocol_label);
+    let mut target = String::new();
+    if let Some(address) = entry.to_address {
+        target.push_str(&format!(" to={address}"));
+    }
+    if let Some(port) = entry.to_port {
+        target.push_str(&format!(
+            " to_port={}",
+            port_scope_label(&manyfw_core::PortScope::Specific(vec![port]))
+        ));
+    }
+    format!(
+        "{chain} {action} {} -> {} {protocol} ports={}{target}",
+        selector_label(&entry.source),
+        selector_label(&entry.destination),
+        port_scope_label(&entry.ports),
+    )
 }
 
 fn protocol_label(protocol: manyfw_core::Protocol) -> &'static str {

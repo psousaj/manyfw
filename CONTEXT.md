@@ -30,8 +30,14 @@ host resource.
 _Avoid_: Address string, matcher
 
 **Zone**:
-A named network context grouping interface selectors and optional IP subnets.
+A named network context grouping interface selectors and IP subnets; schema
+v1 requires interfaces, schema v2 requires at least one interface or subnet.
 _Avoid_: Firewall chain, interface
+
+**NAT entry**:
+A schema v2 declaration that translates matching traffic's destination
+(dstnat) or source (srcnat), written only in ManyFW's own table.
+_Avoid_: Port forward (unless specifically a dnat), Docker publication
 
 **Stable identity**:
 A verifiable logical identifier whose meaning does not depend on an ephemeral

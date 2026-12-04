@@ -15,8 +15,11 @@ pub mod explain;
 pub mod fixtures;
 pub mod host;
 pub mod planner;
+mod policy_v2;
 pub mod snapshot;
 pub mod transaction;
+
+pub use policy_v2::migration_diagnostic;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationReport {
@@ -30,12 +33,49 @@ pub struct NormalizedPolicy {
     pub default_action: Action,
     pub zones: BTreeMap<String, Zone>,
     pub rules: Vec<Rule>,
+    /// Schema v2 `[[nat]]` entries. Always empty for v1 and omitted from
+    /// serialized output when empty, so v1 JSON is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nat: Vec<NatRule>,
 }
 
+/// A zone. In schema v1 `interfaces` is never empty; in schema v2 a zone
+/// may list only `subnets` (at least one of the two is always present).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Zone {
     pub interfaces: Vec<InterfaceSelector>,
     pub subnets: Vec<IpNet>,
+}
+
+/// A schema v2 `[[nat]]` entry (ADR-0007 section 4.7). IPv4-only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NatRule {
+    pub id: String,
+    pub chain: NatChain,
+    pub action: NatAction,
+    pub source: Selector,
+    pub destination: Selector,
+    /// `None` only for a srcnat entry that matches every protocol; its
+    /// `ports` is then [`PortScope::NotApplicable`].
+    pub protocol: Option<Protocol>,
+    pub ports: PortScope,
+    pub to_address: Option<std::net::Ipv4Addr>,
+    pub to_port: Option<PortRange>,
+    pub priority: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NatChain {
+    Dstnat,
+    Srcnat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NatAction {
+    Dnat,
+    Redirect,
+    Snat,
+    Masquerade,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +96,8 @@ pub enum Selector {
     Identity(String),
     Docker(String),
     Host(String),
+    /// Schema v2 bare `any`: every IPv4 and IPv6 address.
+    Any,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +178,7 @@ pub enum ErrorCode {
     DuplicateRule,
     Conflict,
     LegacyMigrationRequired,
+    InvalidNat,
 }
 
 impl Display for ErrorCode {
@@ -159,6 +202,7 @@ impl Display for ErrorCode {
             Self::DuplicateRule => "DuplicateRule",
             Self::Conflict => "Conflict",
             Self::LegacyMigrationRequired => "LegacyMigrationRequired",
+            Self::InvalidNat => "InvalidNat",
         };
         f.write_str(value)
     }
@@ -232,12 +276,37 @@ enum RawPort {
     Range(String),
 }
 
+/// Schema version a rule is validated under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Schema {
+    V1,
+    V2,
+}
+
 pub fn parse_and_normalize(input: &str) -> Result<ValidationReport, PolicyError> {
-    let raw: RawConfig = toml::from_str(input).map_err(|error| PolicyError::Parse {
+    // Only a document that declares `version = 2` takes the v2 path. Every
+    // other input, malformed TOML included, is parsed exactly as before so
+    // v1 results and error messages stay unchanged.
+    if declares_schema_v2(input) {
+        let raw: policy_v2::RawConfigV2 = toml::from_str(input).map_err(toml_error)?;
+        return policy_v2::normalize(raw);
+    }
+    let raw: RawConfig = toml::from_str(input).map_err(toml_error)?;
+    normalize(raw)
+}
+
+fn declares_schema_v2(input: &str) -> bool {
+    toml::from_str::<toml::Table>(input)
+        .ok()
+        .and_then(|table| table.get("version").and_then(toml::Value::as_integer))
+        == Some(2)
+}
+
+fn toml_error(error: toml::de::Error) -> PolicyError {
+    PolicyError::Parse {
         code: ErrorCode::InvalidToml,
         message: error.to_string(),
-    })?;
-    normalize(raw)
+    }
 }
 
 fn normalize(raw: RawConfig) -> Result<ValidationReport, PolicyError> {
@@ -245,7 +314,7 @@ fn normalize(raw: RawConfig) -> Result<ValidationReport, PolicyError> {
     if version != 1 {
         return Err(Validation {
             code: ErrorCode::UnsupportedSchema,
-            message: "only schema version 1 is supported".into(),
+            message: "only schema versions 1 and 2 are supported".into(),
         });
     }
     let has_legacy = !raw.services.is_empty();
@@ -278,7 +347,7 @@ fn normalize(raw: RawConfig) -> Result<ValidationReport, PolicyError> {
                 message: "the legacy. rule-id prefix is reserved for migrated services".into(),
             });
         }
-        rules.push(normalize_rule(raw_rule, &zones)?);
+        rules.push(normalize_rule(raw_rule, &zones, Schema::V1)?);
     }
     let mut diagnostics = Vec::new();
     for (service_name, service) in raw.services {
@@ -328,6 +397,7 @@ fn normalize(raw: RawConfig) -> Result<ValidationReport, PolicyError> {
                     priority: Some(priority),
                 },
                 &zones,
+                Schema::V1,
             )?);
             diagnostics.push(Diagnostic {
                 code: DiagnosticCode::LegacySyntax,
@@ -339,6 +409,24 @@ fn normalize(raw: RawConfig) -> Result<ValidationReport, PolicyError> {
         }
     }
     check_duplicate_ids(&rules)?;
+    sort_rules(&mut rules);
+
+    diagnostics.extend(analyze_rules(&rules)?);
+    sort_diagnostics(&mut diagnostics);
+
+    Ok(ValidationReport {
+        policy: NormalizedPolicy {
+            version,
+            default_action,
+            zones,
+            rules,
+            nat: Vec::new(),
+        },
+        diagnostics,
+    })
+}
+
+fn sort_rules(rules: &mut [Rule]) {
     rules.sort_by(|left, right| {
         left.priority
             .cmp(&right.priority)
@@ -349,24 +437,15 @@ fn normalize(raw: RawConfig) -> Result<ValidationReport, PolicyError> {
             .then_with(|| action_key(left.action).cmp(&action_key(right.action)))
             .then_with(|| left.id.cmp(&right.id))
     });
+}
 
-    diagnostics.extend(analyze_rules(&rules)?);
+fn sort_diagnostics(diagnostics: &mut [Diagnostic]) {
     diagnostics.sort_by(|a, b| {
         format!("{:?}{:?}{:?}{}", a.code, a.rule_ids, a.location, a.message).cmp(&format!(
             "{:?}{:?}{:?}{}",
             b.code, b.rule_ids, b.location, b.message
         ))
     });
-
-    Ok(ValidationReport {
-        policy: NormalizedPolicy {
-            version,
-            default_action,
-            zones,
-            rules,
-        },
-        diagnostics,
-    })
 }
 
 fn normalize_zone(name: &str, raw: RawZone) -> Result<Zone, PolicyError> {
@@ -376,16 +455,24 @@ fn normalize_zone(name: &str, raw: RawZone) -> Result<Zone, PolicyError> {
             message: format!("zone {name:?} must declare at least one interface"),
         });
     }
-    let mut interfaces = raw
-        .interfaces
+    normalize_zone_members(name, raw.interfaces, raw.subnets)
+}
+
+/// Normalizes a zone's interfaces and subnets once its schema-specific
+/// presence rules have been checked.
+fn normalize_zone_members(
+    name: &str,
+    interfaces: Vec<String>,
+    subnets: Vec<String>,
+) -> Result<Zone, PolicyError> {
+    let mut interfaces = interfaces
         .into_iter()
         .map(|value| normalize_interface(&value))
         .collect::<Result<Vec<_>, _>>()?;
     interfaces.sort_by(|left, right| interface_key(left).cmp(&interface_key(right)));
     interfaces.dedup();
 
-    let mut subnets = raw
-        .subnets
+    let mut subnets = subnets
         .into_iter()
         .map(|value| {
             parse_network(&value).map_err(|_| Validation {
@@ -403,7 +490,11 @@ fn normalize_zone(name: &str, raw: RawZone) -> Result<Zone, PolicyError> {
     })
 }
 
-fn normalize_rule(raw: RawRule, zones: &BTreeMap<String, Zone>) -> Result<Rule, PolicyError> {
+fn normalize_rule(
+    raw: RawRule,
+    zones: &BTreeMap<String, Zone>,
+    schema: Schema,
+) -> Result<Rule, PolicyError> {
     let id = raw.id.ok_or_else(|| missing("rules[].id"))?;
     validate_rule_id(&id)?;
     let source_text = raw.source.ok_or_else(|| missing("rules[].source"))?;
@@ -413,8 +504,16 @@ fn normalize_rule(raw: RawRule, zones: &BTreeMap<String, Zone>) -> Result<Rule, 
     let protocol_text = raw.protocol.ok_or_else(|| missing("rules[].protocol"))?;
     let action_text = raw.action.ok_or_else(|| missing("rules[].action"))?;
     let priority = raw.priority.ok_or_else(|| missing("rules[].priority"))?;
-    let source = parse_selector(&source_text, Position::Source, zones)?;
-    let destination = parse_selector(&destination_text, Position::Destination, zones)?;
+    let (source, destination) = match schema {
+        Schema::V1 => (
+            parse_selector(&source_text, Position::Source, zones)?,
+            parse_selector(&destination_text, Position::Destination, zones)?,
+        ),
+        Schema::V2 => (
+            policy_v2::parse_selector(&source_text, zones)?,
+            policy_v2::parse_selector(&destination_text, zones)?,
+        ),
+    };
     let protocol = parse_protocol(&protocol_text)?;
     if matches!(protocol, Protocol::Icmp)
         && matches!(source, Selector::Cidr(network) if network.addr().is_ipv6())
@@ -438,7 +537,7 @@ fn normalize_rule(raw: RawRule, zones: &BTreeMap<String, Zone>) -> Result<Rule, 
     })?;
     let ports = normalize_ports(raw.ports, raw.port_scope, protocol)?;
 
-    Ok(Rule {
+    let rule = Rule {
         id,
         source,
         destination,
@@ -446,12 +545,41 @@ fn normalize_rule(raw: RawRule, zones: &BTreeMap<String, Zone>) -> Result<Rule, 
         ports,
         action,
         priority,
-    })
+    };
+    if schema == Schema::V2 {
+        policy_v2::validate_rule(&rule)?;
+    }
+    Ok(rule)
 }
 
+/// Parses a v1 selector and checks its v1 position.
 fn parse_selector(
     value: &str,
     position: Position,
+    zones: &BTreeMap<String, Zone>,
+) -> Result<Selector, PolicyError> {
+    let selector = parse_prefixed_selector(value, zones)?;
+    if !position.allows(&selector) {
+        let allowed = match position {
+            Position::Source => "zone:, cidr:, identity:",
+            Position::Destination => "identity:, docker:, host:",
+        };
+        let value = value.split_once(':').map_or(value, |(_, value)| value);
+        return Err(Validation {
+            code: ErrorCode::InvalidSelectorPosition,
+            message: format!(
+                "selector {value:?} is not valid as {}; allowed types: {allowed}",
+                position.as_str()
+            ),
+        });
+    }
+    Ok(selector)
+}
+
+/// Parses a `<prefix>:<value>` selector into its typed form, without any
+/// position check.
+fn parse_prefixed_selector(
+    value: &str,
     zones: &BTreeMap<String, Zone>,
 ) -> Result<Selector, PolicyError> {
     let (prefix, value) = value.split_once(':').ok_or_else(|| Validation {
@@ -492,19 +620,6 @@ fn parse_selector(
             });
         }
     };
-    if !position.allows(&selector) {
-        let allowed = match position {
-            Position::Source => "zone:, cidr:, identity:",
-            Position::Destination => "identity:, docker:, host:",
-        };
-        return Err(Validation {
-            code: ErrorCode::InvalidSelectorPosition,
-            message: format!(
-                "selector {value:?} is not valid as {}; allowed types: {allowed}",
-                position.as_str()
-            ),
-        });
-    }
     Ok(selector)
 }
 
@@ -819,6 +934,7 @@ fn selector_key(value: &Selector) -> String {
         Selector::Identity(v) => format!("identity:{v}"),
         Selector::Docker(v) => format!("docker:{v}"),
         Selector::Host(v) => format!("host:{v}"),
+        Selector::Any => "any".into(),
     }
 }
 
@@ -966,6 +1082,9 @@ fn selector_overlap(left: &Selector, right: &Selector) -> Overlap {
             }
         }
         (a, b) if a == b => Overlap::Proven,
+        // Schema v2 `any` contains every address, so it overlaps any CIDR.
+        // Symbolic selectors stay unknown: they may resolve to nothing.
+        (Selector::Any, Selector::Cidr(_)) | (Selector::Cidr(_), Selector::Any) => Overlap::Proven,
         _ => Overlap::Unknown,
     }
 }
@@ -980,6 +1099,7 @@ fn selector_covers(left: &Selector, right: &Selector) -> bool {
     match (left, right) {
         (a, b) if a == b => true,
         (Selector::Cidr(a), Selector::Cidr(b)) => a.contains(&b.network()),
+        (Selector::Any, Selector::Cidr(_)) => true,
         _ => false,
     }
 }

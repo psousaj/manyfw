@@ -585,9 +585,10 @@ pub(crate) fn matching_rules(
         };
         let port_matches = matches!(&rule.ports, crate::PortScope::Any)
             || matches!(&rule.ports, crate::PortScope::Specific(ranges) if ranges.iter().any(|r| r.start <= port && port <= r.end));
+        // Schema v2 `any` covers every source, so it matches a publication.
         let source_is_observable_for_publication = matches!(
             &rule.source,
-            Selector::Host(_) | Selector::Cidr(_) | Selector::Zone(_)
+            Selector::Host(_) | Selector::Cidr(_) | Selector::Zone(_) | Selector::Any
         );
         let source_family_matches = match (&rule.source, family) {
             (Selector::Cidr(network), crate::docker::IpFamily::Ipv4) => network.addr().is_ipv4(),

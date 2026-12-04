@@ -161,6 +161,7 @@ fn planner_input() -> PlannerInput {
                 action: Action::Allow,
                 priority: 10,
             }],
+            nat: Vec::new(),
         },
         observation: snapshot::ObservationSnapshot::compose(docker, host),
         backend: BackendCapabilityObservation {

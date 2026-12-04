@@ -554,6 +554,13 @@ pub enum BlockReason {
     ObservationIncomplete {
         detail: String,
     },
+    /// A policy schema v2 construct that a later stage of #65 (ADR-0007
+    /// "Delivery") implements. Until then the planner blocks it, so a v2
+    /// policy can never change what Apply does.
+    NotYetSupported {
+        stage: u32,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -774,6 +781,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             unknowns.push(format!("Docker target {selector} is unresolved"));
         }
     }
+    block_v2_only_policy_constructs(&input.policy, &mut reasons, &mut unknowns);
     let mut ownership = backend
         .observation
         .resources
@@ -860,6 +868,17 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     }
     for rule in &input.policy.rules {
         policy_priorities.insert(rule.priority);
+        if let Some((stage, detail)) = v2_only_rule_shape(rule) {
+            reasons.push(BlockReason::NotYetSupported { stage, detail });
+            continue;
+        }
+        if let Some(detail) = unresolved_v2_host(&input.policy, rule) {
+            reasons.push(BlockReason::Unknown {
+                detail: detail.clone(),
+            });
+            unknowns.push(detail);
+            continue;
+        }
         let paths = match &rule.destination {
             Selector::Host(selector) if selector.starts_with("local-address:") => {
                 let address = selector
@@ -1879,7 +1898,9 @@ fn rule_families(policy: &NormalizedPolicy, rule: &crate::Rule) -> Vec<AddressFa
                 }
             }
         }
-        Selector::Identity(_) | Selector::Docker(_) | Selector::Host(_) => {}
+        // `any` is blocked before planning (v2_only_rule_shape); it never
+        // narrows a family here.
+        Selector::Identity(_) | Selector::Docker(_) | Selector::Host(_) | Selector::Any => {}
     }
     families.into_iter().collect()
 }
@@ -2255,6 +2276,86 @@ fn require_capability(
 
 fn reason_key(reason: &BlockReason) -> String {
     format!("{reason:?}")
+}
+
+/// Policy-level schema v2 constructs that #65 stage 1 parses but does not
+/// plan (ADR-0007 "Delivery"). The planner is a public seam fed with JSON,
+/// so these checks look at the shapes themselves, whatever the declared
+/// version, except where only the v2 meaning differs from v1.
+fn block_v2_only_policy_constructs(
+    policy: &NormalizedPolicy,
+    reasons: &mut Vec<BlockReason>,
+    unknowns: &mut Vec<String>,
+) {
+    match policy.version {
+        1 => {}
+        2 => {
+            // Under v2 a deny default also closes inbound forwarded traffic
+            // (ADR-0007 4.1, 4.5). Planning it with v1's INPUT-only scope
+            // would silently enforce less than the policy says.
+            if policy.default_action != Action::Allow {
+                reasons.push(BlockReason::NotYetSupported {
+                    stage: 2,
+                    detail: "schema v2 default_action = \"deny\" also closes inbound forwarded traffic, which is not yet supported (#65 stage 2)".into(),
+                });
+            }
+        }
+        other => {
+            let detail = format!("policy schema version {other} is unsupported");
+            reasons.push(BlockReason::Unknown {
+                detail: detail.clone(),
+            });
+            unknowns.push(detail);
+        }
+    }
+    for entry in &policy.nat {
+        reasons.push(BlockReason::NotYetSupported {
+            stage: 4,
+            detail: format!("NAT entry {} is not yet supported (#65 stage 4)", entry.id),
+        });
+    }
+}
+
+/// The #65 stage implementing a rule shape v1 could not express, with the
+/// refusal; `None` for a shape the v1 planner already handles.
+fn v2_only_rule_shape(rule: &crate::Rule) -> Option<(u32, String)> {
+    let (stage, shape) = match (&rule.source, &rule.destination) {
+        (Selector::Host(_), _) => (3, "a host: source (locally generated traffic, OUTPUT)"),
+        (_, Selector::Any) => (3, "an any destination (OUTPUT)"),
+        (Selector::Docker(_), _) => (5, "a docker: source"),
+        (Selector::Any, _) => (2, "an any source"),
+        (_, Selector::Zone(_)) => (2, "a zone: destination"),
+        (_, Selector::Cidr(_)) => (2, "a cidr: destination"),
+        _ => return None,
+    };
+    Some((
+        stage,
+        format!(
+            "rule {}: {shape} is not yet supported (#65 stage {stage})",
+            rule.id
+        ),
+    ))
+}
+
+/// Schema v2 resolves exactly `host:self` and `host:local-address:<ip>`
+/// (ADR-0007 4.2); any other v2 host id is unresolved. v1 keeps planning
+/// other host ids as before.
+fn unresolved_v2_host(policy: &NormalizedPolicy, rule: &crate::Rule) -> Option<String> {
+    if policy.version < 2 {
+        return None;
+    }
+    match &rule.destination {
+        Selector::Host(id)
+            if id != crate::policy_v2::HOST_SELF
+                && !id.starts_with(crate::policy_v2::HOST_LOCAL_ADDRESS_PREFIX) =>
+        {
+            Some(format!(
+                "rule {}: host selector host:{id} is unresolved; schema v2 resolves only host:self and host:local-address:<ip>",
+                rule.id
+            ))
+        }
+        _ => None,
+    }
 }
 
 trait RuleExtensions {

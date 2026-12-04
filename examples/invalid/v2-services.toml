@@ -1,0 +1,13 @@
+# Schema version 2 removed the deprecated [services] syntax.
+version = 2
+default_action = "deny"
+
+[zones.tailscale]
+interfaces = ["tailscale0"]
+
+[services.postgres]
+target = "docker:postgres"
+allow = ["tailscale"]
+protocol = "tcp"
+ports = [5432]
+priority = 1000

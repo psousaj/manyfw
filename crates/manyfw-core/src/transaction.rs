@@ -164,7 +164,8 @@ impl TransactionPlan {
         let mut reasons = Vec::new();
         if let PlanApplicability::Blocked { reasons: blocked } = &plan.applicability {
             reasons.extend(blocked.iter().map(|reason| match reason {
-                crate::backend::BlockReason::Unknown { detail } => {
+                crate::backend::BlockReason::Unknown { detail }
+                | crate::backend::BlockReason::NotYetSupported { detail, .. } => {
                     format!("the plan is blocked: {detail}")
                 }
                 other => format!("the plan is blocked: {other:?}"),

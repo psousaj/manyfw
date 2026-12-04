@@ -593,3 +593,157 @@ fn global_color_option_styles_audit_and_explain_human_output() {
     assert!(explain_stdout.contains("Summary:"));
     assert!(explain_stdout.contains("runtime unknown"));
 }
+
+fn run_manyfw(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_manyfw"))
+        .args(args)
+        .output()
+        .expect("run manyfw")
+}
+
+#[test]
+fn check_accepts_the_v2_example_without_a_migration_notice() {
+    let output = run_manyfw(&["check", "--file", "../../examples/manyfw-v2.toml"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Valid schema v2 — 3 zones, 5 rules, 2 NAT entries"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Migration"), "{stdout}");
+}
+
+#[test]
+fn check_points_v1_policies_to_v2_with_an_info_diagnostic() {
+    let output = run_manyfw(&["check", "--file", "../../examples/manyfw.toml"]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first_line = stdout.lines().next().unwrap();
+    assert_eq!(first_line, "Valid schema v1 — 2 zones, 3 rules");
+    let migration = stdout
+        .lines()
+        .find(|line| line.starts_with("Info Migration: "))
+        .expect("migration diagnostic");
+    assert!(migration.contains("version 2"), "{migration}");
+    assert!(migration.ends_with("(version)"), "{migration}");
+}
+
+#[test]
+fn check_rejects_the_invalid_v2_examples() {
+    for (file, code) in [
+        (
+            "../../examples/invalid/v2-docker-source-deny.toml",
+            "InvalidAction",
+        ),
+        (
+            "../../examples/invalid/v2-any-destination.toml",
+            "InvalidSelectorPosition",
+        ),
+        ("../../examples/invalid/v2-nat-ipv6.toml", "InvalidNat"),
+        (
+            "../../examples/invalid/v2-services.toml",
+            "UnsupportedSchema",
+        ),
+    ] {
+        let output = run_manyfw(&["check", "--file", file]);
+        assert_eq!(output.status.code(), Some(1), "{file}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(code), "{file}: {stderr}");
+    }
+}
+
+#[test]
+fn plan_summary_shows_v2_rules_and_nat() {
+    let output = run_manyfw(&["plan", "-f", "../../examples/manyfw-v2.toml", "-F", "human"]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("PREVIEW ONLY"));
+    assert!(stdout.contains("the planner blocks every shape v1 could not express"));
+    assert!(stdout.contains("any -> host:local-address:203.0.113.10 TCP ports=443"));
+    assert!(stdout.contains("host:self -> any TCP ports=25 action=deny"));
+    assert!(stdout.contains(
+        "nat  game                         priority=10    dstnat dnat any -> host:local-address:203.0.113.10 UDP ports=27015 to=10.8.0.2 to_port=27015"
+    ), "{stdout}");
+    assert!(stdout.contains("srcnat masquerade cidr:10.8.0.0/24 -> zone:wan any protocol"));
+
+    let output = run_manyfw(&["plan", "-f", "../../examples/manyfw-v2.toml", "-F", "json"]);
+    assert!(output.status.success());
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["executable"], false);
+    assert_eq!(summary["policy"]["version"], 2);
+    assert_eq!(summary["policy"]["nat"].as_array().unwrap().len(), 2);
+    assert_eq!(summary["policy"]["nat"][0]["to_address"], "10.8.0.2");
+}
+
+#[test]
+fn plan_summary_json_is_unchanged_for_v1() {
+    let output = run_manyfw(&["plan", "-f", "../../examples/manyfw.toml", "-F", "json"]);
+    assert!(output.status.success());
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let policy = summary["policy"].as_object().unwrap();
+    assert_eq!(
+        policy.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["default_action", "rules", "version", "zones"]
+    );
+    // The migration notice belongs to `check` only.
+    assert!(
+        summary["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|diagnostic| diagnostic["code"] != "Migration")
+    );
+}
+
+#[test]
+fn plan_input_blocks_a_v2_policy_with_v2_only_shapes() {
+    let policy = manyfw_core::parse_and_normalize(include_str!("../../../examples/manyfw-v2.toml"))
+        .unwrap()
+        .policy;
+    let input = manyfw_core::backend::PlannerInput {
+        policy,
+        observation: manyfw_core::fixtures::empty_snapshot(),
+        backend: manyfw_core::backend::BackendCapabilityObservation {
+            observation: manyfw_core::backend::BackendObservation {
+                backend: manyfw_core::backend::BackendKind::Nftables,
+                mode: manyfw_core::backend::BackendMode::NativeNftables,
+                identity: "nft".into(),
+                version: None,
+                generation: 1,
+                hooks: Vec::new(),
+                resources: Vec::new(),
+                rules: Vec::new(),
+                ruleset: None,
+                limitations: Vec::new(),
+            },
+            capabilities: manyfw_core::fixtures::capabilities(
+                manyfw_core::backend::CapabilityState::Supported,
+            ),
+            family_limitations: Default::default(),
+            nft_runtime: Some(manyfw_core::fixtures::healthy_nft_runtime()),
+        },
+    };
+    let path =
+        std::env::temp_dir().join(format!("manyfw-plan-input-v2-{}.json", std::process::id()));
+    std::fs::write(&path, serde_json::to_vec(&input).unwrap()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+        .args(["plan", "--input"])
+        .arg(&path)
+        .output()
+        .expect("run manyfw plan");
+    let _ = std::fs::remove_file(&path);
+    assert!(output.status.success());
+    let bundle: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let reasons = bundle["plan"]["applicability"]["Blocked"]["reasons"]
+        .as_array()
+        .expect("the v2 plan is blocked");
+    let stages = reasons
+        .iter()
+        .filter_map(|reason| reason["NotYetSupported"]["stage"].as_u64())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(stages, std::collections::BTreeSet::from([2, 3, 4, 5]));
+}

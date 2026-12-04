@@ -36,16 +36,22 @@ governing decision and its residual risks are in
 [ADR-0005](adr/0005-scoped-experimental-nftables-apply.md#amendment-acceptance-2026-12-03)
 and the [nftables-by-default spec](specs/nftables-by-default.md). Schema
 details below describe that accepted experimental shape, not broader
-acceptance. CIDR
+acceptance. In schema v1, CIDR
 selectors remain source-only; arbitrary destination CIDRs are unsupported and
-refused, with no destination-CIDR schema expansion.
+refused. [Schema version 2](#schema-version-2) adds destination CIDRs and
+other shapes to the schema only; the planner refuses every one of them until
+the #65 stage that implements it.
 
 ## Schema version
 
-The policy schema remains TOML `version = 1`. This version is experimental and
-may receive breaking validation changes before a public stable contract exists.
-The Rust TOML parser follows the current TOML specification, but the parser
-version does not change the ManyFW policy schema version.
+The policy schema is TOML `version = 1` or `version = 2`. Both versions are
+experimental and may receive breaking validation changes before a public
+stable contract exists. Version 1 keeps its exact semantics, refusals and
+output; version 2 is defined by [ADR-0007](adr/0007-host-enforcement.md#4-policy-model-schema-version-2)
+and specified [below](#schema-version-2). Any other version is an
+`UnsupportedSchema` error. The Rust TOML parser follows the current TOML
+specification, but the parser version does not change the ManyFW policy
+schema version.
 
 Unknown fields are rejected. A policy must explicitly declare its behavior for
 traffic that matches no rule:
@@ -90,6 +96,7 @@ NormalizedPolicy {
   default_action: Action,
   zones: ordered zones,
   rules: ordered normalized rules,
+  nat: ordered NAT entries (schema v2 only; omitted from JSON when empty),
   diagnostics: ordered non-blocking diagnostics,
 }
 ```
@@ -105,19 +112,25 @@ Canonical selectors use an explicit type prefix:
 - `cidr:<CIDR>` — an IPv4 or IPv6 network/address;
 - `identity:<stable-id>` — a verifiable logical identity;
 - `docker:<stable-service-id>` — a Docker service identified by stable metadata;
-- `host:<stable-host-id>` — a host resource managed by ManyFW.
+- `host:<stable-host-id>` — a host resource managed by ManyFW;
+- `any` (schema v2 only) — a reserved bare selector meaning every IPv4 and
+  IPv6 address.
 
 The valid positions are:
 
-| Selector | Source | Destination |
-| --- | --- | --- |
-| `zone:` | yes | no |
-| `cidr:` | yes | no |
-| `identity:` | yes | yes |
-| `docker:` | no | yes |
-| `host:` | no | yes |
+| Selector | v1 source | v1 destination | v2 source | v2 destination |
+| --- | --- | --- | --- | --- |
+| `zone:` | yes | no | yes | yes |
+| `cidr:` | yes | no | yes | yes |
+| `identity:` | yes | yes | yes | yes |
+| `docker:` | no | yes | yes, `allow` only | yes |
+| `host:` | no | yes | yes (traffic from the host itself) | yes |
+| `any` | no (not a selector) | no | yes | only with a `host:` source |
 
 Position errors identify the selector, its position, and the allowed types.
+Schema v2 also refuses a `host:` source with a `host:` destination
+(local-to-local traffic) and a `docker:` source with a `docker:` destination
+(container-to-container traffic is out of scope), as `InvalidSelectorPosition`.
 Selectors are parsed into typed domain values; prefixes are not retained as
 unvalidated arbitrary strings. Empty, unknown, malformed, or ambiguous
 selectors fail validation. No selector is coerced into another type.
@@ -143,6 +156,11 @@ selectors. Interface selectors are either exact names or simple globs:
 interfaces = ["eth0", "enp*"]
 subnets = ["192.168.10.0/24", "2001:db8:10::/64"]
 ```
+
+In schema v1 `interfaces` is required and non-empty. In schema v2 both
+`interfaces` and `subnets` are optional, but a zone must list at least one
+interface or subnet (an empty list counts as absent); when it lists both, a
+packet must match both.
 
 The domain supports `*` (zero or more characters) and `?` (one character), but
 not regular expressions, character classes, shell expansion, or brace syntax.
@@ -239,7 +257,150 @@ impassable `LegacyMigrationRequired` error with the missing fields and a
 suggested `[[rules]]` equivalent. A valid legacy conversion emits a
 `LegacySyntax` warning. Legacy IDs share the global namespace with canonical
 IDs, and collisions are errors. Legacy support may be removed only in a future
-major schema version.
+major schema version; schema v2 removes it.
+
+## Schema version 2
+
+Schema version 2 is the policy model of
+[ADR-0007](adr/0007-host-enforcement.md) (#65). This release implements its
+**stage 1**: parsing, validation, and normalization only. The planner blocks
+every v2 construct that v1 cannot express (see
+[Planning v2 policies](#planning-v2-policies)), so a v2 policy cannot change
+what Apply does yet.
+
+```toml
+version = 2
+default_action = "deny"          # "allow" or "deny"
+
+[zones.office]
+subnets = ["198.51.100.0/24"]    # interfaces are optional in v2
+
+[[rules]]
+id = "ssh-office"
+source = "zone:office"
+destination = "host:self"
+protocol = "tcp"
+ports = [22]
+action = "allow"
+priority = 10
+
+[[rules]]
+id = "no-outbound-smtp"
+source = "host:self"
+destination = "any"
+protocol = "tcp"
+ports = [25]
+action = "deny"
+priority = 20
+
+[[nat]]
+id = "vpn-egress"
+chain = "srcnat"
+action = "masquerade"
+source = "cidr:10.8.0.0/24"
+destination = "any"
+priority = 10
+```
+
+[`examples/manyfw-v2.toml`](../examples/manyfw-v2.toml) uses every v2
+construct. Differences from v1:
+
+- **Default action.** `default_action` accepts only `allow` or `deny`
+  (`reject` is `InvalidDefaultAction`). Under v2, `deny` also closes inbound
+  *forwarded* traffic, including Docker-published ports (ADR-0007 4.1 and
+  4.5); output is accepted unless a rule says otherwise. This is why v2 is a
+  new schema version: the same text would silently change an existing v1
+  policy.
+- **No `[services]`.** The deprecated service syntax is an
+  `UnsupportedSchema` error; write explicit `[[rules]]`.
+- **Selectors and positions.** See the [selector table](#selectors). `any` is
+  written bare (`source = "any"`); every other selector keeps its prefix, and a
+  bare word other than `any` is `InvalidSelector`.
+- **Host ids.** `host:self` (any address of this host) and
+  `host:local-address:<ip>` (one observed local address) are the only host ids
+  v2 resolves. A `local-address` must be a unicast IPv4 or IPv6 address and is
+  stored in canonical form (`2001:DB8::1` becomes `2001:db8::1`); anything
+  else is `InvalidSelector`. Other host ids are structurally valid, but the
+  planner blocks them as unresolved. v1 keeps its behaviour: any host id is
+  accepted and planned as before.
+- **`docker:` source.** Only `action = "allow"`: a `deny` or `reject` is
+  `InvalidAction`, because a new container address would escape it
+  (ADR-0007 4.6).
+- **CIDR families.** An `icmp` rule refuses an IPv6 CIDR and an `icmpv6` rule
+  an IPv4 CIDR in the destination too, and a rule whose source and
+  destination CIDRs are different families is `InvalidCidr`.
+- **Overlap analysis.** `any` contains every CIDR, so it overlaps (and can
+  cover) a `cidr:` selector; overlaps with symbolic selectors stay
+  `UnknownOverlap`.
+
+### NAT entries
+
+`[[nat]]` declares a destination or source translation (ADR-0007 4.7). NAT is
+**IPv4-only** in this release.
+
+| Field | Required | Values |
+| --- | --- | --- |
+| `id` | yes | rule-id syntax; shares one namespace with `[[rules]]` ids (`DuplicateRuleId`), and `legacy.` stays reserved |
+| `chain` | yes | `dstnat` or `srcnat` |
+| `action` | yes | `dstnat`: `dnat` or `redirect`; `srcnat`: `snat` or `masquerade` |
+| `source` | yes | `zone:`, `cidr:`, or `any` |
+| `destination` | yes | `dstnat`: `host:`, `cidr:`, or `any`; `srcnat`: `zone:`, `cidr:`, or `any` |
+| `protocol` | `dstnat`: yes (`tcp` or `udp`); `srcnat`: optional (`tcp`, `udp`, or `icmp`) | absent on a `srcnat` entry means every protocol, and then `ports` and `port_scope` are refused |
+| `ports` / `port_scope` | as for rules; a `dstnat` entry must list `ports` (`port_scope = "any"` is refused) | single ports and ranges |
+| `to_address` | `dnat` and `snat`: yes; `redirect` and `masquerade`: refused | one unicast IPv4 address, not loopback (use `redirect`), unspecified, multicast, or broadcast |
+| `to_port` | `dnat` and `redirect`: optional; `snat` and `masquerade`: refused | one port, or a range whose length equals a single `ports` range, mapped one to one |
+| `priority` | yes | `u32`; lowest first within its chain |
+
+A `dstnat` destination cannot be a `zone:` because prerouting has no output
+interface yet, and a `srcnat` destination cannot be a `host:` because locally
+delivered traffic never reaches postrouting. IPv6 is refused wherever it
+appears (`InvalidNat`): an IPv6 `cidr:`, `host:local-address:`, or
+`to_address`, a referenced zone listing an IPv6 subnet, or `icmpv6`. Other
+NAT errors are `InvalidNat`, `MissingField`, `InvalidSelectorPosition`, and
+the shared port, protocol and id codes.
+
+Within one chain, two entries with the same match, priority and translation
+are `DuplicateRule`; a proven same-priority overlap with different
+translations is `Conflict`; an overlap that depends on symbolic selectors is
+an `UnknownOverlap` warning. Normalized NAT entries sort by chain (`dstnat`
+first), priority, source, destination, protocol, ports, action, translation,
+and id. Whether a target is a Docker container address, collisions with
+foreign translations, and forwarding sysctls are planner checks of a later
+stage.
+
+### Planning v2 policies
+
+The planner receives the normalized policy as JSON, so it judges the shapes
+themselves whatever version the input declares. Until the #65 stage that
+implements a shape, the plan is blocked with a typed
+`BlockReason::NotYetSupported { stage, detail }` whose detail says
+"not yet supported (#65 stage N)", and the rule is not planned:
+
+| Shape | Stage |
+| --- | --- |
+| v2 `default_action = "deny"` (also covers forwarded traffic) | 2 |
+| `any` source | 2 |
+| `zone:` or `cidr:` destination | 2 |
+| `host:` source, or `any` destination (OUTPUT) | 3 |
+| any `[[nat]]` entry | 4 |
+| `docker:` source | 5 |
+
+A v2 host id other than `host:self` or `host:local-address:<ip>` is blocked as
+an unresolved `BlockReason::Unknown`, and a policy version other than 1 or 2
+is blocked too. A v2 policy that uses only v1-expressible shapes with
+`default_action = "allow"` (including `host:self` destinations and zones that
+list only subnets) produces exactly the plan of the equivalent v1 policy; only
+the input fingerprint differs, because it covers the version.
+
+### Migrating from v1
+
+`manyfw check` on a v1 policy prints one non-blocking `Info Migration`
+diagnostic pointing to schema v2. It is printed by `check` only and is not
+part of the normalized report, so `plan --file` output and the JSON forms of
+v1 policies are unchanged. To migrate: set `version = 2`, rewrite any
+`[services]` as `[[rules]]`, replace `reject` defaults, name host
+destinations `host:self` or `host:local-address:<ip>`, and review what a
+`deny` default now closes.
 
 ## IDs and normalized ordering
 
@@ -282,8 +443,9 @@ Diagnostic {
 Diagnostic codes include `LegacySyntax`, `Migration`, `BroadPortScope`,
 `Redundant`, and `UnknownOverlap`. Errors such as malformed TOML, invalid
 schema, missing required fields, unsupported selectors/protocols, conflicts,
-duplicates, and migration failures are structured `PolicyError` values with
-stable codes and actionable context.
+duplicates, migration failures, and invalid schema v2 NAT entries
+(`InvalidNat`) are structured `PolicyError` values with stable codes and
+actionable context.
 
 Diagnostics sort deterministically by code, involved IDs, source location, and
 message. Source locations refer to the original TOML and are not part of
@@ -299,12 +461,16 @@ there is no repository-relative default policy path.
 
 - `manyfw check --file <path>` parses and normalizes a policy, prints warnings
   and informational diagnostics, and exits zero for valid policies with
-  warnings. It exits nonzero for any `PolicyError`.
+  warnings. It exits nonzero for any `PolicyError`. For a v1 policy it also
+  prints the `Info Migration` diagnostic described in
+  [Migrating from v1](#migrating-from-v1); for a v2 policy with NAT entries
+  its summary line also counts them.
 - `manyfw plan --file <path> [-F|--format auto|human|json]` remains a read-only
   policy summary and is not an executable kernel ruleset. The default is the
   human summary; `json` emits `{"version":1,"kind":"policy_summary",
-  "executable":false,...}` with the normalized policy and diagnostics. `--file`
-  and `--input` are mutually exclusive.
+  "executable":false,...}` with the normalized policy and diagnostics. A v2
+  summary also lists NAT entries and notes that the planner blocks v2-only
+  shapes. `--file` and `--input` are mutually exclusive.
 - `manyfw audit --file <policy> --snapshot <snapshot.json> [-F|--format auto|human|json]`
   evaluates a policy against a previously collected, sanitized observation
   snapshot. It performs no live or privileged collection. A valid complete or
@@ -666,6 +832,8 @@ stable.
   disposable-KVM scope described in the security and architecture documents;
   it is not supported on development or production hosts.
 - Reachability proofs or claims that a policy protects a host.
+- Planning or enforcing schema v2 constructs that v1 cannot express (FORWARD
+  allows and defaults, OUTPUT, NAT, `docker:` sources): #65 stages 2–5.
 
 Future planners must verify target resolution, backend capabilities, effective
 managed scope, unresolved overlaps, and ownership boundaries before producing

@@ -29,6 +29,7 @@ fn input(capability: CapabilityState) -> PlannerInput {
             action: Action::Allow,
             priority: 10,
         }],
+        nat: Vec::new(),
     };
     let observation = BackendObservation {
         backend: BackendKind::Nftables,
@@ -2916,4 +2917,299 @@ fn packet_suite_local_sources_note_matches_the_planner() {
         .strip_suffix(&note)
         .unwrap_or_else(|| panic!("{detail}"));
     assert!(!base.contains(" ["), "{detail}");
+}
+
+// Policy schema v2, #65 stage 1: the planner blocks every v2-only shape and
+// plans every v1-expressible v2 policy exactly like its v1 equivalent.
+
+const PLANNER_GOLDEN_SCENARIOS: [&str; 17] = [
+    "host-only",
+    "nft-runtime-missing-nf-tables",
+    "nft-runtime-missing-binary",
+    "nft-runtime-old",
+    "docker-iptables",
+    "docker-iptables-without-docker-user",
+    "docker-native-nftables",
+    "docker-unknown-firewall-mode",
+    "docker-userland-proxy",
+    "mixed-managers",
+    "conflicting-hook-priorities",
+    "unknown-capability",
+    "foreign-drop-v4-before",
+    "foreign-drop-v4-after",
+    "foreign-drop-v6",
+    "foreign-drop-possible",
+    "foreign-drop-redundant",
+];
+
+/// The plan without its input fingerprint, which covers the policy version.
+fn without_fingerprint(plan: DiagnosticPlan) -> DiagnosticPlan {
+    DiagnosticPlan {
+        preconditions: Preconditions {
+            input_fingerprint: String::new(),
+            ..plan.preconditions
+        },
+        ..plan
+    }
+}
+
+fn blocked_reasons(plan: &DiagnosticPlan) -> Vec<BlockReason> {
+    match &plan.applicability {
+        PlanApplicability::Applicable => Vec::new(),
+        PlanApplicability::Blocked { reasons } => reasons.clone(),
+    }
+}
+
+/// The input with every host id that schema v2 does not resolve renamed to
+/// `host:self`, which v1 plans exactly like any other generic host id.
+fn with_v2_host_ids(mut input: PlannerInput) -> PlannerInput {
+    for rule in &mut input.policy.rules {
+        if let Selector::Host(id) = &mut rule.destination {
+            if !id.starts_with("local-address:") {
+                *id = "self".into();
+            }
+        }
+    }
+    input
+}
+
+#[test]
+fn v2_policies_with_v1_shapes_plan_exactly_like_v1() {
+    let mut compared_applicable = 0;
+    for name in PLANNER_GOLDEN_SCENARIOS {
+        for default_action in [Action::Allow, Action::Deny] {
+            let mut v1 = with_v2_host_ids(planner_golden_input(name));
+            v1.policy.default_action = default_action;
+            let mut v2 = v1.clone();
+            v2.policy.version = 2;
+            let v1_plan = Planner::plan(&v1);
+            let v2_plan = Planner::plan(&v2);
+            assert_ne!(
+                v1_plan.preconditions.input_fingerprint, v2_plan.preconditions.input_fingerprint,
+                "{name}: the fingerprint must cover the schema version"
+            );
+            if default_action == Action::Allow {
+                if v1_plan.applicability == PlanApplicability::Applicable {
+                    compared_applicable += 1;
+                }
+                assert_eq!(
+                    without_fingerprint(v2_plan),
+                    without_fingerprint(v1_plan),
+                    "{name}"
+                );
+                continue;
+            }
+            // A v2 deny default also closes forwarded traffic: blocked, with
+            // every other part of the plan unchanged.
+            let mut expected = blocked_reasons(&v1_plan);
+            expected.push(BlockReason::NotYetSupported {
+                stage: 2,
+                detail: "schema v2 default_action = \"deny\" also closes inbound forwarded traffic, which is not yet supported (#65 stage 2)".into(),
+            });
+            expected.sort_by_key(reason_key);
+            assert_eq!(blocked_reasons(&v2_plan), expected, "{name}");
+            assert_eq!(v2_plan.operations, v1_plan.operations, "{name}");
+            assert_eq!(v2_plan.unknowns, v1_plan.unknowns, "{name}");
+            assert_eq!(v2_plan.ownership, v1_plan.ownership, "{name}");
+        }
+    }
+    assert!(compared_applicable >= 3, "{compared_applicable}");
+}
+
+fn v2_policy(rules: &str) -> NormalizedPolicy {
+    crate::parse_and_normalize(&format!(
+        "version = 2\ndefault_action = \"allow\"\n\n[zones.lan]\ninterfaces = [\"eth0\"]\n\n{rules}"
+    ))
+    .unwrap()
+    .policy
+}
+
+fn v2_rule(source: &str, destination: &str, action: &str) -> String {
+    format!(
+        "[[rules]]\nid = \"r1\"\nsource = \"{source}\"\ndestination = \"{destination}\"\nprotocol = \"tcp\"\nports = [22]\naction = \"{action}\"\npriority = 10\n"
+    )
+}
+
+#[test]
+fn toml_v1_and_v2_policies_with_v1_shapes_plan_alike() {
+    let v1 = crate::parse_and_normalize(&format!(
+        "version = 1\ndefault_action = \"allow\"\n\n[zones.lan]\ninterfaces = [\"eth0\"]\n\n{}",
+        v2_rule("zone:lan", "host:self", "allow")
+    ))
+    .unwrap()
+    .policy;
+    let v2 = v2_policy(&v2_rule("zone:lan", "host:self", "allow"));
+    assert_eq!(
+        NormalizedPolicy {
+            version: 1,
+            ..v2.clone()
+        },
+        v1
+    );
+    let mut v1_input = input(CapabilityState::Supported);
+    v1_input.policy = v1;
+    let mut v2_input = v1_input.clone();
+    v2_input.policy = v2;
+    let v2_plan = Planner::plan(&v2_input);
+    assert_eq!(v2_plan.applicability, PlanApplicability::Applicable);
+    assert_eq!(
+        without_fingerprint(v2_plan),
+        without_fingerprint(Planner::plan(&v1_input))
+    );
+}
+
+fn plan_v2(policy: NormalizedPolicy) -> DiagnosticPlan {
+    let mut fixture = input(CapabilityState::Supported);
+    fixture.policy = policy;
+    Planner::plan(&fixture)
+}
+
+#[test]
+fn planner_blocks_each_v2_only_rule_shape() {
+    for (source, destination, action, stage) in [
+        ("any", "host:self", "allow", 2),
+        ("zone:lan", "zone:lan", "allow", 2),
+        ("zone:lan", "cidr:192.0.2.0/24", "allow", 2),
+        ("any", "docker:web", "allow", 2),
+        ("host:self", "cidr:192.0.2.0/24", "deny", 3),
+        ("host:self", "any", "deny", 3),
+        ("host:self", "docker:web", "allow", 3),
+        ("docker:web", "host:self", "allow", 5),
+        ("docker:web", "cidr:192.0.2.0/24", "allow", 5),
+    ] {
+        let plan = plan_v2(v2_policy(&v2_rule(source, destination, action)));
+        let reasons = blocked_reasons(&plan);
+        assert!(
+            reasons.iter().any(|reason| matches!(
+                reason,
+                BlockReason::NotYetSupported { stage: actual, detail }
+                    if *actual == stage
+                        && detail.contains("rule r1")
+                        && detail.contains(&format!("not yet supported (#65 stage {stage})"))
+            )),
+            "{source} -> {destination}: {reasons:?}"
+        );
+        assert!(
+            !plan.operations.iter().any(|operation| matches!(
+                operation,
+                PlanOperation::EnsureRule { rule_id, .. } if rule_id == "r1"
+            )),
+            "{source} -> {destination}: a blocked shape is never planned"
+        );
+        let refusals = crate::transaction::TransactionPlan::refusal_reasons(&plan);
+        assert!(
+            refusals
+                .iter()
+                .any(|refusal| refusal.contains("not yet supported (#65 stage")),
+            "{refusals:?}"
+        );
+    }
+}
+
+#[test]
+fn planner_blocks_v2_shapes_whatever_the_declared_version() {
+    // The planner is a JSON seam: a v1-labelled input with v2 shapes is
+    // blocked just the same.
+    let mut policy = v2_policy(&v2_rule("any", "host:self", "allow"));
+    policy.version = 1;
+    let reasons = blocked_reasons(&plan_v2(policy));
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| matches!(reason, BlockReason::NotYetSupported { stage: 2, .. })),
+        "{reasons:?}"
+    );
+}
+
+#[test]
+fn planner_blocks_nat_entries() {
+    let policy = v2_policy(&format!(
+        "{}\n[[nat]]\nid = \"game\"\nchain = \"dstnat\"\naction = \"dnat\"\nsource = \"any\"\ndestination = \"host:self\"\nprotocol = \"udp\"\nports = [27015]\nto_address = \"10.8.0.2\"\npriority = 10\n\n[[nat]]\nid = \"out\"\nchain = \"srcnat\"\naction = \"masquerade\"\nsource = \"cidr:10.8.0.0/24\"\ndestination = \"any\"\npriority = 10\n",
+        v2_rule("zone:lan", "host:self", "allow")
+    ));
+    let plan = plan_v2(policy);
+    let reasons = blocked_reasons(&plan);
+    for id in ["game", "out"] {
+        assert!(
+            reasons.contains(&BlockReason::NotYetSupported {
+                stage: 4,
+                detail: format!("NAT entry {id} is not yet supported (#65 stage 4)"),
+            }),
+            "{reasons:?}"
+        );
+    }
+    // The v1-expressible rule is still planned for review.
+    assert!(plan.operations.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::EnsureRule { rule_id, .. } if rule_id == "r1"
+    )));
+}
+
+#[test]
+fn planner_blocks_v2_deny_default_and_unresolved_v2_host_ids() {
+    let mut policy = v2_policy(&v2_rule("zone:lan", "host:self", "allow"));
+    policy.default_action = Action::Deny;
+    assert!(blocked_reasons(&plan_v2(policy)).iter().any(|reason| matches!(
+        reason,
+        BlockReason::NotYetSupported { stage: 2, detail } if detail.contains("default_action")
+    )));
+
+    let plan = plan_v2(v2_policy(&v2_rule("zone:lan", "host:service", "allow")));
+    let detail = "rule r1: host selector host:service is unresolved; schema v2 resolves only host:self and host:local-address:<ip>";
+    assert!(blocked_reasons(&plan).contains(&BlockReason::Unknown {
+        detail: detail.into()
+    }));
+    assert!(plan.unknowns.iter().any(|unknown| unknown == detail));
+
+    // v1 keeps planning any host id.
+    let mut v1 = input(CapabilityState::Supported);
+    v1.policy.default_action = Action::Allow;
+    assert_eq!(
+        v1.policy.rules[0].destination,
+        Selector::Host("service".into())
+    );
+    assert_eq!(
+        Planner::plan(&v1).applicability,
+        PlanApplicability::Applicable
+    );
+}
+
+#[test]
+fn planner_blocks_unknown_policy_versions() {
+    let mut policy = v2_policy(&v2_rule("zone:lan", "host:self", "allow"));
+    policy.version = 3;
+    assert!(
+        blocked_reasons(&plan_v2(policy)).contains(&BlockReason::Unknown {
+            detail: "policy schema version 3 is unsupported".into()
+        })
+    );
+}
+
+#[test]
+fn planner_plans_v2_local_address_like_v1() {
+    let address: IpAddr = "192.0.2.10".parse().unwrap();
+    let mut v1 = input(CapabilityState::Supported);
+    v1.policy.default_action = Action::Allow;
+    v1.policy.zones.get_mut("lan").unwrap().subnets = vec!["192.0.2.0/24".parse().unwrap()];
+    v1.policy.rules[0].destination = Selector::Host(format!("local-address:{address}"));
+    let mut host = v1.observation.host();
+    host.addresses.records.push(crate::host::InterfaceAddress {
+        interface_index: Some(1),
+        interface_name: Some("eth0".into()),
+        address,
+        prefix_length: Some(24),
+        scope: crate::host::AddressScope::Global,
+    });
+    v1.observation = snapshot::ObservationSnapshot::compose(v1.observation.docker(), host);
+    let mut v2 = v1.clone();
+    v2.policy.version = 2;
+    let v1_plan = Planner::plan(&v1);
+    assert!(v1_plan.operations.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::EnsureRule { host_address, .. } if **host_address == Some(address)
+    )));
+    assert_eq!(
+        without_fingerprint(Planner::plan(&v2)),
+        without_fingerprint(v1_plan)
+    );
 }

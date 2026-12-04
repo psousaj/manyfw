@@ -130,6 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 action: Action::Deny,
                 priority: 10,
             }],
+            nat: Vec::new(),
         },
         observation: snapshot,
         backend: BackendCapabilityObservation {

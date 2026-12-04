@@ -66,6 +66,7 @@ fn policy() -> NormalizedPolicy {
         default_action: Action::Deny,
         zones: Default::default(),
         rules: Vec::new(),
+        nat: Vec::new(),
     }
 }
 

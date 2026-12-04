@@ -66,6 +66,7 @@ fn empty_policy() -> NormalizedPolicy {
         default_action: Action::Deny,
         zones: Default::default(),
         rules: Vec::new(),
+        nat: Vec::new(),
     }
 }
 
@@ -698,6 +699,7 @@ fn policy_summary_reports_distinct_endpoint_actions_instead_of_one_action() {
             default_action: Action::Deny,
             zones: Default::default(),
             rules: Vec::new(),
+            nat: Vec::new(),
         },
         Some("docker:demo/api"),
         &paths,
