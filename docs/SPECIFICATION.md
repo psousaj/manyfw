@@ -329,7 +329,8 @@ construct. Differences from v1:
 - **Host ids.** `host:self` (any address of this host) and
   `host:local-address:<ip>` (one observed local address) are the only host ids
   v2 resolves. A `local-address` must be a unicast IPv4 or IPv6 address (not
-unspecified, multicast, or the limited broadcast `255.255.255.255`) and is
+unspecified, multicast, or the limited broadcast `255.255.255.255`; the
+planner applies the same test to a v2 planner input) and is
   stored in canonical form (`2001:DB8::1` becomes `2001:db8::1`); anything
   else is `InvalidSelector`. Other host ids are structurally valid, but the
   planner blocks them as unresolved. v1 keeps its behaviour: any host id is
@@ -370,8 +371,9 @@ appears (`InvalidNat`): an IPv6 `cidr:`, `host:local-address:`, or
 NAT errors are `InvalidNat`, `MissingField`, `InvalidSelectorPosition`, and
 the shared port, protocol and id codes.
 
-Within one chain, two entries with the same match, priority and translation
-are `DuplicateRule`; a proven same-priority overlap whose translations differ
+Within one chain, two entries with the same match, priority and effective
+translation are `DuplicateRule` (a `dnat` without `to_port` and one mapping
+`8000-8010` to `"8000-8010"` are duplicates); a proven same-priority overlap whose translations differ
 on some port both entries match is `Conflict`. Translations are compared as
 the effective mapping of each port of the overlap, not as written: `8000-8010`
 to `to_port = "9000-9010"` and `8005-8015` to the same `to_port` conflict

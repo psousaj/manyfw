@@ -884,9 +884,18 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 let address = selector
                     .strip_prefix("local-address:")
                     .and_then(|value| value.parse::<IpAddr>().ok());
+                // v1 keeps its check; v2 shares validation's unicast
+                // predicate, so a hand-built v2 input cannot name the limited
+                // broadcast address either.
+                let usable = |address: &IpAddr| {
+                    if input.policy.version >= 2 {
+                        crate::policy_v2::is_unicast_local_address(*address)
+                    } else {
+                        !address.is_unspecified() && !address.is_multicast()
+                    }
+                };
                 match address.filter(|address| {
-                    !address.is_unspecified()
-                        && !address.is_multicast()
+                    usable(address)
                         && host_snapshot
                             .addresses
                             .records

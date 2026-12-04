@@ -906,3 +906,27 @@ fn an_unsupported_version_is_refused_before_its_fields_are_decoded() {
         ErrorCode::MissingField
     );
 }
+
+#[test]
+fn nat_duplicates_compare_effective_translations() {
+    let dnat = |id: &str, to_port: &str| {
+        format!(
+            "[[nat]]\nid = \"{id}\"\nchain = \"dstnat\"\naction = \"dnat\"\nsource = \"any\"\ndestination = \"host:self\"\nprotocol = \"tcp\"\nports = [\"8000-8010\"]\nto_address = \"10.0.0.2\"\n{to_port}priority = 1\n"
+        )
+    };
+    // Keeping the port and mapping 8000-8010 one to one onto 8000-8010 are
+    // the same translation of the same matches.
+    let duplicate = v2(&format!(
+        "{}\n{}",
+        dnat("keep", ""),
+        dnat("mapped", "to_port = \"8000-8010\"\n")
+    ));
+    assert_eq!(error(&duplicate), ErrorCode::DuplicateRule);
+    // A different effective mapping of the same matches is a conflict.
+    let conflict = v2(&format!(
+        "{}\n{}",
+        dnat("keep", ""),
+        dnat("shifted", "to_port = \"9000-9010\"\n")
+    ));
+    assert_eq!(error(&conflict), ErrorCode::Conflict);
+}

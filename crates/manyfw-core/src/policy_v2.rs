@@ -191,14 +191,21 @@ fn canonical_host_id(id: &str) -> Result<String, PolicyError> {
         code: ErrorCode::InvalidSelector,
         message: format!("host:local-address requires an IP address, got {address:?}"),
     })?;
-    let broadcast = matches!(parsed, IpAddr::V4(address) if address.is_broadcast());
-    if parsed.is_unspecified() || parsed.is_multicast() || broadcast {
+    if !is_unicast_local_address(parsed) {
         return Err(Validation {
             code: ErrorCode::InvalidSelector,
             message: format!("host:local-address must name a unicast local address, got {parsed}"),
         });
     }
     Ok(format!("{HOST_LOCAL_ADDRESS_PREFIX}{parsed}"))
+}
+
+/// Whether `address` may be a v2 `host:local-address`: not unspecified,
+/// multicast, or the IPv4 limited broadcast. Validation and the planner
+/// share it, so a hand-built v2 planner input cannot name one either.
+pub(crate) fn is_unicast_local_address(address: IpAddr) -> bool {
+    let broadcast = matches!(address, IpAddr::V4(address) if address.is_broadcast());
+    !address.is_unspecified() && !address.is_multicast() && !broadcast
 }
 
 /// Schema v2 rule checks beyond the shared v1 field validation (ADR-0007
@@ -609,12 +616,6 @@ fn sort_nat(nat: &mut [NatRule]) {
     });
 }
 
-fn same_translation(left: &NatRule, right: &NatRule) -> bool {
-    left.action == right.action
-        && left.to_address == right.to_address
-        && left.to_port == right.to_port
-}
-
 /// How an entry maps a matched destination port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PortMap {
@@ -717,7 +718,9 @@ fn analyze_nat(nat: &[NatRule]) -> Result<Vec<Diagnostic>, PolicyError> {
                 && left.protocol == right.protocol
                 && left.ports == right.ports
                 && left.priority == right.priority
-                && same_translation(left, right)
+                // Same matches: equal effective translations (compared per
+                // port, not as written) make the entries duplicates.
+                && translations_agree(left, right)
             {
                 return Err(Validation {
                     code: ErrorCode::DuplicateRule,

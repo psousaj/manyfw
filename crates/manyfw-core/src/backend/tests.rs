@@ -3248,6 +3248,23 @@ fn planner_blocks_unknown_policy_versions() {
 #[test]
 fn planner_plans_v2_local_address_like_v1() {
     let address: IpAddr = "192.0.2.10".parse().unwrap();
+    let v1 = local_address_input(address);
+    let mut v2 = v1.clone();
+    v2.policy.version = 2;
+    let v1_plan = Planner::plan(&v1);
+    assert!(v1_plan.operations.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::EnsureRule { host_address, .. } if **host_address == Some(address)
+    )));
+    assert_eq!(
+        without_fingerprint(Planner::plan(&v2)),
+        without_fingerprint(v1_plan)
+    );
+}
+
+/// A v1 planner input whose rule names `host:local-address:<address>`, with
+/// that address observed on the host.
+fn local_address_input(address: IpAddr) -> PlannerInput {
     let mut v1 = input(CapabilityState::Supported);
     v1.policy.default_action = Action::Allow;
     v1.policy.zones.get_mut("lan").unwrap().subnets = vec!["192.0.2.0/24".parse().unwrap()];
@@ -3261,16 +3278,50 @@ fn planner_plans_v2_local_address_like_v1() {
         scope: crate::host::AddressScope::Global,
     });
     v1.observation = snapshot::ObservationSnapshot::compose(v1.observation.docker(), host);
+    v1
+}
+
+#[test]
+fn v2_planner_refuses_a_limited_broadcast_local_address_that_v1_keeps_planning() {
+    use crate::transaction::TransactionPlan;
+    let broadcast: IpAddr = "255.255.255.255".parse().unwrap();
+    let v1 = local_address_input(broadcast);
+    // v1 behaviour is unchanged: an observed address that is neither
+    // unspecified nor multicast is planned.
+    assert!(
+        Planner::plan(&v1)
+            .operations
+            .iter()
+            .any(|operation| matches!(
+                operation,
+                PlanOperation::EnsureRule { host_address, .. } if **host_address == Some(broadcast)
+            ))
+    );
+    // v2 shares validation's unicast predicate: blocked, and no transaction.
     let mut v2 = v1.clone();
     v2.policy.version = 2;
-    let v1_plan = Planner::plan(&v1);
-    assert!(v1_plan.operations.iter().any(|operation| matches!(
+    let plan = Planner::plan(&v2);
+    assert!(
+        blocked_reasons(&plan).iter().any(|reason| matches!(
+            reason,
+            BlockReason::Unknown { detail } if detail.contains("local Host address binding for rule r1")
+        )),
+        "{:?}",
+        plan.applicability
+    );
+    assert!(!plan.operations.iter().any(|operation| matches!(
         operation,
-        PlanOperation::EnsureRule { host_address, .. } if **host_address == Some(address)
+        PlanOperation::EnsureRule { host_address, .. } if **host_address == Some(broadcast)
     )));
-    assert_eq!(
-        without_fingerprint(Planner::plan(&v2)),
-        without_fingerprint(v1_plan)
+    assert!(
+        TransactionPlan::from_planner_input(
+            &v2,
+            "tx".into(),
+            "domain".into(),
+            "fingerprint".into(),
+            10,
+        )
+        .is_err()
     );
 }
 
