@@ -1657,8 +1657,35 @@ issue55_docker_scenarios() {
     issue55_forward_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
     issue55_hostfwd add "$issue55_forward_port"
     issue55_hostfwd_added=yes
-    issue55_reachable "$issue55_forward_port" 20 \
-        || die 'the issue #55 listener on tcp/65436 is not reachable before the foreign drop'
+    # The listener starts asynchronously; wait until it listens before the
+    # first reachability probe, and record the guest's view on failure.
+    issue55_listening=no
+    for _ in $(seq 1 "$(scaled 20)"); do
+        if vm_ssh sudo ss -Hltn 'sport = :65436' | grep -q .; then
+            issue55_listening=yes
+            break
+        fi
+        sleep 1
+    done
+    [[ "$issue55_listening" == yes ]] || {
+        vm_ssh sudo systemctl status mfw-issue55-listener.service --no-pager \
+            >"$evidence/issue55-listener-status.txt" 2>&1 || true
+        die 'the issue #55 listener on tcp/65436 did not start'
+    }
+    issue55_reachable_before=no
+    for _ in $(seq 1 5); do
+        if issue55_reachable "$issue55_forward_port" 5; then
+            issue55_reachable_before=yes
+            break
+        fi
+        sleep 1
+    done
+    [[ "$issue55_reachable_before" == yes ]] || {
+        vm_ssh sudo nft --json list ruleset >"$evidence/issue55-unreachable-ruleset.json" 2>&1 || true
+        curl --silent --show-error --max-time 5 "http://127.0.0.1:$issue55_forward_port/" \
+            >"$evidence/issue55-unreachable-curl.txt" 2>&1 || true
+        die 'the issue #55 listener on tcp/65436 is not reachable before the foreign drop'
+    }
     issue55_foreign_table_added=yes
     vm_ssh sudo /usr/sbin/nft -f - <<'NFT'
 add table inet issue55_foreign

@@ -47,7 +47,7 @@ tables, xtables parameters come from the `iptables-save -c` dump only when
 the whole table correlates with the nft listing. Readable iptables-legacy
 user chains are followed the same way. The model and its soundness
 arguments are in the [nftables-by-default spec](specs/nftables-by-default.md#conflict-analysis-path-model-and-decisions-issue-55).
-Two scope decisions are **pending owner confirmation**, each one constant in
+Two scope decisions were **confirmed by the owner (2026-12-03)**, each one constant in
 `crates/manyfw-core/src/backend/paths.rs`: a TCP or UDP allow is analysed
 for the `new`, `established`, and `related` packets of the connections it
 admits, so a foreign drop of `invalid` or `untracked` packets does not refuse

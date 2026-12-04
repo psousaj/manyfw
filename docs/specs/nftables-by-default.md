@@ -137,7 +137,7 @@ ever compared as names. Uncertainty is never reported as safety: a finding
 on a path that crossed anything this model cannot decide is a blocking
 possible conflict.
 
-Two scope decisions below are **pending owner confirmation**; each is one
+Two scope decisions below were **confirmed by the owner (2026-12-03)**; each is one
 named constant in `crates/manyfw-core/src/backend/paths.rs`, so it can be
 flipped in one place: `TRANSPORT_CONNTRACK_SCOPE` (the conntrack states of
 TCP/UDP allows) and `LOCAL_ORIGIN_SOURCES_ONLY_LOCAL` (the sources of locally
@@ -164,7 +164,7 @@ generated traffic).
   and conntrack leaves neighbour discovery and multicast listener messages
   (ICMPv6 types 130-136 and 143) untracked and unmatched replies or errors
   invalid, so those allows are analysed in all five states. *Scope decision,
-  pending owner confirmation:* a TCP or UDP allow is analysed for the
+  confirmed by the owner (2026-12-03):* a TCP or UDP allow is analysed for the
   packets of the connections it admits (`new`, `established`, `related`); a
   drop of `invalid` packets (conntrack could not attach them to a valid
   connection) or of `untracked` ones (marked by a `notrack` or `CT
@@ -175,7 +175,7 @@ generated traffic).
   back, PREROUTING and INPUT. Each base chain on a path is evaluated on its
   own (an `accept` ends only its own base chain). Chains on a hook this model
   cannot place are on every path and make every finding possible. *Scope
-  decision, pending owner confirmation:* locally generated traffic carries a
+  decision, confirmed by the owner (2026-12-03):* locally generated traffic carries a
   source address this host holds; sending from another one needs a forged
   bind (`IP_FREEBIND`, `IP_TRANSPARENT`, raw sockets, `ip_nonlocal_bind`),
   which is not the traffic an allow scoped to another host's address
@@ -346,7 +346,9 @@ and no-op statements is skipped whatever it matches.
 
 - Decision 4: re-injection and local delivery outside the local routing
   table are not modelled.
-- The two scope decisions above await owner confirmation.
+- The two owner-confirmed scope decisions above: a foreign drop of `invalid`
+  or `untracked` TCP/UDP packets, and traffic sent from a forged local source
+  address, are outside the analysis.
 - Unmodelled read-only matches (`ct status`, `fib` other than the
   destination type, `meta mark`, set lookups, `oifname`, ICMP types, source
   ports, `ip6 nexthdr`) are undecided, so a drop or reject behind them is a

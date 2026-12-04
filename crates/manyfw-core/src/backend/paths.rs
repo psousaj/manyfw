@@ -51,7 +51,7 @@ pub struct ForeignRuleset {
     pub local_addresses: Option<Vec<IpAddr>>,
 }
 
-/// SCOPE DECISION PENDING OWNER CONFIRMATION (issue #55, packet-verdicts
+/// SCOPE DECISION CONFIRMED BY THE OWNER 2026-12-03 (issue #55, packet-verdicts
 /// run 47208229015): locally generated traffic carries a source address this
 /// host holds. A process can send from another address only by forging it
 /// (`IP_FREEBIND`, `IP_TRANSPARENT`, raw sockets, or the `ip_nonlocal_bind`
@@ -823,7 +823,7 @@ impl<'a> Allow<'a> {
 
 /// Conntrack states of the TCP/UDP traffic an allow is analysed for.
 ///
-/// SCOPE DECISION PENDING OWNER CONFIRMATION (issue #55): a TCP or UDP allow
+/// SCOPE DECISION CONFIRMED BY THE OWNER 2026-12-03 (issue #55): a TCP or UDP allow
 /// is analysed for the packets of the connections it admits (`new`,
 /// `established`, `related`). A foreign drop of `invalid` packets (which
 /// conntrack could not attach to a valid connection) or of `untracked` ones
