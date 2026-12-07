@@ -745,6 +745,12 @@ fn run_apply(
     if !output_warnings.is_empty() {
         report["output_warnings"] = serde_json::to_value(&output_warnings)?;
     }
+    // ADR-0007 4.7: the translations and the accepts they derive, listed
+    // only for a plan with a `[[nat]]` entry.
+    let translations = bundle_translations(&bundle);
+    if !translations.is_empty() {
+        report["translations"] = serde_json::to_value(&translations)?;
+    }
     println!("{report}");
     Ok(())
 }
@@ -765,6 +771,17 @@ fn apply_composition(forward: bool, output: bool) -> &'static str {
             "INPUT and OUTPUT: drops are terminal for packets reaching their hook; accepts do not override foreign drops or guarantee reachability; output is accepted unless a rule says otherwise"
         }
     }
+}
+
+/// The bundle's NAT translations and derived accepts, one line each, in
+/// plan order (#65 stage 4); empty without a `[[nat]]` entry.
+fn bundle_translations(bundle: &ApplyBundle) -> Vec<String> {
+    bundle
+        .plan
+        .operations
+        .iter()
+        .filter_map(manyfw_core::backend::translation_summary)
+        .collect()
 }
 
 /// Whether the bundle writes ManyFW's output chain (#65 stage 3).

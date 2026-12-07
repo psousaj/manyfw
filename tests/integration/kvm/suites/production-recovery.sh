@@ -187,6 +187,14 @@ critical = [
     # checkpoint that holds it.
     "v2_output_deny_with_warning", "v2_output_timeout_rollback",
     "v2_output_checkpoint_rollback",
+    # Schema v2 NAT (#65 stage 4): refusal on collision with a Docker
+    # publish and with a foreign nft dnat (before any change), the timeout
+    # rollback of the nat chains, dnat/redirect/masquerade in force, the
+    # first NAT mapping at -110 winning over a later -100 one, and the exact
+    # restoration of a confirmed checkpoint that holds the nat chains.
+    "v2_nat_refuses_docker_publish_collision", "v2_nat_refuses_foreign_dnat_collision",
+    "v2_nat_timeout_rollback", "v2_nat_dnat_redirect_masquerade",
+    "v2_nat_first_mapping_wins", "v2_nat_checkpoint_rollback",
 ]
 reported = {scenario: statuses.get(scenario, "NotRun") for scenario in critical}
 completed = len(sys.argv) > 3 and sys.argv[3] == "complete"
@@ -380,9 +388,11 @@ grep -qx ENABLED=no /etc/ufw/ufw.conf
 TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw
 TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw-test-harness --bin docker-forward-bundle
 TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw-test-harness --bin output-deny-bundle
+TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw-test-harness --bin nat-bundle
 built_binary="$REPO_ROOT/target/release/manyfw"
 docker_forward_bundle_binary="$REPO_ROOT/target/release/docker-forward-bundle"
 output_deny_bundle_binary="$REPO_ROOT/target/release/output-deny-bundle"
+nat_bundle_binary="$REPO_ROOT/target/release/nat-bundle"
 binary=${1:-$built_binary}
 [[ -x "$binary" ]] || die "ManyFW executable missing: $binary"
 binary_sha256=$(sha256sum "$binary" | awk '{print $1}')
@@ -397,11 +407,13 @@ guest_os=$(vm_ssh sudo bash -c '. /etc/os-release; printf "%s" "$PRETTY_NAME"')
     printf 'binary_sha256=%s\n' "$binary_sha256"
     printf 'docker_forward_bundle_sha256=%s\n' "$(sha256sum "$docker_forward_bundle_binary" | awk '{print $1}')"
     printf 'output_deny_bundle_sha256=%s\n' "$(sha256sum "$output_deny_bundle_binary" | awk '{print $1}')"
+    printf 'nat_bundle_sha256=%s\n' "$(sha256sum "$nat_bundle_binary" | awk '{print $1}')"
     printf 'guest=%s\n' "$guest_os"
 } >"$evidence/metadata.txt"
 vm_scp_to "$binary" /tmp/manyfw-issue24
 vm_scp_to "$docker_forward_bundle_binary" /tmp/docker-forward-bundle
 vm_scp_to "$output_deny_bundle_binary" /tmp/output-deny-bundle
+vm_scp_to "$nat_bundle_binary" /tmp/nat-bundle
 vm_scp_to "$KVM_DIR/guest/docker-forward-packet.py" /tmp/issue51-forward-packet.py
 vm_scp_to "$KVM_DIR/guest/docker-forward-probe.py" /tmp/issue51-forward-probe.py
 vm_scp_to "$KVM_DIR/lib/rollback-timeliness.py" /tmp/issue24-rollback-timeliness.py
@@ -413,6 +425,7 @@ vm_scp_to "$KVM_DIR/lib/redacted-apply.py" /tmp/issue24-redacted-apply.py
 vm_ssh sudo install -m 0755 /tmp/manyfw-issue24 /usr/bin/manyfw
 vm_ssh sudo install -m 0755 /tmp/docker-forward-bundle /usr/local/bin/docker-forward-bundle
 vm_ssh sudo install -m 0755 /tmp/output-deny-bundle /usr/local/bin/output-deny-bundle
+vm_ssh sudo install -m 0755 /tmp/nat-bundle /usr/local/bin/nat-bundle
 vm_ssh sudo install -m 0755 /tmp/issue51-forward-packet.py /usr/local/bin/issue51-forward-packet
 vm_ssh sudo install -m 0755 /tmp/issue51-forward-probe.py /usr/local/bin/issue51-forward-probe
 vm_ssh sudo install -m 0755 /tmp/issue24-rollback-timeliness.py /usr/local/sbin/issue24-rollback-timeliness
@@ -670,6 +683,8 @@ source "$KVM_DIR/lib/docker-forward-recovery.sh"
 source "$KVM_DIR/lib/v2-forward.sh"
 # shellcheck source=../lib/v2-output.sh
 source "$KVM_DIR/lib/v2-output.sh"
+# shellcheck source=../lib/v2-nat.sh
+source "$KVM_DIR/lib/v2-nat.sh"
 confirm_apply() {
     local transaction_id=$1 token=$2
     printf '%s\n' "$token" | vm_ssh sudo manyfw confirm "$transaction_id"
@@ -1539,6 +1554,10 @@ v2_wildcard_allow_scenario iptables
 # address and port set, with its DNS-cut warning, a timeout rollback that
 # restores egress, and the confirmed deny; management SSH keeps working.
 v2_output_deny_scenario
+# Schema v2 NAT (#65 stage 4): dnat to a backend namespace, redirect to a
+# local port, masquerade of a namespace subnet; refusals on collision with a
+# Docker publish and a foreign nft dnat; rollback of the nat chains.
+v2_nat_scenario
 
 # Issue #55: Apply analyses each planned allow along its packet path through
 # the live foreign rules. The allows below come from SSH's own peer under a

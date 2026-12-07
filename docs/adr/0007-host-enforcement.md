@@ -552,6 +552,78 @@ written; these readings were needed beyond them:
 - Recovery semantics `chains-v5`: owned tables may carry the output chain;
   `chains-v4` records are not this build's to recover automatically.
 
+Interpretations recorded by #65 stage 4 (2026-12-07, implementation; for
+the stage review). The fixed decisions of 4.7 (IPv4 only; the two nat
+chains at -110 and 90; no dstnat to a container address; derived accepts;
+own translations as exact rewrite events; collisions refuse; the forwarding
+sysctl) are implemented as written; these readings were needed beyond them:
+
+- Operations: each entry is a typed `EnsureTranslation` (resources
+  `manyfw-dstnat-v4`/`manyfw-srcnat-v4`), and each dnat or redirect also an
+  `EnsureTranslationAccept`, which the plan lists (its explanations, and
+  Apply's and the dry run's `translations`). Selectors become matches as
+  for rules: a `zone:` source its subnets (`ip saddr`) and exact interfaces
+  (`iifname`), a srcnat `zone:` destination its subnets and interfaces
+  (`oifname`), `host:self` `fib daddr type local`, `host:local-address:<ip>`
+  that observed address; a zone naming an interface pattern is refused.
+- Derived accept: it matches only connections a dnat translated (`ct status
+  dnat`), the entry's original destination when it names one (`ct original
+  ip daddr`) and ports (`ct original proto-dst`), its sources and input
+  interfaces, and the translated destination (the target, `ip daddr`, for a
+  dnat) and ports. It is on INPUT for a redirect or a target this host
+  delivers locally (by the plan-time local delivery; unknown delivery is
+  refused), on FORWARD otherwise. Placement: after the explicit rules of its
+  chain and before the exemptions and defaults, so an explicit deny of the
+  translated traffic still wins and a deny default does not close it.
+- Ports: a shifted `to_port` range (`8000-8010` to `9000-9010`) is emitted
+  one rule per port (nft maps a port range to a range without keeping the
+  offset), at most 1024 ports; the identity mapping keeps the port.
+- Own translations in the analysis: ManyFW's nat chains join the analysed
+  ruleset exactly as written, as a chain on prerouting at -110 and one on
+  postrouting at 90; findings name them (`ManyFW NAT entry <id>`) and the
+  remedy is the policy. A derived accept is analysed like an allow whose
+  one expected rewrite is its own entry (decision 9's model): chains before
+  -110 see the original tuple, later ones the translated tuple; it is
+  analysed on the remote path only (locally generated traffic never takes
+  ManyFW's dstnat chain). Consequently an own dstnat that translates the
+  traffic of an own allow, and two own dstnat entries whose matches overlap
+  (the earlier diverts part of the later one's traffic), are refused.
+- Collisions: a dstnat entry collides with any readable foreign destination
+  translation (`dnat`, `redirect`, xtables `DNAT`/`REDIRECT`/`NETMAP`, in any
+  chain or hook) that may match its protocol and port, whatever addresses
+  either names; a srcnat entry with any foreign `snat`/`masquerade` whose
+  match may overlap its own (family, protocol, port, addresses, interfaces
+  are compared; anything else overlaps). An unknown statement, a transfer to
+  an unobserved chain, an unreadable listing, or a flat projection counts as
+  a collision. The planner also refuses a dstnat of a port an observed Docker
+  endpoint publishes; Apply relies on the live listing (Docker's DNAT).
+- Docker container address: an observed container address or any address in
+  an observed Docker network's subnets; with Docker's networks not observed
+  completely, only a host where Docker is unavailable and no interface looks
+  like a Docker bridge rules it out (the forward exemption's rule). Apply
+  rechecks live Docker networks.
+- Forwarding sysctls: the host snapshot records `net.ipv4.ip_forward` and
+  `net.ipv6.conf.all.forwarding` read-only (`forwarding`; absent from older
+  snapshots, which read as not observed); only `1` is on. Apply rereads them
+  and the target's local delivery live and refuses a stale plan.
+- Own NAT and own denies: a ManyFW redirect, or dnat to a local address, whose
+  match may overlap a ManyFW FORWARD deny's traffic is refused (decision 13
+  applied to ManyFW's own chain). A dnat to another host is not that finding
+  (as for foreign ones). INPUT denies keep the pre-existing named limit.
+- Hooks: like OUTPUT, the nat hooks have no capability field; a plan with a
+  dstnat (srcnat) entry needs an observed `ip`/`ip6`/`inet` base chain on
+  prerouting (postrouting) with its priority, and a new Apply rechecks it
+  live. A host with no foreign nat chain is therefore blocked until stage 6
+  establishes capabilities live.
+- The kernel assumption that a connection's first NAT mapping wins
+  (`nf_nat_inet_fn` skips later nat chains of the hook once the mapping is
+  set up) is proved by KVM scenario `v2_nat_first_mapping_wins` (pending: a
+  foreign -100 dnat of the same port, effective alone, translates nothing
+  while ManyFW's -110 dnat is in force).
+- Recovery semantics `chains-v6`: owned tables may carry the nat chains and
+  derived accepts; `chains-v5` records are not this build's to recover
+  automatically.
+
 ### 5. Supported hosts and packaging
 
 5.1 **Supported hosts:** Linux x86_64 or aarch64 with systemd or OpenRC;

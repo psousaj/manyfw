@@ -75,6 +75,7 @@ fn host_result(
         diagnostics: Vec::new(),
         nonlocal_bind: Default::default(),
         resolvers: Default::default(),
+        forwarding: Default::default(),
     }
 }
 

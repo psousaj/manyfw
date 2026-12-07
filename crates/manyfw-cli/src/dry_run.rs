@@ -62,6 +62,10 @@ pub(crate) struct DryRunReport {
     /// 4.8), judged against the live `/etc/resolv.conf`; absent without one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) output_warnings: Vec<manyfw_core::backend::OutputCutWarning>,
+    /// The plan's NAT translations and the accepts they derive (#65 stage
+    /// 4, ADR-0007 4.7); absent without a `[[nat]]` entry.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) translations: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +191,7 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
         warnings,
         checks: checks.0,
         output_warnings,
+        translations: crate::bundle_translations(&bundle),
     })
 }
 

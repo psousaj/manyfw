@@ -770,6 +770,112 @@ admit the IPv4 allow and deny of HTTPS to `cidr:203.0.113.0/24` and carry
 the drop, rewrite, and translation negatives above that need injected
 foreign rules.
 
+### Schema v2 NAT (#65 stage 4)
+
+Schema v2 `[[nat]]` entries (ADR-0007 4.7; IPv4 only) are rules of
+ManyFW's own nat chains: `dstnat` on prerouting at -110 and `srcnat` on
+postrouting at 90. Each dnat or redirect derives a filter accept of the
+connections it translated (`docs/SPECIFICATION.md`, NAT). Decisions 1-18
+apply unchanged; decisions 19-22 govern ManyFW's own translations.
+
+| # | Limit | Decision |
+| --- | --- | --- |
+| 19 | ManyFW's own translations | Modelled exactly: its nat chains join the analysed ruleset as written |
+| 20 | The derived accept's traffic | Modelled: its own entry is its one expected rewrite (decision 9's model) |
+| 21 | Collision with a foreign translation | Fail closed: refused when the foreign match may overlap; undecidable overlaps |
+| 22 | Own NAT past an own FORWARD deny | Fail closed: decision 13 applied to ManyFW's own dstnat chain |
+
+**19. Own translations (modelled exactly).** For every planned operation
+set, the analysis adds ManyFW's nat chains to the foreign ruleset exactly
+as the layout writes them (the same rules, in the same order, a shifted
+port range one rule per port, each its matches then a literal translation
+of family IPv4), as an `inet manyfw` chain on prerouting at -110 and one on
+postrouting at 90 (a chain of that name a planner input carries is
+replaced). Every decision then treats them as any translation: an own
+dstnat that translates the traffic of an own INPUT or FORWARD allow is a
+conflict (decision 3; `ManyFW NAT entry <id>` is named, the remedy is the
+policy), an own srcnat a source translation (decision 1; `masquerade`
+produces one of this host's local sources when they are known, as for a
+foreign one). Soundness: the analysed chains are the written ones, so the
+model of every other decision holds for them as for any observed chain.
+
+**20. The derived accept (modelled, as decision 9).** A derived accept's
+traffic is its entry's match before ManyFW's dstnat chain (the sources and
+input interfaces, the original destination: the entry's networks, this
+host's local sources for `host:self` when they are known, every address
+otherwise, the original ports, the local destination type for
+`host:self`) and the translated tuple after it (the dnat target and
+translated ports; a redirect's or a local target's destination is local,
+a forwarded one's never). Its own entry's rules, run from ManyFW's dstnat
+chain on prerouting, are its one expected rewrite: chains before -110 see
+the original tuple, chains after it, FORWARD, INPUT, and POSTROUTING the
+translated one, a chain at -110 or of unknown priority both. Only the
+remote path is analysed: the accept matches `ct status dnat` connections
+ManyFW's prerouting chain translated, which locally generated traffic never
+takes (NAT of locally generated traffic is out of scope). Every other
+translation keeps decisions 1 and 3; in particular an earlier own entry
+whose match overlaps diverts part of the accept's traffic and refuses it.
+Soundness: the argument of decision 9, with the expected rewrite at a
+known priority (-110, never assumed) and its pre-image the original tuple
+the main pass follows.
+
+**21. Collisions (fail closed).** A dstnat entry collides with every
+foreign destination translation (`dnat`, `redirect`, xtables `DNAT`,
+`REDIRECT`, `NETMAP` read through a correlated dump) that may match its
+protocol and a port of its own, in any chain on any hook (Docker's OUTPUT
+DNAT included), whatever addresses or interfaces either names: only a
+family, protocol, or destination port match that provably excludes them
+rules a rule out. A srcnat entry collides with every foreign `snat` or
+`masquerade` whose match may overlap its own: the family, protocol, port,
+source and destination addresses, and input and output interfaces are
+compared; any other match overlaps. The matches considered are those of the
+rule before its statement (after a field rewrite in the rule, later matches
+never rule it out); a transfer into the rule's chain is not subtracted (a
+sound over-approximation). An unknown statement, a verdict map with one, a
+transfer to an unobserved chain, an unreadable listing, and a flat
+projection count as collisions (`own_translation_collision`). Soundness:
+ManyFW's translation runs first and wins, so any foreign translation that
+may see the same connection would be shadowed; refusing every one that is
+not provably disjoint never admits a shadowed one.
+
+**22. Own NAT past an own FORWARD deny (fail closed).** The deny-bypass walk
+of a schema v2 FORWARD deny (decision 13) includes ManyFW's own dstnat
+chain: an own `redirect`, or an own `dnat` to one of this host's addresses
+or local routes (to any target when they are unknown), whose match may
+overlap the deny's traffic refuses the plan (`deny rule <id> may be
+bypassed by ManyFW NAT entry <id> ...: change the policy`). An own dnat to
+another host forwards the traffic, as for a foreign one, and the deny then
+matches the translated destination on FORWARD; a derived FORWARD accept
+follows the explicit rules, so an own deny of the translated traffic wins.
+
+Negative tests (`crates/manyfw-core/src/backend/tests/nat.rs`,
+`crates/manyfw-cli/src/nft_apply/conflict_fixtures.rs`): a foreign drop of
+the translated tuple on FORWARD, a raw drop of the original tuple at -300,
+and a foreign FORWARD drop policy refuse a derived accept, while a drop of
+the original tuple at -100, of another target, or of another port do not;
+an own dnat of an own INPUT allow's port and two overlapping own dstnat
+entries refuse; a foreign dnat or redirect of the same protocol and port,
+an opaque port match, and an unknown statement collide with a dstnat
+entry, another port, protocol, or family does not; an overlapping,
+negated-but-not-covering, undecidable, or unrestricted foreign masquerade
+collides with a srcnat entry, Docker's masquerade of its own subnet does
+not; a flat projection and an unanalysable listing collide; an own
+redirect of a FORWARD deny's traffic refuses the plan, of another port it
+does not.
+
+Real captures (`v2_nat_on_the_real_captures`, KVM run 47245246082): a
+dstnat of Docker's published tcp 18081 collides with Docker's own DNAT on
+both Docker captures (iptables-nft, read through the dump, and native
+nftables) and with nothing on the others; a dstnat of another port collides
+with nothing anywhere; a masquerade of a VPN subnet is admitted on all six
+and one of every source collides with Docker's masquerade; the accept of a
+forwarding dnat meets the captured `filter FORWARD` drop policy (and on
+firewalld the `DOCKER` chain's drop) and is refused until that traffic is
+accepted in `DOCKER-USER`; a redirect's INPUT accept is admitted except on
+UFW (its INPUT drop policy) and firewalld (its undecided input policies).
+`v2_nat_collides_with_a_foreign_nft_dnat_on_a_real_capture` injects a
+foreign nft dnat of the entry's port into the native-nftables capture.
+
 ### What remains
 
 - Decision 4: re-injection and local delivery outside the local routing
@@ -849,7 +955,7 @@ targets are then unknown.
 
 - Making a ManyFW allow override a foreign drop by modifying, removing, or reordering foreign rules.
 - Any iptables execution backend or fallback.
-- FORWARD allow rules, FORWARD default-drop policies, ManyFW NAT enforcement, OUTPUT enforcement.
+- FORWARD allow rules, FORWARD default-drop policies, ManyFW NAT enforcement, OUTPUT enforcement (as scoped here; schema v2 plans them since #65 stages 2-4, decisions 9-22).
 - Writing to DOCKER-USER or Docker-owned nftables tables.
 - Historical (multi-version) rollback UX; this spec only produces the versioned JSON artifacts it will need.
 - Tailscale support (tracked separately) and production authorization.

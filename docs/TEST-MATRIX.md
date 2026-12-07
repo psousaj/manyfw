@@ -717,7 +717,13 @@ default (fail closed); the captured native-mode host carried a leftover
 iptables-nft `filter FORWARD` drop policy, which refuses a v2 allow unless
 the suite's test baseline (policy ACCEPT) is in place.
 
-## Issue #65 stage 3: schema v2 OUTPUT (pending KVM evidence; scenarios passed on dbbea02, run 47853079293, whose batch validator then refused the output chain)
+## Issue #65 stage 3: schema v2 OUTPUT (development evidence on `66e0ed3`)
+
+**Development evidence (2026-12-07):** all six suites passed on `66e0ed3`
+(run [47859579428](https://github.com/psousaj/manyfw/actions/runs/47859579428)),
+including the three v2 OUTPUT marks and the stage-2 scenarios under
+`chains-v5`. Later commits change recovery semantics again, so acceptance
+still needs the final candidate run.
 
 Stage 3 (`host:` sources and `any` destinations on OUTPUT, the owned output
 chain at -180, the 4.8 warnings) adds the scenarios below. They are
@@ -813,3 +819,71 @@ Owned tables with an output chain are recovery semantics
 stage-2 head) are not recovered automatically by this build
 (`recovery_semantics_mark_the_stage_two_audit_boundary`), and the stage-2
 scenarios above must run again on this candidate.
+
+## Issue #65 stage 4: schema v2 NAT (pending KVM evidence)
+
+Stage 4 (`[[nat]]` entries as ManyFW's own `dstnat` at -110 and `srcnat` at
+90 nat chains, the accepts each dnat or redirect derives, collisions with
+foreign translations, the forwarding sysctl) adds the scenarios below. They
+are registered (`issue24-acceptance.py`: `V2_NAT_RECOVERY`; critical in
+`production-recovery.sh`; marked by `lib/v2-nat.sh`, which the suite sources
+and runs after the OUTPUT scenarios, with Docker in iptables mode and the
+v1 baseline plan confirmed). The planner input comes from the new
+`nat-bundle` producer (a policy file, the live observation, and an `nft
+--check` probe of the exact NAT constructs, `nat_capability_rules`),
+built, recorded (`nat_bundle_sha256`), and installed with the candidate.
+No candidate has evidence for them yet; they have not run in KVM.
+
+Topology: the client namespace (`198.18.51.2`, `.3` behind the guest's
+`198.18.51.1`) and a backend namespace (`198.18.52.2`, `.3` behind the
+guest's `198.18.52.1`; the client has no route to it). The policy (allow
+default): `issue65-dnat` tcp 18095 from `198.18.51.2/32` to
+`host:local-address:198.18.51.1` -> `198.18.52.2:18095` (a FORWARD accept is
+derived); `issue65-redirect` tcp 18096 from `198.18.51.0/24` to
+`host:self` -> local port 18097 (an INPUT accept); `issue65-masquerade`
+`198.18.52.0/24` to `198.18.51.0/24`. Docker's iptables `FORWARD` drop
+policy would refuse the forwarded flows (the plan's analysis says so), so
+the scenario first accepts them in `DOCKER-USER`, as an operator must, and
+deletes those rules at the end.
+
+| Scenario | Suite | Proves | Status |
+| --- | --- | --- | --- |
+| `v2_nat_refuses_docker_publish_collision` | production-recovery | A dnat of tcp 18098, planned (applicable) before a container publishes 18098, is refused by Apply once it does (Docker's DNAT of the port collides), naming the collision, before any change: the owned table is unchanged; planned with the publication present it is blocked (`Docker publishes tcp port 18098`) | Pending |
+| `v2_nat_refuses_foreign_dnat_collision` | production-recovery | A dnat of tcp 18099, planned before a foreign `ip issue65_foreign` nat prerouting -100 dnat of tcp 18099 exists, is refused by Apply once it does, naming that chain, before any change: the owned table is unchanged | Pending |
+| `v2_nat_timeout_rollback` | production-recovery | The NAT plan is applicable and lists every translation and derived accept; an unconfirmed Apply lists them (`translations`), installs `dstnat` (prerouting -110) and `srcnat` (postrouting 90) with the entries' rules and the derived accepts in input and forward; while pending: the client `198.18.51.2` reaches the backend (`backend 198.18.52.2`), `198.18.51.3` is not translated (refused), the redirect answers on the local port, the backend reaches the client masqueraded (`client 198.18.51.1`), SSH management works; at the deadline the checkpoint (the v1 baseline, no nat chains) is restored exactly and nothing answers | Pending |
+| `v2_nat_dnat_redirect_masquerade` | production-recovery | The same plan applied again holds the same verdicts before and after a confirmation over a new SSH connection, keeps the emitted layout, and leaves foreign nftables state unchanged | Pending |
+| `v2_nat_first_mapping_wins` | production-recovery | ADR-0007 4.7's kernel assumption: a foreign `ip issue65_shadow` nat prerouting -100 dnat of tcp 18095 to `198.18.52.3`, alone, translates the client's connection (`backend 198.18.52.3`, its counter > 0); added while ManyFW's -110 dnat is in force, the connection reaches `198.18.52.2` and the foreign rule's counter stays 0 | Pending |
+| `v2_nat_checkpoint_rollback` | production-recovery | With the NAT plan confirmed (the checkpoint now holds the nat chains), the v1 baseline left unconfirmed removes them while pending (nothing answers); at its deadline the confirmed table, nat chains and derived accepts included, is restored exactly, keeps the emitted layout, and every translation works again; the suite then returns to its v1 baseline | Pending |
+
+Connection verdicts come from `lib/nat-probe.py` (tested offline by
+`evidence/test_nat_probe.py`): an answer is proved only by an established
+connection with the listener's exact data (each listener names the address
+it was reached on, or the peer it saw); `closed` only by a refusal or a
+connect-stage timeout; a failed SSH or helper command, an empty, malformed,
+or repeated line, or a line for another address or port proves nothing.
+The production batch validator accepts ManyFW's nat chains only at
+prerouting -110 and postrouting 90 (`test_accepts_the_owned_nat_chains_only_at_their_hooks_and_priorities`).
+
+Local coverage: planner (`crates/manyfw-core/src/backend/tests/nat.rs` and
+the goldens `v2-nat-dnat-deny-default`, `v2-nat-redirect-allow-default`,
+`v2-nat-srcnat`: dnat, redirect, snat, masquerade; the forwarding-sysctl
+block; Docker container targets and published ports; the nat hooks; own
+NAT as exact rewrite events of own allows and overlapping entries; own
+redirect past an own FORWARD deny; the derived accept on its original and
+translated tuples; collisions with foreign destination and source
+translations, undecidable ones, flat and unanalysable rulesets; the shape
+guard; shifted port ranges), the apply document, verification of the
+emitted and nft's listed forms, rollback recreating the nat chains, the
+checkpoint grammar and its order, typed admission, the live nat hooks, a
+stale or unforwardable dnat target, and live Docker targets
+(`crates/manyfw-cli/src/nft_apply/tests_v2/nat.rs`), the real captures
+(`v2_nat_on_the_real_captures`,
+`v2_nat_collides_with_a_foreign_nft_dnat_on_a_real_capture`), the dry run's
+and Apply's `translations` (`apply_output_lists_translations_and_their_derived_accepts`),
+and the harness probe and owned-table check
+(`the_nat_chains_are_verified_at_their_hooks_and_priorities`).
+
+Owned tables with nat chains are recovery semantics
+`publication-v1+fence-v1+chains-v6`; `chains-v5` records (eeacc74, the
+stage-3 head) are not recovered automatically by this build, and the stage
+2 and 3 scenarios above must run again on this candidate.

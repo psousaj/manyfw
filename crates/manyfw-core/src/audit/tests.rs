@@ -59,6 +59,7 @@ fn host(listeners: Vec<host::SocketListener>) -> host::HostNetworkObservation {
         diagnostics: Vec::new(),
         nonlocal_bind: Default::default(),
         resolvers: Default::default(),
+        forwarding: Default::default(),
     }
 }
 

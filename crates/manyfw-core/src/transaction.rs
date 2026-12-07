@@ -125,6 +125,8 @@ fn unknowns_are_limited_to_verified_forward_drop_exceptions(
         PlanOperation::SetManagedDefault { .. }
         | PlanOperation::ConnectionState { .. }
         | PlanOperation::ForwardIngressExemption { .. }
+        | PlanOperation::EnsureTranslation { .. }
+        | PlanOperation::EnsureTranslationAccept { .. }
         | PlanOperation::Diagnostic { .. } => false,
     });
 
@@ -272,6 +274,12 @@ impl TransactionPlan {
                 }
                 | PlanOperation::ForwardIngressExemption {
                     managed_resource, ..
+                }
+                | PlanOperation::EnsureTranslation {
+                    managed_resource, ..
+                }
+                | PlanOperation::EnsureTranslationAccept {
+                    managed_resource, ..
                 } => managed_resource
                     .clone()
                     .ok_or(TransactionError::OwnershipChanged)?,
@@ -339,6 +347,21 @@ impl TransactionPlan {
                     ),
                     planned_operation: Some(operation.clone()),
                 }),
+                PlanOperation::EnsureTranslation {
+                    managed_resource,
+                    ..
+                }
+                | PlanOperation::EnsureTranslationAccept {
+                    managed_resource,
+                    ..
+                } => Ok(Operation {
+                    resource: managed_resource
+                        .clone()
+                        .ok_or(TransactionError::OwnershipChanged)?,
+                    description: crate::backend::translation_summary(operation)
+                        .unwrap_or_default(),
+                    planned_operation: Some(operation.clone()),
+                }),
                 PlanOperation::Diagnostic { detail, .. } => {
                     Err(TransactionError::Backend(detail.clone()))
                 }
@@ -388,6 +411,14 @@ impl TransactionPlan {
                 | Some(PlanOperation::ForwardIngressExemption {
                     managed_resource: Some(resource),
                     ..
+                })
+                | Some(PlanOperation::EnsureTranslation {
+                    managed_resource: Some(resource),
+                    ..
+                })
+                | Some(PlanOperation::EnsureTranslationAccept {
+                    managed_resource: Some(resource),
+                    ..
                 }) => resource,
                 _ => return Err(TransactionError::OwnershipChanged),
             };
@@ -416,6 +447,9 @@ fn unsupported_shapes(operations: &[PlanOperation]) -> Vec<String> {
             refusals.push(detail);
         }
         if let Some(detail) = crate::backend::output_shape_violation(operation) {
+            refusals.push(detail);
+        }
+        if let Some(detail) = crate::backend::translation_shape_violation(operation) {
             refusals.push(detail);
         }
         if !v2_layout {

@@ -54,16 +54,25 @@ def _decode_operation(command):
             return None
         if not details.get("name" if entity == "chain" else "chain"):
             return None
-    if entity == "chain" and (
-        "hook" in details
-        and (
-            details.get("type") != "filter"
-            or details.get("hook") not in {"input", "forward", "output"}
-            or details.get("policy") != "accept"
+    if entity == "chain" and "hook" in details:
+        # ManyFW's filter chains (input, forward, output), and its two nat
+        # chains (#65 stage 4) at exactly their hooks and priorities.
+        nat = (details.get("hook"), details.get("prio")) in {
+            ("prerouting", -110),
+            ("postrouting", 90),
+        }
+        if (
+            details.get("policy") != "accept"
             or type(details.get("prio")) is not int
-        )
-    ):
-        return None
+            or not (
+                (
+                    details.get("type") == "filter"
+                    and details.get("hook") in {"input", "forward", "output"}
+                )
+                or (details.get("type") == "nat" and nat)
+            )
+        ):
+            return None
     if entity == "rule" and (
         not isinstance(details.get("expr"), list) or not details["expr"]
     ):

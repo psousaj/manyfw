@@ -1035,13 +1035,14 @@ fn pending_record(plan: TransactionPlan, checkpoint: Checkpoint) -> TransactionR
     record
 }
 
-/// The #65 stage-2 audits changed the schema v2 owned-table layout, and
-/// stage 3 added its output chain: records of the stage-2 builds (cd30296
-/// `chains-v2`, 53200fe `chains-v3`, 869b873 `chains-v4`) and of v0.4.0 are
-/// not this build's recovery semantics.
+/// The #65 stage-2 audits changed the schema v2 owned-table layout, stage 3
+/// added its output chain, and stage 4 its nat chains: records of the
+/// earlier builds (cd30296 `chains-v2`, 53200fe `chains-v3`, 869b873
+/// `chains-v4`, eeacc74 `chains-v5`) and of v0.4.0 are not this build's
+/// recovery semantics.
 #[test]
 fn recovery_semantics_mark_the_stage_two_audit_boundary() {
-    assert_eq!(RECOVERY_SEMANTICS, "publication-v1+fence-v1+chains-v5");
+    assert_eq!(RECOVERY_SEMANTICS, "publication-v1+fence-v1+chains-v6");
     let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
     let plan = forward_target_plan();
     assert!(record_has_current_recovery_semantics(&pending_record(
@@ -1049,6 +1050,7 @@ fn recovery_semantics_mark_the_stage_two_audit_boundary() {
         checkpoint.clone()
     )));
     for older in [
+        "publication-v1+fence-v1+chains-v5",
         "publication-v1+fence-v1+chains-v4",
         "publication-v1+fence-v1+chains-v3",
         "publication-v1+fence-v1+chains-v2",

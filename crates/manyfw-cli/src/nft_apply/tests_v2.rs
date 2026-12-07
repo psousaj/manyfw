@@ -1575,4 +1575,5 @@ fn a_live_dnat_excluding_other_ingress_than_the_allow_is_drift() {
     assert!(detail.is_some(), "{detail:?}");
 }
 
+mod nat;
 mod output;

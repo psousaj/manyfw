@@ -133,6 +133,27 @@ class NftBatchEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
                     nft_batch_evidence.validate(batch(**bad))
 
+    def test_accepts_the_owned_nat_chains_only_at_their_hooks_and_priorities(self):
+        # #65 stage 4 adds ManyFW's dstnat (prerouting -110) and srcnat
+        # (postrouting 90) nat chains; any other nat chain stays refused.
+        def batch(**chain):
+            details = {'family': 'inet', 'table': 'manyfw', 'name': 'dstnat',
+                       'type': 'nat', 'hook': 'prerouting', 'prio': -110, 'policy': 'accept'}
+            details.update(chain)
+            return json.dumps({'nftables': [
+                {'create': {'table': {'family': 'inet', 'name': 'manyfw'}}},
+                {'add': {'chain': details}},
+            ]})
+        nft_batch_evidence.validate(batch())
+        nft_batch_evidence.validate(batch(name='srcnat', hook='postrouting', prio=90))
+        for bad in ({'prio': -100}, {'hook': 'postrouting'}, {'hook': 'output', 'prio': -110},
+                    {'hook': 'input'}, {'policy': 'drop'}, {'type': 'route'},
+                    {'name': 'srcnat', 'hook': 'postrouting', 'prio': 100},
+                    {'type': 'filter'}):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
+                    nft_batch_evidence.validate(batch(**bad))
+
     def test_rejects_rule_without_expression(self):
         batch = json.dumps({'nftables': [
             {'add': {'rule': {
@@ -835,6 +856,7 @@ class RecoverySuiteContractTests(unittest.TestCase):
     LIBRARY = KVM / 'lib' / 'docker-forward-recovery.sh'
     V2_LIBRARY = KVM / 'lib' / 'v2-forward.sh'
     V2_OUTPUT_LIBRARY = KVM / 'lib' / 'v2-output.sh'
+    V2_NAT_LIBRARY = KVM / 'lib' / 'v2-nat.sh'
 
     def suite_text(self):
         return self.SUITE.read_text(encoding='utf-8')
@@ -849,7 +871,8 @@ class RecoverySuiteContractTests(unittest.TestCase):
     def marked_scenarios(self):
         text = (self.suite_text() + self.LIBRARY.read_text(encoding='utf-8')
                 + self.V2_LIBRARY.read_text(encoding='utf-8')
-                + self.V2_OUTPUT_LIBRARY.read_text(encoding='utf-8'))
+                + self.V2_OUTPUT_LIBRARY.read_text(encoding='utf-8')
+                + self.V2_NAT_LIBRARY.read_text(encoding='utf-8'))
         marked = set(re.findall(r'^\s*mark ([a-z0-9_]+) Passed$', text, re.M))
         per_mode = re.findall(r'mark "([a-z0-9_]+)_\$mode" Passed', text)
         modes = set(re.findall(r'^\s*(?:seam3|v2)_[a-z_]+ (nftables|iptables)$', text, re.M))
@@ -897,6 +920,23 @@ class RecoverySuiteContractTests(unittest.TestCase):
         library = self.V2_OUTPUT_LIBRARY.read_text(encoding='utf-8')
         self.assertIn('"$KVM_DIR/lib/output-egress.py"', library)
         self.assertNotIn('ConnectionRefusedError', library)
+
+    def test_v2_nat_scenarios_are_required_critical_and_marked(self):
+        self.assertTrue(acceptance.V2_NAT_RECOVERY <= acceptance.RECOVERY)
+        self.assertEqual(acceptance.V2_NAT_RECOVERY - set(self.suite_critical()), set())
+        self.assertEqual(acceptance.V2_NAT_RECOVERY - self.marked_scenarios(), set())
+        text = self.suite_text()
+        self.assertIn('source "$KVM_DIR/lib/v2-nat.sh"', text)
+        self.assertRegex(text, r'(?m)^v2_nat_scenario$')
+        # The producer is built, recorded, and installed with the candidate.
+        self.assertIn('--bin nat-bundle', text)
+        self.assertIn('nat_bundle_sha256=', text)
+        library = self.V2_NAT_LIBRARY.read_text(encoding='utf-8')
+        # Refusals are proved before mutation: the owned table is compared.
+        self.assertIn('assert_same_json_ignoring_counters', library)
+        # The first-mapping proof keeps its control and its counter check.
+        self.assertIn('shadow-control', library)
+        self.assertIn('v2_nat_foreign_counter', library)
 
     def test_submitter_death_scenario_is_required_and_marked(self):
         name = 'cli_kill_before_commit_kills_submitter'

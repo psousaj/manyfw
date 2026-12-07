@@ -1029,3 +1029,46 @@ priority = 10
         );
     }
 }
+
+/// #65 stage 4 (ADR-0007 4.7): Apply and `apply --dry-run` list a plan's
+/// translations and the accepts they derive, in plan order; a plan without
+/// a `[[nat]]` entry lists none, so its output is unchanged.
+#[test]
+fn apply_output_lists_translations_and_their_derived_accepts() {
+    let plan: manyfw_core::backend::DiagnosticPlan = serde_json::from_str(include_str!(
+        "../../../manyfw-core/tests/golden/planner/v2-nat-dnat-deny-default.json"
+    ))
+    .unwrap();
+    let bundle = crate::ApplyBundle {
+        input: schema_v2_input(),
+        plan,
+        owned_state_binding: None,
+    };
+    assert_eq!(
+        crate::bundle_translations(&bundle),
+        vec![
+            "NAT entry game derives a Forward accept: connections it translated (ct status dnat, original udp port 27015) from any source to 10.8.0.2 port 27015, after the Forward rules and before the default".to_owned(),
+            "NAT entry game (priority 10) in ManyFW's dstnat (prerouting, priority -110): udp port 27015 from any to host:local-address:203.0.113.10: dnat to 10.8.0.2".to_owned(),
+        ]
+    );
+    let input = schema_v2_input();
+    let without = crate::ApplyBundle {
+        plan: Planner::plan(&input),
+        input,
+        owned_state_binding: None,
+    };
+    assert!(crate::bundle_translations(&without).is_empty());
+    let report = crate::dry_run::DryRunReport {
+        status: "would_apply",
+        warnings: Vec::new(),
+        checks: Vec::new(),
+        output_warnings: Vec::new(),
+        translations: Vec::new(),
+    };
+    assert!(
+        serde_json::to_value(&report)
+            .unwrap()
+            .get("translations")
+            .is_none()
+    );
+}

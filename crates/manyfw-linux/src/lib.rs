@@ -525,7 +525,19 @@ pub fn collect() -> HostNetworkObservation {
     });
     // Read-only: the DNS an explicit OUTPUT deny may cut (ADR-0007 4.8).
     observation.resolvers = resolvers();
+    // Read-only: a forwarding dnat needs its family's forwarding on
+    // (ADR-0007 4.7); ManyFW never changes these sysctls.
+    observation.forwarding = forwarding();
     observation
+}
+
+/// The forwarding sysctls (`net.ipv4.ip_forward`,
+/// `net.ipv6.conf.all.forwarding`), read-only. Apply reads them live for a
+/// plan with a `dnat` to a target this host does not deliver locally.
+pub fn forwarding() -> host::ForwardingObservation {
+    host::ForwardingObservation::read(&|path| {
+        std::fs::read_to_string(path).map_err(|error| error.to_string())
+    })
 }
 
 /// The nameservers of `/etc/resolv.conf`, read-only (#65 stage 3), for the

@@ -30,6 +30,7 @@ pub const MANAGED_FORWARD_CHAIN_PRIORITY: i32 = -300;
 /// dstnat (-100), so it sees the destination the process addressed.
 pub const MANAGED_OUTPUT_CHAIN_PRIORITY: i32 = -180;
 pub const MANAGED_OUTPUT_EXPLANATION: &str = "ManyFW OUTPUT rules use an independent accept-policy base chain at priority -180 (after conntrack, before mangle and dstnat): established/related traffic and traffic leaving through lo (every destination this host delivers locally) are accepted first, then the rules in priority order (first match); output is accepted unless a rule says otherwise, and default_action never applies to it. The rules match the destination the process addressed: a translation after the chain changes where a packet goes, not what the rule matched. A new deny applies to new connections; established connections survive until they close, and ManyFW never flushes conntrack";
+pub const MANAGED_NAT_EXPLANATION: &str = "ManyFW NAT entries are rules of its own nat chains in inet manyfw: dstnat on prerouting at priority -110 and srcnat on postrouting at priority 90, before Docker's (-100 and 100); the kernel keeps a connection's first NAT mapping, so a later translation of the same connection does not apply. NAT is IPv4 only. Each dnat or redirect derives a filter accept of exactly the connections it translated (ct status dnat, the original destination and ports, the translated destination and port), on INPUT for a redirect or a target this host delivers, on FORWARD otherwise; it follows the explicit rules of its chain, so an explicit deny still wins, and precedes the defaults. ManyFW never changes the forwarding sysctls";
 pub const IPTABLES_OBSERVATION_METADATA_LIMITATION: &str =
     "iptables-save does not expose reliable hook priority or chain ownership metadata";
 pub const NFTABLES_OWNERSHIP_LIMITATION: &str =
@@ -578,10 +579,162 @@ pub enum PlanOperation {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         bridge_links: Vec<BridgeLink>,
     },
+    /// A schema v2 `[[nat]]` entry (ADR-0007 4.7, #65 stage 4): rules of
+    /// ManyFW's own `dstnat` (prerouting, priority -110) or `srcnat`
+    /// (postrouting, priority 90) nat chain in `inet manyfw`, so ManyFW's
+    /// translation runs before Docker's (-100 and 100). IPv4 only.
+    EnsureTranslation {
+        nat_id: String,
+        chain: crate::NatChain,
+        action: crate::NatAction,
+        family: AddressFamily,
+        source: Selector,
+        /// A `zone:` source's interfaces, matched by input interface.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_interfaces: Vec<InterfaceSelector>,
+        /// A `cidr:` or `zone:` source's networks.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_subnets: Vec<ipnet::IpNet>,
+        destination: Selector,
+        /// A dstnat to `host:self`: the destination is one this host
+        /// delivers locally (`fib daddr type local`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        destination_local: bool,
+        /// A `cidr:`/`zone:` destination's networks, or the one address of
+        /// `host:local-address:<ip>`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        destination_subnets: Vec<ipnet::IpNet>,
+        /// A srcnat `zone:` destination's interfaces, matched by output
+        /// interface.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        destination_interfaces: Vec<InterfaceSelector>,
+        /// `None`: every protocol (a srcnat entry only).
+        protocol: Option<Protocol>,
+        ports: PortScope,
+        to_address: Option<std::net::Ipv4Addr>,
+        to_port: Option<crate::PortRange>,
+        priority: u32,
+        managed_resource: Option<String>,
+    },
+    /// The filter accept a `dnat` or `redirect` entry derives for its
+    /// translated tuple (ADR-0007 4.7), on INPUT (a redirect, or a dnat to
+    /// a target this host delivers locally) or FORWARD (a dnat to another
+    /// host). It matches only connections that entry translated: `ct status
+    /// dnat`, the original destination (`ct original ip daddr`, when the
+    /// entry names one) and ports (`ct original proto-dst`), and the
+    /// translated destination and port. It follows the explicit rules of its
+    /// chain and precedes the exemptions and defaults, so an explicit deny
+    /// still wins and a deny default does not close the translation.
+    EnsureTranslationAccept {
+        nat_id: String,
+        path: PacketPath,
+        family: AddressFamily,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_interfaces: Vec<InterfaceSelector>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_subnets: Vec<ipnet::IpNet>,
+        /// The entry's original destination networks; empty for
+        /// `host:self` (then `original_local`) and `any`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        original_destinations: Vec<ipnet::IpNet>,
+        /// The entry's destination is `host:self`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        original_local: bool,
+        protocol: Protocol,
+        original_ports: Vec<crate::PortRange>,
+        /// The dnat target; `None` for a redirect (delivered locally).
+        to_address: Option<std::net::Ipv4Addr>,
+        translated_ports: Vec<crate::PortRange>,
+        priority: u32,
+        managed_resource: Option<String>,
+    },
     Diagnostic {
         code: String,
         detail: String,
     },
+}
+
+/// ManyFW's own nat chains (ADR-0007 4.7): `dstnat` on prerouting at -110
+/// and `srcnat` on postrouting at 90, before Docker's -100 and 100.
+pub const MANAGED_DSTNAT_CHAIN_PRIORITY: i32 = -110;
+pub const MANAGED_SRCNAT_CHAIN_PRIORITY: i32 = 90;
+/// A shifted `to_port` range is emitted one rule per port (nft maps a port
+/// range to a range without keeping the offset); at most this many ports.
+pub const MAX_SHIFTED_NAT_PORTS: u32 = 1024;
+
+/// One emitted rule of an [`PlanOperation::EnsureTranslation`]: the
+/// destination ports it matches and the port it translates to (`None`:
+/// the port is kept). A shifted range (`8000-8010` to `9000-9010`) is one
+/// rule per port; every other entry one rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslationRule {
+    pub ports: PortScope,
+    pub to_port: Option<u16>,
+}
+
+/// The emitted rules of a translation entry, in order; `None` for a
+/// mapping this build does not emit (a shifted range of more than
+/// [`MAX_SHIFTED_NAT_PORTS`] ports, or ranges that do not line up).
+pub fn translation_rules(
+    ports: &PortScope,
+    to_port: Option<crate::PortRange>,
+) -> Option<Vec<TranslationRule>> {
+    let Some(to) = to_port else {
+        return Some(vec![TranslationRule {
+            ports: ports.clone(),
+            to_port: None,
+        }]);
+    };
+    if to.start == to.end {
+        return Some(vec![TranslationRule {
+            ports: ports.clone(),
+            to_port: Some(to.start),
+        }]);
+    }
+    let PortScope::Specific(ranges) = ports else {
+        return None;
+    };
+    let [range] = ranges.as_slice() else {
+        return None;
+    };
+    if range.end < range.start || to.end < to.start || range.end - range.start != to.end - to.start
+    {
+        return None;
+    }
+    // The identity mapping keeps the port.
+    if *range == to {
+        return Some(vec![TranslationRule {
+            ports: ports.clone(),
+            to_port: None,
+        }]);
+    }
+    if u32::from(range.end - range.start) + 1 > MAX_SHIFTED_NAT_PORTS {
+        return None;
+    }
+    Some(
+        (range.start..=range.end)
+            .zip(to.start..=to.end)
+            .map(|(from, to)| TranslationRule {
+                ports: PortScope::Specific(vec![crate::PortRange {
+                    start: from,
+                    end: from,
+                }]),
+                to_port: Some(to),
+            })
+            .collect(),
+    )
+}
+
+/// The destination ports a translation produces for `ports` and `to_port`.
+pub fn translated_ports(
+    ports: &PortScope,
+    to_port: Option<crate::PortRange>,
+) -> Vec<crate::PortRange> {
+    match (to_port, ports) {
+        (Some(to), _) => vec![to],
+        (None, PortScope::Specific(ranges)) => ranges.clone(),
+        (None, _) => Vec::new(),
+    }
 }
 
 /// One container bridge link, as correlated with its Docker network.
@@ -2205,6 +2358,21 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             });
         }
     }
+    // Schema v2 `[[nat]]` entries (ADR-0007 4.7, #65 stage 4).
+    if v2 {
+        plan_v2_nat(
+            &input.policy,
+            &docker_snapshot,
+            &host_snapshot,
+            backend,
+            &planning_local_delivery,
+            &mut operations,
+            &mut required_hooks,
+            &mut required_priorities,
+            &mut reasons,
+            &mut unknowns,
+        );
+    }
     let mut managed_scopes = operations
         .iter()
         .filter_map(operation_scope)
@@ -2238,7 +2406,11 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 path: PacketPath::Forward | PacketPath::Output,
                 family,
                 ..
-            } => Some((PacketPath::Input, *family)),
+            }
+            | PlanOperation::EnsureTranslation { family, .. }
+            | PlanOperation::EnsureTranslationAccept { family, .. } => {
+                Some((PacketPath::Input, *family))
+            }
             _ => None,
         }));
     }
@@ -2434,7 +2606,8 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                     PlanOperation::EnsureRule {
                         path: PacketPath::Output,
                         ..
-                    }
+                    } | PlanOperation::EnsureTranslation { .. }
+                        | PlanOperation::EnsureTranslationAccept { .. }
                 ))
         });
     if !(operations.is_empty() || owned_resource_observed || forward_drop_creates_owned_scope) {
@@ -2627,6 +2800,13 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     }) {
         explanations.push(MANAGED_OUTPUT_EXPLANATION.into());
     }
+    if operations
+        .iter()
+        .any(|operation| matches!(operation, PlanOperation::EnsureTranslation { .. }))
+    {
+        explanations.push(MANAGED_NAT_EXPLANATION.into());
+        explanations.extend(operations.iter().filter_map(translation_summary));
+    }
     if backend.observation.backend == BackendKind::Nftables {
         explanations.push(
             backend
@@ -2736,6 +2916,11 @@ pub fn analyze_foreign_state(
     analysis
         .blocking
         .extend(paths::analyze_deny_bypasses(operations, ruleset));
+    // A ManyFW NAT entry collides with a foreign translation of its traffic
+    // (#65 stage 4); Apply repeats this on the live listing.
+    analysis
+        .blocking
+        .extend(paths::own_translation_collisions(operations, ruleset));
     analysis.blocking.sort_by(|left, right| {
         left.code
             .cmp(&right.code)
@@ -3757,7 +3942,9 @@ fn operation_scope(operation: &PlanOperation) -> Option<(PacketPath, AddressFami
         PlanOperation::ForwardIngressExemption { family, .. } => {
             Some((PacketPath::Forward, *family))
         }
-        PlanOperation::Diagnostic { .. } => None,
+        PlanOperation::EnsureTranslationAccept { path, family, .. } => Some((*path, *family)),
+        // ManyFW's nat chains have no connection state and no default.
+        PlanOperation::EnsureTranslation { .. } | PlanOperation::Diagnostic { .. } => None,
     }
 }
 
@@ -3773,6 +3960,12 @@ fn operation_managed_resource(operation: &PlanOperation) -> Option<&str> {
             managed_resource, ..
         }
         | PlanOperation::ForwardIngressExemption {
+            managed_resource, ..
+        }
+        | PlanOperation::EnsureTranslation {
+            managed_resource, ..
+        }
+        | PlanOperation::EnsureTranslationAccept {
             managed_resource, ..
         } => managed_resource.as_deref(),
         PlanOperation::Diagnostic { .. } => None,
@@ -3882,6 +4075,33 @@ pub fn operation_sort_key(operation: &PlanOperation) -> String {
             managed_resource,
             ..
         } => format!("2:Forward:{family:?}:exemption:{interfaces:?}:{managed_resource:?}"),
+        // A derived accept follows the explicit rules of its chain (`1:`)
+        // and precedes the exemptions and defaults (`2:`); `~` sorts after
+        // `:`. In NAT priority order, then by entry id.
+        PlanOperation::EnsureTranslationAccept {
+            nat_id,
+            priority,
+            path,
+            family,
+            managed_resource,
+            ..
+        } => format!("1~:{priority:010}:{nat_id}:{path:?}:{family:?}:{managed_resource:?}"),
+        // The nat chains' rules, chain by chain (dstnat first), in NAT
+        // priority order, then by entry id: the order the layout emits.
+        PlanOperation::EnsureTranslation {
+            nat_id,
+            chain,
+            priority,
+            family,
+            managed_resource,
+            ..
+        } => format!(
+            "4:{}:{priority:010}:{nat_id}:{family:?}:{managed_resource:?}",
+            match chain {
+                crate::NatChain::Dstnat => 0,
+                crate::NatChain::Srcnat => 1,
+            }
+        ),
         PlanOperation::Diagnostic { code, detail } => format!("3:{code}:{detail}"),
     }
 }
@@ -3974,11 +4194,16 @@ fn block_v2_only_policy_constructs(
             unknowns.push(detail);
         }
     }
-    for entry in &policy.nat {
-        reasons.push(BlockReason::NotYetSupported {
-            stage: 4,
-            detail: format!("NAT entry {} is not yet supported (#65 stage 4)", entry.id),
-        });
+    // NAT is planned for schema v2 (#65 stage 4); v1 has no nat chains,
+    // and its validation never produces an entry.
+    if policy.version != 2 {
+        for entry in &policy.nat {
+            let detail = format!("NAT entry {} requires policy schema version 2", entry.id);
+            reasons.push(BlockReason::Unknown {
+                detail: detail.clone(),
+            });
+            unknowns.push(detail);
+        }
     }
 }
 
@@ -4051,6 +4276,12 @@ pub(crate) fn v2_layout_operation(operation: &PlanOperation) -> Option<String> {
         } => Some("a FORWARD default".into()),
         PlanOperation::ForwardIngressExemption { .. } => Some("a FORWARD ingress exemption".into()),
         PlanOperation::ConnectionState { .. } => Some("connection state".into()),
+        PlanOperation::EnsureTranslation { nat_id, .. } => {
+            Some(format!("NAT entry {nat_id}: a translation"))
+        }
+        PlanOperation::EnsureTranslationAccept { nat_id, .. } => {
+            Some(format!("NAT entry {nat_id}: its derived accept"))
+        }
         PlanOperation::SetManagedDefault { .. } | PlanOperation::Diagnostic { .. } => None,
     }
 }
@@ -4151,6 +4382,11 @@ pub(crate) fn unsupported_operation_shape(operation: &PlanOperation) -> Option<(
         | PlanOperation::ConnectionState { .. }
         | PlanOperation::ForwardIngressExemption { .. }
         | PlanOperation::Diagnostic { .. } => None,
+        // Planned since #65 stage 4; their own shape checks are
+        // `translation_shape_violation`.
+        PlanOperation::EnsureTranslation { .. } | PlanOperation::EnsureTranslationAccept { .. } => {
+            None
+        }
     }
 }
 
@@ -4364,6 +4600,727 @@ fn v2_output_paths(
         no_family(&mut refuse);
     }
     (paths, matches)
+}
+
+/// The plan line of one NAT operation: the translation, or the accept it
+/// derives (ADR-0007 4.7: the plan lists it).
+pub fn translation_summary(operation: &PlanOperation) -> Option<String> {
+    let ports = |ranges: &[crate::PortRange]| {
+        ranges
+            .iter()
+            .map(|range| {
+                if range.start == range.end {
+                    range.start.to_string()
+                } else {
+                    format!("{}-{}", range.start, range.end)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let protocol_name = |protocol: Protocol| match protocol {
+        Protocol::Tcp => "tcp",
+        Protocol::Udp => "udp",
+        Protocol::Icmp => "icmp",
+        Protocol::Icmpv6 => "icmpv6",
+    };
+    match operation {
+        PlanOperation::EnsureTranslation {
+            nat_id,
+            chain,
+            action,
+            source,
+            destination,
+            protocol,
+            ports: scope,
+            to_address,
+            to_port,
+            priority,
+            ..
+        } => {
+            let chain_text = match chain {
+                crate::NatChain::Dstnat => "dstnat (prerouting, priority -110)",
+                crate::NatChain::Srcnat => "srcnat (postrouting, priority 90)",
+            };
+            let matched = match (protocol, scope) {
+                (None, _) => "every protocol".to_owned(),
+                (Some(protocol), PortScope::Specific(ranges)) => {
+                    format!("{} port {}", protocol_name(*protocol), ports(ranges))
+                }
+                (Some(protocol), _) => protocol_name(*protocol).to_owned(),
+            };
+            let target = match (action, to_address, to_port) {
+                (crate::NatAction::Masquerade, _, _) => {
+                    "masquerade (an address of the output interface)".to_owned()
+                }
+                (crate::NatAction::Redirect, _, Some(port)) => {
+                    format!("redirect to this host port {}", ports(&[*port]))
+                }
+                (crate::NatAction::Redirect, _, None) => {
+                    "redirect to this host, same port".to_owned()
+                }
+                (action, Some(address), Some(port)) => format!(
+                    "{} to {address} port {}",
+                    crate::policy_v2::nat_action_name(*action),
+                    ports(&[*port])
+                ),
+                (action, Some(address), None) => format!(
+                    "{} to {address}",
+                    crate::policy_v2::nat_action_name(*action)
+                ),
+                (action, None, _) => crate::policy_v2::nat_action_name(*action).to_owned(),
+            };
+            Some(format!(
+                "NAT entry {nat_id} (priority {priority}) in ManyFW's {chain_text}: {matched} from {} to {}: {target}",
+                selector_text(source),
+                selector_text(destination)
+            ))
+        }
+        PlanOperation::EnsureTranslationAccept {
+            nat_id,
+            path,
+            protocol,
+            source_subnets,
+            original_ports,
+            to_address,
+            translated_ports,
+            ..
+        } => Some(format!(
+            "NAT entry {nat_id} derives a {path:?} accept: connections it translated (ct status dnat, original {} port {}) from {} to {} port {}, after the {path:?} rules and before the default",
+            protocol_name(*protocol),
+            ports(original_ports),
+            if source_subnets.is_empty() {
+                "any source".to_owned()
+            } else {
+                source_subnets
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+            to_address.map_or_else(|| "this host".to_owned(), |address| address.to_string()),
+            ports(translated_ports)
+        )),
+        _ => None,
+    }
+}
+
+fn selector_text(selector: &Selector) -> String {
+    match selector {
+        Selector::Zone(name) => format!("zone:{name}"),
+        Selector::Cidr(network) => format!("cidr:{network}"),
+        Selector::Identity(name) => format!("identity:{name}"),
+        Selector::Docker(name) => format!("docker:{name}"),
+        Selector::Host(id) => format!("host:{id}"),
+        Selector::Any => "any".to_owned(),
+    }
+}
+
+/// The NAT shape rules (ADR-0007 4.7; #65 stage 4) for a planned
+/// operation, whatever produced it: IPv4 only, a chain's own actions, the
+/// selectors each chain accepts, a dstnat of listed TCP or UDP ports, a
+/// target exactly where the action takes one, exact interfaces, and an
+/// emittable port mapping; a derived accept on INPUT or FORWARD, of TCP or
+/// UDP, with a target on FORWARD. Transaction conversion and execution
+/// validation run it too.
+pub(crate) fn translation_shape_violation(operation: &PlanOperation) -> Option<String> {
+    let v4 = |networks: &[ipnet::IpNet]| networks.iter().all(|network| network.addr().is_ipv4());
+    let exact = |interfaces: &[InterfaceSelector]| {
+        interfaces
+            .iter()
+            .all(|interface| matches!(interface, InterfaceSelector::Exact(_)))
+    };
+    match operation {
+        PlanOperation::EnsureTranslation {
+            nat_id,
+            chain,
+            action,
+            family,
+            source,
+            source_interfaces,
+            source_subnets,
+            destination,
+            destination_local,
+            destination_subnets,
+            destination_interfaces,
+            protocol,
+            ports,
+            to_address,
+            to_port,
+            ..
+        } => {
+            let dstnat = *chain == crate::NatChain::Dstnat;
+            let action_ok = matches!(
+                (chain, action),
+                (
+                    crate::NatChain::Dstnat,
+                    crate::NatAction::Dnat | crate::NatAction::Redirect
+                ) | (
+                    crate::NatChain::Srcnat,
+                    crate::NatAction::Snat | crate::NatAction::Masquerade
+                )
+            );
+            let source_ok = match source {
+                Selector::Any => source_subnets.is_empty() && source_interfaces.is_empty(),
+                Selector::Cidr(_) => !source_subnets.is_empty() && source_interfaces.is_empty(),
+                Selector::Zone(_) => !source_subnets.is_empty() || !source_interfaces.is_empty(),
+                _ => false,
+            };
+            let destination_ok = match (dstnat, destination) {
+                (_, Selector::Any) => {
+                    destination_subnets.is_empty()
+                        && destination_interfaces.is_empty()
+                        && !destination_local
+                }
+                (_, Selector::Cidr(_)) => {
+                    !destination_subnets.is_empty()
+                        && destination_interfaces.is_empty()
+                        && !destination_local
+                }
+                (true, Selector::Host(id)) if id == crate::policy_v2::HOST_SELF => {
+                    *destination_local
+                        && destination_subnets.is_empty()
+                        && destination_interfaces.is_empty()
+                }
+                (true, Selector::Host(id)) => {
+                    id.starts_with(crate::policy_v2::HOST_LOCAL_ADDRESS_PREFIX)
+                        && !destination_local
+                        && destination_subnets.len() == 1
+                        && destination_subnets[0].prefix_len() == 32
+                        && destination_interfaces.is_empty()
+                }
+                (false, Selector::Zone(_)) => {
+                    (!destination_subnets.is_empty() || !destination_interfaces.is_empty())
+                        && !destination_local
+                }
+                _ => false,
+            };
+            let protocol_ok = match protocol {
+                Some(Protocol::Tcp | Protocol::Udp) => match ports {
+                    PortScope::Specific(ranges) => {
+                        !ranges.is_empty()
+                            && ranges
+                                .iter()
+                                .all(|range| range.start > 0 && range.start <= range.end)
+                    }
+                    PortScope::Any => !dstnat,
+                    PortScope::NotApplicable => false,
+                },
+                Some(Protocol::Icmp) => !dstnat && *ports == PortScope::NotApplicable,
+                Some(Protocol::Icmpv6) => false,
+                None => !dstnat && *ports == PortScope::NotApplicable,
+            };
+            let target_ok = match action {
+                crate::NatAction::Dnat => to_address.is_some(),
+                crate::NatAction::Snat => to_address.is_some() && to_port.is_none(),
+                crate::NatAction::Redirect => to_address.is_none(),
+                crate::NatAction::Masquerade => to_address.is_none() && to_port.is_none(),
+            } && to_address.is_none_or(|address| {
+                !address.is_loopback()
+                    && !address.is_unspecified()
+                    && !address.is_multicast()
+                    && !address.is_broadcast()
+            });
+            let valid = *family == AddressFamily::Ipv4
+                && action_ok
+                && source_ok
+                && destination_ok
+                && protocol_ok
+                && target_ok
+                && v4(source_subnets)
+                && v4(destination_subnets)
+                && exact(source_interfaces)
+                && exact(destination_interfaces)
+                && translation_rules(ports, *to_port).is_some();
+            (!valid).then(|| {
+                format!("NAT entry {nat_id}: not a translation this build plans (IPv4, the chain's own actions and selectors, a dstnat of listed TCP or UDP ports, a target exactly where its action takes one, exact interfaces, an emittable port mapping)")
+            })
+        }
+        PlanOperation::EnsureTranslationAccept {
+            nat_id,
+            path,
+            family,
+            source_interfaces,
+            source_subnets,
+            original_destinations,
+            original_local,
+            protocol,
+            original_ports,
+            to_address,
+            translated_ports,
+            ..
+        } => {
+            let valid = *family == AddressFamily::Ipv4
+                && matches!(protocol, Protocol::Tcp | Protocol::Udp)
+                && match path {
+                    PacketPath::Forward => to_address.is_some(),
+                    PacketPath::Input => true,
+                    PacketPath::Output => false,
+                }
+                // `host:self` names no original destination network.
+                && (!*original_local || original_destinations.is_empty())
+                && !original_ports.is_empty()
+                && !translated_ports.is_empty()
+                && original_ports
+                    .iter()
+                    .chain(translated_ports)
+                    .all(|range| range.start > 0 && range.start <= range.end)
+                && v4(source_subnets)
+                && v4(original_destinations)
+                && exact(source_interfaces);
+            (!valid).then(|| {
+                format!("NAT entry {nat_id}: its derived accept is not one this build plans (IPv4 TCP or UDP, on INPUT, or on FORWARD to the dnat target)")
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether `address` may be a Docker container's (ADR-0007 4.7: a dstnat
+/// there is refused; use Docker's publish): an observed container address,
+/// or an address in an observed Docker network's subnets. `Err` when
+/// Docker's networks are not observed completely and Docker cannot be
+/// ruled out (the rule of the forward default's exemption).
+fn docker_target(
+    docker: &docker::DockerDiscoveryResult,
+    host: &crate::host::HostNetworkObservation,
+    address: IpAddr,
+) -> Result<Option<String>, String> {
+    for container in &docker.containers {
+        for endpoint in &container.observed_endpoints {
+            if endpoint
+                .container_addresses
+                .iter()
+                .any(|target| target.address == address)
+            {
+                return Ok(Some(format!(
+                    "an observed container address ({})",
+                    container
+                        .logical_identity
+                        .as_ref()
+                        .map_or(container.instance.id.as_str(), |identity| identity
+                            .value
+                            .as_str())
+                )));
+            }
+        }
+    }
+    if let Some(networks) = docker
+        .networks
+        .as_ref()
+        .filter(|networks| networks.outcome == docker::CollectionOutcome::Complete)
+    {
+        return Ok(networks
+            .networks
+            .iter()
+            .find(|network| {
+                network
+                    .subnets
+                    .iter()
+                    .any(|subnet| subnet.contains(&address))
+            })
+            .map(|network| format!("in Docker network {}'s subnet", network.name)));
+    }
+    // Without Docker's networks, only a host where Docker is unavailable and
+    // no interface looks like a Docker bridge rules Docker out.
+    forward_exemption_interfaces(docker, host).map(|_| None)
+}
+
+/// Schema v2 `[[nat]]` entries (ADR-0007 4.7, #65 stage 4): one
+/// `EnsureTranslation` each, in ManyFW's own `dstnat` or `srcnat` chain,
+/// and for each `dnat` or `redirect` the filter accept of its translated
+/// tuple (`EnsureTranslationAccept`). Refused: a dstnat to a Docker
+/// container address (use Docker's publish), a dnat to a target this host
+/// does not deliver locally while IPv4 forwarding is off (ManyFW never
+/// changes sysctls), a target whose locality is unknown, an unresolved
+/// selector, and a port of a Docker publication. Collisions with foreign
+/// translations are the conflict analysis's (`paths`), so Apply repeats
+/// them live.
+#[allow(clippy::too_many_arguments)]
+fn plan_v2_nat(
+    policy: &NormalizedPolicy,
+    docker: &docker::DockerDiscoveryResult,
+    host: &crate::host::HostNetworkObservation,
+    backend: &BackendCapabilityObservation,
+    local_delivery: &LocalSources,
+    operations: &mut Vec<PlanOperation>,
+    required_hooks: &mut BTreeSet<Hook>,
+    required_priorities: &mut BTreeSet<i32>,
+    reasons: &mut Vec<BlockReason>,
+    unknowns: &mut Vec<String>,
+) {
+    if policy.nat.is_empty() {
+        return;
+    }
+    fn refuse(reasons: &mut Vec<BlockReason>, unknowns: &mut Vec<String>, detail: String) {
+        reasons.push(BlockReason::Unknown {
+            detail: detail.clone(),
+        });
+        unknowns.push(detail);
+    }
+    let family = AddressFamily::Ipv4;
+    // NAT is connection tracking; the derived accepts match `ct status`.
+    require_capability(
+        reasons,
+        unknowns,
+        "conntrack",
+        backend.capabilities.conntrack,
+    );
+    require_capability(reasons, unknowns, "ipv4", backend.capabilities.ipv4);
+    if let Some(limitations) = backend.family_limitations.get(&family) {
+        for limitation in limitations {
+            reasons.push(BlockReason::ObservationIncomplete {
+                detail: limitation.clone(),
+            });
+            unknowns.push(limitation.clone());
+        }
+    }
+    let mut hooks = BTreeSet::new();
+    for entry in &policy.nat {
+        let dstnat = entry.chain == crate::NatChain::Dstnat;
+        hooks.insert(if dstnat {
+            Hook::Prerouting
+        } else {
+            Hook::Postrouting
+        });
+        let zone = |name: &str| policy.zones.get(name);
+        // The source: its networks and (zone) its exact input interfaces.
+        let (source_subnets, source_interfaces) = match &entry.source {
+            Selector::Any => (Vec::new(), Vec::new()),
+            Selector::Cidr(network) => (vec![*network], Vec::new()),
+            Selector::Zone(name) => match zone(name) {
+                Some(zone) => (zone.subnets.clone(), zone.interfaces.clone()),
+                None => {
+                    refuse(
+                        reasons,
+                        unknowns,
+                        format!("NAT entry {}: source zone {name} is unknown", entry.id),
+                    );
+                    continue;
+                }
+            },
+            other => {
+                refuse(
+                    reasons,
+                    unknowns,
+                    format!(
+                        "NAT entry {}: source {} is not a NAT source (zone:, cidr:, any)",
+                        entry.id,
+                        selector_text(other)
+                    ),
+                );
+                continue;
+            }
+        };
+        let mut destination_local = false;
+        let (destination_subnets, destination_interfaces) = match (&entry.destination, dstnat) {
+            (Selector::Any, _) => (Vec::new(), Vec::new()),
+            (Selector::Cidr(network), _) => (vec![*network], Vec::new()),
+            (Selector::Host(id), true) if id == crate::policy_v2::HOST_SELF => {
+                destination_local = true;
+                (Vec::new(), Vec::new())
+            }
+            (Selector::Host(id), true) => {
+                let address = id
+                    .strip_prefix(crate::policy_v2::HOST_LOCAL_ADDRESS_PREFIX)
+                    .and_then(|text| text.parse::<IpAddr>().ok())
+                    .filter(|address| {
+                        address.is_ipv4()
+                            && crate::policy_v2::is_unicast_local_address(*address)
+                            && host
+                                .addresses
+                                .records
+                                .iter()
+                                .any(|record| record.address == *address)
+                    });
+                match address {
+                    Some(address) => (vec![ipnet::IpNet::from(address)], Vec::new()),
+                    None => {
+                        refuse(
+                            reasons,
+                            unknowns,
+                            format!(
+                                "NAT entry {}: destination host:{id} is unresolved; a dstnat destination is host:self or host:local-address:<an observed IPv4 address of this host>",
+                                entry.id
+                            ),
+                        );
+                        continue;
+                    }
+                }
+            }
+            (Selector::Zone(name), false) => match zone(name) {
+                Some(zone) => (zone.subnets.clone(), zone.interfaces.clone()),
+                None => {
+                    refuse(
+                        reasons,
+                        unknowns,
+                        format!("NAT entry {}: destination zone {name} is unknown", entry.id),
+                    );
+                    continue;
+                }
+            },
+            (other, _) => {
+                refuse(
+                    reasons,
+                    unknowns,
+                    format!(
+                        "NAT entry {}: destination {} is not valid for its chain",
+                        entry.id,
+                        selector_text(other)
+                    ),
+                );
+                continue;
+            }
+        };
+        if source_subnets
+            .iter()
+            .chain(&destination_subnets)
+            .any(|network| !network.addr().is_ipv4())
+        {
+            refuse(
+                reasons,
+                unknowns,
+                format!("NAT entry {}: NAT is IPv4-only in this release", entry.id),
+            );
+            continue;
+        }
+        if source_interfaces
+            .iter()
+            .chain(&destination_interfaces)
+            .any(|interface| !matches!(interface, InterfaceSelector::Exact(_)))
+        {
+            refuse(
+                reasons,
+                unknowns,
+                format!(
+                    "NAT entry {}: its zone names an interface pattern; a NAT entry matches exact interface names",
+                    entry.id
+                ),
+            );
+            continue;
+        }
+        if !source_interfaces.is_empty() || !destination_interfaces.is_empty() {
+            require_capability(
+                reasons,
+                unknowns,
+                "interface_matching",
+                backend.capabilities.interface_matching,
+            );
+        }
+        if translation_rules(&entry.ports, entry.to_port).is_none() {
+            refuse(
+                reasons,
+                unknowns,
+                format!(
+                    "NAT entry {}: its to_port maps a port range one to one, which ManyFW emits one rule per port, at most {MAX_SHIFTED_NAT_PORTS}; list fewer ports",
+                    entry.id
+                ),
+            );
+            continue;
+        }
+        // The path of the translated connections, for a dnat or redirect.
+        let accept_path = match (entry.action, entry.to_address) {
+            (crate::NatAction::Redirect, _) => Some(PacketPath::Input),
+            (crate::NatAction::Dnat, Some(address)) => {
+                let target = IpAddr::V4(address);
+                match docker_target(docker, host, target) {
+                    Ok(Some(what)) => {
+                        refuse(
+                            reasons,
+                            unknowns,
+                            format!(
+                                "NAT entry {}: its dnat target {address} is {what}; a dstnat to a Docker container address is refused: publish the container with Docker instead",
+                                entry.id
+                            ),
+                        );
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        refuse(
+                            reasons,
+                            unknowns,
+                            format!(
+                                "NAT entry {}: whether its dnat target {address} is a Docker container address cannot be established: {reason}",
+                                entry.id
+                            ),
+                        );
+                        continue;
+                    }
+                }
+                match local_delivery.of(family) {
+                    Ok(local) if local.iter().any(|network| network.contains(&target)) => {
+                        Some(PacketPath::Input)
+                    }
+                    Ok(_) => {
+                        if let Some(reason) =
+                            host.forwarding.off_reason(crate::host::IpFamily::Ipv4)
+                        {
+                            refuse(
+                                reasons,
+                                unknowns,
+                                format!(
+                                    "NAT entry {}: its dnat target {address} is not delivered by this host, so the translated connections are forwarded, but IPv4 forwarding is not on ({reason}); ManyFW never changes sysctls: enable net.ipv4.ip_forward persistently (for example in /etc/sysctl.d/) or remove the entry",
+                                    entry.id
+                                ),
+                            );
+                            continue;
+                        }
+                        Some(PacketPath::Forward)
+                    }
+                    Err(reason) => {
+                        refuse(
+                            reasons,
+                            unknowns,
+                            format!(
+                                "NAT entry {}: whether this host delivers its dnat target {address} locally is unknown ({reason}), so its derived accept cannot be placed",
+                                entry.id
+                            ),
+                        );
+                        continue;
+                    }
+                }
+            }
+            _ => None,
+        };
+        // A Docker publication of the same protocol and port: ManyFW's
+        // translation would shadow it (the conflict analysis also refuses
+        // Docker's DNAT of it, live).
+        if dstnat {
+            if let (Some(protocol), PortScope::Specific(ranges)) = (entry.protocol, &entry.ports) {
+                let published = docker.containers.iter().find_map(|container| {
+                    container.observed_endpoints.iter().find_map(|endpoint| {
+                        let same_protocol = matches!(
+                            (endpoint.protocol, protocol),
+                            (docker::TransportProtocol::Tcp, Protocol::Tcp)
+                                | (docker::TransportProtocol::Udp, Protocol::Udp)
+                        );
+                        (endpoint.family == docker::IpFamily::Ipv4
+                            && same_protocol
+                            && ranges.iter().any(|range| {
+                                (range.start..=range.end).contains(&endpoint.host.port)
+                            }))
+                        .then(|| {
+                            (
+                                endpoint.host.port,
+                                container
+                                    .logical_identity
+                                    .as_ref()
+                                    .map_or(container.instance.id.clone(), |identity| {
+                                        identity.value.clone()
+                                    }),
+                            )
+                        })
+                    })
+                });
+                if let Some((port, identity)) = published {
+                    refuse(
+                        reasons,
+                        unknowns,
+                        format!(
+                            "NAT entry {}: Docker publishes {} port {port} ({identity}); a ManyFW destination translation of the same protocol and port collides with it (ManyFW's would shadow it): remove the entry or the publication",
+                            entry.id,
+                            if protocol == Protocol::Tcp {
+                                "tcp"
+                            } else {
+                                "udp"
+                            }
+                        ),
+                    );
+                    continue;
+                }
+            }
+        }
+        operations.push(PlanOperation::EnsureTranslation {
+            nat_id: entry.id.clone(),
+            chain: entry.chain,
+            action: entry.action,
+            family,
+            source: entry.source.clone(),
+            source_interfaces: source_interfaces.clone(),
+            source_subnets: source_subnets.clone(),
+            destination: entry.destination.clone(),
+            destination_local,
+            destination_subnets: destination_subnets.clone(),
+            destination_interfaces,
+            protocol: entry.protocol,
+            ports: entry.ports.clone(),
+            to_address: entry.to_address,
+            to_port: entry.to_port,
+            priority: entry.priority,
+            managed_resource: Some(
+                if dstnat {
+                    "manyfw-dstnat-v4"
+                } else {
+                    "manyfw-srcnat-v4"
+                }
+                .into(),
+            ),
+        });
+        if let (Some(path), Some(protocol), PortScope::Specific(ranges)) =
+            (accept_path, entry.protocol, &entry.ports)
+        {
+            if path == PacketPath::Forward {
+                require_capability(
+                    reasons,
+                    unknowns,
+                    "forward_hook",
+                    backend.capabilities.forward_hook,
+                );
+                required_hooks.insert(Hook::Forward);
+            } else {
+                require_capability(
+                    reasons,
+                    unknowns,
+                    "input_hook",
+                    backend.capabilities.input_hook,
+                );
+                required_hooks.insert(Hook::Input);
+            }
+            operations.push(PlanOperation::EnsureTranslationAccept {
+                nat_id: entry.id.clone(),
+                path,
+                family,
+                source_interfaces,
+                source_subnets,
+                original_destinations: destination_subnets,
+                original_local: destination_local,
+                protocol,
+                original_ports: ranges.clone(),
+                to_address: entry
+                    .to_address
+                    .filter(|_| entry.action == crate::NatAction::Dnat),
+                translated_ports: translated_ports(&entry.ports, entry.to_port),
+                priority: entry.priority,
+                managed_resource: managed_resource_for_scope(&backend.observation, path, family),
+            });
+        }
+    }
+    // The nat hooks have no capability field: the observed hook (a base
+    // chain on it with its priority) is their evidence, as for OUTPUT; the
+    // admission of a new Apply rechecks it on the live listing.
+    for hook in hooks {
+        required_hooks.insert(hook);
+        match backend.observation.hooks.iter().find(|h| h.hook == hook) {
+            None => reasons.push(BlockReason::MissingHook { hook }),
+            Some(h) if h.present == CapabilityState::Unknown => {
+                reasons.push(BlockReason::Capability {
+                    name: format!("{hook:?}"),
+                    state: CapabilityState::Unknown,
+                });
+                unknowns.push(format!("{hook:?} hook presence is unknown"));
+            }
+            Some(h) if h.present != CapabilityState::Supported => {
+                reasons.push(BlockReason::MissingHook { hook })
+            }
+            Some(h) => match h.priority {
+                Some(priority) => {
+                    required_priorities.insert(priority);
+                }
+                None => reasons.push(BlockReason::MissingPriority { hook }),
+            },
+        }
+    }
 }
 
 trait RuleExtensions {

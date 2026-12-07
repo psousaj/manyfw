@@ -61,17 +61,21 @@ pub fn verify_owned_table(
                 return Err("live ManyFW table failed ownership verification".into());
             }
         } else if let Some(chain) = object.get("chain") {
-            let (name, priority) = match chain["name"].as_str() {
-                Some("input") => ("input", -300),
-                Some("forward") => ("forward", -300),
-                Some("output") => ("output", -180),
+            // The nat chains (#65 stage 4) on prerouting at -110 and
+            // postrouting at 90.
+            let (name, hook, kind, priority) = match chain["name"].as_str() {
+                Some("input") => ("input", "input", "filter", -300),
+                Some("forward") => ("forward", "forward", "filter", -300),
+                Some("output") => ("output", "output", "filter", -180),
+                Some("dstnat") => ("dstnat", "prerouting", "nat", -110),
+                Some("srcnat") => ("srcnat", "postrouting", "nat", 90),
                 _ => return Err("live ManyFW table contains an unrecognized chain".into()),
             };
             *chain_counts.entry(name).or_default() += 1;
             if chain["family"] != "inet"
                 || chain["table"] != "manyfw"
-                || chain["hook"] != name
-                || chain["type"] != "filter"
+                || chain["hook"] != hook
+                || chain["type"] != kind
                 || chain["prio"].as_i64() != Some(priority)
                 || chain["policy"] != "accept"
                 || !object_fields_are(
@@ -95,6 +99,7 @@ pub fn verify_owned_table(
                         || comment.starts_with("manyfw-default-v1-")
                         || comment.starts_with("manyfw-exception-v1-")
                         || comment == "manyfw-exception-v2-invalid"
+                        || comment.starts_with("manyfw-nat-accept-v1-")
                 }
                 Some("forward") => {
                     comment.starts_with("manyfw-rule-v1-")
@@ -102,7 +107,9 @@ pub fn verify_owned_table(
                         || comment.starts_with("manyfw-exemption-v2-")
                         || comment == "manyfw-forward-exception-v1-established-related"
                         || comment == "manyfw-forward-exception-v2-invalid"
+                        || comment.starts_with("manyfw-nat-accept-v1-")
                 }
+                Some("dstnat" | "srcnat") => comment.starts_with("manyfw-nat-v1-"),
                 Some("output") => {
                     comment.starts_with("manyfw-rule-v1-")
                         || comment == "manyfw-output-exception-v1-established-related"
@@ -145,6 +152,16 @@ fn object_fields_are(value: &serde_json::Value, allowed: &[&str]) -> bool {
 /// constructs (`v2`) and the OUTPUT constructs (`output`, #65 stage 3), then
 /// verifies the probe table was never created.
 pub fn verify_nft_capabilities(v2: bool, output: bool) -> Result<(), Box<dyn std::error::Error>> {
+    verify_nft_capabilities_with(v2, output, false)
+}
+
+/// [`verify_nft_capabilities`], plus the NAT constructs (#65 stage 4) with
+/// `nat`.
+pub fn verify_nft_capabilities_with(
+    v2: bool,
+    output: bool,
+    nat: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let probe_table = format!("manyfw_issue51_probe_{}", std::process::id());
     let mut probe = forward_capability_probe(&probe_table);
     let commands = probe["nftables"]
@@ -155,6 +172,9 @@ pub fn verify_nft_capabilities(v2: bool, output: bool) -> Result<(), Box<dyn std
     }
     if output {
         commands.extend(output_capability_rules(&probe_table));
+    }
+    if nat {
+        commands.extend(nat_capability_rules(&probe_table));
     }
     let mut child = Command::new("nft")
         .args(["--check", "--json", "--file", "-"])
@@ -420,11 +440,91 @@ pub fn output_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
     ]
 }
 
+/// The NAT constructs (#65 stage 4), as Apply writes them: the dstnat chain
+/// on prerouting at -110 with a dnat (keeping the port), a redirect to a
+/// port, and a dnat of `fib daddr type local`; the srcnat chain on
+/// postrouting at 90 with a masquerade and an snat; and a derived accept
+/// (`ct status dnat`, the original destination and port, the translated
+/// destination and port) in the forward chain.
+pub fn nat_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
+    let rule = |chain: &str, expr: serde_json::Value| {
+        serde_json::json!({"add": {"rule": {
+            "family": "inet", "table": probe_table, "chain": chain, "expr": expr
+        }}})
+    };
+    let chain = |name: &str, hook: &str, prio: i32| {
+        serde_json::json!({"add": {"chain": {
+            "family": "inet", "table": probe_table,
+            "name": name, "type": "nat",
+            "hook": hook, "prio": prio, "policy": "accept"
+        }}})
+    };
+    vec![
+        chain("dstnat", "prerouting", -110),
+        chain("srcnat", "postrouting", 90),
+        rule(
+            "dstnat",
+            serde_json::json!([
+                {"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": "ipv4"}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": "198.18.51.1"}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "udp", "field": "dport"}}, "right": 27015}},
+                {"dnat": {"family": "ip", "addr": "198.18.52.2"}}
+            ]),
+        ),
+        rule(
+            "dstnat",
+            serde_json::json!([
+                {"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": "ipv4"}},
+                {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "eth0"}},
+                {"match": {"op": "==", "left": {"fib": {"result": "type", "flags": ["daddr"]}}, "right": "local"}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 18080}},
+                {"redirect": {"port": 18081}}
+            ]),
+        ),
+        rule(
+            "dstnat",
+            serde_json::json!([
+                {"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": "ipv4"}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 18082}},
+                {"dnat": {"family": "ip", "addr": "198.18.52.2", "port": 8080}}
+            ]),
+        ),
+        rule(
+            "srcnat",
+            serde_json::json!([
+                {"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": "ipv4"}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": {"prefix": {"addr": "198.18.52.0", "len": 24}}}},
+                {"masquerade": null}
+            ]),
+        ),
+        rule(
+            "srcnat",
+            serde_json::json!([
+                {"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": "ipv4"}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": {"prefix": {"addr": "198.18.53.0", "len": 24}}}},
+                {"snat": {"family": "ip", "addr": "198.18.51.1"}}
+            ]),
+        ),
+        rule(
+            "forward",
+            serde_json::json!([
+                {"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": "ipv4"}},
+                {"match": {"op": "==", "left": {"ct": {"dir": "original", "key": "ip daddr"}}, "right": "198.18.51.1"}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": "198.18.52.2"}},
+                {"match": {"op": "in", "left": {"ct": {"key": "status"}}, "right": "dnat"}},
+                {"match": {"op": "==", "left": {"ct": {"dir": "original", "key": "proto-dst"}}, "right": 27015}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "udp", "field": "dport"}}, "right": 27015}},
+                {"accept": null}
+            ]),
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        forward_capability_probe, output_capability_rules, owned_table_objects,
-        v2_capability_rules, verify_owned_table,
+        forward_capability_probe, nat_capability_rules, output_capability_rules,
+        owned_table_objects, v2_capability_rules, verify_owned_table,
     };
 
     /// #65 stage-2 third audit: an object of `inet manyfw` other than its
@@ -521,5 +621,48 @@ mod tests {
         ] {
             assert!(serialized.contains(construct), "{construct}");
         }
+        let serialized =
+            serde_json::to_string(&nat_capability_rules("manyfw_issue65_test_probe")).unwrap();
+        for construct in [
+            r#""hook":"prerouting""#,
+            r#""prio":-110"#,
+            r#""hook":"postrouting""#,
+            r#""prio":90"#,
+            r#""dnat":{"addr":"198.18.52.2","family":"ip"}"#,
+            r#""redirect":{"port":18081}"#,
+            r#""masquerade":null"#,
+            r#""snat":{"addr":"198.18.51.1","family":"ip"}"#,
+            r#""fib":{"flags":["daddr"],"result":"type"}"#,
+            r#""right":"dnat""#,
+        ] {
+            assert!(serialized.contains(construct), "{construct}");
+        }
+    }
+
+    /// #65 stage 4: the nat chains are verified at their own hooks and
+    /// priorities, with their own rules only.
+    #[test]
+    fn the_nat_chains_are_verified_at_their_hooks_and_priorities() {
+        let listing = |name: &str, hook: &str, priority: i64, comment: &str| {
+            serde_json::json!({"nftables": [
+                {"table":{"family":"inet","name":"manyfw","handle":7,"comment":"manyfw-owner-v1"}},
+                {"chain":{"family":"inet","table":"manyfw","name":"input","handle":1,"type":"filter","hook":"input","prio":-300,"policy":"accept"}},
+                {"chain":{"family":"inet","table":"manyfw","name":name,"handle":2,"type":"nat","hook":hook,"prio":priority,"policy":"accept"}},
+                {"rule":{"family":"inet","table":"manyfw","chain":name,"handle":3,"comment":comment,"expr":[{"masquerade":null}]}}
+            ]})
+        };
+        let chains =
+            verify_owned_table(&listing("srcnat", "postrouting", 90, "manyfw-nat-v1-x")).unwrap();
+        assert!(chains.contains("srcnat"));
+        verify_owned_table(&listing("dstnat", "prerouting", -110, "manyfw-nat-v1-x")).unwrap();
+        assert!(
+            verify_owned_table(&listing("dstnat", "prerouting", -100, "manyfw-nat-v1-x")).is_err()
+        );
+        assert!(
+            verify_owned_table(&listing("dstnat", "postrouting", -110, "manyfw-nat-v1-x")).is_err()
+        );
+        assert!(
+            verify_owned_table(&listing("srcnat", "postrouting", 90, "manyfw-rule-v1-x")).is_err()
+        );
     }
 }

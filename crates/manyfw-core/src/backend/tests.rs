@@ -4012,19 +4012,6 @@ fn planner_keeps_blocking_the_shapes_of_later_stages() {
 }
 
 #[test]
-fn planner_blocks_nat_entries() {
-    let policy = v2_policy(&format!(
-        "{}\n[[nat]]\nid = \"game\"\nchain = \"dstnat\"\naction = \"dnat\"\nsource = \"any\"\ndestination = \"host:self\"\nprotocol = \"udp\"\nports = [27015]\nto_address = \"10.8.0.2\"\npriority = 10\n",
-        v2_rule("zone:lan", "host:self", "allow")
-    ));
-    let reasons = blocked_reasons(&plan_v2(policy));
-    assert!(reasons.contains(&BlockReason::NotYetSupported {
-        stage: 4,
-        detail: "NAT entry game is not yet supported (#65 stage 4)".into(),
-    }));
-}
-
-#[test]
 fn planner_refuses_a_v2_reject_default_and_unresolved_v2_host_ids() {
     let mut policy = v2_policy(&v2_rule("zone:lan", "host:self", "allow"));
     policy.default_action = Action::Reject;
@@ -4785,4 +4772,5 @@ fn closures_use_one_attachment_at_a_time_and_the_emitted_rule_order() {
     );
 }
 
+mod nat;
 mod output;

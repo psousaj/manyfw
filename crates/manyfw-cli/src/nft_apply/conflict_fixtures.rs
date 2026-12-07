@@ -2624,3 +2624,358 @@ fn output_mangle_statements_are_parsed_then_judged_for_output_denies() {
     }
     validate(&DOCKER_NFTABLES.document(), interface_deny()).unwrap();
 }
+
+/// A ManyFW NAT entry (#65 stage 4) and the accept it derives: a dstnat of
+/// `protocol`/`port` to this host's address `original` translated to
+/// `target` (`None`: a redirect to port 3128), or a srcnat masquerade of
+/// `source` (`None`: every source).
+fn nat_operations(nat: NatShape<'_>) -> Vec<PlanOperation> {
+    let range = |port: u16| PortRange {
+        start: port,
+        end: port,
+    };
+    match nat {
+        NatShape::Dstnat {
+            protocol,
+            port,
+            original,
+            target,
+        } => {
+            let original: ipnet::IpNet = original.parse().unwrap();
+            let target = target.map(|text| text.parse::<std::net::Ipv4Addr>().unwrap());
+            let redirect = target.is_none();
+            let translated = if redirect { 3128 } else { port };
+            vec![
+                PlanOperation::EnsureTranslationAccept {
+                    nat_id: "nat-entry".into(),
+                    path: if redirect {
+                        PacketPath::Input
+                    } else {
+                        PacketPath::Forward
+                    },
+                    family: AddressFamily::Ipv4,
+                    source_interfaces: Vec::new(),
+                    source_subnets: Vec::new(),
+                    original_destinations: vec![original],
+                    original_local: false,
+                    protocol,
+                    original_ports: vec![range(port)],
+                    to_address: target,
+                    translated_ports: vec![range(translated)],
+                    priority: 10,
+                    managed_resource: Some(
+                        if redirect {
+                            "manyfw/input"
+                        } else {
+                            "manyfw-forward-v4"
+                        }
+                        .into(),
+                    ),
+                },
+                PlanOperation::EnsureTranslation {
+                    nat_id: "nat-entry".into(),
+                    chain: manyfw_core::NatChain::Dstnat,
+                    action: if redirect {
+                        manyfw_core::NatAction::Redirect
+                    } else {
+                        manyfw_core::NatAction::Dnat
+                    },
+                    family: AddressFamily::Ipv4,
+                    source: Selector::Any,
+                    source_interfaces: Vec::new(),
+                    source_subnets: Vec::new(),
+                    destination: Selector::Host(format!("local-address:{}", original.addr())),
+                    destination_local: false,
+                    destination_subnets: vec![original],
+                    destination_interfaces: Vec::new(),
+                    protocol: Some(protocol),
+                    ports: PortScope::Specific(vec![range(port)]),
+                    to_address: target,
+                    to_port: redirect.then_some(range(3128)),
+                    priority: 10,
+                    managed_resource: Some("manyfw-dstnat-v4".into()),
+                },
+            ]
+        }
+        NatShape::Masquerade { source } => vec![PlanOperation::EnsureTranslation {
+            nat_id: "nat-entry".into(),
+            chain: manyfw_core::NatChain::Srcnat,
+            action: manyfw_core::NatAction::Masquerade,
+            family: AddressFamily::Ipv4,
+            source: source.map_or(Selector::Any, |text| Selector::Cidr(text.parse().unwrap())),
+            source_interfaces: Vec::new(),
+            source_subnets: source
+                .map(|text| text.parse::<ipnet::IpNet>().unwrap())
+                .into_iter()
+                .collect(),
+            destination: Selector::Any,
+            destination_local: false,
+            destination_subnets: Vec::new(),
+            destination_interfaces: Vec::new(),
+            protocol: None,
+            ports: PortScope::NotApplicable,
+            to_address: None,
+            to_port: None,
+            priority: 10,
+            managed_resource: Some("manyfw-srcnat-v4".into()),
+        }],
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NatShape<'a> {
+    Dstnat {
+        protocol: Protocol,
+        port: u16,
+        original: &'a str,
+        target: Option<&'a str>,
+    },
+    Masquerade {
+        source: Option<&'a str>,
+    },
+}
+
+fn validate_nat(
+    fixture: &Fixture,
+    document: &serde_json::Value,
+    nat: NatShape<'_>,
+) -> TxResult<()> {
+    validate_foreign_rules_with(
+        document,
+        &nat_operations(nat),
+        &fixture.legacy(),
+        &fixture.dumps(),
+        Some(
+            fixture
+                .addresses()
+                .into_iter()
+                .map(ipnet::IpNet::from)
+                .collect(),
+        ),
+        &[],
+    )
+}
+
+/// Every blocking finding of the analysis Apply runs for `nat` on
+/// `document` (the refusal reports one of them).
+fn nat_findings(
+    fixture: &Fixture,
+    document: &serde_json::Value,
+    nat: NatShape<'_>,
+) -> Vec<(String, String)> {
+    let mut structured = manyfw_linux::nft_foreign_ruleset(document, &fixture.dumps());
+    structured.local_sources = Some(
+        fixture
+            .addresses()
+            .into_iter()
+            .map(ipnet::IpNet::from)
+            .collect(),
+    );
+    structured.chains.extend(fixture.legacy().chains);
+    manyfw_core::backend::analyze_foreign_state(&nat_operations(nat), &[], Some(&structured))
+        .blocking
+        .into_iter()
+        .map(|finding| (finding.code, finding.detail))
+        .collect()
+}
+
+/// #65 stage 4 on the four real Docker captures (KVM run 47245246082) and
+/// the foreign-drop and legacy ones (ADR-0007 4.7):
+///
+/// - a dstnat of Docker's published tcp 18081 collides with Docker's own
+///   DNAT of it (iptables-nft and native nftables alike); another port
+///   collides with nothing;
+/// - a masquerade of a VPN subnet is disjoint from Docker's masquerade of
+///   172.17.0.0/16; one of every source collides with it;
+/// - the accept a forwarding dnat derives meets Docker's FORWARD policy
+///   drop (iptables mode, and the iptables-nft filter table of the native
+///   capture), so Apply refuses it until the operator admits that traffic
+///   in Docker's DOCKER-USER; on firewalld the DOCKER chain's drop of
+///   traffic to docker0;
+/// - a redirect's INPUT accept passes Docker's hosts and meets UFW's INPUT
+///   policy drop and firewalld's undecided input policies.
+#[test]
+fn v2_nat_on_the_real_captures() {
+    let guest = "10.0.2.15/32";
+    let collisions = |findings: &[(String, String)]| {
+        findings
+            .iter()
+            .filter(|(code, _)| code == "own_translation_collision")
+            .map(|(_, detail)| detail.clone())
+            .collect::<Vec<_>>()
+    };
+    let docker_dnat = |name: &str| match name {
+        "captured docker-nft" => {
+            Some("nftables rule table docker-bridges chain nat-prerouting-and-output handle 72")
+        }
+        // Docker's iptables-nft DNAT, read through the correlated dump.
+        "captured docker-ipt" | "captured foreign-drop" => {
+            Some("nftables rule table nat chain DOCKER handle")
+        }
+        _ => None,
+    };
+    for &(name, fixture) in captured::CAPTURED.iter() {
+        let document = fixture.document();
+        let published = NatShape::Dstnat {
+            protocol: Protocol::Tcp,
+            port: 18081,
+            original: guest,
+            target: Some("10.8.0.2"),
+        };
+        let found = collisions(&nat_findings(fixture, &document, published));
+        match docker_dnat(name) {
+            Some(location) => assert!(
+                found.iter().any(|detail| detail
+                    .starts_with(&format!("NAT entry nat-entry collides with {location}"))
+                    && detail.contains(
+                        "a destination translation that may match the same protocol and port"
+                    )),
+                "{name}: {found:?}"
+            ),
+            None => assert!(found.is_empty(), "{name}: {found:?}"),
+        }
+        let other_port = NatShape::Dstnat {
+            protocol: Protocol::Udp,
+            port: 27015,
+            original: guest,
+            target: Some("10.8.0.2"),
+        };
+        let findings = nat_findings(fixture, &document, other_port);
+        assert!(collisions(&findings).is_empty(), "{name}: {findings:?}");
+        // The derived FORWARD accept meets a foreign drop on every capture.
+        let refusal =
+            backend_message(&validate_nat(fixture, &document, other_port).unwrap_err()).to_owned();
+        let expected = if name == "captured firewalld+dkr" {
+            "the accept derived from NAT entry nat-entry conflicts with foreign rule table filter chain DOCKER hook Forward priority 0 handle 18"
+        } else {
+            "the accept derived from NAT entry nat-entry conflicts with foreign drop policy table filter chain FORWARD hook Forward priority 0"
+        };
+        assert!(refusal.starts_with(expected), "{name}: {refusal}");
+
+        validate_nat(
+            fixture,
+            &document,
+            NatShape::Masquerade {
+                source: Some("10.8.0.0/24"),
+            },
+        )
+        .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        let every_source = collisions(&nat_findings(
+            fixture,
+            &document,
+            NatShape::Masquerade { source: None },
+        ));
+        assert!(
+            every_source.iter().any(|detail| detail
+                .contains("a source translation whose match may overlap this entry's")),
+            "{name}: {every_source:?}"
+        );
+
+        let redirect = validate_nat(
+            fixture,
+            &document,
+            NatShape::Dstnat {
+                protocol: Protocol::Tcp,
+                port: 8000,
+                original: guest,
+                target: None,
+            },
+        );
+        match name {
+            "captured ufw+fwd+dkr" => assert!(backend_message(&redirect.unwrap_err()).starts_with(
+                "the accept derived from NAT entry nat-entry conflicts with foreign drop policy table filter chain INPUT hook Input priority 0"
+            )),
+            "captured firewalld+dkr" => assert!(backend_message(&redirect.unwrap_err()).starts_with(
+                "the accept derived from NAT entry nat-entry may conflict with foreign rule table firewalld chain filter_INPUT_POLICIES"
+            )),
+            _ => redirect.unwrap_or_else(|error| panic!("{name}: {error:?}")),
+        }
+    }
+}
+
+/// A foreign nftables dnat of the entry's protocol and port, injected into
+/// the real native-nftables Docker capture, collides; Apply's refusal
+/// names it (ADR-0007 4.7: refusal on collision with a foreign nft dnat).
+#[test]
+fn v2_nat_collides_with_a_foreign_nft_dnat_on_a_real_capture() {
+    let (_, fixture) = captured::CAPTURED
+        .iter()
+        .find(|(name, _)| *name == "captured docker-nft")
+        .unwrap();
+    let mut document = fixture.document();
+    let entries = document["nftables"].as_array_mut().unwrap();
+    entries.push(serde_json::json!({"table":{"family":"ip","name":"site","handle":90}}));
+    entries.push(
+        serde_json::json!({"chain":{"family":"ip","table":"site","name":"pre","handle":1,
+        "type":"nat","hook":"prerouting","prio":-100,"policy":"accept"}}),
+    );
+    entries.push(rule_json(
+        "site",
+        "pre",
+        2,
+        serde_json::json!([
+            {"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":27015}},
+            {"dnat":{"addr":"10.9.9.9","port":27015}}
+        ]),
+    ));
+    let nat = NatShape::Dstnat {
+        protocol: Protocol::Udp,
+        port: 27015,
+        original: "10.0.2.15/32",
+        target: Some("10.0.2.15"),
+    };
+    let found = nat_findings(fixture, &document, nat);
+    assert!(
+        found.iter().any(|(code, detail)| code == "own_translation_collision"
+            && detail.starts_with("NAT entry nat-entry collides with nftables rule table site chain pre handle 2: a destination translation")),
+        "{found:?}"
+    );
+    // Without it, a dnat to this host's own address (an INPUT accept) of
+    // that port is admitted on the same capture.
+    let mut operations = nat_operations(nat);
+    if let PlanOperation::EnsureTranslationAccept {
+        path,
+        managed_resource,
+        ..
+    } = &mut operations[0]
+    {
+        *path = PacketPath::Input;
+        *managed_resource = Some("manyfw/input".into());
+    }
+    validate_foreign_rules_with(
+        &fixture.document(),
+        &operations,
+        &fixture.legacy(),
+        &fixture.dumps(),
+        Some(
+            fixture
+                .addresses()
+                .into_iter()
+                .map(ipnet::IpNet::from)
+                .collect(),
+        ),
+        &[],
+    )
+    .unwrap();
+    // With it, Apply refuses (the refusal reports the first finding: the
+    // foreign dnat also translates the accept's translated tuple).
+    let refusal = validate_foreign_rules_with(
+        &document,
+        &operations,
+        &fixture.legacy(),
+        &fixture.dumps(),
+        Some(
+            fixture
+                .addresses()
+                .into_iter()
+                .map(ipnet::IpNet::from)
+                .collect(),
+        ),
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        backend_message(&refusal).contains("table site chain pre"),
+        "{refusal:?}"
+    );
+}

@@ -116,6 +116,64 @@ pub struct HostNetworkObservation {
     /// snapshots and injected sources, which read as not observed.
     #[serde(default, skip_serializing_if = "ResolverObservation::is_not_observed")]
     pub resolvers: ResolverObservation,
+    /// The forwarding sysctls, read-only (#65 stage 4, ADR-0007 4.7): a
+    /// `dnat` to a target this host does not deliver locally is blocked
+    /// while its family's forwarding is off. ManyFW never changes them.
+    /// Absent from older snapshots and injected sources, which read as not
+    /// observed.
+    #[serde(
+        default,
+        skip_serializing_if = "ForwardingObservation::is_not_observed"
+    )]
+    pub forwarding: ForwardingObservation,
+}
+
+/// `net.ipv4.ip_forward` and `net.ipv6.conf.all.forwarding`, as read (each
+/// value an [`NonlocalBind`], the shape of one sysctl read). Only a value
+/// of `1` establishes forwarding: anything else, an unreadable file, or a
+/// snapshot without it, does not.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardingObservation {
+    pub ipv4: NonlocalBind,
+    pub ipv6: NonlocalBind,
+}
+
+impl ForwardingObservation {
+    pub const IPV4_PATH: &'static str = "/proc/sys/net/ipv4/ip_forward";
+    pub const IPV6_PATH: &'static str = "/proc/sys/net/ipv6/conf/all/forwarding";
+
+    /// Both sysctls through `read` (the file contents, or why not).
+    pub fn read(read: &dyn Fn(&str) -> Result<String, String>) -> Self {
+        let one = |path| match read(path) {
+            Ok(value) => NonlocalBind::Value(value.trim().to_owned()),
+            Err(error) => NonlocalBind::Unreadable(error),
+        };
+        Self {
+            ipv4: one(Self::IPV4_PATH),
+            ipv6: one(Self::IPV6_PATH),
+        }
+    }
+
+    pub fn is_not_observed(&self) -> bool {
+        self.ipv4 == NonlocalBind::NotObserved && self.ipv6 == NonlocalBind::NotObserved
+    }
+
+    /// Why forwarding of `family` is not established as on, or `None` when
+    /// its sysctl reads `1`.
+    pub fn off_reason(&self, family: IpFamily) -> Option<String> {
+        let (path, value) = match family {
+            IpFamily::Ipv4 => (Self::IPV4_PATH, &self.ipv4),
+            IpFamily::Ipv6 => (Self::IPV6_PATH, &self.ipv6),
+        };
+        match value {
+            NonlocalBind::Value(value) if value == "1" => None,
+            NonlocalBind::Value(value) => Some(format!("{path} is {value}")),
+            NonlocalBind::Unreadable(error) => Some(format!("{path} cannot be read: {error}")),
+            NonlocalBind::NotObserved => Some(format!(
+                "{path} was not observed (a host snapshot without it, such as one taken before #65 stage 4)"
+            )),
+        }
+    }
 }
 
 /// `/etc/resolv.conf` as read for the OUTPUT warnings: its `nameserver`
@@ -513,6 +571,7 @@ impl HostDiscovery {
             diagnostics,
             nonlocal_bind: Default::default(),
             resolvers: Default::default(),
+            forwarding: Default::default(),
         };
         add_namespace_limitation(&mut result.interfaces, namespace_is_current);
         add_namespace_limitation(&mut result.addresses, namespace_is_current);

@@ -44,8 +44,16 @@ V2_FORWARD_RECOVERY = {f'v2_forward_default_{scenario}_{mode}'
 # chain's timeout rollback restoring egress).
 V2_OUTPUT_RECOVERY = {'v2_output_deny_with_warning', 'v2_output_timeout_rollback',
                       'v2_output_checkpoint_rollback'}
+# Issue #65 stage 4: schema v2 NAT (refusal on collision with a Docker publish
+# and a foreign nft dnat before any change; dnat, redirect, and masquerade in
+# force; ManyFW's -110 mapping winning over a later -100 one; the nat
+# chains' timeout and checkpoint rollbacks).
+V2_NAT_RECOVERY = {'v2_nat_refuses_docker_publish_collision',
+                   'v2_nat_refuses_foreign_dnat_collision', 'v2_nat_timeout_rollback',
+                   'v2_nat_dnat_redirect_masquerade', 'v2_nat_first_mapping_wins',
+                   'v2_nat_checkpoint_rollback'}
 RECOVERY = (SEAM3_RECOVERY | ISSUE55_RECOVERY | V2_FORWARD_RECOVERY
-            | V2_OUTPUT_RECOVERY) | set('''partial_apply ambiguous_apply_commit_recovered cli_kill_after_batch
+            | V2_OUTPUT_RECOVERY | V2_NAT_RECOVERY) | set('''partial_apply ambiguous_apply_commit_recovered cli_kill_after_batch
 cli_kill_before_commit_kills_submitter
 ssh_loss_and_recovery successful_confirmation rollback_failure_and_retry
 ambiguous_rollback_commit_retry corrupt_checkpoint_refusal_and_retry

@@ -15,7 +15,13 @@
 //!   accept` base chain at priority -180 holding established/related
 //!   accept, `oifname "lo"` accept, then the rules in priority order (first
 //!   match), and no default: output is accepted unless a rule says
-//!   otherwise.
+//!   otherwise;
+//! - dstnat and srcnat (#65 stage 4, when the plan has a `[[nat]]` entry
+//!   of that chain): `policy accept` nat base chains on prerouting at -110
+//!   and postrouting at 90 holding the entries' translations in planner
+//!   order. The accept each `dnat` or `redirect` derives follows the rules
+//!   of its chain (input or forward) and precedes the exemptions and the
+//!   defaults.
 //!
 //! The rule list built here is the one source of truth for the apply batch,
 //! for post-apply and interrupted-recovery verification, and for the
@@ -42,6 +48,14 @@ pub(super) const FORWARD_INVALID: &str = "manyfw-forward-exception-v2-invalid";
 pub(super) const EXEMPTION_PREFIX: &str = "manyfw-exemption-v2-";
 pub(super) const OUTPUT_ESTABLISHED: &str = "manyfw-output-exception-v1-established-related";
 pub(super) const OUTPUT_LOOPBACK: &str = "manyfw-output-exception-v1-loopback";
+/// A rule of ManyFW's own nat chains (#65 stage 4).
+pub(super) const NAT_RULE_PREFIX: &str = "manyfw-nat-v1-";
+/// The filter accept a `dnat` or `redirect` entry derives.
+pub(super) const NAT_ACCEPT_PREFIX: &str = "manyfw-nat-accept-v1-";
+pub(super) const DSTNAT_CHAIN: &str = "dstnat";
+pub(super) const SRCNAT_CHAIN: &str = "srcnat";
+pub(super) const DSTNAT_PRIORITY: i32 = manyfw_core::backend::MANAGED_DSTNAT_CHAIN_PRIORITY;
+pub(super) const SRCNAT_PRIORITY: i32 = manyfw_core::backend::MANAGED_SRCNAT_CHAIN_PRIORITY;
 
 /// One rule ManyFW writes, in chain order.
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +105,283 @@ pub(super) fn has_output_chain(plan: &TransactionPlan) -> bool {
             }
         )
     })
+}
+
+/// Whether the layout has ManyFW's `chain` nat chain (#65 stage 4).
+pub(super) fn has_nat_chain(plan: &TransactionPlan, chain: manyfw_core::NatChain) -> bool {
+    typed(plan).any(|operation| {
+        matches!(operation, PlanOperation::EnsureTranslation { chain: planned, .. } if *planned == chain)
+    })
+}
+
+fn ipv4_value(network: &ipnet::IpNet) -> Value {
+    if network.prefix_len() == 32 {
+        json!(network.addr().to_string())
+    } else {
+        json!({"prefix":{"addr":network.network().to_string(),"len":network.prefix_len()}})
+    }
+}
+
+fn one_or_set(mut values: Vec<Value>) -> Value {
+    if values.len() == 1 {
+        values.remove(0)
+    } else {
+        json!({"set":values})
+    }
+}
+
+fn port_values(ranges: &[manyfw_core::PortRange]) -> Value {
+    one_or_set(
+        ranges
+            .iter()
+            .map(|range| {
+                if range.start == range.end {
+                    json!(range.start)
+                } else {
+                    json!({"range":[range.start,range.end]})
+                }
+            })
+            .collect(),
+    )
+}
+
+fn names_value(interfaces: &[InterfaceSelector]) -> TxResult<Value> {
+    Ok(one_or_set(
+        interfaces
+            .iter()
+            .map(|interface| match interface {
+                InterfaceSelector::Exact(name) if valid_interface_name(name) => Ok(json!(name)),
+                _ => Err(backend_error("unsupported typed operation")),
+            })
+            .collect::<TxResult<Vec<_>>>()?,
+    ))
+}
+
+fn matcher(left: Value, right: Value) -> Value {
+    json!({"match":{"op":"==","left":left,"right":right}})
+}
+
+fn transport_name(protocol: Protocol) -> TxResult<&'static str> {
+    match protocol {
+        Protocol::Tcp => Ok("tcp"),
+        Protocol::Udp => Ok("udp"),
+        _ => Err(backend_error("unsupported typed operation")),
+    }
+}
+
+/// The emitted rules of a NAT entry (#65 stage 4), in order: `meta nfproto
+/// ipv4`, its source networks and input interfaces, its destination (`fib
+/// daddr type local` for `host:self`, its networks, a srcnat zone's output
+/// interfaces), its protocol and ports, then the translation (`dnat ip to
+/// A[:P]`, `redirect [to :P]`, `snat ip to A`, `masquerade`). A shifted
+/// port range is one rule per port.
+pub(super) fn translation_expressions(operation: &PlanOperation) -> TxResult<Vec<Value>> {
+    let PlanOperation::EnsureTranslation {
+        chain,
+        action,
+        family: AddressFamily::Ipv4,
+        source_interfaces,
+        source_subnets,
+        destination_local,
+        destination_subnets,
+        destination_interfaces,
+        protocol,
+        ports,
+        to_address,
+        to_port,
+        ..
+    } = operation
+    else {
+        return Err(backend_error("unsupported typed operation"));
+    };
+    let unsupported = || backend_error("unsupported typed operation");
+    let dstnat = *chain == manyfw_core::NatChain::Dstnat;
+    let valid_action = match action {
+        manyfw_core::NatAction::Dnat | manyfw_core::NatAction::Redirect => dstnat,
+        manyfw_core::NatAction::Snat | manyfw_core::NatAction::Masquerade => !dstnat,
+    };
+    if !valid_action
+        || source_subnets
+            .iter()
+            .chain(destination_subnets.iter())
+            .any(|network| !network.addr().is_ipv4())
+        || (dstnat && !destination_interfaces.is_empty())
+        || (!dstnat && *destination_local)
+    {
+        return Err(unsupported());
+    }
+    let emitted =
+        manyfw_core::backend::translation_rules(ports, *to_port).ok_or_else(unsupported)?;
+    let mut rules = Vec::new();
+    for emitted in emitted {
+        let mut expressions = vec![matcher(json!({"meta":{"key":"nfproto"}}), json!("ipv4"))];
+        if !source_subnets.is_empty() {
+            expressions.push(matcher(
+                json!({"payload":{"protocol":"ip","field":"saddr"}}),
+                one_or_set(source_subnets.iter().map(ipv4_value).collect()),
+            ));
+        }
+        if !source_interfaces.is_empty() {
+            expressions.push(matcher(
+                json!({"meta":{"key":"iifname"}}),
+                names_value(source_interfaces)?,
+            ));
+        }
+        if *destination_local {
+            expressions.push(matcher(
+                json!({"fib":{"result":"type","flags":["daddr"]}}),
+                json!("local"),
+            ));
+        }
+        if !destination_subnets.is_empty() {
+            expressions.push(matcher(
+                json!({"payload":{"protocol":"ip","field":"daddr"}}),
+                one_or_set(destination_subnets.iter().map(ipv4_value).collect()),
+            ));
+        }
+        if !destination_interfaces.is_empty() {
+            expressions.push(matcher(
+                json!({"meta":{"key":"oifname"}}),
+                names_value(destination_interfaces)?,
+            ));
+        }
+        match (protocol, &emitted.ports) {
+            (None, manyfw_core::PortScope::NotApplicable) if !dstnat => {}
+            (Some(Protocol::Icmp), manyfw_core::PortScope::NotApplicable) if !dstnat => {
+                expressions.push(matcher(
+                    json!({"payload":{"protocol":"ip","field":"protocol"}}),
+                    json!("icmp"),
+                ));
+            }
+            (Some(protocol @ (Protocol::Tcp | Protocol::Udp)), manyfw_core::PortScope::Any)
+                if !dstnat =>
+            {
+                expressions.push(matcher(
+                    json!({"meta":{"key":"l4proto"}}),
+                    json!(transport_name(*protocol)?),
+                ));
+            }
+            (
+                Some(protocol @ (Protocol::Tcp | Protocol::Udp)),
+                manyfw_core::PortScope::Specific(ranges),
+            ) if !ranges.is_empty()
+                && ranges
+                    .iter()
+                    .all(|range| range.start > 0 && range.start <= range.end) =>
+            {
+                expressions.push(matcher(
+                    json!({"payload":{"protocol":transport_name(*protocol)?,"field":"dport"}}),
+                    port_values(ranges),
+                ));
+            }
+            _ => return Err(unsupported()),
+        }
+        let port = emitted.to_port;
+        expressions.push(match (action, to_address) {
+            (manyfw_core::NatAction::Dnat, Some(address)) => match port {
+                Some(port) => {
+                    json!({"dnat":{"family":"ip","addr":address.to_string(),"port":port}})
+                }
+                None => json!({"dnat":{"family":"ip","addr":address.to_string()}}),
+            },
+            (manyfw_core::NatAction::Redirect, None) => match port {
+                Some(port) => json!({"redirect":{"port":port}}),
+                None => json!({"redirect":null}),
+            },
+            (manyfw_core::NatAction::Snat, Some(address)) if port.is_none() => {
+                json!({"snat":{"family":"ip","addr":address.to_string()}})
+            }
+            (manyfw_core::NatAction::Masquerade, None) if port.is_none() => {
+                json!({"masquerade":null})
+            }
+            _ => return Err(unsupported()),
+        });
+        rules.push(json!(expressions));
+    }
+    Ok(rules)
+}
+
+/// The derived accept of a `dnat` or `redirect` entry (#65 stage 4), in the
+/// rank order the checkpoint grammar enforces: its sources (or `meta
+/// nfproto ipv4`), input interfaces, the original destination (`ct
+/// original ip daddr`), the translated destination (`ip daddr`, a dnat
+/// target), `ct status dnat`, the original ports (`ct original
+/// proto-dst`), the translated ports, then accept.
+pub(super) fn translation_accept_expression(operation: &PlanOperation) -> TxResult<Value> {
+    let PlanOperation::EnsureTranslationAccept {
+        path,
+        family: AddressFamily::Ipv4,
+        source_interfaces,
+        source_subnets,
+        original_destinations,
+        protocol,
+        original_ports,
+        to_address,
+        translated_ports,
+        ..
+    } = operation
+    else {
+        return Err(backend_error("unsupported typed operation"));
+    };
+    let unsupported = || backend_error("unsupported typed operation");
+    if !matches!(path, PacketPath::Input | PacketPath::Forward)
+        || (*path == PacketPath::Forward && to_address.is_none())
+        || original_ports.is_empty()
+        || translated_ports.is_empty()
+        || original_ports
+            .iter()
+            .chain(translated_ports.iter())
+            .any(|range| range.start == 0 || range.start > range.end)
+        || source_subnets
+            .iter()
+            .chain(original_destinations.iter())
+            .any(|network| !network.addr().is_ipv4())
+    {
+        return Err(unsupported());
+    }
+    let transport = transport_name(*protocol)?;
+    let mut expressions = Vec::new();
+    if source_subnets.is_empty() {
+        expressions.push(matcher(json!({"meta":{"key":"nfproto"}}), json!("ipv4")));
+    } else {
+        expressions.push(matcher(
+            json!({"payload":{"protocol":"ip","field":"saddr"}}),
+            one_or_set(source_subnets.iter().map(ipv4_value).collect()),
+        ));
+    }
+    if !source_interfaces.is_empty() {
+        expressions.push(matcher(
+            json!({"meta":{"key":"iifname"}}),
+            names_value(source_interfaces)?,
+        ));
+    }
+    if !original_destinations.is_empty() {
+        expressions.push(matcher(
+            json!({"ct":{"dir":"original","key":"ip daddr"}}),
+            one_or_set(original_destinations.iter().map(ipv4_value).collect()),
+        ));
+    }
+    if let Some(address) = to_address {
+        expressions.push(matcher(
+            json!({"payload":{"protocol":"ip","field":"daddr"}}),
+            json!(address.to_string()),
+        ));
+    }
+    expressions.push(json!({"match":{
+        "op":"in",
+        "left":{"ct":{"key":"status"}},
+        "right":"dnat"
+    }}));
+    expressions.push(matcher(
+        json!({"ct":{"dir":"original","key":"proto-dst"}}),
+        port_values(original_ports),
+    ));
+    expressions.push(matcher(
+        json!({"payload":{"protocol":transport,"field":"dport"}}),
+        port_values(translated_ports),
+    ));
+    expressions.push(json!({"accept":null}));
+    Ok(json!(expressions))
 }
 
 /// `oifname "lo" accept`: locally delivered traffic, which no OUTPUT rule
@@ -205,9 +496,34 @@ pub(super) fn owned_rules(plan: &TransactionPlan) -> TxResult<Vec<OwnedRule>> {
     let mut exemptions = Vec::new();
     let mut forward_defaults = Vec::new();
     let mut output_rules = Vec::new();
+    let mut input_accepts = Vec::new();
+    let mut forward_accepts = Vec::new();
+    let mut dstnat_rules = Vec::new();
+    let mut srcnat_rules = Vec::new();
     let mut ipv6_input = false;
     for operation in typed(plan) {
         match operation {
+            PlanOperation::EnsureTranslation { chain, .. } => {
+                let comment = operation_comment(NAT_RULE_PREFIX, operation);
+                for expr in translation_expressions(operation)? {
+                    let rule = (comment.clone(), expr);
+                    match chain {
+                        manyfw_core::NatChain::Dstnat => dstnat_rules.push(rule),
+                        manyfw_core::NatChain::Srcnat => srcnat_rules.push(rule),
+                    }
+                }
+            }
+            PlanOperation::EnsureTranslationAccept { path, .. } => {
+                let rule = (
+                    operation_comment(NAT_ACCEPT_PREFIX, operation),
+                    translation_accept_expression(operation)?,
+                );
+                match path {
+                    PacketPath::Input => input_accepts.push(rule),
+                    PacketPath::Forward => forward_accepts.push(rule),
+                    PacketPath::Output => return Err(backend_error("unsupported typed operation")),
+                }
+            }
             PlanOperation::ConnectionState {
                 path: PacketPath::Input,
                 family,
@@ -296,6 +612,7 @@ pub(super) fn owned_rules(plan: &TransactionPlan) -> TxResult<Vec<OwnedRule>> {
             .collect::<Vec<_>>()
     };
     rules.extend(chain_rules("input", input_rules));
+    rules.extend(chain_rules("input", input_accepts));
     rules.extend(chain_rules("input", input_defaults));
     if has_forward_chain(plan) {
         rules.push(OwnedRule {
@@ -309,9 +626,14 @@ pub(super) fn owned_rules(plan: &TransactionPlan) -> TxResult<Vec<OwnedRule>> {
             expr: invalid_drop_expression(),
         });
         rules.extend(chain_rules("forward", forward_rules));
+        rules.extend(chain_rules("forward", forward_accepts));
         rules.extend(chain_rules("forward", exemptions));
         rules.extend(chain_rules("forward", forward_defaults));
-    } else if !forward_rules.is_empty() || !exemptions.is_empty() || !forward_defaults.is_empty() {
+    } else if !forward_rules.is_empty()
+        || !forward_accepts.is_empty()
+        || !exemptions.is_empty()
+        || !forward_defaults.is_empty()
+    {
         return Err(backend_error(
             "FORWARD operations without FORWARD connection state",
         ));
@@ -333,6 +655,8 @@ pub(super) fn owned_rules(plan: &TransactionPlan) -> TxResult<Vec<OwnedRule>> {
             "OUTPUT operations without OUTPUT connection state",
         ));
     }
+    rules.extend(chain_rules(DSTNAT_CHAIN, dstnat_rules));
+    rules.extend(chain_rules(SRCNAT_CHAIN, srcnat_rules));
     Ok(rules)
 }
 
@@ -363,6 +687,8 @@ pub(super) fn verify_listing(plan: &TransactionPlan, state: &Value) -> TxResult<
     let listed_chain = |name: &str| objects.iter().any(|object| object["chain"]["name"] == name);
     if listed_chain("forward") != has_forward_chain(plan)
         || listed_chain("output") != has_output_chain(plan)
+        || listed_chain(DSTNAT_CHAIN) != has_nat_chain(plan, manyfw_core::NatChain::Dstnat)
+        || listed_chain(SRCNAT_CHAIN) != has_nat_chain(plan, manyfw_core::NatChain::Srcnat)
     {
         return Err(TransactionError::OwnershipChanged);
     }
@@ -375,7 +701,7 @@ pub(super) fn verify_listing(plan: &TransactionPlan, state: &Value) -> TxResult<
     }
     // Rules of one chain are listed in order, chains in the order the table
     // lists them; compare chain by chain.
-    for chain in ["input", "forward", "output"] {
+    for chain in ["input", "forward", "output", DSTNAT_CHAIN, SRCNAT_CHAIN] {
         let listed = actual
             .iter()
             .filter(|rule| rule["chain"] == chain)
@@ -393,10 +719,12 @@ pub(super) fn verify_listing(plan: &TransactionPlan, state: &Value) -> TxResult<
             return Err(TransactionError::OwnershipChanged);
         }
     }
-    if actual
-        .iter()
-        .any(|rule| !matches!(rule["chain"].as_str(), Some("input" | "forward" | "output")))
-    {
+    if actual.iter().any(|rule| {
+        !matches!(
+            rule["chain"].as_str(),
+            Some("input" | "forward" | "output" | DSTNAT_CHAIN | SRCNAT_CHAIN)
+        )
+    }) {
         return Err(TransactionError::OwnershipChanged);
     }
     Ok(())
@@ -414,6 +742,11 @@ struct LiveOutputHook {
 }
 
 fn live_output_hook(ruleset: &Value) -> TxResult<LiveOutputHook> {
+    live_hook(ruleset, "output")
+}
+
+/// The base chains on `hook` (in an `ip`, `ip6`, or `inet` table).
+fn live_hook(ruleset: &Value, hook_name: &str) -> TxResult<LiveOutputHook> {
     let entries = ruleset["nftables"]
         .as_array()
         .ok_or_else(|| backend_error("nftables ruleset lacks object list"))?;
@@ -423,7 +756,7 @@ fn live_output_hook(ruleset: &Value) -> TxResult<LiveOutputHook> {
         own: false,
     };
     for chain in entries.iter().filter_map(|entry| entry.get("chain")) {
-        if chain["hook"] != "output"
+        if chain["hook"] != hook_name
             || !matches!(chain["family"].as_str(), Some("ip" | "ip6" | "inet"))
         {
             continue;
@@ -436,6 +769,33 @@ fn live_output_hook(ruleset: &Value) -> TxResult<LiveOutputHook> {
         hook.own |= chain["family"] == "inet" && chain["table"] == TABLE;
     }
     Ok(hook)
+}
+
+/// The admission of a new Apply only, as for OUTPUT (#65 stage 4): the
+/// planner admits NAT entries only with their hook observed (prerouting
+/// for dstnat, postrouting for srcnat), and Apply rechecks it on the live
+/// listing it binds. Recovery never runs it.
+pub(super) fn require_live_nat_hooks(plan: &TransactionPlan, ruleset: &Value) -> TxResult<()> {
+    for (chain, hook) in [
+        (manyfw_core::NatChain::Dstnat, "prerouting"),
+        (manyfw_core::NatChain::Srcnat, "postrouting"),
+    ] {
+        if !has_nat_chain(plan, chain) {
+            continue;
+        }
+        let live = live_hook(ruleset, hook)?;
+        if !live.placed {
+            return Err(backend_error(&format!(
+                "{} base chain on the {hook} hook in the live ruleset, so the {hook} hook prerequisite of this plan's NAT entries is not established; rediscover and re-plan",
+                if live.unplaced {
+                    "no readable priority on any"
+                } else {
+                    "no"
+                }
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Admission of a NEW Apply only (#65 stage-3 audit item 10, re-audit items
@@ -745,6 +1105,37 @@ pub(super) fn validate_structure(
                 scopes.insert((*path, *family));
                 (*path, *family, managed_resource)
             }
+            // ManyFW's own nat chains (#65 stage 4): no connection state,
+            // no default; each entry bound to its chain's resource.
+            PlanOperation::EnsureTranslation {
+                chain,
+                family,
+                managed_resource,
+                ..
+            } => {
+                translation_expressions(typed)?;
+                let expected = match chain {
+                    manyfw_core::NatChain::Dstnat => "manyfw-dstnat-v4",
+                    manyfw_core::NatChain::Srcnat => "manyfw-srcnat-v4",
+                };
+                if *family != AddressFamily::Ipv4
+                    || managed_resource.as_deref() != Some(expected)
+                    || operation.resource != expected
+                {
+                    return Err(TransactionError::OwnershipChanged);
+                }
+                continue;
+            }
+            PlanOperation::EnsureTranslationAccept {
+                path,
+                family,
+                managed_resource,
+                ..
+            } => {
+                translation_accept_expression(typed)?;
+                scopes.insert((*path, *family));
+                (*path, *family, managed_resource)
+            }
             PlanOperation::EnsureRule { .. } | PlanOperation::Diagnostic { .. } => {
                 return Err(unsupported());
             }
@@ -776,6 +1167,22 @@ pub(super) fn validate_structure(
         return Err(backend_error(
             "the schema v2 plan's rule operations are not in the planner's order (priority, then rule id); re-plan instead of editing the plan",
         ));
+    }
+    // The nat chains and the derived accepts are emitted in plan order
+    // too: the planner's (chain, NAT priority, entry id).
+    for kind in [0, 1] {
+        let keys = typed(plan)
+            .filter(|operation| match kind {
+                0 => matches!(operation, PlanOperation::EnsureTranslation { .. }),
+                _ => matches!(operation, PlanOperation::EnsureTranslationAccept { .. }),
+            })
+            .map(manyfw_core::backend::operation_sort_key)
+            .collect::<Vec<_>>();
+        if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(backend_error(
+                "the schema v2 plan's NAT operations are not in the planner's order (chain, NAT priority, then entry id), or repeat one; re-plan instead of editing the plan",
+            ));
+        }
     }
     // A v2 deny default closes INPUT and FORWARD together: with any input
     // deny default, both families' FORWARD exemption and default; with an
