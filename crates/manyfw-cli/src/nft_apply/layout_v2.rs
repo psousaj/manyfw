@@ -307,16 +307,18 @@ pub(super) fn translation_expressions(operation: &PlanOperation) -> TxResult<Vec
 /// original ip daddr`), the translated destination (`ip daddr`, a dnat
 /// target), `ct status dnat`, the original ports (`ct original
 /// proto-dst`), the translated ports, then accept.
-pub(super) fn translation_accept_expression(operation: &PlanOperation) -> TxResult<Value> {
+pub(super) fn translation_accept_expressions(operation: &PlanOperation) -> TxResult<Vec<Value>> {
     let PlanOperation::EnsureTranslationAccept {
         path,
         family: AddressFamily::Ipv4,
         source_interfaces,
         source_subnets,
         original_destinations,
+        original_local,
         protocol,
         original_ports,
         to_address,
+        redirect_targets,
         translated_ports,
         ..
     } = operation
@@ -324,8 +326,19 @@ pub(super) fn translation_accept_expression(operation: &PlanOperation) -> TxResu
         return Err(backend_error("unsupported typed operation"));
     };
     let unsupported = || backend_error("unsupported typed operation");
+    // The translated destination is always named (#65 stage-4 audit, H2):
+    // a dnat's target, or the planned addresses a redirect delivers to; a
+    // `host:self` entry's original destination is the planned addresses.
+    let translated = match (to_address, redirect_targets.is_empty()) {
+        (Some(address), true) => vec![ipnet::IpNet::from(std::net::IpAddr::V4(*address))],
+        (None, false) if *path == PacketPath::Input => redirect_targets.clone(),
+        _ => return Err(unsupported()),
+    };
     if !matches!(path, PacketPath::Input | PacketPath::Forward)
-        || (*path == PacketPath::Forward && to_address.is_none())
+        || (*original_local && original_destinations.is_empty())
+        || redirect_targets
+            .iter()
+            .any(|network| !network.addr().is_ipv4())
         || original_ports.is_empty()
         || translated_ports.is_empty()
         || original_ports
@@ -340,6 +353,7 @@ pub(super) fn translation_accept_expression(operation: &PlanOperation) -> TxResu
         return Err(unsupported());
     }
     let transport = transport_name(*protocol)?;
+    let pairs = accept_port_pairs(original_ports, translated_ports).ok_or_else(unsupported)?;
     let mut expressions = Vec::new();
     if source_subnets.is_empty() {
         expressions.push(matcher(json!({"meta":{"key":"nfproto"}}), json!("ipv4")));
@@ -361,27 +375,80 @@ pub(super) fn translation_accept_expression(operation: &PlanOperation) -> TxResu
             one_or_set(original_destinations.iter().map(ipv4_value).collect()),
         ));
     }
-    if let Some(address) = to_address {
-        expressions.push(matcher(
-            json!({"payload":{"protocol":"ip","field":"daddr"}}),
-            json!(address.to_string()),
-        ));
-    }
+    expressions.push(matcher(
+        json!({"payload":{"protocol":"ip","field":"daddr"}}),
+        one_or_set(translated.iter().map(ipv4_value).collect()),
+    ));
     expressions.push(json!({"match":{
         "op":"in",
         "left":{"ct":{"key":"status"}},
         "right":"dnat"
     }}));
-    expressions.push(matcher(
-        json!({"ct":{"dir":"original","key":"proto-dst"}}),
-        port_values(original_ports),
-    ));
-    expressions.push(matcher(
-        json!({"payload":{"protocol":transport,"field":"dport"}}),
-        port_values(translated_ports),
-    ));
-    expressions.push(json!({"accept":null}));
-    Ok(json!(expressions))
+    // One rule per original/translated port pair (#65 stage-4 audit, L3):
+    // never the cross product of a shifted range.
+    Ok(pairs
+        .into_iter()
+        .map(|(original, translated)| {
+            let mut rule = expressions.clone();
+            rule.push(matcher(
+                json!({"ct":{"dir":"original","key":"proto-dst"}}),
+                port_values(&original),
+            ));
+            rule.push(matcher(
+                json!({"payload":{"protocol":transport,"field":"dport"}}),
+                port_values(&translated),
+            ));
+            rule.push(json!({"accept":null}));
+            json!(rule)
+        })
+        .collect())
+}
+
+/// The original and translated port sets a derived accept pairs, one rule
+/// each: a port kept (each listed port or range with itself), every
+/// original port to one target port, or a shifted range port by port (at
+/// most `MAX_SHIFTED_NAT_PORTS`). `None` for any other mapping.
+pub(super) fn accept_port_pairs(
+    original: &[manyfw_core::PortRange],
+    translated: &[manyfw_core::PortRange],
+) -> Option<Vec<(Vec<manyfw_core::PortRange>, Vec<manyfw_core::PortRange>)>> {
+    use manyfw_core::PortRange;
+    if original.is_empty() || translated.is_empty() {
+        return None;
+    }
+    if original == translated {
+        return Some(
+            original
+                .iter()
+                .map(|range| (vec![*range], vec![*range]))
+                .collect(),
+        );
+    }
+    match (original, translated) {
+        (_, [target]) if target.start == target.end => {
+            Some(vec![(original.to_vec(), vec![*target])])
+        }
+        ([from], [to])
+            if from.start <= from.end
+                && to.start <= to.end
+                && from.end - from.start == to.end - to.start
+                && u32::from(from.end - from.start)
+                    < manyfw_core::backend::MAX_SHIFTED_NAT_PORTS =>
+        {
+            Some(
+                (from.start..=from.end)
+                    .zip(to.start..=to.end)
+                    .map(|(a, b)| {
+                        (
+                            vec![PortRange { start: a, end: a }],
+                            vec![PortRange { start: b, end: b }],
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
 }
 
 /// `oifname "lo" accept`: locally delivered traffic, which no OUTPUT rule
@@ -514,14 +581,16 @@ pub(super) fn owned_rules(plan: &TransactionPlan) -> TxResult<Vec<OwnedRule>> {
                 }
             }
             PlanOperation::EnsureTranslationAccept { path, .. } => {
-                let rule = (
-                    operation_comment(NAT_ACCEPT_PREFIX, operation),
-                    translation_accept_expression(operation)?,
-                );
-                match path {
-                    PacketPath::Input => input_accepts.push(rule),
-                    PacketPath::Forward => forward_accepts.push(rule),
-                    PacketPath::Output => return Err(backend_error("unsupported typed operation")),
+                let comment = operation_comment(NAT_ACCEPT_PREFIX, operation);
+                for expr in translation_accept_expressions(operation)? {
+                    let rule = (comment.clone(), expr);
+                    match path {
+                        PacketPath::Input => input_accepts.push(rule),
+                        PacketPath::Forward => forward_accepts.push(rule),
+                        PacketPath::Output => {
+                            return Err(backend_error("unsupported typed operation"));
+                        }
+                    }
                 }
             }
             PlanOperation::ConnectionState {
@@ -1132,7 +1201,7 @@ pub(super) fn validate_structure(
                 managed_resource,
                 ..
             } => {
-                translation_accept_expression(typed)?;
+                translation_accept_expressions(typed)?;
                 scopes.insert((*path, *family));
                 (*path, *family, managed_resource)
             }

@@ -104,6 +104,16 @@ fn nat_chain(name: &str, hook: Hook, priority: i32, rules: Vec<Vec<RuleItem>>) -
             hook,
             priority: Some(priority),
             policy_drop: false,
+            // The collision fixtures' chains are nat chains; the drops'
+            // filter chains.
+            kind: Some(
+                if matches!(name, "pre" | "post") {
+                    "nat"
+                } else {
+                    "filter"
+                }
+                .into(),
+            ),
         }),
         rules: rules
             .into_iter()
@@ -195,6 +205,12 @@ fn a_dnat_to_another_host_is_a_translation_and_a_forward_accept_of_its_connectio
 fn a_redirect_derives_an_input_accept_and_a_local_dnat_target_too() {
     let plan = Planner::plan(&nat_fixture("deny", "", PROXY, None));
     assert_applicable(&plan);
+    // `host:self` and the redirect's delivery are this host's planned IPv4
+    // addresses (#65 stage-4 audit, H2): the fixture's and docker0's.
+    let local = vec![
+        "172.20.0.1/32".parse::<ipnet::IpNet>().unwrap(),
+        "203.0.113.10/32".parse().unwrap(),
+    ];
     assert!(matches!(
         translations(&plan).as_slice(),
         [
@@ -204,6 +220,7 @@ fn a_redirect_derives_an_input_accept_and_a_local_dnat_target_too() {
                 original_destinations,
                 source_interfaces,
                 to_address: None,
+                redirect_targets,
                 translated_ports,
                 ..
             },
@@ -212,7 +229,8 @@ fn a_redirect_derives_an_input_accept_and_a_local_dnat_target_too() {
                 destination_local: true,
                 ..
             },
-        ] if original_destinations.is_empty()
+        ] if *original_destinations == local
+            && *redirect_targets == local
             && *source_interfaces == vec![InterfaceSelector::Exact("eth0".into())]
             && *translated_ports == vec![crate::PortRange { start: 3128, end: 3128 }]
     ));
@@ -799,4 +817,191 @@ fn overlapping_own_dstnat_entries_are_refused() {
         &format!("{narrow}\n{other}"),
         Some("1"),
     )));
+}
+
+/// #65 stage-4 audit, H1 (decision: refuse): an own dstnat translates its
+/// traffic before ManyFW's INPUT and FORWARD chains, so an own deny of the
+/// original destination or port would no longer apply. The three audit
+/// scenarios are refused; a deny of the translated traffic, another
+/// protocol, port, or network is admitted (that deny still wins).
+#[test]
+fn an_own_dstnat_that_overlaps_an_own_deny_of_its_original_traffic_is_refused() {
+    let refused = |body: &str, deny_path: &str, entry: &str, ipv4_forward: Option<&str>| {
+        let details = blocked_details(&Planner::plan(&nat_fixture(
+            "allow",
+            "",
+            body,
+            ipv4_forward,
+        )));
+        assert!(
+            details.iter().any(|detail| detail
+                == &format!("deny rule r1 ({deny_path}) may be bypassed by ManyFW NAT entry {entry}: the entry translates traffic the deny names on PREROUTING, before ManyFW's {deny_path} chain decides it, so the deny would see the translated destination instead; change the policy so that NAT entry is provably disjoint from the denied traffic")),
+            "{details:?}"
+        );
+    };
+    // (a) An INPUT deny of 8080 from 203.0.113.0/24, and a redirect of
+    // every source's 8080 to 9090: the derived accept would admit them.
+    let input_deny = v2_rule("cidr:203.0.113.0/24", "host:self", "deny")
+        .replace("ports = [22]", "ports = [8080]");
+    let redirect = PROXY
+        .replace("source = \"zone:lan\"", "source = \"any\"")
+        .replace("ports = [80]", "ports = [8080]")
+        .replace("to_port = 3128", "to_port = 9090");
+    refused(&format!("{input_deny}\n{redirect}"), "Input", "proxy", None);
+    // (b) A FORWARD deny of HTTP to 198.51.100.0/24, and a dnat of that
+    // network's HTTP to another host: the deny sees the target instead.
+    let forward_deny =
+        v2_rule("any", "cidr:198.51.100.0/24", "deny").replace("ports = [22]", "ports = [80]");
+    let divert = GAME
+        .replace(
+            "destination = \"host:local-address:203.0.113.10\"",
+            "destination = \"cidr:198.51.100.0/24\"",
+        )
+        .replace("protocol = \"udp\"", "protocol = \"tcp\"")
+        .replace("ports = [27015]", "ports = [80]");
+    refused(
+        &format!("{forward_deny}\n{divert}"),
+        "Forward",
+        "game",
+        Some("1"),
+    );
+    // (c) An INPUT deny of the game port from 198.51.100.0/24, and the
+    // game dnat of every source to a VPN peer.
+    let game_deny = v2_rule(
+        "cidr:198.51.100.0/24",
+        "host:local-address:203.0.113.10",
+        "deny",
+    )
+    .replace("protocol = \"tcp\"", "protocol = \"udp\"")
+    .replace("ports = [22]", "ports = [27015]");
+    refused(&format!("{game_deny}\n{GAME}"), "Input", "game", Some("1"));
+    // Disjoint: a deny of the translated port (it still wins), of another
+    // protocol, of another destination network.
+    for body in [
+        format!(
+            "{}\n{redirect}",
+            input_deny.replace("ports = [8080]", "ports = [9090]")
+        ),
+        format!(
+            "{}\n{GAME}",
+            game_deny.replace("protocol = \"udp\"", "protocol = \"tcp\"")
+        ),
+        format!(
+            "{}\n{divert}",
+            forward_deny.replace("198.51.100.0/24", "198.51.101.0/24")
+        ),
+    ] {
+        let plan = Planner::plan(&nat_fixture("allow", "", &body, Some("1")));
+        assert!(
+            !blocked_details(&plan)
+                .iter()
+                .any(|detail| detail.contains("may be bypassed by ManyFW NAT entry")),
+            "{:?}",
+            plan.applicability
+        );
+    }
+}
+
+/// #65 stage-4 audit, M1 (decision: refuse): a foreign nat base chain at
+/// or before ManyFW's own (prerouting -110, postrouting 90) refuses the
+/// plan even without a colliding rule; one after it, or a filter chain
+/// there, does not; one of unknown type there counts as nat.
+#[test]
+fn a_foreign_nat_chain_at_or_before_manyfws_own_is_refused() {
+    let chain = |name: &str, hook: Hook, priority: i32, kind: Option<&str>| {
+        let mut chain = nat_chain(name, hook, priority, Vec::new());
+        chain.base.as_mut().unwrap().kind = kind.map(str::to_owned);
+        chain
+    };
+    let plan_with = |body: &str, chain: ForeignChain| {
+        Planner::plan(&with_foreign_chains(
+            nat_fixture("allow", "", body, Some("1")),
+            vec![chain],
+        ))
+    };
+    for (body, hook, priority, kind, refused) in [
+        (GAME, Hook::Prerouting, -150, Some("nat"), true),
+        (GAME, Hook::Prerouting, -110, Some("nat"), true),
+        (GAME, Hook::Prerouting, -300, None, true),
+        (GAME, Hook::Prerouting, -100, Some("nat"), false),
+        (GAME, Hook::Prerouting, -300, Some("filter"), false),
+        (EGRESS, Hook::Postrouting, 50, Some("nat"), true),
+        (EGRESS, Hook::Postrouting, 90, Some("nat"), true),
+        (EGRESS, Hook::Postrouting, 100, Some("nat"), false),
+        // The other hook concerns the other chain only.
+        (EGRESS, Hook::Prerouting, -150, Some("nat"), false),
+    ] {
+        let plan = plan_with(body, chain("early", hook, priority, kind));
+        let found = blocked_details(&plan).iter().any(|detail| {
+            detail.contains("collides with nftables base chain table site chain early")
+                && detail.contains("at or before ManyFW's")
+        });
+        assert_eq!(
+            found, refused,
+            "{hook:?} {priority} {kind:?}: {:?}",
+            plan.applicability
+        );
+    }
+}
+
+/// #65 stage-4 audit, H2: a `host:self` entry's and a redirect's accept
+/// name this host's addresses, so a plan without them observed completely
+/// is refused; the analysis takes exactly those addresses as the original
+/// destination (a drop of another address is disjoint).
+#[test]
+fn a_local_entrys_accept_needs_this_hosts_addresses_observed() {
+    let mut fixture = nat_fixture("allow", "", PROXY, None);
+    let mut host = fixture.observation.host();
+    host.addresses.completeness = crate::host::Completeness::Partial;
+    fixture.observation =
+        snapshot::ObservationSnapshot::compose(fixture.observation.docker(), host);
+    assert!(blocked_details(&Planner::plan(&fixture)).contains(&"NAT entry proxy: its derived accept names this host's IPv4 addresses (the original destination of host:self, a redirect's delivery), which are not observed completely".to_owned()));
+    // A raw drop of HTTP to an address this host does not hold is disjoint
+    // from the redirect's original destination; one to its own refuses.
+    for (address, refused) in [("192.0.2.99/32", false), ("203.0.113.10/32", true)] {
+        let drop = nat_chain(
+            "raw",
+            Hook::Prerouting,
+            -300,
+            vec![vec![
+                RuleItem::Match(Condition::DestinationAddress {
+                    negated: false,
+                    networks: vec![address.parse().unwrap()],
+                }),
+                port_match("tcp", 80)[0].clone(),
+                port_match("tcp", 80)[1].clone(),
+                RuleItem::Statement(Statement::Drop),
+            ]],
+        );
+        let plan = Planner::plan(&with_foreign_chains(
+            nat_fixture("allow", "", PROXY, None),
+            vec![drop],
+        ));
+        assert_eq!(
+            matches!(plan.applicability, PlanApplicability::Blocked { .. }),
+            refused,
+            "{address}: {:?}",
+            plan.applicability
+        );
+    }
+}
+
+/// #65 stage-4 audit, L4: a srcnat entry whose match covers connections
+/// this host originates is warned about (typed, never a refusal).
+#[test]
+fn a_srcnat_covering_this_hosts_own_connections_warns() {
+    let warned = |body: &str| Planner::plan(&nat_fixture("allow", "", body, None)).nat_warnings;
+    assert!(warned(EGRESS).is_empty());
+    let any = EGRESS.replace("source = \"cidr:10.8.0.0/24\"", "source = \"any\"");
+    let plan = Planner::plan(&nat_fixture("allow", "", &any, None));
+    assert_applicable(&plan);
+    assert_eq!(
+        plan.nat_warnings,
+        vec!["NAT entry vpn-egress (masquerade) also matches connections this host originates (its source is any): it rewrites the source of this host's own outbound and management connections it covers, which cross postrouting too; narrow its source or name an input interface if that is not intended".to_owned()]
+    );
+    let own = EGRESS.replace("10.8.0.0/24", "203.0.113.0/24");
+    assert!(warned(&own)[0].contains("its source holds an address of this host"));
+    // A zone with interfaces matches no locally generated packet.
+    let zoned = any.replace("source = \"any\"", "source = \"zone:lan\"");
+    assert!(warned(&zoned).is_empty());
 }

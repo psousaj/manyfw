@@ -148,6 +148,10 @@ pub fn nft_foreign_ruleset(
                             .and_then(|value| i32::try_from(value).ok()),
                         policy_drop: object.get("policy").and_then(serde_json::Value::as_str)
                             == Some("drop"),
+                        kind: object
+                            .get("type")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
                     });
                 let key = (family.clone(), table.clone(), name.clone());
                 if chain_index.contains_key(&key) {
@@ -885,6 +889,8 @@ pub(super) fn save_chains(
                     hook,
                     priority: Some(priority),
                     policy_drop: policy == "DROP",
+                    // An xtables table's chains are of its own type.
+                    kind: Some(if current == "nat" { "nat" } else { "filter" }.into()),
                 }),
                 (None, "-") => None,
                 _ => return None,

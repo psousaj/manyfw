@@ -126,12 +126,18 @@ fn the_nat_chains_run_before_dockers_and_hold_the_translations() {
             {"redirect":{"port":3128}}
         ])]
     );
+    // Bound to this host's planned addresses: the original destination
+    // (`host:self`) and the redirect's delivery (#65 stage-4 audit, H2).
     let input = rules_of(&redirect, "input");
     assert_eq!(
         prefixed(&input, NAT_ACCEPT_PREFIX),
         vec![json!([
             {"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv4"}},
             {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"eth0"}},
+            {"match":{"op":"==","left":{"ct":{"dir":"original","key":"ip daddr"}},
+                "right":{"set":["172.20.0.1","203.0.113.10"]}}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},
+                "right":{"set":["172.20.0.1","203.0.113.10"]}}},
             {"match":{"op":"in","left":{"ct":{"key":"status"}},"right":"dnat"}},
             {"match":{"op":"==","left":{"ct":{"dir":"original","key":"proto-dst"}},"right":80}},
             {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":3128}},
@@ -567,16 +573,34 @@ fn a_new_apply_refuses_a_stale_or_unforwardable_dnat_target() {
     assert!(refuse_stale_translations(&operations, &unknown, &on).is_err());
 }
 
+/// The planner's Docker rule, on live Docker and links (#65 stage-4 audit,
+/// M2 and L1): a dnat target in a live Docker network, a live publication
+/// of a dstnat entry's port (a redirect-only plan and a userland-proxy
+/// publication included), Docker partly observed, and Docker unavailable
+/// while a link looks like a Docker bridge each refuse.
 #[test]
-fn a_new_apply_refuses_a_dnat_target_in_a_live_docker_network() {
+fn a_new_apply_repeats_the_docker_rule_for_every_dstnat() {
     use manyfw_core::docker::{
         CollectionOutcome, NetworkBridge, NetworkDiscovery, NetworkObservation,
     };
-    let operations = golden_plan(DNAT_GOLDEN)
-        .operations
-        .into_iter()
-        .filter_map(|operation| operation.planned_operation)
-        .collect::<Vec<_>>();
+    let operations = |golden: &str| {
+        golden_plan(golden)
+            .operations
+            .into_iter()
+            .filter_map(|operation| operation.planned_operation)
+            .collect::<Vec<_>>()
+    };
+    let dnat = operations(DNAT_GOLDEN);
+    let redirect = operations(REDIRECT_GOLDEN);
+    let link = |name: &str| manyfw_core::host::NetworkInterface {
+        index: 2,
+        name: name.into(),
+        administrative_state: manyfw_core::host::InterfaceState::Up,
+        operational_state: manyfw_core::host::InterfaceState::Up,
+        kind: None,
+    };
+    let plain = [link("eth0")];
+    let bridged = [link("eth0"), link("docker0")];
     let network = |subnet: &str| manyfw_core::docker::DockerDiscoveryResult {
         networks: Some(NetworkDiscovery {
             outcome: CollectionOutcome::Complete,
@@ -590,26 +614,110 @@ fn a_new_apply_refuses_a_dnat_target_in_a_live_docker_network() {
         }),
         ..manyfw_core::fixtures::docker_result()
     };
-    refuse_docker_translation_targets(&operations, &network("172.30.0.0/16")).unwrap();
-    assert!(
-        refuse_docker_translation_targets(&operations, &network("10.8.0.0/16"))
-            .unwrap_err()
-            .to_string()
-            .contains("is a live Docker container address")
+    fn refusal(
+        operations: &[PlanOperation],
+        docker: &manyfw_core::docker::DockerDiscoveryResult,
+        interfaces: Option<&[manyfw_core::host::NetworkInterface]>,
+    ) -> Option<String> {
+        refuse_docker_translations(operations, docker, interfaces)
+            .err()
+            .map(|error| error.to_string())
+    }
+    assert_eq!(
+        refusal(&dnat, &network("172.30.0.0/16"), Some(&plain)),
+        None
     );
-    // Docker reachable but its networks unread: unknown, refused.
+    assert!(
+        refusal(&dnat, &network("10.8.0.0/16"), Some(&plain))
+            .unwrap()
+            .contains("is in Docker network vpn's subnet")
+    );
+    // A userland-proxy publication of the redirect's port (no DNAT rule).
+    let mut published = network("172.30.0.0/16");
+    published.containers = vec![manyfw_core::fixtures::container_with_endpoint(
+        "web",
+        80,
+        manyfw_core::docker::PublicationMechanism::UserlandProxy,
+    )];
+    assert_eq!(
+        refusal(&redirect, &network("172.30.0.0/16"), Some(&plain)),
+        None
+    );
+    assert!(
+        refusal(&redirect, &published, Some(&plain))
+            .unwrap()
+            .contains("Docker publishes tcp port 80 (web)")
+    );
+    // Docker reachable but not observed completely: refused.
+    let partial = manyfw_core::docker::DockerDiscoveryResult {
+        outcome: CollectionOutcome::Partial,
+        ..network("172.30.0.0/16")
+    };
+    assert!(refusal(&redirect, &partial, Some(&plain)).is_some());
     let unread = manyfw_core::docker::DockerDiscoveryResult {
         networks: None,
         ..manyfw_core::fixtures::docker_result()
     };
-    assert!(refuse_docker_translation_targets(&operations, &unread).is_err());
-    // Docker unavailable: nothing to collide with.
+    assert!(refusal(&dnat, &unread, Some(&plain)).is_some());
+    // Docker unavailable: free only without a Docker-looking link (and with
+    // the links read).
     let unavailable = manyfw_core::docker::DockerDiscoveryResult {
         outcome: CollectionOutcome::Unavailable,
         networks: None,
         ..manyfw_core::fixtures::docker_result()
     };
-    refuse_docker_translation_targets(&operations, &unavailable).unwrap();
+    assert_eq!(refusal(&redirect, &unavailable, Some(&plain)), None);
+    assert!(refusal(&redirect, &unavailable, Some(&bridged)).is_some());
+    assert!(refusal(&redirect, &unavailable, None).is_some());
+}
+
+/// The planned addresses a derived accept names must be the live ones
+/// (#65 stage-4 audit, H2): an added or removed address, or an unreadable
+/// dump, refuses a plan with a `host:self` or redirect entry.
+#[test]
+fn a_new_apply_refuses_stale_local_addresses_of_a_derived_accept() {
+    let redirect = golden_plan(REDIRECT_GOLDEN)
+        .operations
+        .into_iter()
+        .filter_map(|operation| operation.planned_operation)
+        .collect::<Vec<_>>();
+    let address = |text: &str| manyfw_core::host::InterfaceAddress {
+        interface_index: Some(2),
+        interface_name: Some("eth0".into()),
+        address: text.parse().unwrap(),
+        prefix_length: Some(24),
+        scope: manyfw_core::host::AddressScope::Global,
+    };
+    let planned = [
+        address("203.0.113.10"),
+        address("172.20.0.1"),
+        address("127.0.0.1"),
+        address("2001:db8::1"),
+    ];
+    refuse_stale_nat_addresses(&redirect, Ok(&planned)).unwrap();
+    let added = [
+        address("203.0.113.10"),
+        address("172.20.0.1"),
+        address("198.51.100.7"),
+    ];
+    assert!(
+        refuse_stale_nat_addresses(&redirect, Ok(&added))
+            .unwrap_err()
+            .to_string()
+            .contains("changed since planning")
+    );
+    let removed = [address("203.0.113.10")];
+    assert!(refuse_stale_nat_addresses(&redirect, Ok(&removed)).is_err());
+    assert!(refuse_stale_nat_addresses(&redirect, Ok(&[])).is_err());
+    let failed = "the address dump failed".to_owned();
+    assert!(refuse_stale_nat_addresses(&redirect, Err(&failed)).is_err());
+    // A plan whose accepts name no local address reads nothing.
+    let dnat = golden_plan(DNAT_GOLDEN)
+        .operations
+        .into_iter()
+        .filter_map(|operation| operation.planned_operation)
+        .collect::<Vec<_>>();
+    refuse_stale_nat_addresses(&dnat, Err(&failed)).unwrap();
 }
 
 /// nft may omit an explicit `meta nfproto ipv4` before a match or statement
@@ -636,5 +744,132 @@ fn a_listing_may_omit_only_an_implied_family_match() {
             "{expected}"
         );
         assert!(listed_expression_matches(&expected, &expected));
+    }
+}
+
+/// #65 stage-4 audit, L3: a derived accept binds original and translated
+/// ports pair by pair: a shifted range port by port, a kept port with
+/// itself, every original port to a single target; never the cross
+/// product. Each emitted rule passes the checkpoint grammar.
+#[test]
+fn a_derived_accept_binds_port_pairs_not_their_cross_product() {
+    use manyfw_core::PortRange;
+    let range = |start, end| PortRange { start, end };
+    let accept = |original: Vec<PortRange>, translated: Vec<PortRange>| {
+        PlanOperation::EnsureTranslationAccept {
+            nat_id: "pairs".into(),
+            path: PacketPath::Forward,
+            family: AddressFamily::Ipv4,
+            source_interfaces: Vec::new(),
+            source_subnets: Vec::new(),
+            original_destinations: Vec::new(),
+            original_local: false,
+            protocol: manyfw_core::Protocol::Tcp,
+            original_ports: original,
+            to_address: Some("10.8.0.2".parse().unwrap()),
+            redirect_targets: Vec::new(),
+            translated_ports: translated,
+            priority: 10,
+            managed_resource: Some("manyfw-forward-v4".into()),
+        }
+    };
+    let ports = |rule: &Value| {
+        let items = rule.as_array().unwrap();
+        (
+            items[items.len() - 3]["match"]["right"].clone(),
+            items[items.len() - 2]["match"]["right"].clone(),
+        )
+    };
+    let shifted = layout_v2::translation_accept_expressions(&accept(
+        vec![range(8000, 8002)],
+        vec![range(9000, 9002)],
+    ))
+    .unwrap();
+    assert_eq!(
+        shifted.iter().map(ports).collect::<Vec<_>>(),
+        vec![
+            (json!(8000), json!(9000)),
+            (json!(8001), json!(9001)),
+            (json!(8002), json!(9002)),
+        ]
+    );
+    let kept = layout_v2::translation_accept_expressions(&accept(
+        vec![range(80, 80), range(443, 443)],
+        vec![range(80, 80), range(443, 443)],
+    ))
+    .unwrap();
+    assert_eq!(
+        kept.iter().map(ports).collect::<Vec<_>>(),
+        vec![(json!(80), json!(80)), (json!(443), json!(443))]
+    );
+    let single = layout_v2::translation_accept_expressions(&accept(
+        vec![range(80, 80), range(8080, 8080)],
+        vec![range(3128, 3128)],
+    ))
+    .unwrap();
+    assert_eq!(
+        single.iter().map(ports).collect::<Vec<_>>(),
+        vec![(json!({"set":[80, 8080]}), json!(3128))]
+    );
+    for rule in shifted.iter().chain(&kept).chain(&single) {
+        validate_checkpoint_translation_accept(rule.as_array().unwrap()).unwrap();
+    }
+    // Any other mapping is not emitted.
+    assert!(
+        layout_v2::translation_accept_expressions(&accept(
+            vec![range(80, 80), range(443, 443)],
+            vec![range(9000, 9001)],
+        ))
+        .is_err()
+    );
+}
+
+/// #65 stage-4 audit, L2: the ownership check reads a NAT rule's and a
+/// derived accept's shape (as the checkpoint grammar does), not only its
+/// comment and verdict; a derived accept must name its translated
+/// destination.
+#[test]
+fn the_ownership_check_reads_nat_rule_shapes() {
+    let listing = listed(&golden_plan(DNAT_GOLDEN));
+    verify_owned_table_json(&listing).unwrap();
+    let edit = |change: &dyn Fn(&mut Value)| {
+        let mut edited = listing.clone();
+        for object in edited["nftables"].as_array_mut().unwrap() {
+            change(object);
+        }
+        edited
+    };
+    let marked = edit(&|object| {
+        if object["rule"]["chain"] == DSTNAT_CHAIN {
+            object["rule"]["expr"].as_array_mut().unwrap().insert(
+                0,
+                json!({"match":{"op":"==","left":{"meta":{"key":"mark"}},"right":1}}),
+            );
+        }
+    });
+    let untargeted = edit(&|object| {
+        if starts(&object["rule"], NAT_ACCEPT_PREFIX) {
+            object["rule"]["expr"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|item| item["match"]["left"]["payload"]["field"] != "daddr");
+        }
+    });
+    let short_digest = edit(&|object| {
+        if starts(&object["rule"], NAT_RULE_PREFIX) {
+            object["rule"]["comment"] = json!("manyfw-nat-v1-abc");
+        }
+    });
+    for (label, edited) in [
+        ("a mark match in dstnat", marked),
+        ("an accept without its translated destination", untargeted),
+        ("a malformed digest", short_digest),
+    ] {
+        assert_eq!(
+            verify_owned_table_json(&edited),
+            Err(TransactionError::OwnershipChanged),
+            "{label}"
+        );
+        refused(&edited, label);
     }
 }

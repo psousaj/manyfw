@@ -394,6 +394,10 @@ pub struct BaseChainHook {
     pub hook: Hook,
     pub priority: Option<i32>,
     pub policy_drop: bool,
+    /// The chain type (`filter`, `nat`, `route`), when observed; `None`
+    /// (a flat projection, an older input) is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -729,6 +733,7 @@ impl ForeignRuleset {
                     hook: rule.hook,
                     priority: rule.priority,
                     policy_drop,
+                    kind: None,
                 }),
                 rules: rules_in_chain,
             });
@@ -1347,6 +1352,7 @@ impl<'a> Allow<'a> {
             protocol,
             original_ports,
             to_address,
+            redirect_targets,
             translated_ports,
             ..
         } = operation
@@ -1406,9 +1412,14 @@ impl<'a> Allow<'a> {
         };
         let input = *path == PacketPath::Input;
         let translated = Class {
-            // A redirect delivers to an address of the input interface.
+            // A dnat's target; a redirect delivers to an address of the
+            // input interface, one of the planned local addresses the
+            // accept names (#65 stage-4 audit, H2).
             daddr: match to_address {
                 Some(address) => vec![ipnet::IpNet::from(IpAddr::V4(*address))],
+                None if !redirect_targets.is_empty() => {
+                    normalize_networks(redirect_targets.clone())
+                }
                 None => vec![any_network(*family)],
             },
             ports: ranges(translated_ports),
@@ -2911,24 +2922,6 @@ fn analyze_allow(
     let Some(mut allow) = Allow::from_operation(operation) else {
         return Vec::new();
     };
-    // A derived accept of a `host:self` entry: its original destination is
-    // one of this host's local addresses when they are known.
-    if let PlanOperation::EnsureTranslationAccept {
-        original_local: true,
-        ..
-    } = operation
-    {
-        if let Some(Ok(local)) = ruleset
-            .local_sources
-            .as_ref()
-            .map(|sources| sources.of(allow.family))
-        {
-            if !local.is_empty() {
-                allow.initial.daddr = normalize_networks(local);
-                allow.destination_known = true;
-            }
-        }
-    }
     // A publication that names no host address is translated only for a
     // local destination (Docker's DNAT matches the local address type), and
     // Apply refuses any other destination translation for its port and
@@ -3894,6 +3887,7 @@ fn own_nat_chains(operations: &[PlanOperation]) -> (Vec<ForeignChain>, OwnLabels
                     hook,
                     priority: Some(priority),
                     policy_drop: false,
+                    kind: Some("nat".into()),
                 }),
                 rules,
             });
@@ -4042,6 +4036,48 @@ pub(super) fn own_translation_collisions(
             oif: interface_set(destination_interfaces),
             dstnat,
         };
+        // A foreign nat base chain that runs at or before ManyFW's own on its
+        // hook takes a connection's first NAT mapping (a lower priority), or
+        // races ManyFW's (the same priority, an unspecified order), whatever
+        // rules it holds now: refused even without a colliding rule (#65
+        // stage-4 audit, M1). A chain whose type or priority is unknown
+        // counts.
+        let (own_hook, own_priority) = if dstnat {
+            (Hook::Prerouting, super::MANAGED_DSTNAT_CHAIN_PRIORITY)
+        } else {
+            (Hook::Postrouting, super::MANAGED_SRCNAT_CHAIN_PRIORITY)
+        };
+        for chain in &ruleset.chains {
+            if chain.source == OWN_SOURCE || !chain.families().contains(&AddressFamily::Ipv4) {
+                continue;
+            }
+            let Some(base) = chain.base.as_ref() else {
+                continue;
+            };
+            if base.hook != own_hook
+                || base.kind.as_deref().is_some_and(|kind| kind != "nat")
+                || base
+                    .priority
+                    .is_some_and(|priority| priority > own_priority)
+            {
+                continue;
+            }
+            findings.push(finding(
+                format!(
+                    "{} base chain table {} chain {} hook {:?} priority {}",
+                    chain.source,
+                    chain.table,
+                    chain.display_name(),
+                    base.hook,
+                    base.priority
+                        .map_or_else(|| "unknown".to_owned(), |priority| priority.to_string())
+                ),
+                &format!(
+                    "a nat base chain (or one of unknown type or priority) at or before ManyFW's {} chain ({own_priority}): a translation it makes, now or later, would take the connection's first NAT mapping or race ManyFW's",
+                    if dstnat { OWN_DSTNAT } else { OWN_SRCNAT }
+                ),
+            ));
+        }
         for chain in &ruleset.chains {
             if chain.source == OWN_SOURCE || !chain.families().contains(&AddressFamily::Ipv4) {
                 continue;
@@ -4148,6 +4184,124 @@ pub(super) fn own_translation_collisions(
     }
     findings.sort_by(|left, right| left.detail.cmp(&right.detail));
     findings.dedup();
+    findings
+}
+
+/// ManyFW's own dstnat against its own denies (#65 stage-4 audit, H1): an
+/// own `dnat` or `redirect` translates its traffic on PREROUTING, before
+/// ManyFW's INPUT and FORWARD chains decide it, so a deny of the original
+/// destination or port would no longer match. Refused whenever an entry's
+/// original match (sources, input interfaces, destination, protocol, ports)
+/// may overlap an own INPUT deny or reject, or an own FORWARD deny of a
+/// destination network the entry diverts. A deny of the translated traffic
+/// is not this finding: the derived accept follows the explicit rules, so
+/// that deny wins. A FORWARD drop of a Docker publication matches the
+/// conntrack original, which an own translation keeps, and is not diverted.
+pub(super) fn own_nat_deny_bypasses(
+    operations: &[PlanOperation],
+    ruleset: &ForeignRuleset,
+) -> Vec<ConflictDiagnostic> {
+    let family = AddressFamily::Ipv4;
+    // This host's local addresses (unknown: every address).
+    let local = ruleset
+        .local_sources
+        .as_ref()
+        .and_then(|sources| sources.of(family).ok())
+        .filter(|local| !local.is_empty())
+        .map_or_else(|| vec![any_network(family)], normalize_networks);
+    let ports_of = |scope: &PortScope| match scope {
+        PortScope::Specific(ranges) if !ranges.is_empty() => normalize_ports(
+            ranges
+                .iter()
+                .map(|range| (range.start.min(range.end), range.start.max(range.end)))
+                .collect(),
+        ),
+        _ => vec![(0, u16::MAX)],
+    };
+    let sources = |subnets: &[ipnet::IpNet]| {
+        let filtered = subnets
+            .iter()
+            .filter(|network| network_family(network) == family)
+            .copied()
+            .collect::<Vec<_>>();
+        if filtered.is_empty() {
+            vec![any_network(family)]
+        } else {
+            normalize_networks(filtered)
+        }
+    };
+    let mut findings = Vec::new();
+    for nat in operations {
+        let PlanOperation::EnsureTranslation {
+            nat_id,
+            chain: crate::NatChain::Dstnat,
+            source_interfaces: nat_interfaces,
+            source_subnets: nat_sources,
+            destination_local,
+            destination_subnets: nat_destinations,
+            protocol: Some(nat_protocol),
+            ports: nat_ports,
+            ..
+        } = nat
+        else {
+            continue;
+        };
+        let nat_daddr = if *destination_local {
+            local.clone()
+        } else if nat_destinations.is_empty() {
+            vec![any_network(family)]
+        } else {
+            normalize_networks(nat_destinations.clone())
+        };
+        for deny in operations {
+            let PlanOperation::EnsureRule {
+                rule_id,
+                action: Action::Deny | Action::Reject,
+                path: path @ (PacketPath::Input | PacketPath::Forward),
+                family: AddressFamily::Ipv4,
+                protocol,
+                ports,
+                source_subnets,
+                source_interfaces,
+                destination_subnets,
+                host_address,
+                ..
+            } = deny
+            else {
+                continue;
+            };
+            if protocol != nat_protocol {
+                continue;
+            }
+            let deny_daddr = match path {
+                PacketPath::Input if !destination_subnets.is_empty() => {
+                    normalize_networks(destination_subnets.to_vec())
+                }
+                PacketPath::Input => match host_address.as_ref() {
+                    Some(address) if address.is_ipv4() => vec![ipnet::IpNet::from(*address)],
+                    _ => local.clone(),
+                },
+                _ if !destination_subnets.is_empty() => {
+                    normalize_networks(destination_subnets.to_vec())
+                }
+                // A publication drop matches the conntrack original.
+                _ => continue,
+            };
+            let overlap = !intersect_networks(&nat_daddr, &deny_daddr).is_empty()
+                && !intersect_ports(&ports_of(nat_ports), &ports_of(ports)).is_empty()
+                && !intersect_networks(&sources(nat_sources), &sources(source_subnets)).is_empty()
+                && interface_set(nat_interfaces).intersects(&interface_set(source_interfaces));
+            if overlap {
+                findings.push(ConflictDiagnostic {
+                    notes: Vec::new(),
+                    code: "own_translation_bypass".into(),
+                    detail: format!(
+                        "deny rule {rule_id} ({path:?}) may be bypassed by ManyFW NAT entry {nat_id}: the entry translates traffic the deny names on PREROUTING, before ManyFW's {path:?} chain decides it, so the deny would see the translated destination instead; change the policy so that NAT entry is provably disjoint from the denied traffic"
+                    ),
+                });
+            }
+        }
+    }
     findings
 }
 

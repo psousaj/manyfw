@@ -19,6 +19,10 @@
             "Exact": "eth0"
           }
         ],
+        "original_destinations": [
+          "172.20.0.1/32",
+          "203.0.113.10/32"
+        ],
         "original_local": true,
         "protocol": "Tcp",
         "original_ports": [
@@ -28,6 +32,10 @@
           }
         ],
         "to_address": null,
+        "redirect_targets": [
+          "172.20.0.1/32",
+          "203.0.113.10/32"
+        ],
         "translated_ports": [
           {
             "start": 3128,

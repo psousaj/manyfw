@@ -624,6 +624,52 @@ sysctl) are implemented as written; these readings were needed beyond them:
   derived accepts; `chains-v5` records are not this build's to recover
   automatically.
 
+Decisions from the stage-4 audit (2026-12-07; owner decisions marked):
+
+- H1, owner decision (refuse): ManyFW's dstnat runs before its own INPUT and
+  FORWARD chains, so it could carry traffic past an own deny of its original
+  destination or port. A plan is refused when a dstnat entry's original
+  match (sources, input interfaces, destination, protocol, ports) may
+  overlap an own INPUT deny or reject, or an own FORWARD deny of a
+  destination network the entry diverts (this replaces the narrower
+  "own redirect past an own FORWARD deny" reading above). A deny of the
+  translated traffic is not refused: it precedes the derived accept and
+  wins, so "an explicit deny still wins" holds for every plan admitted.
+- H2: a derived accept names the destinations the analysis assumes: a
+  `host:self` entry's original destination is this host's IPv4 addresses
+  observed at planning (`ct original ip daddr { ... }`), and a redirect's
+  translated destination the same addresses (`ip daddr { ... }`); a dnat's
+  target is named as before. Apply rereads the addresses live and refuses
+  a stale plan. L3: original and translated ports are bound pair by pair (a
+  shifted range one accept rule per port; a kept port or range with itself;
+  every original port to one target), never their cross product.
+- M1, owner decision (refuse): a foreign nat base chain on prerouting at a
+  priority at or below -110 (lower takes the first mapping; equal is an
+  unspecified order) refuses a plan with a dstnat entry, and one on
+  postrouting at or below 90 a plan with a srcnat entry, even without a
+  colliding rule yet; a chain of unknown type or priority there counts.
+  Chain types are read from the listing (`BaseChainHook.kind`; xtables
+  tables by their table).
+- M2 and L1: Apply repeats the planner's Docker rule for every dstnat entry,
+  a redirect-only plan included, on live Docker and live links: no live
+  publication of its protocol and port (a userland-proxy one included, as
+  with `iptables: false`), no dnat target in a container address or Docker
+  network, and Docker observed completely unless it is unavailable and no
+  interface looks like a Docker bridge (the same rule as at planning).
+- L2: the checkpoint grammar requires a derived accept's translated
+  destination (`ip daddr`), and the ownership check reads every NAT rule's
+  and derived accept's shape and digest as the grammar does.
+- L4: a rollback (or a later Apply) removes ManyFW's translations for new
+  connections only; connections already translated keep their conntrack
+  mapping until they end (ManyFW never flushes conntrack): Apply says so. A
+  srcnat entry also translates connections this host originates when its
+  match covers them (no input interface named, a source of `any` or one
+  holding an address of this host): the plan carries a typed warning
+  (`nat_warnings`), which Apply and the dry run repeat; never a refusal.
+- Recovery semantics `chains-v7`: the derived accepts' shape changed;
+  `chains-v6` records (fc21b42) are not this build's to recover
+  automatically.
+
 ### 5. Supported hosts and packaging
 
 5.1 **Supported hosts:** Linux x86_64 or aarch64 with systemd or OpenRC;

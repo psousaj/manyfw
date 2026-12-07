@@ -49,6 +49,7 @@ fn base(name: &str, hook: Hook, priority: i32, rules: Vec<ForeignRule>) -> Forei
             hook,
             priority: Some(priority),
             policy_drop: false,
+            kind: None,
         }),
         rules,
     }

@@ -679,12 +679,13 @@ links, allow bridges and targets, the INPUT derivation on live routes, the
 publications; not yet a NAT entry's live target delivery and forwarding,
 which Apply checks and `status`, #65 stage 8, will) and reports `drifted`, or `unknown` when one cannot be read;
 it never reports `in_sync` for one it did not check. Owned tables in this
-layout are a new recovery semantics (`publication-v1+fence-v1+chains-v6`;
+layout are a new recovery semantics (`publication-v1+fence-v1+chains-v7`;
 `chains-v2` was the stage-2 build before its audit, `chains-v3` the build
 before a v2 allow could exclude its DNAT's ingress bridge, `chains-v4` the
-build before the output chain (#65 stage 3), and `chains-v5` the build
-before the nat chains (#65 stage 4), whose records this build does not
-recover automatically);
+build before the output chain (#65 stage 3), `chains-v5` the build
+before the nat chains (#65 stage 4), and `chains-v6` the stage-4 build
+before its audit, whose records this build does not recover
+automatically);
 upgrades stay quiescent.
 
 ### OUTPUT (ADR-0007 4.4, 4.5, 4.8; #65 stage 3)
@@ -842,8 +843,8 @@ holds for every owned rule, v1 included. Typed admission refuses an OUTPUT
 operation in another resource, an OUTPUT scope without its connection state
 (or connection state without an OUTPUT rule), and an OUTPUT default. The live chain-ordering
 check counts ManyFW's own output chain on the OUTPUT hook. Owned tables
-with an output chain are recovery semantics `chains-v5` (`chains-v6` since
-#65 stage 4).
+with an output chain are recovery semantics `chains-v5` (`chains-v7` since
+#65 stage 4 and its audit).
 
 ### NAT (ADR-0007 4.7; #65 stage 4)
 
@@ -870,9 +871,19 @@ chains of `inet manyfw`, and each `dnat` or `redirect` also as the
   refused); the identity mapping keeps the port.
 - **Derived accept.** It admits exactly the connections the entry
   translated: its sources and input interfaces, the original destination
-  (`ct original ip daddr`, when the entry names one) and ports (`ct original
-  proto-dst`), `ct status dnat`, and the translated destination (a dnat's
-  target, `ip daddr`) and ports. A redirect's is on INPUT, a dnat's on INPUT
+  (`ct original ip daddr`: the entry's network or address, and for
+  `host:self` this host's IPv4 addresses observed at planning), the
+  translated destination (`ip daddr`: a dnat's target, a redirect's
+  delivery, which is this host's planned IPv4 addresses), `ct status dnat`,
+  and the original and translated ports (`ct original proto-dst`, then the
+  transport `dport`), bound pair by pair: one rule per port of a shifted
+  range, a kept port or range with itself, every original port to one
+  target port; never their cross product (#65 stage-4 audit, H2 and L3). An
+  `any` entry names no original destination (it matches every one). The
+  planned addresses are every observed IPv4 interface address but
+  loopback, unspecified, multicast, and the limited broadcast; an entry that
+  names them is refused unless the addresses are observed completely. A
+  redirect's is on INPUT, a dnat's on INPUT
   when this host delivers its target locally and on FORWARD otherwise
   (unknown local delivery is refused). It follows the explicit rules of its
   chain and precedes the FORWARD exemptions and the defaults, so an
@@ -889,7 +900,10 @@ chains of `inet manyfw`, and each `dnat` or `redirect` also as the
   `net.ipv4.ip_forward` and `net.ipv6.conf.all.forwarding` read-only
   (`forwarding`, omitted when not observed, so older snapshots are
   unchanged); ManyFW never changes sysctls. A dstnat of a port an observed
-  Docker endpoint publishes. An entry whose hook (prerouting for dstnat,
+  Docker endpoint publishes, whatever its mechanism (a userland-proxy one
+  without any DNAT rule included); Docker must be observed completely,
+  unless it is unavailable and no interface looks like a Docker bridge
+  (#65 stage-4 audit, M2 and L1). An entry whose hook (prerouting for dstnat,
   postrouting for srcnat) has no observed `ip`/`ip6`/`inet` base chain with
   a priority (`MissingHook`/`MissingPriority`), as for OUTPUT.
 - **Conflict analysis** (`docs/specs/nftables-by-default.md`, decisions
@@ -907,39 +921,70 @@ chains of `inet manyfw`, and each `dnat` or `redirect` also as the
   entry with any foreign source translation whose match may overlap its
   own; an unknown statement, a transfer to an unobserved chain, an
   unreadable listing, or a flat projection counts as a collision
-  (`own_translation_collision`). A ManyFW redirect, or a dnat to a local
-  address, whose match may overlap a ManyFW FORWARD deny's traffic refuses
-  the plan (`deny rule <id> may be bypassed by ManyFW NAT entry <id>`).
+  (`own_translation_collision`). A foreign nat base chain on prerouting at
+  a priority at or below -110 refuses a plan with a dstnat entry, one on
+  postrouting at or below 90 a plan with a srcnat entry, even without a
+  colliding rule: a lower priority takes the connection's first NAT
+  mapping, an equal one runs in an unspecified order; a chain of unknown
+  type or priority there counts (owner decision, #65 stage-4 audit, M1). A
+  dstnat entry whose original match (sources, input interfaces,
+  destination, protocol, ports) may overlap an own INPUT deny or reject, or
+  an own FORWARD deny of a destination network the entry diverts, refuses
+  the plan: the translation would run before that deny decides
+  (`own_translation_bypass`: `deny rule <id> (<path>) may be bypassed by
+  ManyFW NAT entry <id>`; owner decision, #65 stage-4 audit, H1). A deny of
+  the translated traffic precedes the derived accept and wins; a FORWARD
+  drop of a Docker publication matches the conntrack original, which an own
+  translation keeps.
+- **Warnings.** A srcnat entry whose match covers connections this host
+  originates (it names no input interface, and its source is `any` or holds
+  one of this host's IPv4 addresses, every address when they are not
+  observed completely) also rewrites their source, management and outbound
+  connections included: the plan carries a typed warning (`nat_warnings`,
+  absent without one), which Apply and `apply --dry-run` repeat in their
+  `warnings`, never a refusal (#65 stage-4 audit, L4).
 
 **Apply.** The batch adds the nat chains with the layout's other chains and
 their rules after the filter rules. A new Apply (and its dry run) rechecks
 on live state: the nat hooks (an `ip`/`ip6`/`inet` base chain with a
 readable priority on prerouting or postrouting), the collisions (the live
-analysis), and, for a plan with a dnat, where the live routes deliver each
-target (a plan whose derived accept is on the other chain is stale), IPv4
-forwarding for a forwarded one, and live Docker's networks and containers.
-Recovery never runs these checks. Apply and `apply --dry-run` list the
-translations and derived accepts (`translations`, absent without a NAT
-entry). Live and interrupted verification, the checkpoint and restore
+analysis, the early foreign nat chains included), for a plan with a dnat,
+where the live routes deliver each target (a plan whose derived accept is
+on the other chain is stale) and IPv4 forwarding for a forwarded one, and
+for every plan with a dstnat entry the planner's Docker rule on live Docker
+and live links, and the planned local IPv4 addresses a derived accept names
+against the live address dump (a change makes the plan stale). Recovery
+never runs these checks. Apply and `apply --dry-run` list the translations
+and derived accepts (`translations`, absent without a NAT entry), and warn
+that a rollback (or a later Apply) removes ManyFW's translations for new
+connections only: connections already translated keep their conntrack
+mapping until they end (ManyFW never flushes conntrack). Live and interrupted verification, the checkpoint and restore
 grammar, and the ownership check accept the nat chains only in the v2
 layout and only as emitted: each chain at its hook and priority with at
 least one `manyfw-nat-v1-` rule of its own direction (a dnat or redirect in
 dstnat, with a destination port; an snat or masquerade in srcnat), IPv4
 matches in rank order, no other match or statement; each derived accept
 (`manyfw-nat-accept-v1-`) in input or forward after the rules and before
-the exemptions and defaults, with `ct status dnat`, its original and
-translated ports, and accept. A listing may omit the leading `meta nfproto
+the exemptions and defaults, with its translated destination (`ip daddr`),
+`ct status dnat`, its original and translated ports, and accept. The
+ownership check of a live or listed table reads every NAT rule's and
+derived accept's shape and digest by that grammar. A listing may omit the leading `meta nfproto
 ipv4` where a later match or statement implies it (an `ip` header match,
 `ct original ip daddr`, `dnat ip to`, `snat ip to`). Typed admission binds
 each translation to its chain's resource and refuses NAT operations out of
 the planner's order. Owned tables with nat chains are recovery semantics
-`publication-v1+fence-v1+chains-v6`; `chains-v5` records (eeacc74) are not
-this build's to recover automatically.
+`publication-v1+fence-v1+chains-v7` (`chains-v6` was the stage-4 build
+before its audit, fc21b42); `chains-v6` and `chains-v5` (eeacc74) records
+are not this build's to recover automatically.
 
 Limits: NAT of locally generated traffic (output dstnat) is out of scope; a
 foreign translation added after Apply on a ManyFW NAT port is shadowed by
 ManyFW and reported only by a later plan; overlapping own dstnat entries are
-refused; INPUT denies keep the pre-existing named limit for redirects.
+refused; foreign redirects keep the pre-existing named limit for INPUT
+denies (own ones are refused, above); a kept port range's accept still
+pairs the range with itself (an original port to another port of the same
+range is admitted only for a translation that made it, which the collision
+refusal leaves to ManyFW's own).
 
 ### Migrating from v1
 
@@ -1284,15 +1329,16 @@ there is no repository-relative default policy path.
   Upgrades must be quiescent: no pending transaction, and the recovery
   supervisor restarted on the installed binary before the next Apply. Every
   transaction records the recovery semantics it was created under
-  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v6`; `chains-v2`
+  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v7`; `chains-v2`
   since #65 stage 2, when owned tables may carry the schema v2 layout,
   `chains-v3` since its audit changed that layout: a v2 allow's translated
   target, the exemption's bound bridge links, the whole-order checkpoint
   grammar, `chains-v4` since a v2 allow may exclude its DNAT's ingress
   bridge, `meta iifname != B`, `chains-v5` since #65 stage 3, when an
-  owned table may carry the output chain at priority -180, and `chains-v6`
+  owned table may carry the output chain at priority -180, `chains-v6`
   since #65 stage 4, when it may carry the nat chains and their derived
-  accepts), and the worker's
+  accepts, and `chains-v7` since its audit changed those accepts), and the
+  worker's
   arm acknowledgement carries the same semantics with its package version
   and the SHA-256 of its running executable; Apply refuses, before changing
   anything, unless all three match its own. Automatic recovery does not

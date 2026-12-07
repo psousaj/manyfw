@@ -182,7 +182,7 @@ v2_nat_teardown() {
         # shellcheck disable=SC2086
         vm_ssh sudo iptables -D DOCKER-USER $rule
     done
-    vm_ssh sudo bash -c 'for table in issue65_shadow issue65_foreign; do nft delete table ip "$table" 2>/dev/null || true; done'
+    vm_ssh sudo bash -c 'for table in issue65_shadow issue65_foreign issue65_early; do nft delete table ip "$table" 2>/dev/null || true; done'
     vm_ssh sudo docker rm --force issue65-nat-published >/dev/null 2>&1 || true
     vm_ssh sudo ip netns delete "$v2_nat_backend_ns" >/dev/null 2>&1 || true
     vm_ssh sudo ip link delete mfw-nat-host >/dev/null 2>&1 || true
@@ -395,6 +395,18 @@ PY
     v2_nat_add_foreign_dnat issue65_foreign "$v2_nat_foreign_port"
     v2_nat_expect_refusal v2-nat-foreign "table issue65_foreign chain pre"
     vm_ssh sudo nft delete table ip issue65_foreign
+    # An empty foreign nat chain before ManyFW's (prerouting -150) refuses
+    # the same plan too: whatever it translates later would take the first
+    # mapping (#65 stage-4 audit, M1).
+    vm_ssh sudo nft -f - <<'EOF'
+table ip issue65_early {
+    chain pre {
+        type nat hook prerouting priority -150; policy accept;
+    }
+}
+EOF
+    v2_nat_expect_refusal v2-nat-foreign "table issue65_early chain pre"
+    vm_ssh sudo nft delete table ip issue65_early
     mark v2_nat_refuses_foreign_dnat_collision Passed
 
     # The control of the first-mapping proof: a foreign dnat of the dnat's

@@ -1072,3 +1072,45 @@ fn apply_output_lists_translations_and_their_derived_accepts() {
             .is_none()
     );
 }
+
+/// #65 stage-4 audit, L4: Apply's and the dry run's warnings repeat the
+/// plan's srcnat warnings and say what a rollback leaves of NAT (existing
+/// translated connections keep their conntrack mapping); a plan without NAT
+/// gets neither.
+#[test]
+fn apply_warns_about_srcnat_of_host_traffic_and_live_nat_mappings() {
+    let mut plan: manyfw_core::backend::DiagnosticPlan = serde_json::from_str(include_str!(
+        "../../../manyfw-core/tests/golden/planner/v2-nat-srcnat.json"
+    ))
+    .unwrap();
+    plan.nat_warnings = vec![
+        "NAT entry vpn-egress (masquerade) also matches connections this host originates".into(),
+    ];
+    let bundle = crate::ApplyBundle {
+        input: schema_v2_input(),
+        plan,
+        owned_state_binding: None,
+    };
+    let warnings = crate::apply_warnings(&bundle, Ok(Vec::new()), false);
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.starts_with("NAT entry vpn-egress (masquerade)"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains("keep their conntrack mapping until they end"))
+    );
+    let input = schema_v2_input();
+    let without = crate::ApplyBundle {
+        plan: Planner::plan(&input),
+        input,
+        owned_state_binding: None,
+    };
+    assert!(
+        !crate::apply_warnings(&without, Ok(Vec::new()), false)
+            .iter()
+            .any(|line| line.contains("conntrack mapping"))
+    );
+}

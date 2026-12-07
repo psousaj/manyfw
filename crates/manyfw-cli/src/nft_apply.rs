@@ -208,7 +208,14 @@ fn rollback_document(
 /// rules after the explicit rules). `chains-v5` builds neither verify nor
 /// restore them (their grammar refuses any nat chain). A `chains-v5` record
 /// (build eeacc74) is not this build's to recover automatically.
-pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v6";
+///
+/// `chains-v7` (#65 stage-4 audit): a derived accept always names its
+/// translated destination (a redirect's the planned local addresses), a
+/// `host:self` entry's its original destination, and binds ports pair by
+/// pair; the ownership check reads NAT rule shapes. A `chains-v6` record
+/// (build fc21b42) may hold accepts this build neither verifies nor
+/// restores, so it is not this build's to recover automatically.
+pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v7";
 /// Transaction-plan precondition binding the reviewed list of publications
 /// a schema v2 FORWARD deny default closes (canonical JSON of
 /// `forward_default_closures`), which the backend compares with its own
@@ -729,7 +736,32 @@ impl NftBackend {
                 &manyfw_linux::local_delivery(),
                 &manyfw_linux::forwarding(),
             )?;
-            refuse_docker_translation_targets(&planned_operations, &discover_live_docker())?;
+        }
+        // Every dstnat, a redirect-only plan included (#65 stage-4 audit,
+        // M2 and L1): the planner's Docker rule on live Docker and links,
+        // and the planned local addresses the derived accepts name (H2).
+        if planned_operations.iter().any(|operation| {
+            matches!(
+                operation,
+                PlanOperation::EnsureTranslation {
+                    chain: manyfw_core::NatChain::Dstnat,
+                    ..
+                }
+            )
+        }) {
+            let links = manyfw_linux::link_dumps();
+            refuse_docker_translations(
+                &planned_operations,
+                &discover_live_docker(),
+                links
+                    .as_ref()
+                    .ok()
+                    .map(|(interfaces, _)| interfaces.as_slice()),
+            )?;
+            refuse_stale_nat_addresses(
+                &planned_operations,
+                links.as_ref().map(|(_, addresses)| addresses.as_slice()),
+            )?;
         }
         refuse_forward_bypass_chains(plan, &ruleset)?;
         let legacy = captured.legacy();
@@ -1234,53 +1266,85 @@ fn refuse_stale_translations(
     Ok(())
 }
 
-/// No dnat target is a live Docker container address (ADR-0007 4.7: use
-/// Docker's publish): neither an observed container address nor an address
-/// in a Docker network's subnets. Docker's networks must be observed
-/// completely, unless Docker is unavailable.
-fn refuse_docker_translation_targets(
+/// The planner's Docker rule for every dstnat entry, on live Docker and
+/// live links (ADR-0007 4.7; #65 stage-4 audit, M2 and L1): no live
+/// publication of an entry's protocol and port (a userland-proxy one, with
+/// no DNAT rule, included), no dnat target that is a container address or
+/// in a Docker network's subnets, and Docker observed completely unless it
+/// is unavailable and no live interface looks like a Docker bridge.
+fn refuse_docker_translations(
     operations: &[PlanOperation],
     docker: &manyfw_core::docker::DockerDiscoveryResult,
+    interfaces: Option<&[manyfw_core::host::NetworkInterface]>,
 ) -> TxResult<()> {
-    use manyfw_core::docker::CollectionOutcome;
     for operation in operations {
-        let PlanOperation::EnsureTranslation {
+        if let Some(detail) =
+            manyfw_core::backend::translation_docker_refusal(operation, docker, interfaces)
+        {
+            return Err(backend_error(&format!(
+                "{detail} (live Docker at Apply); refusing before any change"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The planned IPv4 addresses a derived accept names (a `host:self`
+/// entry's original destination, a redirect's translated destination) must
+/// be this host's live ones, by the planner's rule (`nat_local_ipv4`); an
+/// address added or removed since planning makes the plan stale (#65
+/// stage-4 audit, H2). An unreadable address dump refuses.
+fn refuse_stale_nat_addresses(
+    operations: &[PlanOperation],
+    live: Result<&[manyfw_core::host::InterfaceAddress], &String>,
+) -> TxResult<()> {
+    for operation in operations {
+        let PlanOperation::EnsureTranslationAccept {
             nat_id,
-            action: manyfw_core::NatAction::Dnat,
-            to_address: Some(address),
+            original_local,
+            original_destinations,
+            redirect_targets,
             ..
         } = operation
         else {
             continue;
         };
-        let target = std::net::IpAddr::V4(*address);
-        let container = docker.containers.iter().any(|container| {
-            container.observed_endpoints.iter().any(|endpoint| {
-                endpoint
-                    .container_addresses
-                    .iter()
-                    .any(|candidate| candidate.address == target)
-            })
-        });
-        let in_network = match docker.networks.as_ref() {
-            Some(networks) if networks.outcome == CollectionOutcome::Complete => {
-                networks.networks.iter().any(|network| {
-                    network
-                        .subnets
-                        .iter()
-                        .any(|subnet| subnet.contains(&target))
-                })
-            }
-            _ if docker.outcome == CollectionOutcome::Unavailable => false,
-            _ => {
+        let planned = [
+            original_local.then_some(original_destinations),
+            (!redirect_targets.is_empty()).then_some(redirect_targets),
+        ];
+        if planned.iter().all(Option::is_none) {
+            continue;
+        }
+        let live = match live {
+            Ok(addresses) => manyfw_core::backend::nat_local_ipv4(addresses),
+            Err(reason) => {
                 return Err(backend_error(&format!(
-                    "NAT entry {nat_id}: Docker's networks cannot be observed completely, so whether its dnat target {address} is a container address cannot be established; refusing before any change"
+                    "NAT entry {nat_id}: this host's addresses cannot be read live ({reason}); refusing before any change"
                 )));
             }
         };
-        if container || in_network {
+        if planned
+            .into_iter()
+            .flatten()
+            .any(|planned| *planned != live)
+        {
             return Err(backend_error(&format!(
-                "NAT entry {nat_id}: its dnat target {address} is a live Docker container address; a dstnat to a container is refused: publish it with Docker instead"
+                "NAT entry {nat_id}: this host's IPv4 addresses changed since planning (planned {}, live {}), and its derived accept names them (the plan is stale); rediscover, re-plan, bind, and Apply",
+                planned
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .map(|networks| networks
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "))
+                    .unwrap_or_default(),
+                live.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )));
         }
     }
@@ -3977,6 +4041,33 @@ fn verify_owned_table_json(value: &serde_json::Value) -> TxResult<()> {
                 .as_object()
                 .filter(|fields| fields.len() == 1)
                 .and_then(|fields| fields.keys().next().cloned());
+            // Their shape, as the checkpoint grammar reads it (#65 stage-4
+            // audit, L2): a NAT rule's matches and translation, an accept's
+            // matches, and a well-formed digest.
+            let nat_digest = comment
+                .strip_prefix(layout_v2::NAT_RULE_PREFIX)
+                .or_else(|| comment.strip_prefix(layout_v2::NAT_ACCEPT_PREFIX))
+                .is_none_or(|digest| {
+                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                });
+            let expressions = rule["expr"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let nat_shape = if comment.starts_with(layout_v2::NAT_RULE_PREFIX) {
+                validate_checkpoint_translation(
+                    rule["chain"].as_str().unwrap_or_default(),
+                    expressions,
+                )
+                .is_ok()
+            } else if comment.starts_with(layout_v2::NAT_ACCEPT_PREFIX) {
+                validate_checkpoint_translation_accept(expressions).is_ok()
+            } else {
+                true
+            };
+            if !nat_digest || !nat_shape {
+                return Err(TransactionError::OwnershipChanged);
+            }
             let valid_nat_comment = v2_layout
                 && comment.starts_with(layout_v2::NAT_RULE_PREFIX)
                 && match rule["chain"].as_str() {
@@ -5195,9 +5286,11 @@ fn validate_checkpoint_translation_accept(expressions: &[serde_json::Value]) -> 
         ranks.push(rank);
         seen.insert(format!("{matched:?}"));
     }
+    // The translated destination is always named (#65 stage-4 audit, L2).
     if !seen.contains("DnatStatus")
         || !seen.contains("OriginalPort")
         || !seen.contains("TransportEither")
+        || !seen.contains("Destination4")
     {
         return Err(invalid());
     }

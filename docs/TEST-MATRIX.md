@@ -832,7 +832,11 @@ v1 baseline plan confirmed). The planner input comes from the new
 `nat-bundle` producer (a policy file, the live observation, and an `nft
 --check` probe of the exact NAT constructs, `nat_capability_rules`),
 built, recorded (`nat_bundle_sha256`), and installed with the candidate.
-No candidate has evidence for them yet; they have not run in KVM.
+No candidate has evidence for them yet: KVM run 47873651960 runs fc21b42,
+the stage-4 commit before its audit; the audit's fixes below (owned-table
+grammar, derived accepts naming the planned addresses, the early nat chain
+refusal, Apply's Docker rule) change what that run proves, so the scenarios
+must run again on the fixed candidate.
 
 Topology: the client namespace (`198.18.51.2`, `.3` behind the guest's
 `198.18.51.1`) and a backend namespace (`198.18.52.2`, `.3` behind the
@@ -849,7 +853,7 @@ deletes those rules at the end.
 | Scenario | Suite | Proves | Status |
 | --- | --- | --- | --- |
 | `v2_nat_refuses_docker_publish_collision` | production-recovery | A dnat of tcp 18098, planned (applicable) before a container publishes 18098, is refused by Apply once it does (Docker's DNAT of the port collides), naming the collision, before any change: the owned table is unchanged; planned with the publication present it is blocked (`Docker publishes tcp port 18098`) | Pending |
-| `v2_nat_refuses_foreign_dnat_collision` | production-recovery | A dnat of tcp 18099, planned before a foreign `ip issue65_foreign` nat prerouting -100 dnat of tcp 18099 exists, is refused by Apply once it does, naming that chain, before any change: the owned table is unchanged | Pending |
+| `v2_nat_refuses_foreign_dnat_collision` | production-recovery | A dnat of tcp 18099, planned before a foreign `ip issue65_foreign` nat prerouting -100 dnat of tcp 18099 exists, is refused by Apply once it does, naming that chain, before any change: the owned table is unchanged; then an empty foreign nat chain at prerouting -150 (`ip issue65_early`) refuses the same plan the same way (stage-4 audit, M1) | Pending |
 | `v2_nat_timeout_rollback` | production-recovery | The NAT plan is applicable and lists every translation and derived accept; an unconfirmed Apply lists them (`translations`), installs `dstnat` (prerouting -110) and `srcnat` (postrouting 90) with the entries' rules and the derived accepts in input and forward; while pending: the client `198.18.51.2` reaches the backend (`backend 198.18.52.2`), `198.18.51.3` is not translated (refused), the redirect answers on the local port, the backend reaches the client masqueraded (`client 198.18.51.1`), SSH management works; at the deadline the checkpoint (the v1 baseline, no nat chains) is restored exactly and nothing answers | Pending |
 | `v2_nat_dnat_redirect_masquerade` | production-recovery | The same plan applied again holds the same verdicts before and after a confirmation over a new SSH connection, keeps the emitted layout, and leaves foreign nftables state unchanged | Pending |
 | `v2_nat_first_mapping_wins` | production-recovery | ADR-0007 4.7's kernel assumption: a foreign `ip issue65_shadow` nat prerouting -100 dnat of tcp 18095 to `198.18.52.3`, alone, translates the client's connection (`backend 198.18.52.3`, its counter > 0); added while ManyFW's -110 dnat is in force, the connection reaches `198.18.52.2` and the foreign rule's counter stays 0 | Pending |
@@ -883,7 +887,33 @@ and Apply's `translations` (`apply_output_lists_translations_and_their_derived_a
 and the harness probe and owned-table check
 (`the_nat_chains_are_verified_at_their_hooks_and_priorities`).
 
+The stage-4 audit (same-family, after fc21b42) adds local negative tests
+for each finding: an own dstnat overlapping an own deny of its original
+traffic (three scenarios: an INPUT deny and a redirect, a FORWARD deny and a
+dnat diverting its network, an INPUT deny and a forwarding dnat) refused,
+disjoint ones (a deny of the translated port, another protocol, another
+network) admitted
+(`an_own_dstnat_that_overlaps_an_own_deny_of_its_original_traffic_is_refused`);
+the derived accept naming this host's planned addresses for `host:self`
+and redirects (`a_redirect_derives_an_input_accept_and_a_local_dnat_target_too`,
+`a_local_entrys_accept_needs_this_hosts_addresses_observed`, the apply
+document test) and Apply's live recheck of them
+(`a_new_apply_refuses_stale_local_addresses_of_a_derived_accept`); port
+pairs, never the cross product
+(`a_derived_accept_binds_port_pairs_not_their_cross_product`); a foreign nat
+chain at or before ManyFW's
+(`a_foreign_nat_chain_at_or_before_manyfws_own_is_refused`); Apply's Docker
+rule for every dstnat, a redirect-only plan, a userland-proxy publication,
+partial Docker, and unavailable Docker with a Docker-looking link
+(`a_new_apply_repeats_the_docker_rule_for_every_dstnat`); the ownership
+check and grammar reading NAT shapes and the accept's destination
+(`the_ownership_check_reads_nat_rule_shapes`); and the srcnat warning and
+the conntrack note (`a_srcnat_covering_this_hosts_own_connections_warns`,
+`apply_warns_about_srcnat_of_host_traffic_and_live_nat_mappings`).
+
 Owned tables with nat chains are recovery semantics
-`publication-v1+fence-v1+chains-v6`; `chains-v5` records (eeacc74, the
+`publication-v1+fence-v1+chains-v7` (`chains-v6` was fc21b42, before the
+stage-4 audit, whose records are not recovered automatically either);
+`chains-v5` records (eeacc74, the
 stage-3 head) are not recovered automatically by this build, and the stage
 2 and 3 scenarios above must run again on this candidate.

@@ -1053,6 +1053,15 @@ fn apply_warnings(
                 .to_owned(),
         ),
     }
+    // A srcnat entry covering this host's own connections (#65 stage-4
+    // audit, L4); and what a rollback leaves of NAT.
+    warnings.extend(bundle.plan.nat_warnings.iter().cloned());
+    if !bundle_translations(bundle).is_empty() {
+        warnings.push(
+            "NAT: a rollback (or a later Apply) removes ManyFW's translations for new connections only; connections already translated keep their conntrack mapping until they end, and ManyFW never flushes conntrack"
+                .to_owned(),
+        );
+    }
     if has_forward_rules && bundle_has_forward_default(bundle) {
         // Each publication it closes, by name (ADR-0007 4.5).
         let closures = &bundle.plan.forward_default_closures;

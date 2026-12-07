@@ -2661,6 +2661,7 @@ fn nat_operations(nat: NatShape<'_>) -> Vec<PlanOperation> {
                     protocol,
                     original_ports: vec![range(port)],
                     to_address: target,
+                    redirect_targets: if redirect { vec![original] } else { Vec::new() },
                     translated_ports: vec![range(translated)],
                     priority: 10,
                     managed_resource: Some(

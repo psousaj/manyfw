@@ -131,8 +131,14 @@ readable foreign translation of the same protocol and port (dstnat) or of an
 overlapping match (srcnat), undecidable counting as a collision; a dstnat to
 a Docker container address (use Docker's publish); a `dnat` forwarding to
 another host while `net.ipv4.ip_forward` is not `1` (read-only: ManyFW never
-changes sysctls); and a plan whose own `redirect` (or `dnat` to a local
-address) may carry the traffic of its own FORWARD deny to a local socket.
+changes sysctls); a foreign nat chain at or before ManyFW's (prerouting
+-110, postrouting 90), even empty; and a plan whose own dstnat may
+translate traffic its own INPUT deny, or its own FORWARD deny of the
+diverted destination, names (the translation would run before that deny).
+A derived accept names the destinations the analysis assumes (a
+`host:self` entry's and a redirect's are this host's planned addresses,
+rechecked live) and binds ports pair by pair. Apply repeats the Docker
+rule (publications of any mechanism, container targets) for every dstnat.
 ManyFW's own translations are exact rewrite events of the conflict analysis.
 
 ## Threat boundaries
@@ -144,7 +150,8 @@ ManyFW's own translations are exact rewrite events of the conflict analysis.
 - An audit finding describes observable policy and potential exposure, not a guaranteed internet reachability test.
 - Named limit (pre-existing): an INPUT deny (schema v1, or v2 to a `cidr:` destination this host delivers locally) is decided after PREROUTING, so a foreign `redirect` (or `dnat` to a local address) of the denied traffic to another local port can deliver it to that port's listener. Only schema v2 FORWARD denies to `cidr:`/`zone:` destinations are analysed for, and refused under, such translations; resolve them in their owning tool.
 - OUTPUT rules (schema v2) match the destination a local process addressed: traffic this host delivers to itself leaves through `lo` and is never decided by them (a published container port reached on a local address included), a translation after ManyFW's output chain changes where a packet goes but not what a rule matched, and a new deny does not cut established connections (ManyFW never flushes conntrack). An OUTPUT deny that may cut DNS, NTP, or package pulls is a warning, never a refusal; recovery needs no network.
-- ManyFW's NAT (schema v2) runs first: a foreign translation of the same connection added after Apply is shadowed by it (the kernel keeps a connection's first NAT mapping; KVM scenario `v2_nat_first_mapping_wins`) and only a later plan or `status` reports it. A derived accept admits only connections ManyFW's dstnat chain translated; NAT of locally generated traffic is out of scope. Overlapping own dstnat entries are refused, because the earlier one diverts part of the later one's traffic.
+- ManyFW's NAT (schema v2) does not cut existing connections: a rollback or a later Apply removes a translation for new connections only, and a connection already translated keeps its conntrack mapping until it ends (ManyFW never flushes conntrack). A srcnat entry whose match covers this host's own connections (no input interface named; a source of `any` or holding a host address) rewrites their source too, management connections included: a typed plan warning, never a refusal.
+- ManyFW's NAT (schema v2) runs first: a foreign translation of the same connection added after Apply in a later chain is shadowed by it (the kernel keeps a connection's first NAT mapping; KVM scenario `v2_nat_first_mapping_wins`); a foreign nat chain added after Apply at or before ManyFW's priority (-110, 90) would take or race the mapping instead. Apply refuses both shapes, but once added later only a later plan or `status` reports them. A derived accept admits only connections ManyFW's dstnat chain translated; NAT of locally generated traffic is out of scope. Overlapping own dstnat entries are refused, because the earlier one diverts part of the later one's traffic.
 - Container-to-container traffic on one Docker bridge is out of scope and not protected: it reaches ManyFW's chains only when bridge netfilter (`br_netfilter`) presents it to the IP hooks, which ManyFW does not assume (Docker in native nftables mode does not load it). Whatever a v2 rule or the forward exemption does to it there is incidental, never a protection.
 
 ### Experimental supervisor trust boundary
