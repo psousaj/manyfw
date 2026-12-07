@@ -32,6 +32,7 @@ fn record(id: &str, labels: &[(&str, &str)]) -> ContainerRecord {
         }
     }
     ContainerRecord {
+        network_addresses: Vec::new(),
         id: id.into(),
         labels: identity_labels,
         state: "running".into(),

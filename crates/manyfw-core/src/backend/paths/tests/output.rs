@@ -8,6 +8,7 @@ use super::*;
 fn output_rule(action: Action, destination: &str, port: u16, interfaces: &[&str]) -> PlanOperation {
     let destination: ipnet::IpNet = destination.parse().unwrap();
     PlanOperation::EnsureRule {
+        source_set: None,
         rule_id: "o1".into(),
         source: crate::Selector::Host("self".into()),
         source_interfaces: Vec::new(),

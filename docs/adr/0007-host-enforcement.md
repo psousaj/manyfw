@@ -670,6 +670,80 @@ Decisions from the stage-4 audit (2026-12-07; owner decisions marked):
   `chains-v6` records (fc21b42) are not this build's to recover
   automatically.
 
+Interpretations recorded by #65 stage 5 (2026-12-07, implementation; for
+the stage review). The fixed decisions of 4.6 (per-identity, per-family
+owned sets `docker_src_<digest>_v4`/`_v6` in `inet manyfw`; the rule
+matching the bridges by `iifname` and `saddr` by `@set`; allow only;
+`manyfw docker-sync --watch` adding and deleting only elements, never an
+address outside the planned subnets, and emptying the sets when Docker is
+unreachable, its stream breaks, a planned bridge disappears, or the network
+is recreated; declarations owned, elements excluded from the binding,
+checkpoint, rollback, and verification; the planned subnets as the conflict
+analysis's source) are implemented as written; these readings were needed
+beyond them:
+
+- Planned networks: every network a running container of the identity is
+  attached to, each observed once with a bridge correlated with its link
+  (4.5's rule applied to that network alone, so an unrelated network never
+  decides it), every address inside its network's subnets. No running
+  container, a host-network container (no bridge), an unbridged network, or
+  a partial network observation refuses the rule; an unidentified container
+  with a published endpoint keeps blocking (current planner rule; stage 6
+  revisits it). Docker discovery records every container's network
+  attachments (omitted when empty, so older snapshots are unchanged).
+- The digest: the first 16 hex digits of the SHA-256 of the identity, the
+  family, and the planned networks (name, bridge name and ifindex,
+  subnets). A set's name therefore determines its whole definition, and a
+  network recreated (new bridge link) or readdressed names another set at
+  the next plan.
+- The rule also matches the planned subnets (`saddr <subnets>` before
+  `saddr @set`): the set can only narrow what the reviewed plan admits, so
+  even a wrong element cannot admit an address outside them, and the
+  analysed superset is the rule's own static match. Containers on several
+  planned networks are matched by the union of bridges and subnets (one
+  rule per family); cross-network spoofing is no wider than same-bridge
+  spoofing, which any address-based rule has (residual risk).
+- 4.4 `cidr:`/`zone:` destinations: FORWARD (container egress), plus INPUT
+  where the destination may be delivered to this host, as stage 2's owner
+  decision plans every `cidr:`/`zone:` destination (Apply's stale-derivation
+  check requires the INPUT operation, and without it the rule would admit
+  less than it names). A destination that cannot be delivered locally is
+  FORWARD only, the table's row.
+- "Flushes the sets" is implemented as deleting every live element in one
+  atomic batch: docker-sync submits only `add element` and `delete element`
+  commands, never `flush` (the invariant the KVM shim and batch validator
+  enforce for every ManyFW batch is kept), and a set changed since it was
+  read fails the whole batch. It also empties the sets when the links
+  cannot be read or no transaction of this build's recovery semantics
+  planned the live table (elements come only from a plan the live table
+  verifies against, elements aside).
+- Serialisation: each docker-sync step observes Docker and the links
+  outside the lock, then reads the owned table, decides, and submits under
+  the transaction lock (the same exclusive, non-waiting domain lock;
+  `Busy` is retried after 1 second, nothing read or written). A pending
+  transaction's table is synced too (its record is this build's and the
+  table verifies against its plan), so the operator can test before
+  confirming; rollback and recovery compare canonical forms without
+  elements, so a sync never makes the table look changed. docker-sync also
+  resynchronises at least every 10 seconds, which notices a table Apply or
+  rollback replaced and a bridge deleted without an event.
+- Conflict analysis, decision 23 (`docs/specs/nftables-by-default.md`): a
+  `docker:` source INPUT allow matches only its bridges, never `lo`, and
+  locally generated traffic delivered to this host arrives on `lo`, so the
+  local-origin path is not analysed for it; without this, Docker's own
+  masquerade of the subnet (which holds the host's gateway address)
+  refused the shape on every captured Docker host. Scoped to `docker:`
+  sources; other allows keep decision 2.
+- Apply (and its dry run, and the submission's last revalidation) rechecks
+  every planned network on live Docker and links, also for a plan without
+  FORWARD rules; a change is a stale plan, and `forward-check` drift.
+  `forward-check` reports `unknown`, never `in_sync`, while a set is
+  emptied or differs from what docker-sync would write now (stage 8 adds
+  docker-sync's health to `status`).
+- Recovery semantics `chains-v8`: owned tables may declare the sets and
+  their rules may match them; `chains-v7` records (1664ae5) are not this
+  build's to recover automatically.
+
 ### 5. Supported hosts and packaging
 
 5.1 **Supported hosts:** Linux x86_64 or aarch64 with systemd or OpenRC;

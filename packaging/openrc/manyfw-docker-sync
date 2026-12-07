@@ -1,0 +1,27 @@
+#!/sbin/openrc-run
+
+description="ManyFW experimental docker: source set synchronizer"
+# Follows Docker's events and keeps only the elements of ManyFW's owned
+# docker_src_* sets in inet manyfw; it flushes them (nobody admitted) when
+# it cannot follow Docker. Installed by the KVM harness until `manyfw
+# enable` installs it (#65 stage 8).
+command="/usr/bin/manyfw"
+command_args_foreground="docker-sync --watch"
+command_user="root:root"
+pidfile="/run/${RC_SVCNAME}.pid"
+supervisor="supervise-daemon"
+# Helpers (nft) come only from distribution-managed directories; an
+# administrator's /usr/local copy never runs as the synchronizer.
+: "${manyfw_docker_sync_path:=/usr/sbin:/usr/bin:/sbin:/bin}"
+supervise_daemon_args="${supervise_daemon_args:+${supervise_daemon_args} }--env PATH=${manyfw_docker_sync_path}"
+respawn_delay=1
+respawn_max=0
+respawn_period=60
+umask=077
+output_log="/var/log/manyfw-docker-sync.log"
+error_log="/var/log/manyfw-docker-sync.log"
+
+depend() {
+	need localmount
+	after nftables docker manyfw-recovery
+}

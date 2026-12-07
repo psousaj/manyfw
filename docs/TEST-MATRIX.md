@@ -917,3 +917,95 @@ stage-4 audit, whose records are not recovered automatically either);
 `chains-v5` records (eeacc74, the
 stage-3 head) are not recovered automatically by this build, and the stage
 2 and 3 scenarios above must run again on this candidate.
+
+## Issue #65 stage 5: schema v2 `docker:` sources (pending KVM evidence)
+
+Stage 5 (`docker:` identities as sources, matched by an owned set per
+identity and family in `inet manyfw`, `docker_src_<digest>_v4`/`_v6`, and
+the planned networks' bridges and subnets; `manyfw docker-sync --watch`
+maintaining the sets' elements) adds the scenarios below. They are
+registered (`issue24-acceptance.py`: `V2_DOCKER_SOURCE_RECOVERY`; critical in
+`production-recovery.sh`; marked by `lib/v2-docker-source.sh`, which the
+suite sources and runs after the NAT scenarios, with Docker in iptables mode
+and the v1 baseline plan confirmed). The planner input comes from the new
+`docker-source-bundle` producer (a policy file, the live observation, and an
+`nft --check` probe of the exact constructs: both set types, a
+set-narrowed accept, an element add and delete;
+`docker_source_capability_rules`), built, recorded
+(`docker_source_bundle_sha256`), and installed with the candidate. The
+harness installs the packaged `manyfw-docker-sync.service` (with a test
+drop-in routing its nft through the shim, so its element batches are
+recorded and validated with the rest); the scenario starts it and stops it.
+No candidate has evidence for them yet.
+
+Topology: the Docker network `issue65-src` (`172.30.65.0/24` on the bridge
+`mfw-src0`, gateway `172.30.65.1`), the containers `docker:issue65-src-allowed`
+(`172.30.65.10`) and `docker:issue65-src-other` (`172.30.65.11`), a guest
+listener on `172.30.65.1:18101` naming the peer it saw, and a backend
+namespace (`198.18.54.2` behind the guest's `198.18.54.1`) listening on
+18102. The policy (allow default): the allowed identity to
+`host:local-address:172.30.65.1` tcp 18101 (INPUT) and to
+`cidr:198.18.54.2/32` tcp 18102 (FORWARD), each followed by a deny of the
+whole `172.30.65.0/24` to the same destination. The probes run in the
+containers' network namespaces from the guest (`nsenter`, so they also run
+while dockerd is stopped) with `lib/nat-probe.py`'s program and verdicts.
+The scenario turns on Docker's `live-restore` (restored afterwards, and by
+the suite's cleanup) so the containers survive the daemon stop.
+
+| Scenario | Suite | Proves | Status |
+| --- | --- | --- | --- |
+| `v2_docker_source_timeout_rollback` | production-recovery | The plan is applicable with the docker: source on INPUT and FORWARD, each matching `mfw-src0`, `172.30.65.0/24`, and one IPv4 owned set of `docker:issue65-src-allowed`, and explains the set; an unconfirmed Apply lists it (`docker_source_sets`) and declares it (`ipv4_addr`, no flags) with an input and a forward rule matching it; docker-sync fills it with `172.30.65.10`; while pending the allowed container reaches the host service and the backend, the other container on the same network neither; at the deadline the checkpoint (the v1 baseline, no set) is restored exactly | Pending |
+| `v2_docker_source_allow_and_deny` | production-recovery | The same verdicts after a confirmation over a new SSH connection, the emitted layout kept, foreign nftables state unchanged | Pending |
+| `v2_docker_source_recreate_readdress_reuse` | production-recovery | The allowed container removed: docker-sync deletes its address; a container of another identity reusing `172.30.65.10` stays out of the set and is denied both destinations; the identity recreated at `172.30.65.77`: the set holds only the new address and the verdicts hold again | Pending |
+| `v2_docker_source_daemon_stop_flushes` | production-recovery | Docker stopped (`docker.socket` and `docker.service`; its containers kept by live-restore): docker-sync empties the set and stays active, and the allowed container is denied both destinations; Docker started again: the set is refilled and the verdicts hold | Pending |
+| `v2_docker_source_checkpoint_rollback` | production-recovery | With the plan confirmed (the checkpoint now declares the set), the v1 baseline left unconfirmed removes the set while pending; at its deadline the confirmed table is restored with the set declared and its rules, equal to the confirmed listing with the set's elements excluded (the checkpoint never holds them), and docker-sync refills it; the suite then returns to its v1 baseline | Pending |
+
+The production batch validator accepts the owned sets' declarations
+(`docker_src_<16 hex>_v4`/`_v6`, exactly `ipv4_addr`/`ipv6_addr`) and
+docker-sync's `add element`/`delete element` of plain addresses of the set's
+family, and keeps refusing every flush, other sets, flags, and other element
+shapes (`test_accepts_only_the_owned_docker_source_sets_and_their_elements`);
+the contract test pins the scenario's registration, producer, unit, probes,
+waits, and comparisons
+(`test_v2_docker_source_scenarios_are_required_critical_and_marked`).
+
+Local coverage: planner (`crates/manyfw-core/src/backend/tests/docker_source.rs`
+and the goldens `v2-docker-source-input-allow-default`,
+`v2-docker-source-forward-deny-default`: INPUT to a host service, FORWARD to
+a remote network and FORWARD plus INPUT to a locally delivered one; the set's
+digest name; hand-built deny, reject, and container-to-container refusals;
+host-network, stopped, unbridged, misaddressed, and partially observed
+sources refused; unidentified containers keep blocking; a v1 label; forged
+sets never converting; the conflict analysis reading the planned subnet as
+the source, and decision 23 scoped to `docker:` sources), the shared sync
+decision (`crates/manyfw-core/src/backend/docker_source/tests.rs`: replicas
+admitted, other identities and stopped containers not, readdressing,
+addresses outside the planned subnets or networks refused, a removed or
+recreated network, a vanished bridge, unavailable Docker emptying the set),
+the CLI layout (`crates/manyfw-cli/src/nft_apply/tests_v2/docker_source.rs`:
+the set declared empty before its rules; the rule's subnet, set, and bridge;
+elements excluded from the binding, the checkpoint, the restore, rollback's
+classification, and the fingerprints, while a foreign set's elements still
+count; set differences as ownership changes; the checkpoint grammar; typed
+admission; Apply's live network revalidation, also without FORWARD rules),
+docker-sync (`crates/manyfw-cli/src/nft_apply/docker_sync/tests.rs`, a fake
+host and event stream: elements added on start and deleted when a container
+dies; a recreated container's new address replacing the old; an address
+outside the planned subnets refused; a vanished bridge, a recreated or
+removed network, unavailable Docker, and a broken stream emptying the set
+before reconnecting; no plan of this build for the live table emptying it;
+no read or write without the transaction lock and a short retry while it is
+held; the batch guard admitting only element writes to live owned sets),
+`forward-check` never reporting `in_sync` for an unsynced or emptied set
+(`forward_check_never_reports_in_sync_while_a_docker_source_set_is_flushed_or_unsynced`),
+the real captures (`v2_docker_sources_on_the_real_captures`), Docker
+discovery's attachments (`every_network_attachment_is_projected_published_or_not`),
+the command's gate (`docker_sync_requires_watch_and_the_enforcement_environment`),
+and the harness probe and owned-table check (`nft_probes_cover_the_constructs_each_stage_writes`,
+`an_unexpected_owned_object_is_refused`: only ManyFW's own `docker_src_*`
+sets are accepted in `inet manyfw`).
+
+Owned tables with `docker:` source sets are recovery semantics
+`publication-v1+fence-v1+chains-v8`; `chains-v7` records (1664ae5, the
+stage-4 head) are not recovered automatically by this build, and the stage
+2 to 4 scenarios above must run again on this candidate.

@@ -154,6 +154,52 @@ class NftBatchEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
                     nft_batch_evidence.validate(batch(**bad))
 
+    def test_accepts_only_the_owned_docker_source_sets_and_their_elements(self):
+        # #65 stage 5: Apply and restore declare the owned docker: source
+        # sets; docker-sync adds and deletes their elements. Flushes stay
+        # refused, and so does any other set.
+        name = 'docker_src_0123456789abcdef_v4'
+        def batch(*commands):
+            return json.dumps({'nftables': list(commands)})
+        declaration = {'add': {'set': {'family': 'inet', 'table': 'manyfw', 'name': name,
+                                       'type': 'ipv4_addr'}}}
+        def element(verb='add', **fields):
+            details = {'family': 'inet', 'table': 'manyfw', 'name': name,
+                       'elem': ['172.30.65.10']}
+            details.update(fields)
+            return {verb: {'element': details}}
+        nft_batch_evidence.validate(batch(
+            {'create': {'table': {'family': 'inet', 'name': 'manyfw'}}}, declaration))
+        nft_batch_evidence.validate(batch(element('delete'), element()))
+        nft_batch_evidence.validate(batch(
+            {'add': {'set': {'family': 'inet', 'table': 'manyfw',
+                             'name': 'docker_src_0123456789abcdef_v6', 'type': 'ipv6_addr'}}},
+            element(name='docker_src_0123456789abcdef_v6', elem=['fd65::10'])))
+        for bad in (
+            {'add': {'set': {'family': 'inet', 'table': 'manyfw', 'name': name,
+                             'type': 'ipv6_addr'}}},
+            {'add': {'set': {'family': 'inet', 'table': 'manyfw', 'name': name,
+                             'type': 'ipv4_addr', 'flags': ['interval']}}},
+            {'add': {'set': {'family': 'inet', 'table': 'manyfw', 'name': 'allowed',
+                             'type': 'ipv4_addr'}}},
+            {'add': {'set': {'family': 'inet', 'table': 'filter', 'name': name,
+                             'type': 'ipv4_addr'}}},
+            element(elem=['fd65::10']),
+            element(elem=[{'prefix': {'addr': '172.30.65.0', 'len': 24}}]),
+            element(elem=[]),
+            element(name='docker_src_0123456789ABCDEF_v4'),
+            element(timeout=5),
+            element(table='filter'),
+            element('replace'),
+            {'delete': {'set': {'family': 'inet', 'table': 'manyfw', 'name': name}}},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
+                    nft_batch_evidence.validate(batch(bad))
+        with self.assertRaisesRegex(ValueError, 'flush'):
+            nft_batch_evidence.validate(batch(
+                {'flush': {'set': {'family': 'inet', 'table': 'manyfw', 'name': name}}}))
+
     def test_rejects_rule_without_expression(self):
         batch = json.dumps({'nftables': [
             {'add': {'rule': {
@@ -857,6 +903,7 @@ class RecoverySuiteContractTests(unittest.TestCase):
     V2_LIBRARY = KVM / 'lib' / 'v2-forward.sh'
     V2_OUTPUT_LIBRARY = KVM / 'lib' / 'v2-output.sh'
     V2_NAT_LIBRARY = KVM / 'lib' / 'v2-nat.sh'
+    V2_DOCKER_SOURCE_LIBRARY = KVM / 'lib' / 'v2-docker-source.sh'
 
     def suite_text(self):
         return self.SUITE.read_text(encoding='utf-8')
@@ -872,7 +919,8 @@ class RecoverySuiteContractTests(unittest.TestCase):
         text = (self.suite_text() + self.LIBRARY.read_text(encoding='utf-8')
                 + self.V2_LIBRARY.read_text(encoding='utf-8')
                 + self.V2_OUTPUT_LIBRARY.read_text(encoding='utf-8')
-                + self.V2_NAT_LIBRARY.read_text(encoding='utf-8'))
+                + self.V2_NAT_LIBRARY.read_text(encoding='utf-8')
+                + self.V2_DOCKER_SOURCE_LIBRARY.read_text(encoding='utf-8'))
         marked = set(re.findall(r'^\s*mark ([a-z0-9_]+) Passed$', text, re.M))
         per_mode = re.findall(r'mark "([a-z0-9_]+)_\$mode" Passed', text)
         modes = set(re.findall(r'^\s*(?:seam3|v2)_[a-z_]+ (nftables|iptables)$', text, re.M))
@@ -937,6 +985,45 @@ class RecoverySuiteContractTests(unittest.TestCase):
         # The first-mapping proof keeps its control and its counter check.
         self.assertIn('shadow-control', library)
         self.assertIn('v2_nat_foreign_counter', library)
+
+    def test_v2_docker_source_scenarios_are_required_critical_and_marked(self):
+        scenarios = acceptance.V2_DOCKER_SOURCE_RECOVERY
+        self.assertTrue(scenarios <= acceptance.RECOVERY)
+        self.assertEqual(scenarios - set(self.suite_critical()), set())
+        self.assertEqual(scenarios - self.marked_scenarios(), set())
+        text = self.suite_text()
+        self.assertIn('source "$KVM_DIR/lib/v2-docker-source.sh"', text)
+        self.assertRegex(text, r'(?m)^v2_docker_source_scenario$')
+        # The producer is built, recorded, and installed with the candidate.
+        self.assertIn('--bin docker-source-bundle', text)
+        self.assertIn('docker_source_bundle_sha256=', text)
+        self.assertIn('/usr/local/bin/docker-source-bundle', text)
+        # The packaged docker-sync unit is installed, its batches routed
+        # through the shim, and stopped by the cleanup.
+        self.assertIn('packaging/systemd/manyfw-docker-sync.service', text)
+        self.assertIn('manyfw-docker-sync.service.d/test-nft-path.conf', text)
+        self.assertIn("record_cleanup_failure 'stop the ManyFW docker-sync service'", text)
+        self.assertIn('v2_src_restore_daemon', text)
+        library = self.V2_DOCKER_SOURCE_LIBRARY.read_text(encoding='utf-8')
+        # The probes run in the containers' namespaces (also with dockerd
+        # stopped), judged by the shared probe helper.
+        self.assertIn('nsenter "--net=/proc/$pid/ns/net"', library)
+        self.assertIn('"$v2_nat_probe_helper" classify', library)
+        # Each step waits for docker-sync's set, never a fixed sleep alone.
+        for step in ('pending', 'after-removal', 'reused', 'readdressed',
+                     'daemon-stopped', 'daemon-restarted', 'replacement-refilled'):
+            self.assertIn(f'v2_src_wait_elements "$name-{step}"', library)
+        # The other container on the same network is probed denied, and a
+        # timeout rollback restores the checkpoint exactly.
+        self.assertIn('v2_src_expect closed "$name-other-host"', library)
+        self.assertIn('v2_src_expect closed "$name-other-backend"', library)
+        self.assertIn('assert_same_json_ignoring_counters', library)
+        # The checkpoint rollback compares declarations, elements excluded.
+        self.assertIn('v2_src_assert_same_declarations', library)
+        self.assertIn('cleaned.pop("elem", None)', library)
+        # The Docker daemon stop keeps the containers (live-restore).
+        self.assertIn('config["live-restore"] = True', library)
+        self.assertIn('systemctl stop docker.socket docker.service', library)
 
     def test_submitter_death_scenario_is_required_and_marked(self):
         name = 'cli_kill_before_commit_kills_submitter'

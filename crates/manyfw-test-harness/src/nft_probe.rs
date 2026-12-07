@@ -128,6 +128,23 @@ pub fn verify_owned_table(
                 return Err("live ManyFW rule failed ownership verification".into());
             }
             rule_chains.insert(rule["chain"].as_str().unwrap_or_default().to_owned());
+        } else if let Some(set) = object.get("set") {
+            // An owned `docker:` source set (#65 stage 5): its declaration
+            // as Apply adds it; its elements are docker-sync's.
+            let name = set["name"].as_str().unwrap_or_default();
+            let family = manyfw_core::backend::docker_source_set_family(name);
+            let expected_type = match family {
+                Some(manyfw_core::backend::AddressFamily::Ipv4) => "ipv4_addr",
+                Some(manyfw_core::backend::AddressFamily::Ipv6) => "ipv6_addr",
+                None => return Err("live ManyFW table contains a set that is not ManyFW's".into()),
+            };
+            if set["family"] != "inet"
+                || set["table"] != "manyfw"
+                || set["type"] != expected_type
+                || !object_fields_are(set, &["family", "table", "name", "type", "handle", "elem"])
+            {
+                return Err("live ManyFW set failed ownership verification".into());
+            }
         } else if object.get("metainfo").is_none() {
             return Err("live ManyFW table contains an unverified object type".into());
         }
@@ -162,6 +179,17 @@ pub fn verify_nft_capabilities_with(
     output: bool,
     nat: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    verify_nft_capabilities_for(v2, output, nat, false)
+}
+
+/// [`verify_nft_capabilities_with`], plus the `docker:` source constructs
+/// (#65 stage 5) with `docker_sources`.
+pub fn verify_nft_capabilities_for(
+    v2: bool,
+    output: bool,
+    nat: bool,
+    docker_sources: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let probe_table = format!("manyfw_issue51_probe_{}", std::process::id());
     let mut probe = forward_capability_probe(&probe_table);
     let commands = probe["nftables"]
@@ -175,6 +203,9 @@ pub fn verify_nft_capabilities_with(
     }
     if nat {
         commands.extend(nat_capability_rules(&probe_table));
+    }
+    if docker_sources {
+        commands.extend(docker_source_capability_rules(&probe_table));
     }
     let mut child = Command::new("nft")
         .args(["--check", "--json", "--file", "-"])
@@ -520,11 +551,55 @@ pub fn nat_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
     ]
 }
 
+/// The `docker:` source constructs (#65 stage 5), as Apply and docker-sync
+/// write them: an `ipv4_addr` and an `ipv6_addr` set, a forward accept of
+/// the planned subnet narrowed by the set and matched by the bridge, and an
+/// element add and delete (docker-sync's only writes).
+pub fn docker_source_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
+    let set = |name: &str, kind: &str| {
+        serde_json::json!({"add": {"set": {
+            "family": "inet", "table": probe_table, "name": name, "type": kind
+        }}})
+    };
+    let v4 = "docker_src_0123456789abcdef_v4";
+    let v6 = "docker_src_0123456789abcdef_v6";
+    vec![
+        set(v4, "ipv4_addr"),
+        set(v6, "ipv6_addr"),
+        serde_json::json!({"add": {"rule": {
+            "family": "inet", "table": probe_table, "chain": "forward",
+            "expr": [
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": {"prefix": {"addr": "172.30.65.0", "len": 24}}}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": format!("@{v4}")}},
+                {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "mfw-src0"}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 18102}},
+                {"accept": null}
+            ]
+        }}}),
+        serde_json::json!({"add": {"rule": {
+            "family": "inet", "table": probe_table, "chain": "forward",
+            "expr": [
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "saddr"}}, "right": {"prefix": {"addr": "fd65::", "len": 64}}}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "saddr"}}, "right": format!("@{v6}")}},
+                {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "mfw-src0"}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 18102}},
+                {"accept": null}
+            ]
+        }}}),
+        serde_json::json!({"add": {"element": {
+            "family": "inet", "table": probe_table, "name": v4, "elem": ["172.30.65.2"]
+        }}}),
+        serde_json::json!({"delete": {"element": {
+            "family": "inet", "table": probe_table, "name": v4, "elem": ["172.30.65.2"]
+        }}}),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        forward_capability_probe, nat_capability_rules, output_capability_rules,
-        owned_table_objects, v2_capability_rules, verify_owned_table,
+        docker_source_capability_rules, forward_capability_probe, nat_capability_rules,
+        output_capability_rules, owned_table_objects, v2_capability_rules, verify_owned_table,
     };
 
     /// #65 stage-2 third audit: an object of `inet manyfw` other than its
@@ -568,9 +643,36 @@ mod tests {
             let owned = owned_table_objects(&listing(vec![serde_json::json!({ kind: object })]));
             assert_eq!(owned["nftables"].as_array().unwrap().len(), 4, "{kind}");
             let error = verify_owned_table(&owned).unwrap_err();
+            // Only ManyFW's own `docker:` source sets (#65 stage 5) are a
+            // set it owns; any other set is refused by name.
+            let expected = if kind == "set" {
+                "a set that is not ManyFW's"
+            } else {
+                "unverified object type"
+            };
+            assert!(error.to_string().contains(expected), "{kind}: {error}");
+        }
+        // An owned `docker:` source set (#65 stage 5), its elements
+        // included, is verified as Apply declares it; any other shape of it
+        // is refused.
+        let source_set = |fields: serde_json::Value| {
+            let mut set = serde_json::json!({"family":"inet","table":"manyfw",
+                "name":"docker_src_0123456789abcdef_v4","type":"ipv4_addr","handle":9,
+                "elem":["172.30.65.10"]});
+            for (key, value) in fields.as_object().unwrap() {
+                set[key] = value.clone();
+            }
+            owned_table_objects(&listing(vec![serde_json::json!({ "set": set })]))
+        };
+        assert!(verify_owned_table(&source_set(serde_json::json!({}))).is_ok());
+        for bad in [
+            serde_json::json!({"type":"ipv6_addr"}),
+            serde_json::json!({"flags":["interval"]}),
+            serde_json::json!({"name":"docker_src_0123456789abcdef_v5"}),
+        ] {
             assert!(
-                error.to_string().contains("unverified object type"),
-                "{kind}: {error}"
+                verify_owned_table(&source_set(bad.clone())).is_err(),
+                "{bad}"
             );
         }
     }
@@ -637,6 +739,23 @@ mod tests {
         ] {
             assert!(serialized.contains(construct), "{construct}");
         }
+        // #65 stage 5: both set types, the set-narrowed accept, and
+        // docker-sync's element add and delete; never a flush.
+        let serialized =
+            serde_json::to_string(&docker_source_capability_rules("manyfw_issue65_test_probe"))
+                .unwrap();
+        for construct in [
+            r#""type":"ipv4_addr""#,
+            r#""type":"ipv6_addr""#,
+            r#""right":"@docker_src_0123456789abcdef_v4""#,
+            r#""right":"@docker_src_0123456789abcdef_v6""#,
+            r#""right":"mfw-src0""#,
+            r#"{"add":{"element""#,
+            r#"{"delete":{"element""#,
+        ] {
+            assert!(serialized.contains(construct), "{construct}");
+        }
+        assert!(!serialized.contains("flush"));
     }
 
     /// #65 stage 4: the nat chains are verified at their own hooks and

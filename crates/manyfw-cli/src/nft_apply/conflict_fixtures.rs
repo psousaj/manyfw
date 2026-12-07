@@ -222,6 +222,7 @@ impl Allow {
     fn operations(&self) -> Vec<PlanOperation> {
         let source: ipnet::IpNet = self.source.parse().unwrap();
         vec![PlanOperation::EnsureRule {
+            source_set: None,
             rule_id: "issue55-allow".into(),
             source: Selector::Cidr(source),
             source_interfaces: Vec::new(),
@@ -1506,6 +1507,7 @@ fn publication_allow(
     use manyfw_core::docker::{ContainerAddress, FieldProvenance, PublicationMechanism};
     let source: ipnet::IpNet = source.parse().unwrap();
     PlanOperation::EnsureRule {
+        source_set: None,
         rule_id: "v2-publication".into(),
         source: Selector::Cidr(source),
         source_interfaces: Vec::new(),
@@ -1547,6 +1549,7 @@ fn routed_allow(source: &str, destination: &str, port: u16) -> PlanOperation {
     let source: ipnet::IpNet = source.parse().unwrap();
     let destination: ipnet::IpNet = destination.parse().unwrap();
     PlanOperation::EnsureRule {
+        source_set: None,
         rule_id: "v2-routed".into(),
         source: Selector::Cidr(source),
         source_interfaces: Vec::new(),
@@ -2193,6 +2196,7 @@ fn v2_an_unaccounted_transfer_to_the_wildcard_dnat_chain_is_not_verified() {
 fn v2_a_transparent_proxy_before_forward_refuses_a_cidr_deny() {
     let destination: ipnet::IpNet = "203.0.113.0/24".parse().unwrap();
     let deny = PlanOperation::EnsureRule {
+        source_set: None,
         rule_id: "lan-web-deny".into(),
         source: Selector::Zone("lan".into()),
         source_interfaces: vec![manyfw_core::InterfaceSelector::Exact("lan0".into())],
@@ -2521,6 +2525,7 @@ fn output_rule_to(
 fn output_rule_v4(action: Action, destination: &str, port: u16) -> PlanOperation {
     let destination: ipnet::IpNet = destination.parse().unwrap();
     PlanOperation::EnsureRule {
+        source_set: None,
         rule_id: "v2-output".into(),
         source: Selector::Host("self".into()),
         source_interfaces: Vec::new(),
@@ -2979,4 +2984,179 @@ fn v2_nat_collides_with_a_foreign_nft_dnat_on_a_real_capture() {
         backend_message(&refusal).contains("table site chain pre"),
         "{refusal:?}"
     );
+}
+
+/// A `docker:` source allow (#65 stage 5) from Docker's default network
+/// (172.17.0.0/16 on docker0) on `path`, to this host (INPUT) or to
+/// `destination` (FORWARD), tcp `port`.
+fn docker_source_operations(
+    path: PacketPath,
+    destination: Option<&str>,
+    port: u16,
+) -> Vec<PlanOperation> {
+    docker_source_operations_to(path, destination, None, port)
+}
+
+/// [`docker_source_operations`] to `host:local-address:<local>` on INPUT.
+fn docker_source_operations_to(
+    path: PacketPath,
+    destination: Option<&str>,
+    local: Option<&str>,
+    port: u16,
+) -> Vec<PlanOperation> {
+    use manyfw_core::backend::{BridgeLink, DockerSourceNetwork, DockerSourceSet};
+    let networks = vec![DockerSourceNetwork {
+        name: "bridge".into(),
+        bridge: BridgeLink {
+            name: "docker0".into(),
+            ifindex: 3,
+        },
+        subnets: vec!["172.17.0.0/16".parse().unwrap()],
+    }];
+    let set = DockerSourceSet {
+        name: manyfw_core::backend::docker_source_set_name(
+            "docker:web",
+            AddressFamily::Ipv4,
+            &networks,
+        ),
+        identity: "docker:web".into(),
+        family: AddressFamily::Ipv4,
+        networks,
+    };
+    let destination_subnets = destination
+        .map(|network| vec![network.parse::<ipnet::IpNet>().unwrap()])
+        .unwrap_or_default();
+    vec![PlanOperation::EnsureRule {
+        rule_id: "web-out".into(),
+        source: Selector::Docker("web".into()),
+        source_interfaces: vec![manyfw_core::InterfaceSelector::Exact("docker0".into())],
+        source_subnets: Box::new(set.subnets()),
+        destination: match (destination, local) {
+            (Some(network), _) => Selector::Cidr(network.parse().unwrap()),
+            (None, Some(address)) => Selector::Host(format!("local-address:{address}")),
+            (None, None) => Selector::Host("self".into()),
+        },
+        priority: 10,
+        requires_dnat_original_destination: false,
+        requires_conntrack: false,
+        path,
+        family: AddressFamily::Ipv4,
+        action: Action::Allow,
+        protocol: Protocol::Tcp,
+        ports: PortScope::Specific(vec![manyfw_core::PortRange {
+            start: port,
+            end: port,
+        }]),
+        host_port: None,
+        container_port: None,
+        publication: None,
+        container_targets: Box::new(Vec::new()),
+        host_address: Box::new(local.map(|address| address.parse().unwrap())),
+        managed_resource: Some(
+            match path {
+                PacketPath::Forward => "manyfw-forward-v4",
+                _ => "manyfw-input-v4",
+            }
+            .into(),
+        ),
+        destination_subnets: Box::new(destination_subnets),
+        destination_interfaces: Box::new(Vec::new()),
+        excluded_source_interfaces: Box::new(Vec::new()),
+        source_set: Some(Box::new(set)),
+    }]
+}
+
+/// #65 stage 5 on the real captures (KVM run 47245246082): the analysis
+/// reads a `docker:` source as its planned subnet and bridge (ADR-0007 4.6,
+/// docker0's 172.17.0.0/16 here):
+///
+/// - Docker's masquerade of 172.17.0.0/16 on POSTROUTING never refuses an
+///   INPUT allow from it: the allow matches only docker0, and locally
+///   generated traffic arrives on `lo` (decision 23);
+/// - an INPUT allow to `host:self` still meets Docker's per-container raw
+///   PREROUTING drop (the pre-existing named limit of allows that name no
+///   destination), and UFW's INPUT drop policy; one to
+///   `host:local-address:` the guest's address passes every Docker capture;
+/// - container egress to a remote network (FORWARD) passes the iptables
+///   captures (Docker accepts `-i docker0 ! -o docker0`) and meets the
+///   native capture's iptables-nft FORWARD drop policy.
+#[test]
+fn v2_docker_sources_on_the_real_captures() {
+    let docker_raw = |name: &str| match name {
+        "captured docker-nft" => Some(
+            "table docker-bridges chain raw-PREROUTING hook Prerouting priority -300 handle 57",
+        ),
+        "captured docker-ipt" | "captured foreign-drop" => {
+            Some("table raw chain PREROUTING hook Prerouting priority -300 handle 8")
+        }
+        _ => None,
+    };
+    for &(name, fixture) in captured::CAPTURED.iter() {
+        let document = fixture.document();
+        let validate = |operations: Vec<PlanOperation>| {
+            validate_foreign_rules_with(
+                &document,
+                &operations,
+                &fixture.legacy(),
+                &fixture.dumps(),
+                Some(
+                    fixture
+                        .addresses()
+                        .into_iter()
+                        .map(ipnet::IpNet::from)
+                        .collect(),
+                ),
+                &[],
+            )
+            .map_err(|error| backend_message(&error).to_owned())
+        };
+        let ufw_input = "allow rule web-out may conflict with foreign drop policy table filter chain INPUT hook Input priority 0";
+        let to_self = validate(docker_source_operations(PacketPath::Input, None, 5432));
+        match (docker_raw(name), name) {
+            (Some(location), _) => assert!(
+                to_self.as_ref().unwrap_err().starts_with(&format!(
+                    "allow rule web-out may conflict with foreign rule {location}"
+                )),
+                "{name}: {to_self:?}"
+            ),
+            (None, "captured ufw+fwd+dkr") => assert!(
+                to_self.as_ref().unwrap_err().starts_with(ufw_input),
+                "{name}: {to_self:?}"
+            ),
+            (None, _) => assert_eq!(to_self, Ok(()), "{name}"),
+        }
+        let to_address = validate(docker_source_operations_to(
+            PacketPath::Input,
+            None,
+            Some("10.0.2.15"),
+            5432,
+        ));
+        if name == "captured ufw+fwd+dkr" {
+            assert!(
+                to_address
+                    .as_ref()
+                    .unwrap_err()
+                    .starts_with("allow rule web-out conflicts with foreign drop policy table filter chain INPUT hook Input priority 0"),
+                "{name}: {to_address:?}"
+            );
+        } else {
+            assert_eq!(to_address, Ok(()), "{name}");
+        }
+        let egress = validate(docker_source_operations(
+            PacketPath::Forward,
+            Some("198.51.100.0/24"),
+            443,
+        ));
+        if name == "captured docker-nft" {
+            assert!(
+                egress
+                    .as_ref()
+                    .unwrap_err()
+                    .starts_with("allow rule web-out conflicts with foreign drop policy table filter chain FORWARD hook Forward priority 0"),
+                "{name}: {egress:?}"
+            );
+        } else {
+            assert_eq!(egress, Ok(()), "{name}");
+        }
+    }
 }

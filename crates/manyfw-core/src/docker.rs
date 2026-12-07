@@ -312,6 +312,12 @@ pub struct ContainerObservation {
     pub network_mode: NetworkMode,
     pub configured_publications: Vec<ConfiguredPublication>,
     pub observed_endpoints: Vec<ObservedPublishedEndpoint>,
+    /// Every network attachment of the container (network name and
+    /// address), published or not (#65 stage 5: a `docker:` source is
+    /// matched by these addresses). Older snapshots omit it, and so does a
+    /// container without one, so their JSON is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<ContainerAddress>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,6 +465,8 @@ pub struct ContainerRecord {
     pub configured_ports: Vec<ConfiguredPortRecord>,
     pub bindings: Vec<BindingRecord>,
     pub observed_at: u64,
+    /// Every network attachment the inspection reports (#65 stage 5).
+    pub network_addresses: Vec<ContainerAddressRecord>,
 }
 
 /// Labels allowlisted by the Docker adapter before they cross the core boundary.
@@ -890,6 +898,7 @@ fn project(
         .collect::<Vec<_>>();
     observed_endpoints.sort_by_key(endpoint_key);
     observed_endpoints.dedup();
+    let addresses = attachment_addresses(record.network_addresses, &record.id, diagnostics);
     Some(ContainerObservation {
         logical_identity,
         instance: ContainerInstance {
@@ -901,7 +910,39 @@ fn project(
         network_mode,
         configured_publications,
         observed_endpoints,
+        addresses,
     })
+}
+
+/// A container's network attachments, sorted; an unparsable address is a
+/// malformed container, as for a published endpoint's.
+fn attachment_addresses(
+    records: Vec<ContainerAddressRecord>,
+    instance_id: &str,
+    diagnostics: &mut Vec<DiscoveryDiagnostic>,
+) -> Vec<ContainerAddress> {
+    let mut addresses = Vec::new();
+    for record in records {
+        match record.address.parse::<IpAddr>() {
+            Ok(address) => addresses.push(ContainerAddress {
+                network: record.network,
+                address,
+                provenance: FieldProvenance::DockerInspection,
+            }),
+            Err(_) => diagnostics.push(DiscoveryDiagnostic {
+                code: DiagnosticCode::MalformedContainer,
+                message: "container network attachment has an invalid IP address".into(),
+                instance_id: Some(instance_id.into()),
+            }),
+        }
+    }
+    addresses.sort_by(|left, right| {
+        left.network
+            .cmp(&right.network)
+            .then(left.address.cmp(&right.address))
+    });
+    addresses.dedup();
+    addresses
 }
 
 fn identity(

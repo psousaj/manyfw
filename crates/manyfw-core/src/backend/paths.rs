@@ -1127,6 +1127,11 @@ struct Allow<'a> {
     /// -110) are the one expected rewrite: chains before them see the
     /// original tuple (`initial`), later ones the translated tuple.
     own_translation: Option<&'a str>,
+    /// A `docker:` source INPUT allow (#65 stage 5): it matches only its
+    /// planned bridges, never `lo`, and locally generated traffic delivered
+    /// to this host always arrives on `lo`, so the local-origin path cannot
+    /// reach it (see `docs/specs/nftables-by-default.md`, decision 23).
+    loopback_excluded: bool,
 }
 
 impl<'a> Allow<'a> {
@@ -1332,6 +1337,19 @@ impl<'a> Allow<'a> {
             names_output_interfaces: false,
             verified_dnat: Vec::new(),
             own_translation: None,
+            loopback_excluded: matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    source: crate::Selector::Docker(_),
+                    source_set: Some(_),
+                    path: PacketPath::Input,
+                    ..
+                }
+            ) && interfaces_exact
+                && !source_interfaces.is_empty()
+                && source_interfaces.iter().all(
+                    |selector| matches!(selector, InterfaceSelector::Exact(name) if name != "lo"),
+                ),
         })
     }
 
@@ -1445,6 +1463,7 @@ impl<'a> Allow<'a> {
             names_output_interfaces: false,
             verified_dnat: Vec::new(),
             own_translation: Some(nat_id),
+            loopback_excluded: false,
         })
     }
 
@@ -3005,6 +3024,12 @@ fn analyze_allow(
         // translated on PREROUTING: locally generated traffic never takes
         // that chain (NAT of locally generated traffic is out of scope).
         if local_origin && allow.own_translation.is_some() {
+            continue;
+        }
+        // A `docker:` source INPUT allow names only its bridges: locally
+        // generated traffic, looped back on `lo`, never matches it (#65
+        // stage 5, decision 23).
+        if local_origin && decision == Stage::Input && allow.loopback_excluded {
             continue;
         }
         let path_findings = findings.len();

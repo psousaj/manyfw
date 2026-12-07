@@ -14,8 +14,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod admission;
+mod docker_sync;
 mod forward_check;
 mod layout_v2;
+pub(crate) use docker_sync::run_watch as run_docker_sync_watch;
 pub(crate) use forward_check::forward_check;
 
 const TABLE: &str = "manyfw";
@@ -215,7 +217,15 @@ fn rollback_document(
 /// pair; the ownership check reads NAT rule shapes. A `chains-v6` record
 /// (build fc21b42) may hold accepts this build neither verifies nor
 /// restores, so it is not this build's to recover automatically.
-pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v7";
+///
+/// `chains-v8` (#65 stage 5): an owned table may declare `docker:` source
+/// sets (`docker_src_<digest>_v4`/`_v6`), whose elements docker-sync
+/// maintains and which every canonical form (the binding, the checkpoint,
+/// rollback's comparisons, the fingerprints) excludes, and its input and
+/// forward rules may match `saddr @docker_src_…`. `chains-v7` builds refuse
+/// any set in an owned table, so a `chains-v7` record (build 1664ae5) is
+/// not this build's to recover automatically.
+pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v8";
 /// Transaction-plan precondition binding the reviewed list of publications
 /// a schema v2 FORWARD deny default closes (canonical JSON of
 /// `forward_default_closures`), which the backend compares with its own
@@ -627,6 +637,27 @@ impl NftBackend {
         let value: serde_json::Value = serde_json::from_slice(&output.stdout)
             .map_err(|_| backend_error("invalid ManyFW table JSON"))?;
         inspect_owned_table_json(value).map(Some)
+    }
+
+    /// The live ManyFW table listing as nft prints it, elements of the owned
+    /// `docker:` source sets included, after the ownership check; `None`
+    /// when the table does not exist (#65 stage 5: docker-sync and
+    /// forward-check read the elements).
+    pub(crate) fn owned_listing(&self) -> TxResult<Option<serde_json::Value>> {
+        if self.inspect_owned_table()?.is_none() {
+            return Ok(None);
+        }
+        let output = Command::new("nft")
+            .args(["--json", "list", "table", "inet", TABLE])
+            .output()
+            .map_err(|error| backend_error(&format!("cannot inspect ManyFW table: {error}")))?;
+        if !output.status.success() {
+            return Err(backend_error("ManyFW table inspection failed"));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|_| backend_error("invalid ManyFW table JSON"))?;
+        verify_owned_table_json(&value)?;
+        Ok(Some(value))
     }
 
     /// Read-only digest of the live ManyFW-owned table used to bind a bundle
@@ -1618,6 +1649,11 @@ fn build_v2_apply_document(
             }}}));
         }
     }
+    // The owned `docker:` source sets (#65 stage 5), declared empty before
+    // the rules that reference them; docker-sync maintains their elements.
+    for set in layout_v2::source_sets(plan)? {
+        commands.push(json!({"add":{"set":layout_v2::source_set_declaration(&set)}}));
+    }
     for rule in layout_v2::owned_rules(plan)? {
         commands.push(json!({"add":{"rule":{
             "family":"inet",
@@ -1748,16 +1784,23 @@ pub(crate) type LiveLinks = Result<
 >;
 
 fn validate_live_forward_targets(plan: &TransactionPlan) -> TxResult<()> {
-    // A plan without a FORWARD chain (every v1 INPUT plan, and every OUTPUT
-    // plan: an OUTPUT rule to a `docker:` destination is refused) has no
-    // Docker or bridge binding to revalidate: no Docker discovery, no link
-    // dump.
-    if !plan_has_forward_rules(plan) {
+    // A plan without a FORWARD chain or a `docker:` source (every v1 INPUT
+    // plan, and every OUTPUT plan: an OUTPUT rule to a `docker:`
+    // destination is refused) has no Docker or bridge binding to
+    // revalidate: no Docker discovery, no link dump.
+    if !plan_has_forward_rules(plan) && !plan_has_docker_sources(plan) {
         return Ok(());
     }
     let docker = discover_live_docker();
-    validate_closure_inventory(plan, &docker)?;
     let links = manyfw_linux::link_dumps();
+    // The networks a `docker:` source's set is bound to (#65 stage 5).
+    if let Some(detail) = check_source_set_networks(plan, &docker, &links)? {
+        return Err(backend_error(&detail));
+    }
+    if !plan_has_forward_rules(plan) {
+        return Ok(());
+    }
+    validate_closure_inventory(plan, &docker)?;
     validate_forward_exemptions(plan, &docker, &links)?;
     if let Some(detail) = check_allow_bridges(plan, &docker, &links)? {
         return Err(backend_error(&detail));
@@ -1855,6 +1898,66 @@ pub(crate) fn validate_closure_inventory(
         )));
     }
     Ok(())
+}
+
+/// Whether the plan matches a `docker:` source through an owned set (#65
+/// stage 5).
+pub(crate) fn plan_has_docker_sources(plan: &TransactionPlan) -> bool {
+    plan.operations.iter().any(|operation| {
+        matches!(
+            operation.planned_operation,
+            Some(PlanOperation::EnsureRule {
+                source_set: Some(_),
+                ..
+            })
+        )
+    })
+}
+
+/// The planned networks of every owned `docker:` source set against live
+/// Docker and live links (#65 stage 5, ADR-0007 4.6): `Some` when a planned
+/// network was removed or recreated, its bridge replaced or gone, or its
+/// subnets changed (the plan is stale: Apply refuses, `forward-check`
+/// reports drift); an error when they cannot be observed.
+pub(crate) fn check_source_set_networks(
+    plan: &TransactionPlan,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    links: &LiveLinks,
+) -> TxResult<Option<String>> {
+    let operations = plan
+        .operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.clone())
+        .collect::<Vec<_>>();
+    let sets = manyfw_core::backend::docker_source_sets(&operations);
+    if sets.is_empty() {
+        return Ok(None);
+    }
+    let (interfaces, addresses) = links.as_ref().map_err(|reason| {
+        backend_error(&format!(
+            "this namespace's links cannot be read, so the networks of the docker: sources cannot be revalidated: {reason}"
+        ))
+    })?;
+    if docker
+        .networks
+        .as_ref()
+        .is_none_or(|networks| networks.outcome != manyfw_core::docker::CollectionOutcome::Complete)
+    {
+        return Err(backend_error(
+            "live Docker networks cannot be observed, so the networks of the docker: sources cannot be revalidated",
+        ));
+    }
+    for set in &sets {
+        if let Err(reason) =
+            manyfw_core::backend::check_docker_source_networks(set, docker, interfaces, addresses)
+        {
+            return Ok(Some(format!(
+                "docker: source {} (set {}): {reason}; rediscover, re-plan, bind, and Apply",
+                set.identity, set.name
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the plan has a FORWARD rule bound to a Docker publication.
@@ -2158,7 +2261,7 @@ fn run_after_forward_revalidation<T>(
     revalidate: impl FnOnce() -> TxResult<()>,
     mutate: impl FnOnce() -> TxResult<T>,
 ) -> TxResult<T> {
-    if plan_has_forward_rules(plan) {
+    if plan_has_forward_rules(plan) || plan_has_docker_sources(plan) {
         revalidate()?;
     }
     mutate()
@@ -3409,6 +3512,7 @@ fn verified_established_related_expression(expression: &serde_json::Value) -> bo
 fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::Value> {
     use serde_json::{Value, json};
     let PlanOperation::EnsureRule {
+        source,
         destination,
         source_subnets,
         source_interfaces,
@@ -3425,6 +3529,7 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
         publication,
         destination_subnets,
         destination_interfaces,
+        source_set,
         ..
     } = operation
     else {
@@ -3520,6 +3625,24 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
             json!({"payload":{"protocol":address_protocol,"field":"saddr"}}),
             collection(values),
         ));
+    }
+    // A `docker:` source (#65 stage 5, ADR-0007 4.6): its owned set, after
+    // the planned subnets it can only narrow, before its bridges.
+    match (source, source_set.as_deref()) {
+        (Selector::Docker(_), Some(set))
+            if manyfw_core::backend::docker_source_shape_violation(operation).is_none()
+                && set.family == *family
+                && !source_subnets.is_empty() =>
+        {
+            expressions.push(condition(
+                json!({"payload":{"protocol":address_protocol,"field":"saddr"}}),
+                json!(format!("@{}", set.name)),
+            ));
+        }
+        (Selector::Docker(_), _) | (_, Some(_)) => {
+            return Err(TransactionError::PostApplyFingerprintUnavailable);
+        }
+        _ => {}
     }
     if !source_interfaces.is_empty() {
         let names = source_interfaces
@@ -4140,9 +4263,31 @@ fn verify_owned_table_json(value: &serde_json::Value) -> TxResult<()> {
             {
                 return Err(TransactionError::OwnershipChanged);
             }
+        } else if let Some(set) = object.get("set") {
+            // An owned `docker:` source set (#65 stage 5, ADR-0007 4.6),
+            // only in the v2 layout: its declaration exactly as Apply adds
+            // it. Its elements are volatile (docker-sync's) and excluded
+            // from ownership, as from every comparison: the canonical form
+            // strips them, and the rule's own subnet and bridge matches
+            // bound whatever they hold.
+            let declared = set["name"]
+                .as_str()
+                .and_then(manyfw_core::backend::docker_source_set_family)
+                .is_some_and(|family| {
+                    set["family"] == "inet"
+                        && set["table"] == TABLE
+                        && set["type"] == layout_v2::source_set_type(family)
+                        && only_object_fields(
+                            set,
+                            &["family", "table", "name", "type", "handle", "elem"],
+                        )
+                });
+            if !v2_layout || !declared {
+                return Err(TransactionError::OwnershipChanged);
+            }
         } else if object.get("metainfo").is_none() {
-            // Sets, maps, counters, flowtables, and unknown object types have
-            // no reviewed ownership semantics in this experimental scope.
+            // Maps, counters, flowtables, other sets, and unknown object
+            // types have no reviewed ownership semantics in this scope.
             return Err(TransactionError::OwnershipChanged);
         }
     }
@@ -4252,12 +4397,35 @@ fn managed_input_default_denied_families(plan: &TransactionPlan) -> BTreeSet<Add
         .collect()
 }
 
+/// Removes what changes without a ManyFW transaction: counters, handles,
+/// and the elements of ManyFW's owned `docker:` source sets (#65 stage 5,
+/// ADR-0007 4.6), which docker-sync maintains. Every canonical form (the
+/// owned-state binding, the checkpoint, rollback's comparisons, the
+/// ruleset fingerprints) goes through it, so they all exclude exactly
+/// those elements.
 fn strip_volatile_counters(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(object) => {
             object.remove("packets");
             object.remove("bytes");
             object.remove("handle");
+            if let Some(set) = object
+                .get_mut("set")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                let owned_source_set = set.get("family").and_then(serde_json::Value::as_str)
+                    == Some("inet")
+                    && set.get("table").and_then(serde_json::Value::as_str) == Some(TABLE)
+                    && set
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|name| {
+                            name.starts_with(manyfw_core::backend::DOCKER_SOURCE_SET_PREFIX)
+                        });
+                if owned_source_set {
+                    set.remove("elem");
+                }
+            }
             for child in object.values_mut() {
                 strip_volatile_counters(child);
             }
@@ -4435,6 +4603,14 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
     let mut exemption_positions = Vec::new();
     let mut forward_default_positions = Vec::new();
     let mut forward_accepts = false;
+    // The owned `docker:` source sets (#65 stage 5): each declared set is
+    // referenced by a rule, and each referenced one is declared.
+    let declared_sets = objects
+        .iter()
+        .filter_map(|object| object.get("set"))
+        .map(|set| set["name"].as_str().map(str::to_owned).ok_or_else(invalid))
+        .collect::<TxResult<BTreeSet<_>>>()?;
+    let mut referenced_sets = BTreeSet::new();
     for (position, object) in objects.iter().enumerate() {
         if let Some(chain) = object.get("chain") {
             let expected = match chain["name"].as_str() {
@@ -4648,6 +4824,24 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
                 {
                     return Err(invalid());
                 }
+                // A `docker:` source's set: an INPUT or FORWARD accept only,
+                // naming a set this checkpoint declares.
+                if matches!(
+                    matched,
+                    CheckpointMatch::SourceSet4 | CheckpointMatch::SourceSet6
+                ) {
+                    let name = expression["match"]["right"]
+                        .as_str()
+                        .and_then(|value| value.strip_prefix('@'))
+                        .ok_or_else(invalid)?;
+                    if in_output_chain
+                        || action != CheckpointAction::Accept
+                        || !declared_sets.contains(name)
+                    {
+                        return Err(invalid());
+                    }
+                    referenced_sets.insert(name.to_owned());
+                }
                 let (rank, observed_family, transport) = matched.details();
                 if ranks.last().is_some_and(|last| *last >= rank)
                     || observed_family.is_some_and(|value| family.is_some_and(|old| old != value))
@@ -4657,6 +4851,15 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
                 ranks.push(rank);
                 family = family.or(observed_family);
                 has_transport |= transport;
+            }
+            // A set narrows the planned subnets and bridges it is emitted
+            // with: never without them.
+            let set_rank = CheckpointMatch::SourceSet4.details().0;
+            if ranks.contains(&set_rank)
+                && !(ranks.contains(&CheckpointMatch::Source4.details().0)
+                    && ranks.contains(&CheckpointMatch::Interface.details().0))
+            {
+                return Err(invalid());
             }
             if !has_transport
                 || (action != CheckpointAction::Reject && family.is_none())
@@ -4721,6 +4924,9 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
         {
             return Err(invalid());
         }
+    }
+    if referenced_sets != declared_sets {
+        return Err(invalid());
     }
     validate_v2_checkpoint_order(objects)?;
     Ok(value)
@@ -4954,6 +5160,10 @@ enum CheckpointMatch {
     Family6,
     Source4,
     Source6,
+    /// `ip`/`ip6 saddr @docker_src_…`: a `docker:` source's owned set (#65
+    /// stage 5), after its planned subnets and before its bridges.
+    SourceSet4,
+    SourceSet6,
     Interface,
     /// `meta iifname != B`: a schema v2 allow's exclusion of the input
     /// interface its publication's DNAT excludes (one exact name).
@@ -4982,19 +5192,21 @@ impl CheckpointMatch {
             Self::Family6 => (0, Some(6), false),
             Self::Source4 => (1, Some(4), false),
             Self::Source6 => (1, Some(6), false),
-            Self::Interface => (2, None, false),
-            Self::ExcludedInterface => (3, None, false),
-            Self::OriginalDestination4 | Self::OriginalNetworks4 => (4, Some(4), false),
-            Self::OriginalDestination6 => (4, Some(6), false),
-            Self::FibLocal => (4, None, false),
-            Self::Destination4 => (5, Some(4), false),
-            Self::Destination6 => (5, Some(6), false),
-            Self::OutputInterface => (6, None, false),
-            Self::DnatStatus => (7, None, false),
-            Self::OriginalPort => (8, None, true),
-            Self::Transport4 => (9, Some(4), true),
-            Self::Transport6 => (9, Some(6), true),
-            Self::TransportEither => (9, None, true),
+            Self::SourceSet4 => (2, Some(4), false),
+            Self::SourceSet6 => (2, Some(6), false),
+            Self::Interface => (3, None, false),
+            Self::ExcludedInterface => (4, None, false),
+            Self::OriginalDestination4 | Self::OriginalNetworks4 => (5, Some(4), false),
+            Self::OriginalDestination6 => (5, Some(6), false),
+            Self::FibLocal => (5, None, false),
+            Self::Destination4 => (6, Some(4), false),
+            Self::Destination6 => (6, Some(6), false),
+            Self::OutputInterface => (7, None, false),
+            Self::DnatStatus => (8, None, false),
+            Self::OriginalPort => (9, None, true),
+            Self::Transport4 => (10, Some(4), true),
+            Self::Transport6 => (10, Some(6), true),
+            Self::TransportEither => (10, None, true),
         }
     }
 }
@@ -5121,6 +5333,23 @@ fn validate_checkpoint_match(expression: &serde_json::Value) -> TxResult<Checkpo
         }
         let protocol = payload.get("protocol").and_then(serde_json::Value::as_str);
         let field = payload.get("field").and_then(serde_json::Value::as_str);
+        // A `docker:` source's owned set (#65 stage 5): a set reference of
+        // the header's family, never a literal.
+        if let Some(name) = right.as_str().and_then(|value| value.strip_prefix('@')) {
+            return match (
+                protocol,
+                field,
+                manyfw_core::backend::docker_source_set_family(name),
+            ) {
+                (Some("ip"), Some("saddr"), Some(AddressFamily::Ipv4)) => {
+                    Ok(CheckpointMatch::SourceSet4)
+                }
+                (Some("ip6"), Some("saddr"), Some(AddressFamily::Ipv6)) => {
+                    Ok(CheckpointMatch::SourceSet6)
+                }
+                _ => Err(invalid()),
+            };
+        }
         return match (protocol, field) {
             (Some("ip"), Some("saddr")) => {
                 validate_checkpoint_address(right, 4)?;
@@ -5417,10 +5646,30 @@ fn restore_document(saved: &str) -> TxResult<serde_json::Value> {
     use serde_json::json;
     let value = validate_reboot_checkpoint_json(saved)?;
     let mut commands = Vec::new();
-    for entry in value["nftables"]
+    let entries = value["nftables"]
         .as_array()
-        .ok_or(TransactionError::CorruptCheckpoint)?
-    {
+        .ok_or(TransactionError::CorruptCheckpoint)?;
+    // The owned `docker:` source sets (#65 stage 5) are restored declared
+    // and empty (the checkpoint never holds their elements), after the
+    // chains and before every rule, which may reference them.
+    let sets = entries
+        .iter()
+        .filter_map(|entry| entry.get("set"))
+        .map(|set| {
+            json!({"add":{"set":{
+                "family":set["family"],
+                "table":set["table"],
+                "name":set["name"],
+                "type":set["type"]
+            }}})
+        })
+        .collect::<Vec<_>>();
+    let mut sets_added = sets.is_empty();
+    for entry in entries {
+        if !sets_added && entry.get("rule").is_some() {
+            commands.extend(sets.iter().cloned());
+            sets_added = true;
+        }
         if let Some(table) = entry.get("table") {
             commands.push(json!({"create":{"table":{
                 "family":table["family"],

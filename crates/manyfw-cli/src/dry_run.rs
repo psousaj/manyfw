@@ -66,6 +66,10 @@ pub(crate) struct DryRunReport {
     /// 4, ADR-0007 4.7); absent without a `[[nat]]` entry.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) translations: Vec<String>,
+    /// The plan's owned `docker:` source sets and their identities (#65
+    /// stage 5, ADR-0007 4.6); absent without a `docker:` source.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) docker_source_sets: Vec<manyfw_core::backend::DockerSourceSet>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,7 +180,8 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
         "restorable_owned_table",
         probe.check_restorable_owned_table(),
     )?;
-    if has_forward_rules {
+    // A `docker:` source's networks are revalidated there too (#65 stage 5).
+    if has_forward_rules || !crate::bundle_docker_source_sets(&bundle).is_empty() {
         checks.run(
             "forward_targets",
             probe.validate_live_forward_targets(&plan),
@@ -192,6 +197,7 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
         checks: checks.0,
         output_warnings,
         translations: crate::bundle_translations(&bundle),
+        docker_source_sets: crate::bundle_docker_source_sets(&bundle),
     })
 }
 

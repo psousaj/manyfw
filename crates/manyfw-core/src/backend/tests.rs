@@ -663,6 +663,7 @@ fn attach_docker_endpoint(input: &mut PlannerInput, mechanism: docker::Publicati
     docker_observation
         .containers
         .push(docker::ContainerObservation {
+            addresses: Vec::new(),
             logical_identity: Some(docker::LogicalIdentity {
                 value: "docker:web".into(),
                 source: docker::IdentitySource::ManyfwLabel,
@@ -729,6 +730,7 @@ fn planner_golden_input(name: &str) -> PlannerInput {
             docker_observation
                 .containers
                 .push(docker::ContainerObservation {
+                    addresses: Vec::new(),
                     logical_identity: Some(docker::LogicalIdentity {
                         value: "docker:web".into(),
                         source: docker::IdentitySource::ManyfwLabel,
@@ -3920,6 +3922,7 @@ fn v2_deny_default_lists_the_publications_it_closes() {
 
 fn host_network_container() -> docker::ContainerObservation {
     docker::ContainerObservation {
+        addresses: Vec::new(),
         logical_identity: Some(docker::LogicalIdentity {
             value: "docker:hostnet".into(),
             source: docker::IdentitySource::ManyfwLabel,
@@ -3992,22 +3995,43 @@ fn v2_shapes_under_a_v1_label_are_refused_as_needing_schema_v2() {
 }
 
 #[test]
-fn planner_keeps_blocking_the_shapes_of_later_stages() {
-    // Stage 3 (OUTPUT) is planned; `docker:` sources stay blocked.
-    for (source, destination, action, stage) in [
-        ("docker:web", "host:self", "allow", 5),
-        ("docker:web", "cidr:192.0.2.0/24", "allow", 5),
+fn planner_blocks_no_shape_by_stage_number_since_stage_5() {
+    // Stages 2 to 5 are planned: no selector shape is blocked as "not yet
+    // supported" any more, `docker:` sources (#65 stage 5) included. What
+    // is refused is refused by a shape rule of its own.
+    for (source, destination, action) in [
+        ("docker:web", "host:self", "allow"),
+        ("docker:web", "cidr:192.0.2.0/24", "allow"),
+        ("zone:lan", "host:self", "allow"),
+        ("any", "cidr:192.0.2.0/24", "deny"),
+        ("host:self", "any", "deny"),
     ] {
         let plan = plan_v2(v2_policy(&v2_rule(source, destination, action)));
         assert!(
-            blocked_reasons(&plan).iter().any(|reason| matches!(
-                reason,
-                BlockReason::NotYetSupported { stage: actual, detail }
-                    if *actual == stage && detail.contains(&format!("not yet supported (#65 stage {stage})"))
-            )),
+            !blocked_reasons(&plan)
+                .iter()
+                .any(|reason| matches!(reason, BlockReason::NotYetSupported { .. })),
             "{source} -> {destination}"
         );
-        assert!(rule_operations(&plan, "r1").is_empty());
+    }
+    for source in [
+        Selector::Docker("web".into()),
+        Selector::Host("self".into()),
+        Selector::Any,
+        Selector::Zone("lan".into()),
+    ] {
+        for destination in [
+            Selector::Docker("db".into()),
+            Selector::Host("self".into()),
+            Selector::Cidr("192.0.2.0/24".parse().unwrap()),
+            Selector::Any,
+        ] {
+            assert_eq!(
+                v2_only_selector_shape("r1", &source, &destination),
+                None,
+                "{source:?} -> {destination:?}"
+            );
+        }
     }
 }
 
@@ -4126,12 +4150,13 @@ fn v2_planner_refuses_a_limited_broadcast_local_address_that_v1_keeps_planning()
     );
 }
 
-/// The shapes of later stages, as (source, destination, stage).
-fn later_stage_shapes() -> Vec<(Selector, Selector, u32)> {
+/// `docker:` source shapes without their owned set: since #65 stage 5 they
+/// are planned, but only with the set the planner derives from Docker.
+fn docker_source_shapes() -> Vec<(Selector, Selector)> {
     let cidr = || Selector::Cidr("192.0.2.0/24".parse().unwrap());
     let host = || Selector::Host("self".into());
     let docker = || Selector::Docker("web".into());
-    vec![(docker(), host(), 5), (docker(), cidr(), 5)]
+    vec![(docker(), host()), (docker(), cidr())]
 }
 
 fn convert_plan(
@@ -4223,13 +4248,18 @@ fn refused_with(
 }
 
 #[test]
-fn no_later_stage_shape_becomes_a_transaction_under_either_version_label() {
+fn no_docker_source_without_its_set_becomes_a_transaction_under_either_version_label() {
     use crate::transaction::TransactionPlan;
     for version in [1, 2] {
         let (base, base_plan, base_transaction) = convertible_base(version);
-        for (source, destination, stage) in later_stage_shapes() {
+        for (source, destination) in docker_source_shapes() {
             let label = format!("v{version} {source:?} -> {destination:?}");
-            let refusal = format!("not yet supported (#65 stage {stage})");
+            // A v1 label has no v2 layout; a v2 one has no owned set.
+            let refusal = if version == 1 {
+                "requires the schema v2 chain layout"
+            } else {
+                "a docker: source carries its owned source set"
+            };
             let mut shaped = base.clone();
             shaped.policy.rules[0].source = source.clone();
             shaped.policy.rules[0].destination = destination.clone();
@@ -4246,19 +4276,20 @@ fn no_later_stage_shape_becomes_a_transaction_under_either_version_label() {
             );
             let forged = reshaped(&base_plan, &source, &destination);
             assert_eq!(forged.applicability, PlanApplicability::Applicable);
-            refused_with(convert_plan(&forged), &refusal);
+            refused_with(convert_plan(&forged), "the plan is blocked");
             assert!(
                 TransactionPlan::refusal_reasons(&forged)
                     .iter()
-                    .any(|reason| reason.contains(&refusal)),
-                "{label}"
+                    .any(|reason| reason.contains(refusal)),
+                "{label}: {:?}",
+                TransactionPlan::refusal_reasons(&forged)
             );
             let transaction = reshaped_transaction(&base_transaction, &source, &destination);
             refused_with(
                 transaction
                     .validate_for_execution()
                     .map(|()| transaction.clone()),
-                &refusal,
+                "the plan is blocked",
             );
         }
     }
@@ -4618,6 +4649,7 @@ fn closures_use_one_attachment_at_a_time_and_the_emitted_rule_order() {
     // Two attachments: 172.20.0.5 on `front` (br-front), 172.21.0.5 on
     // `back` (br-back).
     docker.containers = vec![ContainerObservation {
+        addresses: Vec::new(),
         logical_identity: Some(LogicalIdentity {
             value: "docker:multi".into(),
             source: crate::docker::IdentitySource::ManyfwLabel,
@@ -4674,6 +4706,7 @@ fn closures_use_one_attachment_at_a_time_and_the_emitted_rule_order() {
     });
     let rule = |id: &str, action: Action, priority: u32, subnet: &str, bridge: Option<&str>| {
         PlanOperation::EnsureRule {
+            source_set: None,
             rule_id: id.into(),
             source: Selector::Cidr("198.51.100.0/24".parse().unwrap()),
             source_interfaces: Vec::new(),
@@ -4772,5 +4805,6 @@ fn closures_use_one_attachment_at_a_time_and_the_emitted_rule_order() {
     );
 }
 
+mod docker_source;
 mod nat;
 mod output;

@@ -146,6 +146,21 @@ recreated or readdressed container is not drift. Requires root in a marked dispo
 guest and changes no rules. Exits non-zero for drift or unknown."
     )]
     ForwardCheck,
+    /// Keep the owned docker: source sets in sync with Docker (--watch; a service).
+    #[command(
+        after_help = "Follows Docker's container and network events and keeps the elements of ManyFW's \
+owned docker: source sets (docker_src_* in inet manyfw) equal to the addresses of the \
+identities' running containers on the planned networks, inside their subnets. It writes \
+nothing else, and flushes the sets (nobody admitted) when Docker is unreachable, its event \
+stream breaks, a planned bridge disappears, or a planned network is recreated. Normally run \
+by the packaged manyfw-docker-sync systemd or OpenRC service; requires root in a marked \
+disposable KVM guest."
+    )]
+    DockerSync {
+        /// Run continuously, following Docker's events (the only mode).
+        #[arg(long, required = true)]
+        watch: bool,
+    },
     /// Run the recovery supervisor (--watch) or retry one rollback (--rollback).
     #[command(
         after_help = "--watch runs continuously as the independent recovery worker, normally started by the \
@@ -195,6 +210,7 @@ fn main() {
         Command::Apply { .. } | Command::Confirm { .. } | Command::Recover { .. } => {
             Some("apply_or_recovery")
         }
+        Command::DockerSync { .. } => Some("docker_sync"),
         _ => None,
     };
     if let Err(e) = run(cli) {
@@ -246,6 +262,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Recover { watch, rollback } => {
             return run_recovery_worker(*watch, rollback.as_deref());
         }
+        Command::DockerSync { watch } => {
+            nft_apply::warn_if_untrusted_executable();
+            if !*watch {
+                return Err("docker-sync runs only with --watch".into());
+            }
+            nft_apply::run_docker_sync_watch()?;
+            return Ok(());
+        }
         Command::Plan {
             input: Some(input),
             bind,
@@ -285,6 +309,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::Bind { .. }
         | Command::Confirm { .. }
         | Command::ForwardCheck
+        | Command::DockerSync { .. }
         | Command::Recover { .. } => unreachable!(),
         Command::Discover { .. } => unreachable!("discovery is handled before policy loading"),
     };
@@ -436,6 +461,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::Bind { .. }
         | Command::Confirm { .. }
         | Command::ForwardCheck
+        | Command::DockerSync { .. }
         | Command::Recover { .. } => unreachable!(),
     }
     Ok(())
@@ -751,6 +777,12 @@ fn run_apply(
     if !translations.is_empty() {
         report["translations"] = serde_json::to_value(&translations)?;
     }
+    // ADR-0007 4.6: the owned docker: source sets and their identities,
+    // listed only for a plan with a docker: source.
+    let source_sets = bundle_docker_source_sets(&bundle);
+    if !source_sets.is_empty() {
+        report["docker_source_sets"] = serde_json::to_value(&source_sets)?;
+    }
     println!("{report}");
     Ok(())
 }
@@ -782,6 +814,12 @@ fn bundle_translations(bundle: &ApplyBundle) -> Vec<String> {
         .iter()
         .filter_map(manyfw_core::backend::translation_summary)
         .collect()
+}
+
+/// The bundle's owned `docker:` source sets, with their identities and
+/// planned networks (#65 stage 5); empty without a `docker:` source.
+fn bundle_docker_source_sets(bundle: &ApplyBundle) -> Vec<manyfw_core::backend::DockerSourceSet> {
+    manyfw_core::backend::docker_source_sets(&bundle.plan.operations)
 }
 
 /// Whether the bundle writes ManyFW's output chain (#65 stage 3).
@@ -1061,6 +1099,18 @@ fn apply_warnings(
             "NAT: a rollback (or a later Apply) removes ManyFW's translations for new connections only; connections already translated keep their conntrack mapping until they end, and ManyFW never flushes conntrack"
                 .to_owned(),
         );
+    }
+    // ADR-0007 4.6: the docker: source sets start empty.
+    let source_sets = bundle_docker_source_sets(bundle);
+    if !source_sets.is_empty() {
+        warnings.push(format!(
+            "docker: sources: Apply declares their owned sets empty, so the allowed containers are admitted only once `manyfw docker-sync --watch` (the manyfw-docker-sync service) has filled them, and nobody is while it is not running or cannot follow Docker; a container that reuses an address before docker-sync processes the event that freed it may be admitted briefly. Sets: {}",
+            source_sets
+                .iter()
+                .map(manyfw_core::backend::docker_source_summary)
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
     }
     if has_forward_rules && bundle_has_forward_default(bundle) {
         // Each publication it closes, by name (ADR-0007 4.5).

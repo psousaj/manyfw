@@ -1,0 +1,27 @@
+[Unit]
+Description=ManyFW experimental docker: source set synchronizer
+# Follows Docker's events and keeps only the elements of ManyFW's owned
+# docker_src_* sets in inet manyfw; it flushes them (nobody admitted) when
+# it cannot follow Docker. Installed by the KVM harness until `manyfw
+# enable` installs it (#65 stage 8).
+After=local-fs.target docker.service manyfw-recovery.service
+Wants=docker.service
+ConditionPathExists=/etc/manyfw-disposable-vm
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/manyfw docker-sync --watch
+# Helpers (nft) come only from distribution-managed directories; an
+# administrator's /usr/local copy never runs as the synchronizer.
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+Restart=always
+RestartSec=1
+User=root
+Group=root
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target

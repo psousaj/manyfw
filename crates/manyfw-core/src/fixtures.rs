@@ -119,6 +119,7 @@ pub fn container_with_endpoint(
     mechanism: docker::PublicationMechanism,
 ) -> docker::ContainerObservation {
     docker::ContainerObservation {
+        addresses: Vec::new(),
         logical_identity: Some(docker::LogicalIdentity {
             value: name.into(),
             source: docker::IdentitySource::ManyfwLabel,

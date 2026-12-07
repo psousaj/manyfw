@@ -1023,6 +1023,7 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         Err(TransactionError::InvalidState)
     ));
     let operation = PlanOperation::EnsureRule {
+        source_set: None,
         rule_id: "allow-web".into(),
         source: crate::Selector::Cidr("192.0.2.0/24".parse().unwrap()),
         source_interfaces: Vec::new(),
@@ -1214,6 +1215,7 @@ fn forward_drop_plan(action: crate::Action) -> DiagnosticPlan {
         applicability: PlanApplicability::Applicable,
         operations: vec![
             PlanOperation::EnsureRule {
+                source_set: None,
                 rule_id: "deny-published-web".into(),
                 source: crate::Selector::Cidr("198.18.51.2/32".parse().unwrap()),
                 source_interfaces: Vec::new(),

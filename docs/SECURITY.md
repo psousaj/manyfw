@@ -140,6 +140,29 @@ A derived accept names the destinations the analysis assumes (a
 rechecked live) and binds ports pair by pair. Apply repeats the Docker
 rule (publications of any mechanism, container targets) for every dstnat.
 ManyFW's own translations are exact rewrite events of the conflict analysis.
+Schema v2 `docker:` sources (#65 stage 5, ADR-0007 4.6) are allow-only (a
+deny or reject would miss a new container address) and never to a `docker:`
+destination. Each identity gets an owned set per family in `inet manyfw`
+(`docker_src_<digest>_v4`/`_v6`, the digest binding identity, family, and the
+planned networks with their bridge links), declared empty by Apply; the rule
+matches the planned networks' bridges (`iifname`), their subnets (`saddr`),
+and the set, so the set can only narrow what the reviewed plan admits, and
+the conflict analysis reads the subnets and bridges, a superset of every
+element. `manyfw docker-sync --watch` is the only writer of the elements:
+root in the same environment gate as Apply, it submits only `add element`
+and `delete element` batches on the owned sets the live, verified table
+declares (a guard refuses anything else before nft runs; no flush), only
+addresses of the identity's running containers on the planned networks
+inside the planned subnets, taken from a plan of this build's recovery
+semantics the live table verifies against. It reads, decides, and writes
+under the transaction lock (retrying while a transaction holds it), so it
+never interleaves with a checkpoint, an apply, or a rollback. When Docker is
+unreachable, its event stream breaks, a planned bridge disappears, or a
+planned network is recreated, it empties the sets (fail closed: nobody is
+admitted). The binding, the checkpoint, rollback, and every verification
+exclude exactly these sets' elements (one canonical form); a restored
+checkpoint declares the sets empty. A host-network container cannot be a
+source (no bridge), and an unidentified container keeps blocking as before.
 
 ## Threat boundaries
 
@@ -152,6 +175,7 @@ ManyFW's own translations are exact rewrite events of the conflict analysis.
 - OUTPUT rules (schema v2) match the destination a local process addressed: traffic this host delivers to itself leaves through `lo` and is never decided by them (a published container port reached on a local address included), a translation after ManyFW's output chain changes where a packet goes but not what a rule matched, and a new deny does not cut established connections (ManyFW never flushes conntrack). An OUTPUT deny that may cut DNS, NTP, or package pulls is a warning, never a refusal; recovery needs no network.
 - ManyFW's NAT (schema v2) does not cut existing connections: a rollback or a later Apply removes a translation for new connections only, and a connection already translated keeps its conntrack mapping until it ends (ManyFW never flushes conntrack). A srcnat entry whose match covers this host's own connections (no input interface named; a source of `any` or holding a host address) rewrites their source too, management connections included: a typed plan warning, never a refusal.
 - ManyFW's NAT (schema v2) runs first: a foreign translation of the same connection added after Apply in a later chain is shadowed by it (the kernel keeps a connection's first NAT mapping; KVM scenario `v2_nat_first_mapping_wins`); a foreign nat chain added after Apply at or before ManyFW's priority (-110, 90) would take or race the mapping instead. Apply refuses both shapes, but once added later only a later plan or `status` reports them. A derived accept admits only connections ManyFW's dstnat chain translated; NAT of locally generated traffic is out of scope. Overlapping own dstnat entries are refused, because the earlier one diverts part of the later one's traffic.
+- `docker:` sources (schema v2) admit by address: between a container's death and docker-sync's processing of that event, another container that takes the freed address on a planned network is admitted briefly, and a container on a planned network that spoofs an admitted address (Docker grants `CAP_NET_RAW`) is admitted like any address-based rule; the planned subnets and bridges bound both. docker-sync's failure or absence empties or leaves empty the sets: an availability loss for the allowed containers, never an exposure. `forward-check` reports `unknown` while a set is emptied or unsynced; docker-sync's own health is `manyfw status`'s (#65 stage 8).
 - Container-to-container traffic on one Docker bridge is out of scope and not protected: it reaches ManyFW's chains only when bridge netfilter (`br_netfilter`) presents it to the IP hooks, which ManyFW does not assume (Docker in native nftables mode does not load it). Whatever a v2 rule or the forward exemption does to it there is incidental, never a protection.
 
 ### Experimental supervisor trust boundary

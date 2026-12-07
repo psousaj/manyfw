@@ -195,6 +195,15 @@ critical = [
     "v2_nat_refuses_docker_publish_collision", "v2_nat_refuses_foreign_dnat_collision",
     "v2_nat_timeout_rollback", "v2_nat_dnat_redirect_masquerade",
     "v2_nat_first_mapping_wins", "v2_nat_checkpoint_rollback",
+    # Schema v2 docker: sources (#65 stage 5): the owned set's timeout
+    # rollback, the right container allowed to a host service and a cidr:
+    # destination while another on the same network is denied, a recreated
+    # and readdressed container synced (and an address reuse denied), the
+    # set emptied when the Docker daemon stops, and the set declaration
+    # restored from a checkpoint.
+    "v2_docker_source_timeout_rollback", "v2_docker_source_allow_and_deny",
+    "v2_docker_source_recreate_readdress_reuse", "v2_docker_source_daemon_stop_flushes",
+    "v2_docker_source_checkpoint_rollback",
 ]
 reported = {scenario: statuses.get(scenario, "NotRun") for scenario in critical}
 completed = len(sys.argv) > 3 and sys.argv[3] == "complete"
@@ -313,6 +322,14 @@ cleanup() {
             vm_ssh sudo /usr/sbin/nft delete table inet issue55_foreign >/dev/null 2>&1 \
                 || record_cleanup_failure 'remove the issue #55 foreign drop table'
         fi
+        if vm_ssh sudo test -f /etc/systemd/system/manyfw-docker-sync.service; then
+            vm_ssh sudo systemctl stop manyfw-docker-sync.service >/dev/null 2>&1 \
+                || record_cleanup_failure 'stop the ManyFW docker-sync service'
+        fi
+        if [[ "${v2_src_daemon_touched:-no}" == yes ]]; then
+            v2_src_restore_daemon >/dev/null 2>&1 \
+                || record_cleanup_failure 'restore the Docker daemon configuration of the docker: source scenario'
+        fi
         if [[ "$legacy_rule_inserted" == yes ]]; then
             vm_ssh sudo iptables-legacy -w -D INPUT -p tcp --dport 65499 -j DROP >/dev/null 2>&1 \
                 || record_cleanup_failure 'remove test-owned iptables-legacy rule'
@@ -389,10 +406,12 @@ TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw
 TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw-test-harness --bin docker-forward-bundle
 TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw-test-harness --bin output-deny-bundle
 TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw-test-harness --bin nat-bundle
+TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw-test-harness --bin docker-source-bundle
 built_binary="$REPO_ROOT/target/release/manyfw"
 docker_forward_bundle_binary="$REPO_ROOT/target/release/docker-forward-bundle"
 output_deny_bundle_binary="$REPO_ROOT/target/release/output-deny-bundle"
 nat_bundle_binary="$REPO_ROOT/target/release/nat-bundle"
+docker_source_bundle_binary="$REPO_ROOT/target/release/docker-source-bundle"
 binary=${1:-$built_binary}
 [[ -x "$binary" ]] || die "ManyFW executable missing: $binary"
 binary_sha256=$(sha256sum "$binary" | awk '{print $1}')
@@ -408,17 +427,21 @@ guest_os=$(vm_ssh sudo bash -c '. /etc/os-release; printf "%s" "$PRETTY_NAME"')
     printf 'docker_forward_bundle_sha256=%s\n' "$(sha256sum "$docker_forward_bundle_binary" | awk '{print $1}')"
     printf 'output_deny_bundle_sha256=%s\n' "$(sha256sum "$output_deny_bundle_binary" | awk '{print $1}')"
     printf 'nat_bundle_sha256=%s\n' "$(sha256sum "$nat_bundle_binary" | awk '{print $1}')"
+    printf 'docker_source_bundle_sha256=%s\n' "$(sha256sum "$docker_source_bundle_binary" | awk '{print $1}')"
     printf 'guest=%s\n' "$guest_os"
 } >"$evidence/metadata.txt"
 vm_scp_to "$binary" /tmp/manyfw-issue24
 vm_scp_to "$docker_forward_bundle_binary" /tmp/docker-forward-bundle
 vm_scp_to "$output_deny_bundle_binary" /tmp/output-deny-bundle
 vm_scp_to "$nat_bundle_binary" /tmp/nat-bundle
+vm_scp_to "$docker_source_bundle_binary" /tmp/docker-source-bundle
 vm_scp_to "$KVM_DIR/guest/docker-forward-packet.py" /tmp/issue51-forward-packet.py
 vm_scp_to "$KVM_DIR/guest/docker-forward-probe.py" /tmp/issue51-forward-probe.py
 vm_scp_to "$KVM_DIR/lib/rollback-timeliness.py" /tmp/issue24-rollback-timeliness.py
 vm_scp_to "$REPO_ROOT/packaging/systemd/manyfw-recovery.service" /tmp/manyfw-recovery.service
 vm_scp_to "$KVM_DIR/lib/recovery-test-nft-path.conf" /tmp/manyfw-recovery-test-nft-path.conf
+vm_scp_to "$REPO_ROOT/packaging/systemd/manyfw-docker-sync.service" /tmp/manyfw-docker-sync.service
+vm_scp_to "$KVM_DIR/lib/docker-sync-test-nft-path.conf" /tmp/manyfw-docker-sync-test-nft-path.conf
 vm_scp_to "$KVM_DIR/lib/nft-test-shim.sh" /tmp/issue24-nft-test-shim
 vm_scp_to "$KVM_DIR/lib/wait-transaction.py" /tmp/issue24-wait-transaction.py
 vm_scp_to "$KVM_DIR/lib/redacted-apply.py" /tmp/issue24-redacted-apply.py
@@ -426,6 +449,7 @@ vm_ssh sudo install -m 0755 /tmp/manyfw-issue24 /usr/bin/manyfw
 vm_ssh sudo install -m 0755 /tmp/docker-forward-bundle /usr/local/bin/docker-forward-bundle
 vm_ssh sudo install -m 0755 /tmp/output-deny-bundle /usr/local/bin/output-deny-bundle
 vm_ssh sudo install -m 0755 /tmp/nat-bundle /usr/local/bin/nat-bundle
+vm_ssh sudo install -m 0755 /tmp/docker-source-bundle /usr/local/bin/docker-source-bundle
 vm_ssh sudo install -m 0755 /tmp/issue51-forward-packet.py /usr/local/bin/issue51-forward-packet
 vm_ssh sudo install -m 0755 /tmp/issue51-forward-probe.py /usr/local/bin/issue51-forward-probe
 vm_ssh sudo install -m 0755 /tmp/issue24-rollback-timeliness.py /usr/local/sbin/issue24-rollback-timeliness
@@ -438,6 +462,14 @@ vm_ssh sudo install -d -m 0755 /etc/systemd/system/manyfw-recovery.service.d
 vm_ssh sudo install -m 0644 /tmp/manyfw-recovery-test-nft-path.conf \
     /etc/systemd/system/manyfw-recovery.service.d/test-nft-path.conf
 vm_ssh sudo install -m 0755 /tmp/issue24-nft-test-shim /usr/local/sbin/nft
+# The docker-sync service (#65 stage 5) is installed by the harness until
+# `manyfw enable` installs it (#65 stage 8); its scenario starts and stops
+# it. Its batches go through the same shim, so they are recorded and
+# validated with the rest.
+vm_ssh sudo install -m 0644 /tmp/manyfw-docker-sync.service /etc/systemd/system/manyfw-docker-sync.service
+vm_ssh sudo install -d -m 0755 /etc/systemd/system/manyfw-docker-sync.service.d
+vm_ssh sudo install -m 0644 /tmp/manyfw-docker-sync-test-nft-path.conf \
+    /etc/systemd/system/manyfw-docker-sync.service.d/test-nft-path.conf
 vm_ssh sudo install -m 0755 /tmp/issue24-wait-transaction.py /usr/local/sbin/issue24-wait-transaction
 vm_ssh sudo install -m 0755 /tmp/issue24-redacted-apply.py /usr/local/sbin/issue24-redacted-apply
 vm_ssh sudo install -d -m 0700 /run/manyfw-issue24
@@ -685,6 +717,8 @@ source "$KVM_DIR/lib/v2-forward.sh"
 source "$KVM_DIR/lib/v2-output.sh"
 # shellcheck source=../lib/v2-nat.sh
 source "$KVM_DIR/lib/v2-nat.sh"
+# shellcheck source=../lib/v2-docker-source.sh
+source "$KVM_DIR/lib/v2-docker-source.sh"
 confirm_apply() {
     local transaction_id=$1 token=$2
     printf '%s\n' "$token" | vm_ssh sudo manyfw confirm "$transaction_id"
@@ -1558,6 +1592,11 @@ v2_output_deny_scenario
 # local port, masquerade of a namespace subnet; refusals on collision with a
 # Docker publish and a foreign nft dnat; rollback of the nat chains.
 v2_nat_scenario
+# Schema v2 docker: sources (#65 stage 5): the right container allowed to a
+# host service and a cidr: destination through its owned set, another on
+# the same network denied; docker-sync following recreation, readdressing,
+# address reuse, and a Docker daemon stop; rollback of the set declaration.
+v2_docker_source_scenario
 
 # Issue #55: Apply analyses each planned allow along its packet path through
 # the live foreign rules. The allows below come from SSH's own peer under a

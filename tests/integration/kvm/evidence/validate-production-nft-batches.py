@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
 """Fail-closed validation of archived production nftables JSON batches."""
 
+import ipaddress
 import json
 import pathlib
+import re
 import sys
 
 
 ENTITY_OPERATIONS = {
-    "add": {"table", "chain", "rule"},
+    # `set` and `element` (#65 stage 5): the owned docker: source sets,
+    # declared by Apply and restore, their elements added and deleted by
+    # docker-sync (never flushed).
+    "add": {"table", "chain", "rule", "set", "element"},
     "create": {"table"},
-    "delete": {"table"},
+    "delete": {"table", "element"},
 }
+# An owned docker: source set: `docker_src_`, 16 hex digits, the family.
+SOURCE_SET = re.compile(r"docker_src_[0-9a-f]{16}_(v4|v6)")
 ENTITY_FIELDS = {
     "table": {"family", "name", "comment", "flags", "handle"},
     "chain": {
@@ -21,7 +28,29 @@ ENTITY_FIELDS = {
         "family", "table", "chain", "handle", "index", "expr",
         "position", "position_id", "comment",
     },
+    "set": {"family", "table", "name", "type"},
+    "element": {"family", "table", "name", "elem"},
 }
+
+
+def _source_set_family(name):
+    match = SOURCE_SET.fullmatch(name) if isinstance(name, str) else None
+    return None if match is None else match.group(1)
+
+
+def _valid_elements(elements, family):
+    if not isinstance(elements, list) or not elements:
+        return False
+    for element in elements:
+        if not isinstance(element, str):
+            return False
+        try:
+            address = ipaddress.ip_address(element)
+        except ValueError:
+            return False
+        if address.version != (4 if family == "v4" else 6):
+            return False
+    return True
 
 
 def _decode_operation(command):
@@ -50,9 +79,21 @@ def _decode_operation(command):
     else:
         if details.get("table") != "manyfw":
             return None
-        if not isinstance(details.get("name" if entity == "chain" else "chain"), str):
+        named = "chain" if entity == "rule" else "name"
+        if not isinstance(details.get(named), str):
             return None
-        if not details.get("name" if entity == "chain" else "chain"):
+        if not details.get(named):
+            return None
+    if entity in {"set", "element"}:
+        family = _source_set_family(details.get("name"))
+        if family is None:
+            return None
+        if entity == "set" and (
+            set(details) != {"family", "table", "name", "type"}
+            or details["type"] != ("ipv4_addr" if family == "v4" else "ipv6_addr")
+        ):
+            return None
+        if entity == "element" and not _valid_elements(details.get("elem"), family):
             return None
     if entity == "chain" and "hook" in details:
         # ManyFW's filter chains (input, forward, output), and its two nat

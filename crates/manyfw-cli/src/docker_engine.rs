@@ -261,6 +261,95 @@ impl DockerEngineApi for LocalDockerEngine {
     }
 }
 
+/// The local Docker Unix socket, as `LocalDockerEngine::connect` resolves
+/// it; `None` for a non-local `DOCKER_HOST`.
+fn local_docker_socket() -> Option<PathBuf> {
+    match std::env::var_os("DOCKER_HOST") {
+        None => Some(PathBuf::from("/var/run/docker.sock")),
+        Some(host) => host
+            .to_string_lossy()
+            .strip_prefix("unix://")
+            .map(PathBuf::from),
+    }
+}
+
+/// Docker's event stream (`GET /events`) for container and network events,
+/// read-only (#65 stage 5: `manyfw docker-sync`). Only the arrival of data
+/// is reported; every event leads to a full resynchronisation, so no event
+/// content crosses this boundary.
+pub(crate) struct DockerEvents {
+    runtime: Runtime,
+    body: hyper::body::Incoming,
+}
+
+/// One reading of the event stream.
+pub(crate) enum DockerActivity {
+    /// Docker sent event data.
+    Data,
+    /// Nothing within the timeout.
+    Idle,
+    /// The stream ended or failed (the daemon stopped, the socket closed).
+    Ended(String),
+}
+
+/// Subscribes to Docker's container and network events on the local socket.
+pub(crate) fn subscribe_docker_events() -> Result<DockerEvents, String> {
+    let socket = local_docker_socket()
+        .ok_or_else(|| "DOCKER_HOST names a non-local Docker endpoint".to_owned())?;
+    let socket = socket
+        .to_str()
+        .ok_or_else(|| "the Docker socket path is not valid UTF-8".to_owned())?
+        .to_owned();
+    let runtime = Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot start the Docker client runtime: {error}"))?;
+    // filters={"type":["container","network"]}
+    let endpoint = "/events?filters=%7B%22type%22%3A%5B%22container%22%2C%22network%22%5D%7D";
+    let response = runtime
+        .block_on(async {
+            let client: Client<UnixConnector, Empty<Bytes>> = Client::unix();
+            let uri = UnixUri::new(&socket, endpoint).into();
+            tokio::time::timeout(std::time::Duration::from_secs(5), client.get(uri)).await
+        })
+        .map_err(|_| "subscribing to Docker's events timed out".to_owned())?
+        .map_err(|error| format!("cannot reach Docker at {socket}: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Docker refused the event subscription ({})",
+            response.status()
+        ));
+    }
+    Ok(DockerEvents {
+        runtime,
+        body: response.into_body(),
+    })
+}
+
+impl DockerEvents {
+    /// Waits up to `timeout` for event data.
+    pub(crate) fn next(&mut self, timeout: std::time::Duration) -> DockerActivity {
+        let body = &mut self.body;
+        match self
+            .runtime
+            .block_on(async { tokio::time::timeout(timeout, body.frame()).await })
+        {
+            Err(_) => DockerActivity::Idle,
+            Ok(None) => DockerActivity::Ended("Docker closed its event stream".into()),
+            Ok(Some(Err(error))) => {
+                DockerActivity::Ended(format!("reading Docker's event stream failed: {error}"))
+            }
+            Ok(Some(Ok(frame))) => {
+                if frame.data_ref().is_some_and(|data| !data.is_empty()) {
+                    DockerActivity::Data
+                } else {
+                    DockerActivity::Idle
+                }
+            }
+        }
+    }
+}
+
 async fn request_firewall_info(
     socket_path: &str,
     endpoint: &str,
@@ -507,6 +596,9 @@ fn project_container(
         configured_ports,
         bindings,
         observed_at,
+        // Every attachment, published or not (#65 stage 5, `docker:`
+        // sources).
+        network_addresses: container_addresses,
     })
 }
 

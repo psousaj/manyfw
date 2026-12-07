@@ -114,6 +114,42 @@ pub(super) fn has_nat_chain(plan: &TransactionPlan, chain: manyfw_core::NatChain
     })
 }
 
+/// The owned `docker:` source sets the layout declares (#65 stage 5,
+/// ADR-0007 4.6), in name order: each well formed, one definition per name.
+pub(super) fn source_sets(
+    plan: &TransactionPlan,
+) -> TxResult<Vec<manyfw_core::backend::DockerSourceSet>> {
+    let operations = typed(plan).cloned().collect::<Vec<_>>();
+    let sets = manyfw_core::backend::docker_source_sets(&operations);
+    let names = sets
+        .iter()
+        .map(|set| set.name.as_str())
+        .collect::<BTreeSet<_>>();
+    if names.len() != sets.len() || sets.iter().any(|set| !set.is_well_formed()) {
+        return Err(backend_error("unsupported typed operation"));
+    }
+    Ok(sets)
+}
+
+/// The nft type of an owned `docker:` source set of `family`.
+pub(super) fn source_set_type(family: AddressFamily) -> &'static str {
+    match family {
+        AddressFamily::Ipv4 => "ipv4_addr",
+        AddressFamily::Ipv6 => "ipv6_addr",
+    }
+}
+
+/// The declaration of an owned `docker:` source set, as Apply adds it:
+/// empty (its elements are docker-sync's), no flags, no timeout.
+pub(super) fn source_set_declaration(set: &manyfw_core::backend::DockerSourceSet) -> Value {
+    json!({
+        "family":"inet",
+        "table":TABLE,
+        "name":set.name,
+        "type":source_set_type(set.family)
+    })
+}
+
 fn ipv4_value(network: &ipnet::IpNet) -> Value {
     if network.prefix_len() == 32 {
         json!(network.addr().to_string())
@@ -761,6 +797,29 @@ pub(super) fn verify_listing(plan: &TransactionPlan, state: &Value) -> TxResult<
     {
         return Err(TransactionError::OwnershipChanged);
     }
+    // The owned `docker:` source sets (#65 stage 5): exactly the planned
+    // declarations (name and type); their elements are volatile and never
+    // compared (ADR-0007 4.6).
+    let planned_sets = source_sets(plan)
+        .map_err(|_| TransactionError::PostApplyFingerprintUnavailable)?
+        .iter()
+        .map(|set| (set.name.clone(), source_set_type(set.family).to_owned()))
+        .collect::<BTreeSet<_>>();
+    let listed_sets = objects
+        .iter()
+        .filter_map(|object| object.get("set"))
+        .map(|set| {
+            (
+                set["name"].as_str().unwrap_or_default().to_owned(),
+                set["type"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    if listed_sets.len() != planned_sets.len()
+        || listed_sets.into_iter().collect::<BTreeSet<_>>() != planned_sets
+    {
+        return Err(TransactionError::OwnershipChanged);
+    }
     let actual = objects
         .iter()
         .filter_map(|object| object.get("rule"))
@@ -1056,6 +1115,12 @@ pub(super) fn validate_structure(
                             && output_source_ok(source, source_subnets, *family)
                     }
                     (_, PacketPath::Output) | (Selector::Host(_), _) => false,
+                    // A `docker:` source (#65 stage 5): an allow on INPUT or
+                    // FORWARD carrying its well-formed set, matched with its
+                    // planned bridges and subnets.
+                    (Selector::Docker(_), PacketPath::Input | PacketPath::Forward) => {
+                        manyfw_core::backend::docker_source_shape_violation(typed).is_none()
+                    }
                     (Selector::Any, _) => source_subnets.is_empty() && source_interfaces.is_empty(),
                     (Selector::Cidr(_) | Selector::Zone(_), _) => {
                         !source_subnets.is_empty() || !source_interfaces.is_empty()
@@ -1276,5 +1341,7 @@ pub(super) fn validate_structure(
             "the schema v2 connection state, FORWARD defaults, and exemptions are incoherent",
         ));
     }
+    // One definition per owned `docker:` source set (#65 stage 5).
+    source_sets(plan)?;
     Ok(typed(plan).cloned().collect())
 }

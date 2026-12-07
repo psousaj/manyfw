@@ -104,7 +104,7 @@ fn listed_as_emitted(plan: &TransactionPlan) -> Value {
             table["handle"] = json!(7);
             objects.push(json!({ "table": table }));
         }
-        for kind in ["chain", "rule"] {
+        for kind in ["chain", "set", "rule"] {
             if let Some(object) = command["add"].get(kind) {
                 objects.push(json!({ kind: object }));
             }
@@ -936,6 +936,7 @@ fn published_containers(
         })
         .collect();
     ContainerObservation {
+        addresses: Vec::new(),
         logical_identity: Some(LogicalIdentity {
             value: "docker:web".into(),
             source: manyfw_core::docker::IdentitySource::ManyfwLabel,
@@ -1575,5 +1576,6 @@ fn a_live_dnat_excluding_other_ingress_than_the_allow_is_drift() {
     assert!(detail.is_some(), "{detail:?}");
 }
 
+mod docker_source;
 mod nat;
 mod output;

@@ -604,3 +604,82 @@ fn a_denied_legacy_table_read_refuses_apply_and_is_unknown_to_forward_check() {
     )
     .unwrap();
 }
+
+/// The owned `docker:` source sets of a confirmed plan (#65 stage 5):
+/// `in_sync` only when every set holds what docker-sync would write now;
+/// flushed or unsynced sets are `unknown` (docker-sync health is `manyfw
+/// status`'s, #65 stage 8), a recreated network is drift.
+#[test]
+fn forward_check_never_reports_in_sync_while_a_docker_source_set_is_flushed_or_unsynced() {
+    use crate::nft_apply::docker_sync::tests::{container, docker, links, listing, plan};
+    let plan = plan();
+    let empty = listing(&plan);
+    let filled = {
+        let mut filled = empty.clone();
+        for object in filled["nftables"].as_array_mut().unwrap() {
+            if let Some(set) = object.get_mut("set") {
+                set["elem"] = json!(["172.21.0.5"]);
+            }
+        }
+        filled
+    };
+    let running = docker(vec![container("docker:web", "c-web", "172.21.0.5")]);
+    let report = |listing: &Value, observed: &DockerDiscoveryResult, index: u32| {
+        check_confirmed_plan_and_sets(
+            Ok(Some(confirmed(plan.clone()))),
+            |plan| NftBackend::verify_interrupted_plan(plan, listing),
+            |plan| check_source_sets(plan, observed, &links(index), Ok(Some(listing.clone()))),
+            |_| panic!("an INPUT-only plan has no FORWARD rule to check"),
+        )
+    };
+    // Synced: the plan has no FORWARD rule, and that is reported.
+    let synced = report(&filled, &running, 101);
+    assert_eq!(
+        synced.status,
+        Status::NoForwardRules,
+        "{:?}",
+        synced.details
+    );
+    // Not filled yet (docker-sync not running): unknown.
+    let unsynced = report(&empty, &running, 101);
+    assert_eq!(unsynced.status, Status::Unknown);
+    assert!(
+        unsynced.details[0].contains("has not synced it"),
+        "{:?}",
+        unsynced.details
+    );
+    assert!(!unsynced.is_success());
+    // Flushed because Docker is unreachable: unknown, never in sync.
+    let mut unreachable = running.clone();
+    unreachable.outcome = manyfw_core::docker::CollectionOutcome::Unavailable;
+    let flushed = report(&empty, &unreachable, 101);
+    assert_eq!(flushed.status, Status::Unknown);
+    assert!(
+        flushed.details[0].contains("admit nobody"),
+        "{:?}",
+        flushed.details
+    );
+    // The planned network's bridge recreated: drift.
+    let drift = report(&empty, &running, 102);
+    assert_eq!(drift.status, Status::Drifted);
+    assert!(
+        drift.details[0].contains("was recreated"),
+        "{:?}",
+        drift.details
+    );
+    // An unreadable live table: unknown.
+    let unreadable = check_confirmed_plan_and_sets(
+        Ok(Some(confirmed(plan.clone()))),
+        |plan| NftBackend::verify_interrupted_plan(plan, &filled),
+        |plan| {
+            check_source_sets(
+                plan,
+                &running,
+                &links(101),
+                Err(crate::nft_apply::backend_error("nft failed")),
+            )
+        },
+        |_| panic!("not reached"),
+    );
+    assert_eq!(unreadable.status, Status::Unknown);
+}

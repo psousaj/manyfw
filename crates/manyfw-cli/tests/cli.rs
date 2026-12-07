@@ -371,6 +371,31 @@ fn recover_requires_exactly_one_mode() {
     }
 }
 
+/// `docker-sync` (#65 stage 5) runs only as the watching service, and only
+/// where Apply may run (root in a marked disposable KVM guest): elsewhere it
+/// refuses before reading Docker or nftables.
+#[test]
+fn docker_sync_requires_watch_and_the_enforcement_environment() {
+    let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+        .args(["docker-sync"])
+        .output()
+        .expect("run manyfw docker-sync");
+    assert_eq!(output.status.code(), Some(2));
+    // SAFETY: geteuid reads the calling process' effective UID.
+    if unsafe { libc::geteuid() } == 0 && std::path::Path::new("/etc/manyfw-disposable-vm").exists()
+    {
+        return;
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+        .args(["docker-sync", "--watch"])
+        .output()
+        .expect("run manyfw docker-sync --watch");
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(diagnostic["status"], "error");
+    assert_eq!(diagnostic["stage"], "docker_sync");
+}
+
 #[test]
 fn apply_dry_run_refuses_without_opt_in_as_structured_json() {
     let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
@@ -700,7 +725,7 @@ fn plan_summary_json_is_unchanged_for_v1() {
 }
 
 #[test]
-fn plan_input_blocks_a_v2_policy_with_v2_only_shapes() {
+fn plan_input_blocks_no_v2_shape_as_not_yet_supported() {
     let policy = manyfw_core::parse_and_normalize(include_str!("../../../examples/manyfw-v2.toml"))
         .unwrap()
         .policy;
@@ -738,14 +763,15 @@ fn plan_input_blocks_a_v2_policy_with_v2_only_shapes() {
     let _ = std::fs::remove_file(&path);
     assert!(output.status.success());
     let bundle: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    // The empty snapshot blocks the plan (nothing observed), but since #65
+    // stage 5 (`docker:` sources) no v2 shape is blocked as not yet
+    // supported.
     let reasons = bundle["plan"]["applicability"]["Blocked"]["reasons"]
         .as_array()
-        .expect("the v2 plan is blocked");
+        .expect("the plan of an empty snapshot is blocked");
     let stages = reasons
         .iter()
         .filter_map(|reason| reason["NotYetSupported"]["stage"].as_u64())
         .collect::<std::collections::BTreeSet<_>>();
-    // Stages 3 (OUTPUT) and 4 (NAT) are planned; `docker:` sources stay
-    // blocked.
-    assert_eq!(stages, std::collections::BTreeSet::from([5]));
+    assert!(stages.is_empty(), "{stages:?}");
 }

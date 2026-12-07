@@ -130,6 +130,7 @@ fn golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::ObservationSnapsh
         )
         .collect::<Vec<_>>();
     docker_observation.containers.push(ContainerObservation {
+        addresses: Vec::new(),
         logical_identity: Some(LogicalIdentity {
             value: "docker:demo/web".into(),
             source: IdentitySource::ComposeLabels,
@@ -387,6 +388,7 @@ fn docker_published_port_fixture() -> (crate::NormalizedPolicy, snapshot::Observ
     docker_observation
         .containers
         .push(docker::ContainerObservation {
+            addresses: Vec::new(),
             logical_identity: Some(docker::LogicalIdentity {
                 value: "docker:demo/api".into(),
                 source: docker::IdentitySource::ComposeLabels,
@@ -661,6 +663,7 @@ fn failed_collection_outcome_cannot_be_reported_as_complete_coverage() {
     docker_observation
         .containers
         .push(docker::ContainerObservation {
+            addresses: Vec::new(),
             logical_identity: None,
             instance: docker::ContainerInstance {
                 id: "retained-instance".into(),
@@ -698,6 +701,7 @@ fn failed_collection_outcome_cannot_be_reported_as_complete_coverage() {
 fn endpoint_assessment_is_deterministic_and_sanitized() {
     let mut d = docker(docker::CollectionOutcome::Complete);
     d.containers.push(docker::ContainerObservation {
+        addresses: Vec::new(),
         logical_identity: Some(docker::LogicalIdentity {
             value: "docker:public/service secret".into(),
             source: docker::IdentitySource::ManyfwLabel,

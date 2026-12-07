@@ -1,7 +1,8 @@
 use super::{
     ForwardDrift, LiveLinks, NftBackend, STORE, TxResult, backend_error, check_allow_bridges,
-    check_forward_docker_targets_with, check_forward_exemptions, discover_live_docker,
-    plan_has_forward_rules, recovery_directory_metadata, verify_forward_nat,
+    check_forward_docker_targets_with, check_forward_exemptions, check_source_set_networks,
+    discover_live_docker, plan_has_docker_sources, plan_has_forward_rules,
+    recovery_directory_metadata, verify_forward_nat,
 };
 use manyfw_core::transaction::{
     TransactionError, TransactionPlan, TransactionRecord, TransactionState,
@@ -41,9 +42,17 @@ impl Report {
 }
 
 pub(crate) fn forward_check() -> Report {
-    check_confirmed_plan(
+    check_confirmed_plan_and_sets(
         NftBackend::require_guest().and_then(|()| latest_confirmed_record(Path::new(STORE), 0)),
         |plan| NftBackend.verify_owned_rules(plan),
+        |plan| {
+            check_source_sets(
+                plan,
+                &discover_live_docker(),
+                &manyfw_linux::link_dumps(),
+                NftBackend.owned_listing(),
+            )
+        },
         |plan| {
             check_forward_bindings(
                 plan,
@@ -110,9 +119,88 @@ pub(super) fn check_forward_bindings_for_tests(
     check_forward_bindings(plan, docker, links, delivery, |_| Ok(None))
 }
 
+/// What the owned `docker:` source sets of a confirmed plan hold (#65
+/// stage 5, ADR-0007 4.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SetHealth {
+    /// Every set holds what docker-sync would write now.
+    Synced,
+    /// A planned network was removed or recreated, or its bridge replaced:
+    /// the confirmed plan is stale.
+    Drift(String),
+    /// A set is flushed or not in sync: docker-sync is not running, has not
+    /// caught up, or cannot admit anybody. Never reported as in sync;
+    /// docker-sync's own health is `manyfw status`'s (#65 stage 8).
+    Unsynced(String),
+}
+
+/// Compares the live elements of the confirmed plan's owned `docker:`
+/// source sets with what docker-sync would write for the live Docker
+/// observation (the same decision, `docker_sync::desired_elements`).
+pub(super) fn check_source_sets(
+    plan: &TransactionPlan,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    links: &LiveLinks,
+    listing: TxResult<Option<serde_json::Value>>,
+) -> TxResult<SetHealth> {
+    if let Some(detail) = check_source_set_networks(plan, docker, links)? {
+        return Ok(SetHealth::Drift(detail));
+    }
+    let listing = listing?.ok_or_else(|| backend_error("the ManyFW table is missing"))?;
+    let live = super::docker_sync::source_set_elements(&listing)?;
+    let (desired, notes) = super::docker_sync::desired_elements(
+        &live,
+        Some(plan),
+        &Ok((docker.clone(), links.clone())),
+    );
+    if let Some(flushed) = notes.iter().find(|note| note.starts_with("flushing")) {
+        return Ok(SetHealth::Unsynced(format!(
+            "the docker: source sets admit nobody ({flushed}); docker-sync health is reported by `manyfw status` (#65 stage 8)"
+        )));
+    }
+    for (name, elements) in &live {
+        let wanted = desired.get(name).cloned().unwrap_or_default();
+        if *elements != wanted {
+            let render = |addresses: &std::collections::BTreeSet<std::net::IpAddr>| {
+                if addresses.is_empty() {
+                    "nothing".to_owned()
+                } else {
+                    addresses
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            };
+            return Ok(SetHealth::Unsynced(format!(
+                "docker: source set {name} holds {} while Docker shows {}: manyfw docker-sync has not synced it; its health is reported by `manyfw status` (#65 stage 8)",
+                render(elements),
+                render(&wanted)
+            )));
+        }
+    }
+    Ok(SetHealth::Synced)
+}
+
+/// The confirmed-plan check of a plan without `docker:` sources (tests).
+#[cfg(test)]
 fn check_confirmed_plan(
     record: TxResult<Option<TransactionRecord>>,
     verify_owned: impl FnOnce(&TransactionPlan) -> TxResult<()>,
+    check_targets: impl FnOnce(&TransactionPlan) -> TxResult<Option<String>>,
+) -> Report {
+    check_confirmed_plan_and_sets(
+        record,
+        verify_owned,
+        |_| panic!("a plan without docker: sources reads no set"),
+        check_targets,
+    )
+}
+
+fn check_confirmed_plan_and_sets(
+    record: TxResult<Option<TransactionRecord>>,
+    verify_owned: impl FnOnce(&TransactionPlan) -> TxResult<()>,
+    check_sets: impl FnOnce(&TransactionPlan) -> TxResult<SetHealth>,
     check_targets: impl FnOnce(&TransactionPlan) -> TxResult<Option<String>>,
 ) -> Report {
     let record = match record {
@@ -124,6 +212,21 @@ fn check_confirmed_plan(
         return Report::unknown(format!(
             "cannot verify the confirmed ManyFW-owned table: {error}"
         ));
+    }
+    // The owned `docker:` source sets (#65 stage 5): never `in_sync` while
+    // a set is flushed or unsynced.
+    if plan_has_docker_sources(&record.plan) {
+        match check_sets(&record.plan) {
+            Ok(SetHealth::Synced) => {}
+            Ok(SetHealth::Drift(detail)) => {
+                return Report {
+                    status: Status::Drifted,
+                    details: vec![detail],
+                };
+            }
+            Ok(SetHealth::Unsynced(detail)) => return Report::unknown(detail),
+            Err(error) => return Report::unknown(error),
+        }
     }
     if !plan_has_forward_rules(&record.plan) {
         return Report {

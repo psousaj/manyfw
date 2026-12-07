@@ -193,6 +193,7 @@ fn docker_native_nat_input() -> PlannerInput {
 
     let mut docker = input.observation.docker();
     docker.containers.push(docker::ContainerObservation {
+        addresses: Vec::new(),
         logical_identity: Some(docker::LogicalIdentity {
             value: "docker:web".into(),
             source: docker::IdentitySource::ManyfwLabel,

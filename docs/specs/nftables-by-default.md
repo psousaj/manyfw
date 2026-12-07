@@ -909,6 +909,50 @@ UFW (its INPUT drop policy) and firewalld (its undecided input policies).
 `v2_nat_collides_with_a_foreign_nft_dnat_on_a_real_capture` injects a
 foreign nft dnat of the entry's port into the native-nftables capture.
 
+### Schema v2 `docker:` sources (#65 stage 5)
+
+A schema v2 rule from a `docker:` identity (ADR-0007 4.6; allow-only) is
+planned on INPUT (to a `host:` destination) or FORWARD (to a `cidr:`/`zone:`
+one, plus INPUT where the destination may be delivered locally, as every
+`cidr:`/`zone:` destination). Its match is the planned networks' bridges
+(`iifname`), their subnets (`saddr`), and an owned set whose elements
+docker-sync maintains (`saddr @docker_src_…`). Decisions 1-22 apply
+unchanged, and the analysis takes the source as the planned subnets and
+bridges: every element docker-sync may add lies inside them, so that class
+is a sound superset of the admitted traffic (a foreign drop of any address
+of the subnet refuses the allow, though no container holds it yet).
+
+| # | Limit | Decision |
+| --- | --- | --- |
+| 23 | Locally generated traffic and a `docker:` source INPUT allow | Modelled: the local-origin path cannot reach it |
+
+**23. A `docker:` source's local-origin path (modelled).** Decision 2 puts
+OUTPUT and POSTROUTING on the path of every INPUT allow whose sources may be
+this host's: a planned Docker subnet always holds the bridge's gateway, an
+address of this host, so Docker's own masquerade of the subnet on
+POSTROUTING refused every such allow on every captured Docker host (decision
+1, the local path's source translation). A `docker:` source INPUT allow
+matches only its planned bridges by exact name, never `lo`, and locally
+generated traffic delivered to this host is looped back through `lo`: its
+INPUT ingress interface is `lo`, so the allow never matches it and the
+local-origin path is not analysed for it. The remote path (PREROUTING, then
+INPUT, arriving on the bridge) is analysed as for any allow. Soundness: a
+packet a local process sends to a local address takes the local route, whose
+device is the loopback device, and is received with that device as its
+input interface; VRF devices, which change that, are outside the supported
+scope (decision 4). The refinement is scoped to `docker:` sources (the shape
+this stage adds); a `zone:` with the same subnet and interfaces keeps
+decision 2 as before.
+
+Real captures (`v2_docker_sources_on_the_real_captures`, KVM run
+47245246082, docker0's `172.17.0.0/16` as the source): Docker's masquerade
+no longer refuses an INPUT allow; one to `host:self` still meets Docker's
+per-container raw PREROUTING drop (the named limit of allows that name no
+destination, below) and UFW's INPUT policy; one to the guest's
+`host:local-address:` passes every Docker capture; container egress to a
+remote network passes the iptables captures and meets the native capture's
+iptables-nft FORWARD drop policy.
+
 ### What remains
 
 - Decision 4: re-injection and local delivery outside the local routing
@@ -937,7 +981,8 @@ foreign nft dnat of the entry's port into the native-nftables capture.
   firewalld's later drops.
 - Source translation on the local path refuses an allow whose restricted
   source overlaps the translated subnet and includes an address of this host
-  (an allow from Docker's bridge subnet, which holds `172.17.0.1`).
+  (an allow from Docker's bridge subnet, which holds `172.17.0.1`), except a
+  `docker:` source INPUT allow (decision 23).
 - Older planner inputs carry flat rule observations only; they are lifted
   into one base chain per rule with rewrites unobserved. Destination, port,
   and interface matches outside the deciding hook never rule a rule out, and

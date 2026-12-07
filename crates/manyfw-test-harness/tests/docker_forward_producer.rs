@@ -196,6 +196,7 @@ fn snapshot(mode: &Mode) -> manyfw_core::snapshot::ObservationSnapshot {
         provenance: FieldProvenance::DockerInspection,
     };
     docker.containers = vec![ContainerObservation {
+        addresses: Vec::new(),
         logical_identity: Some(LogicalIdentity {
             value: "docker:issue51-web".into(),
             source: docker::IdentitySource::ManyfwLabel,
@@ -693,6 +694,7 @@ fn an_unidentified_container_still_blocks_a_v2_plan() {
             Ok(ContainerList {
                 collected_at: 10,
                 containers: vec![ContainerRecord {
+                    network_addresses: Vec::new(),
                     id: "stray-1".into(),
                     labels: IdentityLabels::default(),
                     state: "running".into(),

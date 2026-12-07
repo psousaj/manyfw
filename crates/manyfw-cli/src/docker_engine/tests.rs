@@ -178,6 +178,56 @@ fn discovery_projects_allowlisted_engine_data_and_preserves_dual_stack_bindings(
     assert!(!serialized.contains("not-allowlisted"));
 }
 
+/// Every network attachment is projected (#65 stage 5: a `docker:` source
+/// is matched by these addresses), published or not, and an empty IPv6
+/// address is not one.
+#[test]
+fn every_network_attachment_is_projected_published_or_not() {
+    let mut unpublished = inspection("container-2");
+    unpublished.network_settings.as_mut().unwrap().ports = None;
+    unpublished.host_config.as_mut().unwrap().port_bindings = None;
+    let api = FakeApi {
+        summaries: vec![summary("container-1"), summary("container-2")],
+        inspections: HashMap::from([
+            (
+                "container-1".into(),
+                Ok(protocol_inspection("container-1", "custom-overlay")),
+            ),
+            ("container-2".into(), Ok(unpublished)),
+        ]),
+        ..Default::default()
+    };
+    let result = DockerDiscovery::new(DockerEngineTransport::new(api), SystemClock).collect();
+    let attachments = |id: &str| {
+        result
+            .containers
+            .iter()
+            .find(|container| container.instance.id == id)
+            .unwrap()
+            .addresses
+            .iter()
+            .map(|address| (address.network.clone(), address.address.to_string()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        attachments("container-1"),
+        vec![
+            ("custom-overlay".to_owned(), "172.20.0.3".to_owned()),
+            ("custom-overlay".to_owned(), "2001:db8::3".to_owned()),
+        ]
+    );
+    assert_eq!(
+        attachments("container-2"),
+        vec![("bridge".to_owned(), "172.17.0.2".to_owned())]
+    );
+    let container = result
+        .containers
+        .iter()
+        .find(|container| container.instance.id == "container-2")
+        .unwrap();
+    assert!(container.observed_endpoints.is_empty());
+}
+
 #[test]
 fn docker_firewall_mode_comes_from_engine_info_and_unknowns_stay_unknown() {
     assert_eq!(

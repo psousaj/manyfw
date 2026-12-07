@@ -12,6 +12,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+mod docker_source;
+pub use docker_source::{
+    DOCKER_SOURCE_SET_PREFIX, DockerSourceNetwork, DockerSourceSet, SetElements,
+    check_docker_source_networks, desired_set_elements, docker_source_identity,
+    docker_source_set_family, docker_source_set_name, plan_docker_source_sets,
+};
 mod paths;
 pub use paths::{
     AddressType, BaseChainHook, Condition, ConntrackState, ForeignChain, ForeignRule,
@@ -552,6 +558,13 @@ pub enum PlanOperation {
         /// is the DNAT's. Empty otherwise, and then omitted from JSON.
         #[serde(default, skip_serializing_if = "boxed_vec_is_empty")]
         excluded_source_interfaces: Box<Vec<String>>,
+        /// Schema v2 `docker:` source (ADR-0007 4.6, #65 stage 5): the owned
+        /// set of this family whose elements `manyfw docker-sync` maintains,
+        /// with the planned networks. The rule matches the networks'
+        /// bridges (`source_interfaces`), their subnets (`source_subnets`),
+        /// and the set. Absent otherwise, and then omitted from JSON.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_set: Option<Box<DockerSourceSet>>,
     },
     /// Schema v2 connection state for one owned filter chain (ADR-0007 4.5),
     /// in RouterOS order: `ct state established,related accept`, then
@@ -1705,11 +1718,10 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     // default and explicit drops included, keeps the gates unless its
     // foreign ruleset is fully read (`ordered_by_analysis`).
     let v1_ordering_carve_out = verified_forward_drop_plan && input.policy.version == 1;
-    let policy_needs_docker = input
-        .policy
-        .rules
-        .iter()
-        .any(|rule| matches!(rule.destination, Selector::Docker(_)));
+    let policy_needs_docker = input.policy.rules.iter().any(|rule| {
+        matches!(rule.destination, Selector::Docker(_))
+            || matches!(rule.source, Selector::Docker(_))
+    });
     if policy_needs_docker
         && (docker_snapshot.completeness != crate::docker::Completeness::Complete
             || docker_snapshot.outcome != crate::docker::CollectionOutcome::Complete)
@@ -1939,6 +1951,37 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             unknowns.push(detail);
             continue;
         }
+        // Schema v2 `docker:` source (ADR-0007 4.6, #65 stage 5): allow
+        // only, never to a `docker:` destination, matched through the owned
+        // set of each family its planned networks have.
+        let mut source_sets = std::collections::BTreeMap::<AddressFamily, DockerSourceSet>::new();
+        if let Selector::Docker(selector) = &rule.source {
+            let planned = match v2_docker_source_refusal(rule) {
+                Some(detail) => Err(detail),
+                None => host_links(&host_snapshot)
+                    .and_then(|(interfaces, addresses)| {
+                        plan_docker_source_sets(selector, &docker_snapshot, interfaces, addresses)
+                    })
+                    .map_err(|reason| {
+                        format!(
+                            "rule {}: its docker: source cannot be planned: {reason}",
+                            rule.id
+                        )
+                    }),
+            };
+            match planned {
+                Ok(sets) => {
+                    source_sets = sets.into_iter().map(|set| (set.family, set)).collect();
+                }
+                Err(detail) => {
+                    reasons.push(BlockReason::Unknown {
+                        detail: detail.clone(),
+                    });
+                    unknowns.push(detail);
+                    continue;
+                }
+            }
+        }
         // Destination matches of each path (schema v2 `cidr:`/`zone:`
         // destinations only); empty for every other path.
         let mut destinations: Vec<DestinationMatch> = Vec::new();
@@ -2108,11 +2151,28 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 })
                 .collect();
         }
+        let mut planned_paths = paths.into_iter().zip(destinations).collect::<Vec<_>>();
+        // A `docker:` source is planned for the families its networks have.
+        if matches!(rule.source, Selector::Docker(_)) {
+            planned_paths.retain(|((family, ..), _)| source_sets.contains_key(family));
+            if planned_paths.is_empty() {
+                let detail = format!(
+                    "rule {}: the networks of its docker: source and its destination and protocol share no address family",
+                    rule.id
+                );
+                reasons.push(BlockReason::Unknown {
+                    detail: detail.clone(),
+                });
+                unknowns.push(detail);
+                continue;
+            }
+        }
         for (
             (family, path, host_port, container_port, publication, host_address, targets),
             (destination_subnets, destination_interfaces),
-        ) in paths.into_iter().zip(destinations)
+        ) in planned_paths
         {
+            let source_set = source_sets.get(&family).cloned();
             // v1 keeps refusing every FORWARD allow; schema v2 plans allows
             // and drops there (ADR-0007 4.4), but not rejects.
             if path == PacketPath::Forward && rule.action != Action::Deny {
@@ -2266,7 +2326,10 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                     backend.capabilities.conntrack,
                 );
             }
-            if rule.uses_interface_selector(&input.policy) || !destination_interfaces.is_empty() {
+            if rule.uses_interface_selector(&input.policy)
+                || !destination_interfaces.is_empty()
+                || source_set.is_some()
+            {
                 require_capability(
                     &mut reasons,
                     &mut unknowns,
@@ -2323,7 +2386,23 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             } else {
                 BTreeSet::new()
             };
-            let source_interfaces = rule_source_interfaces(&input.policy, &rule.source);
+            // A `docker:` source matches its planned networks' bridges and
+            // subnets besides its set (ADR-0007 4.6): the set only narrows
+            // what the plan admits, and the conflict analysis reads these
+            // matches, a superset of every element docker-sync may add.
+            let (source_interfaces, source_subnets) = match &source_set {
+                Some(set) => (
+                    set.bridges()
+                        .into_iter()
+                        .map(InterfaceSelector::Exact)
+                        .collect::<Vec<_>>(),
+                    set.subnets(),
+                ),
+                None => (
+                    rule_source_interfaces(&input.policy, &rule.source),
+                    rule_source_subnets(&input.policy, &rule.source, family),
+                ),
+            };
             if !excluded_source_interfaces.is_empty()
                 && !source_interfaces.is_empty()
                 && source_interfaces.iter().all(|selector| {
@@ -2347,7 +2426,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 rule_id: rule.id.clone(),
                 source: rule.source.clone(),
                 source_interfaces,
-                source_subnets: Box::new(rule_source_subnets(&input.policy, &rule.source, family)),
+                source_subnets: Box::new(source_subnets),
                 destination: rule.destination.clone(),
                 priority: rule.priority,
                 requires_dnat_original_destination: false,
@@ -2368,6 +2447,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 excluded_source_interfaces: Box::new(
                     excluded_source_interfaces.into_iter().collect(),
                 ),
+                source_set: source_set.map(Box::new),
             });
         }
     }
@@ -2819,6 +2899,11 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     {
         explanations.push(MANAGED_NAT_EXPLANATION.into());
         explanations.extend(operations.iter().filter_map(translation_summary));
+    }
+    let source_sets = docker_source_sets(&operations);
+    if !source_sets.is_empty() {
+        explanations.push(MANAGED_DOCKER_SOURCE_EXPLANATION.into());
+        explanations.extend(source_sets.iter().map(docker_source_summary));
     }
     if backend.observation.backend == BackendKind::Nftables {
         explanations.push(
@@ -3272,9 +3357,11 @@ fn rule_families(policy: &NormalizedPolicy, rule: &crate::Rule) -> Vec<AddressFa
                 zone.subnets.iter().map(family_of).collect()
             }
         }),
-        // Schema v2 `any`: every IPv4 and IPv6 address.
-        Selector::Any => Some(both()),
-        Selector::Identity(_) | Selector::Docker(_) | Selector::Host(_) => None,
+        // Schema v2 `any`: every IPv4 and IPv6 address. A schema v2
+        // `docker:` source (#65 stage 5) spans both here; its operations are
+        // then kept for the families its planned networks have.
+        Selector::Any | Selector::Docker(_) => Some(both()),
+        Selector::Identity(_) | Selector::Host(_) => None,
     };
     let families = match (protocol, source) {
         (Some(protocol), Some(source)) => protocol.intersection(&source).copied().collect(),
@@ -4254,6 +4341,7 @@ fn v2_only_rule_shape(
 fn v2_schema_shape(source: &Selector, destination: &Selector) -> Option<&'static str> {
     match (source, destination) {
         (Selector::Host(_), _) => Some("a host: source (locally generated traffic, OUTPUT)"),
+        (Selector::Docker(_), _) => Some("a docker: source"),
         (_, Selector::Any) => Some("an any destination"),
         (Selector::Any, _) => Some("an any source"),
         (_, Selector::Zone(_)) => Some("a zone: destination"),
@@ -4410,23 +4498,163 @@ pub(crate) fn unsupported_operation_shape(operation: &PlanOperation) -> Option<(
     }
 }
 
+/// The selector shapes a later #65 stage implements. Since stage 5 none:
+/// every schema v2 selector shape (stages 2 to 5) is planned, and the
+/// remaining refusals are shape rules of their own (`v2_schema_shape`,
+/// `output_shape_violation`, `docker_source_shape_violation`). The typed
+/// `BlockReason::NotYetSupported` stays for a later stage that needs it.
 fn v2_only_selector_shape(
-    rule_id: &str,
-    source: &Selector,
-    destination: &Selector,
+    _rule_id: &str,
+    _source: &Selector,
+    _destination: &Selector,
 ) -> Option<(u32, String)> {
-    let (stage, shape) = match (source, destination) {
-        (Selector::Docker(_), _) => (5, "a docker: source"),
-        // Stages 2 and 3 (an `any` source, a `zone:`/`cidr:` destination, a
-        // `host:` source and an `any` destination on OUTPUT) are planned for
-        // schema v2 policies.
-        _ => return None,
-    };
-    Some((
-        stage,
-        format!("rule {rule_id}: {shape} is not yet supported (#65 stage {stage})"),
-    ))
+    None
 }
+
+/// Why a schema v2 rule with a `docker:` source cannot be planned whatever
+/// Docker shows (ADR-0007 4.4, 4.6): only `allow` is accepted (a deny or
+/// reject would miss the address a new or recreated container gets), and
+/// container-to-container traffic (a `docker:` destination) is out of scope.
+fn v2_docker_source_refusal(rule: &crate::Rule) -> Option<String> {
+    if rule.action != Action::Allow {
+        return Some(format!(
+            "rule {}: a docker: source is allow-only (ADR-0007 4.6): a {} would miss the address a new or recreated container gets",
+            rule.id,
+            match rule.action {
+                Action::Reject => "reject",
+                _ => "deny",
+            }
+        ));
+    }
+    match rule.destination {
+        Selector::Docker(_) => Some(format!(
+            "rule {}: a docker: source to a docker: destination is container-to-container traffic, which is out of scope (ADR-0007)",
+            rule.id
+        )),
+        Selector::Any => Some(format!(
+            "rule {}: the bare selector any is a destination only with a host: source; name host:self or a specific destination",
+            rule.id
+        )),
+        _ => None,
+    }
+}
+
+/// The shape rules of a `docker:` source operation (ADR-0007 4.6, #65 stage
+/// 5), whatever produced the plan: an INPUT or FORWARD allow, never to a
+/// `docker:` or `any` destination, carrying a well-formed owned set of its
+/// own family whose networks' bridges and subnets are exactly its source
+/// interfaces and source networks, and no publication match. An operation
+/// with any other source carries no set.
+pub fn docker_source_shape_violation(operation: &PlanOperation) -> Option<String> {
+    let PlanOperation::EnsureRule {
+        rule_id,
+        source,
+        destination,
+        path,
+        family,
+        action,
+        source_interfaces,
+        source_subnets,
+        excluded_source_interfaces,
+        publication,
+        container_targets,
+        host_port,
+        container_port,
+        source_set,
+        ..
+    } = operation
+    else {
+        return None;
+    };
+    let Selector::Docker(selector) = source else {
+        return source_set
+            .is_some()
+            .then(|| format!("rule {rule_id}: only a docker: source carries an owned source set"));
+    };
+    let violation = if *action != Action::Allow {
+        "a docker: source is allow-only (ADR-0007 4.6)"
+    } else if matches!(destination, Selector::Docker(_) | Selector::Any) {
+        "a docker: source never has a docker: or any destination"
+    } else if !matches!(path, PacketPath::Input | PacketPath::Forward) {
+        "a docker: source is planned on INPUT or FORWARD only"
+    } else if publication.is_some()
+        || !container_targets.is_empty()
+        || host_port.is_some()
+        || container_port.is_some()
+        || !excluded_source_interfaces.is_empty()
+    {
+        "a docker: source matches no publication"
+    } else {
+        match source_set.as_deref() {
+            None => "a docker: source carries its owned source set",
+            Some(set)
+                if !set.is_well_formed()
+                    || set.family != *family
+                    || set.identity != docker_source_identity(selector)
+                    || source_subnets.as_slice() != set.subnets().as_slice()
+                    || *source_interfaces
+                        != set
+                            .bridges()
+                            .into_iter()
+                            .map(InterfaceSelector::Exact)
+                            .collect::<Vec<_>>() =>
+            {
+                "a docker: source's set, bridges, and subnets must be the planned ones"
+            }
+            Some(_) => return None,
+        }
+    };
+    Some(format!("rule {rule_id}: {violation}"))
+}
+
+/// Every owned `docker:` source set the operations use, deduplicated, in
+/// name order (ADR-0007 4.6): what Apply declares in `inet manyfw`, what
+/// `manyfw docker-sync` maintains, and what Apply and the dry run list.
+pub fn docker_source_sets(operations: &[PlanOperation]) -> Vec<DockerSourceSet> {
+    operations
+        .iter()
+        .filter_map(|operation| match operation {
+            PlanOperation::EnsureRule {
+                source_set: Some(set),
+                ..
+            } => Some((**set).clone()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// One line for the operator about an owned `docker:` source set.
+pub fn docker_source_summary(set: &DockerSourceSet) -> String {
+    format!(
+        "docker: source {} ({}) is matched by owned set {} on Docker network(s) {} (bridge(s) {}; subnet(s) {}); manyfw docker-sync maintains its elements, and it admits nobody until docker-sync has filled it",
+        set.identity,
+        match set.family {
+            AddressFamily::Ipv4 => "IPv4",
+            AddressFamily::Ipv6 => "IPv6",
+        },
+        set.name,
+        set.networks
+            .iter()
+            .map(|network| network.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        set.networks
+            .iter()
+            .map(|network| format!("{} ifindex {}", network.bridge.name, network.bridge.ifindex))
+            .collect::<Vec<_>>()
+            .join(", "),
+        set.subnets()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+/// What a plan with `docker:` sources says about them (ADR-0007 4.6).
+pub const MANAGED_DOCKER_SOURCE_EXPLANATION: &str = "ManyFW docker: sources are allow-only rules matching the planned Docker networks' bridges (iifname), their subnets (saddr), and an owned set per identity and family in inet manyfw (saddr @docker_src_<digest>_v4/_v6). Apply declares the sets empty; manyfw docker-sync adds and deletes only their elements, only addresses of the identity's running containers inside the planned subnets, and empties them (deletes every element: nobody admitted) when Docker is unreachable, its event stream breaks, a planned bridge disappears, or a planned network is recreated. The sets' declarations are owned state; their elements are excluded from the binding, the checkpoint, rollback, and verification. A container that reuses an address before docker-sync processes the event that freed it may be admitted briefly";
 
 /// Schema v2 resolves exactly `host:self` and `host:local-address:<ip>`
 /// (ADR-0007 4.2); any other v2 host id is unresolved. v1 keeps planning

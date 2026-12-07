@@ -10,6 +10,7 @@ fn snapshot_for_identities(identities: &[&str]) -> snapshot::ObservationSnapshot
             .iter()
             .enumerate()
             .map(|(index, identity)| docker::ContainerObservation {
+                addresses: Vec::new(),
                 logical_identity: Some(docker::LogicalIdentity {
                     value: (*identity).into(),
                     source: docker::IdentitySource::ComposeLabels,
@@ -140,6 +141,7 @@ fn explain_golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::Observati
             finished_at: 20,
         },
         containers: vec![ContainerObservation {
+            addresses: Vec::new(),
             logical_identity: Some(LogicalIdentity {
                 value: "docker:demo/web".into(),
                 source: IdentitySource::ComposeLabels,
@@ -495,6 +497,7 @@ fn ipv6_host_bindings_are_bracketed_in_terminal_details() {
 #[test]
 fn non_running_container_never_produces_an_observed_runtime_path() {
     let container_for = |lifecycle, operational_status| docker::ContainerObservation {
+        addresses: Vec::new(),
         logical_identity: None,
         instance: docker::ContainerInstance {
             id: "instance-id".into(),
