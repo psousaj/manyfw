@@ -814,3 +814,120 @@ fn host_allow_bundle() -> serde_json::Value {
     let plan = Planner::plan(&input);
     serde_json::json!({"input": input, "plan": plan})
 }
+
+/// A writer that records what was written and how much of it was flushed.
+struct RecordingStderr {
+    written: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    flushed: std::rc::Rc<std::cell::Cell<usize>>,
+    fail: bool,
+}
+
+impl std::io::Write for RecordingStderr {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if self.fail {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        }
+        self.written.borrow_mut().extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flushed.set(self.written.borrow().len());
+        Ok(())
+    }
+}
+
+fn dns_warning() -> manyfw_core::backend::OutputCutWarning {
+    manyfw_core::backend::OutputCutWarning {
+        rule_id: "no-dns".into(),
+        service: manyfw_core::backend::OutputService::Dns,
+        families: vec![manyfw_core::backend::AddressFamily::Ipv4],
+        detail: "it matches UDP port 53 to any address; the stub resolver in /etc/resolv.conf (127.0.0.53) is local, so its upstream servers may be any address".into(),
+    }
+}
+
+/// #65 stage-3 audit, item 7: Apply writes the OUTPUT warnings (text and
+/// the structured form) to stderr and flushes them before the transaction
+/// starts, so the operator has them even when submission then fails.
+#[test]
+fn output_warnings_are_flushed_before_apply_starts_even_when_it_fails() {
+    let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let flushed = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut stderr = RecordingStderr {
+        written: written.clone(),
+        flushed: flushed.clone(),
+        fail: false,
+    };
+    let warning = dns_warning();
+    let lines = vec![
+        warning.rendered(),
+        "OUTPUT denies apply to new connections from this host".to_owned(),
+    ];
+    let started = std::cell::Cell::new(false);
+    let result: Result<(), Box<dyn std::error::Error>> = super::start_after_output_warnings(
+        &mut stderr,
+        &lines,
+        std::slice::from_ref(&warning),
+        || {
+            started.set(true);
+            // By submission, every warning is written and flushed.
+            let text = String::from_utf8(written.borrow().clone()).unwrap();
+            assert_eq!(flushed.get(), written.borrow().len());
+            assert!(
+                text.contains("warning: output deny rule no-dns may cut DNS"),
+                "{text}"
+            );
+            assert!(text.contains("warning: OUTPUT denies apply"), "{text}");
+            Err("nft submission failed after the batch was handed over".into())
+        },
+    );
+    assert!(started.get());
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "nft submission failed after the batch was handed over"
+    );
+    // The structured line is the typed warning list.
+    let text = String::from_utf8(written.borrow().clone()).unwrap();
+    let structured = text
+        .lines()
+        .find(|line| line.starts_with('{'))
+        .expect("a structured line");
+    let value: serde_json::Value = serde_json::from_str(structured).unwrap();
+    assert_eq!(
+        value["output_warnings"],
+        serde_json::to_value(vec![warning]).unwrap()
+    );
+}
+
+#[test]
+fn apply_without_output_warnings_writes_nothing_and_a_write_failure_refuses_it() {
+    let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut quiet = RecordingStderr {
+        written: written.clone(),
+        flushed: std::rc::Rc::new(std::cell::Cell::new(0)),
+        fail: false,
+    };
+    let started: Result<u8, Box<dyn std::error::Error>> =
+        super::start_after_output_warnings(&mut quiet, &[], &[], || Ok(7));
+    assert_eq!(started.unwrap(), 7);
+    assert!(written.borrow().is_empty());
+    // A warning the operator cannot be shown is a refusal before mutation:
+    // the transaction never starts.
+    let mut broken = RecordingStderr {
+        written: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+        flushed: std::rc::Rc::new(std::cell::Cell::new(0)),
+        fail: true,
+    };
+    let started = std::cell::Cell::new(false);
+    let result: Result<(), Box<dyn std::error::Error>> = super::start_after_output_warnings(
+        &mut broken,
+        &[dns_warning().rendered()],
+        &[dns_warning()],
+        || {
+            started.set(true);
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert!(!started.get());
+}

@@ -872,6 +872,13 @@ class RecoverySuiteContractTests(unittest.TestCase):
         text = self.suite_text()
         self.assertIn('source "$KVM_DIR/lib/v2-output.sh"', text)
         self.assertRegex(text, r'(?m)^v2_output_deny_scenario$')
+        # The confirmed checkpoint with the output chain is restored too.
+        self.assertIn('v2_output_checkpoint_rollback', acceptance.V2_OUTPUT_RECOVERY)
+        # The egress verdicts come from the tested classifier, never from a
+        # shell pattern over the probe's output.
+        library = self.V2_OUTPUT_LIBRARY.read_text(encoding='utf-8')
+        self.assertIn('"$KVM_DIR/lib/output-egress.py"', library)
+        self.assertNotIn('ConnectionRefusedError', library)
 
     def test_submitter_death_scenario_is_required_and_marked(self):
         name = 'cli_kill_before_commit_kills_submitter'

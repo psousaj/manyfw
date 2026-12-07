@@ -42,7 +42,8 @@ V2_FORWARD_RECOVERY = {f'v2_forward_default_{scenario}_{mode}'
 # Issue #65 stage 3: schema v2 OUTPUT (a deny of this host's own egress with
 # its DNS-cut warning, other egress and SSH management unaffected; the output
 # chain's timeout rollback restoring egress).
-V2_OUTPUT_RECOVERY = {'v2_output_deny_with_warning', 'v2_output_timeout_rollback'}
+V2_OUTPUT_RECOVERY = {'v2_output_deny_with_warning', 'v2_output_timeout_rollback',
+                      'v2_output_checkpoint_rollback'}
 RECOVERY = (SEAM3_RECOVERY | ISSUE55_RECOVERY | V2_FORWARD_RECOVERY
             | V2_OUTPUT_RECOVERY) | set('''partial_apply ambiguous_apply_commit_recovered cli_kill_after_batch
 cli_kill_before_commit_kills_submitter

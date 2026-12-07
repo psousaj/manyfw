@@ -41,6 +41,29 @@ fn output_rule(action: Action, destination: &str, port: u16, interfaces: &[&str]
     }
 }
 
+/// [`output_rule`] from `host:local-address:<source>` (tcp 80 to
+/// 203.0.113.0/24).
+fn local_address_rule(action: Action, source: &str) -> PlanOperation {
+    let mut operation = output_rule(action, "203.0.113.0/24", 80, &[]);
+    if let PlanOperation::EnsureRule {
+        source: selector,
+        source_subnets,
+        ports,
+        ..
+    } = &mut operation
+    {
+        *selector = crate::Selector::Host(format!("local-address:{source}"));
+        **source_subnets = vec![ipnet::IpNet::from(source.parse::<IpAddr>().unwrap())];
+        if action == Action::Allow {
+            *ports = PortScope::Specific(vec![PortRange {
+                start: 443,
+                end: 443,
+            }]);
+        }
+    }
+    operation
+}
+
 fn output_allow() -> PlanOperation {
     output_rule(Action::Allow, "203.0.113.0/24", 443, &[])
 }
@@ -121,7 +144,9 @@ fn an_output_allow_meets_drops_on_output_and_postrouting_only() {
             "{guard:?}"
         );
     }
-    // A source this host does not hold, when its local sources are known.
+    // A source this host does not hold: a `host:self` allow is emitted
+    // without a source predicate, so it is analysed for every source (#65
+    // stage-3 audit, item 9); a `host:local-address:` allow only for its own.
     let foreign_source = m(Condition::SourceAddress {
         negated: false,
         networks: vec!["10.9.9.9/32".parse().unwrap()],
@@ -132,7 +157,17 @@ fn an_output_allow_meets_drops_on_output_and_postrouting_only() {
         0,
         vec![rule(1, with(vec![foreign_source], drop_items(443)))],
     )];
-    assert!(analysed(output_allow(), chains.clone()).is_empty());
+    assert_eq!(
+        codes(&analysed(output_allow(), chains.clone())),
+        BTreeSet::from(["foreign_drop_conflict"])
+    );
+    assert!(
+        analysed(
+            local_address_rule(Action::Allow, "192.0.2.10"),
+            chains.clone()
+        )
+        .is_empty()
+    );
     // Unknown local sources keep every source, and say so.
     let mut unknown = ruleset(chains);
     unknown.local_sources = Some(LocalSources {
@@ -493,4 +528,436 @@ fn a_reroute_after_the_output_chain_bypasses_a_deny_that_names_interfaces() {
         )
         .is_empty()
     );
+}
+
+fn set_saddr(address: &str) -> RuleItem {
+    s(Statement::Rewrite {
+        field: RewriteField::SourceAddress,
+        address: Some(address.parse().unwrap()),
+        port: None,
+        detail: format!("ip saddr set {address}"),
+    })
+}
+
+fn set_mark() -> RuleItem {
+    s(Statement::Rewrite {
+        field: RewriteField::Other,
+        address: None,
+        port: None,
+        detail: "meta mark set 0x1".into(),
+    })
+}
+
+fn oifname(name: &str) -> RuleItem {
+    m(Condition::OutputInterface {
+        negated: false,
+        names: vec![name.into()],
+    })
+}
+
+/// A chain on OUTPUT of unknown priority.
+fn unplaced(name: &str, rules: Vec<ForeignRule>) -> ForeignChain {
+    let mut chain = base(name, Hook::Output, 0, rules);
+    chain.base.as_mut().unwrap().priority = None;
+    chain
+}
+
+/// #65 stage-3 audit, item 1: a `host:local-address:` deny matches the
+/// source the process chose; a source change of its traffic before ManyFW's
+/// chain bypasses it. A deny naming no source (`host:self`) is not
+/// concerned, nor is a change of other traffic.
+#[test]
+fn an_early_source_rewrite_bypasses_a_source_restricted_output_deny() {
+    let deny = |source: Option<&str>, chain: ForeignChain| {
+        let operation = match source {
+            Some(address) => local_address_rule(Action::Deny, address),
+            None => output_rule(Action::Deny, "203.0.113.0/24", 80, &[]),
+        };
+        analyze_deny_bypasses(&[operation], &ruleset(vec![chain]))
+    };
+    for chain in [
+        base(
+            "raw",
+            Hook::Output,
+            -300,
+            vec![rule(1, with(dport(80), vec![set_saddr("192.0.2.99")]))],
+        ),
+        // The same priority as ManyFW's: it may run first.
+        base(
+            "tie",
+            Hook::Output,
+            -180,
+            vec![rule(1, with(dport(80), vec![set_saddr("192.0.2.99")]))],
+        ),
+        unplaced(
+            "unplaced",
+            vec![rule(1, with(dport(80), vec![set_saddr("192.0.2.99")]))],
+        ),
+    ] {
+        let found = deny(Some("192.0.2.10"), chain.clone());
+        assert_eq!(
+            codes(&found),
+            BTreeSet::from(["foreign_translation_bypass"]),
+            "{}: {found:?}",
+            chain.name
+        );
+        assert!(
+            found[0]
+                .detail
+                .contains("may change the source the process chose"),
+            "{found:?}"
+        );
+        assert!(deny(None, chain.clone()).is_empty(), "{}", chain.name);
+    }
+    // Traffic the deny does not match, or a change after ManyFW's chain
+    // (for a deny naming no output interface).
+    for chain in [
+        base(
+            "raw",
+            Hook::Output,
+            -300,
+            vec![rule(1, with(dport(8080), vec![set_saddr("192.0.2.99")]))],
+        ),
+        base(
+            "mangle",
+            Hook::Output,
+            -150,
+            vec![rule(1, with(dport(80), vec![set_saddr("192.0.2.99")]))],
+        ),
+    ] {
+        assert!(
+            deny(Some("192.0.2.10"), chain.clone()).is_empty(),
+            "{}",
+            chain.name
+        );
+    }
+}
+
+/// #65 stage-3 audit, item 1: a source change after ManyFW's chain may
+/// reroute the packet (source-based policy routing), like a destination or
+/// mark change: it bypasses a deny that names output interfaces.
+#[test]
+fn a_late_source_rewrite_reroutes_past_a_deny_that_names_interfaces() {
+    let chain = base(
+        "mangle",
+        Hook::Output,
+        -150,
+        vec![rule(1, with(dport(80), vec![set_saddr("192.0.2.99")]))],
+    );
+    let found = analyze_deny_bypasses(
+        &[output_rule(Action::Deny, "203.0.113.0/24", 80, &["eth1"])],
+        &ruleset(vec![chain.clone()]),
+    );
+    assert_eq!(
+        codes(&found),
+        BTreeSet::from(["foreign_translation_bypass"]),
+        "{found:?}"
+    );
+    assert!(
+        found[0].detail.contains("may reroute the traffic"),
+        "{found:?}"
+    );
+    assert!(
+        analyze_deny_bypasses(
+            &[output_rule(Action::Deny, "203.0.113.0/24", 80, &[])],
+            &ruleset(vec![chain]),
+        )
+        .is_empty()
+    );
+}
+
+/// #65 stage-3 audit, item 1: for an allow, a source change on OUTPUT after
+/// ManyFW's chain may reroute the packet, so a later drop on another output
+/// interface is no longer ruled out by the interface the allow names.
+#[test]
+fn a_late_source_rewrite_widens_an_output_allows_interface() {
+    let zone = output_rule(Action::Allow, "203.0.113.0/24", 443, &["eth1"]);
+    let drop_on_eth9 = base(
+        "filter",
+        Hook::Output,
+        0,
+        vec![rule(2, with(vec![oifname("eth9")], drop_items(443)))],
+    );
+    assert!(analysed(zone.clone(), vec![drop_on_eth9.clone()]).is_empty());
+    let found = analysed(
+        zone,
+        vec![
+            base(
+                "mangle",
+                Hook::Output,
+                -150,
+                vec![rule(1, vec![set_saddr("192.0.2.10")])],
+            ),
+            drop_on_eth9,
+        ],
+    );
+    assert_eq!(
+        codes(&found),
+        BTreeSet::from(["foreign_drop_possible_conflict"]),
+        "{found:?}"
+    );
+}
+
+/// #65 stage-3 audit, item 2: a route chain at ManyFW's priority (-180) or
+/// of unknown priority may run after it: its mark may reroute traffic onto
+/// an interface the deny names. The same chain is no bypass for a deny that
+/// names none (a mark changes no addressed destination), and a mark that
+/// provably runs first (-200) only changes the route the deny then sees.
+#[test]
+fn a_mark_at_an_unordered_priority_is_evaluated_after_the_output_chain_too() {
+    let analyse = |interfaces: &[&str], chain: ForeignChain| {
+        analyze_deny_bypasses(
+            &[output_rule(Action::Deny, "203.0.113.0/24", 80, interfaces)],
+            &ruleset(vec![chain]),
+        )
+    };
+    for chain in [
+        base(
+            "route",
+            Hook::Output,
+            -180,
+            vec![rule(1, with(dport(80), vec![set_mark()]))],
+        ),
+        unplaced("route", vec![rule(1, with(dport(80), vec![set_mark()]))]),
+    ] {
+        let found = analyse(&["eth1"], chain.clone());
+        assert_eq!(
+            codes(&found),
+            BTreeSet::from(["foreign_translation_bypass"]),
+            "{found:?}"
+        );
+        assert!(
+            found[0].detail.contains("may reroute the traffic"),
+            "{found:?}"
+        );
+        assert!(analyse(&[], chain).is_empty());
+    }
+    // The later evaluation starts from every output interface: a chain at
+    // -180 that marks only traffic leaving through eth9 may still reroute it
+    // onto eth1 after ManyFW's chain decided it on eth9.
+    let found = analyse(
+        &["eth1"],
+        base(
+            "route",
+            Hook::Output,
+            -180,
+            vec![rule(
+                1,
+                with(with(vec![oifname("eth9")], dport(80)), vec![set_mark()]),
+            )],
+        ),
+    );
+    assert_eq!(
+        codes(&found),
+        BTreeSet::from(["foreign_translation_bypass"]),
+        "{found:?}"
+    );
+    assert!(
+        analyse(
+            &["eth1"],
+            base(
+                "early",
+                Hook::Output,
+                -200,
+                vec![rule(1, with(dport(80), vec![set_mark()]))],
+            ),
+        )
+        .is_empty()
+    );
+}
+
+/// #65 stage-3 audit, item 3: a destination rewrite after ManyFW's chain
+/// that may make the allowed traffic local reroutes it onto lo (then
+/// PREROUTING and INPUT), where a local-type drop may meet it. Refused; a
+/// rewrite to a known non-local address keeps the non-local type.
+#[test]
+fn a_late_rewrite_to_a_local_destination_refuses_an_output_allow() {
+    let set_daddr = |address: Option<&str>| {
+        s(Statement::Rewrite {
+            field: RewriteField::DestinationAddress,
+            address: address.map(|value| value.parse().unwrap()),
+            port: None,
+            detail: format!("ip daddr set {}", address.unwrap_or("@map")),
+        })
+    };
+    let local_drop = base(
+        "filter",
+        Hook::Postrouting,
+        0,
+        vec![rule(
+            2,
+            with(
+                vec![m(Condition::DestinationType {
+                    negated: false,
+                    types: vec![AddressType::Local],
+                })],
+                drop_items(443),
+            ),
+        )],
+    );
+    for target in [Some("192.0.2.10"), Some("127.0.0.1"), None] {
+        let found = analysed(
+            output_allow(),
+            vec![
+                base(
+                    "mangle",
+                    Hook::Output,
+                    -150,
+                    vec![rule(1, with(dport(443), vec![set_daddr(target)]))],
+                ),
+                local_drop.clone(),
+            ],
+        );
+        assert_eq!(
+            codes(&found),
+            BTreeSet::from(["foreign_drop_possible_conflict"]),
+            "{target:?}: {found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|finding| finding.detail.contains("to local delivery")),
+            "{target:?}: {found:?}"
+        );
+    }
+    assert!(
+        analysed(
+            output_allow(),
+            vec![
+                base(
+                    "mangle",
+                    Hook::Output,
+                    -150,
+                    vec![rule(
+                        1,
+                        with(dport(443), vec![set_daddr(Some("198.51.100.5"))])
+                    )],
+                ),
+                local_drop,
+            ],
+        )
+        .is_empty()
+    );
+}
+
+/// #65 stage-3 audit, item 4: the owner's conntrack scope restricts what an
+/// allow is analysed for, not a deny: an untracked packet reaches a deny's
+/// rules (only established and related ones are accepted first), so a port
+/// rewrite guarded by `ct state untracked` before the deny bypasses it.
+#[test]
+fn deny_walks_start_from_every_conntrack_state() {
+    let untracked = m(Condition::ConntrackState {
+        negated: false,
+        states: vec![ConntrackState::Untracked],
+    });
+    let mut udp = output_rule(Action::Deny, "203.0.113.0/24", 53, &[]);
+    if let PlanOperation::EnsureRule { protocol, .. } = &mut udp {
+        *protocol = Protocol::Udp;
+    }
+    let rewrite = vec![rule(
+        1,
+        with(
+            with(vec![untracked.clone()], udp_dport(53)),
+            vec![s(Statement::Rewrite {
+                field: RewriteField::DestinationPort,
+                address: None,
+                port: Some(5353),
+                detail: "udp dport set 5353".into(),
+            })],
+        ),
+    )];
+    let found = analyze_deny_bypasses(
+        &[udp.clone()],
+        &ruleset(vec![base("ct", Hook::Output, -190, rewrite.clone())]),
+    );
+    assert_eq!(
+        codes(&found),
+        BTreeSet::from(["foreign_translation_bypass"]),
+        "{found:?}"
+    );
+    // An allow keeps the owner's scope: the same rewrite meets none of the
+    // connections it admits.
+    let mut allow = udp;
+    if let PlanOperation::EnsureRule { action, .. } = &mut allow {
+        *action = Action::Allow;
+    }
+    assert!(analysed(allow, vec![base("ct", Hook::Output, -190, rewrite)]).is_empty());
+    // The FORWARD deny's walk too: an untracked-only redirect on PREROUTING
+    // after conntrack.
+    let found = analyze_deny_bypasses(
+        &[super::forward_deny()],
+        &ruleset(vec![base(
+            "ct",
+            Hook::Prerouting,
+            -190,
+            vec![rule(
+                1,
+                with(
+                    with(vec![untracked], dport(80)),
+                    vec![super::redirect(3128)],
+                ),
+            )],
+        )]),
+    );
+    assert_eq!(
+        codes(&found),
+        BTreeSet::from(["foreign_translation_bypass"]),
+        "{found:?}"
+    );
+}
+
+/// #65 stage-3 audit, item 9: an IPv6 `host:self` allow is emitted without a
+/// source predicate, so it also admits packets sent from `::` (duplicate
+/// address detection), which this host does not hold as an address: a drop
+/// of them is a conflict.
+#[test]
+fn an_ipv6_host_self_allow_is_analysed_for_the_unspecified_source() {
+    let mut allow = output_rule(Action::Allow, "203.0.113.0/24", 443, &[]);
+    if let PlanOperation::EnsureRule {
+        family,
+        destination,
+        destination_subnets,
+        managed_resource,
+        ..
+    } = &mut allow
+    {
+        let network: ipnet::IpNet = "2001:db8:1::/64".parse().unwrap();
+        *family = AddressFamily::Ipv6;
+        *destination = crate::Selector::Cidr(network);
+        **destination_subnets = vec![network];
+        *managed_resource = Some("manyfw-output-v6".into());
+    }
+    let unspecified = m(Condition::SourceAddress {
+        negated: false,
+        networks: vec!["::/128".parse().unwrap()],
+    });
+    let mut chain = base(
+        "c",
+        Hook::Output,
+        0,
+        vec![rule(1, with(vec![unspecified], drop_items(443)))],
+    );
+    chain.family = "ip6".into();
+    let mut rules = ruleset(vec![chain]);
+    rules.local_sources = Some(
+        ["2001:db8::10/128"]
+            .into_iter()
+            .map(|network| network.parse().unwrap())
+            .collect(),
+    );
+    let found = analyze_allows(&[allow], &rules);
+    assert_eq!(
+        codes(&found),
+        BTreeSet::from(["foreign_drop_conflict"]),
+        "{found:?}"
+    );
+}
+
+fn udp_dport(port: u16) -> Vec<RuleItem> {
+    let mut items = dport(port);
+    items[0] = m(Condition::Protocol {
+        negated: false,
+        protocols: vec!["udp".into()],
+    });
+    items
 }

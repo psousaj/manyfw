@@ -22,7 +22,7 @@
 //! expected owned comments.
 
 use super::{
-    TxResult, backend_error, compatible_forward_hook, compatible_input_hook,
+    TABLE, TxResult, backend_error, compatible_forward_hook, compatible_input_hook,
     default_deny_exception_rules, expected_rule_expression, fingerprint, valid_interface_name,
     valid_protocol_ports, verified_established_related_expression,
     verified_icmpv6_control_expression,
@@ -348,7 +348,7 @@ pub(super) fn listed_rule_matches(actual: &Value, expected: &OwnedRule) -> bool 
         comment if comment.starts_with(EXEMPTION_PREFIX) => {
             verified_exemption_expression(actual, &expected.expr)
         }
-        _ => *actual == expected.expr,
+        _ => super::listed_expression_matches(actual, &expected.expr),
     }
 }
 
@@ -400,6 +400,26 @@ pub(super) fn verify_listing(plan: &TransactionPlan, state: &Value) -> TxResult<
         return Err(TransactionError::OwnershipChanged);
     }
     Ok(())
+}
+
+/// Whether the live ruleset has a base chain on the output hook (in an
+/// `ip`, `ip6`, or `inet` table), and whether ManyFW's own is one of them.
+fn live_output_hook(ruleset: &Value) -> TxResult<(bool, bool)> {
+    let entries = ruleset["nftables"]
+        .as_array()
+        .ok_or_else(|| backend_error("nftables ruleset lacks object list"))?;
+    let mut any = false;
+    let mut own = false;
+    for chain in entries.iter().filter_map(|entry| entry.get("chain")) {
+        if chain["hook"] != "output"
+            || !matches!(chain["family"].as_str(), Some("ip" | "ip6" | "inet"))
+        {
+            continue;
+        }
+        any = true;
+        own |= chain["family"] == "inet" && chain["table"] == TABLE;
+    }
+    Ok((any, own))
 }
 
 fn family_matches(network: &ipnet::IpNet, family: AddressFamily) -> bool {
@@ -457,8 +477,18 @@ pub(super) fn validate_structure(
     }
     let has_own_input = compatible_input_hook(ruleset)?;
     let has_own_forward = compatible_forward_hook(ruleset)?;
-    if (has_own_input || has_own_forward) && !owned_present {
+    let (output_hook, has_own_output) = live_output_hook(ruleset)?;
+    if (has_own_input || has_own_forward || has_own_output) && !owned_present {
         return Err(TransactionError::OwnershipChanged);
+    }
+    // The planner admits OUTPUT rules only with the output hook observed (a
+    // base chain on it, there being no capability field for it); Apply
+    // rechecks that prerequisite on the live listing it binds (#65 stage-3
+    // audit, item 10).
+    if has_output_chain(plan) && !output_hook {
+        return Err(backend_error(
+            "no base chain on the output hook is observed in the live ruleset, so the OUTPUT hook prerequisite of this plan's OUTPUT rules is not met; rediscover and re-plan",
+        ));
     }
     let mut states = BTreeSet::new();
     let mut scopes = BTreeSet::new();
@@ -590,8 +620,9 @@ pub(super) fn validate_structure(
                 let shape = match path {
                     // ADR-0007 4.4 and 4.3 (#65 stage 3): `any` matches no
                     // destination; `cidr:` its networks; a zone its networks
-                    // or output interfaces (or both); `docker:` an allow
-                    // naming the containers' addresses and bridges.
+                    // or output interfaces (or both). A `docker:`
+                    // destination is refused in stage 3 (#65 stage-3 audit,
+                    // item 5), whatever the operation carries.
                     PacketPath::Output => {
                         let destination_ok = match destination {
                             Selector::Any => {
@@ -609,15 +640,7 @@ pub(super) fn validate_structure(
                                     || !destination_interfaces.is_empty())
                                     && container_targets.is_empty()
                             }
-                            Selector::Docker(_) => {
-                                *action == Action::Allow
-                                    && destination_subnets.is_empty()
-                                    && !destination_interfaces.is_empty()
-                                    && !container_targets.is_empty()
-                                    && container_targets.iter().all(|target| {
-                                        target.address.is_ipv4() == (*family == AddressFamily::Ipv4)
-                                    })
-                            }
+                            Selector::Docker(_) => false,
                             _ => false,
                         };
                         destination_ok

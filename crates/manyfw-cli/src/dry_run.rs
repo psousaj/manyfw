@@ -145,11 +145,7 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
         crate::apply_warnings(&bundle, probe.live_foreign_rules(), has_forward_rules);
     // Apply's OUTPUT warnings, from the live resolv.conf, only for a plan
     // with an OUTPUT deny or reject.
-    let output_warnings = if crate::bundle_has_output_denies(&bundle) {
-        crate::live_output_warnings(&bundle, &probe.live_resolvers())
-    } else {
-        Vec::new()
-    };
+    let output_warnings = crate::bundle_output_warnings(&bundle, || probe.live_resolvers());
     warnings.extend(crate::output_warning_lines(&bundle, &output_warnings));
     let fingerprint = checks.run("ruleset_fingerprint", probe.transaction_fingerprint())?;
     let plan = checks.run(
@@ -176,9 +172,7 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
         "restorable_owned_table",
         probe.check_restorable_owned_table(),
     )?;
-    // Apply revalidates live Docker and links for a FORWARD chain and for an
-    // OUTPUT allow to a `docker:` destination (#65 stage 3).
-    if crate::bundle_has_live_bindings(&bundle) {
+    if has_forward_rules {
         checks.run(
             "forward_targets",
             probe.validate_live_forward_targets(&plan),

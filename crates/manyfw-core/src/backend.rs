@@ -823,7 +823,9 @@ pub fn output_cut_warnings(
 ) -> Vec<OutputCutWarning> {
     use crate::host::ResolverObservation;
     use std::collections::BTreeMap;
-    let mut found = BTreeMap::<(String, OutputService), (BTreeSet<AddressFamily>, String)>::new();
+    // Per rule and service, each family's own detail (a v4 and a v6
+    // operation of one rule may cover different nameservers).
+    let mut found = BTreeMap::<(String, OutputService), BTreeMap<AddressFamily, String>>::new();
     for operation in operations {
         let PlanOperation::EnsureRule {
             rule_id,
@@ -835,7 +837,6 @@ pub fn output_cut_warnings(
             destination,
             destination_subnets,
             destination_interfaces,
-            container_targets,
             ..
         } = operation
         else {
@@ -859,11 +860,9 @@ pub fn output_cut_warnings(
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            _ => container_targets
-                .iter()
-                .map(|target| target.address.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
+            // No other OUTPUT destination is planned (a `docker:` one is
+            // refused); judged as any address.
+            _ => "its destination".to_owned(),
         };
         let in_family = |address: &IpAddr| address.is_ipv4() == (*family == AddressFamily::Ipv4);
         // Whether the rule's destination may hold `address` (a zone of
@@ -873,16 +872,13 @@ pub fn output_cut_warnings(
             _ if !destination_subnets.is_empty() => destination_subnets
                 .iter()
                 .any(|network| network.contains(address)),
-            _ if !destination_interfaces.is_empty() => true,
-            _ => container_targets
-                .iter()
-                .any(|target| target.address == *address),
+            _ => true,
         };
         let mut record = |service, detail: String| {
-            let entry = found
+            found
                 .entry((rule_id.clone(), service))
-                .or_insert_with(|| (BTreeSet::new(), detail));
-            entry.0.insert(*family);
+                .or_default()
+                .insert(*family, detail);
         };
         let transport = matches!(protocol, Protocol::Tcp | Protocol::Udp);
         if transport && ports_admit(ports, 53) {
@@ -959,14 +955,32 @@ pub fn output_cut_warnings(
     }
     found
         .into_iter()
-        .map(
-            |((rule_id, service), (families, detail))| OutputCutWarning {
+        .map(|((rule_id, service), details)| {
+            let distinct = details.values().collect::<BTreeSet<_>>();
+            let detail = if distinct.len() == 1 {
+                details.values().next().cloned().unwrap_or_default()
+            } else {
+                details
+                    .iter()
+                    .map(|(family, detail)| {
+                        format!(
+                            "{}: {detail}",
+                            match family {
+                                AddressFamily::Ipv4 => "IPv4",
+                                AddressFamily::Ipv6 => "IPv6",
+                            }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            OutputCutWarning {
                 rule_id,
                 service,
-                families: families.into_iter().collect(),
+                families: details.into_keys().collect(),
                 detail,
-            },
-        )
+            }
+        })
         .collect()
 }
 
@@ -1731,7 +1745,6 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 let (paths, matches) = v2_output_paths(
                     &input.policy,
                     rule,
-                    &docker_snapshot,
                     &host_snapshot,
                     &mut reasons,
                     &mut unknowns,
@@ -4035,19 +4048,17 @@ pub(crate) fn missing_destination_match(operation: &PlanOperation) -> Option<Str
 /// only, and OUTPUT carries only `host:` sources; an `any` destination
 /// needs a `host:` source; a `host:` source never has a `host:`
 /// destination (local to local); an OUTPUT rule to a `docker:` destination
-/// is an allow that names its containers' addresses and bridges; an OUTPUT
-/// rule matches no ingress interface and no publication.
+/// is refused; an OUTPUT rule matches no ingress interface, no publication,
+/// and no container target.
 pub(crate) fn output_shape_violation(operation: &PlanOperation) -> Option<String> {
     let PlanOperation::EnsureRule {
         rule_id,
         source,
         destination,
         path,
-        action,
         source_interfaces,
         excluded_source_interfaces,
         container_targets,
-        destination_interfaces,
         host_port,
         container_port,
         publication,
@@ -4067,13 +4078,10 @@ pub(crate) fn output_shape_violation(operation: &PlanOperation) -> Option<String
         "an any destination needs a host: source"
     } else if host_source && matches!(destination, Selector::Host(_)) {
         "a host: source to a host: destination is local-to-local traffic"
-    } else if output
-        && matches!(destination, Selector::Docker(_))
-        && (*action != Action::Allow
-            || container_targets.is_empty()
-            || destination_interfaces.is_empty())
-    {
-        "an OUTPUT rule to a docker: destination is an allow naming its containers' addresses and bridges"
+    } else if output && matches!(destination, Selector::Docker(_)) {
+        // Refused in stage 3 (#65 stage-3 audit, item 5), whatever produced
+        // the plan: typed admission and transaction conversion run this too.
+        "an OUTPUT rule to a docker: destination is refused (use a cidr: destination naming the Docker network's subnet)"
     } else if output
         && (!source_interfaces.is_empty()
             || !excluded_source_interfaces.is_empty()
@@ -4081,9 +4089,9 @@ pub(crate) fn output_shape_violation(operation: &PlanOperation) -> Option<String
             || container_port.is_some()
             || publication.is_some()
             || host_address.is_some()
-            || (!matches!(destination, Selector::Docker(_)) && !container_targets.is_empty()))
+            || !container_targets.is_empty())
     {
-        "an OUTPUT rule matches no ingress interface and no publication"
+        "an OUTPUT rule matches no ingress interface, no publication, and no container target"
     } else {
         return None;
     };
@@ -4150,6 +4158,17 @@ fn unresolved_v2_host(policy: &NormalizedPolicy, rule: &crate::Rule) -> Option<S
         })
 }
 
+/// Why an OUTPUT rule to a `docker:` destination is refused in stage 3 (#65
+/// stage-3 audit, item 5; owner decision). Matching the identity's
+/// containers by their current addresses fails open: a recreated container
+/// gets another address, another container on the same network may reuse
+/// the planned one (and is then admitted, or escapes a deny), a confirmed
+/// exception is not revoked when that happens, and containers on several
+/// networks would be matched as the cross product of their addresses and
+/// bridges. A deny would also miss the container's publications, which this
+/// host reaches through `lo`, accepted before the chain's rules.
+pub(crate) const OUTPUT_DOCKER_REFUSAL: &str = "it would match the containers' current addresses, which a recreated container does not keep and another container on the same network may reuse, and a confirmed exception would not be revoked when that happens; for an intentional network-wide output rule, use a cidr: destination naming the Docker network's subnet instead";
+
 /// The OUTPUT paths of a schema v2 rule with a `host:` source (ADR-0007
 /// 4.4, #65 stage 3): locally generated traffic, one operation per family
 /// the protocol, the source, and the destination share, decided by
@@ -4159,21 +4178,12 @@ fn unresolved_v2_host(policy: &NormalizedPolicy, rule: &crate::Rule) -> Option<S
 /// - `cidr:`/`zone:`: the destination networks of the family and (zone) its
 ///   interfaces as output interfaces, ANDed (4.3); a zone of interfaces
 ///   only matches its output interfaces;
-/// - `docker:`: an *allow* only, to the identity's running containers
-///   addressed directly: their observed addresses of the family (`daddr`)
-///   routed out of their correlated bridges (`oifname`), with the rule's
-///   protocol and ports as the container's own ports. There is no DNAT on
-///   that path. A deny or reject is refused: it would match container
-///   addresses, which a recreated container does not keep, and the
-///   container's publications stay reachable from this host through `lo`,
-///   which the chain accepts before its rules. A host-network container is
-///   local-to-local traffic, refused like `host:` destinations.
+/// - `docker:`: refused, whatever the action ([`OUTPUT_DOCKER_REFUSAL`]).
 ///
 /// A `host:` destination is local-to-local and refused.
 fn v2_output_paths(
     policy: &NormalizedPolicy,
     rule: &crate::Rule,
-    docker: &docker::DockerDiscoveryResult,
     host: &crate::host::HostNetworkObservation,
     reasons: &mut Vec<BlockReason>,
     unknowns: &mut Vec<String>,
@@ -4296,84 +4306,15 @@ fn v2_output_paths(
                 no_family(&mut refuse);
             }
         }
+        // Refused in stage 3 whatever the action (#65 stage-3 audit, item 5;
+        // owner decision): see `OUTPUT_DOCKER_REFUSAL`.
         Selector::Docker(selector) => {
-            if rule.action != Action::Allow {
-                refuse(format!(
-                    "rule {}: an OUTPUT {:?} to docker:{} is refused: it would match the container's current addresses, which a recreated container does not keep, and its publications stay reachable from this host through lo; deny the Docker network's subnet with a cidr: destination instead",
-                    rule.id,
-                    rule.action,
-                    selector.strip_prefix("docker:").unwrap_or(selector)
-                ));
-                return (Vec::new(), Vec::new());
-            }
-            let containers = docker
-                .containers
-                .iter()
-                .filter(|container| {
-                    container.operational_status == docker::OperationalStatus::Running
-                        && container.lifecycle == docker::LifecycleState::Running
-                        && container.logical_identity.as_ref().is_some_and(|identity| {
-                            identity.value == *selector
-                                || identity.value == format!("docker:{selector}")
-                        })
-                })
-                .collect::<Vec<_>>();
-            if containers
-                .iter()
-                .any(|container| container.network_mode == docker::NetworkMode::Host)
-            {
-                refuse(format!(
-                    "rule {}: docker:{} runs in the host network namespace, so traffic from this host to it is local-to-local, which ManyFW does not plan",
-                    rule.id,
-                    selector.strip_prefix("docker:").unwrap_or(selector)
-                ));
-                return (Vec::new(), Vec::new());
-            }
-            let addresses = containers
-                .iter()
-                .flat_map(|container| {
-                    container
-                        .observed_endpoints
-                        .iter()
-                        .filter(move |endpoint| endpoint.instance_id == container.instance.id)
-                })
-                .flat_map(|endpoint| endpoint.container_addresses.iter())
-                .map(|target| ((target.network.clone(), target.address), target.clone()))
-                .collect::<std::collections::BTreeMap<_, _>>()
-                .into_values()
-                .collect::<Vec<_>>();
-            if addresses.is_empty() {
-                refuse(format!(
-                    "rule {}: no address of docker:{} is observed (Docker reports a container's addresses with its publications), so an OUTPUT allow to it cannot be matched",
-                    rule.id,
-                    selector.strip_prefix("docker:").unwrap_or(selector)
-                ));
-                return (Vec::new(), Vec::new());
-            }
-            for family in families {
-                let targets = addresses
-                    .iter()
-                    .filter(|target| family_of(&target.address) == family)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if targets.is_empty() {
-                    continue;
-                }
-                let bridges = container_bridges(docker, host, &targets);
-                if bridges.is_empty() {
-                    refuse(format!(
-                        "rule {}: the bridge of the network(s) of docker:{} cannot be resolved and correlated with its link, and an OUTPUT allow to it names that bridge; rediscover with Docker's networks observed",
-                        rule.id,
-                        selector.strip_prefix("docker:").unwrap_or(selector)
-                    ));
-                    return (Vec::new(), Vec::new());
-                }
-                paths.push((family, PacketPath::Output, None, None, None, None, targets));
-                matches.push((Vec::new(), bridges));
-            }
-            if paths.is_empty() {
-                no_family(&mut refuse);
-            }
+            refuse(format!(
+                "rule {}: an OUTPUT {:?} to docker:{} is refused: {OUTPUT_DOCKER_REFUSAL}",
+                rule.id,
+                rule.action,
+                selector.strip_prefix("docker:").unwrap_or(selector)
+            ));
         }
         Selector::Identity(name) => {
             refuse(format!(

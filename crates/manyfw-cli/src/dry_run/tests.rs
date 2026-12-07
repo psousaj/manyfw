@@ -927,11 +927,13 @@ fn output_dry_run_reports_the_cuts_judged_against_the_live_resolv_conf() {
     );
 }
 
-/// #65 stage 3: an OUTPUT allow to a `docker:` destination names its
-/// container's address and bridge, which Apply revalidates live: the dry
-/// run runs the same check, without the FORWARD-only Docker comparison.
+/// #65 stage-3 audit, item 5 (owner decision): an OUTPUT rule to a
+/// `docker:` destination is refused in stage 3, even with its container's
+/// address and bridge observed and correlated: the plan is blocked (so
+/// there is nothing to bind, dry-run, or Apply) and the refusal suggests a
+/// `cidr:` destination naming the network's subnet.
 #[test]
-fn an_output_allow_to_docker_runs_the_live_target_check() {
+fn an_output_rule_to_docker_is_refused_with_its_container_observed() {
     let mut input = with_forward_drop(input_only());
     input.policy = manyfw_core::parse_and_normalize(
         r#"
@@ -987,38 +989,37 @@ priority = 10
             scope: manyfw_core::host::AddressScope::Global,
         });
     input.observation = manyfw_core::snapshot::ObservationSnapshot::compose(observed, host);
-    let plan = Planner::plan(&input);
-    assert!(
-        plan.operations.iter().any(|operation| matches!(
-            operation,
-            manyfw_core::backend::PlanOperation::EnsureRule {
-                path: PacketPath::Output,
-                destination: manyfw_core::Selector::Docker(_),
-                ..
-            }
-        )),
-        "{:?}",
-        plan.applicability
-    );
-    let bundle = bind(&input);
-    let probe = RecordingProbe::new(input.observation.docker());
-    let report = dry_run_apply(&probe, true, 60, || Ok(bundle.clone())).unwrap();
-    let calls = probe.calls();
-    assert!(
-        calls.contains(&"validate_live_forward_targets"),
-        "{calls:?}"
-    );
-    // No FORWARD chain: the FORWARD-only Docker comparison does not run,
-    // and an allow reads no resolv.conf.
-    assert!(
-        !calls.contains(&"live_docker") && !calls.contains(&"live_resolvers"),
-        "{calls:?} {:?}",
-        plan.operations
-    );
-    assert!(
-        report
-            .checks
-            .iter()
-            .any(|check| { check.name == "forward_targets" && check.status == "passed" })
-    );
+    for action in ["allow", "deny"] {
+        let mut refused = input.clone();
+        refused.policy.rules[0].action = if action == "allow" {
+            manyfw_core::Action::Allow
+        } else {
+            manyfw_core::Action::Deny
+        };
+        let plan = Planner::plan(&refused);
+        assert!(
+            !plan.operations.iter().any(|operation| matches!(
+                operation,
+                manyfw_core::backend::PlanOperation::EnsureRule {
+                    path: PacketPath::Output,
+                    ..
+                }
+            )),
+            "{action}: {:?}",
+            plan.operations
+        );
+        let manyfw_core::backend::PlanApplicability::Blocked { reasons } = &plan.applicability
+        else {
+            panic!("{action}: {:?}", plan.applicability);
+        };
+        assert!(
+            reasons.iter().any(|reason| matches!(
+                reason,
+                manyfw_core::backend::BlockReason::Unknown { detail }
+                    if detail.contains("to docker:web is refused")
+                        && detail.contains("cidr: destination naming the Docker network's subnet")
+            )),
+            "{action}: {reasons:?}"
+        );
+    }
 }

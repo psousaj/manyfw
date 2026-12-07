@@ -293,84 +293,53 @@ fn docker_output_fixture(action: Action) -> PlannerInput {
     with_docker_networks(fixture, &[("bridge", "docker0")])
 }
 
+/// #65 stage-3 audit, item 5 (owner decision): an OUTPUT rule to a
+/// `docker:` destination is refused in stage 3 whatever its action, with
+/// the container's addresses and bridge observed and correlated, on the
+/// host network, or with its networks unobserved: matching a container by
+/// address fails open on recreation or address reuse. The refusal suggests
+/// a `cidr:` destination naming the network's subnet, and nothing of the
+/// rule is planned.
 #[test]
-fn an_output_allow_to_docker_matches_its_containers_directly_on_their_bridge() {
-    let fixture = docker_output_fixture(Action::Allow);
-    let plan = Planner::plan(&fixture);
-    assert_eq!(
-        plan.applicability,
-        PlanApplicability::Applicable,
-        "{:?}",
-        plan.unknowns
-    );
-    let operations = output_operations(&plan, "r1");
-    // One operation per family of its observed addresses.
-    assert_eq!(operations.len(), 2, "{operations:?}");
-    assert!(
-        matches!(
-            operations[0],
-            PlanOperation::EnsureRule {
-                family: AddressFamily::Ipv4,
-                container_targets,
-                destination_interfaces,
-                host_port: None,
-                container_port: None,
-                publication: None,
-                requires_conntrack: false,
-                ports: PortScope::Specific(_),
-                ..
-            } if container_targets.len() == 1
-                && container_targets[0].address == "172.18.0.20".parse::<IpAddr>().unwrap()
-                && **destination_interfaces == vec![InterfaceSelector::Exact("docker0".into())]
-        ),
-        "{operations:?}"
-    );
-    assert!(matches!(
-        operations[1],
-        PlanOperation::EnsureRule { family: AddressFamily::Ipv6, container_targets, .. }
-            if container_targets.iter().all(|target| target.address.is_ipv6())
-    ));
-    // A publication-only forward drop never exists for it.
-    assert!(rule_operations(&plan, "r1").len() == operations.len());
-}
-
-#[test]
-fn an_output_deny_to_docker_and_unmatchable_docker_targets_are_refused() {
-    for action in [Action::Deny, Action::Reject] {
-        let plan = Planner::plan(&docker_output_fixture(action));
+fn an_output_rule_to_docker_is_refused_whatever_its_action() {
+    let host_network = || {
+        let mut fixture = docker_output_fixture(Action::Allow);
+        let mut docker = fixture.observation.docker();
+        docker.containers = vec![host_network_container()];
+        fixture.observation =
+            snapshot::ObservationSnapshot::compose(docker, fixture.observation.host());
+        fixture.policy.rules[0].destination = Selector::Docker("hostnet".into());
+        fixture
+    };
+    let unobserved = || {
+        let mut fixture = docker_output_fixture(Action::Allow);
+        let mut docker = fixture.observation.docker();
+        docker.networks = None;
+        fixture.observation =
+            snapshot::ObservationSnapshot::compose(docker, fixture.observation.host());
+        fixture
+    };
+    for (label, fixture) in [
+        ("allow", docker_output_fixture(Action::Allow)),
+        ("deny", docker_output_fixture(Action::Deny)),
+        ("reject", docker_output_fixture(Action::Reject)),
+        ("host network", host_network()),
+        ("networks unobserved", unobserved()),
+    ] {
+        let plan = Planner::plan(&fixture);
         assert!(
             blocked_reasons(&plan).iter().any(|reason| matches!(
                 reason,
-                BlockReason::Unknown { detail } if detail.contains("a recreated container does not keep")
+                BlockReason::Unknown { detail }
+                    if detail.contains("is refused")
+                        && detail.contains(crate::backend::OUTPUT_DOCKER_REFUSAL)
+                        && detail.contains("use a cidr: destination naming the Docker network's subnet")
             )),
-            "{action:?}: {:?}",
+            "{label}: {:?}",
             plan.applicability
         );
-        assert!(rule_operations(&plan, "r1").is_empty());
+        assert!(rule_operations(&plan, "r1").is_empty(), "{label}");
     }
-    // A host-network container: local to local.
-    let mut fixture = docker_output_fixture(Action::Allow);
-    let mut docker = fixture.observation.docker();
-    docker.containers = vec![host_network_container()];
-    fixture.observation =
-        snapshot::ObservationSnapshot::compose(docker, fixture.observation.host());
-    fixture.policy.rules[0].destination = Selector::Docker("hostnet".into());
-    let plan = Planner::plan(&fixture);
-    assert!(blocked_reasons(&plan).iter().any(|reason| matches!(
-        reason,
-        BlockReason::Unknown { detail } if detail.contains("host network namespace")
-    )));
-    // A bridge that does not resolve: the allow names it, so it is refused.
-    let mut fixture = docker_output_fixture(Action::Allow);
-    let mut docker = fixture.observation.docker();
-    docker.networks = None;
-    fixture.observation =
-        snapshot::ObservationSnapshot::compose(docker, fixture.observation.host());
-    let plan = Planner::plan(&fixture);
-    assert!(blocked_reasons(&plan).iter().any(|reason| matches!(
-        reason,
-        BlockReason::Unknown { detail } if detail.contains("cannot be resolved and correlated")
-    )));
 }
 
 #[test]
@@ -454,9 +423,49 @@ fn no_output_shape_becomes_a_transaction_outside_its_layout() {
                 *destination = Selector::Host("self".into());
             }
         }),
-        ("an allow naming its containers' addresses", &|operation| {
-            if let PlanOperation::EnsureRule { destination, .. } = operation {
-                *destination = Selector::Docker("web".into());
+        (
+            "an OUTPUT rule to a docker: destination is refused",
+            &|operation| {
+                if let PlanOperation::EnsureRule { destination, .. } = operation {
+                    *destination = Selector::Docker("web".into());
+                }
+            },
+        ),
+        // The allow shape stage 3 planned before the audit (#65 stage-3
+        // audit, item 5): its container's address on its bridge.
+        (
+            "an OUTPUT rule to a docker: destination is refused",
+            &|operation| {
+                if let PlanOperation::EnsureRule {
+                    action,
+                    destination,
+                    destination_interfaces,
+                    container_targets,
+                    ..
+                } = operation
+                {
+                    *action = Action::Allow;
+                    *destination = Selector::Docker("web".into());
+                    **destination_interfaces = vec![InterfaceSelector::Exact("docker0".into())];
+                    **container_targets = vec![crate::docker::ContainerAddress {
+                        network: "bridge".into(),
+                        address: "172.18.0.20".parse().unwrap(),
+                        provenance: crate::docker::FieldProvenance::DockerInspection,
+                    }];
+                }
+            },
+        ),
+        // A container target on any other OUTPUT rule.
+        ("no container target", &|operation| {
+            if let PlanOperation::EnsureRule {
+                container_targets, ..
+            } = operation
+            {
+                **container_targets = vec![crate::docker::ContainerAddress {
+                    network: "bridge".into(),
+                    address: "172.18.0.20".parse().unwrap(),
+                    provenance: crate::docker::FieldProvenance::DockerInspection,
+                }];
             }
         }),
         ("matches no ingress interface", &|operation| {
@@ -581,4 +590,31 @@ fn resolv_conf_is_read_as_its_nameserver_lines() {
     assert!(json.get("resolvers").is_none());
     let read: crate::host::HostNetworkObservation = serde_json::from_value(json).unwrap();
     assert!(read.resolvers.is_not_observed());
+}
+
+/// #65 stage-3 audit, item 11: one rule's IPv4 and IPv6 operations may cut
+/// DNS for different reasons (different nameservers); the merged warning
+/// keeps each family's detail, and one detail when they agree.
+#[test]
+fn merged_output_warnings_keep_each_familys_detail() {
+    use crate::host::ResolverObservation;
+    let servers = ResolverObservation::Nameservers(vec![
+        "192.0.2.53".parse().unwrap(),
+        "2001:db8::53".parse().unwrap(),
+    ]);
+    let dns = output_rule("o-dns", "any", "udp", "53", "deny");
+    let found = warnings_for(&dns, servers);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0].families,
+        vec![AddressFamily::Ipv4, AddressFamily::Ipv6]
+    );
+    assert_eq!(
+        found[0].detail,
+        "IPv4: it matches UDP port 53 to any address; it covers the nameserver(s) 192.0.2.53 of /etc/resolv.conf; IPv6: it matches UDP port 53 to any address; it covers the nameserver(s) 2001:db8::53 of /etc/resolv.conf"
+    );
+    // The same reason in both families: one detail.
+    let found = warnings_for(&dns, ResolverObservation::NotObserved);
+    assert_eq!(found[0].families.len(), 2);
+    assert!(!found[0].detail.contains("IPv4:"), "{}", found[0].detail);
 }

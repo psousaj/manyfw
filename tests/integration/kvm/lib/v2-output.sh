@@ -14,7 +14,9 @@
 # 18090, and its SSH management keep working; the DNS-cut warning appears in
 # the plan and in Apply's output (the deny covers TCP 53 and the guest's
 # resolver is the local systemd-resolved stub); a pending Apply rolls back at
-# its deadline and egress is restored.
+# its deadline and egress is restored; once the deny is confirmed, a
+# replacement left pending rolls back to it, output chain included, and the
+# deny is in force again.
 
 v2_output_denied=198.18.51.2
 v2_output_other=198.18.51.3
@@ -72,36 +74,41 @@ echo "$!" >"$2"' _ "$v2_output_listener_program" "$v2_output_pid"
     fi
 }
 
+# The egress probe and its classification (lib/output-egress.py, tested
+# offline by evidence/test_output_egress.py): the guest program keeps the
+# connect stage apart from the response stage; the classifier accepts a
+# deny only as a connect-stage timeout (no SYN-ACK), reachability only as an
+# established connection with the listener's answer, and proves nothing
+# from a failed SSH or helper command or an unusable output.
+v2_output_egress_helper="$KVM_DIR/lib/output-egress.py"
+
 # Connects from the guest itself (locally generated traffic, OUTPUT) and
-# records the outcome: `connected`, or the error's class name.
+# keeps the probe's line, its stderr, and the SSH command's exit status.
 v2_output_connect() {
-    local name=$1 address=$2 port=$3
-    vm_ssh sudo python3 -c "
-import socket
-try:
-    c = socket.create_connection(('$address', $port), $(scaled 3))
-    assert c.recv(16) == b'output\n'
-    print('connected')
-except OSError as error:
-    print(type(error).__name__)" >"$evidence/$name.txt" 2>&1 || true
-    cat "$evidence/$name.txt"
+    local name=$1 address=$2 port=$3 program rc=0
+    program=$(python3 -I "$v2_output_egress_helper" program) \
+        || die "the egress probe program is unavailable: $name"
+    vm_ssh sudo python3 -I -c "$program" "$address" "$port" "$(scaled 3)" \
+        >"$evidence/$name.json" 2>"$evidence/$name.stderr" || rc=$?
+    printf '%s\n' "$rc" >"$evidence/$name.rc"
+}
+
+# Probes, then requires `expectation` (denied or reachable) to be proved.
+v2_output_expect() {
+    local expectation=$1 name=$2 address=$3 port=$4
+    v2_output_connect "$name" "$address" "$port"
+    python3 -I "$v2_output_egress_helper" classify "$expectation" "$evidence/$name.json" \
+        "$(<"$evidence/$name.rc")" "$address" "$port" 2>"$evidence/$name.verdict" \
+        || die "egress to $address:$port is not proved $expectation: $name ($(<"$evidence/$name.verdict"))"
 }
 
 v2_output_assert_reachable() {
-    local name=$1 address=$2 port=$3 outcome
-    outcome=$(v2_output_connect "$name" "$address" "$port")
-    [[ "$outcome" == connected ]] || die "egress to $address:$port did not work: $name ($outcome)"
+    v2_output_expect reachable "$@"
 }
 
-# A drop on OUTPUT: the connection never completes (a timeout, or EPERM
-# from the local stack), and it is never refused by the peer.
+# A drop on OUTPUT: the SYN never leaves, so the connect stage times out.
 v2_output_assert_denied() {
-    local name=$1 address=$2 port=$3 outcome
-    outcome=$(v2_output_connect "$name" "$address" "$port")
-    case "$outcome" in
-        connected | ConnectionRefusedError)
-            die "egress to $address:$port was not dropped by the OUTPUT deny: $name ($outcome)" ;;
-    esac
+    v2_output_expect denied "$@"
 }
 
 # What must hold while the deny is in force, and what must not change.
@@ -247,6 +254,34 @@ v2_output_deny_scenario() {
         "$evidence/$name-ruleset-after.json" \
         || die "the OUTPUT deny Apply changed foreign nftables state: $name"
     mark v2_output_deny_with_warning Passed
+
+    # The confirmed OUTPUT deny is now the checkpoint: a replacement (the
+    # suite's v1 baseline plan, which has no output chain) left unconfirmed
+    # lifts the deny while pending, and at its deadline the checkpoint,
+    # output chain included, is restored exactly and the deny is in force
+    # again (#65 stage-3 audit, item 12).
+    current_stage=v2_output_checkpoint_rollback
+    output=$(apply_plan /tmp/issue24-plan-v4.json 30)
+    save_apply "$name-replacement-apply" "$output"
+    pending_id=$(seam3_json_field "$output" transaction_id)
+    wait_state confirmation 10 "$pending_id" >/dev/null
+    seam3_owned_table_snapshot "$evidence/$name-replacement-pending.json"
+    python3 - "$evidence/$name-replacement-pending.json" <<'PY' \
+        || die "the pending replacement still carries an output chain: $name"
+import json, sys
+entries = json.load(open(sys.argv[1], encoding="utf-8")).get("nftables", [])
+if any(isinstance(e, dict) and e.get("chain", {}).get("name") == "output" for e in entries):
+    raise SystemExit("output chain present while the replacement is pending")
+PY
+    v2_output_probe_open "$name-replacement-pending"
+    wait_state rolled_back 60 "$pending_id" >/dev/null
+    seam3_owned_table_snapshot "$evidence/$name-replacement-rolled-back.json"
+    assert_same_json_ignoring_counters "$evidence/$name-confirmed.json" \
+        "$evidence/$name-replacement-rolled-back.json" \
+        || die "the rollback did not restore the checkpoint with its output chain exactly: $name"
+    v2_output_assert_owned_layout "$evidence/$name-replacement-rolled-back.json" "$name"
+    v2_output_probe_denied "$name-replacement-rolled-back"
+    mark v2_output_checkpoint_rollback Passed
 
     # Back to the suite's confirmed v1 baseline plan: egress open again.
     output=$(apply_plan /tmp/issue24-plan-v4.json 60)

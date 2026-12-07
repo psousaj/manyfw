@@ -1499,33 +1499,12 @@ pub(crate) type LiveLinks = Result<
     String,
 >;
 
-/// Whether the plan has an OUTPUT allow to a `docker:` destination (#65
-/// stage 3): it names its containers' addresses and bridges, which Apply
-/// revalidates like a FORWARD allow's.
-pub(crate) fn plan_has_output_docker_allows(plan: &TransactionPlan) -> bool {
-    plan.operations.iter().any(|operation| {
-        matches!(
-            operation.planned_operation,
-            Some(PlanOperation::EnsureRule {
-                path: manyfw_core::backend::PacketPath::Output,
-                destination: Selector::Docker(_),
-                ..
-            })
-        )
-    })
-}
-
-/// Whether the plan depends on live Docker or link state: a FORWARD chain,
-/// or an OUTPUT allow to a `docker:` destination.
-pub(crate) fn plan_has_live_bindings(plan: &TransactionPlan) -> bool {
-    plan_has_forward_rules(plan) || plan_has_output_docker_allows(plan)
-}
-
 fn validate_live_forward_targets(plan: &TransactionPlan) -> TxResult<()> {
-    // A plan without a FORWARD chain or a Docker-bound OUTPUT allow (every
-    // v1 INPUT plan) has no Docker or bridge binding to revalidate: no
-    // Docker discovery, no link dump.
-    if !plan_has_live_bindings(plan) {
+    // A plan without a FORWARD chain (every v1 INPUT plan, and every OUTPUT
+    // plan: an OUTPUT rule to a `docker:` destination is refused) has no
+    // Docker or bridge binding to revalidate: no Docker discovery, no link
+    // dump.
+    if !plan_has_forward_rules(plan) {
         return Ok(());
     }
     let docker = discover_live_docker();
@@ -1813,45 +1792,6 @@ fn live_allow_attachments(
         .collect()
 }
 
-/// The live attachments `(network, address)` an OUTPUT allow to a
-/// `docker:` destination is planned for (#65 stage 3): every observed
-/// address of the family of its identity's running containers, as the
-/// planner takes them.
-fn live_output_attachments(
-    operation: &PlanOperation,
-    docker: &manyfw_core::docker::DockerDiscoveryResult,
-) -> BTreeSet<(String, std::net::IpAddr)> {
-    use manyfw_core::docker::{LifecycleState, OperationalStatus};
-    let PlanOperation::EnsureRule {
-        destination: Selector::Docker(selector),
-        family,
-        ..
-    } = operation
-    else {
-        return BTreeSet::new();
-    };
-    docker
-        .containers
-        .iter()
-        .filter(|container| {
-            container.operational_status == OperationalStatus::Running
-                && container.lifecycle == LifecycleState::Running
-                && container.logical_identity.as_ref().is_some_and(|identity| {
-                    identity.value == *selector || identity.value == format!("docker:{selector}")
-                })
-        })
-        .flat_map(|container| {
-            container
-                .observed_endpoints
-                .iter()
-                .filter(move |endpoint| endpoint.instance_id == container.instance.id)
-        })
-        .flat_map(|endpoint| endpoint.container_addresses.iter())
-        .filter(|target| target.address.is_ipv4() == (*family == AddressFamily::Ipv4))
-        .map(|target| (target.network.clone(), target.address))
-        .collect()
-}
-
 /// Every schema v2 allow to a published service names its container's
 /// bridge: `Some` when the bridge of the network the live container is
 /// attached to (its link correlated with that network), or the live
@@ -1866,15 +1806,10 @@ pub(crate) fn check_allow_bridges(
         .operations
         .iter()
         .filter_map(|operation| match operation.planned_operation.as_ref() {
-            // FORWARD allows to a published service, and OUTPUT allows to a
-            // `docker:` destination (#65 stage 3): both name their
-            // containers' bridges and match their addresses.
             Some(
                 operation @ PlanOperation::EnsureRule {
                     rule_id,
-                    path:
-                        manyfw_core::backend::PacketPath::Forward
-                        | manyfw_core::backend::PacketPath::Output,
+                    path: manyfw_core::backend::PacketPath::Forward,
                     destination: Selector::Docker(_),
                     action: Action::Allow,
                     container_targets,
@@ -1899,12 +1834,12 @@ pub(crate) fn check_allow_bridges(
         .filter(|networks| networks.outcome == manyfw_core::docker::CollectionOutcome::Complete)
         .ok_or_else(|| {
             backend_error(
-                "live Docker networks cannot be observed, so the bridges the allows to Docker containers name cannot be revalidated",
+                "live Docker networks cannot be observed, so the bridges the FORWARD allows name cannot be revalidated",
             )
         })?;
     let (interfaces, addresses) = links.as_ref().map_err(|reason| {
         backend_error(&format!(
-            "this namespace's links cannot be read, so the bridges the allows to Docker containers name cannot be revalidated: {reason}"
+            "this namespace's links cannot be read, so the bridges the FORWARD allows name cannot be revalidated: {reason}"
         ))
     })?;
     let correlated = match manyfw_core::backend::correlate_container_bridges(
@@ -1918,17 +1853,7 @@ pub(crate) fn check_allow_bridges(
         }
     };
     for (operation, rule_id, targets, planned) in allows {
-        let attachments = if matches!(
-            operation,
-            PlanOperation::EnsureRule {
-                path: manyfw_core::backend::PacketPath::Output,
-                ..
-            }
-        ) {
-            live_output_attachments(operation, docker)
-        } else {
-            live_allow_attachments(operation, docker)
-        };
+        let attachments = live_allow_attachments(operation, docker);
         let planned_attachments = targets
             .iter()
             .map(|target| (target.network.clone(), target.address))
@@ -1985,7 +1910,7 @@ fn run_after_forward_revalidation<T>(
     revalidate: impl FnOnce() -> TxResult<()>,
     mutate: impl FnOnce() -> TxResult<T>,
 ) -> TxResult<T> {
-    if plan_has_live_bindings(plan) {
+    if plan_has_forward_rules(plan) {
         revalidate()?;
     }
     mutate()
@@ -3121,7 +3046,7 @@ impl NftBackend {
                         ) {
                             !verified_established_related_expression(actual_expr)
                         } else {
-                            actual_expr != expected_expr
+                            !listed_expression_matches(actual_expr, expected_expr)
                         }
                 },
             )
@@ -3130,6 +3055,45 @@ impl NftBackend {
         }
         Ok(())
     }
+}
+
+/// Whether a listed owned rule's expressions are the emitted `expected`
+/// ones. In an inet table an `ip`/`ip6` header match depends on the packet
+/// family, so a `meta nfproto` match of that family before it is redundant:
+/// nft keeps it in the bytecode but `nft --json list` omits it (KVM run
+/// 47845070654: the first OUTPUT Apply, `meta nfproto ipv4 ip daddr ...
+/// drop`, failed its own post-apply verification as "ownership changed" and
+/// rolled back). Exactly that form is accepted besides the emitted one: the
+/// expected expressions without their leading `meta nfproto` match, when a
+/// later match reads the header of that family. Any other difference
+/// refuses.
+pub(super) fn listed_expression_matches(
+    actual: &serde_json::Value,
+    expected: &serde_json::Value,
+) -> bool {
+    if actual == expected {
+        return true;
+    }
+    let (Some(actual), Some(expected)) = (actual.as_array(), expected.as_array()) else {
+        return false;
+    };
+    let Some((first, rest)) = expected.split_first() else {
+        return false;
+    };
+    let header = if *first
+        == serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv4"}})
+    {
+        "ip"
+    } else if *first
+        == serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}})
+    {
+        "ip6"
+    } else {
+        return false;
+    };
+    rest.iter()
+        .any(|item| item["match"]["left"]["payload"]["protocol"] == header)
+        && actual.as_slice() == rest
 }
 
 fn verified_icmpv6_control_expression(expression: &serde_json::Value) -> bool {
@@ -3192,6 +3156,7 @@ fn verified_established_related_expression(expression: &serde_json::Value) -> bo
 fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::Value> {
     use serde_json::{Value, json};
     let PlanOperation::EnsureRule {
+        destination,
         source_subnets,
         source_interfaces,
         excluded_source_interfaces,
@@ -3342,37 +3307,17 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
     }
     let network_destination = !destination_subnets.is_empty();
     if output {
-        // The destination the process addressed: the rule's networks, or
-        // (an allow to a `docker:` destination) its containers' own
-        // addresses; then the output interfaces it names (a zone's, or the
-        // containers' bridges).
+        // The destination the process addressed (the rule's networks), then
+        // the output interfaces it names (a zone's). An OUTPUT rule to a
+        // `docker:` destination is refused in stage 3 (#65 stage-3 audit,
+        // item 5; owner decision): it never becomes an expression.
+        if !container_targets.is_empty() || matches!(destination, Selector::Docker(_)) {
+            return Err(TransactionError::PostApplyFingerprintUnavailable);
+        }
         if network_destination {
             expressions.push(condition(
                 json!({"payload":{"protocol":address_protocol,"field":"daddr"}}),
                 networks(destination_subnets),
-            ));
-        } else if !container_targets.is_empty() {
-            if *action != Action::Allow
-                || container_targets
-                    .iter()
-                    .any(|target| target.address.is_ipv4() != (*family == AddressFamily::Ipv4))
-            {
-                return Err(TransactionError::PostApplyFingerprintUnavailable);
-            }
-            let mut targets = container_targets
-                .iter()
-                .map(|target| target.address)
-                .collect::<Vec<_>>();
-            targets.sort();
-            targets.dedup();
-            expressions.push(condition(
-                json!({"payload":{"protocol":address_protocol,"field":"daddr"}}),
-                collection(
-                    targets
-                        .iter()
-                        .map(|address| json!(address.to_string()))
-                        .collect(),
-                ),
             ));
         }
         if !destination_interfaces.is_empty() {

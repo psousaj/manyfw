@@ -723,28 +723,69 @@ Stage 3 (`host:` sources and `any` destinations on OUTPUT, the owned output
 chain at -180, the 4.8 warnings) adds the scenarios below. They are
 registered (`issue24-acceptance.py`: `V2_OUTPUT_RECOVERY`; critical in
 `production-recovery.sh`; marked by `lib/v2-output.sh`, which the suite
-sources and runs after the iptables-mode v2 FORWARD scenarios) but have
-**not run** yet: no candidate has evidence for them.
+sources and runs after the iptables-mode v2 FORWARD scenarios). No candidate
+has evidence for them yet.
+
+KVM run 47845070654 (7399e14) passed every scenario up to and including
+`v2_wildcard_docker_allow_iptables`, then failed at the first OUTPUT Apply
+(`apply_plan /tmp/issue65-plan-v2-output-deny.json 30`) with `{"diagnostic":
+"ownership changed outside the transaction","stage":"apply_or_recovery"}`;
+the plan was applicable and the bundle bound to the live owned table (the
+confirmed v1 baseline). Root cause (reproduced locally against the form
+nft lists; the run kept no transaction record to confirm the failing step):
+the OUTPUT deny is emitted as `meta
+nfproto ipv4 ip daddr 198.18.51.2 tcp dport { 53, 18090 } drop`; in an inet
+table the `ip daddr` match already implies the family, so nft lists the rule
+without the `meta nfproto` match, and post-apply verification
+(`verify_owned_rules` -> `verify_interrupted_plan`) compared the listed
+expressions exactly, refused its own table as changed, and recovered. The
+rollback classification used the same comparison, so it could not prove the
+table as applied either. Every owned rule with a destination match and no
+source match has that form (stage-2 FORWARD and INPUT `cidr:`/`zone:`
+destinations from `any` too); no earlier KVM scenario applied one (their v2
+allows came from a `cidr:` source, emitted as `ip saddr` without `meta
+nfproto`). Fix: every verification path accepts the emitted expressions and,
+besides them, exactly those without a leading `meta nfproto` match that a
+later `ip`/`ip6` header match of its family implies
+(`listed_expression_matches`); the test listing simulates nft's form
+(`owned_rules_listed_without_their_family_dependency_verify_and_restore`,
+which fails without the fix, as do `output_listings_verify_restore_and_bind`
+and the stage-2 `v2_listing_verifies_restores_and_binds`). The producer and
+the bundle binding were not involved.
 
 | Scenario | Suite | Proves | Status |
 | --- | --- | --- | --- |
-| `v2_output_timeout_rollback` | production-recovery | `output-deny-bundle` plans a v2 policy (allow default) whose one rule denies `host:self` -> `cidr:198.18.51.2/32` TCP 53 and 18090: the plan is applicable, plans the deny on OUTPUT only (no OUTPUT default) and warns that it may cut DNS (the guest's resolver is the local stub); an unconfirmed Apply reports the warning (typed and in its warnings, with the recovery note), installs the output chain at -180 in its emitted layout, drops the guest's connection to 198.18.51.2:18090 while 198.18.51.2:18091, 198.18.51.3:18090, and a new SSH connection keep working; at the deadline the checkpoint (the confirmed v1 baseline) is restored exactly and egress to 198.18.51.2:18090 works again | Pending |
-| `v2_output_deny_with_warning` | production-recovery | The same plan applied again reports the warning, is in force before and after a confirmation over a new SSH connection with the same egress verdicts, and leaves foreign nftables state unchanged; the suite then returns to its v1 baseline and egress is open again | Pending |
+| `v2_output_timeout_rollback` | production-recovery | `output-deny-bundle` plans a v2 policy (allow default) whose one rule denies `host:self` -> `cidr:198.18.51.2/32` TCP 53 and 18090: the plan is applicable, plans the deny on OUTPUT only (no OUTPUT default) and warns that it may cut DNS (the guest's resolver is the local stub); an unconfirmed Apply reports the warning (typed and in its warnings, with the recovery note), installs the output chain at -180 in its emitted layout, makes the guest's connection to 198.18.51.2:18090 time out at its connect stage while 198.18.51.2:18091, 198.18.51.3:18090 (connected, answered), and a new SSH connection keep working; at the deadline the checkpoint (the confirmed v1 baseline) is restored exactly and egress to 198.18.51.2:18090 works again | Failed on 7399e14 (run 47845070654, verification of nft's listed form; fixed); pending |
+| `v2_output_deny_with_warning` | production-recovery | The same plan applied again reports the warning, is in force before and after a confirmation over a new SSH connection with the same egress verdicts, and leaves foreign nftables state unchanged | Pending |
+| `v2_output_checkpoint_rollback` | production-recovery | With that deny confirmed (the checkpoint now holds the output chain), a replacement (the suite's v1 baseline plan, no output chain) left unconfirmed lifts it while pending (no output chain listed, egress to 198.18.51.2:18090 answered); at its deadline the confirmed table, output chain included, is restored exactly, keeps the emitted layout, and the deny is in force again (connect-stage timeout); the suite then returns to its v1 baseline and egress is open again | Pending |
+
+Egress verdicts come from `lib/output-egress.py` (tested offline by
+`evidence/test_output_egress.py`): the guest program reports the connect
+stage apart from the response stage; a deny is proved only by a
+connect-stage timeout (no SYN-ACK), reachability only by an established
+connection with the listener's answer; a failed SSH or helper command, an
+empty, malformed, or repeated line, a line for another address or port, a
+refusal by the peer, any other connect error, and an established connection
+whose read timed out prove nothing and fail the scenario.
 
 Local coverage: planner (`crates/manyfw-core/src/backend/tests/output.rs`
 and the goldens `v2-output-deny-allow-default`, `v2-output-zone-deny-default`,
-`v2-output-docker-allow`), the output path analysis
-(`crates/manyfw-core/src/backend/paths/tests/output.rs`), the output chain's
-layout, verification, checkpoint grammar, typed admission and the live
-revalidation of an OUTPUT `docker:` allow
+and the refusal golden `v2-output-docker-refused`), the output path analysis
+(`crates/manyfw-core/src/backend/paths/tests/output.rs`, the stage-3 audit
+regressions included), the output chain's layout, verification of the
+emitted and of nft's listed form, checkpoint grammar, typed admission (the
+live output hook included) and the refusal of OUTPUT `docker:` rules
 (`crates/manyfw-cli/src/nft_apply/tests_v2/output.rs`), the captured hosts
 (`conflict_fixtures.rs`,
 `v2_output_rules_are_analysed_on_the_output_path_of_the_real_hosts`), the
 dry run (`output_dry_run_reports_the_cuts_judged_against_the_live_resolv_conf`,
-`an_output_allow_to_docker_runs_the_live_target_check`), the transaction
-shape guards (`no_output_shape_becomes_a_transaction_outside_its_layout`),
-and the `output-deny-bundle` producer over the captured Docker hosts in both
-modes (`output_deny_producer_inputs_are_applicable_in_both_docker_modes`).
+`an_output_rule_to_docker_is_refused_with_its_container_observed`), Apply's
+stderr warnings before the transaction starts
+(`output_warnings_are_flushed_before_apply_starts_even_when_it_fails`), the
+transaction shape guards
+(`no_output_shape_becomes_a_transaction_outside_its_layout`), and the
+`output-deny-bundle` producer over the captured Docker hosts in both modes
+(`output_deny_producer_inputs_are_applicable_in_both_docker_modes`).
 
 Owned tables with an output chain are recovery semantics
 `publication-v1+fence-v1+chains-v5`; `chains-v4` records (869b873, the

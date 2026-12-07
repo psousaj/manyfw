@@ -1,6 +1,7 @@
 //! The schema v2 output chain (#65 stage 3): apply document, live and
-//! interrupted verification, checkpoint grammar, typed admission, and the
-//! live revalidation of an OUTPUT allow to a `docker:` destination.
+//! interrupted verification, checkpoint grammar, typed admission (the live
+//! output hook included), and the refusal of OUTPUT rules to `docker:`
+//! destinations.
 
 use super::super::layout_v2::{OUTPUT_ESTABLISHED, OUTPUT_LOOPBACK};
 use super::*;
@@ -9,8 +10,15 @@ const DENY_GOLDEN: &str =
     include_str!("../../../../manyfw-core/tests/golden/planner/v2-output-deny-allow-default.json");
 const ZONE_GOLDEN: &str =
     include_str!("../../../../manyfw-core/tests/golden/planner/v2-output-zone-deny-default.json");
-const DOCKER_OUTPUT_GOLDEN: &str =
-    include_str!("../../../../manyfw-core/tests/golden/planner/v2-output-docker-allow.json");
+
+/// A live listing whose only base chain is a foreign one on the output hook
+/// (Docker's nat OUTPUT): the OUTPUT hook prerequisite is met.
+fn output_hook_listing() -> Value {
+    json!({"nftables":[
+        {"table":{"family":"ip","name":"nat","handle":1}},
+        {"chain":{"family":"ip","table":"nat","name":"OUTPUT","handle":2,"type":"nat","hook":"output","prio":-100,"policy":"accept"}}
+    ]})
+}
 
 fn chains(document: &Value) -> Vec<(String, Value)> {
     document["nftables"]
@@ -151,9 +159,9 @@ fn a_zone_destination_matches_its_networks_then_its_output_interfaces() {
 
 #[test]
 fn output_listings_verify_restore_and_bind() {
-    for golden in [DENY_GOLDEN, ZONE_GOLDEN, DOCKER_OUTPUT_GOLDEN] {
+    for golden in [DENY_GOLDEN, ZONE_GOLDEN] {
         let plan = golden_plan(golden);
-        validate_plan_structure_against(&plan, &json!({"nftables":[]}), false).unwrap();
+        validate_plan_structure_against(&plan, &output_hook_listing(), false).unwrap();
         let listing = listed(&plan);
         verify_owned_table_json(&listing).unwrap();
         NftBackend::verify_interrupted_plan(&plan, &listing).unwrap();
@@ -294,7 +302,7 @@ fn is_output_rule(operation: &PlanOperation) -> bool {
 
 #[test]
 fn typed_admission_refuses_incoherent_output_operations() {
-    let ruleset = json!({"nftables":[]});
+    let ruleset = output_hook_listing();
     let plan = golden_plan(DENY_GOLDEN);
     validate_plan_structure_against(&plan, &ruleset, false).unwrap();
     let refused = |plan: &TransactionPlan, label: &str| {
@@ -356,6 +364,12 @@ fn typed_admission_refuses_incoherent_output_operations() {
                 *destination = Selector::Docker("web".into());
             }
         }),
+        (
+            "an allow to a docker destination with its container and bridge",
+            &|operation| {
+                docker_output_allow(operation);
+            },
+        ),
         ("a source subnet for host:self", &|operation| {
             if let PlanOperation::EnsureRule { source_subnets, .. } = operation {
                 **source_subnets = vec!["192.0.2.1/32".parse().unwrap()];
@@ -437,120 +451,47 @@ fn typed_admission_refuses_incoherent_output_operations() {
     );
 }
 
-/// The `v2-output-docker-allow` golden's container: `docker:web` at
-/// 172.18.0.20 and 2001:db8:1::20 on `network`.
-fn web_container(network: &str) -> manyfw_core::docker::ContainerObservation {
-    use manyfw_core::docker::{
-        ContainerAddress, ContainerInstance, ContainerObservation, FieldProvenance, HostBinding,
-        IpFamily, LifecycleState, LogicalIdentity, NetworkMode, ObservedPublishedEndpoint,
-        OperationalStatus, PublicationMechanism, TransportProtocol,
-    };
-    let endpoint = |family, host: &str, address: &str| ObservedPublishedEndpoint {
-        instance_id: "web-1".into(),
-        host: HostBinding {
-            address: Some(host.parse().unwrap()),
-            port: 18080,
-        },
-        container_port: 8080,
-        container_addresses: vec![ContainerAddress {
-            network: network.into(),
-            address: address.parse().unwrap(),
-            provenance: FieldProvenance::DockerInspection,
-        }],
-        protocol: TransportProtocol::Tcp,
+/// Turns an OUTPUT rule into the shape stage 3 planned before the audit
+/// for an allow to `docker:web` (its container's address on its bridge).
+fn docker_output_allow(operation: &mut PlanOperation) {
+    if let PlanOperation::EnsureRule {
+        action,
+        destination,
+        destination_subnets,
+        destination_interfaces,
+        container_targets,
         family,
-        network_mode: NetworkMode::Bridge,
-        mechanism: PublicationMechanism::Nat,
-        provenance: FieldProvenance::PortBinding,
-    };
-    ContainerObservation {
-        logical_identity: Some(LogicalIdentity {
-            value: "docker:web".into(),
-            source: manyfw_core::docker::IdentitySource::ManyfwLabel,
-        }),
-        instance: ContainerInstance {
-            id: "web-1".into(),
-            replica_key: "web".into(),
-        },
-        lifecycle: LifecycleState::Running,
-        operational_status: OperationalStatus::Running,
-        network_mode: NetworkMode::Bridge,
-        configured_publications: Vec::new(),
-        observed_endpoints: vec![
-            endpoint(IpFamily::Ipv4, "192.0.2.20", "172.18.0.20"),
-            endpoint(IpFamily::Ipv6, "2001:db8::20", "2001:db8:1::20"),
-        ],
+        ..
+    } = operation
+    {
+        *action = Action::Allow;
+        *destination = Selector::Docker("web".into());
+        destination_subnets.clear();
+        **destination_interfaces = vec![manyfw_core::InterfaceSelector::Exact("docker0".into())];
+        **container_targets = vec![manyfw_core::docker::ContainerAddress {
+            network: "bridge".into(),
+            address: match family {
+                AddressFamily::Ipv4 => "172.18.0.20".parse().unwrap(),
+                AddressFamily::Ipv6 => "2001:db8:1::20".parse().unwrap(),
+            },
+            provenance: manyfw_core::docker::FieldProvenance::DockerInspection,
+        }];
     }
 }
 
+/// #65 stage-3 audit, item 5 (owner decision): an OUTPUT rule to a
+/// `docker:` destination is refused in stage 3 by every path to the
+/// kernel, even when a plan carries the allow shape the planner no longer
+/// produces: typed admission, the transaction shape guard (conversion and
+/// execution validation), and the rule emitter. Without a FORWARD chain the
+/// plan has no live Docker binding to revalidate.
 #[test]
-fn an_output_allow_to_docker_names_its_container_and_bridge_and_is_revalidated_live() {
-    use manyfw_core::docker::CollectionOutcome;
-    let plan = golden_plan(DOCKER_OUTPUT_GOLDEN);
-    assert!(plan_has_output_docker_allows(&plan));
-    assert!(plan_has_live_bindings(&plan));
-    assert!(!plan_has_forward_rules(&plan));
-    let value = document(&plan);
-    let output = rules_of(&value, "output");
-    // Direct addressing: the container's own address and port, routed out
-    // of its bridge; no DNAT or publication match.
-    assert_eq!(
-        output[2]["expr"],
-        json!([
-            {"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv4"}},
-            {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"172.18.0.20"}},
-            {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"docker0"}},
-            {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8080}},
-            {"accept":null}
-        ])
-    );
-    let docker = |network: &str| {
-        let mut docker =
-            docker_with_networks(&["docker0", "br-0123456789ab"], CollectionOutcome::Complete);
-        let networks = &mut docker.networks.as_mut().unwrap().networks;
-        networks[0].name = "bridge".into();
-        networks[1].name = "other".into();
-        docker.containers = vec![web_container(network)];
-        docker
-    };
-    let links = || links(&["docker0", "br-0123456789ab"], &[100, 101]);
-    assert_eq!(
-        check_allow_bridges(&plan, &docker("bridge"), &links()).unwrap(),
-        None
-    );
-    // The container moved to another network: drift for Apply and
-    // forward-check alike.
-    let moved = check_allow_bridges(&plan, &docker("other"), &links()).unwrap();
-    assert!(
-        moved
-            .as_deref()
-            .is_some_and(|detail| detail.contains("allow rule to-web")),
-        "{moved:?}"
-    );
-    assert!(
-        super::super::forward_check::check_forward_bindings_for_tests(
-            &plan,
-            &docker("other"),
-            &links(),
-            &manyfw_core::backend::LocalSources::default(),
-        )
-        .unwrap()
-        .is_some()
-    );
-    // Gone, or unobservable: drift or unknown, never in sync.
-    let mut gone = docker("bridge");
-    gone.containers.clear();
-    assert!(
-        check_allow_bridges(&plan, &gone, &links())
-            .unwrap()
-            .is_some()
-    );
-    let mut unobserved = docker("bridge");
-    unobserved.networks = None;
-    assert!(check_allow_bridges(&plan, &unobserved, &links()).is_err());
-    assert!(check_allow_bridges(&plan, &docker("bridge"), &Err("unreadable".into())).is_err());
-    // A deny to a docker destination has no expression.
-    let allow = plan
+fn an_output_rule_to_a_docker_destination_is_refused_everywhere() {
+    let plan = golden_plan(DENY_GOLDEN);
+    let forged = edit_operation(&plan, is_output_rule, docker_output_allow);
+    let refusal = validate_plan_structure_against(&forged, &output_hook_listing(), false);
+    assert!(refusal.is_err(), "{refusal:?}");
+    let operation = forged
         .operations
         .iter()
         .filter_map(|operation| operation.planned_operation.clone())
@@ -558,16 +499,181 @@ fn an_output_allow_to_docker_names_its_container_and_bridge_and_is_revalidated_l
             matches!(
                 operation,
                 PlanOperation::EnsureRule {
-                    path: PacketPath::Output,
                     destination: Selector::Docker(_),
                     ..
                 }
             )
         })
         .unwrap();
-    let mut deny = allow.clone();
+    assert!(expected_rule_expression(&operation).is_err());
+    let mut deny = operation.clone();
     if let PlanOperation::EnsureRule { action, .. } = &mut deny {
         *action = Action::Deny;
     }
     assert!(expected_rule_expression(&deny).is_err());
+    assert!(build_apply_document(&forged, None).is_err());
+    let execution = forged.validate_for_execution();
+    assert!(
+        execution
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("docker: destination is refused")),
+        "{execution:?}"
+    );
+    let mut diagnostic: DiagnosticPlan = serde_json::from_str(DENY_GOLDEN).unwrap();
+    diagnostic.unknowns.clear();
+    diagnostic.local_source_advisories.clear();
+    for operation in &mut diagnostic.operations {
+        if is_output_rule(operation) {
+            docker_output_allow(operation);
+        }
+    }
+    let converted = TransactionPlan::from_diagnostic_plan(
+        &diagnostic,
+        "mfw-v2".into(),
+        OWNERSHIP_DOMAIN.into(),
+        "fingerprint".into(),
+        60,
+    );
+    assert!(converted.is_err(), "{converted:?}");
+    assert!(!plan_has_forward_rules(&forged));
+}
+
+/// #65 stage-3 audit, item 10: typed admission rechecks the planner's
+/// OUTPUT hook prerequisite on the live listing it binds. A listing with no
+/// base chain on the output hook (empty, or only INPUT) refuses a plan with
+/// OUTPUT rules; a foreign output chain, or ManyFW's own (which the owned
+/// table must then hold), meets it; a plan without OUTPUT rules needs none.
+#[test]
+fn typed_admission_rechecks_the_output_hook_live() {
+    let plan = golden_plan(DENY_GOLDEN);
+    for listing in [
+        json!({"nftables":[]}),
+        json!({"nftables":[
+            {"table":{"family":"ip","name":"filter","handle":1}},
+            {"chain":{"family":"ip","table":"filter","name":"INPUT","handle":2,"type":"filter","hook":"input","prio":0,"policy":"accept"}}
+        ]}),
+        // A chain on the output hook of another family is no evidence.
+        json!({"nftables":[
+            {"table":{"family":"arp","name":"filter","handle":1}},
+            {"chain":{"family":"arp","table":"filter","name":"output","handle":2,"type":"filter","hook":"output","prio":0,"policy":"accept"}}
+        ]}),
+    ] {
+        let refusal = validate_plan_structure_against(&plan, &listing, false);
+        assert!(
+            refusal
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("output hook")),
+            "{listing}: {refusal:?}"
+        );
+    }
+    validate_plan_structure_against(&plan, &output_hook_listing(), false).unwrap();
+    // ManyFW's own output chain proves the hook, but only with the owned
+    // table present.
+    let own = listed(&plan);
+    assert_eq!(
+        validate_plan_structure_against(&plan, &own, false),
+        Err(TransactionError::OwnershipChanged)
+    );
+    validate_plan_structure_against(&plan, &own, true).unwrap();
+    // A plan without OUTPUT rules is unaffected by the output hook.
+    let input_only = golden_plan(include_str!(
+        "../../../../manyfw-core/tests/golden/planner/v2-forward-cidr-deny-default.json"
+    ));
+    assert!(!layout_v2::has_output_chain(&input_only));
+    validate_plan_structure_against(&input_only, &json!({"nftables":[]}), false).unwrap();
+}
+
+/// KVM run 47845070654 (7399e14): the first OUTPUT Apply, `host:self` ->
+/// `cidr:` TCP deny, failed with "ownership changed outside the
+/// transaction". The emitted rule is `meta nfproto ipv4 ip daddr ... drop`;
+/// nft lists it without the redundant `meta nfproto`, and post-apply
+/// verification compared the expressions exactly, so it refused its own
+/// table and rolled back. Every owned rule with a destination match and no
+/// source match has that form (OUTPUT rules, v2 FORWARD and INPUT
+/// `cidr:`/`zone:` destinations from `any`). Each verification and
+/// checkpoint path accepts either listing; any other difference refuses.
+#[test]
+fn owned_rules_listed_without_their_family_dependency_verify_and_restore() {
+    for golden in [
+        DENY_GOLDEN,
+        ZONE_GOLDEN,
+        include_str!(
+            "../../../../manyfw-core/tests/golden/planner/v2-forward-cidr-deny-default.json"
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let plan = golden_plan(golden.1);
+        let emitted = listed_as_emitted(&plan);
+        let canonical = listed(&plan);
+        assert_eq!(canonical, without_family_dependency(&emitted));
+        assert_ne!(emitted, canonical, "the golden has no such rule");
+        for (form, listing) in [("emitted", &emitted), ("listed", &canonical)] {
+            let label = format!("golden {} {form}", golden.0);
+            verify_owned_table_json(listing)
+                .unwrap_or_else(|error| panic!("{label}: owned {error:?}"));
+            NftBackend::verify_interrupted_plan(&plan, listing)
+                .unwrap_or_else(|error| panic!("{label}: interrupted {error:?}"));
+            validate_reboot_checkpoint_json(&listing.to_string())
+                .unwrap_or_else(|error| panic!("{label}: checkpoint {error:?}"));
+            restore_document(&listing.to_string())
+                .unwrap_or_else(|error| panic!("{label}: restore {error:?}"));
+            ensure_restorable_owned_table(Some(&listing.to_string()))
+                .unwrap_or_else(|error| panic!("{label}: restorable {error:?}"));
+            owned_state_binding(Some(&listing.to_string()))
+                .unwrap_or_else(|error| panic!("{label}: binding {error:?}"));
+            // Recovery proves the table is its own as applied before it
+            // deletes it (the deadline rollback and a failed Apply's).
+            let record = TransactionRecord {
+                plan: plan.clone(),
+                state: manyfw_core::transaction::TransactionState::Confirmation,
+                checkpoint: Some(Checkpoint::new(
+                    BTreeMap::new(),
+                    BTreeSet::new(),
+                    "before".into(),
+                )),
+                confirmation_token_hash: None,
+                confirmed_deadline: None,
+                post_apply_fingerprint: None,
+                progress: Vec::new(),
+                diagnostics: Vec::new(),
+            };
+            let table = inspect_owned_table_json(listing.clone())
+                .unwrap_or_else(|error| panic!("{label}: inspect {error:?}"));
+            assert_eq!(
+                classify_owned_table(&record, Some(&table)).unwrap(),
+                manyfw_core::transaction::OwnedRollbackState::AsApplied,
+                "{label}"
+            );
+        }
+        // The dependency of the other family, or a changed rule, still
+        // refuses.
+        let rule = canonical["nftables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|object| {
+                object["rule"]["comment"]
+                    .as_str()
+                    .is_some_and(|comment| comment.starts_with("manyfw-rule-v1-"))
+                    && object["rule"]["expr"][0]["match"]["left"]["payload"]["protocol"] == "ip"
+            })
+            .unwrap();
+        let mut other_family = canonical.clone();
+        other_family["nftables"][rule]["rule"]["expr"]
+            .as_array_mut()
+            .unwrap()
+            .insert(
+                0,
+                json!({"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}}),
+            );
+        assert!(NftBackend::verify_interrupted_plan(&plan, &other_family).is_err());
+        let mut widened = canonical.clone();
+        widened["nftables"][rule]["rule"]["expr"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        assert!(NftBackend::verify_interrupted_plan(&plan, &widened).is_err());
+    }
 }

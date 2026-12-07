@@ -422,16 +422,16 @@ destination operation that carries no destination networks (on OUTPUT a
 destination zone may name output interfaces only), and an operation of
 another shape than OUTPUT's: a `host:` source off OUTPUT, an OUTPUT
 operation without one, an `any` destination without one, a `host:` source
-to a `host:` destination, an OUTPUT rule to a `docker:` destination other
-than an allow naming its containers' addresses and bridges, and an OUTPUT
-rule matching an ingress interface or a publication.
+to a `host:` destination, every OUTPUT rule to a `docker:` destination
+(refused in stage 3), and an OUTPUT rule matching an ingress interface, a
+publication, or a container target.
 
 **Chain derivation (ADR-0007 4.4, stage 2).** The policy never names chains:
 
 | Source \ destination | `host:` | `docker:` | `cidr:` / `zone:` |
 | --- | --- | --- | --- |
 | `zone:`, `cidr:`, `any` | INPUT, as v1 | FORWARD on each DNAT'd publication; a drop also on INPUT for the identity's host-network containers (an allow to those is refused) | FORWARD, matched by the destination's networks of the family and (zone) its interfaces as output interfaces; plus INPUT, matched by the destination networks, unless they provably cannot be delivered to this host |
-| `host:` (stage 3) | refused (local to local) | OUTPUT, an allow only (see [OUTPUT](#output-adr-0007-44-45-48-65-stage-3)) | OUTPUT; an `any` destination too |
+| `host:` (stage 3) | refused (local to local) | refused in stage 3 (see [OUTPUT](#output-adr-0007-44-45-48-65-stage-3)) | OUTPUT; an `any` destination too |
 
 - **Families.** A rule matches the families its protocol (ICMP is IPv4,
   ICMPv6 IPv6, TCP and UDP both) and its source share. A source that names
@@ -698,28 +698,27 @@ resources `manyfw-output-v4`/`-v6`):
   refuses such a zone). A `host:` destination is local to local and refused
   (validation refuses it, and so does the planner for a hand-built input),
   as is an `any` destination without a `host:` source.
-- **`docker:` destination.** An *allow* only, matching the identity's
-  running containers addressed directly: their observed addresses of the
-  family (`ip`/`ip6 daddr`, as Docker reports them with their
-  publications) routed out of their correlated bridges (`oifname`, the same
-  correlation as FORWARD allows), with the rule's protocol and ports as the
-  containers' own ports. There is no DNAT on that path. A connection to a
-  published port on one of this host's addresses leaves through `lo`
-  (local destination), which the chain accepts before its rules; Docker's
-  OUTPUT translation happens after the chain. A *deny* or *reject* is
-  refused: it would match the containers' current addresses, which a
-  recreated container does not keep, and their publications stay reachable
-  through `lo`; deny the Docker network's subnet with a `cidr:` destination
-  instead. A host-network container is local to local and refused; a
-  container with no observed address (no publication) or an unresolved
-  bridge is refused. Apply, `apply --dry-run`, and `forward-check`
-  revalidate the live attachments `(network, address)` and their bridges
-  (names and ifindexes) like a FORWARD allow's; drift refuses or is
-  reported, never `in_sync` unchecked.
+- **`docker:` destination.** Refused in stage 3, whatever the action
+  (owner decision, #65 stage-3 audit): `rule <id>: an OUTPUT <Action> to
+  docker:<name> is refused: it would match the containers' current
+  addresses, which a recreated container does not keep and another container
+  on the same network may reuse, and a confirmed exception would not be
+  revoked when that happens; for an intentional network-wide output rule,
+  use a cidr: destination naming the Docker network's subnet instead`.
+  Matching by address fails open on recreation and same-bridge address
+  reuse, and containers on several networks would be matched as the cross
+  product of their addresses and bridges; a deny would also miss their
+  publications, which this host reaches through `lo`. Typed admission, the
+  transaction shape guard, and the rule emitter refuse such an operation
+  whatever produced the plan, so no OUTPUT plan binds live Docker state.
 - **Hook.** OUTPUT has no capability field: its evidence is the observed
   hook itself, a base chain on it with its priority (a host without any is
-  blocked, `MissingHook { hook: Output }`, as for FORWARD). Connection state
-  needs `conntrack` and the loopback accept `interface_matching`.
+  blocked, `MissingHook { hook: Output }`, as for FORWARD). Typed admission
+  rechecks it on the live listing Apply binds: a plan with OUTPUT rules is
+  refused when no `ip`, `ip6`, or `inet` base chain on the output hook is
+  listed (ManyFW's own counts only with the owned table present).
+  Connection state needs `conntrack` and the loopback accept
+  `interface_matching`.
 
 The owned `output` chain is a `policy accept` filter base chain at priority
 **-180** (after conntrack at -200, so `ct state` works; before mangle at -150
@@ -740,19 +739,29 @@ conntrack. The plan says so in its explanations.
 
 **Conflict analysis** (`docs/specs/nftables-by-default.md`, decisions
 15-17): an OUTPUT allow is analysed on the output path (OUTPUT, then
-POSTROUTING, and unplaced hooks first), decided by ManyFW's chain at -180,
-with this host's local sources as its sources; a foreign drop anywhere on
-that path refuses it, as do a destination translation of its traffic and
-any rewrite before -180. An OUTPUT deny is refused when something that may
-run before ManyFW's chain (OUTPUT at priority -180 or lower, an unknown
+POSTROUTING, and unplaced hooks first), decided by ManyFW's chain at -180.
+A `host:self` allow, emitted without a source match, is analysed for every
+source (`::` during duplicate address detection included); a
+`host:local-address:` allow for its address. A foreign drop anywhere on
+that path refuses it, as do a destination translation of its traffic, any
+rewrite before -180, and a destination rewrite after it that may make the
+traffic local (it would be rerouted onto `lo`, then PREROUTING and INPUT);
+a source, destination, or mark change on OUTPUT widens the output interface
+for every later chain (the kernel reroutes such a packet). An OUTPUT deny
+is analysed for packets in every conntrack state (the owner's conntrack
+scope restricts allows only) and refused when something that may run before
+ManyFW's chain (OUTPUT at priority -180 or lower, -180 itself, an unknown
 priority, an unplaced hook) may change the destination its traffic
 addressed: a destination translation or rewrite (any target), an unknown
-statement such as `queue`, or an unresolvable transfer; chains after -180
-never change what it matched, except for a deny that names output
-interfaces (a `zone:` destination with interfaces), which matches the route
-chosen at -180: a destination translation, a destination or mark rewrite,
-or an unknown statement after the chain may reroute other traffic onto a
-denied interface and refuses it.
+statement such as `queue`, or an unresolvable transfer; for a
+`host:local-address:` deny, a source rewrite or translation of its traffic
+too. Chains after -180 never change what it matched, except for a deny that
+names output interfaces (a `zone:` destination with interfaces), which
+matches the route chosen at -180: a destination or source translation, a
+destination, source, or mark rewrite, or an unknown statement after the
+chain may reroute other traffic onto a denied interface and refuses it. A
+chain at -180 or of unknown priority or hook is evaluated in both orders
+for such a deny, the later one from every output interface.
 
 **Warnings (ADR-0007 4.8).** An explicit OUTPUT deny or reject is reported,
 never refused, when its own match covers (an earlier allow is not
@@ -776,8 +785,15 @@ and `apply --dry-run` recompute them from the **live** `/etc/resolv.conf`
 before any change, print each in `warnings` with a note (OUTPUT denies apply
 to new connections; traffic to this host through `lo` is never denied; the
 recovery path needs no network: the deadline rolls back locally), and list
-them typed in `output_warnings` (absent without one). A plan without an
-OUTPUT deny reads no resolv.conf at Apply.
+them typed in `output_warnings` (absent without one). Apply writes those
+lines (`warning: ...`) and the typed list (one JSON line,
+`{"output_warnings":[...]}`) to stderr and flushes it before the
+transaction starts, so the operator has them even when the submission then
+fails; a write failure refuses Apply before any change. The success report
+repeats them. A plan without an OUTPUT deny or reject reads no resolv.conf
+at Apply or in the dry run. When one rule's IPv4 and IPv6 operations cut a
+service for different reasons (different nameservers), the warning's
+`detail` keeps each family's (`IPv4: ...; IPv6: ...`).
 
 **Apply and verification.** The apply batch creates the output chain only
 for a plan with an OUTPUT rule. Live verification, interrupted-recovery
@@ -786,9 +802,14 @@ ownership check accept it only in the v2 layout (with the input invalid
 drop) and only as emitted: the chain at -180 on the output hook,
 established/related, loopback, then at least one rule and nothing else (no
 default; no ingress interface, `ct status`, or `ct original` match in an
-OUTPUT rule). Typed admission refuses an OUTPUT operation in another
-resource, an OUTPUT scope without its connection state (or connection state
-without an OUTPUT rule), and an OUTPUT default. The live chain-ordering
+OUTPUT rule). A rule's listed expressions must be the emitted ones, or
+exactly those without a leading `meta nfproto` match that a later `ip`/`ip6`
+header match of the same family implies: nft lists an inet rule such as
+`meta nfproto ipv4 ip daddr 198.51.100.0/24 udp dport 53 drop` without it
+(KVM run 47845070654 refused its own table before this was accepted); this
+holds for every owned rule, v1 included. Typed admission refuses an OUTPUT
+operation in another resource, an OUTPUT scope without its connection state
+(or connection state without an OUTPUT rule), and an OUTPUT default. The live chain-ordering
 check counts ManyFW's own output chain on the OUTPUT hook. Owned tables
 with an output chain are recovery semantics `chains-v5`.
 

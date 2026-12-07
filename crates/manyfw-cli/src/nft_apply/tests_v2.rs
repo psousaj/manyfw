@@ -53,8 +53,49 @@ fn comments(rules: &[&Value]) -> Vec<String> {
 
 /// The table `nft --json list table inet manyfw` would show for the batch,
 /// in the forms nft canonicalizes: `==` for the state matches, the ICMPv6
-/// types and exemption interfaces reordered.
+/// types and exemption interfaces reordered, and a `meta nfproto` match
+/// omitted before an `ip`/`ip6` header match of its family.
 fn listed(plan: &TransactionPlan) -> Value {
+    without_family_dependency(&listed_as_emitted(plan))
+}
+
+/// `listing` as nft 1.0.9 lists it: a `meta nfproto` match is a dependency
+/// of a later `ip`/`ip6` header match of its family in an inet table, so
+/// `nft --json list` omits it (the rule's bytecode is the same).
+fn without_family_dependency(listing: &Value) -> Value {
+    let mut listing = listing.clone();
+    for object in listing["nftables"].as_array_mut().unwrap() {
+        let Some(expr) = object
+            .get_mut("rule")
+            .and_then(|rule| rule.get_mut("expr"))
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        let Some(index) = expr
+            .iter()
+            .position(|item| item["match"]["left"]["meta"]["key"] == "nfproto")
+        else {
+            continue;
+        };
+        let header = match expr[index]["match"]["right"].as_str() {
+            Some("ipv4") => "ip",
+            Some("ipv6") => "ip6",
+            _ => continue,
+        };
+        if expr[index + 1..]
+            .iter()
+            .any(|item| item["match"]["left"]["payload"]["protocol"] == header)
+        {
+            expr.remove(index);
+        }
+    }
+    listing
+}
+
+/// [`listed`] with every `meta nfproto` match kept as emitted (an nft that
+/// does not omit the redundant dependency).
+fn listed_as_emitted(plan: &TransactionPlan) -> Value {
     let document = document(plan);
     let mut objects = vec![json!({"metainfo":{"version":"1.1.3"}})];
     for command in document["nftables"].as_array().unwrap() {

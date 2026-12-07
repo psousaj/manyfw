@@ -4376,10 +4376,10 @@ fn v2_golden_input(name: &str) -> PlannerInput {
             });
             with_known_local_sources(fixture, &["192.0.2.1"])
         }
-        // #65 stage 3: an OUTPUT allow to a `docker:` destination (its
-        // container addressed directly on its bridge) before a broader
-        // deny of the same port.
-        "v2-output-docker-allow" => {
+        // #65 stage-3 audit, item 5 (owner decision): an OUTPUT allow to a
+        // `docker:` destination is refused in stage 3, the plan blocked
+        // with the cidr: suggestion; the deny after it plans as before.
+        "v2-output-docker-refused" => {
             let mut fixture = planner_golden_input("docker-native-nftables");
             fixture.policy.version = 2;
             fixture.policy.default_action = Action::Allow;
@@ -4464,15 +4464,23 @@ fn v2_planner_scenarios_match_versioned_golden_artifacts() {
         "v2-docker-allow-deny-default",
         "v2-output-deny-allow-default",
         "v2-output-zone-deny-default",
-        "v2-output-docker-allow",
+        "v2-output-docker-refused",
     ] {
         let plan = Planner::plan(&v2_golden_input(name));
-        assert_eq!(
-            plan.applicability,
-            PlanApplicability::Applicable,
-            "{name}: {:?}",
-            plan.unknowns
-        );
+        if name.ends_with("-refused") {
+            assert!(
+                matches!(plan.applicability, PlanApplicability::Blocked { .. }),
+                "{name}: {:?}",
+                plan.applicability
+            );
+        } else {
+            assert_eq!(
+                plan.applicability,
+                PlanApplicability::Applicable,
+                "{name}: {:?}",
+                plan.unknowns
+            );
+        }
         let actual = serde_json::to_string_pretty(&plan).unwrap() + "\n";
         crate::test_support::assert_golden("planner", name, &actual);
     }

@@ -485,36 +485,42 @@ recovery path needs no network. These are warnings, not refusals: the operator
 wrote the deny.
 
 Interpretations recorded by #65 stage 3 (2026-12-07, implementation; for
-the stage review). Owner decisions given for this stage (output accepted
-unless a rule says otherwise, `default_action` never governs output, the 4.8
-warnings with a read-only resolv.conf source) are implemented as written;
-these readings were needed beyond them:
+the stage review; revised the same day after the stage-3 audit). Owner
+decisions given for this stage (output accepted unless a rule says
+otherwise, `default_action` never governs output, the 4.8 warnings with a
+read-only resolv.conf source; after the audit, OUTPUT `docker:` destinations
+refused and `host:self` allows analysed for every source) are implemented as
+written; these readings were needed beyond them:
 
-- 4.4, `docker:` destination on OUTPUT: an *allow* matches the identity's
-  running containers addressed directly, their observed addresses (`daddr`;
-  Docker reports a container's addresses with its publications, so one
-  without a publication is refused) routed out of their correlated bridges
-  (`oifname`), with the rule's ports as the containers' own; there is no DNAT
-  on that path, and Apply revalidates the attachments and bridges like a
-  FORWARD allow's. A *deny* is refused: by address it would not cover a
-  recreated container (the reason 4.6 refuses `docker:`-source denies), and a
-  published port reached on one of this host's addresses leaves through `lo`,
-  which the chain accepts before its rules (Docker's OUTPUT DNAT runs after
-  the chain), so it could not be enforced exactly. Deny the network's subnet
-  with a `cidr:` destination instead. A host-network container is local to
-  local and refused.
+- 4.4, `docker:` destination on OUTPUT: refused in stage 3 whatever the
+  action (owner decision after the stage-3 audit, superseding the allow this
+  note first recorded). Matching the identity's containers by their current
+  addresses fails open: a recreated container gets another address, another
+  container on the same bridge may reuse the planned one, a confirmed
+  exception is not revoked when that happens, and containers on several
+  networks would be matched as the cross product of their addresses and
+  bridges; a deny would also miss their publications, reached through `lo`.
+  An intentional network-wide output rule names the Docker network's subnet
+  with a `cidr:` destination.
 - 4.4, "sees the destination the process addressed": OUTPUT rules match the
-  addressed destination; a translation after the chain changes where a
-  packet goes, not what a rule matched, and is not a finding for a deny. The
-  #55 analysis refuses an OUTPUT deny only when something that may run
-  before the chain (OUTPUT at priority -180 or lower, unknown priority or
-  hook) may change that destination, or, for a deny naming output
-  interfaces (whose match is the route chosen at -180), when something after
-  it may reroute traffic onto them; it refuses an OUTPUT allow, on the
-  OUTPUT then POSTROUTING path, for a drop anywhere on it, a destination
-  translation of its traffic, or a rewrite before -180, and widens the output
-  interface after a reroute (`docs/specs/nftables-by-default.md`, decisions
-  15-17).
+  addressed destination (and a `host:local-address:` rule the chosen
+  source); a translation after the chain changes where a packet goes, not
+  what a rule matched, and is not a finding for a deny. The #55 analysis
+  refuses an OUTPUT deny when something that may run before the chain
+  (OUTPUT at priority -180 or lower, -180 itself, unknown priority or hook)
+  may change that destination or, for a `host:local-address:` deny, that
+  source; or, for a deny naming output interfaces (whose match is the route
+  chosen at -180), when a source, destination, or mark change after it may
+  reroute traffic onto them (chains whose order is unspecified are evaluated
+  in both orders, the later one from every interface). It refuses an OUTPUT
+  allow, on the OUTPUT then POSTROUTING path, for a drop anywhere on it, a
+  destination translation of its traffic, a rewrite before -180, or a
+  destination rewrite after it that may make the traffic local, and widens
+  the output interface after a source, destination, or mark change. A
+  `host:self` allow is analysed for every source (owner decision: its rule
+  has no source match). Every deny's analysis covers all conntrack states;
+  the owner's conntrack scope bounds allows only
+  (`docs/specs/nftables-by-default.md`, decisions 15-18).
 - 4.3: a destination zone of interfaces only is accepted on OUTPUT, matched
   by `oifname` alone (only INPUT refuses it). `host:local-address:<ip>` as a
   source matches `saddr` exactly that observed address; `host:self` matches
@@ -523,7 +529,8 @@ these readings were needed beyond them:
 - 4.4 hook evidence: OUTPUT has no capability field; the observed hook (a
   base chain on it with its priority) is its evidence, so a host with no
   base chain on the output hook is blocked (`MissingHook`), as FORWARD is
-  until stage 6 establishes capabilities live.
+  until stage 6 establishes capabilities live. Typed admission rechecks it
+  on the live listing Apply binds.
 - 4.5: under an allow default, the families of OUTPUT rules get their INPUT
   default as FORWARD rules' do; the output chain is created only for a plan
   with an OUTPUT rule.
@@ -532,7 +539,9 @@ these readings were needed beyond them:
   addresses, or a resolv.conf naming none (the resolver library then uses
   127.0.0.1), is a local stub (any address); an unreadable or unobserved
   resolv.conf is any address. Apply and the dry run judge against the live
-  file and the planned host's addresses.
+  file and the planned host's addresses, reading it only for a plan with an
+  OUTPUT deny or reject; Apply prints the warnings to stderr, flushed, before
+  the transaction starts.
 - Recovery semantics `chains-v5`: owned tables may carry the output chain;
   `chains-v4` records are not this build's to recover automatically.
 

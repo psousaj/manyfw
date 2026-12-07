@@ -700,9 +700,11 @@ fn run_apply(
     }
     let backend = nft_apply::NftBackend;
     let mut warnings = apply_warnings(&bundle, backend.live_foreign_rules(), has_forward_rules);
-    // ADR-0007 4.8: judged against the live /etc/resolv.conf (read-only).
-    let output_warnings = live_output_warnings(&bundle, &manyfw_linux::resolvers());
-    warnings.extend(output_warning_lines(&bundle, &output_warnings));
+    // ADR-0007 4.8: judged against the live /etc/resolv.conf (read-only),
+    // read only for a plan with an OUTPUT deny or reject, like the dry run.
+    let output_warnings = bundle_output_warnings(&bundle, manyfw_linux::resolvers);
+    let output_lines = output_warning_lines(&bundle, &output_warnings);
+    warnings.extend(output_lines.iter().cloned());
     nft_apply::NftBackend::prepare_recovery_storage()?;
     let token_source = OsTokenSource;
     let transaction_id = token_source.token()?;
@@ -718,7 +720,15 @@ fn run_apply(
     .map_err(|error| explain_transaction_refusal(&bundle, error))?;
     let store = FileStore::new("/var/lib/manyfw/transactions");
     let runner = TransactionRunner::new(backend, store, LinuxClock, token_source);
-    let confirmation = runner.start(plan)?;
+    // The operator sees the OUTPUT warnings before the batch is submitted,
+    // even when Apply then fails or is interrupted (#65 stage-3 audit,
+    // item 7); the success report repeats them.
+    let confirmation = start_after_output_warnings(
+        &mut std::io::stderr().lock(),
+        &output_lines,
+        &output_warnings,
+        || runner.start(plan).map_err(Into::into),
+    )?;
     let mut report = serde_json::json!({
         "status": "awaiting_confirmation",
         "transaction_id": transaction_id,
@@ -784,23 +794,6 @@ fn bundle_has_output_denies(bundle: &ApplyBundle) -> bool {
     })
 }
 
-/// Whether the bundle depends on live Docker or link state Apply
-/// revalidates: a FORWARD chain, or an OUTPUT allow to a `docker:`
-/// destination (#65 stage 3).
-fn bundle_has_live_bindings(bundle: &ApplyBundle) -> bool {
-    bundle_has_forward_rules(bundle)
-        || bundle.plan.operations.iter().any(|operation| {
-            matches!(
-                operation,
-                manyfw_core::backend::PlanOperation::EnsureRule {
-                    path: manyfw_core::backend::PacketPath::Output,
-                    destination: manyfw_core::Selector::Docker(_),
-                    ..
-                }
-            )
-        })
-}
-
 /// The ADR-0007 4.8 warnings of the bundle's OUTPUT denies, judged against
 /// `resolvers` (Apply and the dry run read `/etc/resolv.conf` live) and the
 /// planned host's addresses. Empty for a plan without an OUTPUT deny.
@@ -818,6 +811,45 @@ fn live_output_warnings(
         .map(|record| record.address)
         .collect::<Vec<_>>();
     manyfw_core::backend::output_cut_warnings(&bundle.plan.operations, resolvers, &local)
+}
+
+/// [`live_output_warnings`] for a bundle with an OUTPUT deny or reject;
+/// `read` (the live `/etc/resolv.conf`) is never called for any other plan.
+fn bundle_output_warnings(
+    bundle: &ApplyBundle,
+    read: impl FnOnce() -> manyfw_core::host::ResolverObservation,
+) -> Vec<manyfw_core::backend::OutputCutWarning> {
+    if bundle_has_output_denies(bundle) {
+        live_output_warnings(bundle, &read())
+    } else {
+        Vec::new()
+    }
+}
+
+/// Writes the OUTPUT warning `lines` and, when there are any, the
+/// structured `warnings` (one JSON line) to `stderr` and flushes it, then
+/// runs `start` (which submits the batch). Nothing is written for a plan
+/// without OUTPUT warnings; a write failure refuses Apply before it starts.
+fn start_after_output_warnings<T>(
+    stderr: &mut dyn std::io::Write,
+    lines: &[String],
+    warnings: &[manyfw_core::backend::OutputCutWarning],
+    start: impl FnOnce() -> Result<T, Box<dyn std::error::Error>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    if !lines.is_empty() {
+        for line in lines {
+            writeln!(stderr, "warning: {line}")?;
+        }
+        if !warnings.is_empty() {
+            writeln!(
+                stderr,
+                "{}",
+                serde_json::json!({ "output_warnings": warnings })
+            )?;
+        }
+        stderr.flush()?;
+    }
+    start()
 }
 
 /// One warning line per OUTPUT cut, then, for a plan with an OUTPUT deny,

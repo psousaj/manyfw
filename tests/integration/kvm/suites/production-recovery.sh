@@ -182,9 +182,11 @@ critical = [
     "v2_forward_default_reboot_restore_nftables", "v2_forward_default_reboot_restore_iptables",
     # A wildcard publication's v2 allow excludes its DNAT's ingress bridge.
     "v2_wildcard_docker_allow_nftables", "v2_wildcard_docker_allow_iptables",
-    # Schema v2 OUTPUT (#65 stage 3): the deny with its warning, and the
-    # timeout rollback of the output chain.
+    # Schema v2 OUTPUT (#65 stage 3): the deny with its warning, the timeout
+    # rollback of the output chain, and the exact restoration of a confirmed
+    # checkpoint that holds it.
     "v2_output_deny_with_warning", "v2_output_timeout_rollback",
+    "v2_output_checkpoint_rollback",
 ]
 reported = {scenario: statuses.get(scenario, "NotRun") for scenario in critical}
 completed = len(sys.argv) > 3 and sys.argv[3] == "complete"
