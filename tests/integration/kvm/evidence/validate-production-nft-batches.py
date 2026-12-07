@@ -58,7 +58,7 @@ def _decode_operation(command):
         "hook" in details
         and (
             details.get("type") != "filter"
-            or details.get("hook") not in {"input", "forward"}
+            or details.get("hook") not in {"input", "forward", "output"}
             or details.get("policy") != "accept"
             or type(details.get("prio")) is not int
         )

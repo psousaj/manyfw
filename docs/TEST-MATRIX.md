@@ -717,7 +717,7 @@ default (fail closed); the captured native-mode host carried a leftover
 iptables-nft `filter FORWARD` drop policy, which refuses a v2 allow unless
 the suite's test baseline (policy ACCEPT) is in place.
 
-## Issue #65 stage 3: schema v2 OUTPUT (pending KVM evidence)
+## Issue #65 stage 3: schema v2 OUTPUT (pending KVM evidence; scenarios passed on dbbea02, run 47853079293, whose batch validator then refused the output chain)
 
 Stage 3 (`host:` sources and `any` destinations on OUTPUT, the owned output
 chain at -180, the 4.8 warnings) adds the scenarios below. They are

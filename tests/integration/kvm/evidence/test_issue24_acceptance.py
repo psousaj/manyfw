@@ -115,6 +115,24 @@ class NftBatchEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'mutates outside inet manyfw'):
             nft_batch_evidence.validate(batch)
 
+    def test_accepts_the_owned_output_chain_and_refuses_other_hooks(self):
+        # #65 stage 3 adds ManyFW's output filter chain at -180 (run 47853079293
+        # refused its batch). Other hooks and chain types stay refused.
+        def batch(**chain):
+            details = {'family': 'inet', 'table': 'manyfw', 'name': chain.pop('name', 'output'),
+                       'type': 'filter', 'hook': 'output', 'prio': -180, 'policy': 'accept'}
+            details.update(chain)
+            return json.dumps({'nftables': [
+                {'create': {'table': {'family': 'inet', 'name': 'manyfw'}}},
+                {'add': {'chain': details}},
+            ]})
+        nft_batch_evidence.validate(batch())
+        for bad in ({'hook': 'prerouting'}, {'hook': 'postrouting'}, {'type': 'nat'},
+                    {'policy': 'drop'}, {'prio': 'x'}):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
+                    nft_batch_evidence.validate(batch(**bad))
+
     def test_rejects_rule_without_expression(self):
         batch = json.dumps({'nftables': [
             {'add': {'rule': {
