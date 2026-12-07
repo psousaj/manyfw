@@ -852,6 +852,18 @@ translation that may see the same connection would be shadowed, and no
 earlier one is admitted; refusing every one that is not provably disjoint
 never admits a shadowed one or a race.
 
+Docker's publications are the same kind of collision, read from Docker
+rather than the ruleset (the NAT Docker rule, planner and Apply: a dstnat
+of a port Docker publishes, whatever the mechanism, or to a container
+address or Docker network). It needs Docker observed completely, except
+that a gap of unidentified containers alone (only `IdentityUnresolved`
+diagnostics and limitations, networks observed completely) does not count
+(decided 2026-12-07 by the coordinator under the owner's delegation).
+Soundness: the rule reads publications, container addresses, and networks,
+never identities; an unidentified container's are read like any other's,
+and every failure to read them is a diagnostic of its own that still
+refuses, so the containers the rule checks are every container there is.
+
 **22. Own NAT past an own deny (fail closed; owner decision, #65 stage-4
 audit, H1).** ManyFW's dstnat chain runs on PREROUTING, before its INPUT
 and FORWARD chains decide: a deny of the original destination or port

@@ -669,6 +669,77 @@ fn a_new_apply_repeats_the_docker_rule_for_every_dstnat() {
     assert_eq!(refusal(&redirect, &unavailable, Some(&plain)), None);
     assert!(refusal(&redirect, &unavailable, Some(&bridged)).is_some());
     assert!(refusal(&redirect, &unavailable, None).is_some());
+
+    // Live Docker whose only gap is a container without identity (KVM run
+    // 47880361782; decided 2026-12-07 by the coordinator under the owner's
+    // delegation): the rule still reads its publications and addresses,
+    // and every other gap refuses.
+    let unidentified = |host_port: u16| {
+        let mut container = manyfw_core::fixtures::container_with_endpoint(
+            "anonymous",
+            host_port,
+            manyfw_core::docker::PublicationMechanism::Nat,
+        );
+        container.logical_identity = None;
+        container.addresses = vec![manyfw_core::docker::ContainerAddress {
+            network: "vpn".into(),
+            address: "10.8.0.2".parse().unwrap(),
+            provenance: manyfw_core::docker::FieldProvenance::DockerInspection,
+        }];
+        manyfw_core::docker::DockerDiscoveryResult {
+            outcome: CollectionOutcome::Partial,
+            completeness: manyfw_core::docker::Completeness::Partial,
+            diagnostics: vec![manyfw_core::docker::DiscoveryDiagnostic {
+                code: manyfw_core::docker::DiagnosticCode::IdentityUnresolved,
+                message: "container has no valid ManyFW or Compose service identity".into(),
+                instance_id: Some(container.instance.id.clone()),
+            }],
+            limitations: vec![manyfw_core::docker::Limitation::IdentityUnresolved],
+            containers: vec![container],
+            ..network("172.30.0.0/16")
+        }
+    };
+    assert_eq!(refusal(&redirect, &unidentified(18098), Some(&plain)), None);
+    assert!(
+        refusal(&redirect, &unidentified(80), Some(&plain))
+            .unwrap()
+            .contains("Docker publishes tcp port 80 (anonymous-1)")
+    );
+    // The dnat golden's target, 10.8.0.2, is the container's attachment.
+    assert!(
+        refusal(&dnat, &unidentified(18098), Some(&plain))
+            .unwrap()
+            .contains("its dnat target 10.8.0.2 is an observed container address (anonymous-1)")
+    );
+    let mut inspection_failed = unidentified(18098);
+    inspection_failed
+        .diagnostics
+        .push(manyfw_core::docker::DiscoveryDiagnostic {
+            code: manyfw_core::docker::DiagnosticCode::InspectionFailed,
+            message: "Docker container inspection timed out".into(),
+            instance_id: Some("other-1".into()),
+        });
+    inspection_failed
+        .limitations
+        .push(manyfw_core::docker::Limitation::InspectionFailed);
+    let mut malformed = unidentified(18098);
+    malformed.outcome = CollectionOutcome::Malformed;
+    malformed
+        .diagnostics
+        .push(manyfw_core::docker::DiscoveryDiagnostic {
+            code: manyfw_core::docker::DiagnosticCode::MalformedContainer,
+            message: "container contains an invalid port or address record".into(),
+            instance_id: Some("other-1".into()),
+        });
+    let mut networks_partial = unidentified(18098);
+    networks_partial.networks.as_mut().unwrap().outcome = CollectionOutcome::Partial;
+    for gap in [inspection_failed, malformed, networks_partial] {
+        assert!(
+            refusal(&redirect, &gap, Some(&plain))
+                .unwrap()
+                .contains("Docker is not observed completely")
+        );
+    }
 }
 
 /// The planned addresses a derived accept names must be the live ones

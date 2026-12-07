@@ -1005,3 +1005,164 @@ fn a_srcnat_covering_this_hosts_own_connections_warns() {
     let zoned = any.replace("source = \"any\"", "source = \"zone:lan\"");
     assert!(warned(&zoned).is_empty());
 }
+
+/// The fixture's Docker observation with one container without a ManyFW or
+/// Compose identity, as discovery reports it (Partial, an
+/// `IdentityUnresolved` diagnostic and limitation): published on udp
+/// `host_port` (`None`: unpublished), attached to `bridge` at 10.77.0.2.
+fn with_unidentified_container(mut fixture: PlannerInput, host_port: Option<u16>) -> PlannerInput {
+    let mut container = crate::fixtures::container_with_endpoint(
+        "anonymous",
+        host_port.unwrap_or(1),
+        docker::PublicationMechanism::Nat,
+    );
+    container.logical_identity = None;
+    container.observed_endpoints[0].protocol = docker::TransportProtocol::Udp;
+    if host_port.is_none() {
+        container.observed_endpoints.clear();
+    }
+    container.addresses = vec![docker::ContainerAddress {
+        network: "bridge".into(),
+        address: "10.77.0.2".parse().unwrap(),
+        provenance: docker::FieldProvenance::DockerInspection,
+    }];
+    let mut docker_snapshot = fixture.observation.docker();
+    docker_snapshot.outcome = docker::CollectionOutcome::Partial;
+    docker_snapshot.completeness = docker::Completeness::Partial;
+    docker_snapshot.diagnostics = vec![docker::DiscoveryDiagnostic {
+        code: docker::DiagnosticCode::IdentityUnresolved,
+        message: "container has no valid ManyFW or Compose service identity".into(),
+        instance_id: Some(container.instance.id.clone()),
+    }];
+    docker_snapshot.limitations = vec![docker::Limitation::IdentityUnresolved];
+    docker_snapshot.containers = vec![container];
+    fixture.observation =
+        snapshot::ObservationSnapshot::compose(docker_snapshot, fixture.observation.host());
+    fixture
+}
+
+/// Decided 2026-12-07 by the coordinator under the owner's delegation: the
+/// NAT Docker rule reads publications, container addresses, and networks,
+/// never identities, so a Docker observation whose only gap is an
+/// unidentified container is complete enough for it, and that container's
+/// publications and addresses are still checked. Every other gap refuses.
+/// (The planner's plan-wide gate on a published endpoint without identity,
+/// "an observed Docker endpoint has no resolved logical identity", is not
+/// this rule's and is unchanged: an unidentified container that publishes
+/// still blocks every plan at planning; Apply has no such gate.)
+#[test]
+fn an_unidentified_container_alone_does_not_hide_docker_from_the_nat_rule() {
+    let docker_gap = "NAT entry game: Docker is not observed completely";
+    // Admitted: the container owns another address and publishes nothing
+    // (planner); publishing another port, the rule admits it too (the
+    // planner's own identity gate aside).
+    let fixture = with_unidentified_container(nat_fixture("allow", "", GAME, Some("1")), None);
+    assert!(docker_complete_for_translations(
+        &fixture.observation.docker()
+    ));
+    assert_applicable(&Planner::plan(&fixture));
+    let published =
+        with_unidentified_container(nat_fixture("allow", "", GAME, Some("1")), Some(18098));
+    let docker_snapshot = published.observation.docker();
+    assert!(docker_complete_for_translations(&docker_snapshot));
+    for operation in Planner::plan(&fixture).operations {
+        assert_eq!(
+            translation_docker_refusal(&operation, &docker_snapshot, None),
+            None
+        );
+    }
+    // Its publication of the entry's port is refused.
+    let details = blocked_details(&Planner::plan(&with_unidentified_container(
+        nat_fixture("allow", "", GAME, Some("1")),
+        Some(27015),
+    )));
+    assert!(
+        details.iter().any(|detail| detail
+            .starts_with("NAT entry game: Docker publishes udp port 27015 (anonymous-1)")),
+        "{details:?}"
+    );
+    // A dnat to one of its addresses (a network attachment) is refused.
+    let details = blocked_details(&Planner::plan(&with_unidentified_container(
+        nat_fixture(
+            "allow",
+            "",
+            &GAME.replace("10.8.0.2", "10.77.0.2"),
+            Some("1"),
+        ),
+        None,
+    )));
+    assert!(
+        details.iter().any(|detail| detail.starts_with(
+            "NAT entry game: its dnat target 10.77.0.2 is an observed container address (anonymous-1)"
+        )),
+        "{details:?}"
+    );
+    // Any other gap still refuses: an inspection failure, a malformed
+    // container, another limitation, networks partly or not observed.
+    let refused = |change: &dyn Fn(&mut docker::DockerDiscoveryResult)| {
+        let mut fixture =
+            with_unidentified_container(nat_fixture("allow", "", GAME, Some("1")), None);
+        let mut docker_snapshot = fixture.observation.docker();
+        change(&mut docker_snapshot);
+        assert!(!docker_complete_for_translations(&docker_snapshot));
+        fixture.observation =
+            snapshot::ObservationSnapshot::compose(docker_snapshot, fixture.observation.host());
+        let details = blocked_details(&Planner::plan(&fixture));
+        assert!(
+            details.iter().any(|detail| detail.starts_with(docker_gap)),
+            "{details:?}"
+        );
+    };
+    let diagnostic = |code| docker::DiscoveryDiagnostic {
+        code,
+        message: "gap".into(),
+        instance_id: Some("other-1".into()),
+    };
+    refused(&|docker| {
+        docker
+            .diagnostics
+            .push(diagnostic(docker::DiagnosticCode::InspectionFailed));
+        docker
+            .limitations
+            .push(docker::Limitation::InspectionFailed);
+    });
+    refused(&|docker| {
+        docker
+            .diagnostics
+            .push(diagnostic(docker::DiagnosticCode::InspectionFailed));
+    });
+    refused(&|docker| {
+        docker.outcome = docker::CollectionOutcome::Malformed;
+        docker
+            .diagnostics
+            .push(diagnostic(docker::DiagnosticCode::MalformedContainer));
+        docker
+            .limitations
+            .push(docker::Limitation::MalformedContainer);
+    });
+    refused(&|docker| {
+        docker
+            .diagnostics
+            .push(diagnostic(docker::DiagnosticCode::IdentityConflict));
+    });
+    refused(&|docker| {
+        docker
+            .limitations
+            .push(docker::Limitation::HostNetworkRequiresHostDiscovery);
+    });
+    refused(&|docker| {
+        docker.outcome = docker::CollectionOutcome::TemporalInconsistency;
+        docker
+            .diagnostics
+            .push(diagnostic(docker::DiagnosticCode::TemporalInconsistency));
+    });
+    refused(&|docker| {
+        docker.networks.as_mut().unwrap().outcome = docker::CollectionOutcome::Partial;
+    });
+    refused(&|docker| docker.networks = None);
+    // A Partial observation without the diagnostic that explains it.
+    refused(&|docker| {
+        docker.diagnostics.clear();
+        docker.limitations.clear();
+    });
+}

@@ -5203,16 +5203,51 @@ pub fn nat_local_ipv4(addresses: &[crate::host::InterfaceAddress]) -> Vec<ipnet:
     local
 }
 
+/// Whether a Docker observation is complete enough for the NAT Docker rule
+/// ([`translation_docker_refusal`]): complete, or partial only because some
+/// containers have no ManyFW or Compose identity (decided 2026-12-07 by the
+/// coordinator under the owner's delegation). The rule reads publications,
+/// container addresses, and networks, never identities, and an unidentified
+/// container's publications and addresses are read like any other's: every
+/// failure to read them is a diagnostic of its own (`InspectionFailed`,
+/// `MalformedContainer`, ...) that still refuses. So the only diagnostics
+/// and limitations must be `IdentityUnresolved`, and the networks must be
+/// observed completely. Every other consumer keeps its own completeness
+/// rule.
+pub fn docker_complete_for_translations(docker: &docker::DockerDiscoveryResult) -> bool {
+    if docker.outcome == docker::CollectionOutcome::Complete
+        && docker.completeness == docker::Completeness::Complete
+    {
+        return true;
+    }
+    docker.outcome == docker::CollectionOutcome::Partial
+        && docker.completeness == docker::Completeness::Partial
+        && !docker.diagnostics.is_empty()
+        && docker
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code == docker::DiagnosticCode::IdentityUnresolved)
+        && docker
+            .limitations
+            .iter()
+            .all(|limitation| *limitation == docker::Limitation::IdentityUnresolved)
+        && docker
+            .networks
+            .as_ref()
+            .is_some_and(|networks| networks.outcome == docker::CollectionOutcome::Complete)
+}
+
 /// Why a dstnat entry collides with Docker (ADR-0007 4.7; #65 stage 4 and
 /// its audit, M2 and L1), by one rule for the planner and Apply: a Docker
 /// endpoint publishing an IPv4 port the entry matches, of its protocol,
 /// whatever the mechanism (a userland-proxy publication without any DNAT
 /// rule included), or a dnat target that is an observed container address
 /// or in an observed Docker network's subnets. Docker must be observed
-/// completely; otherwise only a host where Docker is unavailable and none of
-/// whose interfaces (`interfaces`, `None` when not observed completely)
-/// looks like a Docker bridge is free of it. `None` for every other
-/// operation.
+/// completely, or completely but for unidentified containers
+/// ([`docker_complete_for_translations`]); otherwise only a host where
+/// Docker is unavailable and none of whose interfaces (`interfaces`, `None`
+/// when not observed completely) looks like a Docker bridge is free of it.
+/// `None` for every other operation.
 pub fn translation_docker_refusal(
     operation: &PlanOperation,
     docker: &docker::DockerDiscoveryResult,
@@ -5230,9 +5265,7 @@ pub fn translation_docker_refusal(
     else {
         return None;
     };
-    let complete = docker.outcome == docker::CollectionOutcome::Complete
-        && docker.completeness == docker::Completeness::Complete;
-    if !complete {
+    if !docker_complete_for_translations(docker) {
         let unavailable = docker.outcome == docker::CollectionOutcome::Unavailable
             && docker
                 .networks
@@ -5294,12 +5327,18 @@ pub fn translation_docker_refusal(
     }
     let address = IpAddr::V4((*to_address)?);
     for container in &docker.containers {
+        // A published endpoint's addresses, and every network attachment
+        // (#65 stage 5), published or not.
         if container.observed_endpoints.iter().any(|endpoint| {
             endpoint
                 .container_addresses
                 .iter()
                 .any(|target| target.address == address)
-        }) {
+        }) || container
+            .addresses
+            .iter()
+            .any(|attachment| attachment.address == address)
+        {
             return Some(format!(
                 "NAT entry {nat_id}: its dnat target {address} is an observed container address ({}); a dstnat to a Docker container address is refused: publish the container with Docker instead",
                 identity(container)

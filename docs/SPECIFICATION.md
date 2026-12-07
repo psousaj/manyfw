@@ -895,7 +895,8 @@ chains of `inet manyfw`, and each `dnat` or `redirect` also as the
   included); under an allow default the INPUT default of IPv4 is planned as
   for FORWARD and OUTPUT rules.
 - **Refusals.** A dstnat to a Docker container address (an observed
-  container address or one in a Docker network's subnets; with Docker's
+  container address, a published endpoint's or any network attachment's,
+  or one in a Docker network's subnets; with Docker's
   networks not observed completely only a host where Docker is unavailable
   and no interface looks like a Docker bridge is free of them): `publish the
   container with Docker instead`. A dnat to a target this host does not
@@ -906,7 +907,19 @@ chains of `inet manyfw`, and each `dnat` or `redirect` also as the
   Docker endpoint publishes, whatever its mechanism (a userland-proxy one
   without any DNAT rule included); Docker must be observed completely,
   unless it is unavailable and no interface looks like a Docker bridge
-  (#65 stage-4 audit, M2 and L1). An entry whose hook (prerouting for dstnat,
+  (#65 stage-4 audit, M2 and L1). For this rule alone (planner and Apply),
+  an observation that is partial only because some containers have no
+  ManyFW or Compose identity counts as complete: its only diagnostics and
+  limitations are `IdentityUnresolved` and its networks are observed
+  completely. The rule reads publications, container addresses, and
+  networks, never identities, and an unidentified container's are read and
+  checked like any other's (a failure to read them is a diagnostic of its
+  own); every other gap (an inspection failure, a malformed container, a
+  temporal inconsistency, another limitation, networks not observed
+  completely) still refuses (decided 2026-12-07 by the coordinator under
+  the owner's delegation, after KVM run 47880361782). The planner's
+  plan-wide gate on a published endpoint without identity is unchanged
+  (#65 stage 6 revisits it). An entry whose hook (prerouting for dstnat,
   postrouting for srcnat) has no observed `ip`/`ip6`/`inet` base chain with
   a priority (`MissingHook`/`MissingPriority`), as for OUTPUT.
 - **Conflict analysis** (`docs/specs/nftables-by-default.md`, decisions

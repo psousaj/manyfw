@@ -138,7 +138,10 @@ diverted destination, names (the translation would run before that deny).
 A derived accept names the destinations the analysis assumes (a
 `host:self` entry's and a redirect's are this host's planned addresses,
 rechecked live) and binds ports pair by pair. Apply repeats the Docker
-rule (publications of any mechanism, container targets) for every dstnat.
+rule (publications of any mechanism, container targets) for every dstnat;
+that rule needs Docker observed completely, a gap of unidentified
+containers alone excepted (it never reads identities, and their
+publications and addresses are still checked; every other gap refuses).
 ManyFW's own translations are exact rewrite events of the conflict analysis.
 Schema v2 `docker:` sources (#65 stage 5, ADR-0007 4.6) are allow-only (a
 deny or reject would miss a new container address) and never to a `docker:`

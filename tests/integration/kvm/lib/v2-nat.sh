@@ -378,10 +378,14 @@ v2_nat_scenario() {
 import json, sys
 assert json.load(open(sys.argv[1], encoding="utf-8"))["plan"]["applicability"] == "Applicable"
 PY
+    # Labelled like every KVM container, so live Docker is observed
+    # completely; Apply's Docker rule (which runs before the conflict
+    # analysis) then names the publication.
     vm_ssh sudo docker run --detach --restart=no --name issue65-nat-published \
+        --label com.manyfw.service-id=issue65-nat-published \
         --publish "$v2_nat_docker_port:8080" python:3.12-alpine python3 -m http.server 8080 \
         >"$evidence/v2-nat-docker-container-id.txt"
-    v2_nat_expect_refusal v2-nat-docker "NAT entry issue65-docker collides with"
+    v2_nat_expect_refusal v2-nat-docker "NAT entry issue65-docker: Docker publishes tcp port $v2_nat_docker_port"
     # Planned with the publication present, it is blocked.
     v2_nat_plan v2-nat-docker-replanned "$(printf 'version = 2\ndefault_action = "allow"\n\n'; v2_nat_dnat_entry issue65-docker "$v2_nat_docker_port")"
     grep -F "Docker publishes tcp port $v2_nat_docker_port" "$evidence/v2-nat-docker-replanned-plan.json" >/dev/null \

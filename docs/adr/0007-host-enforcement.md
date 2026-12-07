@@ -670,6 +670,26 @@ Decisions from the stage-4 audit (2026-12-07; owner decisions marked):
   `chains-v6` records (fc21b42) are not this build's to recover
   automatically.
 
+Decided 2026-12-07 by the coordinator under the owner's delegation, after
+KVM run 47880361782 (1664ae5): Apply refused a dnat with "Docker is not
+observed completely (Partial)" because the only container on the guest had
+no identity label, which makes Docker discovery Partial. For the NAT Docker
+rule alone (`translation_docker_refusal`, planner and Apply), an
+observation whose only diagnostics and limitations are `IdentityUnresolved`
+and whose networks are observed completely counts as complete
+(`docker_complete_for_translations`): the rule reads publications,
+container addresses, and networks, never identities, and the unidentified
+container's are still checked. Every other gap (inspection failure,
+malformed container, temporal inconsistency, another limitation, networks
+partly or not observed, Docker unavailable with a Docker-looking bridge)
+still refuses, and every other consumer keeps its completeness rule; the
+planner's plan-wide gate on a published endpoint without identity is
+unchanged (stage 6 revisits it). The rule's container-address check also
+reads each container's network attachments (#65 stage 5), not only its
+published endpoints'. The KVM scenario labels its publishing container and
+expects the rule's refusal (`Docker publishes tcp port`), which Apply
+reports before the conflict analysis.
+
 Interpretations recorded by #65 stage 5 (2026-12-07, implementation; for
 the stage review). The fixed decisions of 4.6 (per-identity, per-family
 owned sets `docker_src_<digest>_v4`/`_v6` in `inet manyfw`; the rule

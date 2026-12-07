@@ -836,7 +836,13 @@ No candidate has evidence for them yet: KVM run 47873651960 runs fc21b42,
 the stage-4 commit before its audit; the audit's fixes below (owned-table
 grammar, derived accepts naming the planned addresses, the early nat chain
 refusal, Apply's Docker rule) change what that run proves, so the scenarios
-must run again on the fixed candidate.
+must run again on the fixed candidate. KVM run 47880361782 (1664ae5) passed
+everything through the stage-3 OUTPUT scenarios and failed
+`v2_nat_refuses_docker_publish_collision` (an unlabelled container; see its
+row); the local test
+`an_unidentified_container_alone_does_not_hide_docker_from_the_nat_rule`
+and the Apply test `a_new_apply_repeats_the_docker_rule_for_every_dstnat`
+cover the NAT Docker rule's reading of such a container.
 
 Topology: the client namespace (`198.18.51.2`, `.3` behind the guest's
 `198.18.51.1`) and a backend namespace (`198.18.52.2`, `.3` behind the
@@ -852,7 +858,7 @@ deletes those rules at the end.
 
 | Scenario | Suite | Proves | Status |
 | --- | --- | --- | --- |
-| `v2_nat_refuses_docker_publish_collision` | production-recovery | A dnat of tcp 18098, planned (applicable) before a container publishes 18098, is refused by Apply once it does (Docker's DNAT of the port collides), naming the collision, before any change: the owned table is unchanged; planned with the publication present it is blocked (`Docker publishes tcp port 18098`) | Pending |
+| `v2_nat_refuses_docker_publish_collision` | production-recovery | A dnat of tcp 18098, planned (applicable) before a labelled container (`com.manyfw.service-id=issue65-nat-published`) publishes 18098, is refused by Apply once it does: Apply's Docker rule on live Docker, which runs before the conflict analysis, names the publication (`NAT entry issue65-docker: Docker publishes tcp port 18098`), before any change: the owned table is unchanged; planned with the publication present it is blocked (`Docker publishes tcp port 18098`). KVM run 47880361782 (1664ae5) failed it: the container was unlabelled, so live Docker was Partial and Apply refused for that instead | Pending |
 | `v2_nat_refuses_foreign_dnat_collision` | production-recovery | A dnat of tcp 18099, planned before a foreign `ip issue65_foreign` nat prerouting -100 dnat of tcp 18099 exists, is refused by Apply once it does, naming that chain, before any change: the owned table is unchanged; then an empty foreign nat chain at prerouting -150 (`ip issue65_early`) refuses the same plan the same way (stage-4 audit, M1) | Pending |
 | `v2_nat_timeout_rollback` | production-recovery | The NAT plan is applicable and lists every translation and derived accept; an unconfirmed Apply lists them (`translations`), installs `dstnat` (prerouting -110) and `srcnat` (postrouting 90) with the entries' rules and the derived accepts in input and forward; while pending: the client `198.18.51.2` reaches the backend (`backend 198.18.52.2`), `198.18.51.3` is not translated (refused), the redirect answers on the local port, the backend reaches the client masqueraded (`client 198.18.51.1`), SSH management works; at the deadline the checkpoint (the v1 baseline, no nat chains) is restored exactly and nothing answers | Pending |
 | `v2_nat_dnat_redirect_masquerade` | production-recovery | The same plan applied again holds the same verdicts before and after a confirmation over a new SSH connection, keeps the emitted layout, and leaves foreign nftables state unchanged | Pending |
