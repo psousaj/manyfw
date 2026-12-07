@@ -462,7 +462,7 @@ fn a_reroute_after_the_output_chain_bypasses_a_deny_that_names_interfaces() {
             "nat",
             Hook::Output,
             -100,
-            vec![rule(2, with(dport(80), vec![dnat_to("203.0.113.9")]))],
+            vec![rule(2, with(dport(80), vec![dnat_port("203.0.113.9", 80)]))],
         ),
         base(
             "late",
@@ -494,6 +494,19 @@ fn a_reroute_after_the_output_chain_bypasses_a_deny_that_names_interfaces() {
         // only, which a later change does not touch.
         assert!(analyse(&[], chain.clone()).is_empty(), "{}", chain.name);
     }
+    // A DNAT whose result is not the denied traffic (another port) is not.
+    assert!(
+        analyse(
+            &["eth1"],
+            base(
+                "nat",
+                Hook::Output,
+                -100,
+                vec![rule(2, with(dport(80), vec![dnat_to("203.0.113.9")]))]
+            )
+        )
+        .is_empty()
+    );
     // A change of another port's traffic, or a source translation, is not.
     assert!(
         analyse(
@@ -752,24 +765,36 @@ fn a_mark_at_an_unordered_priority_is_evaluated_after_the_output_chain_too() {
         BTreeSet::from(["foreign_translation_bypass"]),
         "{found:?}"
     );
+    // A mark that provably runs first (-200) is refused too: that the
+    // chain at -180 then matches the rerouted interface is not established
+    // (#65 stage-3 re-audit, item 7).
+    let found = analyse(
+        &["eth1"],
+        base(
+            "early",
+            Hook::Output,
+            -200,
+            vec![rule(1, with(dport(80), vec![set_mark()]))],
+        ),
+    );
+    assert_eq!(
+        codes(&found),
+        BTreeSet::from(["foreign_translation_bypass"]),
+        "{found:?}"
+    );
     assert!(
-        analyse(
-            &["eth1"],
-            base(
-                "early",
-                Hook::Output,
-                -200,
-                vec![rule(1, with(dport(80), vec![set_mark()]))],
-            ),
-        )
-        .is_empty()
+        found[0]
+            .detail
+            .contains("before ManyFW's OUTPUT chain decides it"),
+        "{found:?}"
     );
 }
 
-/// #65 stage-3 audit, item 3: a destination rewrite after ManyFW's chain
-/// that may make the allowed traffic local reroutes it onto lo (then
-/// PREROUTING and INPUT), where a local-type drop may meet it. Refused; a
-/// rewrite to a known non-local address keeps the non-local type.
+/// #65 stage-3 audits, item 3: a destination rewrite after ManyFW's chain
+/// makes the kernel look the route up again, and a local route may then be
+/// selected (lo, then PREROUTING and INPUT), where a local-type drop may
+/// meet it. Refused, a rewrite to a known non-local address too: no policy
+/// routing evidence rules out a local route for it.
 #[test]
 fn a_late_rewrite_to_a_local_destination_refuses_an_output_allow() {
     let set_daddr = |address: Option<&str>| {
@@ -816,28 +841,189 @@ fn a_late_rewrite_to_a_local_destination_refuses_an_output_allow() {
         assert!(
             found
                 .iter()
-                .any(|finding| finding.detail.contains("to local delivery")),
+                .any(|finding| finding.detail.contains("possibly onto a local route")),
             "{target:?}: {found:?}"
         );
     }
+    let found = analysed(
+        output_allow(),
+        vec![
+            base(
+                "mangle",
+                Hook::Output,
+                -150,
+                vec![rule(
+                    1,
+                    with(dport(443), vec![set_daddr(Some("198.51.100.5"))]),
+                )],
+            ),
+            local_drop,
+        ],
+    );
     assert!(
-        analysed(
+        found
+            .iter()
+            .any(|finding| finding.detail.contains("possibly onto a local route")),
+        "{found:?}"
+    );
+}
+
+/// #65 stage-3 re-audit, item 3: a mark (or source) set on OUTPUT after
+/// ManyFW's chain leaves the non-local destination unchanged, but a
+/// mark-selected policy route may be `local` (TPROXY's setup): the packet
+/// would be delivered through lo, PREROUTING and INPUT, where an INPUT drop
+/// may meet it. No route evidence rules that out: the allow is refused. The
+/// INPUT drop alone, or a mark on POSTROUTING (no reroute), is no finding.
+#[test]
+fn a_late_route_changing_write_refuses_an_output_allow() {
+    let input_drop = base("in", Hook::Input, 0, vec![rule(9, drop_items(443))]);
+    assert!(analysed(output_allow(), vec![input_drop.clone()]).is_empty());
+    for write in [set_mark(), set_saddr("192.0.2.10")] {
+        let found = analysed(
             output_allow(),
             vec![
                 base(
                     "mangle",
                     Hook::Output,
                     -150,
-                    vec![rule(
-                        1,
-                        with(dport(443), vec![set_daddr(Some("198.51.100.5"))])
-                    )],
+                    vec![rule(1, vec![write.clone()])],
                 ),
-                local_drop,
+                input_drop.clone(),
             ],
+        );
+        assert_eq!(
+            codes(&found),
+            BTreeSet::from(["foreign_drop_possible_conflict"]),
+            "{write:?}: {found:?}"
+        );
+        assert!(
+            found[0].detail.contains("possibly onto a local route"),
+            "{found:?}"
+        );
+        // Of another port's traffic only: disjoint.
+        assert!(
+            analysed(
+                output_allow(),
+                vec![base(
+                    "mangle",
+                    Hook::Output,
+                    -150,
+                    vec![rule(1, with(dport(8080), vec![write.clone()]))]
+                )],
+            )
+            .is_empty()
+        );
+    }
+    assert!(
+        analysed(
+            output_allow(),
+            vec![base(
+                "post",
+                Hook::Postrouting,
+                0,
+                vec![rule(1, vec![set_mark()])]
+            )],
         )
         .is_empty()
     );
+}
+
+/// #65 stage-3 re-audit, item 4: a host connection to one of this host's
+/// addresses leaves through lo, which ManyFW's chain accepts before its
+/// rules; a local-type-guarded DNAT after it (Docker's nat OUTPUT) then
+/// reroutes it onto the bridge. A deny naming that interface (an
+/// interface-only zone) is bypassed: the late pass includes local
+/// destinations, every address and port, so it is refused. A deny naming no
+/// interface matches the addressed destination and is not concerned.
+#[test]
+fn a_local_type_guarded_dnat_after_the_chain_bypasses_an_interface_deny() {
+    let docker_like = vec![
+        base(
+            "nat",
+            Hook::Output,
+            -100,
+            vec![rule(
+                1,
+                vec![
+                    m(Condition::DestinationType {
+                        negated: false,
+                        types: vec![AddressType::Local],
+                    }),
+                    jump("DOCKER"),
+                ],
+            )],
+        ),
+        regular(
+            "DOCKER",
+            vec![rule(2, with(dport(18080), vec![dnat_to("172.17.0.2")]))],
+        ),
+    ];
+    let interface_only = |interfaces: &[&str]| {
+        let mut operation = output_rule(Action::Deny, "203.0.113.0/24", 3128, interfaces);
+        if let PlanOperation::EnsureRule {
+            destination,
+            destination_subnets,
+            ..
+        } = &mut operation
+        {
+            *destination = crate::Selector::Zone("bridges".into());
+            destination_subnets.clear();
+        }
+        operation
+    };
+    let found = analyze_deny_bypasses(
+        &[interface_only(&["docker0"])],
+        &ruleset(docker_like.clone()),
+    );
+    assert_eq!(
+        codes(&found),
+        BTreeSet::from(["foreign_translation_bypass"]),
+        "{found:?}"
+    );
+    assert!(
+        found[0].detail.contains("may reroute the traffic after"),
+        "{found:?}"
+    );
+    assert!(
+        analyze_deny_bypasses(
+            &[output_rule(Action::Deny, "203.0.113.0/24", 3128, &[])],
+            &ruleset(docker_like),
+        )
+        .is_empty()
+    );
+}
+
+/// #65 stage-3 re-audit, item 7: a source or destination change before
+/// ManyFW's chain (raw OUTPUT at -300) refuses a deny that names output
+/// interfaces, walked from every interface: a rewrite of traffic first
+/// routed out of another interface (`oifname "eth9"`) is reached too.
+#[test]
+fn an_early_route_changing_write_refuses_an_interface_deny() {
+    for write in [set_saddr("192.0.2.99"), set_mark()] {
+        let found = analyze_deny_bypasses(
+            &[output_rule(Action::Deny, "203.0.113.0/24", 80, &["eth1"])],
+            &ruleset(vec![base(
+                "raw",
+                Hook::Output,
+                -300,
+                vec![rule(
+                    1,
+                    with(with(vec![oifname("eth9")], dport(80)), vec![write.clone()]),
+                )],
+            )]),
+        );
+        assert_eq!(
+            codes(&found),
+            BTreeSet::from(["foreign_translation_bypass"]),
+            "{write:?}: {found:?}"
+        );
+        assert!(
+            found.iter().any(|finding| finding
+                .detail
+                .contains("before ManyFW's OUTPUT chain decides it")),
+            "{found:?}"
+        );
+    }
 }
 
 /// #65 stage-3 audit, item 4: the owner's conntrack scope restricts what an
@@ -960,4 +1146,41 @@ fn udp_dport(port: u16) -> Vec<RuleItem> {
         protocols: vec!["udp".into()],
     });
     items
+}
+
+fn dnat_port(address: &str, port: u16) -> RuleItem {
+    s(Statement::Translate {
+        kind: TranslationKind::Dnat,
+        family: None,
+        address: Some(address.parse().unwrap()),
+        port: Some(port),
+        literal: true,
+    })
+}
+
+/// #65 stage-3 re-audit, item 5: without observed statements no deny's
+/// bypass can be ruled out, OUTPUT or FORWARD.
+#[test]
+fn a_deny_is_refused_without_observed_statements() {
+    let mut flat = ruleset(Vec::new());
+    flat.statements_observed = false;
+    for deny in [
+        output_rule(Action::Deny, "203.0.113.0/24", 80, &[]),
+        super::forward_deny(),
+    ] {
+        let found = analyze_deny_bypasses(&[deny], &flat);
+        assert_eq!(
+            codes(&found),
+            BTreeSet::from(["foreign_translation_bypass"]),
+            "{found:?}"
+        );
+        assert!(found[0].detail.contains("a flat projection"), "{found:?}");
+    }
+    assert!(
+        analyze_deny_bypasses(
+            &[output_rule(Action::Deny, "203.0.113.0/24", 80, &[])],
+            &ruleset(Vec::new())
+        )
+        .is_empty()
+    );
 }

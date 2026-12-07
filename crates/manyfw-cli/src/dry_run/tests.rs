@@ -876,6 +876,12 @@ priority = 110
         priority: Some(-100),
         present: CapabilityState::Supported,
     });
+    // The foreign rules with their statements observed (none rewrites): an
+    // OUTPUT deny needs that evidence (#65 stage-3 re-audit, item 5).
+    input.backend.observation.ruleset = Some(manyfw_core::backend::ForeignRuleset {
+        statements_observed: true,
+        ..manyfw_core::backend::ForeignRuleset::from_flat(&input.backend.observation.rules)
+    });
     input
 }
 

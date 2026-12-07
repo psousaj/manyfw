@@ -701,6 +701,8 @@ impl NftBackend {
             &ruleset,
             owned_table_in_ruleset(&ruleset)?.is_some(),
         )?;
+        // New Apply admission only, never recovery (see the function).
+        layout_v2::require_live_output_hook(plan, &ruleset)?;
         refuse_forward_bypass_chains(plan, &ruleset)?;
         let legacy = captured.legacy();
         refuse_legacy_forward_diversion(plan, &legacy)?;
@@ -2522,15 +2524,13 @@ impl TransactionBackend for NftBackend {
         let Some(saved) = authorized_reboot_script(record, &request, &now.boot_id)? else {
             return Ok(false);
         };
-        self.validate_plan_structure(&record.plan)?;
-        // An exact checkpoint may already be restored after a crash between
-        // kernel commit and durable success. Never rewrite a present table.
-        if let Some(current) = self.owned_table()? {
-            return if owned_table_json_equal(&current, saved)? {
-                Ok(true)
-            } else {
-                Err(TransactionError::OwnershipChanged)
-            };
+        if reboot_checkpoint_already_restored(
+            &record.plan,
+            &self.ruleset()?,
+            self.owned_table()?.as_deref(),
+            saved,
+        )? {
+            return Ok(true);
         }
         let before = absent_reboot_fingerprint(self.ruleset()?)?;
         // Recheck absence and full current state immediately before the atomic,
@@ -3506,6 +3506,27 @@ fn foreign_ruleset_fingerprint(state: &serde_json::Value) -> TxResult<String> {
     let serialized = serde_json::to_string(&foreign)
         .map_err(|_| backend_error("cannot canonicalize foreign ruleset"))?;
     Ok(fingerprint(&serialized))
+}
+
+/// The changed-boot restore's checks before it writes, on the live
+/// `ruleset` and owned table `current`: the pending plan's structure and
+/// ownership (never the new-Apply admission, the live OUTPUT hook included:
+/// no foreign chain may have recreated it after the reboot, #65 stage-3
+/// re-audit, item 1), then whether `saved` is already restored (`true`: an
+/// exact checkpoint after a crash between kernel commit and durable
+/// success; a present table that differs is never rewritten).
+fn reboot_checkpoint_already_restored(
+    plan: &TransactionPlan,
+    ruleset: &serde_json::Value,
+    current: Option<&str>,
+    saved: &str,
+) -> TxResult<bool> {
+    validate_plan_structure_against(plan, ruleset, current.is_some())?;
+    match current {
+        Some(current) if owned_table_json_equal(current, saved)? => Ok(true),
+        Some(_) => Err(TransactionError::OwnershipChanged),
+        None => Ok(false),
+    }
 }
 
 fn guarded_interrupted_rollback(

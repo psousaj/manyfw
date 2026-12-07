@@ -764,7 +764,25 @@ fn nft_rewrite(value: &serde_json::Value) -> Statement {
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|port| u16::try_from(port).ok()),
         ),
-        _ => (RewriteField::Other, None, None),
+        // A positively identified meta or conntrack key (a mark, a
+        // priority, a conntrack mark, label, or zone): no address or port.
+        None if key
+            .and_then(|key| key.get("meta").or_else(|| key.get("ct")))
+            .and_then(|object| object.get("key"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| IDENTIFIED_META_CT_WRITES.contains(&name)) =>
+        {
+            (RewriteField::Other, None, None)
+        }
+        // Any other target (another header field, a raw payload offset, an
+        // extension header or TCP option, an unrecognised key) may change
+        // anything, the addresses included: an unknown statement (#65
+        // stage-3 re-audit, item 2).
+        _ => {
+            return Statement::Unknown {
+                detail: "a write to a field this analysis does not identify".into(),
+            };
+        }
     };
     Statement::Rewrite {
         field,
@@ -773,6 +791,21 @@ fn nft_rewrite(value: &serde_json::Value) -> Statement {
         detail: "a packet or connection field rewrite".into(),
     }
 }
+
+/// The `meta` and `ct` keys a `mangle` statement may set that are neither
+/// an address nor a port.
+const IDENTIFIED_META_CT_WRITES: &[&str] = &[
+    "mark",
+    "priority",
+    "nftrace",
+    "pkttype",
+    "secmark",
+    "label",
+    "zone",
+    "event",
+    "helper",
+    "expiration",
+];
 
 // ---------------------------------------------------------------------------
 // iptables-save

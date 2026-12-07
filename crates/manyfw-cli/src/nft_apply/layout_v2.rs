@@ -402,24 +402,64 @@ pub(super) fn verify_listing(plan: &TransactionPlan, state: &Value) -> TxResult<
     Ok(())
 }
 
-/// Whether the live ruleset has a base chain on the output hook (in an
-/// `ip`, `ip6`, or `inet` table), and whether ManyFW's own is one of them.
-fn live_output_hook(ruleset: &Value) -> TxResult<(bool, bool)> {
+/// The base chains on the output hook (in an `ip`, `ip6`, or `inet` table)
+/// of a live ruleset.
+struct LiveOutputHook {
+    /// One with a readable priority.
+    placed: bool,
+    /// One without (no integer `prio`).
+    unplaced: bool,
+    /// ManyFW's own is one of them.
+    own: bool,
+}
+
+fn live_output_hook(ruleset: &Value) -> TxResult<LiveOutputHook> {
     let entries = ruleset["nftables"]
         .as_array()
         .ok_or_else(|| backend_error("nftables ruleset lacks object list"))?;
-    let mut any = false;
-    let mut own = false;
+    let mut hook = LiveOutputHook {
+        placed: false,
+        unplaced: false,
+        own: false,
+    };
     for chain in entries.iter().filter_map(|entry| entry.get("chain")) {
         if chain["hook"] != "output"
             || !matches!(chain["family"].as_str(), Some("ip" | "ip6" | "inet"))
         {
             continue;
         }
-        any = true;
-        own |= chain["family"] == "inet" && chain["table"] == TABLE;
+        if chain["prio"].as_i64().is_some() {
+            hook.placed = true;
+        } else {
+            hook.unplaced = true;
+        }
+        hook.own |= chain["family"] == "inet" && chain["table"] == TABLE;
     }
-    Ok((any, own))
+    Ok(hook)
+}
+
+/// Admission of a NEW Apply only (#65 stage-3 audit item 10, re-audit items
+/// 1 and 6): the planner admits OUTPUT rules only with the output hook
+/// observed, a base chain on it with its priority (there is no capability
+/// field for it), and Apply rechecks that prerequisite on the live listing
+/// it binds; a base chain on the hook whose priority cannot be read is no
+/// such evidence. Recovery, rollback, and the recognition of an already
+/// restored checkpoint never run it: after a reboot no foreign chain may
+/// have recreated the hook, and restoring a valid checkpoint must not
+/// depend on it.
+pub(super) fn require_live_output_hook(plan: &TransactionPlan, ruleset: &Value) -> TxResult<()> {
+    if !has_output_chain(plan) {
+        return Ok(());
+    }
+    let hook = live_output_hook(ruleset)?;
+    if hook.placed {
+        return Ok(());
+    }
+    Err(backend_error(if hook.unplaced {
+        "the base chains on the output hook in the live ruleset have no readable priority, so the OUTPUT hook prerequisite of this plan's OUTPUT rules is not established; rediscover and re-plan"
+    } else {
+        "no base chain on the output hook is observed in the live ruleset, so the OUTPUT hook prerequisite of this plan's OUTPUT rules is not met; rediscover and re-plan"
+    }))
 }
 
 fn family_matches(network: &ipnet::IpNet, family: AddressFamily) -> bool {
@@ -477,18 +517,9 @@ pub(super) fn validate_structure(
     }
     let has_own_input = compatible_input_hook(ruleset)?;
     let has_own_forward = compatible_forward_hook(ruleset)?;
-    let (output_hook, has_own_output) = live_output_hook(ruleset)?;
+    let has_own_output = live_output_hook(ruleset)?.own;
     if (has_own_input || has_own_forward || has_own_output) && !owned_present {
         return Err(TransactionError::OwnershipChanged);
-    }
-    // The planner admits OUTPUT rules only with the output hook observed (a
-    // base chain on it, there being no capability field for it); Apply
-    // rechecks that prerequisite on the live listing it binds (#65 stage-3
-    // audit, item 10).
-    if has_output_chain(plan) && !output_hook {
-        return Err(backend_error(
-            "no base chain on the output hook is observed in the live ruleset, so the OUTPUT hook prerequisite of this plan's OUTPUT rules is not met; rediscover and re-plan",
-        ));
     }
     let mut states = BTreeSet::new();
     let mut scopes = BTreeSet::new();

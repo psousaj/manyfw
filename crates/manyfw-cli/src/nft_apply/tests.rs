@@ -3808,3 +3808,124 @@ fn the_verifier_reason_is_carried_into_the_refusal() {
         TransactionError::OwnershipChanged
     );
 }
+
+/// #65 stage-3 re-audit, item 8: the v1 verification path accepts a rule
+/// nft lists without its redundant family dependency. A v1 INPUT rule from
+/// a zone of interfaces only to a host address is emitted as `meta nfproto
+/// ipv4 iifname "eth0" ip daddr 192.0.2.10 ...`: both listings verify, and
+/// a dependency of the other family, or a removed address match, refuses.
+#[test]
+fn v1_rules_listed_without_their_family_dependency_verify() {
+    let (mut plan, _, _) = interrupted_fixture();
+    let operation = plan
+        .operations
+        .iter_mut()
+        .filter_map(|operation| operation.planned_operation.as_mut())
+        .find(|operation| matches!(operation, PlanOperation::EnsureRule { .. }))
+        .unwrap();
+    if let PlanOperation::EnsureRule {
+        source_subnets,
+        source_interfaces,
+        host_address,
+        family,
+        ..
+    } = operation
+    {
+        assert_eq!(*family, AddressFamily::Ipv4);
+        source_subnets.clear();
+        *source_interfaces = vec![manyfw_core::InterfaceSelector::Exact("eth0".into())];
+        **host_address = Some("192.0.2.10".parse().unwrap());
+    }
+    assert!(!layout_v2::is_v2_plan(&plan));
+    let emitted = applied_listing(&plan, 7);
+    let index = emitted["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|object| {
+            object["rule"]["comment"]
+                .as_str()
+                .is_some_and(|comment| comment.starts_with("manyfw-rule-v1-"))
+        })
+        .unwrap();
+    let expr = emitted["nftables"][index]["rule"]["expr"].clone();
+    assert_eq!(
+        expr[0],
+        serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv4"}}),
+        "{expr}"
+    );
+    assert!(
+        expr.as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["match"]["left"]["payload"]["field"] == "daddr"),
+        "{expr}"
+    );
+    NftBackend::verify_interrupted_plan(&plan, &emitted).unwrap();
+    let mut listed = emitted.clone();
+    listed["nftables"][index]["rule"]["expr"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    NftBackend::verify_interrupted_plan(&plan, &listed).unwrap();
+    let mut other_family = listed.clone();
+    other_family["nftables"][index]["rule"]["expr"]
+        .as_array_mut()
+        .unwrap()
+        .insert(
+            0,
+            serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}}),
+        );
+    assert!(NftBackend::verify_interrupted_plan(&plan, &other_family).is_err());
+    let mut widened = listed.clone();
+    widened["nftables"][index]["rule"]["expr"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|item| item["match"]["left"]["payload"]["field"] != "daddr");
+    assert!(NftBackend::verify_interrupted_plan(&plan, &widened).is_err());
+}
+
+/// #65 stage-3 re-audit, item 8: the omitted dependency must be implied by
+/// a header of its own family. An `ip6` header never implies `meta nfproto
+/// ipv4` (nor `ip` ipv6), and nothing else differs.
+#[test]
+fn the_family_dependency_is_omitted_only_before_its_own_header() {
+    let nfproto = |family: &str| serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":family}});
+    let daddr = |protocol: &str, address: &str| serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":protocol,"field":"daddr"}},"right":address}});
+    let drop = serde_json::json!({"drop":null});
+    let v6 = daddr("ip6", "2001:db8::1");
+    let v4 = daddr("ip", "192.0.2.1");
+    // Its own family: the listed form is accepted.
+    assert!(listed_expression_matches(
+        &serde_json::json!([v6.clone(), drop.clone()]),
+        &serde_json::json!([nfproto("ipv6"), v6.clone(), drop.clone()]),
+    ));
+    assert!(listed_expression_matches(
+        &serde_json::json!([v4.clone(), drop.clone()]),
+        &serde_json::json!([nfproto("ipv4"), v4.clone(), drop.clone()]),
+    ));
+    // Another family's header: refused.
+    assert!(!listed_expression_matches(
+        &serde_json::json!([v6.clone(), drop.clone()]),
+        &serde_json::json!([nfproto("ipv4"), v6.clone(), drop.clone()]),
+    ));
+    assert!(!listed_expression_matches(
+        &serde_json::json!([v4.clone(), drop.clone()]),
+        &serde_json::json!([nfproto("ipv6"), v4.clone(), drop.clone()]),
+    ));
+    // No header to imply it, or another difference: refused.
+    let port = serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":22}});
+    assert!(!listed_expression_matches(
+        &serde_json::json!([port.clone(), drop.clone()]),
+        &serde_json::json!([nfproto("ipv4"), port.clone(), drop.clone()]),
+    ));
+    assert!(!listed_expression_matches(
+        &serde_json::json!([v4.clone(), {"accept":null}]),
+        &serde_json::json!([nfproto("ipv4"), v4.clone(), drop.clone()]),
+    ));
+    // A dependency not first is not the omitted one.
+    assert!(!listed_expression_matches(
+        &serde_json::json!([v4.clone(), drop.clone()]),
+        &serde_json::json!([v4.clone(), nfproto("ipv4"), drop.clone()]),
+    ));
+}

@@ -580,13 +580,29 @@ delivers to itself) before its rules. Decisions 1-8 apply unchanged;
 decisions 15-17 apply to OUTPUT operations only, and decision 18 to every
 deny's bypass analysis (FORWARD denies included, a stricter stage-2
 result); INPUT and FORWARD allow analyses, and therefore every v1 result,
-are unchanged. The #65 stage-3 audit tightened 15-17 and added 18.
+are unchanged. The #65 stage-3 audit tightened 15-17 and added 18; its
+re-audit tightened them again (route-changing writes, the identification of
+rewrite targets, the evidence a deny needs).
+
+A deny's bypass walk needs foreign rules whose statements were observed: a
+flat projection (`statements_observed` false) carries the drops and rejects
+but none of the translations and rewrites the walk looks for, so a deny
+planned from one (OUTPUT or FORWARD) is refused for insufficient evidence
+(re-audit item 5). The nftables reader turns a `mangle` statement into a
+rewrite only when it identifies its target: an address or a destination
+port, or a `meta` or `ct` key (a mark, a priority, a conntrack mark, label,
+or zone). Any other target (another header field such as the DSCP, a raw
+payload offset, an extension header or TCP option) is an unknown statement
+(re-audit item 2). A route-changing write is a source or destination
+change, or a write of an identified non-address field (a mark changes the
+policy route; the others are counted with it); a destination port rewrite
+is not.
 
 | # | Limit | Decision |
 | --- | --- | --- |
-| 15 | The output path of an OUTPUT allow | Modelled: OUTPUT then POSTROUTING, decided at -180; every source for `host:self` |
+| 15 | The output path of an OUTPUT allow | Modelled: OUTPUT then POSTROUTING, decided at -180; every source for `host:self`; a route-changing write on OUTPUT refuses it |
 | 16 | A destination or source change before an OUTPUT deny | Fail closed: refused unless provably disjoint; ties evaluated in both orders |
-| 17 | Rerouting after ManyFW's output chain | Fail closed: the output interface is widened; an interface deny is refused |
+| 17 | Rerouting around ManyFW's output chain | Fail closed: an interface deny is refused by a reachable route-changing write before, at, or after -180 |
 | 18 | The conntrack state of a deny's traffic | Every state: the owner's conntrack scope restricts allows only |
 
 **15. The output path (modelled).** An OUTPUT allow's traffic crosses
@@ -605,13 +621,17 @@ raw socket's choice, or `::` during duplicate address detection, is not one
 of this host's addresses); a `host:local-address:` allow for its address.
 A drop or reject anywhere on the path refuses it: an `accept` in ManyFW's
 chain ends only that chain. A `dnat`/`redirect` of its traffic on OUTPUT
-refuses it (decision 3), and so does a destination rewrite after -180 that
-may make it local (`ip daddr set` to one of this host's addresses or local
-routes, loopback, or an unknown target; audit item 3): the kernel would
-reroute it onto `lo`, then PREROUTING and INPUT, a path this allow does not
-decide. A rewrite to a known non-local address keeps the non-local type.
-Soundness: locally generated non-local traffic reaches only the OUTPUT and
-POSTROUTING hooks unless a destination change makes it local, which is
+refuses it (decision 3), and so does any route-changing write of its
+traffic on OUTPUT, before or after -180 (audit and re-audit item 3): the
+kernel looks the route up again, and a policy route may then be `local`
+for the new destination, or for the unchanged one under a mark-selected
+table (TPROXY's `local default dev lo` setup); the packet would leave
+through `lo`, then cross PREROUTING and INPUT, a path this allow does not
+decide. Neither the policy rules nor every table's local routes are
+observed, so nothing rules that out; a rewrite to a known non-local address
+is refused too. On POSTROUTING no route lookup follows a write. Soundness:
+locally generated non-local traffic reaches only the OUTPUT and POSTROUTING
+hooks unless a route lookup after a write on OUTPUT makes it local, which is
 refused; every base chain on them is placed by hook and priority with
 ManyFW's at -180, and decisions 1-8 hold for any deciding chain. Docker's
 nat OUTPUT jump is guarded by the local destination type (`--dst-type
@@ -654,31 +674,38 @@ result a later chain translates again.
 
 **17. Rerouting (fail closed).** The kernel reroutes a locally generated
 packet whose source, destination, or mark changed after routing
-(`ip_route_me_harder`: policy routing by source or mark included). After
-ManyFW's output chain, such a change (`ip saddr set`, `ip daddr set`,
-`meta mark set` on mangle OUTPUT at -150, a destination or source
-translation, any rewrite of an unknown field, an unknown statement) may move
-the packet to another output interface:
+(`ip_route_me_harder`: policy routing by source or mark included). Such a
+change (`ip saddr set`, `ip daddr set`, `meta mark set`, a destination or
+source translation, a write of another identified non-address field, an
+unknown statement) may move the packet to another output interface:
 
-- For an allow, the output interface is widened (and the class made
-  uncertain) for the rest of that chain and every chain that may follow, as
-  decision 1b widens the rewritten field; a source change counts (audit
-  item 1). A drop there on another interface is then a possible conflict,
-  never ruled out by the interface the allow named. A source translation on
-  POSTROUTING does not reroute and does not widen it.
+- For an allow, such a write on OUTPUT is refused (decision 15). One on
+  POSTROUTING reroutes nothing; the output interface is still widened for
+  the rest of that chain and every chain that may follow.
 - A deny that names output interfaces (a `zone:` destination with
-  interfaces) matches the route chosen when ManyFW's chain runs; such a
-  change after it may reroute other traffic onto a denied interface. The
-  OUTPUT chains after -180, and those at -180 or of unknown priority or hook
-  in their later order, are walked with its traffic on every output
-  interface (an earlier interface is never proof of the final one), and each
-  of those statements its traffic may reach is refused ("may reroute the
-  traffic"). A change before the chain only changes the route the deny then
-  sees.
+  interfaces) matches the output interface ManyFW's chain sees. Before or at
+  -180 (and in a chain of unknown priority or hook), a route-changing write
+  its traffic may reach is refused: that the -180 chain then matches the
+  rerouted interface is a kernel assumption no evidence in this repository
+  establishes (re-audit item 7; the simplest sound choice until the KVM
+  suite proves it). Those walks start from every output interface, so a
+  write that matches the interface the traffic was first routed out of is
+  reached. After -180 (and at -180 or of unknown priority or hook, in their
+  later order), the walk covers every connection of the deny's protocol and
+  source, to any destination, port, and destination type, through any
+  interface (`lo` included: a connection to this host is accepted by the
+  chain before its rules, and a local-type-guarded DNAT after it, Docker's
+  nat OUTPUT, reroutes it onto a bridge; re-audit item 4); each route-
+  changing write, translation, or unknown statement there whose result may
+  be the deny's traffic (its destination and port after the statement) is
+  refused ("may reroute the traffic"). A mark of another port's traffic, or
+  a DNAT to another port, is not. On Docker hosts that makes every deny
+  naming the bridge of a published container's network a refusal.
 
 Soundness: an output interface changes after routing only through a
-reroute, which only those changes trigger, and every chain that may run
-after ManyFW's is walked from every interface.
+reroute, which only those writes trigger; every chain that may run before
+ManyFW's is walked from every interface, and every one that may run after
+it from every connection whose rewritten result may be denied.
 
 **18. Every conntrack state for a deny (fail closed).** The owner-confirmed
 conntrack scope (`TRANSPORT_CONNTRACK_SCOPE`: new, established, related)
@@ -696,20 +723,29 @@ OUTPUT drop before or after -180 and a POSTROUTING drop refuse an allow
 (not its deny); drops on PREROUTING, INPUT, FORWARD, another port or network,
 or a local destination type do not; a drop of a source this host does not
 hold refuses a `host:self` allow (an IPv6 drop of `::` included) and not a
-`host:local-address:` one; an interface the allow does not name is disjoint
-until a mark set or a source rewrite on mangle reroutes it; a raw OUTPUT
-rewrite, an OUTPUT DNAT of the allowed traffic, and a mangle rewrite to a
-local, loopback, or unknown destination (then a local-type drop) refuse; one
-to a known non-local address does not; Docker's nat OUTPUT jump does not. A
+`host:local-address:` one; an interface the allow does not name is
+disjoint; a mark set or a source rewrite on OUTPUT refuses the allow
+outright (with an INPUT drop: the mark-selected local route), one on
+POSTROUTING does not, nor one of another port's traffic; a raw OUTPUT rewrite, an OUTPUT DNAT of the allowed traffic,
+and a mangle rewrite to a local, loopback, unknown, or known non-local
+destination refuse; Docker's nat OUTPUT jump does not. A
 destination translation, a port rewrite, a redirect at -180, and a `queue`
 before the chain refuse a deny; a source rewrite at -300, at -180, or of
 unknown priority refuses a `host:local-address:` deny and not a `host:self`
 one; the same DNAT at -100, a redirect on PREROUTING, one of another port,
 and a foreign drop do not; an unanalysable listing does; a mark set on
-mangle, a source rewrite on mangle, a DNAT at -100, an unknown statement
-after the chain, and a mark at -180 or of unknown priority (even one that
-marks only traffic routed out of another interface) refuse a deny naming
-output interfaces and no other deny, while a mark at -200 does not; an
+mangle, a source rewrite on mangle, a DNAT at -100 to the denied port, an
+unknown statement after the chain, a mark or source rewrite at -300, -200,
+-180 or of unknown priority (even one that marks only traffic routed out of
+another interface), and a local-type-guarded DNAT at -100 (Docker's shape)
+refuse a deny naming output interfaces and no other deny, while a DNAT to
+another port or a mark of another port's traffic after the chain do not; a
+`mangle` of a raw payload offset, the IP DSCP, or an extension header,
+parsed from nft JSON, refuses any OUTPUT deny, and a `meta mark` or `ct
+mark` write only one naming interfaces
+(`output_mangle_statements_are_parsed_then_judged_for_output_denies`); a
+flat projection refuses every deny
+(`an_output_deny_from_a_flat_projection_reports_insufficient_evidence`); an
 `untracked`-guarded port rewrite at -190 refuses a UDP OUTPUT deny (not the
 allow of the same traffic), and an `untracked`-guarded redirect on
 PREROUTING a FORWARD deny. The four captured hosts (Docker in both modes,

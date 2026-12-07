@@ -2424,3 +2424,79 @@ fn output_rule(action: Action, destination: &str, port: u16) -> PlanOperation {
         excluded_source_interfaces: Box::default(),
     }
 }
+
+/// #65 stage-3 re-audit, items 2 and 7, through the nft JSON parser and the
+/// deny analysis together: a `mangle` of a field the parser does not
+/// identify (a raw payload offset, the IP DSCP) is an unknown statement
+/// and refuses an OUTPUT deny whose traffic reaches it before ManyFW's
+/// chain; a positively identified `meta mark` or `ct mark` write changes no
+/// addressed destination, so it refuses only a deny that names output
+/// interfaces (it may reroute the traffic, and that the -180 chain then
+/// matches the rerouted interface is not established).
+#[test]
+fn output_mangle_statements_are_parsed_then_judged_for_output_denies() {
+    let with_mangle = |key: serde_json::Value| {
+        let mut document = DOCKER_NFTABLES.document();
+        let entries = document["nftables"].as_array_mut().unwrap();
+        entries.push(serde_json::json!({"table":{"family":"ip","name":"site","handle":900}}));
+        entries.push(chain_json("site", "early", "output", -300));
+        entries.push(rule_json(
+            "site",
+            "early",
+            901,
+            serde_json::json!([port_match(443), {"mangle":{"key":key,"value":1}}]),
+        ));
+        document
+    };
+    let interface_deny = || {
+        let mut operation = output_rule(Action::Deny, "203.0.113.0/24", 443);
+        if let PlanOperation::EnsureRule {
+            destination_interfaces,
+            ..
+        } = &mut operation
+        {
+            **destination_interfaces = vec![manyfw_core::InterfaceSelector::Exact("eth1".into())];
+        }
+        operation
+    };
+    let validate = |document: &serde_json::Value, operation: PlanOperation| {
+        validate_forward_verified(
+            &DOCKER_NFTABLES,
+            document,
+            operation,
+            &DOCKER_NFTABLES.dumps(),
+            &[],
+        )
+    };
+    for unidentified in [
+        serde_json::json!({"payload":{"base":"nh","offset":128,"len":32}}),
+        serde_json::json!({"payload":{"protocol":"ip","field":"dscp"}}),
+        serde_json::json!({"exthdr":{"name":"hbh","field":"nxthdr"}}),
+    ] {
+        let document = with_mangle(unidentified.clone());
+        let error =
+            validate(&document, output_rule(Action::Deny, "203.0.113.0/24", 443)).unwrap_err();
+        assert!(
+            backend_message(&error).contains("deny rule v2-output may be bypassed")
+                && backend_message(&error)
+                    .contains("a write to a field this analysis does not identify"),
+            "{unidentified}: {error:?}"
+        );
+    }
+    for mark in [
+        serde_json::json!({"meta":{"key":"mark"}}),
+        serde_json::json!({"ct":{"key":"mark"}}),
+    ] {
+        let document = with_mangle(mark.clone());
+        validate(&document, output_rule(Action::Deny, "203.0.113.0/24", 443))
+            .unwrap_or_else(|error| panic!("{mark}: {error:?}"));
+        let error = validate(&document, interface_deny()).unwrap_err();
+        assert!(
+            backend_message(&error)
+                .contains("may reroute the traffic before ManyFW's OUTPUT chain"),
+            "{mark}: {error:?}"
+        );
+        // Without the write the interface deny is admitted on this host.
+    }
+    validate(&DOCKER_NFTABLES.document(), interface_deny()).unwrap();
+}

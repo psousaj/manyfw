@@ -713,10 +713,15 @@ resources `manyfw-output-v4`/`-v6`):
   whatever produced the plan, so no OUTPUT plan binds live Docker state.
 - **Hook.** OUTPUT has no capability field: its evidence is the observed
   hook itself, a base chain on it with its priority (a host without any is
-  blocked, `MissingHook { hook: Output }`, as for FORWARD). Typed admission
-  rechecks it on the live listing Apply binds: a plan with OUTPUT rules is
-  refused when no `ip`, `ip6`, or `inet` base chain on the output hook is
-  listed (ManyFW's own counts only with the owned table present).
+  blocked, `MissingHook { hook: Output }`, as for FORWARD). The admission
+  of a new Apply (and its dry run) rechecks it on the live listing it binds:
+  a plan with OUTPUT rules is refused when no `ip`, `ip6`, or `inet` base
+  chain on the output hook is listed, and, separately, when those listed
+  have no readable priority (ManyFW's own counts, with the owned table
+  present). Recovery, rollback, the changed-boot restore, and the
+  recognition of an already restored checkpoint never run that check: after
+  a reboot no foreign chain may have recreated the hook, and restoring a
+  valid checkpoint must not depend on it.
   Connection state needs `conntrack` and the loopback accept
   `interface_matching`.
 
@@ -738,30 +743,41 @@ established connections survive until they close, and ManyFW never flushes
 conntrack. The plan says so in its explanations.
 
 **Conflict analysis** (`docs/specs/nftables-by-default.md`, decisions
-15-17): an OUTPUT allow is analysed on the output path (OUTPUT, then
+15-18): an OUTPUT allow is analysed on the output path (OUTPUT, then
 POSTROUTING, and unplaced hooks first), decided by ManyFW's chain at -180.
 A `host:self` allow, emitted without a source match, is analysed for every
 source (`::` during duplicate address detection included); a
 `host:local-address:` allow for its address. A foreign drop anywhere on
 that path refuses it, as do a destination translation of its traffic, any
-rewrite before -180, and a destination rewrite after it that may make the
-traffic local (it would be rerouted onto `lo`, then PREROUTING and INPUT);
-a source, destination, or mark change on OUTPUT widens the output interface
-for every later chain (the kernel reroutes such a packet). An OUTPUT deny
-is analysed for packets in every conntrack state (the owner's conntrack
-scope restricts allows only) and refused when something that may run before
-ManyFW's chain (OUTPUT at priority -180 or lower, -180 itself, an unknown
-priority, an unplaced hook) may change the destination its traffic
-addressed: a destination translation or rewrite (any target), an unknown
-statement such as `queue`, or an unresolvable transfer; for a
-`host:local-address:` deny, a source rewrite or translation of its traffic
-too. Chains after -180 never change what it matched, except for a deny that
-names output interfaces (a `zone:` destination with interfaces), which
-matches the route chosen at -180: a destination or source translation, a
-destination, source, or mark rewrite, or an unknown statement after the
-chain may reroute other traffic onto a denied interface and refuses it. A
-chain at -180 or of unknown priority or hook is evaluated in both orders
-for such a deny, the later one from every output interface.
+rewrite before -180, and any route-changing write of its traffic on OUTPUT
+(a source, destination, or mark change, any other identified non-address
+field, a source translation): the kernel looks the route up again, and a
+policy route may then be `local` (the packet would leave through `lo`, then
+cross PREROUTING and INPUT); no route evidence rules that out. A write on
+POSTROUTING reroutes nothing; there a source, destination, or mark change
+only widens the output interface for later chains.
+
+An OUTPUT deny needs foreign rules whose statements were observed: one
+planned from a flat projection is blocked for insufficient evidence (so is
+a FORWARD deny). It is analysed for packets in every conntrack state (the
+owner's conntrack scope restricts allows only) and refused when something
+that may run before ManyFW's chain (OUTPUT at priority -180 or lower,
+-180 itself, an unknown priority, an unplaced hook) may change the
+destination its traffic addressed: a destination translation or rewrite
+(any target), an unknown statement (`queue`, a `mangle` of a field the
+analysis does not identify, such as a raw payload offset), or an
+unresolvable transfer; for a `host:local-address:` deny, a source rewrite
+or translation of its traffic too. A deny that names output interfaces (a
+`zone:` destination with interfaces) is refused by any route-changing write
+its traffic may reach before or at -180, walked from every output
+interface (that ManyFW's chain then matches the rerouted interface is not
+established), and by any such write, translation, or unknown statement
+after it whose result may be its traffic: the later pass walks every
+connection of its protocol and source, to any destination, port, and
+destination type (a local-type-guarded DNAT of a connection to this host,
+Docker's nat OUTPUT, reroutes it off `lo` onto a bridge). A chain at -180
+or of unknown priority or hook is evaluated in both orders. Chains after
+-180 change nothing a deny without interfaces matched.
 
 **Warnings (ADR-0007 4.8).** An explicit OUTPUT deny or reject is reported,
 never refused, when its own match covers (an earlier allow is not

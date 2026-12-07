@@ -509,14 +509,18 @@ written; these readings were needed beyond them:
   refuses an OUTPUT deny when something that may run before the chain
   (OUTPUT at priority -180 or lower, -180 itself, unknown priority or hook)
   may change that destination or, for a `host:local-address:` deny, that
-  source; or, for a deny naming output interfaces (whose match is the route
-  chosen at -180), when a source, destination, or mark change after it may
-  reroute traffic onto them (chains whose order is unspecified are evaluated
-  in both orders, the later one from every interface). It refuses an OUTPUT
-  allow, on the OUTPUT then POSTROUTING path, for a drop anywhere on it, a
-  destination translation of its traffic, a rewrite before -180, or a
-  destination rewrite after it that may make the traffic local, and widens
-  the output interface after a source, destination, or mark change. A
+  source; or, for a deny naming output interfaces, when a source,
+  destination, or mark change may reroute traffic onto them: after the
+  chain (walked from every connection whose rewritten result may be denied,
+  local destinations included), and before or at it (that the -180 chain
+  matches the rerouted interface is not established; refused until the KVM
+  suite proves it, owner decision after the re-audit). Chains whose order is
+  unspecified are evaluated in both orders. A deny needs observed
+  statements: one planned from a flat projection is refused. It refuses an
+  OUTPUT allow, on the OUTPUT then POSTROUTING path, for a drop anywhere on
+  it, a destination translation of its traffic, a rewrite before -180, or
+  any source, destination, or mark change of its traffic on OUTPUT (a policy
+  route may then be local, and no route evidence rules that out). A
   `host:self` allow is analysed for every source (owner decision: its rule
   has no source match). Every deny's analysis covers all conntrack states;
   the owner's conntrack scope bounds allows only
@@ -529,8 +533,9 @@ written; these readings were needed beyond them:
 - 4.4 hook evidence: OUTPUT has no capability field; the observed hook (a
   base chain on it with its priority) is its evidence, so a host with no
   base chain on the output hook is blocked (`MissingHook`), as FORWARD is
-  until stage 6 establishes capabilities live. Typed admission rechecks it
-  on the live listing Apply binds.
+  until stage 6 establishes capabilities live. The admission of a new Apply
+  rechecks it on the live listing it binds (a base chain with a readable
+  priority); recovery, rollback, and the changed-boot restore never do.
 - 4.5: under an allow default, the families of OUTPUT rules get their INPUT
   default as FORWARD rules' do; the output chain is created only for a plan
   with an OUTPUT rule.

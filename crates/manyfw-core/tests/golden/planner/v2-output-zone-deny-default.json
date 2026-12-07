@@ -292,7 +292,7 @@
     }
   ],
   "preconditions": {
-    "input_fingerprint": "fnv1a64:c23dedaf9f242373",
+    "input_fingerprint": "fnv1a64:caf47fb8815edd68",
     "observation_generation": 7,
     "backend_identity": "nftables",
     "backend_version": "1",

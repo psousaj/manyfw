@@ -12,6 +12,19 @@ fn with_output_hook(mut input: PlannerInput) -> PlannerInput {
         priority: Some(-100),
         present: CapabilityState::Supported,
     });
+    with_statements_observed(input)
+}
+
+/// The fixture's foreign rules as a ruleset whose statements were observed
+/// (none of them rewrites or translates): an OUTPUT deny needs that
+/// evidence (#65 stage-3 re-audit, item 5); a flat projection is not.
+pub(super) fn with_statements_observed(mut input: PlannerInput) -> PlannerInput {
+    if input.backend.observation.ruleset.is_none() {
+        input.backend.observation.ruleset = Some(ForeignRuleset {
+            statements_observed: true,
+            ..ForeignRuleset::from_flat(&input.backend.observation.rules)
+        });
+    }
     input
 }
 
@@ -617,4 +630,64 @@ fn merged_output_warnings_keep_each_familys_detail() {
     let found = warnings_for(&dns, ResolverObservation::NotObserved);
     assert_eq!(found[0].families.len(), 2);
     assert!(!found[0].detail.contains("IPv4:"), "{}", found[0].detail);
+}
+
+/// #65 stage-3 re-audit, item 5: a flat projection (`statements_observed`
+/// false) carries the foreign drops but none of the statements that could
+/// change an OUTPUT deny's addressed destination before ManyFW's chain, so
+/// an OUTPUT deny planned from it is blocked for insufficient evidence; here
+/// a single foreign rule on the output hook. The same rule as a ruleset
+/// with its statements observed admits the deny, and an OUTPUT allow
+/// planned from the flat input keeps its own (flat) analysis.
+#[test]
+fn an_output_deny_from_a_flat_projection_reports_insufficient_evidence() {
+    let flat = |action: &str| {
+        let mut fixture = input(CapabilityState::Supported);
+        fixture.backend.observation.hooks.push(HookObservation {
+            hook: Hook::Output,
+            priority: Some(0),
+            present: CapabilityState::Supported,
+        });
+        let mut rule = super::observed_drop_rule(AddressFamily::Ipv4, 0);
+        rule.chain = "OUTPUT".into();
+        rule.hook = Hook::Output;
+        rule.input_interfaces.clear();
+        fixture.backend.observation.rules = vec![rule];
+        fixture.backend.observation.ruleset = None;
+        fixture.policy = v2_policy(&output_rule(
+            "o-smtp",
+            "cidr:198.51.100.0/24",
+            "tcp",
+            "25",
+            action,
+        ));
+        with_known_local_sources(with_docker_networks(fixture, &[]), &["192.0.2.1"])
+    };
+    let plan = Planner::plan(&flat("deny"));
+    assert!(
+        blocked_reasons(&plan).iter().any(|reason| matches!(
+            reason,
+            BlockReason::Unknown { detail }
+                if detail.contains("deny rule o-smtp may be bypassed")
+                    && detail.contains("without their statements (a flat projection)")
+        )),
+        "{:?}",
+        plan.applicability
+    );
+    let plan = Planner::plan(&with_statements_observed(flat("deny")));
+    assert_eq!(
+        plan.applicability,
+        PlanApplicability::Applicable,
+        "{:?}",
+        plan.unknowns
+    );
+    let plan = Planner::plan(&flat("allow"));
+    assert!(
+        !blocked_reasons(&plan).iter().any(|reason| matches!(
+            reason,
+            BlockReason::Unknown { detail } if detail.contains("flat projection")
+        )),
+        "{:?}",
+        plan.applicability
+    );
 }

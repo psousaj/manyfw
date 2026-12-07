@@ -105,16 +105,20 @@ plan, or a v2 operation outside that layout, is still rejected. Schema v2
 OUTPUT rules (#65 stage 3) are admitted the same way, only from a `host:`
 source and only in the v2 layout's own output chain (priority -180,
 established/related and `lo` accepted first, no default: output is accepted
-unless a rule says otherwise), and only while the live listing shows a
-base chain on the output hook; every OUTPUT rule to a `docker:` destination
+unless a rule says otherwise), and only while the live listing a new
+Apply binds shows a base chain with a readable priority on the output hook
+(recovery and rollback never require it); every OUTPUT rule to a `docker:` destination
 is refused (matching a container by address fails open on recreation or
 address reuse; use a `cidr:` destination naming the network's subnet).
 Conflict analysis follows an OUTPUT allow through OUTPUT and POSTROUTING
 for every source a `host:self` rule admits, and refuses an OUTPUT deny,
 analysed in every conntrack state, when a foreign statement before
 ManyFW's chain (or at its priority) may change the destination its traffic
-addressed or, for a `host:local-address:` deny, its source, or when one
-after it may reroute traffic onto an output interface the deny names.
+addressed or, for a `host:local-address:` deny, its source, or, for a
+deny naming output interfaces, when a write before, at, or after the chain
+may reroute traffic onto them; a deny planned from rules observed without
+their statements (a flat projection) is refused, and an OUTPUT allow is
+refused by any route-changing write of its traffic on OUTPUT.
 Apply prints the OUTPUT warnings to stderr before the transaction starts.
 
 ## Threat boundaries

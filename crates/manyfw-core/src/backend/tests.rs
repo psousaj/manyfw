@@ -4374,7 +4374,7 @@ fn v2_golden_input(name: &str) -> PlannerInput {
                 priority: Some(-100),
                 present: CapabilityState::Supported,
             });
-            with_known_local_sources(fixture, &["192.0.2.1"])
+            output::with_statements_observed(with_known_local_sources(fixture, &["192.0.2.1"]))
         }
         // #65 stage-3 audit, item 5 (owner decision): an OUTPUT allow to a
         // `docker:` destination is refused in stage 3, the plan blocked
@@ -4408,7 +4408,10 @@ fn v2_golden_input(name: &str) -> PlannerInput {
                 priority: Some(-100),
                 present: CapabilityState::Supported,
             });
-            with_docker_networks(fixture, &[("bridge", "docker0")])
+            output::with_statements_observed(with_docker_networks(
+                fixture,
+                &[("bridge", "docker0")],
+            ))
         }
         // #65 stage 3: a first-match OUTPUT allow to a zone before a broader
         // deny, under a deny default (INPUT and FORWARD closed, output not);
@@ -4445,13 +4448,13 @@ fn v2_golden_input(name: &str) -> PlannerInput {
             let mut host = fixture.observation.host();
             host.resolvers =
                 crate::host::ResolverObservation::Nameservers(vec!["127.0.0.53".parse().unwrap()]);
-            PlannerInput {
+            output::with_statements_observed(PlannerInput {
                 observation: snapshot::ObservationSnapshot::compose(
                     fixture.observation.docker(),
                     host,
                 ),
                 ..fixture
-            }
+            })
         }
         _ => panic!("unknown v2 golden scenario {name}"),
     }

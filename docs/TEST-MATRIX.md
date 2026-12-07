@@ -768,6 +768,16 @@ empty, malformed, or repeated line, a line for another address or port, a
 refusal by the peer, any other connect error, and an established connection
 whose read timed out prove nothing and fail the scenario.
 
+The stage-3 re-audit (after dbbea02, KVM run 47853079293 in progress at the
+time) changes no scenario above. It moves the live output-hook check to the
+admission of a new Apply only (the changed-boot restore of a v1 checkpoint
+no longer needs a recreated output hook:
+`changed_boot_restore_does_not_need_a_live_output_hook`), and tightens the
+OUTPUT analysis (route-changing writes, `mangle` target identification, flat
+projections, the late reroute pass); the scenarios' policy (a `cidr:` deny
+naming no interface, planned from the structured capture) is admitted as
+before.
+
 Local coverage: planner (`crates/manyfw-core/src/backend/tests/output.rs`
 and the goldens `v2-output-deny-allow-default`, `v2-output-zone-deny-default`,
 and the refusal golden `v2-output-docker-refused`), the output path analysis

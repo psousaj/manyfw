@@ -538,13 +538,14 @@ fn an_output_rule_to_a_docker_destination_is_refused_everywhere() {
     assert!(!plan_has_forward_rules(&forged));
 }
 
-/// #65 stage-3 audit, item 10: typed admission rechecks the planner's
-/// OUTPUT hook prerequisite on the live listing it binds. A listing with no
-/// base chain on the output hook (empty, or only INPUT) refuses a plan with
-/// OUTPUT rules; a foreign output chain, or ManyFW's own (which the owned
-/// table must then hold), meets it; a plan without OUTPUT rules needs none.
+/// #65 stage-3 audit, item 10, and re-audit, item 6: the admission of a
+/// new Apply rechecks the planner's OUTPUT hook prerequisite on the live
+/// listing it binds. No base chain on the output hook (empty, only INPUT, or
+/// another family's) refuses a plan with OUTPUT rules, and so does one whose
+/// priority cannot be read (a distinct refusal); a placed foreign output
+/// chain, or ManyFW's own, meets it; a plan without OUTPUT rules needs none.
 #[test]
-fn typed_admission_rechecks_the_output_hook_live() {
+fn new_apply_admission_rechecks_the_output_hook_live() {
     let plan = golden_plan(DENY_GOLDEN);
     for listing in [
         json!({"nftables":[]}),
@@ -552,35 +553,97 @@ fn typed_admission_rechecks_the_output_hook_live() {
             {"table":{"family":"ip","name":"filter","handle":1}},
             {"chain":{"family":"ip","table":"filter","name":"INPUT","handle":2,"type":"filter","hook":"input","prio":0,"policy":"accept"}}
         ]}),
-        // A chain on the output hook of another family is no evidence.
         json!({"nftables":[
             {"table":{"family":"arp","name":"filter","handle":1}},
             {"chain":{"family":"arp","table":"filter","name":"output","handle":2,"type":"filter","hook":"output","prio":0,"policy":"accept"}}
         ]}),
     ] {
-        let refusal = validate_plan_structure_against(&plan, &listing, false);
+        let refusal = layout_v2::require_live_output_hook(&plan, &listing);
         assert!(
-            refusal
-                .as_ref()
-                .is_err_and(|error| error.to_string().contains("output hook")),
+            refusal.as_ref().is_err_and(|error| error
+                .to_string()
+                .contains("no base chain on the output hook")),
             "{listing}: {refusal:?}"
         );
     }
-    validate_plan_structure_against(&plan, &output_hook_listing(), false).unwrap();
-    // ManyFW's own output chain proves the hook, but only with the owned
-    // table present.
-    let own = listed(&plan);
+    for prio in [json!(null), json!("mangle"), json!(-150.5)] {
+        let mut unplaced = output_hook_listing();
+        unplaced["nftables"][1]["chain"]["prio"] = prio.clone();
+        let refusal = layout_v2::require_live_output_hook(&plan, &unplaced);
+        assert!(
+            refusal
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("no readable priority")),
+            "{prio}: {refusal:?}"
+        );
+    }
+    layout_v2::require_live_output_hook(&plan, &output_hook_listing()).unwrap();
+    layout_v2::require_live_output_hook(&plan, &listed(&plan)).unwrap();
+    // ManyFW's own output chain needs the owned table present.
     assert_eq!(
-        validate_plan_structure_against(&plan, &own, false),
+        validate_plan_structure_against(&plan, &listed(&plan), false),
         Err(TransactionError::OwnershipChanged)
     );
-    validate_plan_structure_against(&plan, &own, true).unwrap();
     // A plan without OUTPUT rules is unaffected by the output hook.
     let input_only = golden_plan(include_str!(
         "../../../../manyfw-core/tests/golden/planner/v2-forward-cidr-deny-default.json"
     ));
     assert!(!layout_v2::has_output_chain(&input_only));
-    validate_plan_structure_against(&input_only, &json!({"nftables":[]}), false).unwrap();
+    layout_v2::require_live_output_hook(&input_only, &json!({"nftables":[]})).unwrap();
+}
+
+/// A confirmed v1 baseline table (the INPUT chain only), as listed.
+fn v1_baseline_table() -> Value {
+    json!({"nftables":[
+        {"metainfo":{"version":"1.0.9"}},
+        {"table":{"family":"inet","name":"manyfw","handle":7,"comment":"manyfw-owner-v1"}},
+        {"chain":{"family":"inet","table":"manyfw","name":"input","handle":1,"type":"filter","hook":"input","prio":-300,"policy":"accept"}},
+        {"rule":{"family":"inet","table":"manyfw","chain":"input","handle":2,
+            "comment":format!("manyfw-rule-v1-{}", "a".repeat(64)),
+            "expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"192.0.2.1"}},
+                {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":22}},
+                {"accept":null}]}}
+    ]})
+}
+
+/// #65 stage-3 re-audit, item 1: the changed-boot restore of a pending
+/// OUTPUT plan's checkpoint (a confirmed v1 baseline) checks the pending
+/// plan's structure and ownership only, never the new-Apply admission: after
+/// the reboot no foreign chain recreated the output hook, and the restore
+/// still proceeds when the owned table is absent, and recognises a
+/// checkpoint already restored; a present table that differs refuses.
+/// Structural validation for recovery (interrupted rollback) admits the
+/// same listings.
+#[test]
+fn changed_boot_restore_does_not_need_a_live_output_hook() {
+    let pending = golden_plan(DENY_GOLDEN);
+    assert!(layout_v2::has_output_chain(&pending));
+    let baseline = v1_baseline_table();
+    let saved = owned_table_in_ruleset(&baseline)
+        .unwrap()
+        .expect("the baseline is an owned table")
+        .canonical;
+    // Absent: nothing on the output hook, no owned table.
+    let absent = json!({"nftables":[{"metainfo":{"version":"1.0.9"}}]});
+    assert!(layout_v2::require_live_output_hook(&pending, &absent).is_err());
+    assert_eq!(
+        reboot_checkpoint_already_restored(&pending, &absent, None, &saved),
+        Ok(false)
+    );
+    validate_plan_structure_against(&pending, &absent, false).unwrap();
+    // Already restored: the baseline table, still nothing on the output hook.
+    assert!(layout_v2::require_live_output_hook(&pending, &baseline).is_err());
+    assert_eq!(
+        reboot_checkpoint_already_restored(&pending, &baseline, Some(&saved), &saved),
+        Ok(true)
+    );
+    validate_plan_structure_against(&pending, &baseline, true).unwrap();
+    // A present table that is not the checkpoint is never rewritten.
+    let other = listed(&pending).to_string();
+    assert_eq!(
+        reboot_checkpoint_already_restored(&pending, &baseline, Some(&other), &saved),
+        Err(TransactionError::OwnershipChanged)
+    );
 }
 
 /// KVM run 47845070654 (7399e14): the first OUTPUT Apply, `host:self` ->

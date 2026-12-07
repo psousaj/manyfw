@@ -1108,6 +1108,10 @@ struct Allow<'a> {
     /// change the destination the process addressed before ManyFW's output
     /// chain decides it (see [`analyze_deny_bypasses`]).
     output_bypass: bool,
+    /// With `output_bypass`: the deny names output interfaces (a `zone:`
+    /// destination with interfaces). Its walks start from every output
+    /// interface (`initial.oif` is widened), so this records that it did.
+    names_output_interfaces: bool,
     /// The occurrences of that DNAT the NAT verifier proved in this listing
     /// (see [`VerifiedDnat`]): the only rewrites such an allow expects, at
     /// their base chain's actual priority. Every other translation keeps its
@@ -1312,6 +1316,7 @@ impl<'a> Allow<'a> {
             expected_dnat,
             bypass: false,
             output_bypass: false,
+            names_output_interfaces: false,
             verified_dnat: Vec::new(),
         })
     }
@@ -1633,7 +1638,7 @@ impl<'a> Exec<'a> {
     /// when ManyFW's chain runs; a destination or mark change after it may
     /// reroute the packet onto one of them (decision 16).
     fn output_deny_names_interfaces(&self) -> bool {
-        self.allow.output_bypass && self.allow.initial.oif != NameSet::AllExcept(BTreeSet::new())
+        self.allow.output_bypass && self.allow.names_output_interfaces
     }
 
     /// An OUTPUT deny restricted to a source (`host:local-address:`) matches
@@ -1657,17 +1662,37 @@ impl<'a> Exec<'a> {
         });
     }
 
+    /// After ManyFW's output chain the late pass walks every connection; a
+    /// reroute there bypasses the deny only for traffic that, after the
+    /// statement, may be the deny's: its destination and port (`daddr` and
+    /// `ports` as the statement leaves them).
+    fn may_become_denied(&self, daddr: &[ipnet::IpNet], ports: &[(u16, u16)]) -> bool {
+        !intersect_networks(daddr, &self.allow.initial.daddr).is_empty()
+            && (!self.allow.has_ports()
+                || !intersect_ports(ports, &self.allow.initial.ports).is_empty())
+    }
+
     fn report_reroute(&mut self, location: &str, what: &str) {
         if self.mode != Mode::Main || !self.output_deny_names_interfaces() {
             return;
         }
         let id = self.allow.rule_id;
+        let detail = if self.before_managed {
+            // #65 stage-3 re-audit, item 7: that ManyFW's chain at -180
+            // matches the output interface of a reroute an earlier chain
+            // triggered is not established; refused until proven.
+            format!(
+                "deny rule {id} may be bypassed by {location}: {what} may reroute the traffic before ManyFW's OUTPUT chain decides it, and that the chain then matches the rerouted output interface is not established; resolve the foreign rule in its owning tool, or make it provably disjoint from the denied traffic, before applying"
+            )
+        } else {
+            format!(
+                "deny rule {id} may be bypassed by {location}: {what} may reroute the traffic after ManyFW's OUTPUT chain decided it, onto an output interface the deny names; resolve the foreign rule in its owning tool, or make it provably disjoint from the denied traffic, before applying"
+            )
+        };
         self.findings.push(ConflictDiagnostic {
             notes: Vec::new(),
             code: "foreign_translation_bypass".into(),
-            detail: format!(
-                "deny rule {id} may be bypassed by {location}: {what} may reroute the traffic after ManyFW's OUTPUT chain decided it, onto an output interface the deny names; resolve the foreign rule in its owning tool, or make it provably disjoint from the denied traffic, before applying"
-            ),
+            detail,
         });
     }
 
@@ -1776,6 +1801,9 @@ impl<'a> Exec<'a> {
         if self.allow.output_bypass && !self.before_managed {
             self.report_reroute(&location, &format!("{detail}, which cannot be analyzed,"));
         } else {
+            if self.allow.output_bypass {
+                self.report_reroute(&location, &format!("{detail}, which cannot be analyzed,"));
+            }
             self.report_bypass(
                 &location,
                 &format!("{detail}, which cannot be analyzed (it may translate its destination),"),
@@ -2386,11 +2414,25 @@ impl<'a> Exec<'a> {
             // matches.
             let source = matches!(kind, TranslationKind::Snat | TranslationKind::Masquerade);
             if self.allow.output_bypass && !self.before_managed {
-                if reported || source {
+                let daddr = match (kind, address) {
+                    (TranslationKind::Dnat, Some(address)) if literal => {
+                        vec![ipnet::IpNet::from(address)]
+                    }
+                    (TranslationKind::Snat | TranslationKind::Masquerade, _) => class.daddr.clone(),
+                    _ => vec![any_network(self.allow.family)],
+                };
+                let ports = match (kind, port) {
+                    (TranslationKind::Snat | TranslationKind::Masquerade, _) => class.ports.clone(),
+                    (_, Some(port)) if literal => vec![(port, port)],
+                    (_, None) if literal => class.ports.clone(),
+                    _ => vec![(0, u16::MAX)],
+                };
+                if (reported || source) && self.may_become_denied(&daddr, &ports) {
                     self.report_reroute(&location, "an address translation");
                 }
             } else if self.allow.output_bypass && source {
                 self.report_source_bypass(&location, "a source address translation");
+                self.report_reroute(&location, "a source address translation");
             } else if reported {
                 let what = match (kind, address) {
                     (TranslationKind::Redirect, _) => "a redirect".to_owned(),
@@ -2452,10 +2494,16 @@ impl<'a> Exec<'a> {
                     self.taint.saddr = true;
                 }
                 // Before POSTROUTING a source change on the OUTPUT path may
-                // reroute the packet (source-based routing): later chains
-                // may see another output interface.
+                // reroute the packet (source-based routing), possibly onto a
+                // local route: fail closed, as for a source rewrite.
                 if self.decision == Stage::Output && self.stage != Stage::Postrouting {
                     self.taint.oif = true;
+                    self.finding(
+                        false,
+                        format!(
+                            "allow rule {id} may conflict with {location}: a source address translation may reroute the allowed traffic, possibly onto a local route; resolve it in its owning tool before applying"
+                        ),
+                    );
                 }
                 None
             }
@@ -2535,14 +2583,20 @@ impl<'a> Exec<'a> {
                     }
                     RewriteField::Other => {}
                 }
-            } else if matches!(
-                field,
-                RewriteField::SourceAddress
-                    | RewriteField::DestinationAddress
-                    | RewriteField::Other
-            ) {
-                // The kernel reroutes a locally generated packet whose
-                // source, destination, or mark changed (`ip_route_me_harder`).
+            }
+            // The kernel reroutes a locally generated packet whose source,
+            // destination, or mark changed (`ip_route_me_harder`); before
+            // ManyFW's chain too (#65 stage-3 re-audit, item 7).
+            let daddr = match (field, address) {
+                (RewriteField::DestinationAddress, Some(address)) => {
+                    vec![ipnet::IpNet::from(address)]
+                }
+                (RewriteField::DestinationAddress, None) => vec![any_network(family)],
+                _ => class.daddr.clone(),
+            };
+            if route_changing(field)
+                && (self.before_managed || self.may_become_denied(&daddr, &class.ports))
+            {
                 self.report_reroute(&location, &format!("{detail}, an address or mark change,"));
             }
         } else if field == RewriteField::DestinationAddress && self.may_be_local(address) {
@@ -2551,32 +2605,38 @@ impl<'a> Exec<'a> {
                 &format!("{detail}, a destination rewrite that may make it local,"),
             );
         }
-        // An OUTPUT allow's traffic is not local (the chain accepts what
-        // leaves through lo before its rules); a destination rewrite that may
-        // make it local reroutes it onto lo, through PREROUTING and INPUT,
-        // a path the allow does not model: fail closed (#65 stage-3 audit,
-        // item 3). A rewrite to a known non-local address keeps its type.
-        if !self.allow.bypass
-            && !self.before_managed
-            && self.decision == Stage::Output
-            && field == RewriteField::DestinationAddress
-            && self.may_be_local(address)
-        {
-            let id = self.allow.rule_id;
-            self.finding(
-                false,
-                format!(
-                    "allow rule {id} may conflict with {location}: {detail} may redirect the allowed traffic to local delivery, a path this allow does not decide; resolve it in its owning tool before applying"
-                ),
-            );
-            return None;
-        }
         let constrained = match field {
             RewriteField::SourceAddress => !self.allow.source_any,
             RewriteField::DestinationAddress => true,
             RewriteField::DestinationPort => true,
             RewriteField::Other => true,
         };
+        // An OUTPUT allow's traffic is not local (the chain accepts what
+        // leaves through lo before its rules). A source, destination, or
+        // mark change on OUTPUT makes the kernel look the route up again,
+        // and a policy rule may then select a local route for it (a
+        // destination this host delivers to itself, or a mark-selected
+        // `local` route as TPROXY uses): the packet would leave through lo,
+        // then cross PREROUTING and INPUT, a path the allow does not decide.
+        // No route evidence (policy rules, every table's local routes) is
+        // observed to rule that out, so it fails closed (#65 stage-3 audits,
+        // item 3). Before ManyFW's chain a constrained field is reported
+        // below.
+        if !self.allow.bypass
+            && self.decision == Stage::Output
+            && matches!(self.stage, Stage::Output | Stage::Unknown)
+            && route_changing(field)
+            && !(self.before_managed && constrained)
+        {
+            let id = self.allow.rule_id;
+            self.finding(
+                false,
+                format!(
+                    "allow rule {id} may conflict with {location}: {detail} may reroute the allowed traffic, possibly onto a local route (local delivery through lo, PREROUTING and INPUT, a path this allow does not decide); resolve it in its owning tool before applying"
+                ),
+            );
+            return None;
+        }
         // A deny's bypass analysis follows every rewrite instead of
         // reporting it: the rewritten field is widened for the rest of this
         // chain and, through the taint, for every chain of the loop's next
@@ -2628,6 +2688,15 @@ impl<'a> Exec<'a> {
             ),
         );
     }
+}
+
+/// Whether a rewrite of `field` makes the kernel look a locally generated
+/// packet's route up again (`ip_route_me_harder`: its source, destination,
+/// mark, or TOS changed). `Other` is a positively identified non-address
+/// field (a mark, a conntrack field, a TOS or DSCP target, ...), counted as
+/// route-changing without telling them apart.
+fn route_changing(field: RewriteField) -> bool {
+    field != RewriteField::DestinationPort
 }
 
 fn stage_of(hook: Hook) -> Stage {
@@ -3250,13 +3319,21 @@ fn analyze_deny_bypass(
     // accept only established and related packets before their rules), so
     // its walks start from all five (#65 stage-3 audit, item 4).
     deny.initial.ct = ALL_CONNTRACK_STATES;
+    // A deny naming output interfaces is walked from every output
+    // interface: before a reroute the traffic may leave through another one
+    // (#65 stage-3 re-audit, item 7).
+    deny.names_output_interfaces =
+        output && deny.initial.oif != NameSet::AllExcept(BTreeSet::new());
+    if deny.names_output_interfaces {
+        deny.initial.oif = NameSet::AllExcept(BTreeSet::new());
+    }
     let deny = deny;
     let (decision, place) = if output {
         (Stage::Output, "before ManyFW's OUTPUT chain")
     } else {
         (Stage::Forward, "before FORWARD")
     };
-    let names_interfaces = output && deny.initial.oif != NameSet::AllExcept(BTreeSet::new());
+    let names_interfaces = deny.names_output_interfaces;
     if !ruleset.unanalysable.is_empty() {
         return ruleset
             .unanalysable
@@ -3277,6 +3354,25 @@ fn analyze_deny_bypass(
                 },
             })
             .collect();
+    }
+    // A flat projection carries the foreign drops and rejects but none of
+    // the statements (translations, rewrites) that could carry the denied
+    // traffic past the deny: it is no evidence of their absence (#65
+    // stage-3 re-audit, item 5).
+    if !ruleset.statements_observed {
+        return vec![ConflictDiagnostic {
+            notes: Vec::new(),
+            code: "foreign_translation_bypass".into(),
+            detail: format!(
+                "deny rule {} may be bypassed: the foreign rules were observed without their statements (a flat projection), so a {} {place} cannot be ruled out; discover with the structured ruleset before planning",
+                deny.rule_id,
+                if output {
+                    "change of the addressed destination or source"
+                } else {
+                    "translation to a local socket"
+                }
+            ),
+        }];
     }
     let chains = ruleset
         .chains
@@ -3385,9 +3481,18 @@ fn analyze_deny_bypass(
                 class.uncertain = true;
             }
             // After ManyFW's chain, the traffic a reroute could move onto a
-            // denied interface left through any interface when it decided.
+            // denied interface is any connection of the deny's protocol and
+            // source: it may have left through any interface (lo included,
+            // to a local destination, which the chain accepts before its
+            // rules), to any destination and port, which a translation there
+            // may then change into the denied ones (#65 stage-3 re-audit,
+            // item 4: a local-type-guarded DNAT).
             if !early {
                 class.oif = NameSet::AllExcept(BTreeSet::new());
+                class.daddr = vec![any_network(deny.family)];
+                class.ports = vec![(0, u16::MAX)];
+                class.dtype = TYPE_ALL;
+                class.uncertain = true;
             }
             exec.run_chain(chain, vec![class], 0);
             steps = exec.steps;
