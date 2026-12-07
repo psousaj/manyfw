@@ -736,7 +736,8 @@ pub struct DiagnosticPlan {
     pub local_source_advisories: Vec<LocalSourceAdvisory>,
     /// Every observed Docker publication a schema v2 FORWARD deny default
     /// closes (ADR-0007 4.5), with the allow rules that reopen it for their
-    /// sources (empty: closed to every source). Absent from plans without a
+    /// sources (empty: closed to forwarded traffic except from the exempted
+    /// container bridges; see [`ClosureCoverage`]). Absent from plans without a
     /// FORWARD default, so their JSON is unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forward_default_closures: Vec<PublicationClosure>,
@@ -761,12 +762,21 @@ pub struct PublicationClosure {
 }
 
 /// What the FORWARD rules leave of a publication the deny default closes.
+///
+/// The default closes *forwarded* traffic only, and never what the forward
+/// exemption accepts: a publication stays reachable from the exempted
+/// container bridges (containers of other Docker networks, and hairpin
+/// connections from the container's own bridge when Docker translates
+/// them), and from this host itself (locally generated traffic crosses
+/// OUTPUT, never FORWARD). It is never "closed to every source".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClosureCoverage {
-    /// No allow covers it: closed to every source.
+    /// No allow covers it: closed to forwarded traffic, except from the
+    /// exempted container bridges (and traffic from this host).
     Closed,
-    /// Reopened for the sources of `allowed_by`.
+    /// No allow covers it beyond the sources of `allowed_by`: closed to
+    /// other forwarded traffic, with the same exceptions as `Closed`.
     Reopened,
     /// An allow that may cover it is preceded by a covering deny, or may
     /// not cover it (an interface pattern, an unresolved bridge): which
@@ -795,9 +805,12 @@ impl PublicationClosure {
             },
         );
         let state = match &self.coverage {
-            ClosureCoverage::Closed => "closed to every source".to_owned(),
+            ClosureCoverage::Closed => {
+                "closed to forwarded traffic, except from the exempted container bridges (and traffic from this host)"
+                    .to_owned()
+            }
             ClosureCoverage::Reopened => format!(
-                "closed except to the sources of rule(s) {}",
+                "closed to forwarded traffic, except from the sources of rule(s) {} and from the exempted container bridges (and traffic from this host)",
                 self.allowed_by.join(", ")
             ),
             ClosureCoverage::Uncertain { reason } => format!(

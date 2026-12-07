@@ -176,9 +176,16 @@ fn verify_docker_nat_document(
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
     let ingress_interfaces = docker_ingress_interfaces(mapping, runner).unwrap_or_default();
-    // This host's addresses (none when unreadable: nothing is then proven
-    // disjoint from a wildcard publication's local destination).
-    let host_addresses = host_addresses(runner).unwrap_or_default();
+    // This host's addresses, for a v2 allow only (a mapping naming its own
+    // bridge): drops and v1 keep refusing a wildcard publication behind a
+    // drop they cannot prove disjoint, as before (#65 stage-2 re-audit). None
+    // when unreadable: nothing is then proven disjoint from a wildcard
+    // publication's local destination.
+    let host_addresses = if mapping.own_bridge.is_some() {
+        host_addresses(runner).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     if nft_has_native_docker_state(nft_entries, nft_family) {
         // Never fall back from unresolved native Docker state, and do not
         // certify native evidence if xtables NAT is active or unreadable.
@@ -594,8 +601,9 @@ fn iptables_local_destination_exists(
 
 /// Every destination this host delivers locally, as `fib daddr type local`
 /// sees it: the addresses it holds (`ip -j address show`) and the prefixes
-/// of its local routes, AnyIP included (`ip -j route show table local`).
-/// An error when either cannot be read.
+/// of its local routes, AnyIP included (`ip -j route show table local`, which
+/// lists IPv4 only, and `ip -j -6 route show table local`). An error when any
+/// of them cannot be read.
 fn host_addresses(
     runner: &impl ReadOnlyRunner,
 ) -> Result<Vec<ipnet::IpNet>, FirewallObservationError> {
@@ -608,6 +616,7 @@ fn host_addresses(
     };
     let addresses = read(&["-j", "address", "show"])?;
     let routes = read(&["-j", "route", "show", "table", "local"])?;
+    let routes6 = read(&["-j", "-6", "route", "show", "table", "local"])?;
     let mut local = addresses
         .as_array()
         .into_iter()
@@ -618,7 +627,12 @@ fn host_addresses(
         .filter_map(|local| local.parse::<IpAddr>().ok())
         .map(ipnet::IpNet::from)
         .collect::<Vec<_>>();
-    for route in routes.as_array().into_iter().flatten() {
+    for route in routes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(routes6.as_array().into_iter().flatten())
+    {
         if route.get("type").and_then(serde_json::Value::as_str) != Some("local") {
             continue;
         }

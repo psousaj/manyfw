@@ -448,7 +448,18 @@ that carries no destination networks.
   unknown statement such as `NETMAP`; native, iptables-nft, and legacy rules
   alike. One provably disjoint from the denied traffic (another port or
   destination network, a local destination type) is admitted
-  (`docs/specs/nftables-by-default.md`, decision 13).
+  (`docs/specs/nftables-by-default.md`, decision 13). A rewrite before
+  FORWARD (a destination address or port set, a non-local `dnat`) is
+  followed: every later chain is analysed with the rewritten field widened,
+  so a redirect of the rewritten traffic is still refused.
+- **Named limit (pre-existing): an INPUT deny and a foreign redirect.** An
+  INPUT deny (v1, or v2 to a `cidr:` destination this host delivers
+  locally) is decided on INPUT, after PREROUTING; a foreign `redirect` (or
+  `dnat` to a local address) of the denied traffic to another local port
+  changes the port the deny matches, so the denied connection may reach
+  that other port's listener. ManyFW does not analyse INPUT denies for this
+  (only FORWARD denies, above); resolve such a translation in its owning
+  tool.
 - **INPUT for `cidr:`/`zone:` destinations.** The rule is also planned on
   INPUT unless no destination network of the family overlaps what this host
   delivers locally: its addresses, the prefixes of `local`, `broadcast`,
@@ -538,13 +549,14 @@ the forward default. Each exemption records the correlated links (`name`,
 `ifindex`, the `bridge_links` of the operation). Only a host where Docker is
 unavailable and no interface looks like a Docker bridge (`docker0`, `br-`
 and 12 hex digits) exempts `lo` alone. The exemption follows the rules
-(ADR-0007 4.5 interpretation): a rule can still restrict traffic from a
-container bridge, and the default never applies to it. It covers container
-traffic routed off the bridge; traffic between containers on one bridge
-crosses the IP hooks only with bridge netfilter on (`br_netfilter`, which
-Docker in native nftables mode does not load), and otherwise never reaches
-ManyFW's chains: ManyFW neither blocks nor exempts it, and does not assume
-either (container-to-container traffic is out of scope). A v2 allow default
+(ADR-0007 4.5 interpretation): a rule can still restrict container traffic
+routed off its bridge, and the default never applies to it. Traffic between
+containers on one bridge crosses the IP hooks only with bridge netfilter on
+(`br_netfilter`, which Docker in native nftables mode does not load), and
+otherwise never reaches ManyFW's chains. ManyFW does not rely on either:
+whatever a rule or the exemption does to same-bridge traffic where bridge
+netfilter presents it is incidental, never protection, and
+container-to-container traffic is out of scope. A v2 allow default
 plans no FORWARD default. Established connections survive a new deny until
 they close; ManyFW never flushes conntrack.
 
@@ -560,11 +572,15 @@ taken from the same network attachment (a container on several networks
 is evaluated per attachment, and an allow covering only some of them is
 `uncertain`). Rules are taken in the order the layout emits them
 (priority, then rule id), so of two rules of equal priority the one whose
-id sorts first matches first. `closed` means no allow covers it;
-`reopened` lists the allows no covering deny precedes;
+id sorts first matches first. `closed` means no allow covers it: it is
+closed to forwarded traffic, except from the exempted container bridges
+(containers of other Docker networks, and hairpin connections from its own
+bridge when Docker translates them, as with `userland-proxy: false`) and
+traffic from this host, which crosses OUTPUT, never FORWARD; it is never
+closed to every source. `reopened` lists the allows no covering deny
+precedes (closed to other forwarded traffic, with the same exceptions);
 `uncertain` (with the reason) means a covering deny precedes an allow, or an
-allow may not match it (an interface pattern, an unresolved bridge), never
-"closed to every source". Apply and `apply --dry-run` recompute the list on
+allow may not match it (an interface pattern, an unresolved bridge). Apply and `apply --dry-run` recompute the list on
 live Docker and refuse a plan whose list differs, for example a publication
 added after planning on an unchanged bridge. Apply also binds the reviewed
 list into the transaction (a `manyfw-forward-default-closures:`

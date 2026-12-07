@@ -675,3 +675,79 @@ fn an_allow_from_only_the_excluded_bridge_is_refused() {
         );
     }
 }
+
+/// #65 stage-2 re-audit: an unidentified container (no ManyFW label, no
+/// Compose service) still blocks a v2 plan, even one that publishes nothing
+/// on a network of its own. The KVM harness labels its peer so its guest
+/// is fully identified; this keeps that label from hiding a relaxation.
+/// The outcome comes from Docker discovery itself.
+#[test]
+fn an_unidentified_container_still_blocks_a_v2_plan() {
+    use manyfw_core::docker::{
+        ContainerList, ContainerRecord, DockerDiscovery, DockerTransport, IdentityLabels,
+        Limitation, TransportError,
+    };
+    struct Stray;
+    impl DockerTransport for Stray {
+        fn list_containers(&self) -> Result<ContainerList, TransportError> {
+            Ok(ContainerList {
+                collected_at: 10,
+                containers: vec![ContainerRecord {
+                    id: "stray-1".into(),
+                    labels: IdentityLabels::default(),
+                    state: "running".into(),
+                    network_mode: "bridge".into(),
+                    configured_ports: Vec::new(),
+                    bindings: Vec::new(),
+                    observed_at: 10,
+                }],
+                inspection_failures: Vec::new(),
+                inspected_at: Some(10),
+            })
+        }
+    }
+    struct Fixed;
+    impl manyfw_core::docker::Clock for Fixed {
+        fn now(&self) -> u64 {
+            10
+        }
+    }
+    let discovered = DockerDiscovery::new(Stray, Fixed).collect();
+    assert_ne!(
+        discovered.outcome,
+        manyfw_core::docker::CollectionOutcome::Complete
+    );
+    assert!(
+        discovered
+            .limitations
+            .contains(&Limitation::IdentityUnresolved)
+    );
+    for mode in &MODES {
+        let mut input = producer_input(mode, |_| {});
+        assert_eq!(
+            Planner::plan(&input).applicability,
+            PlanApplicability::Applicable,
+            "{}",
+            mode.name
+        );
+        let mut docker = input.observation.docker();
+        docker
+            .containers
+            .extend(discovered.containers.iter().cloned());
+        docker.outcome = discovered.outcome;
+        docker.completeness = discovered.completeness;
+        docker
+            .limitations
+            .extend(discovered.limitations.iter().cloned());
+        input.observation =
+            manyfw_core::snapshot::ObservationSnapshot::compose(docker, input.observation.host());
+        let plan = Planner::plan(&input);
+        assert!(
+            format!("{:?}", plan.applicability)
+                .contains("Docker observation is incomplete or unavailable"),
+            "{}: {:?}",
+            mode.name,
+            plan.applicability
+        );
+    }
+}

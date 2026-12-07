@@ -662,6 +662,16 @@ Stage-2 Opus audit regressions (2026-12-04):
 | N3: the verifier's reason in the refusal | `the_verifier_reason_is_carried_into_the_refusal` |
 | Wildcard allows: the DNAT's excluded ingress bridge | `wildcard_allow::*` (`manyfw-linux`: the real captures verify for an allow in both modes and stay unverified for a drop or another bridge; excluding the uplink or another network's bridge refused; unknown local routes keep the native wildcard unverified), `the_v2_allow_excludes_the_ingress_its_dnat_excludes_in_both_modes`, `an_allow_from_only_the_excluded_bridge_is_refused`, `v2_allow_excluding_its_bridge_is_emitted_and_restorable`, `a_live_dnat_excluding_other_ingress_than_the_allow_is_drift`, `v2_wildcard_allow_excluding_its_bridge_passes_the_real_iptables_host` |
 
+Stage-2 re-audit of 99509e5 (2026-12-07):
+
+| Finding | Tests |
+| --- | --- |
+| H-a: a rewrite before FORWARD, then a local translation | `a_rewrite_then_a_local_translation_bypasses_a_cidr_deny` (`ip daddr set` then a redirect, `tcp dport set` then a redirect, a non-local `dnat` then a redirect: refused; the rewrites alone admitted) |
+| H2: closures never "closed to every source" | `closures_follow_the_effective_first_match_forward_rules`, the closure-list planner test (`closed to forwarded traffic, except from the exempted container bridges (and traffic from this host)`) |
+| N-a: IPv6 local routes | `unknown_local_destinations_keep_the_native_wildcard_unverified` (either local table unread) |
+| N-b: drops keep refusing a wildcard behind Docker's raw drop | `only_an_allow_proves_the_raw_drop_disjoint_for_a_wildcard` |
+| An unidentified container still blocks a v2 plan | `an_unidentified_container_still_blocks_a_v2_plan` (the outcome from Docker discovery itself) |
+
 `v2_wildcard_docker_allow_{nftables,iptables}` (production-recovery):
 the service publishes `-p 18082:8080` on every address from the default
 bridge, a labelled peer runs on docker0, and the v2 allow (deny default)

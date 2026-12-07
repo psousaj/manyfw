@@ -1311,3 +1311,91 @@ fn a_local_destination_translation_before_forward_bypasses_a_cidr_deny() {
     // unchanged.
     assert!(analyze_deny_bypasses(&[tcp(80)], &jumped).is_empty());
 }
+
+/// #65 stage-2 re-audit, H-a: a rewrite before FORWARD widens the deny's
+/// traffic for every later chain of the bypass analysis, so a later local
+/// translation of the rewritten traffic is still found.
+#[test]
+fn a_rewrite_then_a_local_translation_bypasses_a_cidr_deny() {
+    let chains = |filter: Vec<RuleItem>, nat: Option<Vec<RuleItem>>| {
+        let mut chains = vec![base(
+            "filter-pre",
+            Hook::Prerouting,
+            -300,
+            vec![rule(1, filter)],
+        )];
+        if let Some(nat) = nat {
+            chains.push(base("nat-pre", Hook::Prerouting, -100, vec![rule(2, nat)]));
+        }
+        let mut rules = ruleset(chains);
+        rules.local_sources = host_local();
+        analyze_deny_bypasses(&[forward_deny()], &rules)
+    };
+    let to = |network: &str| {
+        m(Condition::DestinationAddress {
+            negated: false,
+            networks: vec![network.parse().unwrap()],
+        })
+    };
+    let set_daddr = s(Statement::Rewrite {
+        field: RewriteField::DestinationAddress,
+        address: Some("198.51.100.5".parse().unwrap()),
+        port: None,
+        detail: "ip daddr set 198.51.100.5".into(),
+    });
+    let set_dport = s(Statement::Rewrite {
+        field: RewriteField::DestinationPort,
+        address: None,
+        port: Some(3128),
+        detail: "tcp dport set 3128".into(),
+    });
+    // (a) `ip daddr 203.0.113.0/24 ip daddr set 198.51.100.5` at -300, then
+    // `ip daddr 198.51.100.5 tcp dport 80 redirect to :3128` at -100.
+    let found = chains(
+        vec![to("203.0.113.0/24"), set_daddr.clone()],
+        Some(with(
+            with(vec![to("198.51.100.5/32")], dport(80)),
+            vec![redirect(3128)],
+        )),
+    );
+    assert_eq!(
+        codes(&found),
+        BTreeSet::from(["foreign_translation_bypass"]),
+        "{found:?}"
+    );
+    // (b) `tcp dport set 3128`, then a redirect of port 3128.
+    let found = chains(
+        with(dport(80), vec![set_dport.clone()]),
+        Some(with(dport(3128), vec![redirect(3128)])),
+    );
+    assert_eq!(
+        codes(&found),
+        BTreeSet::from(["foreign_translation_bypass"]),
+        "{found:?}"
+    );
+    // (c) The same rewrites with no later redirect: admitted (198.51.100.5 is
+    // not this host's).
+    assert!(chains(vec![to("203.0.113.0/24"), set_daddr], None).is_empty());
+    assert!(chains(with(dport(80), vec![set_dport]), None).is_empty());
+    // A non-local DNAT, then a redirect of its result.
+    let dnat = s(Statement::Translate {
+        kind: TranslationKind::Dnat,
+        family: None,
+        address: Some("198.51.100.5".parse().unwrap()),
+        port: Some(3128),
+        literal: true,
+    });
+    let found = chains(
+        with(dport(80), vec![dnat.clone()]),
+        Some(with(
+            with(vec![to("198.51.100.5/32")], dport(3128)),
+            vec![redirect(3128)],
+        )),
+    );
+    assert_eq!(
+        codes(&found),
+        BTreeSet::from(["foreign_translation_bypass"]),
+        "{found:?}"
+    );
+    assert!(chains(with(dport(80), vec![dnat]), None).is_empty());
+}

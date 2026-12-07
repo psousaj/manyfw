@@ -513,7 +513,12 @@ instead (a transparent proxy: `iptables -t nat -A PREROUTING -i lan0 -p tcp
 input interfaces, destination networks, ports, a non-local destination type)
 is walked through PREROUTING (and chains on hooks the model does not place)
 by the same path model as an allow's, main pass only, every allow finding
-suppressed; a rewrite in any chain widens its field for every chain. Each
+suppressed; a rewrite (a destination address or port set, a source
+translation, a non-local `dnat`) is followed rather than reported, widening
+its field for the rest of its chain and, on the next round, for every chain,
+until the widening stops growing (so `ip daddr set` or `tcp dport set`
+followed by a redirect of the rewritten traffic is refused, and the same
+rewrite alone is not). Each
 statement that traffic may reach is refused when its result may be local: a
 `redirect` (native, xtables, legacy), a `dnat` to one of this host's
 addresses or local (AnyIP) routes, to loopback, or to an unobserved target,

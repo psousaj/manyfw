@@ -3607,13 +3607,19 @@ mod wildcard_allow {
         };
     }
 
-    /// The local table of a host holding `addresses` (one local route each).
-    fn local_routes(addresses: &serde_json::Value) -> Vec<u8> {
+    /// The local table of a host holding `addresses` (one local route each),
+    /// of one family, as `ip -j [-6] route show table local` lists it.
+    fn local_routes(addresses: &serde_json::Value, ipv6: bool) -> Vec<u8> {
         let routes = addresses
             .as_array()
             .unwrap()
             .iter()
             .flat_map(|link| link["addr_info"].as_array().cloned().unwrap_or_default())
+            .filter(|address| {
+                address["local"]
+                    .as_str()
+                    .is_some_and(|local| local.contains(':') == ipv6)
+            })
             .map(|address| serde_json::json!({"type":"local","dst":address["local"]}))
             .collect::<Vec<_>>();
         serde_json::to_vec(&routes).unwrap()
@@ -3646,7 +3652,11 @@ mod wildcard_allow {
                 ("ip -j address show".to_owned(), text(addresses.clone())),
                 (
                     "ip -j route show table local".to_owned(),
-                    local_routes(&addresses_json),
+                    local_routes(&addresses_json, false),
+                ),
+                (
+                    "ip -j -6 route show table local".to_owned(),
+                    local_routes(&addresses_json, true),
                 ),
             ]),
             ..CapturedFirewall::default()
@@ -3774,11 +3784,42 @@ mod wildcard_allow {
     /// native mode keeps it unverified.
     #[test]
     fn unknown_local_destinations_keep_the_native_wildcard_unverified() {
-        let mut host = native_host(&unchanged);
-        host.outputs.remove("ip -j route show table local");
-        assert_eq!(
-            verify_docker_nat_captured(&wildcard(Some("docker0")), &host),
-            Ok(None)
+        for unread in [
+            "ip -j route show table local",
+            "ip -j -6 route show table local",
+        ] {
+            let mut host = native_host(&unchanged);
+            host.outputs.remove(unread);
+            assert_eq!(
+                verify_docker_nat_captured(&wildcard(Some("docker0")), &host),
+                Ok(None),
+                "{unread}"
+            );
+        }
+    }
+
+    /// #65 stage-2 re-audit, N-b: only a v2 allow (a mapping naming its own
+    /// bridge) proves Docker's direct-routing drop disjoint from a wildcard
+    /// publication through this host's local destinations. A drop (v1) does
+    /// not, so it stays unverified as before, even where the docker0
+    /// exclusion is not in the way.
+    #[test]
+    fn only_an_allow_proves_the_raw_drop_disjoint_for_a_wildcard() {
+        // The native host's DNAT without its `iifname != "docker0"`.
+        let without_exclusion = |text: String| {
+            text.replace(
+                r#"{"match": {"op": "!=", "left": {"meta": {"key": "iifname"}}, "right": "docker0"}}, {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 18081}}"#,
+                r#"{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 18081}}"#,
+            )
+        };
+        let host = native_host(&without_exclusion);
+        assert!(
+            !String::from_utf8_lossy(&host.outputs["nft -j list ruleset"])
+                .contains(r#""right": "docker0"}}, {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 18081"#),
+            "fixture edit"
         );
+        let allow = verify_docker_nat_captured(&wildcard(Some("docker0")), &host).unwrap();
+        assert!(allow.is_some_and(|identities| identities[0].excluded_ingress.is_empty()));
+        assert_eq!(verify_docker_nat_captured(&wildcard(None), &host), Ok(None));
     }
 }

@@ -2299,6 +2299,18 @@ impl<'a> Exec<'a> {
                 };
                 self.report_bypass(&location, &what);
             }
+            // NAT ends this base chain for the translated traffic, but every
+            // later chain sees it with the translated field (a non-local
+            // DNAT may still meet a later redirect): widen it for the
+            // bypass loop's next round (#65 stage-2 re-audit, H-a).
+            match kind {
+                TranslationKind::Dnat | TranslationKind::Redirect => {
+                    self.taint.daddr = true;
+                    self.taint.ports = true;
+                }
+                TranslationKind::Snat | TranslationKind::Masquerade => self.taint.saddr = true,
+            }
+            return None;
         }
         let id = self.allow.rule_id;
         match kind {
@@ -2410,7 +2422,12 @@ impl<'a> Exec<'a> {
             RewriteField::DestinationPort => true,
             RewriteField::Other => true,
         };
-        if self.before_managed && constrained {
+        // A deny's bypass analysis follows every rewrite instead of
+        // reporting it: the rewritten field is widened for the rest of this
+        // chain and, through the taint, for every chain of the loop's next
+        // round, so a later translation of the rewritten traffic is still
+        // found (#65 stage-2 re-audit, H-a).
+        if self.before_managed && constrained && !self.allow.bypass {
             self.report_rewrite(&location, detail);
             return None;
         }

@@ -293,8 +293,10 @@ the stage review):
 
 - The container-bridge/`lo` accept is part of the default: it follows the
   rules and precedes the default drop, so an explicit rule can still
-  restrict traffic from a container bridge ("first accepts" read as "before
-  the default").
+  restrict container traffic routed off its bridge ("first accepts" read as
+  "before the default"); same-bridge traffic only where bridge netfilter
+  presents it, which is incidental and never protection (note of
+  2026-12-07 below).
 - 4.3: a destination zone that lists only interfaces names every address,
   this host's own among them, so it always needs the INPUT derivation, where
   it is refused; such a zone cannot be a destination at all.
@@ -402,8 +404,9 @@ container-to-container traffic on one bridge was delivered on the bridge
 without crossing the IP hooks: ManyFW's FORWARD chain neither blocks nor
 exempts it. That is consistent with container-to-container traffic being out
 of scope (the `docker:`-to-`docker:` row above). The forward exemption
-covers container traffic routed off its bridge, and same-bridge traffic only
-where bridge netfilter presents it to the IP hooks. The KVM evidence records
+covers container traffic routed off its bridge. What it or a v2 rule does to
+same-bridge traffic where bridge netfilter presents it to the IP hooks is
+incidental, never documented or relied on as protection. The KVM evidence records
 the setting per Docker mode and judges the container-to-container probe by
 it.
 

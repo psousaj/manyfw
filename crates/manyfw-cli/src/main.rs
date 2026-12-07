@@ -918,7 +918,7 @@ fn apply_warnings(
             )
         };
         warnings.push(format!(
-            "the schema v2 deny default also drops inbound forwarded traffic no allow names; {listed}. Every routed destination no allow names is closed too, while established connections and traffic arriving from the exempted container bridges and lo are kept. Established connections survive until they close; ManyFW never flushes conntrack."
+            "the schema v2 deny default also drops inbound forwarded traffic no allow names; {listed}. Every routed destination no allow names is closed too, while established connections and traffic arriving from the exempted container bridges and lo are kept: a closed publication stays reachable from containers on those bridges (other Docker networks, and hairpin connections) and from this host itself, whose traffic never crosses FORWARD. Established connections survive until they close; ManyFW never flushes conntrack."
         ));
     }
     if has_forward_rules && bundle_has_docker_forward_rules(bundle, Some(manyfw_core::Action::Deny))

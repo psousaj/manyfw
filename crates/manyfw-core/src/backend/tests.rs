@@ -3890,17 +3890,20 @@ fn v2_deny_default_lists_the_publications_it_closes() {
             .iter()
             .all(|closure| closure.allowed_by == vec!["r1".to_owned()])
     );
-    // Without an allow, every publication is closed to every source.
+    // Without an allow, every publication is closed to forwarded traffic,
+    // never "to every source": the exempted bridges and this host still
+    // reach it (#65 stage-2 re-audit, H2).
     let mut closed = fixture.clone();
     closed.policy.rules[0].action = Action::Deny;
     let plan = Planner::plan(&closed);
     assert!(!plan.forward_default_closures.is_empty());
     for closure in &plan.forward_default_closures {
         assert!(closure.allowed_by.is_empty());
+        let rendered = closure.rendered();
         assert!(
-            closure.rendered().contains("closed to every source"),
-            "{}",
-            closure.rendered()
+            rendered.contains("closed to forwarded traffic, except from the exempted container bridges (and traffic from this host)")
+                && !rendered.contains("every source"),
+            "{rendered}"
         );
     }
     // An allow default closes nothing, and the JSON field is absent.
@@ -4423,7 +4426,7 @@ fn v1_icmpv6_from_an_ipv4_only_zone_is_refused_as_a_safety_exception() {
 /// #65 stage-2 re-audit: the closure list follows the effective first-match
 /// FORWARD rules: a `cidr:` allow holding the translated target reopens the
 /// publication, and a higher-priority deny makes it uncertain, never
-/// "closed to every source" or reopened by an allow it shadows.
+/// closed or reopened by an allow it shadows.
 #[test]
 fn closures_follow_the_effective_first_match_forward_rules() {
     let base = || {
@@ -4488,7 +4491,7 @@ fn closures_follow_the_effective_first_match_forward_rules() {
     );
     assert!(closure.allowed_by.is_empty());
     assert!(closure.rendered().contains("coverage uncertain"));
-    assert!(!closure.rendered().contains("closed to every source"));
+    assert!(!closure.rendered().contains("closed to forwarded traffic"));
     // The same deny after the allow: the allow reopens it.
     let mut after = base();
     after.policy.rules[0].priority = 10;
