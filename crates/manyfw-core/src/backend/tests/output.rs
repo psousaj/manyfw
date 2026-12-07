@@ -691,3 +691,67 @@ fn an_output_deny_from_a_flat_projection_reports_insufficient_evidence() {
         plan.applicability
     );
 }
+
+/// #65 stage-3 audit, N2: an OUTPUT ICMPv6 deny or reject covering the
+/// destinations of IPv6 neighbour discovery (`any`, a network overlapping
+/// `ff02::/16` or `fe80::/10`, a zone of interfaces only) is warned about,
+/// never refused: ManyFW's output chain has no neighbour-discovery
+/// exception. One to a remote global network, an ICMPv6 allow, and an
+/// IPv4 ICMP deny are not.
+#[test]
+fn an_output_icmpv6_deny_covering_neighbour_discovery_warns() {
+    use crate::host::ResolverObservation;
+    let nd = |rules: &str| {
+        warnings_for(rules, ResolverObservation::NotObserved)
+            .into_iter()
+            .filter(|warning| warning.service == OutputService::NeighbourDiscovery)
+            .collect::<Vec<_>>()
+    };
+    for (destination, action) in [
+        ("any", "deny"),
+        ("any", "reject"),
+        ("cidr:ff02::/16", "deny"),
+        ("cidr:ff02::1:ff00:0/104", "deny"),
+        ("cidr:fe80::/64", "deny"),
+        ("cidr:fe00::/7", "deny"),
+    ] {
+        let found = nd(&output_rule("o-nd", destination, "icmpv6", "", action));
+        assert_eq!(found.len(), 1, "{destination} {action}: {found:?}");
+        assert_eq!(found[0].families, vec![AddressFamily::Ipv6]);
+        assert!(
+            found[0].rendered().starts_with(
+                "output deny rule o-nd may cut IPv6 neighbour discovery: it matches ICMPv6 to"
+            ),
+            "{}",
+            found[0].rendered()
+        );
+    }
+    for rules in [
+        output_rule("o-nd", "cidr:2001:db8:5::/48", "icmpv6", "", "deny"),
+        output_rule("o-nd", "any", "icmpv6", "", "allow"),
+        output_rule("o-nd", "any", "icmp", "", "deny"),
+    ] {
+        assert!(nd(&rules).is_empty(), "{rules}");
+    }
+    // A destination zone of interfaces only: any address on them.
+    let zones = "[zones.link]\ninterfaces = [\"eth1\"]\n";
+    let mut fixture = with_output_hook(input(CapabilityState::Supported));
+    fixture.policy = v2_policy_with(
+        "allow",
+        zones,
+        &output_rule("o-nd", "zone:link", "icmpv6", "", "deny"),
+    );
+    let plan = Planner::plan(&with_docker_networks(fixture, &[]));
+    assert!(
+        plan.output_warnings
+            .iter()
+            .any(|warning| warning.service == OutputService::NeighbourDiscovery),
+        "{:?} {:?}",
+        plan.applicability,
+        plan.output_warnings
+    );
+    assert_eq!(
+        serde_json::to_value(OutputService::NeighbourDiscovery).unwrap(),
+        "neighbour_discovery"
+    );
+}

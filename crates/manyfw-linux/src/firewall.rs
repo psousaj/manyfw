@@ -3672,11 +3672,21 @@ fn parse_nftables(bytes: &[u8]) -> Option<BackendObservation> {
                 .get("prio")
                 .and_then(serde_json::Value::as_i64)
                 .and_then(|v| i32::try_from(v).ok());
-            hooks.push(HookObservation {
-                hook,
-                priority,
-                present: CapabilityState::Supported,
-            });
+            // The OUTPUT hook's evidence (it has no capability field) is a
+            // base chain of an IP family on it, as Apply rechecks it: a
+            // `bridge`, `arp`, or `netdev` chain named for the output hook
+            // is not (#65 stage-3 audit, N1).
+            let ip_family = matches!(
+                chain.get("family").and_then(serde_json::Value::as_str),
+                Some("ip" | "ip6" | "inet")
+            );
+            if hook != Hook::Output || ip_family {
+                hooks.push(HookObservation {
+                    hook,
+                    priority,
+                    present: CapabilityState::Supported,
+                });
+            }
             let families = match chain.get("family").and_then(serde_json::Value::as_str) {
                 Some("ip") => vec![AddressFamily::Ipv4],
                 Some("ip6") => vec![AddressFamily::Ipv6],

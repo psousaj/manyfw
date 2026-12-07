@@ -718,7 +718,8 @@ translation guarded by `ct state untracked` (after a `notrack`) or
 
 Negative tests (`crates/manyfw-core/src/backend/paths/tests/output.rs`,
 `crates/manyfw-cli/src/nft_apply/conflict_fixtures.rs`,
-`v2_output_rules_are_analysed_on_the_output_path_of_the_real_hosts`): an
+`v2_output_rules_are_analysed_on_the_output_path_of_the_synthesized_hosts`,
+on Docker's synthesized native-nftables fixture with injected rules): an
 OUTPUT drop before or after -180 and a POSTROUTING drop refuse an allow
 (not its deny); drops on PREROUTING, INPUT, FORWARD, another port or network,
 or a local destination type do not; a drop of a source this host does not
@@ -748,9 +749,26 @@ flat projection refuses every deny
 (`an_output_deny_from_a_flat_projection_reports_insufficient_evidence`); an
 `untracked`-guarded port rewrite at -190 refuses a UDP OUTPUT deny (not the
 allow of the same traffic), and an `untracked`-guarded redirect on
-PREROUTING a FORWARD deny. The four captured hosts (Docker in both modes,
-UFW, firewalld) admit both an OUTPUT allow and an OUTPUT deny of outbound
-HTTPS.
+PREROUTING a FORWARD deny.
+
+Real captures (`v2_output_https_on_the_real_captures`, KVM run 47245246082:
+Docker in iptables mode, Docker in native nftables mode, UFW with Docker,
+firewalld with Docker), for a `host:self` OUTPUT rule of TCP 443: an allow
+and a deny to the remote IPv4 `cidr:203.0.113.0/24` are admitted on all
+four; an IPv6 deny to `cidr:2001:db8:5::/48`, `any`, `::ffff:0:0/96`, or
+`2002::/16` is admitted on all four; an IPv6 allow to those four
+destinations is admitted on both Docker captures; on firewalld it is
+admitted to `2001:db8:5::/48` and refused to `any`, `::ffff:0:0/96`, and
+`2002::/16`, which its `filter_OUTPUT` rejects (`::/96`, `::ffff:0:0/96`,
+6to4 ranges); on UFW it is refused to every destination, because
+`ufw6-before-output` drops packets with a type 0 routing header through an
+`rt` match this analysis cannot read (a possible conflict for all IPv6
+traffic). The synthesized Docker native-nftables, UFW, and firewalld
+fixtures
+(`v2_output_rules_are_analysed_on_the_output_path_of_the_synthesized_hosts`)
+admit the IPv4 allow and deny of HTTPS to `cidr:203.0.113.0/24` and carry
+the drop, rewrite, and translation negatives above that need injected
+foreign rules.
 
 ### What remains
 

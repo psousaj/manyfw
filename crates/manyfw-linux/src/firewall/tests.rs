@@ -3823,3 +3823,36 @@ mod wildcard_allow {
         assert_eq!(verify_docker_nat_captured(&wildcard(None), &host), Ok(None));
     }
 }
+
+/// #65 stage-3 audit, N1: a `bridge` (or `arp`, `netdev`) chain on the
+/// output hook is no evidence of the IP output hook the planner requires
+/// for OUTPUT rules (Apply counts only `ip`, `ip6`, and `inet` chains); an
+/// IP-family one is, and other hooks keep their observations.
+#[test]
+fn only_ip_family_chains_observe_the_output_hook() {
+    let output_hooks = |data: &[u8]| {
+        parse_nftables(data)
+            .unwrap()
+            .hooks
+            .into_iter()
+            .filter(|hook| hook.hook == Hook::Output)
+            .collect::<Vec<_>>()
+    };
+    for family in ["bridge", "arp", "netdev"] {
+        let data = format!(
+            r#"{{"nftables":[{{"chain":{{"family":"{family}","table":"t","name":"out","type":"filter","hook":"output","prio":0,"policy":"accept"}}}}]}}"#
+        );
+        assert!(output_hooks(data.as_bytes()).is_empty(), "{family}");
+    }
+    for family in ["ip", "ip6", "inet"] {
+        let data = format!(
+            r#"{{"nftables":[{{"chain":{{"family":"{family}","table":"t","name":"out","type":"filter","hook":"output","prio":-150,"policy":"accept"}}}}]}}"#
+        );
+        let hooks = output_hooks(data.as_bytes());
+        assert_eq!(hooks.len(), 1, "{family}");
+        assert_eq!(hooks[0].priority, Some(-150));
+    }
+    // A bridge chain on another hook is observed as before.
+    let data = br#"{"nftables":[{"chain":{"family":"bridge","table":"t","name":"in","type":"filter","hook":"input","prio":0,"policy":"accept"}}]}"#;
+    assert_eq!(parse_nftables(data).unwrap().hooks.len(), 1);
+}

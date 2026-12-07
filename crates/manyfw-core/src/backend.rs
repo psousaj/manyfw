@@ -768,6 +768,10 @@ pub enum OutputService {
     Ntp,
     /// TCP 80/443: HTTP/HTTPS package and registry pulls.
     PackagePulls,
+    /// ICMPv6 to the destinations IPv6 neighbour discovery uses (link-local
+    /// `fe80::/10`, the `ff02::/16` all-nodes, all-routers, and
+    /// solicited-node groups): OUTPUT has no neighbour-discovery exception.
+    NeighbourDiscovery,
 }
 
 /// One explicit OUTPUT deny (or reject) that may cut `service`, for the
@@ -793,6 +797,7 @@ impl OutputCutWarning {
                 OutputService::Dns => "DNS",
                 OutputService::Ntp => "NTP",
                 OutputService::PackagePulls => "HTTP/HTTPS package and registry pulls",
+                OutputService::NeighbourDiscovery => "IPv6 neighbour discovery",
             },
             self.detail
         )
@@ -938,6 +943,38 @@ pub fn output_cut_warnings(
                 OutputService::Ntp,
                 format!("it matches UDP port 123 to {what}"),
             );
+        }
+        // IPv6 neighbour discovery: router and neighbour solicitations go to
+        // `ff02::/16` groups or link-local addresses, and advertisements and
+        // unicast probes to link-local (or on-link) addresses. ManyFW's
+        // output chain has no neighbour-discovery exception (its INPUT one
+        // does not cover OUTPUT), so an ICMPv6 deny covering those
+        // destinations may cut this host's IPv6 on the link (#65 stage-3
+        // audit, N2). Reported, never refused: the operator wrote the deny.
+        if *protocol == Protocol::Icmpv6 && *family == AddressFamily::Ipv6 {
+            let discovery: [ipnet::IpNet; 2] = [
+                "ff02::/16".parse().expect("valid network"),
+                "fe80::/10".parse().expect("valid network"),
+            ];
+            let overlaps = |network: &ipnet::IpNet| {
+                discovery.iter().any(|group| {
+                    group.contains(&network.network()) || network.contains(&group.network())
+                })
+            };
+            let covers = match destination {
+                Selector::Any => true,
+                _ if !destination_subnets.is_empty() => destination_subnets.iter().any(overlaps),
+                // A zone of interfaces only, or anything else: any address.
+                _ => true,
+            };
+            if covers {
+                record(
+                    OutputService::NeighbourDiscovery,
+                    format!(
+                        "it matches ICMPv6 to {what}, which covers the link-local and ff02::/16 destinations of neighbour and router solicitations and advertisements; ManyFW's OUTPUT chain has no neighbour-discovery exception, so this host may lose IPv6 connectivity on the link"
+                    ),
+                );
+            }
         }
         if *protocol == Protocol::Tcp && (ports_admit(ports, 80) || ports_admit(ports, 443)) {
             record(

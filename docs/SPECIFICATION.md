@@ -712,7 +712,9 @@ resources `manyfw-output-v4`/`-v6`):
   transaction shape guard, and the rule emitter refuse such an operation
   whatever produced the plan, so no OUTPUT plan binds live Docker state.
 - **Hook.** OUTPUT has no capability field: its evidence is the observed
-  hook itself, a base chain on it with its priority (a host without any is
+  hook itself, a base chain of an `ip`, `ip6`, or `inet` table on it with
+  its priority (a `bridge`, `arp`, or `netdev` chain on the output hook is
+  not; a host without any is
   blocked, `MissingHook { hook: Output }`, as for FORWARD). The admission
   of a new Apply (and its dry run) rechecks it on the live listing it binds:
   a plan with OUTPUT rules is refused when no `ip`, `ip6`, or `inet` base
@@ -789,7 +791,14 @@ subtracted):
   resolver library then uses 127.0.0.1) or the nameservers are unknown (the
   file unreadable, or not observed);
 - NTP: UDP 123, any address;
-- HTTP/HTTPS package and registry pulls: TCP 80 or 443, any address.
+- HTTP/HTTPS package and registry pulls: TCP 80 or 443, any address;
+- IPv6 neighbour discovery: an ICMPv6 deny or reject to `any`, a zone of
+  interfaces only, or a network overlapping `ff02::/16` or `fe80::/10`
+  (service `neighbour_discovery`): ManyFW's output chain has no
+  neighbour-discovery exception (INPUT's does not cover OUTPUT), so the
+  host may lose IPv6 on the link. A deny of ICMPv6 to an on-link global
+  prefix also stops unicast neighbour-unreachability probes to neighbours
+  there and is not warned about.
 
 The host snapshot records `/etc/resolv.conf` read-only
 (`resolvers`: `Nameservers([...])`, an IPv6 zone index dropped, or

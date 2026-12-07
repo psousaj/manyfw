@@ -546,7 +546,9 @@ written; these readings were needed beyond them:
   resolv.conf is any address. Apply and the dry run judge against the live
   file and the planned host's addresses, reading it only for a plan with an
   OUTPUT deny or reject; Apply prints the warnings to stderr, flushed, before
-  the transaction starts.
+  the transaction starts. An ICMPv6 deny covering neighbour discovery's
+  destinations (`any`, `ff02::/16`, link-local) is warned about the same way
+  (the output chain has no neighbour-discovery exception), never refused.
 - Recovery semantics `chains-v5`: owned tables may carry the output chain;
   `chains-v4` records are not this build's to recover automatically.
 

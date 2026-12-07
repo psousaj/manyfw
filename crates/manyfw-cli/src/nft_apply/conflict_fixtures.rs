@@ -2285,18 +2285,18 @@ fn v2_wildcard_allow_excluding_its_bridge_passes_the_real_iptables_host() {
 }
 
 /// #65 stage 3: OUTPUT rules are analysed on the output path (OUTPUT, then
-/// POSTROUTING) of the real captured hosts. Docker's nat OUTPUT jump only
-/// translates local destinations, and none of the four managers drops this
-/// host's own outbound HTTPS, so an allow and a deny both pass; a foreign
+/// POSTROUTING). On the synthesized Docker native-nftables, UFW, and
+/// firewalld fixtures (the real captures are in
+/// `v2_output_https_on_the_real_captures`), a `host:self` OUTPUT allow and
+/// deny of outbound HTTPS to a remote `cidr:` (IPv4) both pass; a foreign
 /// OUTPUT drop refuses the allow (not the deny, which it only duplicates),
 /// and a destination change before ManyFW's chain at -180 refuses the deny.
 #[test]
-fn v2_output_rules_are_analysed_on_the_output_path_of_the_real_hosts() {
+fn v2_output_rules_are_analysed_on_the_output_path_of_the_synthesized_hosts() {
     for (name, fixture) in [
-        ("docker-iptables", &DOCKER_IPTABLES),
-        ("docker-nftables", &DOCKER_NFTABLES),
-        ("ufw", &UFW),
-        ("firewalld", &FIREWALLD),
+        ("synthesized docker-nftables", &DOCKER_NFTABLES),
+        ("synthesized ufw", &UFW),
+        ("synthesized firewalld", &FIREWALLD),
     ] {
         for action in [Action::Allow, Action::Deny] {
             validate_forward_verified(
@@ -2392,9 +2392,133 @@ fn v2_output_rules_are_analysed_on_the_output_path_of_the_real_hosts() {
     validate(&after, Action::Deny).unwrap();
 }
 
+/// The real captures of KVM run 47245246082 (Ubuntu 24.04, nft 1.0.9):
+/// Docker in iptables mode, Docker in native nftables mode, UFW with Docker,
+/// and firewalld with Docker. Exactly what each admits for a `host:self`
+/// OUTPUT rule of TCP 443:
+///
+/// - IPv4 to the remote `cidr:203.0.113.0/24`: the allow and the deny on
+///   every capture (Docker's nat OUTPUT jump translates local destinations
+///   only; no manager drops that traffic).
+/// - IPv6 deny, to `cidr:2001:db8:5::/48`, `any`, `::ffff:0:0/96`, or
+///   `2002::/16`: admitted on every capture (a foreign drop only duplicates
+///   it).
+/// - IPv6 allow on the Docker captures: admitted to all four destinations.
+/// - IPv6 allow on firewalld: admitted to `2001:db8:5::/48`; refused to
+///   `any`, `::ffff:0:0/96`, and `2002::/16`, which `filter_OUTPUT` (priority
+///   10, after its established/related and `lo` accepts) rejects
+///   (`::/96`, `::ffff:0:0/96`, 6to4 ranges of `2002::/16`).
+/// - IPv6 allow on UFW: refused to every destination: `ufw6-before-output`
+///   drops packets with a type 0 routing header (`-m rt --rt-type 0 -j
+///   DROP`), a match this analysis cannot read, so the drop is a possible
+///   conflict for all IPv6 traffic.
+#[test]
+fn v2_output_https_on_the_real_captures() {
+    let shapes = [
+        "captured docker-ipt",
+        "captured docker-nft",
+        "captured ufw+fwd+dkr",
+        "captured firewalld+dkr",
+    ];
+    let captures = captured::CAPTURED
+        .iter()
+        .filter(|(name, _)| shapes.contains(name))
+        .collect::<Vec<_>>();
+    assert_eq!(captures.len(), shapes.len());
+    let validate = |fixture: &Fixture, operation: PlanOperation| {
+        validate_forward_verified(
+            fixture,
+            &fixture.document(),
+            operation,
+            &fixture.dumps(),
+            &[],
+        )
+    };
+    for &&(name, fixture) in &captures {
+        for action in [Action::Allow, Action::Deny] {
+            validate(
+                fixture,
+                output_rule_to(action, AddressFamily::Ipv4, Some("203.0.113.0/24"), 443),
+            )
+            .unwrap_or_else(|error| panic!("{name} {action:?} IPv4: {error:?}"));
+            for destination in [
+                Some("2001:db8:5::/48"),
+                None,
+                Some("::ffff:0:0/96"),
+                Some("2002::/16"),
+            ] {
+                let result = validate(
+                    fixture,
+                    output_rule_to(action, AddressFamily::Ipv6, destination, 443),
+                );
+                let refused_by = match (name, action, destination) {
+                    (_, Action::Deny, _) => None,
+                    ("captured ufw+fwd+dkr", _, _) => Some(
+                        "table filter chain ufw6-before-output hook Output priority 0 handle 83",
+                    ),
+                    ("captured firewalld+dkr", _, Some("2001:db8:5::/48")) => None,
+                    ("captured firewalld+dkr", _, _) => Some(
+                        "table firewalld chain filter_OUTPUT hook Output priority 10 handle 42",
+                    ),
+                    _ => None,
+                };
+                match refused_by {
+                    None => result.unwrap_or_else(|error| {
+                        panic!("{name} {action:?} {destination:?}: {error:?}")
+                    }),
+                    Some(location) => {
+                        let error =
+                            result.expect_err(&format!("{name} {action:?} {destination:?}"));
+                        assert!(
+                            backend_message(&error).contains("allow rule v2-output")
+                                && backend_message(&error).contains(location),
+                            "{name} {destination:?}: {error:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A schema v2 OUTPUT rule (#65 stage 3) from `host:self` to
 /// `destination` (tcp `port`).
 fn output_rule(action: Action, destination: &str, port: u16) -> PlanOperation {
+    output_rule_to(action, AddressFamily::Ipv4, Some(destination), port)
+}
+
+/// [`output_rule`] of `family`, to a `cidr:` destination or (`None`) `any`.
+fn output_rule_to(
+    action: Action,
+    family: AddressFamily,
+    destination: Option<&str>,
+    port: u16,
+) -> PlanOperation {
+    let network = destination.map(|text| text.parse::<ipnet::IpNet>().unwrap());
+    let mut operation = output_rule_v4(action, "203.0.113.0/24", port);
+    if let PlanOperation::EnsureRule {
+        destination,
+        destination_subnets,
+        family: planned,
+        managed_resource,
+        ..
+    } = &mut operation
+    {
+        *planned = family;
+        *managed_resource = Some(
+            match family {
+                AddressFamily::Ipv4 => "manyfw-output-v4",
+                AddressFamily::Ipv6 => "manyfw-output-v6",
+            }
+            .into(),
+        );
+        *destination = network.map_or(Selector::Any, Selector::Cidr);
+        **destination_subnets = network.into_iter().collect();
+    }
+    operation
+}
+
+fn output_rule_v4(action: Action, destination: &str, port: u16) -> PlanOperation {
     let destination: ipnet::IpNet = destination.parse().unwrap();
     PlanOperation::EnsureRule {
         rule_id: "v2-output".into(),

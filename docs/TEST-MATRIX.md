@@ -785,9 +785,20 @@ and the refusal golden `v2-output-docker-refused`), the output path analysis
 regressions included), the output chain's layout, verification of the
 emitted and of nft's listed form, checkpoint grammar, typed admission (the
 live output hook included) and the refusal of OUTPUT `docker:` rules
-(`crates/manyfw-cli/src/nft_apply/tests_v2/output.rs`), the captured hosts
-(`conflict_fixtures.rs`,
-`v2_output_rules_are_analysed_on_the_output_path_of_the_real_hosts`), the
+(`crates/manyfw-cli/src/nft_apply/tests_v2/output.rs`), the real captures
+of Docker in both modes, UFW with Docker, and firewalld with Docker
+(`v2_output_https_on_the_real_captures`: a `host:self` OUTPUT allow and
+deny of TCP 443 to `cidr:203.0.113.0/24` admitted on all four; IPv6 denies
+admitted on all four; IPv6 allows admitted on both Docker captures, on
+firewalld only to a global `cidr:` (its `filter_OUTPUT` rejects `::/96`,
+`::ffff:0:0/96`, and 6to4, so `any` and those ranges are refused), and on
+UFW to nothing (its type 0 routing header drop is unreadable)), the
+synthesized Docker native-nftables, UFW, and firewalld fixtures with
+injected foreign rules
+(`v2_output_rules_are_analysed_on_the_output_path_of_the_synthesized_hosts`),
+the bridge-family output chain that is no output-hook evidence
+(`only_ip_family_chains_observe_the_output_hook`), the neighbour-discovery
+warning (`an_output_icmpv6_deny_covering_neighbour_discovery_warns`), the
 dry run (`output_dry_run_reports_the_cuts_judged_against_the_live_resolv_conf`,
 `an_output_rule_to_docker_is_refused_with_its_container_observed`), Apply's
 stderr warnings before the transaction starts
