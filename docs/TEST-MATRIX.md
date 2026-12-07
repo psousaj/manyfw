@@ -623,12 +623,21 @@ the container's egress to the planned source's listener, the peer to the
 service container), and `evidence/check-hook-trace.py` reads
 `<name>-hook-trace.txt` (`nft monitor trace`), associates each trace with
 its probe by tuple, and requires that probe's own verdict: the published
-service accepted by ManyFW's FORWARD allow rule, egress and
-container-to-container traffic accepted by the exemption arriving on the
-container bridge (the `br_netfilter` assumption), and no probe packet
-dropped by ManyFW. Its result is `<name>-hook-trace-check.txt`;
-`test_hook_trace.py` covers the checker (a capture with valid published and
-egress traces but no peer trace fails).
+service accepted by ManyFW's FORWARD allow rule, and egress (its own tuple,
+container to the planned source's port 18090, never a reply from the
+service port; routed, so always through the IP hooks) accepted by the
+exemption arriving on the container bridge. The peer's container-to-container
+probe on the same bridge must connect, and is judged by the guest's bridge
+netfilter, recorded per Docker mode in `<name>-bridge-netfilter.txt`
+(`br_netfilter` loaded, `bridge-nf-call-iptables`/`-ip6tables`): with it on,
+a trace accepted by the exemption is required (none fails); with it off, a
+probe without a trace is recorded as "not routed through IP hooks" (a trace
+there is judged as with it on). No probe packet may be dropped by ManyFW.
+Its result, with that judgement, is `<name>-hook-trace-check.txt`;
+`test_hook_trace.py` covers the checker, every combination of the setting
+and a peer trace included. KVM run 47433417009 (99509e5, native nftables
+mode) showed bridge netfilter off: the peer's probe connected without
+crossing the IP hooks.
 
 Stage-2 third audit regressions (2026-12-04):
 
@@ -676,10 +685,14 @@ there (it was admitted twice), the recovery-arm acknowledgement is polled
 every 20 ms instead of 100 ms, and plans without a FORWARD chain skip Docker
 discovery and link reads in preflight.
 
-Residual risks the KVM runs must address: the forward exemption assumes that
-`br_netfilter` presents bridged container traffic to the IP forward hook with
-the bridge (not the port) as `iifname`, and that a container's routed egress
-leaves through its bridge; Docker networks created after planning lose their
+Residual risks the KVM runs must address: `br_netfilter` is not assumed.
+Container traffic routed off its bridge (egress) reaches the IP forward hook
+with the bridge as `iifname` and is exempted there; container-to-container
+traffic on one bridge reaches the IP hooks only with bridge netfilter on (then
+also exempted, the bridge as `iifname`), and otherwise is delivered on the
+bridge without crossing them, so ManyFW neither blocks nor exempts it, which
+is consistent with container-to-container traffic being out of scope (KVM
+run 47433417009, native nftables mode: bridge netfilter off); Docker networks created after planning lose their
 egress until re-plan (fail closed, Apply refuses changed bridges); a live
 host route observation that is incomplete blocks a v2 plan (no v1
 forward-drop exception applies); a Docker network whose bridge holds no

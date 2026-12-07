@@ -539,7 +539,12 @@ the forward default. Each exemption records the correlated links (`name`,
 unavailable and no interface looks like a Docker bridge (`docker0`, `br-`
 and 12 hex digits) exempts `lo` alone. The exemption follows the rules
 (ADR-0007 4.5 interpretation): a rule can still restrict traffic from a
-container bridge, and the default never applies to it. A v2 allow default
+container bridge, and the default never applies to it. It covers container
+traffic routed off the bridge; traffic between containers on one bridge
+crosses the IP hooks only with bridge netfilter on (`br_netfilter`, which
+Docker in native nftables mode does not load), and otherwise never reaches
+ManyFW's chains: ManyFW neither blocks nor exempts it, and does not assume
+either (container-to-container traffic is out of scope). A v2 allow default
 plans no FORWARD default. Established connections survive a new deny until
 they close; ManyFW never flushes conntrack.
 

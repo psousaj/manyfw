@@ -396,6 +396,17 @@ Decisions from the stage-2 Opus audit (2026-12-04; owner decisions marked):
   and closure revalidation, the dry-run, forward-check); it is a design
   change of its own. The KVM harness labels its peer container instead.
 
+Note (2026-12-07, KVM run 47433417009): `br_netfilter` is not assumed. On a
+guest with Docker in native nftables mode bridge netfilter is off, and
+container-to-container traffic on one bridge was delivered on the bridge
+without crossing the IP hooks: ManyFW's FORWARD chain neither blocks nor
+exempts it. That is consistent with container-to-container traffic being out
+of scope (the `docker:`-to-`docker:` row above). The forward exemption
+covers container traffic routed off its bridge, and same-bridge traffic only
+where bridge netfilter presents it to the IP hooks. The KVM evidence records
+the setting per Docker mode and judges the container-to-container probe by
+it.
+
 The output chain accepts `oifname "lo"` and established/related traffic, then
 runs the explicit rules, with chain policy `accept`. A new deny applies to
 *new* connections; established connections survive until they close, and

@@ -190,6 +190,28 @@ v2_probe_policy() {
 
 v2_trace_pid=/run/manyfw-issue24/issue65-trace.pid
 v2_trace_log=/run/manyfw-issue24/issue65-trace.log
+# The guest's bridge netfilter, recorded for each Docker mode: whether
+# br_netfilter is loaded and both bridge-nf-call sysctls (absent without the
+# module). Prints `on` when bridged IPv4 traffic crosses the IP hooks
+# (bridge-nf-call-iptables is 1), `off` otherwise. ManyFW assumes neither.
+v2_bridge_netfilter() {
+    local name=$1
+    vm_ssh sudo bash -c 'loaded=no
+[[ -d /sys/module/br_netfilter ]] && loaded=yes
+v4=absent
+[[ -r /proc/sys/net/bridge/bridge-nf-call-iptables ]] && v4=$(</proc/sys/net/bridge/bridge-nf-call-iptables)
+v6=absent
+[[ -r /proc/sys/net/bridge/bridge-nf-call-ip6tables ]] && v6=$(</proc/sys/net/bridge/bridge-nf-call-ip6tables)
+printf "br_netfilter_loaded=%s\nbridge_nf_call_iptables=%s\nbridge_nf_call_ip6tables=%s\n" "$loaded" "$v4" "$v6"' \
+        >"$evidence/$name-bridge-netfilter.txt" \
+        || die "cannot read the guest's bridge netfilter state: $name"
+    if grep -qx 'bridge_nf_call_iptables=1' "$evidence/$name-bridge-netfilter.txt"; then
+        printf 'on\n'
+    else
+        printf 'off\n'
+    fi
+}
+
 # Hook traversal, evidenced (not only connectivity), per probe: a
 # harness-only table marks each probe's own packet tuple with nftrace (the
 # published connection from the planned source, the container's egress to the
@@ -197,12 +219,17 @@ v2_trace_log=/run/manyfw-issue24/issue65-trace.log
 # `nft monitor trace` records the chains and rules each traced packet
 # crosses, and evidence/check-hook-trace.py associates every trace with its
 # probe by tuple and requires that probe's own ManyFW FORWARD verdict: the
-# allow rule for the published service, the exemption arriving on the
-# container bridge for egress and container-to-container traffic (the
-# br_netfilter assumption). The table is removed before any later Apply: its
-# nftrace statements would be unreadable to the conflict analysis.
+# allow rule for the published service, and the exemption arriving on the
+# container bridge for egress (routed, so always through the IP hooks).
+# Container-to-container traffic on one bridge crosses the IP hooks only with
+# bridge netfilter on, which ManyFW does not assume (Docker in native
+# nftables mode does not load br_netfilter; KVM run 47433417009): with it on
+# the exemption must accept the peer's probe; with it off a connected probe
+# without a trace is recorded as delivered on the bridge, not routed through
+# IP hooks. The table is removed before any later Apply: its nftrace
+# statements would be unreadable to the conflict analysis.
 v2_trace_hook_traversal() {
-    local name=$1 bridge=$2 address=$3 peer=$4
+    local name=$1 bridge=$2 address=$3 peer=$4 bridge_netfilter
     vm_ssh sudo nft -f - <<TRACE
 add table inet issue65_trace
 add chain inet issue65_trace pre { type filter hook prerouting priority -500; policy accept; }
@@ -216,7 +243,10 @@ echo "$!" >"$2"' _ "$v2_trace_log" "$v2_trace_pid"
     seam3_probe "$name-traced-planned-reachable" reachable "$seam3_planned_source" \
         || die "the traced published probe was not admitted: $name"
     v2_assert_egress "$name-traced-egress"
+    # The peer's probe must connect (it dies here otherwise); whether it
+    # crossed the IP hooks depends on the guest's bridge netfilter.
     v2_assert_container_to_container "$name-traced-c2c" "$address"
+    bridge_netfilter=$(v2_bridge_netfilter "$name")
     sleep 1
     vm_ssh sudo bash -c 'pid=$(<"$1"); if [[ "$pid" =~ ^[0-9]+$ ]] && tr "\0" " " <"/proc/$pid/cmdline" 2>/dev/null | grep -q -- "nft monitor trace"; then kill "$pid"; fi; rm -f "$1"' \
         _ "$v2_trace_pid" || true
@@ -224,6 +254,7 @@ echo "$!" >"$2"' _ "$v2_trace_log" "$v2_trace_pid"
     vm_ssh sudo nft delete table inet issue65_trace
     python3 -B "$KVM_DIR/evidence/check-hook-trace.py" "$evidence/$name-hook-trace.txt" \
         "$bridge" "$seam3_planned_source" "$address" "$peer" \
+        "--bridge-netfilter=$bridge_netfilter" --peer-connected=yes \
         >"$evidence/$name-hook-trace-check.txt" 2>&1 \
         || die "the trace does not show ManyFW's FORWARD chain deciding each probe: $name ($(cat "$evidence/$name-hook-trace-check.txt"))"
     if vm_ssh sudo nft list table inet issue65_trace >/dev/null 2>&1; then
@@ -267,6 +298,9 @@ v2_wildcard_allow_scenario() {
         python:3.12-alpine sleep infinity >"$evidence/$name-peer-id.txt"
     address=$(v2_default_bridge_address issue51-forward "$name")
     peer=$(v2_default_bridge_address issue65-peer "$name")
+    # Recorded for the mode; the peer here reaches a host address, which
+    # crosses the IP hooks either way.
+    v2_bridge_netfilter "$name" >/dev/null
     gateway=$(vm_ssh sudo docker network inspect bridge \
         --format '{{(index .IPAM.Config 0).Gateway}}')
     [[ "$gateway" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \

@@ -8,15 +8,25 @@ FORWARD chain decides with that probe's expected verdict:
 
 - published: the planned source's connection to the published port, accepted
   by a ManyFW FORWARD rule (`manyfw-rule-v1-*`);
-- egress: the container's connection to the planned source's listener,
-  accepted by the FORWARD exemption (`manyfw-exemption-v2-*`) and arriving on
-  the container bridge;
-- peer: the peer container's connection to the service container, accepted
-  by the exemption and arriving on the container bridge (the br_netfilter
-  assumption).
+- egress: the container's connection to the planned source's listener
+  (container to the planned source, `tcp dport 18090`, never from the
+  service port 8080, which would be a reply to the published probe), routed
+  to another host, so always through the IP hooks: accepted by the FORWARD
+  exemption (`manyfw-exemption-v2-*`) and arriving on the container bridge;
+- peer: the peer container's connection to the service container on the
+  same bridge, which must have connected. Bridged traffic crosses the IP
+  hooks only with bridge netfilter on (`br_netfilter` loaded and
+  `net.bridge.bridge-nf-call-iptables` = 1; Docker in native nftables mode
+  does not load it), and ManyFW does not assume it either way:
+  - bridge netfilter on: it needs a trace accepted by the exemption,
+    arriving on the bridge; no trace fails;
+  - bridge netfilter off: without a trace it is recorded as delivered on the
+    bridge, "not routed through IP hooks" (ManyFW neither blocks nor
+    exempts it; container-to-container traffic is out of scope); a trace
+    there is judged as with it on.
 
-No trace of a probe may be dropped by ManyFW. Reads the capture offline;
-never runs a guest or firewall command.
+No traced packet of any probe may be dropped by ManyFW. Reads the capture
+offline; never runs a guest or firewall command.
 
 With `--wildcard` (#65 stage-2 Opus audit: a publication on every address,
 `-p PORT:8080`, whose Docker DNAT excludes the container's bridge as ingress):
@@ -27,7 +37,8 @@ With `--wildcard` (#65 stage-2 Opus audit: a publication on every address,
   is traced, and none of its packets is accepted by that allow (the allow
   excludes the bridge, as Docker's DNAT does), whatever else decides it.
 
-Usage: check-hook-trace.py TRACE BRIDGE PLANNED_SOURCE CONTAINER PEER
+Usage: check-hook-trace.py TRACE BRIDGE PLANNED_SOURCE CONTAINER PEER \\
+           --bridge-netfilter=on|off --peer-connected=yes|no
        check-hook-trace.py --wildcard TRACE PLANNED_SOURCE PEER PORT
 """
 
@@ -43,6 +54,7 @@ FIELDS = {
     "saddr": re.compile(r"\bip saddr (\S+)"),
     "daddr": re.compile(r"\bip daddr (\S+)"),
     "dport": re.compile(r"\btcp dport (\d+)"),
+    "sport": re.compile(r"\btcp sport (\d+)"),
     "iif": re.compile(r'\biif "([^"]+)"'),
 }
 MANYFW_FORWARD_RULE = " inet manyfw forward rule "
@@ -79,7 +91,15 @@ def probe_of(fields, planned, container, peer):
     matches = []
     if saddr == {planned} and (PUBLISHED_PORT in dport or (container in daddr and CONTAINER_PORT in dport)):
         matches.append("published")
-    if saddr == {container} and daddr == {planned} and dport == {EGRESS_PORT}:
+    sport = {int(port) for port in fields["sport"]}
+    # The egress probe's own tuple. A packet from the service port is a reply
+    # of the published connection, never the egress probe.
+    if (
+        saddr == {container}
+        and daddr == {planned}
+        and dport == {EGRESS_PORT}
+        and CONTAINER_PORT not in sport
+    ):
         matches.append("egress")
     if saddr == {peer} and daddr == {container} and dport == {CONTAINER_PORT}:
         matches.append("peer")
@@ -106,14 +126,17 @@ EXPECTED = {
 }
 
 
-def check(lines, bridge, planned, container, peer):
-    """Failures (empty when every probe is evidenced)."""
+def evaluate(lines, bridge, planned, container, peer, bridge_netfilter, peer_connected):
+    """(failures, notes): failures empty when every probe is evidenced; notes
+    say how the peer probe was judged."""
     by_probe = {probe: [] for probe in EXPECTED}
     for trace_lines in traces(lines).values():
         probe = probe_of(packet_fields(trace_lines), planned, container, peer)
         if probe:
             by_probe[probe].append(trace_lines)
-    failures = []
+    failures, notes = [], []
+    if not peer_connected:
+        failures.append("peer: the container-to-container probe did not connect")
     for probe, (prefix, bridged) in EXPECTED.items():
         decided = []
         for trace_lines in by_probe[probe]:
@@ -126,13 +149,30 @@ def check(lines, bridge, planned, container, peer):
                     continue
                 decided.append(trace_lines)
         if not by_probe[probe]:
+            if probe == "peer" and not bridge_netfilter:
+                notes.append(
+                    "peer: not routed through IP hooks (bridge netfilter off): delivered on "
+                    f"{bridge} without crossing ManyFW's chains"
+                )
+                continue
             failures.append(f"{probe}: no traced packet of this probe")
         elif not decided:
             where = f" arriving on {bridge}" if bridged else ""
             failures.append(
                 f"{probe}: no traced packet{where} was accepted by a ManyFW FORWARD {prefix}* rule"
             )
-    return failures
+        elif probe == "peer":
+            notes.append(
+                "peer: routed through IP hooks (bridge netfilter "
+                + ("on" if bridge_netfilter else "off")
+                + f"), accepted by the ManyFW exemption on {bridge}"
+            )
+    return failures, notes
+
+
+def check(lines, bridge, planned, container, peer, bridge_netfilter=True, peer_connected=True):
+    """Failures (empty when every probe is evidenced)."""
+    return evaluate(lines, bridge, planned, container, peer, bridge_netfilter, peer_connected)[0]
 
 
 def check_wildcard(lines, planned, peer, port):
@@ -177,12 +217,29 @@ def main(argv):
         if failures:
             raise SystemExit("\n".join(failures))
         return
-    if len(argv) != 6:
-        raise SystemExit(__doc__.strip().splitlines()[-1])
-    path, bridge, planned, container, peer = argv[1:]
+    usage = "\n".join(__doc__.strip().splitlines()[-3:])
+    if len(argv) != 8:
+        raise SystemExit(usage)
+    path, bridge, planned, container, peer = argv[1:6]
+    options = dict(argument.split("=", 1) for argument in argv[6:] if "=" in argument)
+    if (
+        options.get("--bridge-netfilter") not in ("on", "off")
+        or options.get("--peer-connected") not in ("yes", "no")
+    ):
+        raise SystemExit(usage)
     with open(path, encoding="utf-8", errors="replace") as handle:
         lines = handle.read().splitlines()
-    failures = check(lines, bridge, planned, container, peer)
+    failures, notes = evaluate(
+        lines,
+        bridge,
+        planned,
+        container,
+        peer,
+        options["--bridge-netfilter"] == "on",
+        options["--peer-connected"] == "yes",
+    )
+    for note in notes:
+        print(note)
     if failures:
         raise SystemExit("\n".join(failures))
 
