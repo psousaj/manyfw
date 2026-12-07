@@ -42,6 +42,9 @@ pub(crate) trait AdmissionProbe {
     fn change_artifact(&self, plan: &TransactionPlan) -> TxResult<ChangeArtifact>;
     /// Validates the artifact with `nft --check`, which never commits.
     fn check_change_artifact(&self, artifact: &ChangeArtifact) -> TxResult<()>;
+    /// The live `/etc/resolv.conf` (read-only), for the warnings of a plan
+    /// with an OUTPUT deny (ADR-0007 4.8). Never called for other plans.
+    fn live_resolvers(&self) -> manyfw_core::host::ResolverObservation;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -55,6 +58,10 @@ pub(crate) struct DryRunReport {
     pub(crate) status: &'static str,
     pub(crate) warnings: Vec<String>,
     pub(crate) checks: Vec<CheckResult>,
+    /// The OUTPUT denies that may cut DNS, NTP, or package pulls (ADR-0007
+    /// 4.8), judged against the live `/etc/resolv.conf`; absent without one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) output_warnings: Vec<manyfw_core::backend::OutputCutWarning>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +143,14 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
     }
     let mut warnings =
         crate::apply_warnings(&bundle, probe.live_foreign_rules(), has_forward_rules);
+    // Apply's OUTPUT warnings, from the live resolv.conf, only for a plan
+    // with an OUTPUT deny or reject.
+    let output_warnings = if crate::bundle_has_output_denies(&bundle) {
+        crate::live_output_warnings(&bundle, &probe.live_resolvers())
+    } else {
+        Vec::new()
+    };
+    warnings.extend(crate::output_warning_lines(&bundle, &output_warnings));
     let fingerprint = checks.run("ruleset_fingerprint", probe.transaction_fingerprint())?;
     let plan = checks.run(
         "transaction_plan",
@@ -161,7 +176,9 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
         "restorable_owned_table",
         probe.check_restorable_owned_table(),
     )?;
-    if has_forward_rules {
+    // Apply revalidates live Docker and links for a FORWARD chain and for an
+    // OUTPUT allow to a `docker:` destination (#65 stage 3).
+    if crate::bundle_has_live_bindings(&bundle) {
         checks.run(
             "forward_targets",
             probe.validate_live_forward_targets(&plan),
@@ -175,6 +192,7 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
         status: "would_apply",
         warnings,
         checks: checks.0,
+        output_warnings,
     })
 }
 

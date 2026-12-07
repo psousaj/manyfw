@@ -523,7 +523,17 @@ pub fn collect() -> HostNetworkObservation {
     observation.nonlocal_bind = host::NonlocalBindObservation::read(&|path| {
         std::fs::read_to_string(path).map_err(|error| error.to_string())
     });
+    // Read-only: the DNS an explicit OUTPUT deny may cut (ADR-0007 4.8).
+    observation.resolvers = resolvers();
     observation
+}
+
+/// The nameservers of `/etc/resolv.conf`, read-only (#65 stage 3), for the
+/// OUTPUT warnings: Apply and the dry run read them live.
+pub fn resolvers() -> host::ResolverObservation {
+    host::ResolverObservation::read(&|path| {
+        std::fs::read_to_string(path).map_err(|error| error.to_string())
+    })
 }
 
 struct SystemClock;

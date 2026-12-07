@@ -110,6 +110,11 @@ impl AdmissionProbe for RecordingProbe {
         assert_eq!(artifact.format, "nftables-json");
         self.step("check_change_artifact")
     }
+    fn live_resolvers(&self) -> manyfw_core::host::ResolverObservation {
+        self.calls.borrow_mut().push("live_resolvers");
+        // A local stub resolver, as on Ubuntu (systemd-resolved).
+        manyfw_core::host::ResolverObservation::Nameservers(vec!["127.0.0.53".parse().unwrap()])
+    }
 }
 
 fn bind(input: &PlannerInput) -> Vec<u8> {
@@ -830,4 +835,190 @@ fn the_closure_inventory_is_revalidated_inside_backend_admission() {
         crate::nft_apply::FORWARD_CLOSURES_PRECONDITION_PREFIX
     ));
     assert!(crate::nft_apply::validate_closure_inventory(&stray, &planned).is_err());
+}
+
+/// #65 stage 3: a schema v2 plan with an OUTPUT deny of DNS; the host's
+/// own SSH stays denied on INPUT as in `input_only`.
+fn output_deny_input() -> PlannerInput {
+    let mut input = input_only();
+    input.policy = manyfw_core::parse_and_normalize(
+        r#"
+version = 2
+default_action = "allow"
+
+[zones.lan]
+interfaces = ["wan0"]
+subnets = ["198.18.1.0/24"]
+
+[[rules]]
+id = "deny-lan-ssh"
+source = "zone:lan"
+destination = "host:self"
+ports = [22]
+protocol = "tcp"
+action = "deny"
+priority = 100
+
+[[rules]]
+id = "no-outbound-dns"
+source = "host:self"
+destination = "cidr:198.51.100.0/24"
+ports = [53]
+protocol = "udp"
+action = "deny"
+priority = 110
+"#,
+    )
+    .unwrap()
+    .policy;
+    input.backend.observation.hooks.push(HookObservation {
+        hook: Hook::Output,
+        priority: Some(-100),
+        present: CapabilityState::Supported,
+    });
+    input
+}
+
+#[test]
+fn output_dry_run_reports_the_cuts_judged_against_the_live_resolv_conf() {
+    let bundle = bind(&output_deny_input());
+    let probe = RecordingProbe::new(manyfw_core::fixtures::docker_result());
+    let report = dry_run_apply(&probe, true, 60, || Ok(bundle.clone())).unwrap();
+    assert_eq!(report.status, "would_apply");
+    // The live resolv.conf is read once, after the foreign-rule warnings;
+    // nothing else changes, and no Docker or link state is consulted.
+    let mut expected = INPUT_ONLY_CALLS.to_vec();
+    expected.insert(2, "live_resolvers");
+    assert_eq!(probe.calls(), expected);
+    // The probe's local stub (127.0.0.53): its upstream servers may be any
+    // address, so the deny of 198.51.100.0/24 udp/53 may cut DNS.
+    assert_eq!(
+        report.output_warnings.len(),
+        1,
+        "{:?}",
+        report.output_warnings
+    );
+    let warning = &report.output_warnings[0];
+    assert_eq!(warning.rule_id, "no-outbound-dns");
+    assert_eq!(warning.service, manyfw_core::backend::OutputService::Dns);
+    assert!(warning.detail.contains("127.0.0.53"), "{}", warning.detail);
+    assert!(report.warnings.contains(&warning.rendered()));
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|line| line.contains("The recovery path needs no network")),
+        "{:?}",
+        report.warnings
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["output_warnings"][0]["service"], "dns");
+    // A plan without OUTPUT rules neither reads resolv.conf nor reports the
+    // field.
+    let bundle = bind(&input_only());
+    let probe = RecordingProbe::new(manyfw_core::fixtures::docker_result());
+    let report = dry_run_apply(&probe, true, 60, || Ok(bundle.clone())).unwrap();
+    assert!(!probe.calls().contains(&"live_resolvers"));
+    assert!(
+        serde_json::to_value(&report)
+            .unwrap()
+            .get("output_warnings")
+            .is_none()
+    );
+}
+
+/// #65 stage 3: an OUTPUT allow to a `docker:` destination names its
+/// container's address and bridge, which Apply revalidates live: the dry
+/// run runs the same check, without the FORWARD-only Docker comparison.
+#[test]
+fn an_output_allow_to_docker_runs_the_live_target_check() {
+    let mut input = with_forward_drop(input_only());
+    input.policy = manyfw_core::parse_and_normalize(
+        r#"
+version = 2
+default_action = "allow"
+
+[[rules]]
+id = "to-web"
+source = "host:self"
+destination = "docker:web"
+ports = [8080]
+protocol = "tcp"
+action = "allow"
+priority = 10
+"#,
+    )
+    .unwrap()
+    .policy;
+    input.backend.observation.hooks.push(HookObservation {
+        hook: Hook::Output,
+        priority: Some(-100),
+        present: CapabilityState::Supported,
+    });
+    // Docker's `bridge` network on docker0, correlated with its link.
+    let mut observed = input.observation.docker();
+    observed.networks = Some(docker::NetworkDiscovery {
+        outcome: docker::CollectionOutcome::Complete,
+        networks: vec![docker::NetworkObservation {
+            name: "bridge".into(),
+            driver: "bridge".into(),
+            bridge: docker::NetworkBridge::Interface("docker0".into()),
+            subnets: vec!["172.18.0.0/16".parse().unwrap()],
+            gateways: vec!["172.18.0.1".parse().unwrap()],
+        }],
+    });
+    let mut host = input.observation.host();
+    host.interfaces
+        .records
+        .push(manyfw_core::host::NetworkInterface {
+            index: 100,
+            name: "docker0".into(),
+            administrative_state: manyfw_core::host::InterfaceState::Up,
+            operational_state: manyfw_core::host::InterfaceState::Up,
+            kind: Some("bridge".into()),
+        });
+    host.addresses
+        .records
+        .push(manyfw_core::host::InterfaceAddress {
+            interface_index: Some(100),
+            interface_name: Some("docker0".into()),
+            address: "172.18.0.1".parse().unwrap(),
+            prefix_length: Some(16),
+            scope: manyfw_core::host::AddressScope::Global,
+        });
+    input.observation = manyfw_core::snapshot::ObservationSnapshot::compose(observed, host);
+    let plan = Planner::plan(&input);
+    assert!(
+        plan.operations.iter().any(|operation| matches!(
+            operation,
+            manyfw_core::backend::PlanOperation::EnsureRule {
+                path: PacketPath::Output,
+                destination: manyfw_core::Selector::Docker(_),
+                ..
+            }
+        )),
+        "{:?}",
+        plan.applicability
+    );
+    let bundle = bind(&input);
+    let probe = RecordingProbe::new(input.observation.docker());
+    let report = dry_run_apply(&probe, true, 60, || Ok(bundle.clone())).unwrap();
+    let calls = probe.calls();
+    assert!(
+        calls.contains(&"validate_live_forward_targets"),
+        "{calls:?}"
+    );
+    // No FORWARD chain: the FORWARD-only Docker comparison does not run,
+    // and an allow reads no resolv.conf.
+    assert!(
+        !calls.contains(&"live_docker") && !calls.contains(&"live_resolvers"),
+        "{calls:?} {:?}",
+        plan.operations
+    );
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|check| { check.name == "forward_targets" && check.status == "passed" })
+    );
 }

@@ -415,6 +415,9 @@ fn unsupported_shapes(operations: &[PlanOperation]) -> Vec<String> {
         if let Some(detail) = crate::backend::missing_destination_match(operation) {
             refusals.push(detail);
         }
+        if let Some(detail) = crate::backend::output_shape_violation(operation) {
+            refusals.push(detail);
+        }
         if !v2_layout {
             if let Some(shape) = crate::backend::v2_layout_operation(operation) {
                 refusals.push(format!(

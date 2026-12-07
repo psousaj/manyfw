@@ -111,6 +111,58 @@ pub struct HostNetworkObservation {
         skip_serializing_if = "NonlocalBindObservation::is_not_observed"
     )]
     pub nonlocal_bind: NonlocalBindObservation,
+    /// The nameservers of `/etc/resolv.conf`, read-only (#65 stage 3): the
+    /// DNS an explicit OUTPUT deny may cut (ADR-0007 4.8). Absent from older
+    /// snapshots and injected sources, which read as not observed.
+    #[serde(default, skip_serializing_if = "ResolverObservation::is_not_observed")]
+    pub resolvers: ResolverObservation,
+}
+
+/// `/etc/resolv.conf` as read for the OUTPUT warnings: its `nameserver`
+/// addresses (an IPv6 zone index dropped), or why it could not be read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResolverObservation {
+    /// Not part of this observation.
+    #[default]
+    NotObserved,
+    /// The `nameserver` addresses in file order; empty when the file names
+    /// none (the resolver library then uses a local one).
+    Nameservers(Vec<IpAddr>),
+    /// Why the read failed.
+    Unreadable(String),
+}
+
+impl ResolverObservation {
+    pub const PATH: &'static str = "/etc/resolv.conf";
+
+    pub fn is_not_observed(&self) -> bool {
+        *self == Self::NotObserved
+    }
+
+    /// The `nameserver` lines of a resolv.conf: comments (`#`, `;`) and
+    /// other options ignored, as is an entry that is not an address (the
+    /// resolver library skips it too).
+    pub fn parse(contents: &str) -> Self {
+        let servers = contents
+            .lines()
+            .filter_map(|line| {
+                let mut words = line.split_whitespace();
+                (words.next()? == "nameserver").then_some(())?;
+                let value = words.next()?;
+                let address = value.split_once('%').map_or(value, |(address, _)| address);
+                address.parse::<IpAddr>().ok()
+            })
+            .collect();
+        Self::Nameservers(servers)
+    }
+
+    /// `/etc/resolv.conf` through `read` (the file contents, or why not).
+    pub fn read(read: &dyn Fn(&str) -> Result<String, String>) -> Self {
+        match read(Self::PATH) {
+            Ok(contents) => Self::parse(&contents),
+            Err(error) => Self::Unreadable(error),
+        }
+    }
 }
 
 /// One `ip_nonlocal_bind` sysctl as read.
@@ -460,6 +512,7 @@ impl HostDiscovery {
             tailscale,
             diagnostics,
             nonlocal_bind: Default::default(),
+            resolvers: Default::default(),
         };
         add_namespace_limitation(&mut result.interfaces, namespace_is_current);
         add_namespace_limitation(&mut result.addresses, namespace_is_current);

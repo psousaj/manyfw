@@ -58,6 +58,7 @@ fn host(listeners: Vec<host::SocketListener>) -> host::HostNetworkObservation {
         tailscale: dimension(Vec::<host::TailscaleObservation>::new()),
         diagnostics: Vec::new(),
         nonlocal_bind: Default::default(),
+        resolvers: Default::default(),
     }
 }
 

@@ -1399,3 +1399,5 @@ fn a_rewrite_then_a_local_translation_bypasses_a_cidr_deny() {
     );
     assert!(chains(with(dport(80), vec![dnat]), None).is_empty());
 }
+
+mod output;

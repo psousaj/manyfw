@@ -1000,6 +1000,7 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
     let blocked = DiagnosticPlan {
         local_source_advisories: Vec::new(),
         forward_default_closures: Vec::new(),
+        output_warnings: Vec::new(),
         version: 1,
         applicability: PlanApplicability::Blocked {
             reasons: Vec::new(),
@@ -1103,6 +1104,7 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
     let with = |advisories: &[&LocalSourceAdvisory], unknowns: &[String]| DiagnosticPlan {
         unknowns: unknowns.to_vec(),
         forward_default_closures: Vec::new(),
+        output_warnings: Vec::new(),
         local_source_advisories: advisories
             .iter()
             .map(|advisory| (*advisory).clone())
@@ -1204,6 +1206,7 @@ fn forward_drop_plan(action: crate::Action) -> DiagnosticPlan {
     DiagnosticPlan {
         local_source_advisories: Vec::new(),
         forward_default_closures: Vec::new(),
+        output_warnings: Vec::new(),
         version: 1,
         applicability: PlanApplicability::Applicable,
         operations: vec![

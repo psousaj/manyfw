@@ -699,7 +699,10 @@ fn run_apply(
         return Err("FORWARD Apply requires live Linux Docker revalidation".into());
     }
     let backend = nft_apply::NftBackend;
-    let warnings = apply_warnings(&bundle, backend.live_foreign_rules(), has_forward_rules);
+    let mut warnings = apply_warnings(&bundle, backend.live_foreign_rules(), has_forward_rules);
+    // ADR-0007 4.8: judged against the live /etc/resolv.conf (read-only).
+    let output_warnings = live_output_warnings(&bundle, &manyfw_linux::resolvers());
+    warnings.extend(output_warning_lines(&bundle, &output_warnings));
     nft_apply::NftBackend::prepare_recovery_storage()?;
     let token_source = OsTokenSource;
     let transaction_id = token_source.token()?;
@@ -716,25 +719,124 @@ fn run_apply(
     let store = FileStore::new("/var/lib/manyfw/transactions");
     let runner = TransactionRunner::new(backend, store, LinuxClock, token_source);
     let confirmation = runner.start(plan)?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "status": "awaiting_confirmation",
-            "transaction_id": transaction_id,
-            "confirmation_token": confirmation.expose_secret(),
-            "deadline_seconds": timeout,
-            "warnings": warnings,
-            "forward_default_closures": bundle.plan.forward_default_closures,
-            "experimental": true,
-            "environment": "disposable-kvm-guest",
-            "composition": if has_forward_rules {
-                "INPUT and FORWARD: drops are terminal for packets reaching their hook; accepts do not override foreign drops or guarantee reachability"
-            } else {
-                "INPUT only: drop is terminal for packets reaching this hook; accept does not override foreign drops or guarantee reachability"
-            }
-        })
-    );
+    let mut report = serde_json::json!({
+        "status": "awaiting_confirmation",
+        "transaction_id": transaction_id,
+        "confirmation_token": confirmation.expose_secret(),
+        "deadline_seconds": timeout,
+        "warnings": warnings,
+        "forward_default_closures": bundle.plan.forward_default_closures,
+        "experimental": true,
+        "environment": "disposable-kvm-guest",
+        "composition": apply_composition(has_forward_rules, bundle_has_output_rules(&bundle)),
+    });
+    // Only plans with an OUTPUT deny that may cut a service carry the list,
+    // so every other Apply output is unchanged.
+    if !output_warnings.is_empty() {
+        report["output_warnings"] = serde_json::to_value(&output_warnings)?;
+    }
+    println!("{report}");
     Ok(())
+}
+
+/// Apply's `composition` note: which owned chains the plan writes.
+fn apply_composition(forward: bool, output: bool) -> &'static str {
+    match (forward, output) {
+        (true, false) => {
+            "INPUT and FORWARD: drops are terminal for packets reaching their hook; accepts do not override foreign drops or guarantee reachability"
+        }
+        (false, false) => {
+            "INPUT only: drop is terminal for packets reaching this hook; accept does not override foreign drops or guarantee reachability"
+        }
+        (true, true) => {
+            "INPUT, FORWARD and OUTPUT: drops are terminal for packets reaching their hook; accepts do not override foreign drops or guarantee reachability; output is accepted unless a rule says otherwise"
+        }
+        (false, true) => {
+            "INPUT and OUTPUT: drops are terminal for packets reaching their hook; accepts do not override foreign drops or guarantee reachability; output is accepted unless a rule says otherwise"
+        }
+    }
+}
+
+/// Whether the bundle writes ManyFW's output chain (#65 stage 3).
+fn bundle_has_output_rules(bundle: &ApplyBundle) -> bool {
+    bundle.plan.operations.iter().any(|operation| {
+        matches!(
+            operation,
+            manyfw_core::backend::PlanOperation::EnsureRule {
+                path: manyfw_core::backend::PacketPath::Output,
+                ..
+            }
+        )
+    })
+}
+
+/// Whether the bundle has an OUTPUT deny or reject (ADR-0007 4.8 warnings).
+fn bundle_has_output_denies(bundle: &ApplyBundle) -> bool {
+    bundle.plan.operations.iter().any(|operation| {
+        matches!(
+            operation,
+            manyfw_core::backend::PlanOperation::EnsureRule {
+                path: manyfw_core::backend::PacketPath::Output,
+                action: manyfw_core::Action::Deny | manyfw_core::Action::Reject,
+                ..
+            }
+        )
+    })
+}
+
+/// Whether the bundle depends on live Docker or link state Apply
+/// revalidates: a FORWARD chain, or an OUTPUT allow to a `docker:`
+/// destination (#65 stage 3).
+fn bundle_has_live_bindings(bundle: &ApplyBundle) -> bool {
+    bundle_has_forward_rules(bundle)
+        || bundle.plan.operations.iter().any(|operation| {
+            matches!(
+                operation,
+                manyfw_core::backend::PlanOperation::EnsureRule {
+                    path: manyfw_core::backend::PacketPath::Output,
+                    destination: manyfw_core::Selector::Docker(_),
+                    ..
+                }
+            )
+        })
+}
+
+/// The ADR-0007 4.8 warnings of the bundle's OUTPUT denies, judged against
+/// `resolvers` (Apply and the dry run read `/etc/resolv.conf` live) and the
+/// planned host's addresses. Empty for a plan without an OUTPUT deny.
+fn live_output_warnings(
+    bundle: &ApplyBundle,
+    resolvers: &manyfw_core::host::ResolverObservation,
+) -> Vec<manyfw_core::backend::OutputCutWarning> {
+    let local = bundle
+        .input
+        .observation
+        .host()
+        .addresses
+        .records
+        .iter()
+        .map(|record| record.address)
+        .collect::<Vec<_>>();
+    manyfw_core::backend::output_cut_warnings(&bundle.plan.operations, resolvers, &local)
+}
+
+/// One warning line per OUTPUT cut, then, for a plan with an OUTPUT deny,
+/// what a deny does to existing connections and to recovery.
+fn output_warning_lines(
+    bundle: &ApplyBundle,
+    warnings: &[manyfw_core::backend::OutputCutWarning],
+) -> Vec<String> {
+    let mut lines = warnings
+        .iter()
+        .map(manyfw_core::backend::OutputCutWarning::rendered)
+        .collect::<Vec<_>>();
+    if bundle_has_output_denies(bundle) {
+        lines.push(
+            "OUTPUT denies apply to new connections from this host: established connections survive until they close, and ManyFW never flushes conntrack. They match the destination the process addressed; traffic this host delivers to itself (through lo) is never denied. The recovery path needs no network: the confirmation deadline rolls back locally."
+                .to_owned(),
+        );
+    }
+    lines
 }
 
 /// Lock key for the owned inet table (see `nft_apply::OWNERSHIP_DOMAIN`).

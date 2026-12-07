@@ -282,6 +282,7 @@ fn install_test_rules_from_plan(
         let chain = match path {
             PacketPath::Input => "input",
             PacketPath::Forward => "forward",
+            PacketPath::Output => "output",
         };
         let nfproto = match family {
             AddressFamily::Ipv4 => "ipv4",

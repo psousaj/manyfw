@@ -548,7 +548,13 @@ synthesized rulesets in `nft_apply/fixtures/conflicts/`, for shapes the
 captures lack) and `crates/manyfw-core/src/backend/paths/tests.rs`.
 
 
-## Issue #65 stage 2: schema v2 INPUT and FORWARD (pending KVM evidence)
+## Issue #65 stage 2: schema v2 INPUT and FORWARD (development evidence on `a17d536`)
+
+**Development evidence (2026-12-07):** all six suites passed on `a17d536`
+(run [47832348314](https://github.com/psousaj/manyfw/actions/runs/47832348314)),
+including every scenario below in both Docker modes. `869b873` changed only
+the analysis (unit-tested), and stage 3 bumped the recovery semantics to
+`chains-v5`, so acceptance still needs the final candidate run.
 
 ADR-0007 requires candidate-bound KVM evidence for every stage. Stage 2
 (chain derivation, FORWARD allows and default, connection state) adds the
@@ -577,10 +583,10 @@ rulesets (`conflict_fixtures.rs`, `v2_*`), dry-run parity
 producer per Docker mode over the captured hosts
 (`crates/manyfw-test-harness/tests/docker_forward_producer.rs`).
 
-The audit fixes change the schema v2 owned-table layout, so this build's
-recovery semantics are `publication-v1+fence-v1+chains-v4` (stage 2 before the
+The audit fixes change the schema v2 owned-table layout, so the stage-2
+recovery semantics were `publication-v1+fence-v1+chains-v4` (stage 2 before the
 audit, cd30296, was `chains-v2`; 53200fe was `chains-v3`, before a v2 allow could
-exclude its DNAT's ingress bridge): evidence from runs of earlier builds, such as
+exclude its DNAT's ingress bridge; stage 3 made it `chains-v5`, below): evidence from runs of earlier builds, such as
 KVM runs 47397801725 and 47427430224, does not cover this layout, and their
 pending records are not recovered automatically by it
 (`recovery_semantics_mark_the_stage_two_audit_boundary`).
@@ -710,3 +716,38 @@ gateway (`com.docker.network.bridge.inhibit_ipv4`) blocks the forward
 default (fail closed); the captured native-mode host carried a leftover
 iptables-nft `filter FORWARD` drop policy, which refuses a v2 allow unless
 the suite's test baseline (policy ACCEPT) is in place.
+
+## Issue #65 stage 3: schema v2 OUTPUT (pending KVM evidence)
+
+Stage 3 (`host:` sources and `any` destinations on OUTPUT, the owned output
+chain at -180, the 4.8 warnings) adds the scenarios below. They are
+registered (`issue24-acceptance.py`: `V2_OUTPUT_RECOVERY`; critical in
+`production-recovery.sh`; marked by `lib/v2-output.sh`, which the suite
+sources and runs after the iptables-mode v2 FORWARD scenarios) but have
+**not run** yet: no candidate has evidence for them.
+
+| Scenario | Suite | Proves | Status |
+| --- | --- | --- | --- |
+| `v2_output_timeout_rollback` | production-recovery | `output-deny-bundle` plans a v2 policy (allow default) whose one rule denies `host:self` -> `cidr:198.18.51.2/32` TCP 53 and 18090: the plan is applicable, plans the deny on OUTPUT only (no OUTPUT default) and warns that it may cut DNS (the guest's resolver is the local stub); an unconfirmed Apply reports the warning (typed and in its warnings, with the recovery note), installs the output chain at -180 in its emitted layout, drops the guest's connection to 198.18.51.2:18090 while 198.18.51.2:18091, 198.18.51.3:18090, and a new SSH connection keep working; at the deadline the checkpoint (the confirmed v1 baseline) is restored exactly and egress to 198.18.51.2:18090 works again | Pending |
+| `v2_output_deny_with_warning` | production-recovery | The same plan applied again reports the warning, is in force before and after a confirmation over a new SSH connection with the same egress verdicts, and leaves foreign nftables state unchanged; the suite then returns to its v1 baseline and egress is open again | Pending |
+
+Local coverage: planner (`crates/manyfw-core/src/backend/tests/output.rs`
+and the goldens `v2-output-deny-allow-default`, `v2-output-zone-deny-default`,
+`v2-output-docker-allow`), the output path analysis
+(`crates/manyfw-core/src/backend/paths/tests/output.rs`), the output chain's
+layout, verification, checkpoint grammar, typed admission and the live
+revalidation of an OUTPUT `docker:` allow
+(`crates/manyfw-cli/src/nft_apply/tests_v2/output.rs`), the captured hosts
+(`conflict_fixtures.rs`,
+`v2_output_rules_are_analysed_on_the_output_path_of_the_real_hosts`), the
+dry run (`output_dry_run_reports_the_cuts_judged_against_the_live_resolv_conf`,
+`an_output_allow_to_docker_runs_the_live_target_check`), the transaction
+shape guards (`no_output_shape_becomes_a_transaction_outside_its_layout`),
+and the `output-deny-bundle` producer over the captured Docker hosts in both
+modes (`output_deny_producer_inputs_are_applicable_in_both_docker_modes`).
+
+Owned tables with an output chain are recovery semantics
+`publication-v1+fence-v1+chains-v5`; `chains-v4` records (869b873, the
+stage-2 head) are not recovered automatically by this build
+(`recovery_semantics_mark_the_stage_two_audit_boundary`), and the stage-2
+scenarios above must run again on this candidate.

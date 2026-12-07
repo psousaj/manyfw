@@ -101,7 +101,15 @@ v2 layout (a plan carrying connection state). Pre-mutation validation
 admits one only as that layout writes it: a published-service allow
 naming its correlated container bridge and its verified translated
 target, or a `cidr:`/`zone:` allow naming its destination networks. A v1
-plan, or a v2 operation outside that layout, is still rejected.
+plan, or a v2 operation outside that layout, is still rejected. Schema v2
+OUTPUT rules (#65 stage 3) are admitted the same way, only from a `host:`
+source and only in the v2 layout's own output chain (priority -180,
+established/related and `lo` accepted first, no default: output is accepted
+unless a rule says otherwise); an OUTPUT deny to a `docker:` destination
+is refused, and an OUTPUT allow to one is revalidated live like a FORWARD
+allow. Conflict analysis follows an OUTPUT allow through OUTPUT and
+POSTROUTING, and refuses an OUTPUT deny when a foreign statement before
+ManyFW's chain may change the destination its traffic addressed.
 
 ## Threat boundaries
 
@@ -111,6 +119,7 @@ plan, or a v2 operation outside that layout, is still rejected.
 - IPv4 and IPv6, host-network containers, routed traffic, NAT and proxies must be accounted for.
 - An audit finding describes observable policy and potential exposure, not a guaranteed internet reachability test.
 - Named limit (pre-existing): an INPUT deny (schema v1, or v2 to a `cidr:` destination this host delivers locally) is decided after PREROUTING, so a foreign `redirect` (or `dnat` to a local address) of the denied traffic to another local port can deliver it to that port's listener. Only schema v2 FORWARD denies to `cidr:`/`zone:` destinations are analysed for, and refused under, such translations; resolve them in their owning tool.
+- OUTPUT rules (schema v2) match the destination a local process addressed: traffic this host delivers to itself leaves through `lo` and is never decided by them (a published container port reached on a local address included), a translation after ManyFW's output chain changes where a packet goes but not what a rule matched, and a new deny does not cut established connections (ManyFW never flushes conntrack). An OUTPUT deny that may cut DNS, NTP, or package pulls is a warning, never a refusal; recovery needs no network.
 - Container-to-container traffic on one Docker bridge is out of scope and not protected: it reaches ManyFW's chains only when bridge netfilter (`br_netfilter`) presents it to the IP hooks, which ManyFW does not assume (Docker in native nftables mode does not load it). Whatever a v2 rule or the forward exemption does to it there is incidental, never a protection.
 
 ### Experimental supervisor trust boundary

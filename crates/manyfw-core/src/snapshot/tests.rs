@@ -74,6 +74,7 @@ fn host_result(
         tailscale: dimension(Vec::new()),
         diagnostics: Vec::new(),
         nonlocal_bind: Default::default(),
+        resolvers: Default::default(),
     }
 }
 

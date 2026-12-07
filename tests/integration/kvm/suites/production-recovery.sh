@@ -182,6 +182,9 @@ critical = [
     "v2_forward_default_reboot_restore_nftables", "v2_forward_default_reboot_restore_iptables",
     # A wildcard publication's v2 allow excludes its DNAT's ingress bridge.
     "v2_wildcard_docker_allow_nftables", "v2_wildcard_docker_allow_iptables",
+    # Schema v2 OUTPUT (#65 stage 3): the deny with its warning, and the
+    # timeout rollback of the output chain.
+    "v2_output_deny_with_warning", "v2_output_timeout_rollback",
 ]
 reported = {scenario: statuses.get(scenario, "NotRun") for scenario in critical}
 completed = len(sys.argv) > 3 and sys.argv[3] == "complete"
@@ -374,8 +377,10 @@ grep -qx ENABLED=no /etc/ufw/ufw.conf
 # The default build is the candidate: FORWARD drops need no opt-in feature.
 TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw
 TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw-test-harness --bin docker-forward-bundle
+TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw-test-harness --bin output-deny-bundle
 built_binary="$REPO_ROOT/target/release/manyfw"
 docker_forward_bundle_binary="$REPO_ROOT/target/release/docker-forward-bundle"
+output_deny_bundle_binary="$REPO_ROOT/target/release/output-deny-bundle"
 binary=${1:-$built_binary}
 [[ -x "$binary" ]] || die "ManyFW executable missing: $binary"
 binary_sha256=$(sha256sum "$binary" | awk '{print $1}')
@@ -389,10 +394,12 @@ guest_os=$(vm_ssh sudo bash -c '. /etc/os-release; printf "%s" "$PRETTY_NAME"')
     printf 'candidate_worktree_sha256=%s\n' "$candidate_worktree_digest"
     printf 'binary_sha256=%s\n' "$binary_sha256"
     printf 'docker_forward_bundle_sha256=%s\n' "$(sha256sum "$docker_forward_bundle_binary" | awk '{print $1}')"
+    printf 'output_deny_bundle_sha256=%s\n' "$(sha256sum "$output_deny_bundle_binary" | awk '{print $1}')"
     printf 'guest=%s\n' "$guest_os"
 } >"$evidence/metadata.txt"
 vm_scp_to "$binary" /tmp/manyfw-issue24
 vm_scp_to "$docker_forward_bundle_binary" /tmp/docker-forward-bundle
+vm_scp_to "$output_deny_bundle_binary" /tmp/output-deny-bundle
 vm_scp_to "$KVM_DIR/guest/docker-forward-packet.py" /tmp/issue51-forward-packet.py
 vm_scp_to "$KVM_DIR/guest/docker-forward-probe.py" /tmp/issue51-forward-probe.py
 vm_scp_to "$KVM_DIR/lib/rollback-timeliness.py" /tmp/issue24-rollback-timeliness.py
@@ -403,6 +410,7 @@ vm_scp_to "$KVM_DIR/lib/wait-transaction.py" /tmp/issue24-wait-transaction.py
 vm_scp_to "$KVM_DIR/lib/redacted-apply.py" /tmp/issue24-redacted-apply.py
 vm_ssh sudo install -m 0755 /tmp/manyfw-issue24 /usr/bin/manyfw
 vm_ssh sudo install -m 0755 /tmp/docker-forward-bundle /usr/local/bin/docker-forward-bundle
+vm_ssh sudo install -m 0755 /tmp/output-deny-bundle /usr/local/bin/output-deny-bundle
 vm_ssh sudo install -m 0755 /tmp/issue51-forward-packet.py /usr/local/bin/issue51-forward-packet
 vm_ssh sudo install -m 0755 /tmp/issue51-forward-probe.py /usr/local/bin/issue51-forward-probe
 vm_ssh sudo install -m 0755 /tmp/issue24-rollback-timeliness.py /usr/local/sbin/issue24-rollback-timeliness
@@ -658,6 +666,8 @@ source "$KVM_DIR/lib/docker-forward.sh"
 source "$KVM_DIR/lib/docker-forward-recovery.sh"
 # shellcheck source=../lib/v2-forward.sh
 source "$KVM_DIR/lib/v2-forward.sh"
+# shellcheck source=../lib/v2-output.sh
+source "$KVM_DIR/lib/v2-output.sh"
 confirm_apply() {
     local transaction_id=$1 token=$2
     printf '%s\n' "$token" | vm_ssh sudo manyfw confirm "$transaction_id"
@@ -1523,6 +1533,10 @@ seam3_forward_check_drift iptables
 mark forward_check_detects_drift Passed
 v2_forward_default_scenario iptables
 v2_wildcard_allow_scenario iptables
+# Schema v2 OUTPUT (#65 stage 3): a deny of this host's own egress to one
+# address and port set, with its DNS-cut warning, a timeout rollback that
+# restores egress, and the confirmed deny; management SSH keeps working.
+v2_output_deny_scenario
 
 # Issue #55: Apply analyses each planned allow along its packet path through
 # the live foreign rules. The allows below come from SSH's own peer under a

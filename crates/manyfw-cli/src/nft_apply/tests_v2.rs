@@ -1533,3 +1533,5 @@ fn a_live_dnat_excluding_other_ingress_than_the_allow_is_drift() {
     let detail = check(&golden_plan(DOCKER_GOLDEN), &["docker0"]);
     assert!(detail.is_some(), "{detail:?}");
 }
+
+mod output;

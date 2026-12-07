@@ -2283,3 +2283,144 @@ fn v2_wildcard_allow_excluding_its_bridge_passes_the_real_iptables_host() {
     }
     validate_forward_verified(fixture, &document, allow, &fixture.dumps(), &verified).unwrap();
 }
+
+/// #65 stage 3: OUTPUT rules are analysed on the output path (OUTPUT, then
+/// POSTROUTING) of the real captured hosts. Docker's nat OUTPUT jump only
+/// translates local destinations, and none of the four managers drops this
+/// host's own outbound HTTPS, so an allow and a deny both pass; a foreign
+/// OUTPUT drop refuses the allow (not the deny, which it only duplicates),
+/// and a destination change before ManyFW's chain at -180 refuses the deny.
+#[test]
+fn v2_output_rules_are_analysed_on_the_output_path_of_the_real_hosts() {
+    for (name, fixture) in [
+        ("docker-iptables", &DOCKER_IPTABLES),
+        ("docker-nftables", &DOCKER_NFTABLES),
+        ("ufw", &UFW),
+        ("firewalld", &FIREWALLD),
+    ] {
+        for action in [Action::Allow, Action::Deny] {
+            validate_forward_verified(
+                fixture,
+                &fixture.document(),
+                output_rule(action, "203.0.113.0/24", 443),
+                &fixture.dumps(),
+                &[],
+            )
+            .unwrap_or_else(|error| panic!("{name} {action:?}: {error:?}"));
+        }
+    }
+    let with_site = |chain: serde_json::Value, rules: Vec<serde_json::Value>| {
+        let mut document = DOCKER_NFTABLES.document();
+        let entries = document["nftables"].as_array_mut().unwrap();
+        entries.push(serde_json::json!({"table":{"family":"ip","name":"site","handle":900}}));
+        entries.push(chain);
+        entries.extend(rules);
+        document
+    };
+    let validate = |document: &serde_json::Value, action: Action| {
+        validate_forward_verified(
+            &DOCKER_NFTABLES,
+            document,
+            output_rule(action, "203.0.113.0/24", 443),
+            &DOCKER_NFTABLES.dumps(),
+            &[],
+        )
+    };
+    // A foreign OUTPUT drop after ManyFW's accept still drops the traffic.
+    let dropping = with_site(
+        chain_json("site", "out", "output", 0),
+        vec![rule_json(
+            "site",
+            "out",
+            901,
+            serde_json::json!([ip_match("daddr", "203.0.113.7"), port_match(443), {"drop":null}]),
+        )],
+    );
+    let error = validate(&dropping, Action::Allow).unwrap_err();
+    assert!(
+        backend_message(&error)
+            .contains("allow rule v2-output conflicts with foreign rule table site chain out hook Output priority 0 handle 901"),
+        "{error:?}"
+    );
+    validate(&dropping, Action::Deny).unwrap();
+    // ...and so does one on POSTROUTING.
+    let late = with_site(
+        chain_json("site", "post", "postrouting", 300),
+        vec![rule_json(
+            "site",
+            "post",
+            902,
+            serde_json::json!([port_match(443), {"drop":null}]),
+        )],
+    );
+    assert!(validate(&late, Action::Allow).is_err());
+    // A destination translation before -180 changes the destination the
+    // process addressed: the deny may be bypassed.
+    let rewriting = with_site(
+        serde_json::json!({"chain":{"family":"ip","table":"site","name":"early","handle":903,
+            "type":"nat","hook":"output","prio":-300,"policy":"accept"}}),
+        vec![rule_json(
+            "site",
+            "early",
+            904,
+            serde_json::json!([
+                {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},
+                    "right":{"prefix":{"addr":"203.0.113.0","len":24}}}},
+                port_match(443),
+                {"dnat":{"addr":"198.51.100.9","port":443}}
+            ]),
+        )],
+    );
+    let error = validate(&rewriting, Action::Deny).unwrap_err();
+    assert!(
+        backend_message(&error).contains("deny rule v2-output may be bypassed")
+            && backend_message(&error).contains("before ManyFW's OUTPUT chain decides it"),
+        "{error:?}"
+    );
+    // The same translation after ManyFW's chain (dstnat, -100) does not
+    // change what the deny matched.
+    let after = with_site(
+        serde_json::json!({"chain":{"family":"ip","table":"site","name":"late","handle":903,
+            "type":"nat","hook":"output","prio":-100,"policy":"accept"}}),
+        vec![rule_json(
+            "site",
+            "late",
+            904,
+            serde_json::json!([port_match(443), {"dnat":{"addr":"203.0.113.9","port":443}}]),
+        )],
+    );
+    validate(&after, Action::Deny).unwrap();
+}
+
+/// A schema v2 OUTPUT rule (#65 stage 3) from `host:self` to
+/// `destination` (tcp `port`).
+fn output_rule(action: Action, destination: &str, port: u16) -> PlanOperation {
+    let destination: ipnet::IpNet = destination.parse().unwrap();
+    PlanOperation::EnsureRule {
+        rule_id: "v2-output".into(),
+        source: Selector::Host("self".into()),
+        source_interfaces: Vec::new(),
+        source_subnets: Box::default(),
+        destination: Selector::Cidr(destination),
+        priority: 10,
+        requires_dnat_original_destination: false,
+        requires_conntrack: false,
+        path: PacketPath::Output,
+        family: AddressFamily::Ipv4,
+        action,
+        protocol: Protocol::Tcp,
+        ports: PortScope::Specific(vec![PortRange {
+            start: port,
+            end: port,
+        }]),
+        host_port: None,
+        container_port: None,
+        publication: None,
+        container_targets: Box::default(),
+        host_address: Box::new(None),
+        managed_resource: Some("manyfw-output-v4".into()),
+        destination_subnets: Box::new(vec![destination]),
+        destination_interfaces: Box::default(),
+        excluded_source_interfaces: Box::default(),
+    }
+}

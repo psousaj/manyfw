@@ -816,6 +816,7 @@ class RecoverySuiteContractTests(unittest.TestCase):
     SUITE = KVM / 'suites' / 'production-recovery.sh'
     LIBRARY = KVM / 'lib' / 'docker-forward-recovery.sh'
     V2_LIBRARY = KVM / 'lib' / 'v2-forward.sh'
+    V2_OUTPUT_LIBRARY = KVM / 'lib' / 'v2-output.sh'
 
     def suite_text(self):
         return self.SUITE.read_text(encoding='utf-8')
@@ -829,7 +830,8 @@ class RecoverySuiteContractTests(unittest.TestCase):
 
     def marked_scenarios(self):
         text = (self.suite_text() + self.LIBRARY.read_text(encoding='utf-8')
-                + self.V2_LIBRARY.read_text(encoding='utf-8'))
+                + self.V2_LIBRARY.read_text(encoding='utf-8')
+                + self.V2_OUTPUT_LIBRARY.read_text(encoding='utf-8'))
         marked = set(re.findall(r'^\s*mark ([a-z0-9_]+) Passed$', text, re.M))
         per_mode = re.findall(r'mark "([a-z0-9_]+)_\$mode" Passed', text)
         modes = set(re.findall(r'^\s*(?:seam3|v2)_[a-z_]+ (nftables|iptables)$', text, re.M))
@@ -861,6 +863,15 @@ class RecoverySuiteContractTests(unittest.TestCase):
         self.assertTrue(acceptance.V2_FORWARD_RECOVERY <= acceptance.RECOVERY)
         self.assertEqual(acceptance.V2_FORWARD_RECOVERY - set(self.suite_critical()), set())
         self.assertEqual(acceptance.V2_FORWARD_RECOVERY - self.marked_scenarios(), set())
+
+    def test_v2_output_scenarios_are_required_critical_and_marked(self):
+        self.assertTrue(acceptance.V2_OUTPUT_RECOVERY <= acceptance.RECOVERY)
+        self.assertEqual(acceptance.V2_OUTPUT_RECOVERY - set(self.suite_critical()), set())
+        self.assertEqual(acceptance.V2_OUTPUT_RECOVERY - self.marked_scenarios(), set())
+        # The library is sourced, and its scenario run, by the suite.
+        text = self.suite_text()
+        self.assertIn('source "$KVM_DIR/lib/v2-output.sh"', text)
+        self.assertRegex(text, r'(?m)^v2_output_deny_scenario$')
 
     def test_submitter_death_scenario_is_required_and_marked(self):
         name = 'cli_kill_before_commit_kills_submitter'

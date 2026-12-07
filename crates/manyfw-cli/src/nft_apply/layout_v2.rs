@@ -10,7 +10,12 @@
 //!   in priority order, then the family-scoped defaults;
 //! - forward: established/related accept, invalid drop, the rules in priority
 //!   order, the container-bridge/`lo` exemption and the family-scoped default
-//!   of each family with a deny default.
+//!   of each family with a deny default;
+//! - output (#65 stage 3, when the plan has an OUTPUT rule): a `policy
+//!   accept` base chain at priority -180 holding established/related
+//!   accept, `oifname "lo"` accept, then the rules in priority order (first
+//!   match), and no default: output is accepted unless a rule says
+//!   otherwise.
 //!
 //! The rule list built here is the one source of truth for the apply batch,
 //! for post-apply and interrupted-recovery verification, and for the
@@ -35,6 +40,8 @@ pub(super) const INPUT_ICMPV6: &str = "manyfw-exception-v1-icmpv6-control";
 pub(super) const FORWARD_ESTABLISHED: &str = "manyfw-forward-exception-v1-established-related";
 pub(super) const FORWARD_INVALID: &str = "manyfw-forward-exception-v2-invalid";
 pub(super) const EXEMPTION_PREFIX: &str = "manyfw-exemption-v2-";
+pub(super) const OUTPUT_ESTABLISHED: &str = "manyfw-output-exception-v1-established-related";
+pub(super) const OUTPUT_LOOPBACK: &str = "manyfw-output-exception-v1-loopback";
 
 /// One rule ManyFW writes, in chain order.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +78,28 @@ pub(super) fn has_forward_chain(plan: &TransactionPlan) -> bool {
             }
         )
     })
+}
+
+/// Whether the v2 layout has an output chain (#65 stage 3).
+pub(super) fn has_output_chain(plan: &TransactionPlan) -> bool {
+    typed(plan).any(|operation| {
+        matches!(
+            operation,
+            PlanOperation::ConnectionState {
+                path: PacketPath::Output,
+                ..
+            }
+        )
+    })
+}
+
+/// `oifname "lo" accept`: locally delivered traffic, which no OUTPUT rule
+/// decides (ADR-0007 4.5).
+pub(super) fn output_loopback_expression() -> Value {
+    json!([
+        {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"lo"}},
+        {"accept":null}
+    ])
 }
 
 /// `ct state invalid drop`, as emitted.
@@ -175,6 +204,7 @@ pub(super) fn owned_rules(plan: &TransactionPlan) -> TxResult<Vec<OwnedRule>> {
     let mut forward_rules = Vec::new();
     let mut exemptions = Vec::new();
     let mut forward_defaults = Vec::new();
+    let mut output_rules = Vec::new();
     let mut ipv6_input = false;
     for operation in typed(plan) {
         match operation {
@@ -192,6 +222,7 @@ pub(super) fn owned_rules(plan: &TransactionPlan) -> TxResult<Vec<OwnedRule>> {
                 match path {
                     PacketPath::Input => input_rules.push(rule),
                     PacketPath::Forward => forward_rules.push(rule),
+                    PacketPath::Output => output_rules.push(rule),
                 }
             }
             PlanOperation::SetManagedDefault {
@@ -211,6 +242,8 @@ pub(super) fn owned_rules(plan: &TransactionPlan) -> TxResult<Vec<OwnedRule>> {
                 match path {
                     PacketPath::Input => input_defaults.push(rule),
                     PacketPath::Forward => forward_defaults.push(rule),
+                    // `default_action` never governs output.
+                    PacketPath::Output => return Err(backend_error("unsupported typed operation")),
                 }
             }
             PlanOperation::ForwardIngressExemption {
@@ -283,6 +316,23 @@ pub(super) fn owned_rules(plan: &TransactionPlan) -> TxResult<Vec<OwnedRule>> {
             "FORWARD operations without FORWARD connection state",
         ));
     }
+    if has_output_chain(plan) {
+        rules.push(OwnedRule {
+            chain: "output",
+            comment: OUTPUT_ESTABLISHED.into(),
+            expr: super::forward_established_related_expression(),
+        });
+        rules.push(OwnedRule {
+            chain: "output",
+            comment: OUTPUT_LOOPBACK.into(),
+            expr: output_loopback_expression(),
+        });
+        rules.extend(chain_rules("output", output_rules));
+    } else if !output_rules.is_empty() {
+        return Err(backend_error(
+            "OUTPUT operations without OUTPUT connection state",
+        ));
+    }
     Ok(rules)
 }
 
@@ -290,7 +340,9 @@ pub(super) fn owned_rules(plan: &TransactionPlan) -> TxResult<Vec<OwnedRule>> {
 /// except the forms `nft --json list` canonicalizes.
 pub(super) fn listed_rule_matches(actual: &Value, expected: &OwnedRule) -> bool {
     match expected.comment.as_str() {
-        INPUT_ESTABLISHED | FORWARD_ESTABLISHED => verified_established_related_expression(actual),
+        INPUT_ESTABLISHED | FORWARD_ESTABLISHED | OUTPUT_ESTABLISHED => {
+            verified_established_related_expression(actual)
+        }
         INPUT_INVALID | FORWARD_INVALID => verified_invalid_expression(actual),
         INPUT_ICMPV6 => verified_icmpv6_control_expression(actual),
         comment if comment.starts_with(EXEMPTION_PREFIX) => {
@@ -308,10 +360,10 @@ pub(super) fn verify_listing(plan: &TransactionPlan, state: &Value) -> TxResult<
     let objects = state["nftables"]
         .as_array()
         .ok_or(TransactionError::OwnershipChanged)?;
-    let listed_forward_chain = objects
-        .iter()
-        .any(|object| object["chain"]["name"] == "forward");
-    if listed_forward_chain != has_forward_chain(plan) {
+    let listed_chain = |name: &str| objects.iter().any(|object| object["chain"]["name"] == name);
+    if listed_chain("forward") != has_forward_chain(plan)
+        || listed_chain("output") != has_output_chain(plan)
+    {
         return Err(TransactionError::OwnershipChanged);
     }
     let actual = objects
@@ -323,7 +375,7 @@ pub(super) fn verify_listing(plan: &TransactionPlan, state: &Value) -> TxResult<
     }
     // Rules of one chain are listed in order, chains in the order the table
     // lists them; compare chain by chain.
-    for chain in ["input", "forward"] {
+    for chain in ["input", "forward", "output"] {
         let listed = actual
             .iter()
             .filter(|rule| rule["chain"] == chain)
@@ -343,7 +395,7 @@ pub(super) fn verify_listing(plan: &TransactionPlan, state: &Value) -> TxResult<
     }
     if actual
         .iter()
-        .any(|rule| !matches!(rule["chain"].as_str(), Some("input" | "forward")))
+        .any(|rule| !matches!(rule["chain"].as_str(), Some("input" | "forward" | "output")))
     {
         return Err(TransactionError::OwnershipChanged);
     }
@@ -365,6 +417,31 @@ fn forward_resource(family: AddressFamily) -> &'static str {
         AddressFamily::Ipv4 => "manyfw-forward-v4",
         AddressFamily::Ipv6 => "manyfw-forward-v6",
     }
+}
+
+fn output_resource(family: AddressFamily) -> &'static str {
+    match family {
+        AddressFamily::Ipv4 => "manyfw-output-v4",
+        AddressFamily::Ipv6 => "manyfw-output-v6",
+    }
+}
+
+/// An OUTPUT rule's `host:` source: `host:self` matches every source (no
+/// source match), `host:local-address:<ip>` exactly that address.
+fn output_source_ok(source: &Selector, subnets: &[ipnet::IpNet], family: AddressFamily) -> bool {
+    let Selector::Host(id) = source else {
+        return false;
+    };
+    if id == "self" {
+        return subnets.is_empty();
+    }
+    let Some(address) = id
+        .strip_prefix("local-address:")
+        .and_then(|address| address.parse::<std::net::IpAddr>().ok())
+    else {
+        return false;
+    };
+    address.is_ipv4() == (family == AddressFamily::Ipv4) && subnets == [ipnet::IpNet::from(address)]
 }
 
 /// Structural validation of a v2-layout plan: every operation one this
@@ -479,11 +556,18 @@ pub(super) fn validate_structure(
                 managed_resource,
                 destination_subnets,
                 destination_interfaces,
+                excluded_source_interfaces,
                 ..
             } => {
-                let source_ok = match source {
-                    Selector::Any => source_subnets.is_empty() && source_interfaces.is_empty(),
-                    Selector::Cidr(_) | Selector::Zone(_) => {
+                let source_ok = match (source, path) {
+                    // Locally generated traffic (#65 stage 3): OUTPUT only.
+                    (Selector::Host(_), PacketPath::Output) => {
+                        source_interfaces.is_empty()
+                            && output_source_ok(source, source_subnets, *family)
+                    }
+                    (_, PacketPath::Output) | (Selector::Host(_), _) => false,
+                    (Selector::Any, _) => source_subnets.is_empty() && source_interfaces.is_empty(),
+                    (Selector::Cidr(_) | Selector::Zone(_), _) => {
                         !source_subnets.is_empty() || !source_interfaces.is_empty()
                     }
                     _ => false,
@@ -504,6 +588,47 @@ pub(super) fn validate_structure(
                 let network_destination =
                     matches!(destination, Selector::Cidr(_) | Selector::Zone(_));
                 let shape = match path {
+                    // ADR-0007 4.4 and 4.3 (#65 stage 3): `any` matches no
+                    // destination; `cidr:` its networks; a zone its networks
+                    // or output interfaces (or both); `docker:` an allow
+                    // naming the containers' addresses and bridges.
+                    PacketPath::Output => {
+                        let destination_ok = match destination {
+                            Selector::Any => {
+                                destination_subnets.is_empty()
+                                    && destination_interfaces.is_empty()
+                                    && container_targets.is_empty()
+                            }
+                            Selector::Cidr(_) => {
+                                !destination_subnets.is_empty()
+                                    && destination_interfaces.is_empty()
+                                    && container_targets.is_empty()
+                            }
+                            Selector::Zone(_) => {
+                                (!destination_subnets.is_empty()
+                                    || !destination_interfaces.is_empty())
+                                    && container_targets.is_empty()
+                            }
+                            Selector::Docker(_) => {
+                                *action == Action::Allow
+                                    && destination_subnets.is_empty()
+                                    && !destination_interfaces.is_empty()
+                                    && !container_targets.is_empty()
+                                    && container_targets.iter().all(|target| {
+                                        target.address.is_ipv4() == (*family == AddressFamily::Ipv4)
+                                    })
+                            }
+                            _ => false,
+                        };
+                        destination_ok
+                            && matches!(action, Action::Allow | Action::Deny | Action::Reject)
+                            && excluded_source_interfaces.is_empty()
+                            && host_address.is_none()
+                            && host_port.is_none()
+                            && container_port.is_none()
+                            && !requires_conntrack
+                            && publication.is_none()
+                    }
                     PacketPath::Input => {
                         let destination_ok = match destination {
                             Selector::Host(_) => destination_subnets.is_empty(),
@@ -573,10 +698,12 @@ pub(super) fn validate_structure(
         let resource = managed
             .as_deref()
             .ok_or(TransactionError::OwnershipChanged)?;
-        let in_forward_chain = resource.starts_with("manyfw-forward-");
+        let in_owned_chain =
+            resource.starts_with("manyfw-forward-") || resource.starts_with("manyfw-output-");
         if operation.resource != resource
             || (path == PacketPath::Forward && resource != forward_resource(family))
-            || (path == PacketPath::Input && in_forward_chain)
+            || (path == PacketPath::Output && resource != output_resource(family))
+            || (path == PacketPath::Input && in_owned_chain)
         {
             return Err(TransactionError::OwnershipChanged);
         }

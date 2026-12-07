@@ -1,7 +1,7 @@
 use super::{
     ForwardDrift, LiveLinks, NftBackend, STORE, TxResult, backend_error, check_allow_bridges,
     check_forward_docker_targets_with, check_forward_exemptions, discover_live_docker,
-    plan_has_forward_rules, recovery_directory_metadata, verify_forward_nat,
+    plan_has_live_bindings, recovery_directory_metadata, verify_forward_nat,
 };
 use manyfw_core::transaction::{
     TransactionError, TransactionPlan, TransactionRecord, TransactionState,
@@ -73,7 +73,9 @@ pub(crate) fn forward_check() -> Report {
 /// Every binding the confirmed plan's FORWARD state depends on (#65
 /// stage-2 audit), so `in_sync` is never reported for one it did not check:
 /// the schema v2 exemption's container bridges and their links (ifindex
-/// included), the bridges the v2 allows name, the schema v2 INPUT
+/// included), the bridges and container addresses the v2 allows name
+/// (FORWARD allows to published services, and OUTPUT allows to `docker:`
+/// destinations, #65 stage 3), the schema v2 INPUT
 /// derivation of `cidr:`/`zone:` destinations on live routes, then the
 /// Docker publications (and, for allows, their translated targets).
 fn check_forward_bindings(
@@ -125,7 +127,9 @@ fn check_confirmed_plan(
             "cannot verify the confirmed ManyFW-owned table: {error}"
         ));
     }
-    if !plan_has_forward_rules(&record.plan) {
+    // A plan with neither a FORWARD chain nor an OUTPUT allow to a
+    // `docker:` destination (#65 stage 3) has no Docker or bridge binding.
+    if !plan_has_live_bindings(&record.plan) {
         return Report {
             status: Status::NoForwardRules,
             details: vec![],

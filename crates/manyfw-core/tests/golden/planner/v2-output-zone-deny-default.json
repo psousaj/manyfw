@@ -1,0 +1,368 @@
+{
+  "version": 1,
+  "applicability": "Applicable",
+  "operations": [
+    {
+      "ConnectionState": {
+        "path": "forward",
+        "family": "ipv4",
+        "managed_resource": "manyfw-forward-v4"
+      }
+    },
+    {
+      "ConnectionState": {
+        "path": "forward",
+        "family": "ipv6",
+        "managed_resource": "manyfw-forward-v6"
+      }
+    },
+    {
+      "ConnectionState": {
+        "path": "input",
+        "family": "ipv4",
+        "managed_resource": "manyfw-input-v4"
+      }
+    },
+    {
+      "ConnectionState": {
+        "path": "input",
+        "family": "ipv6",
+        "managed_resource": "manyfw-input-v6"
+      }
+    },
+    {
+      "ConnectionState": {
+        "path": "output",
+        "family": "ipv4",
+        "managed_resource": "manyfw-output-v4"
+      }
+    },
+    {
+      "ConnectionState": {
+        "path": "output",
+        "family": "ipv6",
+        "managed_resource": "manyfw-output-v6"
+      }
+    },
+    {
+      "EnsureRule": {
+        "rule_id": "r1",
+        "source": {
+          "Zone": "lan"
+        },
+        "source_interfaces": [
+          {
+            "Exact": "eth0"
+          }
+        ],
+        "source_subnets": [],
+        "destination": {
+          "Host": "self"
+        },
+        "priority": 10,
+        "requires_dnat_original_destination": false,
+        "requires_conntrack": false,
+        "path": "input",
+        "family": "ipv4",
+        "action": "Allow",
+        "protocol": "Tcp",
+        "ports": {
+          "Specific": [
+            {
+              "start": 22,
+              "end": 22
+            }
+          ]
+        },
+        "host_port": null,
+        "container_port": null,
+        "publication": null,
+        "container_targets": [],
+        "host_address": null,
+        "managed_resource": "manyfw-input-v4"
+      }
+    },
+    {
+      "EnsureRule": {
+        "rule_id": "r1",
+        "source": {
+          "Zone": "lan"
+        },
+        "source_interfaces": [
+          {
+            "Exact": "eth0"
+          }
+        ],
+        "source_subnets": [],
+        "destination": {
+          "Host": "self"
+        },
+        "priority": 10,
+        "requires_dnat_original_destination": false,
+        "requires_conntrack": false,
+        "path": "input",
+        "family": "ipv6",
+        "action": "Allow",
+        "protocol": "Tcp",
+        "ports": {
+          "Specific": [
+            {
+              "start": 22,
+              "end": 22
+            }
+          ]
+        },
+        "host_port": null,
+        "container_port": null,
+        "publication": null,
+        "container_targets": [],
+        "host_address": null,
+        "managed_resource": "manyfw-input-v6"
+      }
+    },
+    {
+      "EnsureRule": {
+        "rule_id": "mirror",
+        "source": {
+          "Host": "self"
+        },
+        "source_interfaces": [],
+        "source_subnets": [],
+        "destination": {
+          "Zone": "wan"
+        },
+        "priority": 20,
+        "requires_dnat_original_destination": false,
+        "requires_conntrack": false,
+        "path": "output",
+        "family": "ipv4",
+        "action": "Allow",
+        "protocol": "Tcp",
+        "ports": {
+          "Specific": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ]
+        },
+        "host_port": null,
+        "container_port": null,
+        "publication": null,
+        "container_targets": [],
+        "host_address": null,
+        "managed_resource": "manyfw-output-v4",
+        "destination_subnets": [
+          "203.0.113.0/24"
+        ],
+        "destination_interfaces": [
+          {
+            "Exact": "eth1"
+          }
+        ]
+      }
+    },
+    {
+      "EnsureRule": {
+        "rule_id": "no-https",
+        "source": {
+          "Host": "self"
+        },
+        "source_interfaces": [],
+        "source_subnets": [],
+        "destination": "Any",
+        "priority": 30,
+        "requires_dnat_original_destination": false,
+        "requires_conntrack": false,
+        "path": "output",
+        "family": "ipv4",
+        "action": "Deny",
+        "protocol": "Tcp",
+        "ports": {
+          "Specific": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ]
+        },
+        "host_port": null,
+        "container_port": null,
+        "publication": null,
+        "container_targets": [],
+        "host_address": null,
+        "managed_resource": "manyfw-output-v4"
+      }
+    },
+    {
+      "EnsureRule": {
+        "rule_id": "no-https",
+        "source": {
+          "Host": "self"
+        },
+        "source_interfaces": [],
+        "source_subnets": [],
+        "destination": "Any",
+        "priority": 30,
+        "requires_dnat_original_destination": false,
+        "requires_conntrack": false,
+        "path": "output",
+        "family": "ipv6",
+        "action": "Deny",
+        "protocol": "Tcp",
+        "ports": {
+          "Specific": [
+            {
+              "start": 443,
+              "end": 443
+            }
+          ]
+        },
+        "host_port": null,
+        "container_port": null,
+        "publication": null,
+        "container_targets": [],
+        "host_address": null,
+        "managed_resource": "manyfw-output-v6"
+      }
+    },
+    {
+      "SetManagedDefault": {
+        "action": "Deny",
+        "path": "forward",
+        "family": "ipv4",
+        "managed_resource": "manyfw-forward-v4"
+      }
+    },
+    {
+      "ForwardIngressExemption": {
+        "family": "ipv4",
+        "interfaces": [
+          "docker0",
+          "lo"
+        ],
+        "managed_resource": "manyfw-forward-v4",
+        "bridge_links": [
+          {
+            "name": "docker0",
+            "ifindex": 100
+          }
+        ]
+      }
+    },
+    {
+      "SetManagedDefault": {
+        "action": "Deny",
+        "path": "forward",
+        "family": "ipv6",
+        "managed_resource": "manyfw-forward-v6"
+      }
+    },
+    {
+      "ForwardIngressExemption": {
+        "family": "ipv6",
+        "interfaces": [
+          "docker0",
+          "lo"
+        ],
+        "managed_resource": "manyfw-forward-v6",
+        "bridge_links": [
+          {
+            "name": "docker0",
+            "ifindex": 100
+          }
+        ]
+      }
+    },
+    {
+      "SetManagedDefault": {
+        "action": "Deny",
+        "path": "input",
+        "family": "ipv4",
+        "managed_resource": "manyfw-input-v4"
+      }
+    },
+    {
+      "SetManagedDefault": {
+        "action": "Deny",
+        "path": "input",
+        "family": "ipv6",
+        "managed_resource": "manyfw-input-v6"
+      }
+    }
+  ],
+  "preconditions": {
+    "input_fingerprint": "fnv1a64:c23dedaf9f242373",
+    "observation_generation": 7,
+    "backend_identity": "nftables",
+    "backend_version": "1",
+    "required_hooks": [
+      "input",
+      "forward",
+      "output"
+    ],
+    "required_priorities": [
+      -100,
+      0
+    ],
+    "policy_priorities": [
+      10,
+      20,
+      30
+    ],
+    "backend": "nftables",
+    "mode": "native_nftables"
+  },
+  "ownership": [
+    {
+      "resource": "manyfw-input-v4",
+      "owner": "manyfw",
+      "reason": "ownership is explicitly observed"
+    },
+    {
+      "resource": "manyfw-input-v6",
+      "owner": "manyfw",
+      "reason": "ownership is explicitly observed"
+    },
+    {
+      "resource": "manyfw-forward-v4",
+      "owner": "manyfw",
+      "reason": "planned operation is scoped to the ManyFW ownership boundary"
+    },
+    {
+      "resource": "manyfw-forward-v6",
+      "owner": "manyfw",
+      "reason": "planned operation is scoped to the ManyFW ownership boundary"
+    },
+    {
+      "resource": "manyfw-output-v4",
+      "owner": "manyfw",
+      "reason": "planned operation is scoped to the ManyFW ownership boundary"
+    },
+    {
+      "resource": "manyfw-output-v6",
+      "owner": "manyfw",
+      "reason": "planned operation is scoped to the ManyFW ownership boundary"
+    }
+  ],
+  "unknowns": [],
+  "explanations": [
+    "plan generation is read-only and produces typed diagnostic operations",
+    "native nftables mode is evaluated independently and does not require DOCKER-USER",
+    "ManyFW OUTPUT rules use an independent accept-policy base chain at priority -180 (after conntrack, before mangle and dstnat): established/related traffic and traffic leaving through lo (every destination this host delivers locally) are accepted first, then the rules in priority order (first match); output is accepted unless a rule says otherwise, and default_action never applies to it. The rules match the destination the process addressed: a translation after the chain changes where a packet goes, not what the rule matched. A new deny applies to new connections; established connections survive until they close, and ManyFW never flushes conntrack",
+    "nft runtime: nf_tables=Supported, nft_binary=Supported, nft_version=nftables v1.1.3 (stable), kernel_version=6.8.0",
+    "managed INPUT default-deny exceptions: established/related return traffic, loopback ingress, and ICMPv6 neighbor discovery/router advertisements",
+    "foreign manager resources are preserved and global atomicity is not assumed"
+  ],
+  "output_warnings": [
+    {
+      "rule_id": "no-https",
+      "service": "package_pulls",
+      "families": [
+        "ipv4",
+        "ipv6"
+      ],
+      "detail": "it matches TCP port 443 to any address"
+    }
+  ]
+}

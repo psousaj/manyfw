@@ -557,6 +557,104 @@ and a drop matching only a literal destination this host does not deliver
 locally (Docker's direct-routing drop of the container address) is disjoint
 from its traffic only when this host's addresses and local routes are known.
 
+### Schema v2 OUTPUT (#65 stage 3)
+
+Schema v2 plans OUTPUT rules for `host:` sources (ADR-0007 4.4), decided by
+ManyFW's `output` chain at priority **-180** (after conntrack, before mangle
+and dstnat). Its traffic is locally generated and not local: the chain
+accepts every packet leaving through `lo` (every destination this host
+delivers to itself) before its rules. Decisions 1-8 apply unchanged; three
+further decisions apply to OUTPUT operations only, so INPUT and FORWARD
+analyses, and therefore every v1 and stage-2 result, are unchanged.
+
+| # | Limit | Decision |
+| --- | --- | --- |
+| 15 | The output path of an OUTPUT allow | Modelled: OUTPUT then POSTROUTING, decided at -180, this host's sources |
+| 16 | A destination change before an OUTPUT deny | Fail closed: refused unless provably disjoint |
+| 17 | Rerouting after ManyFW's output chain | Fail closed: the output interface is widened |
+
+**15. The output path (modelled).** An OUTPUT allow's traffic crosses
+OUTPUT, then POSTROUTING (`paths_for(Output)`; chains on hooks the model does
+not place first, as everywhere), and is decided by ManyFW's chain on OUTPUT
+at -180: an OUTPUT chain at -180 or lower, or of unknown priority, runs
+before it (decision 1a: a rewrite there refuses the allow), every later one
+and POSTROUTING after it (decision 1b: a rewrite there widens its field).
+The traffic is the allow's protocol, ports, destination networks (or, for an
+allow to a `docker:` destination, its containers' addresses), output
+interfaces when it names them, conntrack scope, and destination route types
+other than `local`. Its sources follow the owner-confirmed local-origin
+scope decision: this host's local sources when known (the rewrite fallback
+included), every allowed source with the note otherwise. A drop or reject
+anywhere on the path refuses it: an `accept` in ManyFW's chain ends only
+that chain. A `dnat`/`redirect` of its traffic on OUTPUT refuses it
+(decision 3). Soundness: locally generated non-local traffic reaches only
+the OUTPUT and POSTROUTING hooks (it is not looped back), every base chain
+on them is placed by hook and priority with ManyFW's at -180, and decisions
+1-8 hold for any deciding chain. Docker's nat OUTPUT jump is guarded by the
+local destination type (`--dst-type LOCAL`, `fib daddr type local`), which
+the allowed traffic never has, so it never refuses an OUTPUT allow. The
+output interface is decided on OUTPUT and POSTROUTING for OUTPUT
+operations (it is opaque on every other chain, as before); the source
+address is the one the process chose up to the srcnat priority 100 on
+POSTROUTING.
+
+**16. A destination change before the deny (fail closed).** An OUTPUT rule
+matches the destination the process addressed (ADR-0007 4.4 places the chain
+before dstnat for that reason). What runs before ManyFW's chain (OUTPUT at
+priority -180 or lower, an unknown priority, an unplaced hook) can change
+that destination first: an OUTPUT deny's traffic is walked through those
+chains by the path model (main pass, every allow finding suppressed, a
+rewrite followed and widened round after round as for decision 13), and
+each statement it may reach that changes the destination is refused
+(`foreign_translation_bypass`): a destination translation to any target, a
+`redirect`, a destination address or port rewrite, an unknown statement
+(`queue`, NETMAP, an uncorrelated xtables target), or an unresolvable
+transfer. One provably disjoint from the denied traffic (another port,
+protocol, destination network) is admitted. A translation *after* the chain
+(Docker's nat OUTPUT at -100, a foreign dstnat) is not a finding: it
+changes where an allowed packet goes, never what the deny matched, and a
+connection to a published port on one of this host's addresses leaves
+through `lo`, which no OUTPUT rule decides. The exception is a deny that
+names output interfaces (a `zone:` destination with interfaces): it matches
+the route chosen when ManyFW's chain runs, and a destination translation,
+a destination or mark rewrite, or an unknown statement *after* it may make
+the kernel reroute other traffic onto a denied interface; for such a deny
+the OUTPUT chains after -180 are walked too, with its traffic on any output
+interface, and each of those statements its traffic may reach is refused
+("may reroute the traffic"). A listing that cannot be read as a whole
+refuses every OUTPUT deny. Soundness: by induction along the chains before
+-180 in their order, the deny sees the addressed destination unless one of
+the refused statements may have run on its traffic; the widening covers a
+rewrite whose result a later chain translates again; and an output
+interface changes after the chain only through a reroute, which only those
+statements trigger.
+
+**17. Rerouting (fail closed).** A destination or mark change after
+ManyFW's output chain (`ip daddr set`, `meta mark set` on mangle OUTPUT at
+-150, any rewrite of an unknown field) makes the kernel reroute the packet,
+so later chains may see another output interface: the output interface is
+widened (and the class made uncertain) for the rest of that chain and every
+chain that may follow, as decision 1b widens the rewritten field. A drop
+there on another interface is then a possible conflict, never ruled out by
+the interface the allow named.
+
+Negative tests (`crates/manyfw-core/src/backend/paths/tests/output.rs`,
+`crates/manyfw-cli/src/nft_apply/conflict_fixtures.rs`,
+`v2_output_rules_are_analysed_on_the_output_path_of_the_real_hosts`): an
+OUTPUT drop before or after -180 and a POSTROUTING drop refuse an allow
+(not its deny); drops on PREROUTING, INPUT, FORWARD, another port or network,
+a local destination type, or a source this host does not hold do not; an
+interface the allow does not name is disjoint until a mark set on mangle
+reroutes it; a raw OUTPUT rewrite and an OUTPUT DNAT of the allowed traffic
+refuse; Docker's nat OUTPUT jump does not. A destination translation, a
+port rewrite, a redirect at -180, and a `queue` before the chain refuse a
+deny; the same DNAT at -100, a redirect on PREROUTING, one of another port,
+and a foreign drop do not; an unanalysable listing does; a mark set on
+mangle, a DNAT at -100, or an unknown statement after the chain refuse a
+deny naming output interfaces and no other deny. The four captured
+hosts (Docker in both modes, UFW, firewalld) admit both an OUTPUT allow and
+an OUTPUT deny of outbound HTTPS.
+
 Negative tests (`crates/manyfw-cli/src/nft_apply/conflict_fixtures.rs`,
 `v2_*`): a FORWARD drop of the translated traffic, a raw drop of the
 publication before the DNAT, a DNAT to another container, a missing

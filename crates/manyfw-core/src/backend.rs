@@ -25,6 +25,11 @@ pub const MINIMUM_NFT_VERSION: (u32, u32, u32) = (1, 0, 9);
 pub const MINIMUM_KERNEL_VERSION: (u32, u32, u32) = (5, 10, 0);
 pub const MANAGED_DEFAULT_DENY_EXPLANATION: &str = "managed INPUT default-deny exceptions: established/related return traffic, loopback ingress, and ICMPv6 neighbor discovery/router advertisements";
 pub const MANAGED_FORWARD_CHAIN_PRIORITY: i32 = -300;
+/// Priority of ManyFW's owned `output` filter chain (ADR-0007 4.4): after
+/// conntrack (-200), so `ct state` works, and before mangle (-150) and
+/// dstnat (-100), so it sees the destination the process addressed.
+pub const MANAGED_OUTPUT_CHAIN_PRIORITY: i32 = -180;
+pub const MANAGED_OUTPUT_EXPLANATION: &str = "ManyFW OUTPUT rules use an independent accept-policy base chain at priority -180 (after conntrack, before mangle and dstnat): established/related traffic and traffic leaving through lo (every destination this host delivers locally) are accepted first, then the rules in priority order (first match); output is accepted unless a rule says otherwise, and default_action never applies to it. The rules match the destination the process addressed: a translation after the chain changes where a packet goes, not what the rule matched. A new deny applies to new connections; established connections survive until they close, and ManyFW never flushes conntrack";
 pub const IPTABLES_OBSERVATION_METADATA_LIMITATION: &str =
     "iptables-save does not expose reliable hook priority or chain ownership metadata";
 pub const NFTABLES_OWNERSHIP_LIMITATION: &str =
@@ -186,6 +191,10 @@ pub enum AddressFamily {
 pub enum PacketPath {
     Input,
     Forward,
+    /// Locally generated traffic (schema v2 `host:` source, #65 stage 3),
+    /// decided by ManyFW's `output` chain at
+    /// [`MANAGED_OUTPUT_CHAIN_PRIORITY`].
+    Output,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -741,6 +750,224 @@ pub struct DiagnosticPlan {
     /// FORWARD default, so their JSON is unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forward_default_closures: Vec<PublicationClosure>,
+    /// Every explicit OUTPUT deny or reject that may cut DNS, NTP, or HTTP/
+    /// HTTPS package and registry pulls (ADR-0007 4.8): warnings, never
+    /// refusals. Absent from plans without one, so their JSON is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_warnings: Vec<OutputCutWarning>,
+}
+
+/// A service an explicit OUTPUT deny may cut (ADR-0007 4.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputService {
+    /// TCP/UDP 53 to the nameservers in `/etc/resolv.conf`, or to any
+    /// address when the stub resolver is local or the nameservers unknown.
+    Dns,
+    /// UDP 123.
+    Ntp,
+    /// TCP 80/443: HTTP/HTTPS package and registry pulls.
+    PackagePulls,
+}
+
+/// One explicit OUTPUT deny (or reject) that may cut `service`, for the
+/// families it is planned for. Reported before mutation by `plan`, the dry
+/// run, and Apply (which recomputes it from the live `/etc/resolv.conf`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputCutWarning {
+    pub rule_id: String,
+    pub service: OutputService,
+    pub families: Vec<AddressFamily>,
+    /// Why, in words (what the rule matches, and the nameservers it was
+    /// judged against for DNS).
+    pub detail: String,
+}
+
+impl OutputCutWarning {
+    /// One line for the operator.
+    pub fn rendered(&self) -> String {
+        format!(
+            "output deny rule {} may cut {}: {}",
+            self.rule_id,
+            match self.service {
+                OutputService::Dns => "DNS",
+                OutputService::Ntp => "NTP",
+                OutputService::PackagePulls => "HTTP/HTTPS package and registry pulls",
+            },
+            self.detail
+        )
+    }
+}
+
+/// Whether `ports` admits `port` for a transport rule.
+fn ports_admit(ports: &PortScope, port: u16) -> bool {
+    match ports {
+        PortScope::Any => true,
+        PortScope::Specific(ranges) => ranges
+            .iter()
+            .any(|range| range.start <= port && port <= range.end),
+        PortScope::NotApplicable => false,
+    }
+}
+
+/// The ADR-0007 4.8 warnings for every explicit OUTPUT deny or reject in
+/// `operations`, judged against `resolvers` (the observed
+/// `/etc/resolv.conf`) and this host's `local` addresses (a nameserver on
+/// one of them, or on loopback, is a local stub whose upstream servers may
+/// be any address). A deny "may cut" a service when its own match covers
+/// it; an earlier allow that shadows part of it is not subtracted.
+pub fn output_cut_warnings(
+    operations: &[PlanOperation],
+    resolvers: &crate::host::ResolverObservation,
+    local: &[IpAddr],
+) -> Vec<OutputCutWarning> {
+    use crate::host::ResolverObservation;
+    use std::collections::BTreeMap;
+    let mut found = BTreeMap::<(String, OutputService), (BTreeSet<AddressFamily>, String)>::new();
+    for operation in operations {
+        let PlanOperation::EnsureRule {
+            rule_id,
+            path: PacketPath::Output,
+            action: Action::Deny | Action::Reject,
+            family,
+            protocol,
+            ports,
+            destination,
+            destination_subnets,
+            destination_interfaces,
+            container_targets,
+            ..
+        } = operation
+        else {
+            continue;
+        };
+        let what = match destination {
+            Selector::Any => "any address".to_owned(),
+            _ if !destination_subnets.is_empty() => destination_subnets
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ if !destination_interfaces.is_empty() => format!(
+                "any address routed out of {}",
+                destination_interfaces
+                    .iter()
+                    .map(|interface| match interface {
+                        InterfaceSelector::Exact(name) | InterfaceSelector::Glob(name) =>
+                            name.as_str(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            _ => container_targets
+                .iter()
+                .map(|target| target.address.to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        let in_family = |address: &IpAddr| address.is_ipv4() == (*family == AddressFamily::Ipv4);
+        // Whether the rule's destination may hold `address` (a zone of
+        // interfaces only may route to any address).
+        let may_hold = |address: &IpAddr| match destination {
+            Selector::Any => true,
+            _ if !destination_subnets.is_empty() => destination_subnets
+                .iter()
+                .any(|network| network.contains(address)),
+            _ if !destination_interfaces.is_empty() => true,
+            _ => container_targets
+                .iter()
+                .any(|target| target.address == *address),
+        };
+        let mut record = |service, detail: String| {
+            let entry = found
+                .entry((rule_id.clone(), service))
+                .or_insert_with(|| (BTreeSet::new(), detail));
+            entry.0.insert(*family);
+        };
+        let transport = matches!(protocol, Protocol::Tcp | Protocol::Udp);
+        if transport && ports_admit(ports, 53) {
+            let protocol_name = if *protocol == Protocol::Tcp {
+                "TCP"
+            } else {
+                "UDP"
+            };
+            let judged = match resolvers {
+                ResolverObservation::Nameservers(servers) => {
+                    let stub = if servers.is_empty() {
+                        Some("/etc/resolv.conf lists no nameserver, so the resolver defaults to a local one (127.0.0.1)".to_owned())
+                    } else {
+                        servers
+                            .iter()
+                            .find(|server| server.is_loopback() || local.contains(server))
+                            .map(|server| {
+                                format!(
+                                    "the stub resolver in /etc/resolv.conf ({server}) is local, so its upstream servers may be any address"
+                                )
+                            })
+                    };
+                    match stub {
+                        Some(note) => Some(note),
+                        None => {
+                            let held = servers
+                                .iter()
+                                .filter(|server| in_family(server) && may_hold(server))
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>();
+                            (!held.is_empty()).then(|| {
+                                format!(
+                                    "it covers the nameserver(s) {} of /etc/resolv.conf",
+                                    held.join(", ")
+                                )
+                            })
+                        }
+                    }
+                }
+                ResolverObservation::Unreadable(reason) => Some(format!(
+                    "/etc/resolv.conf could not be read ({reason}), so the nameservers may be any address"
+                )),
+                ResolverObservation::NotObserved => Some(
+                    "/etc/resolv.conf was not observed, so the nameservers may be any address"
+                        .to_owned(),
+                ),
+            };
+            if let Some(note) = judged {
+                record(
+                    OutputService::Dns,
+                    format!("it matches {protocol_name} port 53 to {what}; {note}"),
+                );
+            }
+        }
+        if *protocol == Protocol::Udp && ports_admit(ports, 123) {
+            record(
+                OutputService::Ntp,
+                format!("it matches UDP port 123 to {what}"),
+            );
+        }
+        if *protocol == Protocol::Tcp && (ports_admit(ports, 80) || ports_admit(ports, 443)) {
+            record(
+                OutputService::PackagePulls,
+                format!(
+                    "it matches TCP port {} to {what}",
+                    match (ports_admit(ports, 80), ports_admit(ports, 443)) {
+                        (true, true) => "80 and 443",
+                        (true, false) => "80",
+                        _ => "443",
+                    }
+                ),
+            );
+        }
+    }
+    found
+        .into_iter()
+        .map(
+            |((rule_id, service), (families, detail))| OutputCutWarning {
+                rule_id,
+                service,
+                families: families.into_iter().collect(),
+                detail,
+            },
+        )
+        .collect()
 }
 
 /// One Docker publication a v2 FORWARD deny default closes.
@@ -1499,6 +1726,32 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         // destinations only); empty for every other path.
         let mut destinations: Vec<DestinationMatch> = Vec::new();
         let paths = match &rule.destination {
+            // Locally generated traffic (#65 stage 3): OUTPUT only.
+            _ if matches!(rule.source, Selector::Host(_)) => {
+                let (paths, matches) = v2_output_paths(
+                    &input.policy,
+                    rule,
+                    &docker_snapshot,
+                    &host_snapshot,
+                    &mut reasons,
+                    &mut unknowns,
+                );
+                destinations = matches;
+                paths
+            }
+            // ADR-0007 4.2: `any` is a destination only with a `host:`
+            // source (validation refuses it; a hand-built input too).
+            Selector::Any => {
+                let detail = format!(
+                    "rule {}: the bare selector any is a destination only with a host: source; name host:self or a specific destination",
+                    rule.id
+                );
+                reasons.push(BlockReason::Unknown {
+                    detail: detail.clone(),
+                });
+                unknowns.push(detail);
+                Vec::new()
+            }
             Selector::Host(selector) if selector.starts_with("local-address:") => {
                 let address = selector
                     .strip_prefix("local-address:")
@@ -1717,26 +1970,26 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                     unknowns.push(limitation.clone());
                 }
             }
-            let hook = match path {
-                PacketPath::Input => Hook::Input,
-                PacketPath::Forward => Hook::Forward,
-            };
+            let hook = hook_for_path(path);
             required_hooks.insert(hook);
-            let hook_state = match hook {
-                Hook::Input => backend.capabilities.input_hook,
-                Hook::Forward => backend.capabilities.forward_hook,
-                _ => CapabilityState::Unsupported,
-            };
-            require_capability(
-                &mut reasons,
-                &mut unknowns,
-                if path == PacketPath::Input {
-                    "input_hook"
-                } else {
-                    "forward_hook"
-                },
-                hook_state,
-            );
+            // The OUTPUT hook has no capability of its own: its evidence is
+            // the observed hook itself (a base chain on it, with its
+            // priority), required below as for every hook.
+            match path {
+                PacketPath::Input => require_capability(
+                    &mut reasons,
+                    &mut unknowns,
+                    "input_hook",
+                    backend.capabilities.input_hook,
+                ),
+                PacketPath::Forward => require_capability(
+                    &mut reasons,
+                    &mut unknowns,
+                    "forward_hook",
+                    backend.capabilities.forward_hook,
+                ),
+                PacketPath::Output => {}
+            }
             let observed_hook = backend.observation.hooks.iter().find(|h| h.hook == hook);
             match observed_hook {
                 None => reasons.push(BlockReason::MissingHook { hook }),
@@ -1906,7 +2159,10 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         .iter()
         .filter_map(operation_scope)
         .collect::<BTreeSet<_>>();
-    managed_scopes.retain(|(path, _)| *path != PacketPath::Forward);
+    // The default governs INPUT here (and FORWARD below, for a v2 deny);
+    // never OUTPUT, which is accepted unless a rule says otherwise
+    // (ADR-0007 4.5, owner direction).
+    managed_scopes.retain(|(path, _)| *path == PacketPath::Input);
     if managed_scopes.is_empty() {
         managed_scopes.extend(
             backend
@@ -1914,7 +2170,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 .resources
                 .iter()
                 .filter(|resource| {
-                    resource.path != PacketPath::Forward
+                    resource.path == PacketPath::Input
                         && resource.ownership == Ownership::Manyfw
                         && resource_supports_operation(
                             resource,
@@ -1929,7 +2185,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     if input.policy.default_action == Action::Allow {
         managed_scopes.extend(operations.iter().filter_map(|operation| match operation {
             PlanOperation::EnsureRule {
-                path: PacketPath::Forward,
+                path: PacketPath::Forward | PacketPath::Output,
                 family,
                 ..
             } => Some((PacketPath::Input, *family)),
@@ -2082,7 +2338,14 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                             || (v2 && is_owned_forward_operation(operation)))
                 })
                 && backend.capabilities.ownership_boundary == CapabilityState::Supported;
-            if matches == 0 && !new_forward_chain {
+            let new_output_chain = path == PacketPath::Output
+                && v2
+                && operations.iter().any(|operation| {
+                    operation_scope(operation) == Some((path, family))
+                        && is_owned_output_operation(operation)
+                })
+                && backend.capabilities.ownership_boundary == CapabilityState::Supported;
+            if matches == 0 && !new_forward_chain && !new_output_chain {
                 reasons.push(BlockReason::Unknown {
                     detail: format!(
                         "no ManyFW-owned resource was observed for {:?} {:?}",
@@ -2115,7 +2378,14 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                     path: PacketPath::Forward,
                     ..
                 }
-            )
+            ) || (v2
+                && matches!(
+                    operation,
+                    PlanOperation::EnsureRule {
+                        path: PacketPath::Output,
+                        ..
+                    }
+                ))
         });
     if !(operations.is_empty() || owned_resource_observed || forward_drop_creates_owned_scope) {
         reasons.push(BlockReason::Unknown {
@@ -2296,6 +2566,17 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             MANAGED_FORWARD_CHAIN_PRIORITY
         ));
     }
+    if operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PlanOperation::EnsureRule {
+                path: PacketPath::Output,
+                ..
+            }
+        )
+    }) {
+        explanations.push(MANAGED_OUTPUT_EXPLANATION.into());
+    }
     if backend.observation.backend == BackendKind::Nftables {
         explanations.push(
             backend
@@ -2341,9 +2622,20 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     explanations.extend(conflict_analysis.informational);
     explanations.extend(ordering_notes);
     let forward_default_closures = publication_closures(&operations, &docker_snapshot);
+    let output_warnings = output_cut_warnings(
+        &operations,
+        &host_snapshot.resolvers,
+        &host_snapshot
+            .addresses
+            .records
+            .iter()
+            .map(|record| record.address)
+            .collect::<Vec<_>>(),
+    );
     DiagnosticPlan {
         local_source_advisories,
         forward_default_closures,
+        output_warnings,
         version: PLAN_VERSION,
         applicability,
         operations,
@@ -2498,6 +2790,10 @@ fn block_rule_notes(
 }
 
 fn foreign_hook_relevant(path: PacketPath, hook: Hook) -> bool {
+    if path == PacketPath::Output {
+        // Locally generated traffic crosses OUTPUT then POSTROUTING.
+        return matches!(hook, Hook::Unknown | Hook::Output | Hook::Postrouting);
+    }
     hook == Hook::Unknown
         || hook == Hook::Prerouting
         || hook == hook_for_path(path)
@@ -2508,6 +2804,7 @@ fn hook_for_path(path: PacketPath) -> Hook {
     match path {
         PacketPath::Input => Hook::Input,
         PacketPath::Forward => Hook::Forward,
+        PacketPath::Output => Hook::Output,
     }
 }
 
@@ -2773,6 +3070,12 @@ fn rule_source_subnets(
             .zones
             .get(name)
             .map(|zone| zone.subnets.clone())
+            .unwrap_or_default(),
+        // A `host:local-address:<ip>` source (OUTPUT): that one address.
+        Selector::Host(id) => id
+            .strip_prefix(crate::policy_v2::HOST_LOCAL_ADDRESS_PREFIX)
+            .and_then(|address| address.parse::<IpAddr>().ok())
+            .map(|address| vec![ipnet::IpNet::from(address)])
             .unwrap_or_default(),
         _ => Vec::new(),
     };
@@ -3065,9 +3368,10 @@ fn plan_v2_chain_state(
         .iter()
         .filter_map(operation_scope)
         .collect::<BTreeSet<_>>();
-    // Connection state matches conntrack states in every chain, and the
-    // input chain's loopback exception an ingress interface: the same
-    // capabilities an explicit rule with those matches requires.
+    // Connection state matches conntrack states in every chain, the input
+    // chain's loopback exception an ingress interface, and the output
+    // chain's an output interface: the same capabilities an explicit rule
+    // with those matches requires.
     if !scopes.is_empty() {
         require_capability(
             reasons,
@@ -3076,7 +3380,10 @@ fn plan_v2_chain_state(
             backend.capabilities.conntrack,
         );
     }
-    if scopes.iter().any(|(path, _)| *path == PacketPath::Input) {
+    if scopes
+        .iter()
+        .any(|(path, _)| matches!(path, PacketPath::Input | PacketPath::Output))
+    {
         require_capability(
             reasons,
             unknowns,
@@ -3361,10 +3668,7 @@ fn resource_supports_operation(
     family: AddressFamily,
     mode: BackendMode,
 ) -> bool {
-    let expected_hook = match path {
-        PacketPath::Input => Hook::Input,
-        PacketPath::Forward => Hook::Forward,
-    };
+    let expected_hook = hook_for_path(path);
     resource.path == path
         && resource.family == family
         && resource.hook == Some(expected_hook)
@@ -3437,6 +3741,24 @@ fn is_forward_drop_operation(operation: &PlanOperation) -> bool {
         .is_some_and(|managed| managed.starts_with("manyfw-forward-"))
 }
 
+/// The chain ManyFW creates for `path` when a plan needs it, named by its
+/// managed resource (`manyfw-<chain>-v4`/`-v6`); `None` for INPUT, whose
+/// resource is observed.
+fn owned_chain_name(path: PacketPath) -> Option<&'static str> {
+    match path {
+        PacketPath::Input => None,
+        PacketPath::Forward => Some("forward"),
+        PacketPath::Output => Some("output"),
+    }
+}
+
+/// An operation of ManyFW's own output chain (schema v2, #65 stage 3).
+fn is_owned_output_operation(operation: &PlanOperation) -> bool {
+    operation_scope(operation).is_some_and(|(path, _)| path == PacketPath::Output)
+        && operation_managed_resource(operation)
+            .is_some_and(|managed| managed.starts_with("manyfw-output-"))
+}
+
 /// An operation of ManyFW's own forward chain (any kind, schema v2).
 fn is_owned_forward_operation(operation: &PlanOperation) -> bool {
     operation_scope(operation).is_some_and(|(path, _)| path == PacketPath::Forward)
@@ -3449,9 +3771,11 @@ fn managed_resource_for_scope(
     path: PacketPath,
     family: AddressFamily,
 ) -> Option<String> {
-    if path == PacketPath::Forward {
+    // ManyFW's own forward and output chains (`manyfw-forward-*`,
+    // `manyfw-output-*`), created by the plan that needs them.
+    if let Some(chain) = owned_chain_name(path) {
         return Some(format!(
-            "manyfw-forward-{}",
+            "manyfw-{chain}-{}",
             match family {
                 AddressFamily::Ipv4 => "v4",
                 AddressFamily::Ipv6 => "v6",
@@ -3634,6 +3958,8 @@ fn v2_only_rule_shape(
 /// A selector shape only schema v2 plans (ADR-0007 4.4, #65 stage 2).
 fn v2_schema_shape(source: &Selector, destination: &Selector) -> Option<&'static str> {
     match (source, destination) {
+        (Selector::Host(_), _) => Some("a host: source (locally generated traffic, OUTPUT)"),
+        (_, Selector::Any) => Some("an any destination"),
         (Selector::Any, _) => Some("an any source"),
         (_, Selector::Zone(_)) => Some("a zone: destination"),
         (_, Selector::Cidr(_)) => Some("a cidr: destination"),
@@ -3663,6 +3989,9 @@ pub(crate) fn v2_layout_operation(operation: &PlanOperation) -> Option<String> {
             if !destination_subnets.is_empty() || !destination_interfaces.is_empty() {
                 return Some(format!("rule {rule_id}: a destination network match"));
             }
+            if *path == PacketPath::Output {
+                return Some(format!("rule {rule_id}: an OUTPUT rule"));
+            }
             (*path == PacketPath::Forward && *action != Action::Deny)
                 .then(|| format!("rule {rule_id}: a FORWARD {action:?}"))
         }
@@ -3680,6 +4009,15 @@ pub(crate) fn v2_layout_operation(operation: &PlanOperation) -> Option<String> {
 /// would match every destination: never valid, whatever the layout.
 pub(crate) fn missing_destination_match(operation: &PlanOperation) -> Option<String> {
     match operation {
+        // On OUTPUT a destination zone of interfaces only is matched by
+        // its output interfaces (ADR-0007 4.3).
+        PlanOperation::EnsureRule {
+            path: PacketPath::Output,
+            destination: Selector::Zone(_),
+            destination_subnets,
+            destination_interfaces,
+            ..
+        } if !destination_subnets.is_empty() || !destination_interfaces.is_empty() => None,
         PlanOperation::EnsureRule {
             rule_id,
             destination: Selector::Cidr(_) | Selector::Zone(_),
@@ -3690,6 +4028,66 @@ pub(crate) fn missing_destination_match(operation: &PlanOperation) -> Option<Str
         )),
         _ => None,
     }
+}
+
+/// The OUTPUT shape rules (ADR-0007 4.2, 4.4; #65 stage 3) for a planned
+/// operation, whatever produced it: a `host:` source is planned on OUTPUT
+/// only, and OUTPUT carries only `host:` sources; an `any` destination
+/// needs a `host:` source; a `host:` source never has a `host:`
+/// destination (local to local); an OUTPUT rule to a `docker:` destination
+/// is an allow that names its containers' addresses and bridges; an OUTPUT
+/// rule matches no ingress interface and no publication.
+pub(crate) fn output_shape_violation(operation: &PlanOperation) -> Option<String> {
+    let PlanOperation::EnsureRule {
+        rule_id,
+        source,
+        destination,
+        path,
+        action,
+        source_interfaces,
+        excluded_source_interfaces,
+        container_targets,
+        destination_interfaces,
+        host_port,
+        container_port,
+        publication,
+        host_address,
+        ..
+    } = operation
+    else {
+        return None;
+    };
+    let host_source = matches!(source, Selector::Host(_));
+    let output = *path == PacketPath::Output;
+    let violation = if host_source && !output {
+        "a host: source is planned on OUTPUT only"
+    } else if output && !host_source {
+        "an OUTPUT rule needs a host: source"
+    } else if matches!(destination, Selector::Any) && !host_source {
+        "an any destination needs a host: source"
+    } else if host_source && matches!(destination, Selector::Host(_)) {
+        "a host: source to a host: destination is local-to-local traffic"
+    } else if output
+        && matches!(destination, Selector::Docker(_))
+        && (*action != Action::Allow
+            || container_targets.is_empty()
+            || destination_interfaces.is_empty())
+    {
+        "an OUTPUT rule to a docker: destination is an allow naming its containers' addresses and bridges"
+    } else if output
+        && (!source_interfaces.is_empty()
+            || !excluded_source_interfaces.is_empty()
+            || host_port.is_some()
+            || container_port.is_some()
+            || publication.is_some()
+            || host_address.is_some()
+            || (!matches!(destination, Selector::Docker(_)) && !container_targets.is_empty()))
+    {
+        "an OUTPUT rule matches no ingress interface and no publication"
+    } else {
+        return None;
+    };
+    Some(format!("rule {rule_id}: {violation}"))
 }
 
 /// The same guard for a planned operation, whatever produced it: transaction
@@ -3717,11 +4115,10 @@ fn v2_only_selector_shape(
     destination: &Selector,
 ) -> Option<(u32, String)> {
     let (stage, shape) = match (source, destination) {
-        (Selector::Host(_), _) => (3, "a host: source (locally generated traffic, OUTPUT)"),
-        (_, Selector::Any) => (3, "an any destination (OUTPUT)"),
         (Selector::Docker(_), _) => (5, "a docker: source"),
-        // Stage 2 (an `any` source, a `zone:`/`cidr:` destination) is
-        // planned for schema v2 policies.
+        // Stages 2 and 3 (an `any` source, a `zone:`/`cidr:` destination, a
+        // `host:` source and an `any` destination on OUTPUT) are planned for
+        // schema v2 policies.
         _ => return None,
     };
     Some((
@@ -3737,18 +4134,258 @@ fn unresolved_v2_host(policy: &NormalizedPolicy, rule: &crate::Rule) -> Option<S
     if policy.version < 2 {
         return None;
     }
-    match &rule.destination {
-        Selector::Host(id)
-            if id != crate::policy_v2::HOST_SELF
-                && !id.starts_with(crate::policy_v2::HOST_LOCAL_ADDRESS_PREFIX) =>
-        {
-            Some(format!(
-                "rule {}: host selector host:{id} is unresolved; schema v2 resolves only host:self and host:local-address:<ip>",
-                rule.id
-            ))
+    [&rule.source, &rule.destination]
+        .into_iter()
+        .find_map(|selector| match selector {
+            Selector::Host(id)
+                if id != crate::policy_v2::HOST_SELF
+                    && !id.starts_with(crate::policy_v2::HOST_LOCAL_ADDRESS_PREFIX) =>
+            {
+                Some(format!(
+                    "rule {}: host selector host:{id} is unresolved; schema v2 resolves only host:self and host:local-address:<ip>",
+                    rule.id
+                ))
+            }
+            _ => None,
+        })
+}
+
+/// The OUTPUT paths of a schema v2 rule with a `host:` source (ADR-0007
+/// 4.4, #65 stage 3): locally generated traffic, one operation per family
+/// the protocol, the source, and the destination share, decided by
+/// ManyFW's `output` chain. Each path carries its destination match:
+///
+/// - `any`: every address (no destination match);
+/// - `cidr:`/`zone:`: the destination networks of the family and (zone) its
+///   interfaces as output interfaces, ANDed (4.3); a zone of interfaces
+///   only matches its output interfaces;
+/// - `docker:`: an *allow* only, to the identity's running containers
+///   addressed directly: their observed addresses of the family (`daddr`)
+///   routed out of their correlated bridges (`oifname`), with the rule's
+///   protocol and ports as the container's own ports. There is no DNAT on
+///   that path. A deny or reject is refused: it would match container
+///   addresses, which a recreated container does not keep, and the
+///   container's publications stay reachable from this host through `lo`,
+///   which the chain accepts before its rules. A host-network container is
+///   local-to-local traffic, refused like `host:` destinations.
+///
+/// A `host:` destination is local-to-local and refused.
+fn v2_output_paths(
+    policy: &NormalizedPolicy,
+    rule: &crate::Rule,
+    docker: &docker::DockerDiscoveryResult,
+    host: &crate::host::HostNetworkObservation,
+    reasons: &mut Vec<BlockReason>,
+    unknowns: &mut Vec<String>,
+) -> (Vec<RulePath>, Vec<DestinationMatch>) {
+    let mut refuse = |detail: String| {
+        reasons.push(BlockReason::Unknown {
+            detail: detail.clone(),
+        });
+        unknowns.push(detail);
+    };
+    let family_of = |address: &IpAddr| {
+        if address.is_ipv4() {
+            AddressFamily::Ipv4
+        } else {
+            AddressFamily::Ipv6
         }
-        _ => None,
+    };
+    let both = BTreeSet::from([AddressFamily::Ipv4, AddressFamily::Ipv6]);
+    let mut families = match rule.protocol {
+        Protocol::Icmp => BTreeSet::from([AddressFamily::Ipv4]),
+        Protocol::Icmpv6 => BTreeSet::from([AddressFamily::Ipv6]),
+        Protocol::Tcp | Protocol::Udp => both.clone(),
+    };
+    // A `host:local-address:<ip>` source is one observed address of this
+    // host, matched by source address; `host:self` matches every source.
+    if let Selector::Host(id) = &rule.source {
+        if let Some(text) = id.strip_prefix(crate::policy_v2::HOST_LOCAL_ADDRESS_PREFIX) {
+            let address = text.parse::<IpAddr>().ok().filter(|address| {
+                crate::policy_v2::is_unicast_local_address(*address)
+                    && host
+                        .addresses
+                        .records
+                        .iter()
+                        .any(|record| record.address == *address)
+            });
+            let Some(address) = address else {
+                refuse(format!(
+                    "local Host address binding for rule {} is missing, invalid, or family-incompatible",
+                    rule.id
+                ));
+                return (Vec::new(), Vec::new());
+            };
+            families.retain(|family| *family == family_of(&address));
+        }
     }
+    let no_family = |refuse: &mut dyn FnMut(String)| {
+        refuse(format!(
+            "rule {}: its protocol, source, and destination share no address family, so it matches nothing",
+            rule.id
+        ));
+    };
+    let mut paths = Vec::new();
+    let mut matches = Vec::new();
+    match &rule.destination {
+        Selector::Host(_) => {
+            refuse(format!(
+                "rule {}: a host: source to a host: destination is local-to-local traffic, which ManyFW does not plan (ADR-0007 4.4)",
+                rule.id
+            ));
+        }
+        Selector::Any => {
+            for family in families {
+                paths.push((
+                    family,
+                    PacketPath::Output,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                ));
+                matches.push((Vec::new(), Vec::new()));
+            }
+        }
+        Selector::Cidr(_) | Selector::Zone(_) => {
+            let (subnets, interfaces) = match &rule.destination {
+                Selector::Cidr(network) => (vec![*network], Vec::new()),
+                Selector::Zone(name) => match policy.zones.get(name) {
+                    Some(zone) => (zone.subnets.clone(), zone.interfaces.clone()),
+                    None => {
+                        refuse(format!(
+                            "rule {}: destination zone {name} is unknown",
+                            rule.id
+                        ));
+                        return (Vec::new(), Vec::new());
+                    }
+                },
+                _ => unreachable!("matched above"),
+            };
+            if subnets.is_empty() && interfaces.is_empty() {
+                refuse(format!(
+                    "rule {}: its destination zone names neither interfaces nor subnets",
+                    rule.id
+                ));
+                return (Vec::new(), Vec::new());
+            }
+            for family in families {
+                let family_subnets = subnets
+                    .iter()
+                    .filter(|network| network.addr().is_ipv4() == (family == AddressFamily::Ipv4))
+                    .copied()
+                    .collect::<Vec<_>>();
+                // A zone with subnets has only their families; one of
+                // interfaces only spans both.
+                if !subnets.is_empty() && family_subnets.is_empty() {
+                    continue;
+                }
+                paths.push((
+                    family,
+                    PacketPath::Output,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                ));
+                matches.push((family_subnets, interfaces.clone()));
+            }
+            if paths.is_empty() {
+                no_family(&mut refuse);
+            }
+        }
+        Selector::Docker(selector) => {
+            if rule.action != Action::Allow {
+                refuse(format!(
+                    "rule {}: an OUTPUT {:?} to docker:{} is refused: it would match the container's current addresses, which a recreated container does not keep, and its publications stay reachable from this host through lo; deny the Docker network's subnet with a cidr: destination instead",
+                    rule.id,
+                    rule.action,
+                    selector.strip_prefix("docker:").unwrap_or(selector)
+                ));
+                return (Vec::new(), Vec::new());
+            }
+            let containers = docker
+                .containers
+                .iter()
+                .filter(|container| {
+                    container.operational_status == docker::OperationalStatus::Running
+                        && container.lifecycle == docker::LifecycleState::Running
+                        && container.logical_identity.as_ref().is_some_and(|identity| {
+                            identity.value == *selector
+                                || identity.value == format!("docker:{selector}")
+                        })
+                })
+                .collect::<Vec<_>>();
+            if containers
+                .iter()
+                .any(|container| container.network_mode == docker::NetworkMode::Host)
+            {
+                refuse(format!(
+                    "rule {}: docker:{} runs in the host network namespace, so traffic from this host to it is local-to-local, which ManyFW does not plan",
+                    rule.id,
+                    selector.strip_prefix("docker:").unwrap_or(selector)
+                ));
+                return (Vec::new(), Vec::new());
+            }
+            let addresses = containers
+                .iter()
+                .flat_map(|container| {
+                    container
+                        .observed_endpoints
+                        .iter()
+                        .filter(move |endpoint| endpoint.instance_id == container.instance.id)
+                })
+                .flat_map(|endpoint| endpoint.container_addresses.iter())
+                .map(|target| ((target.network.clone(), target.address), target.clone()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into_values()
+                .collect::<Vec<_>>();
+            if addresses.is_empty() {
+                refuse(format!(
+                    "rule {}: no address of docker:{} is observed (Docker reports a container's addresses with its publications), so an OUTPUT allow to it cannot be matched",
+                    rule.id,
+                    selector.strip_prefix("docker:").unwrap_or(selector)
+                ));
+                return (Vec::new(), Vec::new());
+            }
+            for family in families {
+                let targets = addresses
+                    .iter()
+                    .filter(|target| family_of(&target.address) == family)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if targets.is_empty() {
+                    continue;
+                }
+                let bridges = container_bridges(docker, host, &targets);
+                if bridges.is_empty() {
+                    refuse(format!(
+                        "rule {}: the bridge of the network(s) of docker:{} cannot be resolved and correlated with its link, and an OUTPUT allow to it names that bridge; rediscover with Docker's networks observed",
+                        rule.id,
+                        selector.strip_prefix("docker:").unwrap_or(selector)
+                    ));
+                    return (Vec::new(), Vec::new());
+                }
+                paths.push((family, PacketPath::Output, None, None, None, None, targets));
+                matches.push((Vec::new(), bridges));
+            }
+            if paths.is_empty() {
+                no_family(&mut refuse);
+            }
+        }
+        Selector::Identity(name) => {
+            refuse(format!(
+                "rule {}: identity selector identity:{name} is unresolved",
+                rule.id
+            ));
+        }
+    }
+    if paths.is_empty() && matches!(rule.destination, Selector::Any) {
+        no_family(&mut refuse);
+    }
+    (paths, matches)
 }
 
 trait RuleExtensions {

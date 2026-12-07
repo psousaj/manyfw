@@ -751,3 +751,73 @@ fn an_unidentified_container_still_blocks_a_v2_plan() {
         );
     }
 }
+
+/// #65 stage 3: `output-deny-bundle`'s projection over the same captured
+/// Docker hosts (each with Docker's nat OUTPUT chain, so the OUTPUT hook is
+/// observed): its input is applicable, plans the deny on OUTPUT only, and
+/// carries the DNS warning a local stub resolver calls for.
+#[test]
+fn output_deny_producer_inputs_are_applicable_in_both_docker_modes() {
+    use manyfw_core::backend::{OutputService, PacketPath, PlanOperation};
+    use manyfw_test_harness::output_deny;
+    for mode in &MODES {
+        let (mut backend, listing) = captured_backend(mode, Leftovers::Keep);
+        docker_forward::project_proved_facts(
+            &mut backend,
+            &ProvedFacts {
+                owned_chains: owned_chains(&listing),
+                forward_probe: true,
+                v2_probe: true,
+                verified_dnat: Vec::new(),
+            },
+        );
+        let mut observation = snapshot(mode);
+        let mut host = observation.host();
+        host.resolvers = manyfw_core::host::ResolverObservation::Nameservers(vec![
+            "127.0.0.53".parse().unwrap(),
+        ]);
+        observation =
+            manyfw_core::snapshot::ObservationSnapshot::compose(observation.docker(), host);
+        let input = PlannerInput {
+            policy: output_deny::policy("198.18.51.2/32".parse().unwrap(), &[53, 18090]),
+            observation,
+            backend,
+        };
+        let plan = Planner::plan(&input);
+        assert_eq!(
+            plan.applicability,
+            PlanApplicability::Applicable,
+            "{}: {:#?}",
+            mode.name,
+            plan.unknowns
+        );
+        let rules = plan
+            .operations
+            .iter()
+            .filter_map(|operation| match operation {
+                PlanOperation::EnsureRule { path, family, .. } => Some((*path, *family)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rules,
+            vec![(
+                PacketPath::Output,
+                manyfw_core::backend::AddressFamily::Ipv4
+            )],
+            "{}",
+            mode.name
+        );
+        assert_eq!(plan.output_warnings.len(), 1, "{}", mode.name);
+        assert_eq!(plan.output_warnings[0].rule_id, output_deny::RULE_ID);
+        assert_eq!(plan.output_warnings[0].service, OutputService::Dns);
+        manyfw_core::transaction::TransactionPlan::from_planner_input(
+            &input,
+            "mfw-test".into(),
+            "manyfw-test".into(),
+            "fingerprint".into(),
+            60,
+        )
+        .unwrap_or_else(|error| panic!("{}: {error}", mode.name));
+    }
+}

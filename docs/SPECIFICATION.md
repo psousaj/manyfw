@@ -26,8 +26,9 @@ established/related traffic first, then drops matching published flows by
 their conntrack original publication (`ct status dnat`, original host address
 when named, host port, protocol). For schema v1 plans, FORWARD allows,
 FORWARD default actions, and OUTPUT rules remain refused; schema v2 plans
-FORWARD allows and the FORWARD default (#65 stage 2, below), still only in
-disposable KVM guests, and OUTPUT stays refused. The earlier
+FORWARD allows and the FORWARD default (#65 stage 2, below) and OUTPUT
+rules of `host:` sources (#65 stage 3, below), still only in disposable KVM
+guests. The earlier
 `experimental-forward` build feature is gone: the default build applies these
 drops under the same guest, root, supervisor, and confirmation gates as INPUT
 rules. This
@@ -41,8 +42,8 @@ details below describe that accepted experimental shape, not broader
 acceptance. In schema v1, CIDR
 selectors remain source-only; arbitrary destination CIDRs are unsupported and
 refused. [Schema version 2](#schema-version-2) adds destination CIDRs and
-other shapes; the planner plans those of #65 stage 2 (INPUT and FORWARD) and
-refuses the others until the stage that implements them.
+other shapes; the planner plans those of #65 stages 2 (INPUT and FORWARD)
+and 3 (OUTPUT) and refuses the others until the stage that implements them.
 
 ## Schema version
 
@@ -277,10 +278,11 @@ Schema version 2 is the policy model of
 [ADR-0007](adr/0007-host-enforcement.md) (#65). Stage 1 added its parsing,
 validation, and normalization; stage 2 plans and applies its INPUT and
 FORWARD shapes (chain derivation, FORWARD allows, the FORWARD default, and
-connection state). The planner still blocks the shapes of later stages
-(OUTPUT, NAT, `docker:` sources; see
-[Planning v2 policies](#planning-v2-policies)). Apply stays restricted to
-marked disposable KVM guests.
+connection state); stage 3 its OUTPUT shapes (`host:` sources, `any`
+destinations, the owned output chain; see [OUTPUT](#output-adr-0007-44-45-48-65-stage-3)).
+The planner still blocks the shapes of later stages (NAT, `docker:`
+sources; see [Planning v2 policies](#planning-v2-policies)). Apply stays
+restricted to marked disposable KVM guests.
 
 ```toml
 version = 2
@@ -404,26 +406,32 @@ becomes a transaction, whatever its plan claims.
 
 | Shape | Stage |
 | --- | --- |
-| `host:` source, or `any` destination (OUTPUT) | 3 |
 | any `[[nat]]` entry | 4 |
 | `docker:` source | 5 |
 
-A stage-2 shape (an `any` source, a `zone:` or `cidr:` destination) under a
-v1 label is refused as needing schema version 2: v1 has no chain layout for
-it. A hand-built v2 `reject` default (validation never produces one) is
+A stage-2 or stage-3 shape (an `any` source, a `zone:` or `cidr:`
+destination, a `host:` source, an `any` destination) under a v1 label is
+refused as needing schema version 2: v1 has no chain layout for it. A hand-built v2 `reject` default (validation never produces one) is
 blocked as an invalid default with no default operation, and so is any
 default under a policy version other than 1 or 2. A v2 host id other than
-`host:self` or `host:local-address:<ip>` is blocked as an unresolved
-`BlockReason::Unknown`. Transaction conversion and execution validation also
-refuse a schema v2 operation in a plan without the v2 chain layout (no
-`ConnectionState` operation), and a `zone:`/`cidr:` destination operation
-that carries no destination networks.
+`host:self` or `host:local-address:<ip>` (as a source or a destination) is
+blocked as an unresolved `BlockReason::Unknown`. Transaction conversion and
+execution validation also refuse a schema v2 operation in a plan without the
+v2 chain layout (no `ConnectionState` operation), a `zone:`/`cidr:`
+destination operation that carries no destination networks (on OUTPUT a
+destination zone may name output interfaces only), and an operation of
+another shape than OUTPUT's: a `host:` source off OUTPUT, an OUTPUT
+operation without one, an `any` destination without one, a `host:` source
+to a `host:` destination, an OUTPUT rule to a `docker:` destination other
+than an allow naming its containers' addresses and bridges, and an OUTPUT
+rule matching an ingress interface or a publication.
 
 **Chain derivation (ADR-0007 4.4, stage 2).** The policy never names chains:
 
 | Source \ destination | `host:` | `docker:` | `cidr:` / `zone:` |
 | --- | --- | --- | --- |
 | `zone:`, `cidr:`, `any` | INPUT, as v1 | FORWARD on each DNAT'd publication; a drop also on INPUT for the identity's host-network containers (an allow to those is refused) | FORWARD, matched by the destination's networks of the family and (zone) its interfaces as output interfaces; plus INPUT, matched by the destination networks, unless they provably cannot be delivered to this host |
+| `host:` (stage 3) | refused (local to local) | OUTPUT, an allow only (see [OUTPUT](#output-adr-0007-44-45-48-65-stage-3)) | OUTPUT; an `any` destination too |
 
 - **Families.** A rule matches the families its protocol (ICMP is IPv4,
   ICMPv6 IPv6, TCP and UDP both) and its source share. A source that names
@@ -666,11 +674,123 @@ neither). Apply and `apply --dry-run`:
 links, allow bridges and targets, the INPUT derivation on live routes, the
 publications) and reports `drifted`, or `unknown` when one cannot be read;
 it never reports `in_sync` for one it did not check. Owned tables in this
-layout are a new recovery semantics (`publication-v1+fence-v1+chains-v4`;
-`chains-v2` was the stage-2 build before its audit and `chains-v3` the build
-before a v2 allow could exclude its DNAT's ingress bridge, whose records this
-build does not recover automatically);
+layout are a new recovery semantics (`publication-v1+fence-v1+chains-v5`;
+`chains-v2` was the stage-2 build before its audit, `chains-v3` the build
+before a v2 allow could exclude its DNAT's ingress bridge, and `chains-v4`
+the build before the output chain (#65 stage 3), whose records this build
+does not recover automatically);
 upgrades stay quiescent.
+
+### OUTPUT (ADR-0007 4.4, 4.5, 4.8; #65 stage 3)
+
+A schema v2 rule with a `host:` source is locally generated traffic and is
+planned on OUTPUT only, one operation per family its protocol, its source,
+and its destination share (`ConnectionState` with `path: output`; owned
+resources `manyfw-output-v4`/`-v6`):
+
+- **Source.** `host:self` matches every source (no source match);
+  `host:local-address:<ip>` matches exactly that address (`ip`/`ip6
+  saddr`), which must be an observed local address of the host snapshot.
+- **Destination.** `any` matches every address (no destination match);
+  `cidr:` its network; a `zone:` its networks of the family and its
+  interfaces as output interfaces (`oifname`), ANDed, or its output
+  interfaces alone when it lists no subnets (ADR-0007 4.3; only INPUT
+  refuses such a zone). A `host:` destination is local to local and refused
+  (validation refuses it, and so does the planner for a hand-built input),
+  as is an `any` destination without a `host:` source.
+- **`docker:` destination.** An *allow* only, matching the identity's
+  running containers addressed directly: their observed addresses of the
+  family (`ip`/`ip6 daddr`, as Docker reports them with their
+  publications) routed out of their correlated bridges (`oifname`, the same
+  correlation as FORWARD allows), with the rule's protocol and ports as the
+  containers' own ports. There is no DNAT on that path. A connection to a
+  published port on one of this host's addresses leaves through `lo`
+  (local destination), which the chain accepts before its rules; Docker's
+  OUTPUT translation happens after the chain. A *deny* or *reject* is
+  refused: it would match the containers' current addresses, which a
+  recreated container does not keep, and their publications stay reachable
+  through `lo`; deny the Docker network's subnet with a `cidr:` destination
+  instead. A host-network container is local to local and refused; a
+  container with no observed address (no publication) or an unresolved
+  bridge is refused. Apply, `apply --dry-run`, and `forward-check`
+  revalidate the live attachments `(network, address)` and their bridges
+  (names and ifindexes) like a FORWARD allow's; drift refuses or is
+  reported, never `in_sync` unchecked.
+- **Hook.** OUTPUT has no capability field: its evidence is the observed
+  hook itself, a base chain on it with its priority (a host without any is
+  blocked, `MissingHook { hook: Output }`, as for FORWARD). Connection state
+  needs `conntrack` and the loopback accept `interface_matching`.
+
+The owned `output` chain is a `policy accept` filter base chain at priority
+**-180** (after conntrack at -200, so `ct state` works; before mangle at -150
+and dstnat at -100, so it sees the destination the process addressed):
+`ct state established,related accept`, `oifname "lo" accept`, then the
+OUTPUT rules in the planner's order (priority, then rule id; first match).
+It has **no default rule**: output is accepted unless a rule says
+otherwise, and `default_action` governs inbound and forwarded traffic only
+(a plan never carries an OUTPUT `SetManagedDefault`; under an allow default
+the families of OUTPUT rules still get their INPUT default, as FORWARD
+rules do). Every destination this host delivers to itself leaves through
+`lo` and is never decided by an OUTPUT rule. OUTPUT `reject` is allowed (the
+local socket gets the ICMP error). The rules match the destination the
+process addressed: a translation after the chain changes where a packet
+goes, not what the rule matched. A new deny applies to new connections;
+established connections survive until they close, and ManyFW never flushes
+conntrack. The plan says so in its explanations.
+
+**Conflict analysis** (`docs/specs/nftables-by-default.md`, decisions
+15-17): an OUTPUT allow is analysed on the output path (OUTPUT, then
+POSTROUTING, and unplaced hooks first), decided by ManyFW's chain at -180,
+with this host's local sources as its sources; a foreign drop anywhere on
+that path refuses it, as do a destination translation of its traffic and
+any rewrite before -180. An OUTPUT deny is refused when something that may
+run before ManyFW's chain (OUTPUT at priority -180 or lower, an unknown
+priority, an unplaced hook) may change the destination its traffic
+addressed: a destination translation or rewrite (any target), an unknown
+statement such as `queue`, or an unresolvable transfer; chains after -180
+never change what it matched, except for a deny that names output
+interfaces (a `zone:` destination with interfaces), which matches the route
+chosen at -180: a destination translation, a destination or mark rewrite,
+or an unknown statement after the chain may reroute other traffic onto a
+denied interface and refuses it.
+
+**Warnings (ADR-0007 4.8).** An explicit OUTPUT deny or reject is reported,
+never refused, when its own match covers (an earlier allow is not
+subtracted):
+
+- DNS: TCP/UDP 53 to the nameservers of `/etc/resolv.conf`, or to any
+  address when the stub resolver is local (a nameserver on loopback or on
+  one of the host's addresses, or a resolv.conf that lists none, whose
+  resolver library then uses 127.0.0.1) or the nameservers are unknown (the
+  file unreadable, or not observed);
+- NTP: UDP 123, any address;
+- HTTP/HTTPS package and registry pulls: TCP 80 or 443, any address.
+
+The host snapshot records `/etc/resolv.conf` read-only
+(`resolvers`: `Nameservers([...])`, an IPv6 zone index dropped, or
+`Unreadable(reason)`; absent from older snapshots, which read as not
+observed, and omitted when not observed so their JSON is unchanged).
+`plan` lists the warnings in the plan (`output_warnings`: rule id, service
+`dns`/`ntp`/`package_pulls`, families, detail; absent without one). Apply
+and `apply --dry-run` recompute them from the **live** `/etc/resolv.conf`
+before any change, print each in `warnings` with a note (OUTPUT denies apply
+to new connections; traffic to this host through `lo` is never denied; the
+recovery path needs no network: the deadline rolls back locally), and list
+them typed in `output_warnings` (absent without one). A plan without an
+OUTPUT deny reads no resolv.conf at Apply.
+
+**Apply and verification.** The apply batch creates the output chain only
+for a plan with an OUTPUT rule. Live verification, interrupted-recovery
+verification, the checkpoint and restore grammar, and the owned-table
+ownership check accept it only in the v2 layout (with the input invalid
+drop) and only as emitted: the chain at -180 on the output hook,
+established/related, loopback, then at least one rule and nothing else (no
+default; no ingress interface, `ct status`, or `ct original` match in an
+OUTPUT rule). Typed admission refuses an OUTPUT operation in another
+resource, an OUTPUT scope without its connection state (or connection state
+without an OUTPUT rule), and an OUTPUT default. The live chain-ordering
+check counts ManyFW's own output chain on the OUTPUT hook. Owned tables
+with an output chain are recovery semantics `chains-v5`.
 
 ### Migrating from v1
 
@@ -1015,12 +1135,13 @@ there is no repository-relative default policy path.
   Upgrades must be quiescent: no pending transaction, and the recovery
   supervisor restarted on the installed binary before the next Apply. Every
   transaction records the recovery semantics it was created under
-  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v4`; `chains-v2`
+  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v5`; `chains-v2`
   since #65 stage 2, when owned tables may carry the schema v2 layout,
   `chains-v3` since its audit changed that layout: a v2 allow's translated
   target, the exemption's bound bridge links, the whole-order checkpoint
-  grammar, and `chains-v4` since a v2 allow may exclude its DNAT's ingress
-  bridge, `meta iifname != B`), and the worker's
+  grammar, `chains-v4` since a v2 allow may exclude its DNAT's ingress
+  bridge, `meta iifname != B`, and `chains-v5` since #65 stage 3, when an
+  owned table may carry the output chain at priority -180), and the worker's
   arm acknowledgement carries the same semantics with its package version
   and the SHA-256 of its running executable; Apply refuses, before changing
   anything, unless all three match its own. Automatic recovery does not
@@ -1121,10 +1242,11 @@ stable.
   disposable-KVM scope described in the security and architecture documents;
   it is not supported on development or production hosts.
 - Reachability proofs or claims that a policy protects a host.
-- Planning or enforcing the schema v2 constructs of later stages (OUTPUT,
-  NAT, `docker:` sources): #65 stages 3–5. Stage 2 (INPUT and FORWARD
-  derivation, FORWARD allows and default, connection state) is implemented
-  for disposable KVM guests only; its KVM evidence is pending.
+- Planning or enforcing the schema v2 constructs of later stages (NAT,
+  `docker:` sources): #65 stages 4–5. Stage 2 (INPUT and FORWARD
+  derivation, FORWARD allows and default, connection state) and stage 3
+  (OUTPUT) are implemented for disposable KVM guests only; their KVM
+  evidence is pending.
 
 Future planners must verify target resolution, backend capabilities, effective
 managed scope, unresolved overlaps, and ownership boundaries before producing

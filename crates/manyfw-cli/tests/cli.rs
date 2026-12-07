@@ -745,5 +745,6 @@ fn plan_input_blocks_a_v2_policy_with_v2_only_shapes() {
         .iter()
         .filter_map(|reason| reason["NotYetSupported"]["stage"].as_u64())
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(stages, std::collections::BTreeSet::from([3, 4, 5]));
+    // Stage 3 (OUTPUT) is planned; NAT and `docker:` sources stay blocked.
+    assert_eq!(stages, std::collections::BTreeSet::from([4, 5]));
 }

@@ -65,6 +65,7 @@ pub fn host_observation() -> host::HostNetworkObservation {
         tailscale: host_dimension(Vec::new()),
         diagnostics: Vec::new(),
         nonlocal_bind: Default::default(),
+        resolvers: Default::default(),
     }
 }
 

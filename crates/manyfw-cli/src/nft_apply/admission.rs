@@ -64,6 +64,10 @@ impl AdmissionProbe for NftBackend {
         }
         check_nft_json(&artifact.document)
     }
+
+    fn live_resolvers(&self) -> manyfw_core::host::ResolverObservation {
+        manyfw_linux::resolvers()
+    }
 }
 
 /// Read-only counterpart of Apply's recovery-storage preparation, arm

@@ -3965,6 +3965,8 @@ fn v2_shapes_under_a_v1_label_are_refused_as_needing_schema_v2() {
         ("any", "host:self"),
         ("zone:lan", "cidr:192.0.2.0/24"),
         ("zone:lan", "zone:lan"),
+        ("host:self", "cidr:192.0.2.0/24"),
+        ("host:self", "any"),
     ] {
         let mut policy = v2_policy(&v2_rule(source, destination, "allow"));
         policy.version = 1;
@@ -3991,10 +3993,8 @@ fn v2_shapes_under_a_v1_label_are_refused_as_needing_schema_v2() {
 
 #[test]
 fn planner_keeps_blocking_the_shapes_of_later_stages() {
+    // Stage 3 (OUTPUT) is planned; `docker:` sources stay blocked.
     for (source, destination, action, stage) in [
-        ("host:self", "cidr:192.0.2.0/24", "deny", 3),
-        ("host:self", "any", "deny", 3),
-        ("host:self", "docker:web", "allow", 3),
         ("docker:web", "host:self", "allow", 5),
         ("docker:web", "cidr:192.0.2.0/24", "allow", 5),
     ] {
@@ -4142,18 +4142,9 @@ fn v2_planner_refuses_a_limited_broadcast_local_address_that_v1_keeps_planning()
 /// The shapes of later stages, as (source, destination, stage).
 fn later_stage_shapes() -> Vec<(Selector, Selector, u32)> {
     let cidr = || Selector::Cidr("192.0.2.0/24".parse().unwrap());
-    let zone = || Selector::Zone("lan".into());
     let host = || Selector::Host("self".into());
     let docker = || Selector::Docker("web".into());
-    vec![
-        (host(), cidr(), 3),
-        (host(), zone(), 3),
-        (host(), docker(), 3),
-        (host(), Selector::Any, 3),
-        (zone(), Selector::Any, 3),
-        (docker(), host(), 5),
-        (docker(), cidr(), 5),
-    ]
+    vec![(docker(), host(), 5), (docker(), cidr(), 5)]
 }
 
 fn convert_plan(
@@ -4360,6 +4351,108 @@ fn v2_golden_input(name: &str) -> PlannerInput {
                 &[("bridge", "docker0"), ("web_net", "br-0123456789ab")],
             )
         }
+        // #65 stage 3: OUTPUT denies under an allow default (input default
+        // allow, no FORWARD tail); the DNS deny warns because the
+        // nameservers were not observed.
+        "v2-output-deny-allow-default" => {
+            let mut fixture = input(CapabilityState::Supported);
+            fixture.policy = v2_policy(&format!(
+                "{}\n{}\n{}",
+                v2_rule("zone:lan", "host:self", "allow"),
+                v2_rule("host:self", "any", "deny")
+                    .replace("id = \"r1\"", "id = \"no-smtp\"")
+                    .replace("ports = [22]", "ports = [25]")
+                    .replace("priority = 10", "priority = 20"),
+                v2_rule("host:self", "cidr:198.51.100.0/24", "deny")
+                    .replace("id = \"r1\"", "id = \"no-dns\"")
+                    .replace("protocol = \"tcp\"", "protocol = \"udp\"")
+                    .replace("ports = [22]", "ports = [53]")
+                    .replace("priority = 10", "priority = 30"),
+            ));
+            fixture.backend.observation.hooks.push(HookObservation {
+                hook: Hook::Output,
+                priority: Some(-100),
+                present: CapabilityState::Supported,
+            });
+            with_known_local_sources(fixture, &["192.0.2.1"])
+        }
+        // #65 stage 3: an OUTPUT allow to a `docker:` destination (its
+        // container addressed directly on its bridge) before a broader
+        // deny of the same port.
+        "v2-output-docker-allow" => {
+            let mut fixture = planner_golden_input("docker-native-nftables");
+            fixture.policy.version = 2;
+            fixture.policy.default_action = Action::Allow;
+            let allow = Rule {
+                id: "to-web".into(),
+                source: Selector::Host("self".into()),
+                destination: Selector::Docker("web".into()),
+                protocol: Protocol::Tcp,
+                ports: PortScope::Specific(vec![PortRange {
+                    start: 8080,
+                    end: 8080,
+                }]),
+                action: Action::Allow,
+                priority: 10,
+            };
+            let deny = Rule {
+                id: "no-8080".into(),
+                destination: Selector::Any,
+                action: Action::Deny,
+                priority: 20,
+                ..allow.clone()
+            };
+            fixture.policy.rules = vec![allow, deny];
+            fixture.backend.observation.hooks.push(HookObservation {
+                hook: Hook::Output,
+                priority: Some(-100),
+                present: CapabilityState::Supported,
+            });
+            with_docker_networks(fixture, &[("bridge", "docker0")])
+        }
+        // #65 stage 3: a first-match OUTPUT allow to a zone before a broader
+        // deny, under a deny default (INPUT and FORWARD closed, output not);
+        // the HTTPS deny warns (it covers no DNS, so the local stub resolver
+        // adds none).
+        "v2-output-zone-deny-default" => {
+            let zones = "[zones.wan]\ninterfaces = [\"eth1\"]\nsubnets = [\"203.0.113.0/24\"]\n";
+            let mut fixture = input(CapabilityState::Supported);
+            fixture.policy = v2_policy_with(
+                "deny",
+                zones,
+                &format!(
+                    "{}\n{}\n{}",
+                    v2_rule("zone:lan", "host:self", "allow"),
+                    v2_rule("host:self", "zone:wan", "allow")
+                        .replace("id = \"r1\"", "id = \"mirror\"")
+                        .replace("ports = [22]", "ports = [443]")
+                        .replace("priority = 10", "priority = 20"),
+                    v2_rule("host:self", "any", "deny")
+                        .replace("id = \"r1\"", "id = \"no-https\"")
+                        .replace("ports = [22]", "ports = [443]")
+                        .replace("priority = 10", "priority = 30"),
+                ),
+            );
+            fixture.backend.observation.hooks.push(HookObservation {
+                hook: Hook::Output,
+                priority: Some(-100),
+                present: CapabilityState::Supported,
+            });
+            let fixture = with_known_local_sources(
+                with_docker_networks(fixture, &[("bridge", "docker0")]),
+                &["192.0.2.1"],
+            );
+            let mut host = fixture.observation.host();
+            host.resolvers =
+                crate::host::ResolverObservation::Nameservers(vec!["127.0.0.53".parse().unwrap()]);
+            PlannerInput {
+                observation: snapshot::ObservationSnapshot::compose(
+                    fixture.observation.docker(),
+                    host,
+                ),
+                ..fixture
+            }
+        }
         _ => panic!("unknown v2 golden scenario {name}"),
     }
 }
@@ -4369,6 +4462,9 @@ fn v2_planner_scenarios_match_versioned_golden_artifacts() {
     for name in [
         "v2-forward-cidr-deny-default",
         "v2-docker-allow-deny-default",
+        "v2-output-deny-allow-default",
+        "v2-output-zone-deny-default",
+        "v2-output-docker-allow",
     ] {
         let plan = Planner::plan(&v2_golden_input(name));
         assert_eq!(
@@ -4677,3 +4773,5 @@ fn closures_use_one_attachment_at_a_time_and_the_emitted_rule_order() {
         ClosureCoverage::Reopened
     );
 }
+
+mod output;
