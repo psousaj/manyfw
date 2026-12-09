@@ -3,7 +3,9 @@
 
 mod firewall;
 mod netlink;
+pub mod nft_probe;
 mod procfs;
+mod proved;
 mod trust;
 
 pub use firewall::{
@@ -13,6 +15,10 @@ pub use firewall::{
     nft_foreign_ruleset, observe_captured_firewall, observe_firewall, observe_iptables_nft_dumps,
     observe_legacy_firewall, parse_nft_rule_observations, verify_docker_nat_captured,
     verify_docker_nat_evidence_captured, verify_docker_nat_mapping,
+};
+pub use proved::{
+    ObservedFacts, ProvedFacts, hooks_without_foreign_chains, project_observed_facts,
+    project_proved_facts,
 };
 pub use trust::executable_trust_violation;
 

@@ -12,6 +12,14 @@ chmod 0600 /run/manyfw-issue24/manyfw-batches.log
 caller_cmd=$(tr '\0' ' ' </proc/"$PPID"/cmdline 2>/dev/null || true)
 manyfw_caller=no
 [[ "$caller_cmd" == *manyfw* ]] && manyfw_caller=yes
+# A check-only invocation (`nft --check`, the capability probe of #65 stage 6)
+# never commits. Its archived copy is tagged, so that the batch validator
+# accepts it only for the throwaway `inet manyfw_probe_<digits>` table and
+# never as a mutation of ManyFW's table or of any other.
+archive_tag=
+for arg in "$@"; do
+    [[ "$arg" == --check || "$arg" == -c ]] && archive_tag='CHECK-ONLY '
+done
 batch_has_table_action() {
     python3 - "$1" "$2" <<'PY'
 import json, pathlib, re, sys
@@ -109,10 +117,13 @@ for ((i = 1; i < $#; i++)); do
     fi
 done
 if [[ -n "$batch_file" && "$batch_file" != - && -f "$batch_file" ]]; then
+    printf '%s' "$archive_tag" >>/run/manyfw-issue24/batches.log
     cat "$batch_file" >>/run/manyfw-issue24/batches.log
     printf '\n' >>/run/manyfw-issue24/batches.log
     if [[ "$manyfw_caller" == yes ]]; then
+        printf '%s' "$archive_tag" >>/run/manyfw-issue24/manyfw-batches.log
         cat "$batch_file" >>/run/manyfw-issue24/manyfw-batches.log
+        printf '%s' "$archive_tag" >>/var/log/manyfw-issue24/production-batches.log
         cat "$batch_file" >>/var/log/manyfw-issue24/production-batches.log
         printf '\n' >>/var/log/manyfw-issue24/production-batches.log
         printf '\n' >>/run/manyfw-issue24/manyfw-batches.log
@@ -127,10 +138,13 @@ if [[ "$batch_file" == - ]]; then
     batch=$(mktemp /run/manyfw-issue24/nft-batch.XXXXXX)
     trap 'rm -f -- "$batch"' EXIT
     cat >"$batch"
+    printf '%s' "$archive_tag" >>/run/manyfw-issue24/batches.log
     cat "$batch" >>/run/manyfw-issue24/batches.log
     printf '\n' >>/run/manyfw-issue24/batches.log
     if [[ "$manyfw_caller" == yes ]]; then
+        printf '%s' "$archive_tag" >>/run/manyfw-issue24/manyfw-batches.log
         cat "$batch" >>/run/manyfw-issue24/manyfw-batches.log
+        printf '%s' "$archive_tag" >>/var/log/manyfw-issue24/production-batches.log
         cat "$batch" >>/var/log/manyfw-issue24/production-batches.log
         printf '\n' >>/var/log/manyfw-issue24/production-batches.log
         printf '\n' >>/run/manyfw-issue24/manyfw-batches.log

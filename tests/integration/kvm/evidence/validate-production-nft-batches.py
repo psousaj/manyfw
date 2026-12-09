@@ -25,6 +25,11 @@ ENTITY_OPERATIONS = {
 SOURCE_SET = re.compile(r"docker_src_[0-9a-f]{16}_(v4|v6)_(a|b)")
 # The kernel-enforced lifetime of every element (DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS).
 ELEMENT_TIMEOUT = 30
+# A check-only batch (#65 stage 6): the capability probe's `nft --check`, which
+# never commits. The test shim tags its archived copy with this prefix; the
+# batch names only the throwaway table `inet manyfw_probe_<digits>`.
+CHECK_TAG = "CHECK-ONLY "
+PROBE_TABLE = re.compile(r"manyfw_probe_[0-9]+")
 ENTITY_FIELDS = {
     "table": {"family", "name", "comment", "flags", "handle"},
     "chain": {
@@ -71,7 +76,17 @@ def _valid_elements(elements, family, operation):
     return True
 
 
-def _decode_operation(command):
+def _is_production_table(name):
+    return name == "manyfw"
+
+
+def _is_probe_table(name):
+    return isinstance(name, str) and PROBE_TABLE.fullmatch(name) is not None
+
+
+def _decode_operation(command, owned=_is_production_table, by_handle=True):
+    """Decodes one command of a batch whose objects live in a table `owned`
+    accepts: ManyFW's own, or (for a tagged check-only batch) the probe's."""
     if not isinstance(command, dict) or len(command) != 1:
         return None
     operation, body = next(iter(command.items()))
@@ -87,7 +102,10 @@ def _decode_operation(command):
     if entity == "table":
         if operation == "delete" and "name" not in details:
             # ManyFW deletes its verified table by kernel handle only; nft
-            # would resolve a present name instead of the handle.
+            # would resolve a present name instead of the handle. A probe
+            # table is never deleted by handle: it is never created.
+            if not by_handle:
+                return None
             handle = details.get("handle")
             if set(details) != {"family", "handle"} or type(handle) is not int or handle <= 0:
                 return None
@@ -95,7 +113,7 @@ def _decode_operation(command):
         if not isinstance(details.get("name"), str) or not details["name"]:
             return None
     else:
-        if details.get("table") != "manyfw":
+        if not owned(details.get("table")):
             return None
         named = "chain" if entity == "rule" else "name"
         if not isinstance(details.get(named), str):
@@ -156,6 +174,34 @@ def _is_manyfw_operation(operation, entity, details):
     return details.get("table") == "manyfw"
 
 
+def _is_probe_operation(operation, entity, details):
+    if entity == "table":
+        return _is_probe_table(details.get("name"))
+    return _is_probe_table(details.get("table"))
+
+
+def _validate_check_only(number, transaction):
+    """A tagged check-only batch: the capability probe, which `nft --check`
+    parses and evaluates but never commits. It may create (`add`/`create`)
+    objects of ONE `inet manyfw_probe_<digits>` table, the table itself first
+    or among them, and delete only that table by name; nothing else is
+    accepted behind the tag, so the tag cannot carry a mutation of ManyFW's
+    table, of a foreign one, or a flush."""
+    tables = set()
+    for command in transaction["nftables"]:
+        decoded = _decode_operation(command, owned=_is_probe_table, by_handle=False)
+        if decoded is None or not _is_probe_operation(*decoded):
+            raise ValueError(
+                f"production batch archive line {number} has an invalid check-only operation"
+            )
+        operation, entity, details = decoded
+        tables.add(details["name"] if entity == "table" else details["table"])
+    if len(tables) != 1:
+        raise ValueError(
+            f"production batch archive line {number} has a check-only batch of several tables"
+        )
+
+
 def validate(text):
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines:
@@ -163,6 +209,9 @@ def validate(text):
 
     has_manyfw_transaction = False
     for number, line in enumerate(lines, 1):
+        check_only = line.startswith(CHECK_TAG)
+        if check_only:
+            line = line[len(CHECK_TAG):]
         try:
             transaction = json.loads(line)
         except json.JSONDecodeError as error:
@@ -178,6 +227,15 @@ def validate(text):
             raise ValueError(
                 f"production batch archive line {number} has an invalid nftables batch envelope"
             )
+        if check_only:
+            for command in transaction["nftables"]:
+                if isinstance(command, dict) and "flush" in command:
+                    raise ValueError(
+                        "production batch archive contains an nftables flush operation"
+                    )
+            _validate_check_only(number, transaction)
+            # A probe is no ManyFW transaction: it does not count as one.
+            continue
         for index, command in enumerate(transaction["nftables"]):
             if isinstance(command, dict) and "flush" in command:
                 raise ValueError("production batch archive contains an nftables flush operation")

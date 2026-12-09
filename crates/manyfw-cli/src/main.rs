@@ -5,6 +5,7 @@ use std::path::PathBuf;
 mod docker_engine;
 mod dry_run;
 mod nft_apply;
+mod observe;
 
 #[derive(Parser)]
 #[command(

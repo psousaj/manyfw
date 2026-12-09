@@ -37,14 +37,14 @@ pub(crate) struct NftBackend;
 /// A verified ManyFW-owned table listing: the canonical (counter- and
 /// handle-free) JSON and the kernel handle of the verified marked table.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct OwnedTable {
-    canonical: String,
+pub(crate) struct OwnedTable {
+    pub(crate) canonical: String,
     handle: Option<u64>,
 }
 
 /// Verifies a `nft --json list table inet manyfw` document and extracts the
 /// kernel handle from the same marked table object that passed verification.
-fn inspect_owned_table_json(mut value: serde_json::Value) -> TxResult<OwnedTable> {
+pub(crate) fn inspect_owned_table_json(mut value: serde_json::Value) -> TxResult<OwnedTable> {
     verify_owned_table_json(&value)?;
     let handle = value["nftables"]
         .as_array()
@@ -322,7 +322,7 @@ fn classify_owned_table(
 
 /// The verified owned table inside a whole-ruleset listing, with the handle
 /// that listing reports for it; `None` when the listing has no ManyFW table.
-fn owned_table_in_ruleset(ruleset: &serde_json::Value) -> TxResult<Option<OwnedTable>> {
+pub(crate) fn owned_table_in_ruleset(ruleset: &serde_json::Value) -> TxResult<Option<OwnedTable>> {
     let owned = ruleset["nftables"]
         .as_array()
         .ok_or_else(|| backend_error("nftables ruleset lacks object list"))?
@@ -924,7 +924,9 @@ const CAPTURE_ATTEMPTS: usize = 3;
 /// two listings) is read again, [`CAPTURE_ATTEMPTS`] times in all; each
 /// attempt is checked whole, so an inconsistent one is never used, and a
 /// ruleset that keeps changing is refused with the last attempt's reason.
-fn capture(scope: manyfw_linux::CaptureScope) -> TxResult<manyfw_linux::CapturedFirewall> {
+pub(crate) fn capture(
+    scope: manyfw_linux::CaptureScope,
+) -> TxResult<manyfw_linux::CapturedFirewall> {
     capture_with(scope, manyfw_linux::capture_firewall)
 }
 
@@ -4107,7 +4109,7 @@ fn expected_rule_expression_in(
     Ok(json!(expressions))
 }
 
-fn is_owned_object(entry: &serde_json::Value) -> bool {
+pub(crate) fn is_owned_object(entry: &serde_json::Value) -> bool {
     entry.as_object().is_some_and(|objects| {
         objects.iter().any(|(kind, object)| {
             object["family"] == "inet"
@@ -4300,7 +4302,7 @@ fn absent_reboot_fingerprint(mut ruleset: serde_json::Value) -> TxResult<String>
     Ok(fingerprint(&serialized))
 }
 
-fn verify_owned_table_json(value: &serde_json::Value) -> TxResult<()> {
+pub(crate) fn verify_owned_table_json(value: &serde_json::Value) -> TxResult<()> {
     let objects = value["nftables"]
         .as_array()
         .ok_or_else(|| backend_error("ManyFW JSON lacks nftables objects"))?;
@@ -6327,7 +6329,7 @@ fn kvm_guest_detected() -> bool {
         false
     }
 }
-const ROOT_REQUIRED: &str = "this command requires root and ManyFW never elevates itself: run it as `sudo manyfw <command>`. If sudo cannot find manyfw, install the root-owned system copy with `install.sh --system`";
+pub(crate) const ROOT_REQUIRED: &str = "this command requires root and ManyFW never elevates itself: run it as `sudo manyfw <command>`. If sudo cannot find manyfw, install the root-owned system copy with `install.sh --system`";
 
 fn running_executable_trust_violation() -> Option<String> {
     match std::env::current_exe() {
