@@ -896,3 +896,64 @@ fn a_shared_namespace_or_an_unobserved_network_id_refuses_the_source() {
     forged.networks[0].id = String::new();
     assert!(!forged.is_well_formed());
 }
+
+/// The planner emits the two output-bound forms and `docker_source_forward_bounds`
+/// reads each in its own form: a negative allow's exclusion list, a zone
+/// allow's positive outputs (never an empty exclusion list).
+#[test]
+fn the_planned_forward_allows_yield_a_bound_in_their_own_form() {
+    let bounds_of = |fixture: &PlannerInput| {
+        let plan = Planner::plan(fixture);
+        assert_applicable(&plan);
+        docker_source_forward_bounds(&plan.operations)
+            .into_values()
+            .next()
+            .unwrap()
+    };
+    let negative = bounds_of(&source_fixture(
+        "deny",
+        &source_rule("cidr:198.51.100.0/24", 443),
+    ));
+    assert_eq!(
+        negative,
+        vec![ForwardOutputBound::ExcludesBridges(vec![
+            WEB_NET_BRIDGE.to_owned(),
+            "docker0".to_owned()
+        ])]
+    );
+    let mut zone = source_fixture("deny", "");
+    zone.policy = v2_policy_with(
+        "deny",
+        "[zones.wan]\ninterfaces = [\"eth1\"]\nsubnets = [\"203.0.113.0/24\"]\n",
+        &source_rule("zone:wan", 443),
+    );
+    assert_eq!(
+        bounds_of(&zone),
+        vec![ForwardOutputBound::OnlyOutputs(vec!["eth1".to_owned()])]
+    );
+    // A zone and a CIDR allow sharing the identity's set: one bound each.
+    let mut both = source_fixture("deny", "");
+    both.policy = v2_policy_with(
+        "deny",
+        "[zones.wan]\ninterfaces = [\"eth1\"]\nsubnets = [\"203.0.113.0/24\"]\n",
+        &format!(
+            "{}{}",
+            source_rule("zone:wan", 443),
+            source_rule("cidr:198.51.100.0/24", 443)
+                .replace("id = \"web-out\"", "id = \"web-out2\"")
+                .replace("priority = 10", "priority = 11")
+        ),
+    );
+    let bounds = bounds_of(&both);
+    assert_eq!(bounds.len(), 2, "{bounds:?}");
+    assert!(
+        bounds
+            .iter()
+            .any(|bound| matches!(bound, ForwardOutputBound::OnlyOutputs(_)))
+    );
+    assert!(
+        bounds
+            .iter()
+            .any(|bound| matches!(bound, ForwardOutputBound::ExcludesBridges(_)))
+    );
+}

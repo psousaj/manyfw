@@ -915,3 +915,156 @@ fn forward_check_reports_drift_for_a_new_bridge_a_sharer_and_a_recreated_network
     assert_eq!(report.status, Status::Drifted, "{:?}", report.details);
     assert!(report.details[0].contains("has ID recreated-id now, not the planned web_net-id"));
 }
+
+/// `Synced` needs complete evidence (#65 stage-5 re-audit): a partial or
+/// unavailable Docker observation with equal or empty sets is `unknown`, not
+/// in sync, while drift that is proven stays drift.
+#[test]
+fn forward_check_needs_complete_docker_evidence_before_it_reports_synced() {
+    use crate::nft_apply::docker_sync::tests::{container, docker, links, listing, plan};
+    use manyfw_core::docker::CollectionOutcome;
+    let plan = plan();
+    let empty = listing(&plan);
+    let filled = {
+        let mut filled = empty.clone();
+        for object in filled["nftables"].as_array_mut().unwrap() {
+            if let Some(set) = object.get_mut("set") {
+                set["elem"] = json!([{"elem":{"val":"172.21.0.5","timeout":30,"expires":9}}]);
+            }
+        }
+        filled
+    };
+    let check = |listing: &Value, observed: &DockerDiscoveryResult| {
+        check_confirmed_plan_and_sets(
+            Ok(Some(confirmed(plan.clone()))),
+            |_| Ok(()),
+            |plan| check_source_sets(plan, observed, &links(101), Ok(Some(listing.clone()))),
+            |_| panic!("an INPUT-only plan has no FORWARD rule to check"),
+        )
+    };
+    let running = docker(vec![container("docker:web", "c-web", "172.21.0.5")]);
+    // Complete and equal: the plan has no FORWARD rule, and that is reported.
+    assert_eq!(check(&filled, &running).status, Status::NoForwardRules);
+    for outcome in [CollectionOutcome::Partial, CollectionOutcome::Unavailable] {
+        // Partial and equal, non-empty.
+        let mut partial = running.clone();
+        partial.outcome = outcome;
+        let report = check(&filled, &partial);
+        assert_eq!(
+            report.status,
+            Status::Unknown,
+            "{outcome:?} equal: {:?}",
+            report.details
+        );
+        assert!(!report.is_success());
+        assert!(
+            report.details[0].contains("is not complete")
+                || report.details[0].contains("cannot tell a container that is gone"),
+            "{:?}",
+            report.details
+        );
+        // Partial, no container shown, and an empty set: nothing is proved.
+        let mut nobody = docker(Vec::new());
+        nobody.outcome = outcome;
+        let report = check(&empty, &nobody);
+        assert_eq!(
+            report.status,
+            Status::Unknown,
+            "{outcome:?} empty: {:?}",
+            report.details
+        );
+        assert!(!report.is_success());
+    }
+    // Proven drift is still drift under the same partial evidence: the
+    // planned bridge was recreated (a different ifindex), which Docker's
+    // networks (observed completely) prove.
+    let mut partial = running.clone();
+    partial.outcome = CollectionOutcome::Partial;
+    let report = check_confirmed_plan_and_sets(
+        Ok(Some(confirmed(plan.clone()))),
+        |_| Ok(()),
+        |plan| check_source_sets(plan, &partial, &links(102), Ok(Some(empty.clone()))),
+        |_| panic!("not reached"),
+    );
+    assert_eq!(report.status, Status::Drifted, "{:?}", report.details);
+}
+
+/// A zone-only FORWARD allow and a zone sharing its set with a CIDR allow:
+/// forward-check keeps them in sync while the bounds hold, reports `drifted`
+/// for a bridge the CIDR allow's exclusion lacks or a zone naming one.
+#[test]
+fn forward_check_reads_both_output_bounds_in_their_own_form() {
+    use crate::nft_apply::docker_sync::tests::{
+        container, docker, links, listing, zone_forward_plan,
+    };
+    use manyfw_core::docker::{NetworkBridge, NetworkObservation};
+    let network = |name: &str, bridge: &str, subnet: &str| NetworkObservation {
+        id: Some(format!("{name}-id")),
+        name: name.into(),
+        driver: "bridge".into(),
+        bridge: NetworkBridge::Interface(bridge.into()),
+        subnets: vec![subnet.parse().unwrap()],
+        gateways: vec![subnet.replace(".0.0/16", ".0.1").parse().unwrap()],
+    };
+    for with_cidr in [false, true] {
+        let plan = zone_forward_plan(with_cidr);
+        let mut listing = listing(&plan);
+        for object in listing["nftables"].as_array_mut().unwrap() {
+            if let Some(set) = object.get_mut("set") {
+                set["elem"] = json!([{"elem":{"val":"172.21.0.5","timeout":30,"expires":9}}]);
+            }
+        }
+        let running = || {
+            let mut running = docker(vec![container("docker:web", "c-web", "172.21.0.5")]);
+            running.networks.as_mut().unwrap().networks.push(network(
+                "bridge",
+                "docker0",
+                "172.20.0.0/16",
+            ));
+            running
+        };
+        let check = |observed: &DockerDiscoveryResult| {
+            check_confirmed_plan_and_sets(
+                Ok(Some(confirmed(plan.clone()))),
+                |_| Ok(()),
+                |plan| check_source_sets(plan, observed, &links(101), Ok(Some(listing.clone()))),
+                |_| Ok(None),
+            )
+        };
+        let report = check(&running());
+        assert_eq!(
+            report.status,
+            Status::InSync,
+            "with_cidr {with_cidr}: {:?}",
+            report.details
+        );
+        let mut named = running();
+        named
+            .networks
+            .as_mut()
+            .unwrap()
+            .networks
+            .push(network("eth", "eth1", "172.40.0.0/16"));
+        let report = check(&named);
+        assert_eq!(report.status, Status::Drifted, "with_cidr {with_cidr}");
+        assert!(
+            report.details[0].contains("destination zone's output interfaces"),
+            "{:?}",
+            report.details
+        );
+        let mut grown = running();
+        grown.networks.as_mut().unwrap().networks.push(network(
+            "late",
+            "br-fedcba987654",
+            "172.30.0.0/16",
+        ));
+        let report = check(&grown);
+        if with_cidr {
+            assert_eq!(report.status, Status::Drifted);
+            assert!(report.details[0].contains("br-fedcba987654 appeared after planning"));
+        } else {
+            // The positive zone form is not widened by a new bridge.
+            assert_eq!(report.status, Status::InSync, "{:?}", report.details);
+        }
+    }
+}

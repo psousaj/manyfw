@@ -1114,7 +1114,7 @@ fn apply_warnings(
     let source_sets = bundle_docker_source_sets(bundle);
     if !source_sets.is_empty() {
         warnings.push(format!(
-            "docker: sources: Apply declares their owned sets empty, so the allowed containers are admitted only once `manyfw docker-sync --watch` (the manyfw-docker-sync service) has filled them, and nobody is while it is not running or cannot follow Docker; a container that reuses an address before docker-sync processes the event that freed it may be admitted briefly. Sets: {}",
+            "docker: sources: Apply declares their owned sets empty, so the allowed containers are admitted only once `manyfw docker-sync --watch` (the manyfw-docker-sync service) has filled them, and no new admission is made while it is not running or cannot follow Docker. Admissions that already exist last until their lease expires (each element is leased for 30 seconds from the Docker observation it came from and docker-sync renews it about every 10 seconds), so they outlive a stopped or failed watcher by at most 30 seconds; a container that reuses an address before docker-sync processes the event that freed it may be admitted briefly. Sets: {}",
             source_sets
                 .iter()
                 .map(manyfw_core::backend::docker_source_summary)

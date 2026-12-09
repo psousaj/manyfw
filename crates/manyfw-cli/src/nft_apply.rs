@@ -2017,7 +2017,7 @@ pub(crate) fn check_source_set_networks(
             "live Docker networks cannot be observed, so the networks of the docker: sources cannot be revalidated",
         ));
     }
-    let exclusions = manyfw_core::backend::docker_source_forward_exclusions(&operations);
+    let bounds = manyfw_core::backend::docker_source_forward_bounds(&operations);
     for set in &sets {
         if let Err(reason) =
             manyfw_core::backend::check_docker_source_networks(set, docker, interfaces, addresses)
@@ -2027,27 +2027,38 @@ pub(crate) fn check_source_set_networks(
                 set.identity, set.name
             )));
         }
-        // The FORWARD allow's frozen `oifname != { ... }` must still list
-        // every Docker bridge: one created since planning is not excluded,
-        // and Docker's own isolation drop of traffic to it is not
-        // unconditional (published-port accepts and DOCKER-USER precede it).
-        if let Some(planned) = exclusions.get(&set.name) {
-            match manyfw_core::backend::unlisted_docker_bridges(planned, docker) {
-                Ok(unlisted) if unlisted.is_empty() => {}
-                Ok(unlisted) => {
+        // Each FORWARD allow's output bound must still hold: a negative
+        // allow's frozen `oifname != { ... }` must list every Docker bridge
+        // (one created since planning is not excluded, and Docker's own
+        // isolation drop of traffic to it is not unconditional: published-
+        // port accepts and DOCKER-USER precede it), a destination zone's
+        // exact outputs must still be disjoint from them.
+        for bound in bounds.get(&set.name).into_iter().flatten() {
+            match manyfw_core::backend::forward_bound_violations(bound, docker) {
+                Ok(violations) if violations.is_empty() => {}
+                Ok(violations) => {
                     return Ok(Some(format!(
-                        "docker: source {} (set {}): Docker bridge(s) {} appeared after planning and the allow's output interface exclusion does not list them; rediscover, re-plan, bind, and Apply",
+                        "docker: source {} (set {}): {}; rediscover, re-plan, bind, and Apply",
                         set.identity,
                         set.name,
-                        unlisted.join(", ")
+                        bound.violation(&violations)
                     )));
                 }
                 Err(reason) => {
                     return Err(backend_error(&format!(
-                        "the Docker bridge inventory cannot be compared with the plan's exclusion: {reason}"
+                        "the Docker bridge inventory cannot be compared with the plan's output bound: {reason}"
                     )));
                 }
             }
+        }
+        // A container Docker could not observe may share the namespace of
+        // an admitted one, and one of another (or unresolved) identity that
+        // does would be admitted with it.
+        if let Some(reason) = manyfw_core::backend::namespace_evidence_gap(docker) {
+            return Ok(Some(format!(
+                "docker: source {} (set {}): {reason}; rediscover, re-plan, bind, and Apply",
+                set.identity, set.name
+            )));
         }
         // A container of another (or unresolved) identity that shares a
         // namespace with the identity's containers would be admitted with

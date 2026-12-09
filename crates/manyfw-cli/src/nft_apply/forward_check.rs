@@ -220,6 +220,17 @@ pub(super) fn check_source_sets(
             )));
         }
     }
+    // Equal (or both empty) sets are in sync only against complete evidence:
+    // a partial or unavailable observation (a container that failed
+    // inspection, a daemon that did not answer) cannot show that nothing is
+    // missing or shared, so it is `unknown`, never `Synced`. Proven drift
+    // above is still reported as drift.
+    if !observed_completely {
+        return Ok(SetHealth::Unsynced(format!(
+            "the current Docker observation ({:?}) is not complete, so the docker: source sets cannot be shown to be what Docker justifies; docker-sync health is reported by `manyfw status` (#65 stage 8)",
+            docker.outcome
+        )));
+    }
     Ok(SetHealth::Synced)
 }
 

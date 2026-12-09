@@ -833,7 +833,9 @@ beyond them:
   never absent) and immediately after it takes a lock that was contended; the
   event wait is shortened so the next step lands on the refresh. The kernel
   expires what nobody refreshes, whatever the watcher, its stop hooks, or
-  the lock did: a stale element admits for at most the element timeout.
+  the lock did: a stale element admits until at most the element timeout
+  after the last Docker observation that justified it (leases are anchored
+  to the observation, see the re-audit decision below).
   The stop and flush hooks stay as best effort (they empty the sets
   at once). Ownership grammar: the declaration, restore, the ownership
   check, the plan verification, the checkpoint grammar, the nft probe, and
@@ -857,6 +859,44 @@ beyond them:
   `manyfw-rule-v1-` comment and an accept verdict). Anything else is
   refused: zero submissions, a non-zero exit, and the reason (not retried).
   A listing with no `docker_src_*` set has nothing to empty.
+- Re-audit of 143c1b3 (2026-12-09, coordinator decisions). (1) One reference
+  validator guards every deletion path, the ordinary watcher step included
+  (the general ownership check accepts a ManyFW FORWARD drop that references
+  a set): a set is referenced only as a positive same-family source-address
+  lookup, once per rule, in a ManyFW accept. (2) Investigated whether an
+  element write can be bound to the listed table: the libnftables-json
+  `element` object carries family, table, set name, and elements only (the
+  table and set `handle` are input for `delete` of those objects), and the
+  kernel's `NFNL_BATCH_GENID` batch generation check is supplied by the `nft`
+  process from its own cache after our listing (a netlink-native submitter
+  would be needed, out of scope). No kernel-checked binding exists for the
+  nftables versions supported; the interval between a validated listing and
+  the commit (milliseconds, under ManyFW's lock which a foreign manager does
+  not take) is therefore a recorded residual: a replacement table's same-
+  named set can receive an `add`; a delete or refresh fails the whole batch
+  unless that set holds the same element; at most the element timeout. The
+  fallback deletes only after the shared validator passes on a fresh listing,
+  and otherwise relies on lease expiry. Sources: libnftables-json(5)
+  (ELEMENT, TABLE, SET objects), the kernel nftables netlink spec
+  (`batch-attrs: genid`), nftables internals (generation id). (3) Namespace
+  evidence: any failed inspection, malformed container, or collection error
+  leaves an unknown container, so nothing is admitted or renewed; identity
+  conflicts propagate through the connected namespace; a `container:` target
+  must identify exactly one container. (4) Leases are anchored to the
+  observation (below). (5) The network id is optional in storage so `chains-
+  v9` history stays readable (still fenced by the semantics); required for
+  new plans. The v9-to-v10 handoff: v10 never writes into an untimed v9 set;
+  the operator removes the v9 table and applies with v10. (6) The planner's
+  two output-bound forms are kept (negative bridge list, positive zone
+  outputs) and checked in their own form. (7) forward-check needs complete
+  Docker evidence before `in_sync`. (8) Observation-anchored leases: the
+  element timeout is 30 s less the age of the observation (from when it
+  began), from an observation older than 10 s nothing is added or refreshed,
+  and the refresh is scheduled from the observation's start; a stale
+  admission is never resurrected, and a stale element admits until at most 30
+  s after the last observation that justified it. Network IDs in discovery
+  change a fresh bundle's input fingerprint and nothing a plan emits (tested
+  for v1 and v2 scenarios).
 - Failed gates are final (same audit). `--watch` and `--flush` both need
   root, the marked KVM guest, and (for `--flush`, read only; for `--watch`,
   created and secured) a trusted recovery store (root-owned, mode 0700)

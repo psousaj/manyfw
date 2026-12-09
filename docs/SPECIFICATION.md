@@ -1107,18 +1107,28 @@ admitted briefly (ADR-0007 residual risk). An instance Docker reports with
 an `IdentityConflict` or `DuplicateLogicalIdentity` diagnostic is not
 admitted (one that names no instance admits nobody).
 
-**Element lifetime is kernel-enforced** (audit): the owned sets are
-declared `type ipv4_addr|ipv6_addr`, `flags timeout`, `timeout 30`, and every
-element is added as `{"elem":{"val":<address>,"timeout":30}}` (deleted by
-plain address). docker-sync refreshes each element at least every 10 seconds
-(a delete and an add of the same element in one atomic batch) and
-immediately after it takes a contended lock; its event wait is shortened so
-the next step lands on the refresh. Whatever happens to docker-sync, its stop
-hooks, or the transaction lock, the kernel expires what nobody refreshes, so
-a stale element admits for at most 30 seconds. The declaration is owned
-state (the ownership check, the plan verification, the checkpoint grammar,
-the restore, the nft probe, and the KVM batch validator require it), its
-elements and their expiry are not (nft lists them as `{"elem":{"val":...,
+**Element lifetime is kernel-enforced and observation-anchored** (audit): the
+owned sets are declared `type ipv4_addr|ipv6_addr`, `flags timeout`,
+`timeout 30`, and every element is added as `{"elem":{"val":<address>,
+"timeout":N}}` (deleted by plain address). N is the lease: 30 seconds less
+the age of the Docker observation the address came from, counted from when
+that observation began (the collection and any wait for the transaction lock
+included) and rounded up to whole seconds, so a lease never outlives its
+observation by more than the fixed 30 seconds. docker-sync refuses to add or
+refresh anything from an observation older than 10 seconds (it still deletes
+what is no longer wanted), schedules the next refresh 10 seconds after the
+observation began (so a slow collection is part of the budget), and refreshes
+immediately after it takes a lock that was contended. A refresh deletes and
+adds the same element again in one atomic batch, which nft either applies
+whole or rolls back whole (an element that expired between the listing and
+the batch makes the delete fail, nothing is applied, and the next listing
+recovers). Whatever happens to docker-sync, its stop hooks, or the
+transaction lock, the kernel expires what nobody refreshes: **a stale element
+admits until at most 30 seconds after the last Docker observation that
+justified it**, not 30 seconds after the last submission. The declaration is
+owned state (the ownership check, the plan verification, the checkpoint
+grammar, the restore, the nft probe, and the KVM batch validator require it),
+its elements and their expiry are not (nft lists them as `{"elem":{"val":...,
 "timeout":...,"expires":...}}`, read like a plain address, and every
 canonical form drops them).
 
@@ -1132,32 +1142,72 @@ justify. Unreadable transaction records, an unobservable Docker, and a
 plan-less live table decide an empty state, and after three consecutive
 failed steps the readable plain-address elements of the owned sets are
 deleted even when the full ownership verification fails (a held lock is no
-failure). `--flush` and that fallback submit nothing unless the listing
-proves the sets ManyFW's: the `inet manyfw` table carries the ownership
-marker, each `docker_src_*` set is declared with the owned shape, and each
-is referenced, and only, by ManyFW's own INPUT/FORWARD accepts
-(`manyfw-rule-v1-` comment, accept verdict); anything else is refused with
-the reason (zero submissions, non-zero exit). `--watch` and `--flush` need
-root, the marked KVM guest, and a trusted recovery store (`--flush`
-verifies it read only; `--watch` creates and secures it) before anything
-else: a failed gate creates and takes no lock and submits nothing. All of it
-writes only `delete element` of plain addresses on those sets (and the
-timed adds above), under the transaction lock, never a flush. The stale
-window is bounded by the element timeout, kernel-enforced, with no
-dependence on the init system, the hooks, or the lock (ADR-0007, 4.6).
+failure). **One reference validator guards every deletion path** (the
+ordinary step too, even with no matching plan, the fallback, and `--flush`),
+run on a fresh listing under the lock: the `inet manyfw` table carries the
+ownership marker; each `docker_src_*` set has the owned declaration; and
+every rule that mentions a set is a ManyFW `manyfw-rule-v1` INPUT/FORWARD
+accept that mentions it exactly once, as a positive same-family
+source-address lookup (`ip saddr @set`, `ip6 saddr @set` for a v6 set; never
+negated, never another field or header, never nested), at least one rule
+doing so. Anything else (a drop that uses the set, a negated lookup, a
+foreign marker, an untimed set) is refused with the reason: zero submissions,
+a non-zero exit, no retry. `--watch` and `--flush` need root, the marked KVM
+guest, and a trusted recovery store (`--flush` verifies it read only;
+`--watch` creates and secures it) before anything else: a failed gate creates
+and takes no lock and submits nothing. All of it writes only `delete element`
+of plain addresses on those sets (and the timed adds above), under the
+transaction lock, never a flush.
 
-**Drift the sets and the plan must notice.** The FORWARD allow's frozen
-`oifname != { ... }` lists the Docker bridges observed at planning; the full
-observed bridge inventory is compared with it at Apply's final admission (a
-stale plan), at every docker-sync step (the sets of the allow are emptied),
-and by `forward-check` (`drifted`), because Docker's own isolation drop of
-traffic to a new bridge is not unconditional; the detection window is at most
-the 10-second resync interval, and the element timeout bounds it besides. A
+**Residual: the listing-to-commit interval.** The validation is of a listing;
+an nft batch cannot be bound to the table that was listed (libnftables-json
+addresses an element by family, table, and set name; handles are input only
+for `delete` of the table or set itself; the kernel's `NFNL_BATCH_GENID` check
+is computed by the nft process from its own cache, after the listing). A
+foreign manager that replaces `inet manyfw` in that interval (milliseconds,
+under ManyFW's lock, not the foreign manager's) can leave a same-named set of
+the replacement receiving one `add element` of an address ManyFW had decided
+to admit; deletes and refreshes fail the whole batch unless the replacement
+holds the very same element. The effect lasts at most the element timeout.
+
+**Upgrade from `chains-v9`.** Records written by a `chains-v9` build stay
+readable (the planned network's `id` is optional in storage; required of every
+new plan and admission) and are fenced by the recovery semantics: never
+recovered or synced by v10. A live `chains-v9` table declares its set without
+`flags timeout`, which v10 refuses to write into (the step, the fallback, and
+`--flush` all refuse, and Apply refuses a table it cannot verify as owned):
+the handoff is that the operator removes the v9 table (disable or roll back
+with the v9 build, or delete `inet manyfw` in the disposable guest) and
+applies the plan with the v10 build, which declares the timed sets.
+
+**Drift the sets and the plan must notice.** A FORWARD allow keeps its traffic
+off Docker's bridges in one of two forms, each checked in its own form: the
+negative `oifname != { ... }` list of the Docker bridges observed at planning
+(the full observed bridge inventory is compared with it, and a bridge it lacks
+is stale), and a destination zone's positive exact `oifname == { ... }` (its
+outputs must stay disjoint from the live Docker bridges). A set shared by
+several allows has one bound per allow, and all must hold. This is checked at
+Apply's final admission (a stale plan), at every docker-sync step (the set is
+emptied), and by `forward-check` (`drifted`), because Docker's own isolation
+drop of traffic to a new bridge is not unconditional; the detection window is
+at most the 10-second resync interval, and the lease bounds it besides. A
+container Docker could not inspect (an inspection failure, a malformed
+container, any collection error) leaves a container out of the namespace
+graph, and it may share an admitted container's namespace: nothing is admitted
+or refreshed while the observation has such a gap, Apply's admission refuses,
+and `forward-check` is `unknown`, never `in_sync` (it needs complete evidence
+before it reports in sync; drift proven by the complete parts stays drift). A
 container with `--network container:<id>` that shares an admitted identity's
 network namespace (transitively) with a different or unresolved identity is
 refused at planning, withheld by docker-sync (a sharer appearing after Apply
 included), and `drifted` in `forward-check`; one that shares the namespace
-of a container that is not observed is refused too. Docker's ID of each
+of a container that is not observed is refused too. A target resolves only
+when it identifies exactly one container (an exact ID, else a unique ID
+prefix or replica key); an ambiguous target joins the sharer to every
+candidate. A container whose identity Docker reports as conflicting or
+duplicated counts as another identity throughout its connected namespace,
+whatever label selected it, so the whole namespace is withheld (an unaffected
+replica elsewhere stays admitted). Docker's ID of each
 planned network is bound into the plan (and the set's name): a network
 recreated under the same name, subnets, bridge name, and link is refused by
 Apply, empties the sets, and is `drifted`.

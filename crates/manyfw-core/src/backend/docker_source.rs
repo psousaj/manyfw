@@ -55,7 +55,12 @@ pub struct DockerSourceNetwork {
     /// The Docker network name.
     pub name: String,
     /// Docker's ID of the network at planning: a network recreated under
-    /// the same name, subnets, and bridge name has another one.
+    /// the same name, subnets, and bridge name has another one. Required of
+    /// every new plan and every admission (a set without it is not well
+    /// formed), but optional in storage: the records of builds before it
+    /// (`chains-v9` history, terminal or not) must stay readable, and the
+    /// recovery-semantics fence keeps them from being recovered or synced.
+    #[serde(default)]
     pub id: String,
     /// Its bridge, as correlated with its link at planning (name and
     /// ifindex): a network deleted and recreated gets a new link.
@@ -182,14 +187,74 @@ fn runs_identity(container: &docker::ContainerObservation, identity: &str) -> bo
             .is_some_and(|observed| docker_source_identity(&observed.value) == identity)
 }
 
+/// The instances Docker reports an identity diagnostic for (ManyFW and
+/// Compose labels naming different identities, one instance resolved to
+/// conflicting ones, or returned twice): their identity is not established.
+/// `anonymous` says a diagnostic of that kind names no instance, which
+/// cannot be attributed to any container.
+fn ambiguous_identity_instances(docker: &docker::DockerDiscoveryResult) -> (BTreeSet<&str>, bool) {
+    let mut instances = BTreeSet::new();
+    let mut anonymous = false;
+    for diagnostic in docker.diagnostics.iter().filter(|diagnostic| {
+        matches!(
+            diagnostic.code,
+            docker::DiagnosticCode::IdentityConflict
+                | docker::DiagnosticCode::DuplicateLogicalIdentity
+        )
+    }) {
+        match diagnostic.instance_id.as_deref() {
+            Some(instance) => {
+                instances.insert(instance);
+            }
+            None => anonymous = true,
+        }
+    }
+    (instances, anonymous)
+}
+
+/// Why the observation cannot exclude a container sharing an admitted
+/// container's network namespace: an inspection that failed (or a container
+/// Docker returned malformed, or any other collection error) leaves a
+/// container out of the namespace graph, and it may be the sharer. `None`
+/// when no container is unknown.
+pub fn namespace_evidence_gap(docker: &docker::DockerDiscoveryResult) -> Option<String> {
+    docker
+        .diagnostics
+        .iter()
+        .find(|diagnostic| {
+            matches!(
+                diagnostic.code,
+                docker::DiagnosticCode::InspectionFailed
+                    | docker::DiagnosticCode::MalformedContainer
+                    | docker::DiagnosticCode::CollectionError
+                    | docker::DiagnosticCode::TemporalInconsistency
+            )
+        })
+        .map(|diagnostic| {
+            format!(
+                "Docker could not observe every container ({:?}: {}), so a container that shares an admitted container's network namespace cannot be excluded",
+                diagnostic.code, diagnostic.message
+            )
+        })
+}
+
 /// The running containers of `identity` whose network namespace another
-/// container with a different or unresolved identity shares
-/// (`--network container:<id>`, #65 stage-5 audit), by instance ID, each with
-/// the reason. Such a container's packets leave under an address the other
-/// container can also use, so an address-based admission would admit the
-/// sharer: nothing of it is admitted, and a plan refuses the source. A
-/// container of the identity that shares a namespace with a container that is
-/// not observed at all is withheld too (what it shares cannot be known).
+/// container with a different, unresolved, or not established identity
+/// shares (`--network container:<id>`, #65 stage-5 audit), by instance ID,
+/// each with the reason. Such a container's packets leave under an address
+/// the other container can also use, so an address-based admission would
+/// admit the sharer: nothing of it is admitted, and a plan refuses the source.
+///
+/// The namespace graph is built from the running containers and the targets
+/// their `container:` mode names; a target resolves only when it identifies
+/// exactly one container (an exact ID, else a unique ID prefix or replica
+/// key), and an ambiguous one joins the sharer to every candidate. A
+/// container whose identity Docker reports as conflicting or duplicated
+/// counts as another identity everywhere in its connected namespace, whatever
+/// label selected it. A container of the identity that shares a namespace
+/// with a container that is not observed is withheld too (what it shares
+/// cannot be known); the observation's own gaps are
+/// [`namespace_evidence_gap`]'s.
 pub fn shared_namespace_conflicts(
     identity: &str,
     docker: &docker::DockerDiscoveryResult,
@@ -202,6 +267,24 @@ pub fn shared_namespace_conflicts(
                 && container.lifecycle == docker::LifecycleState::Running
         })
         .collect::<Vec<_>>();
+    let (ambiguous, anonymous) = ambiguous_identity_instances(docker);
+    // Whether a running container is established as a container of this
+    // identity (a conflicting one is not, whatever label selected it).
+    let is_member = |container: &docker::ContainerObservation| {
+        runs_identity(container, identity) && !ambiguous.contains(container.instance.id.as_str())
+    };
+    let describe = |container: &docker::ContainerObservation| {
+        if ambiguous.contains(container.instance.id.as_str()) {
+            "identity ambiguous".to_owned()
+        } else {
+            container
+                .logical_identity
+                .as_ref()
+                .map_or("identity unresolved".to_owned(), |observed| {
+                    observed.value.clone()
+                })
+        }
+    };
     // Union-find over the running containers by "shares the namespace of".
     let mut parent = (0..running.len()).collect::<Vec<_>>();
     fn root(parent: &mut [usize], mut index: usize) -> usize {
@@ -216,19 +299,34 @@ pub fn shared_namespace_conflicts(
         let docker::NetworkMode::Container(target) = &container.network_mode else {
             continue;
         };
-        let found = running.iter().position(|other| {
-            other.instance.id == *target
-                || (target.len() >= 4 && other.instance.id.starts_with(target.as_str()))
-                || other.instance.replica_key == *target
-        });
-        match found {
-            Some(other) => {
-                let (left, right) = (root(&mut parent, index), root(&mut parent, other));
-                parent[left] = right;
-            }
-            None => {
-                unresolved.insert(index);
-            }
+        let exact = running
+            .iter()
+            .enumerate()
+            .filter(|(_, other)| other.instance.id == *target)
+            .map(|(position, _)| position)
+            .collect::<Vec<_>>();
+        let candidates = if exact.len() == 1 {
+            exact
+        } else {
+            running
+                .iter()
+                .enumerate()
+                .filter(|(_, other)| {
+                    other.instance.id == *target
+                        || (target.len() >= 4 && other.instance.id.starts_with(target.as_str()))
+                        || other.instance.replica_key == *target
+                })
+                .map(|(position, _)| position)
+                .collect::<Vec<_>>()
+        };
+        if candidates.is_empty() {
+            unresolved.insert(index);
+        }
+        // A unique target is the one container; an ambiguous one may be any
+        // of them, so the sharer is treated as sharing with all.
+        for other in candidates {
+            let (left, right) = (root(&mut parent, index), root(&mut parent, other));
+            parent[left] = right;
         }
     }
     let mut conflicts = std::collections::BTreeMap::new();
@@ -236,38 +334,100 @@ pub fn shared_namespace_conflicts(
         if !runs_identity(running[index], identity) {
             continue;
         }
-        let group = root(&mut parent, index);
-        if unresolved.contains(&index) {
+        let id = &running[index].instance.id;
+        if anonymous {
             conflicts.insert(
-                running[index].instance.id.clone(),
+                id.clone(),
                 format!(
-                    "container {} shares the network namespace of a container that is not observed",
-                    running[index].instance.id
+                    "Docker reported an identity diagnostic for no instance, so the identity of container {id} is not established"
                 ),
             );
             continue;
         }
+        if ambiguous.contains(id.as_str()) {
+            conflicts.insert(
+                id.clone(),
+                format!("container {id} has an ambiguous identity"),
+            );
+            continue;
+        }
+        if unresolved.contains(&index) {
+            conflicts.insert(
+                id.clone(),
+                format!("container {id} shares the network namespace of a container that is not observed"),
+            );
+            continue;
+        }
+        let group = root(&mut parent, index);
         let sharer = (0..running.len()).find(|&other| {
-            other != index
-                && root(&mut parent, other) == group
-                && !runs_identity(running[other], identity)
+            other != index && root(&mut parent, other) == group && !is_member(running[other])
         });
         if let Some(other) = sharer {
             conflicts.insert(
-                running[index].instance.id.clone(),
+                id.clone(),
                 format!(
-                    "container {} shares its network namespace with container {} ({})",
-                    running[index].instance.id,
+                    "container {id} shares its network namespace with container {} ({})",
                     running[other].instance.id,
-                    running[other]
-                        .logical_identity
-                        .as_ref()
-                        .map_or("identity unresolved", |observed| observed.value.as_str())
+                    describe(running[other])
                 ),
             );
         }
     }
     conflicts
+}
+
+/// How a `docker:` source's FORWARD allow keeps its traffic off Docker's
+/// bridges: the two forms the planner emits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardOutputBound {
+    /// `oifname != { ... }`: every Docker bridge observed at planning is
+    /// excluded; a bridge created since is not in the list.
+    ExcludesBridges(Vec<String>),
+    /// A destination zone's exact `oifname == { ... }`: only these output
+    /// interfaces, planned disjoint from the Docker bridges; one of them
+    /// being a Docker bridge now makes the allow container-to-container.
+    OnlyOutputs(Vec<String>),
+}
+
+impl ForwardOutputBound {
+    /// What the operator is told when `bridges` break the bound.
+    pub fn violation(&self, bridges: &[String]) -> String {
+        match self {
+            Self::ExcludesBridges(_) => format!(
+                "Docker bridge(s) {} appeared after planning and the allow's output interface exclusion does not list them: the plan is stale",
+                bridges.join(", ")
+            ),
+            Self::OnlyOutputs(_) => format!(
+                "Docker bridge(s) {} are now named by the destination zone's output interfaces of the allow, which was planned disjoint from Docker's bridges: the plan is stale",
+                bridges.join(", ")
+            ),
+        }
+    }
+}
+
+/// The Docker bridges `bound` no longer keeps the allow's traffic off:
+/// those the observation shows that an exclusion list lacks, or those a
+/// positive output list now names. `Err` when the bridge inventory cannot be
+/// read completely.
+pub fn forward_bound_violations(
+    bound: &ForwardOutputBound,
+    docker: &docker::DockerDiscoveryResult,
+) -> Result<Vec<String>, String> {
+    match bound {
+        ForwardOutputBound::ExcludesBridges(planned) => unlisted_docker_bridges(planned, docker),
+        ForwardOutputBound::OnlyOutputs(outputs) => {
+            let bridges = docker
+                .networks
+                .as_ref()
+                .ok_or_else(|| "Docker's networks are not observed".to_owned())?
+                .bridges()?;
+            Ok(outputs
+                .iter()
+                .filter(|name| bridges.contains(name))
+                .cloned()
+                .collect())
+        }
+    }
 }
 
 /// Every Docker bridge the observation shows that a plan's frozen output
@@ -516,23 +676,25 @@ pub enum SetElements {
 /// the set's identity that lie inside the planned subnets of its family.
 /// A container in the host network namespace contributes nothing.
 ///
-/// `planned_exclusion` is the output interface exclusion of the set's FORWARD
-/// allow, when it has one: a Docker bridge it does not list flushes the set
-/// (see [`unlisted_docker_bridges`]).
+/// `forward_bounds` are the output bounds of the set's FORWARD allows (one
+/// per allow, either form): a Docker bridge one no longer holds off flushes
+/// the set (see [`forward_bound_violations`]).
 pub fn desired_set_elements(
     set: &DockerSourceSet,
     docker: &docker::DockerDiscoveryResult,
     interfaces: &[crate::host::NetworkInterface],
     addresses: &[crate::host::InterfaceAddress],
-    planned_exclusion: Option<&[String]>,
+    forward_bounds: &[ForwardOutputBound],
 ) -> SetElements {
     if !set.is_well_formed() {
         return SetElements::Flush {
             reason: format!("set {} is not a well-formed docker: source set", set.name),
         };
     }
-    // A container that failed inspection is not admitted (fail closed);
-    // every other partial observation still reads the observed ones.
+    // Only a complete enough observation admits: a failed inspection leaves
+    // a container out of the namespace graph, and it may share an admitted
+    // container's namespace, so nothing is admitted then (the lease it
+    // would have renewed is allowed to run out).
     if !matches!(
         docker.outcome,
         docker::CollectionOutcome::Complete | docker::CollectionOutcome::Partial
@@ -541,51 +703,31 @@ pub fn desired_set_elements(
             reason: format!("the Docker observation is {:?}", docker.outcome),
         };
     }
+    if let Some(reason) = namespace_evidence_gap(docker) {
+        return SetElements::Flush { reason };
+    }
+    // A diagnostic that names no instance cannot be attributed to any
+    // container: no identity is established.
+    if ambiguous_identity_instances(docker).1 {
+        return SetElements::Flush {
+            reason: "Docker reported an identity diagnostic for no instance".to_owned(),
+        };
+    }
     if let Err(reason) = check_docker_source_networks(set, docker, interfaces, addresses) {
         return SetElements::Flush { reason };
     }
-    if let Some(planned) = planned_exclusion {
-        match unlisted_docker_bridges(planned, docker) {
-            Ok(unlisted) if unlisted.is_empty() => {}
-            Ok(unlisted) => {
+    for bound in forward_bounds {
+        match forward_bound_violations(bound, docker) {
+            Ok(violations) if violations.is_empty() => {}
+            Ok(violations) => {
                 return SetElements::Flush {
-                    reason: format!(
-                        "Docker bridge(s) {} appeared after planning and the allow's output interface exclusion does not list them: the plan is stale",
-                        unlisted.join(", ")
-                    ),
+                    reason: bound.violation(&violations),
                 };
             }
             Err(reason) => return SetElements::Flush { reason },
         }
     }
     let shared = shared_namespace_conflicts(&set.identity, docker);
-    // An instance whose identity Docker's labels contradict (ManyFW and
-    // Compose labels naming different identities, or one instance resolved
-    // to conflicting ones, or returned twice) is not admitted: its identity
-    // is not established. A diagnostic that names no instance cannot be
-    // attributed, so nothing is admitted.
-    let mut ambiguous = BTreeSet::new();
-    for diagnostic in docker.diagnostics.iter().filter(|diagnostic| {
-        matches!(
-            diagnostic.code,
-            docker::DiagnosticCode::IdentityConflict
-                | docker::DiagnosticCode::DuplicateLogicalIdentity
-        )
-    }) {
-        match diagnostic.instance_id.as_deref() {
-            Some(instance) => {
-                ambiguous.insert(instance);
-            }
-            None => {
-                return SetElements::Flush {
-                    reason: format!(
-                        "Docker reported an identity diagnostic ({:?}) for no instance",
-                        diagnostic.code
-                    ),
-                };
-            }
-        }
-    }
     let mut elements = BTreeSet::new();
     let mut refused = Vec::new();
     for container in docker
@@ -596,13 +738,6 @@ pub fn desired_set_elements(
     {
         if let Some(reason) = shared.get(&container.instance.id) {
             refused.push(format!("{reason}: not admitted"));
-            continue;
-        }
-        if ambiguous.contains(container.instance.id.as_str()) {
-            refused.push(format!(
-                "container {} has an ambiguous identity (Docker reported conflicting or duplicate identity diagnostics for it)",
-                container.instance.id
-            ));
             continue;
         }
         for attachment in &container.addresses {

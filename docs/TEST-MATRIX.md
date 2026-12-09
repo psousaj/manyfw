@@ -1051,7 +1051,35 @@ zone's exact output match) with its removal fixtures refused by validation and
 restore, interface-name set order normalized in the binding, checkpoint,
 restore, and fingerprints, and a pre-stage-5 snapshot not stale against live
 discovery
-(`a_pre_stage_5_snapshot_is_not_stale_against_the_new_fields_unless_a_docker_source_uses_them`); audit H1:
+(`a_pre_stage_5_snapshot_is_not_stale_against_the_new_fields_unless_a_docker_source_uses_them`); the
+re-audit of 143c1b3: one reference validator on the ordinary step, the
+fallback, and `--flush` (`one_reference_validator_guards_the_ordinary_step_the_fallback_and_the_flush`:
+a drop, negated, destination, other-family, repeated, and nested references,
+zero submissions on each path); observation-anchored leases
+(`a_lease_is_the_fixed_timeout_less_the_observations_age`,
+`a_stale_observation_never_resurrects_an_expired_admission`,
+`the_refresh_is_scheduled_from_when_the_observation_began`); namespace
+evidence (`a_failed_inspection_leaves_an_unknown_sharer_so_nothing_is_admitted`,
+`an_identity_conflict_propagates_across_the_connected_namespace`,
+`an_ambiguous_container_target_withholds_every_candidate`,
+`a_failed_inspection_stops_the_renewal_of_every_admission`); readable `chains-v9`
+history beside a current record and an untimed v9 set never written into
+(`v9_history_stays_readable_and_is_fenced_beside_a_current_record`,
+`a_live_untimed_v9_set_is_never_written_into`); both forward output bounds
+through the planner, Apply, docker-sync, and forward-check
+(`the_planned_forward_allows_yield_a_bound_in_their_own_form`,
+`the_two_forward_output_bounds_are_checked_in_their_own_form`,
+`a_zone_forward_allow_keeps_its_set_and_a_zone_naming_a_bridge_flushes_it`,
+`a_new_apply_reads_a_zone_bound_and_refuses_an_unobserved_container`,
+`forward_check_reads_both_output_bounds_in_their_own_form`); forward-check
+needing complete evidence before in sync
+(`forward_check_needs_complete_docker_evidence_before_it_reports_synced`); nft's
+whole-batch rollback when an element expires between listing and submission
+(`an_element_expiring_between_listing_and_submission_rolls_the_whole_batch_back`); a
+fresh bundle's network IDs changing only the input fingerprint
+(`network_ids_change_the_input_fingerprint_and_nothing_emitted`); the KVM
+expiry mark timing the guest against the last lease and requiring a readable
+journal; audit H1:
 a stop signal emptying the sets before the watcher returns, a stop that
 cannot take the lock logging a critical after a bounded wait, `--flush`
 deleting only plain elements of the owned sets (a prefix, a same-named set

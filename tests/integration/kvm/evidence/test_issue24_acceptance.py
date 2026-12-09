@@ -187,6 +187,9 @@ class NftBatchEvidenceTests(unittest.TestCase):
         nft_batch_evidence.validate(batch(
             element('delete', elem=['172.30.65.10', '172.30.65.77']),
             element('delete', name='docker_src_fedcba9876543210_v6', elem=['fd65::10'])))
+        # A lease anchored to an observation that began some seconds ago.
+        for timeout in (1, 20, 22, 29, 30):
+            nft_batch_evidence.validate(batch(element(elem=[timed(timeout=timeout)])))
         # A refresh: the same element deleted and added again in one batch.
         nft_batch_evidence.validate(batch(element('delete'), element()))
         nft_batch_evidence.validate(batch(
@@ -212,6 +215,9 @@ class NftBatchEvidenceTests(unittest.TestCase):
             element(elem=['172.30.65.10']),
             element(elem=[{'elem': {'val': '172.30.65.10'}}]),
             element(elem=[timed(timeout=3600)]),
+            element(elem=[timed(timeout=31)]),
+            element(elem=[timed(timeout=0)]),
+            element(elem=[timed(timeout=-1)]),
             element(elem=[timed(timeout='30')]),
             element(elem=[timed(expires=5)]),
             element(elem=[timed(comment='x')]),
@@ -1074,6 +1080,14 @@ class RecoverySuiteContractTests(unittest.TestCase):
         self.assertIn('ExecStopPost=', library)
         self.assertIn('v2_src_wait_elements_within "$name-service-expired" "" "$(scaled 50)"', library)
         self.assertIn('a flush ran after the kill', library)
+        # The journal must be readable (never read as "no flush"), and the
+        # expiry is timed on the guest's clock against the last lease.
+        self.assertNotIn('--since "$since" >"$evidence/$name-service-expired-docker-sync.log" 2>&1 || true', library)
+        self.assertNotRegex(library, r'--output=cat --lines=200 >[^\n]*\|\| true')
+        self.assertIn('v2_src_lease_left', library)
+        self.assertIn('v2_src_guest_uptime', library)
+        self.assertIn('service-expired-timing.json', library)
+        self.assertIn('lease - 3.0 <= elapsed <= lease + margin', library)
         for target in ('host', 'backend'):
             self.assertIn(f'v2_src_expect closed "$name-service-expired-{target}"', library)
         # The owned declaration the scenario asserts carries the timeout.

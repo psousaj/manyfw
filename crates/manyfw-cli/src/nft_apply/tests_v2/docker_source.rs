@@ -1121,3 +1121,97 @@ fn a_new_apply_refuses_a_new_bridge_a_changed_network_id_and_a_shared_namespace(
         check_source_set_networks(&plan, &docker(unresolved, vec![web()]), &links(101)).is_err()
     );
 }
+
+/// Apply's final admission reads each FORWARD allow's output bound in its
+/// own form (a zone-only allow, and a zone sharing a set with a CIDR allow),
+/// and refuses while any container is unobserved.
+#[test]
+fn a_new_apply_reads_a_zone_bound_and_refuses_an_unobserved_container() {
+    use crate::nft_apply::docker_sync::tests::{container, zone_forward_plan};
+    use manyfw_core::docker::{
+        CollectionOutcome, DiagnosticCode, DiscoveryDiagnostic, NetworkBridge, NetworkDiscovery,
+        NetworkObservation,
+    };
+    let network = |name: &str, bridge: &str, subnet: &str| NetworkObservation {
+        id: Some(format!("{name}-id")),
+        name: name.into(),
+        driver: "bridge".into(),
+        bridge: NetworkBridge::Interface(bridge.into()),
+        subnets: vec![subnet.parse().unwrap()],
+        gateways: vec![subnet.replace(".0.0/16", ".0.1").parse().unwrap()],
+    };
+    let observed = |extra: Option<NetworkObservation>| {
+        let mut docker = manyfw_core::fixtures::empty_snapshot().docker();
+        docker.outcome = CollectionOutcome::Complete;
+        docker.containers = vec![container("docker:web", "c-web", "172.21.0.5")];
+        let mut networks = vec![
+            network("bridge", "docker0", "172.20.0.0/16"),
+            network("web_net", "br-0123456789ab", "172.21.0.0/16"),
+        ];
+        networks.extend(extra);
+        docker.networks = Some(NetworkDiscovery {
+            outcome: CollectionOutcome::Complete,
+            networks,
+        });
+        docker
+    };
+    let links = || -> LiveLinks {
+        Ok((
+            vec![manyfw_core::host::NetworkInterface {
+                index: 101,
+                name: "br-0123456789ab".into(),
+                administrative_state: manyfw_core::host::InterfaceState::Up,
+                operational_state: manyfw_core::host::InterfaceState::Up,
+                kind: Some("bridge".into()),
+            }],
+            vec![manyfw_core::host::InterfaceAddress {
+                interface_index: Some(101),
+                interface_name: Some("br-0123456789ab".into()),
+                address: "172.21.0.1".parse().unwrap(),
+                prefix_length: Some(16),
+                scope: manyfw_core::host::AddressScope::Global,
+            }],
+        ))
+    };
+    for with_cidr in [false, true] {
+        let plan = zone_forward_plan(with_cidr);
+        validate_plan_structure_against(&plan, &json!({"nftables":[]}), false).unwrap();
+        assert_eq!(
+            check_source_set_networks(&plan, &observed(None), &links()).unwrap(),
+            None,
+            "with_cidr {with_cidr}: the zone allow is not an empty exclusion"
+        );
+        // A network takes the zone's output interface name.
+        let stale = check_source_set_networks(
+            &plan,
+            &observed(Some(network("eth", "eth1", "172.40.0.0/16"))),
+            &links(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            stale.contains("destination zone's output interfaces"),
+            "{stale}"
+        );
+        // A new bridge matters only to the CIDR allow's frozen list.
+        let grown = check_source_set_networks(
+            &plan,
+            &observed(Some(network("late", "br-fedcba987654", "172.30.0.0/16"))),
+            &links(),
+        )
+        .unwrap();
+        assert_eq!(grown.is_some(), with_cidr, "{grown:?}");
+        // A container Docker could not inspect: refused.
+        let mut gap = observed(None);
+        gap.outcome = CollectionOutcome::Partial;
+        gap.diagnostics.push(DiscoveryDiagnostic {
+            code: DiagnosticCode::InspectionFailed,
+            message: "Docker inspection failed for an allowlisted instance".into(),
+            instance_id: Some("c-sidecar".into()),
+        });
+        let refused = check_source_set_networks(&plan, &gap, &links())
+            .unwrap()
+            .unwrap();
+        assert!(refused.contains("cannot be excluded"), "{refused}");
+    }
+}

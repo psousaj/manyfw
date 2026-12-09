@@ -105,7 +105,7 @@ fn desired(
     index: u32,
 ) -> SetElements {
     let (interfaces, addresses) = links(index);
-    desired_set_elements(set, docker, &interfaces, &addresses, None)
+    desired_set_elements(set, docker, &interfaces, &addresses, &[])
 }
 
 fn admitted(addresses: &[&str]) -> SetElements {
@@ -211,7 +211,7 @@ fn a_planned_network_removed_recreated_or_its_bridge_gone_flushes() {
     // The bridge link disappeared.
     let (interfaces, addresses) = (Vec::new(), Vec::new());
     flushed(
-        desired_set_elements(&set, &running(), &interfaces, &addresses, None),
+        desired_set_elements(&set, &running(), &interfaces, &addresses, &[]),
         "which is not one link in this network namespace",
     );
     // The network removed.
@@ -225,7 +225,7 @@ fn a_planned_network_removed_recreated_or_its_bridge_gone_flushes() {
     let mut moved = links(101);
     moved.1 = vec![address(101, BRIDGE, "172.21.0.1", 16)];
     flushed(
-        desired_set_elements(&set, &readdressed, &moved.0, &moved.1, None),
+        desired_set_elements(&set, &readdressed, &moved.0, &moved.1, &[]),
         "Docker network web_net",
     );
     // Docker unreachable, or its networks not observed.
@@ -241,8 +241,10 @@ fn a_planned_network_removed_recreated_or_its_bridge_gone_flushes() {
         desired(&set, &unobserved, 101),
         "Docker's networks are not observed",
     );
-    // A partial observation (an inspection failed) still admits the
-    // observed containers: the failed one is not admitted.
+    // A partial observation whose only gap is an identity diagnostic still
+    // reads every container (the diagnostic is handled per instance); one
+    // with a container Docker failed to inspect does not admit (see
+    // `a_failed_inspection_leaves_an_unknown_sharer_so_nothing_is_admitted`).
     let mut partial = running();
     partial.outcome = docker::CollectionOutcome::Partial;
     assert_eq!(desired(&set, &partial, 101), admitted(&["172.21.0.5"]));
@@ -395,7 +397,13 @@ fn a_docker_bridge_the_plans_exclusion_does_not_list_flushes_the_set() {
     // The planned bridges only (docker0 listed though not observed here).
     let (interfaces, addresses) = links(101);
     assert_eq!(
-        desired_set_elements(&set, &running(), &interfaces, &addresses, Some(&exclusion)),
+        desired_set_elements(
+            &set,
+            &running(),
+            &interfaces,
+            &addresses,
+            &[ForwardOutputBound::ExcludesBridges(exclusion.clone())]
+        ),
         admitted(&["172.21.0.5"])
     );
     // A new network and bridge, with its own link: not excluded.
@@ -407,7 +415,13 @@ fn a_docker_bridge_the_plans_exclusion_does_not_list_flushes_the_set() {
         "172.30.0.1",
     ));
     flushed(
-        desired_set_elements(&set, &grown, &interfaces, &addresses, Some(&exclusion)),
+        desired_set_elements(
+            &set,
+            &grown,
+            &interfaces,
+            &addresses,
+            &[ForwardOutputBound::ExcludesBridges(exclusion.clone())],
+        ),
         "Docker bridge(s) br-fedcba987654 appeared after planning",
     );
     assert_eq!(
@@ -421,7 +435,7 @@ fn a_docker_bridge_the_plans_exclusion_does_not_list_flushes_the_set() {
     );
     // A set with no FORWARD allow has no exclusion to compare.
     assert_eq!(
-        desired_set_elements(&set, &grown, &interfaces, &addresses, None),
+        desired_set_elements(&set, &grown, &interfaces, &addresses, &[]),
         admitted(&["172.21.0.5"])
     );
     // The inventory cannot be read: flushed, never assumed unchanged.
@@ -429,13 +443,25 @@ fn a_docker_bridge_the_plans_exclusion_does_not_list_flushes_the_set() {
     unresolved.networks.as_mut().unwrap().networks[0].bridge =
         docker::NetworkBridge::Unresolved("odd".into());
     assert!(matches!(
-        desired_set_elements(&set, &unresolved, &interfaces, &addresses, Some(&exclusion)),
+        desired_set_elements(
+            &set,
+            &unresolved,
+            &interfaces,
+            &addresses,
+            &[ForwardOutputBound::ExcludesBridges(exclusion.clone())]
+        ),
         SetElements::Flush { .. }
     ));
     let mut unobserved = running();
     unobserved.networks = None;
     assert!(matches!(
-        desired_set_elements(&set, &unobserved, &interfaces, &addresses, Some(&exclusion)),
+        desired_set_elements(
+            &set,
+            &unobserved,
+            &interfaces,
+            &addresses,
+            &[ForwardOutputBound::ExcludesBridges(exclusion.clone())]
+        ),
         SetElements::Flush { .. }
     ));
 }
@@ -514,7 +540,7 @@ fn a_network_namespace_shared_with_another_identity_is_refused_and_withheld() {
     let set = planned();
     let alone = observed(vec![web()]);
     assert_eq!(
-        desired_set_elements(&set, &alone, &interfaces, &addresses, None),
+        desired_set_elements(&set, &alone, &interfaces, &addresses, &[]),
         admitted(&["172.21.0.5"])
     );
     let after = observed(vec![
@@ -523,7 +549,7 @@ fn a_network_namespace_shared_with_another_identity_is_refused_and_withheld() {
         sharer(Some("docker:proxy"), "c-proxy", "c-web-0123456789ab"),
     ]);
     let SetElements::Admit { elements, refused } =
-        desired_set_elements(&set, &after, &interfaces, &addresses, None)
+        desired_set_elements(&set, &after, &interfaces, &addresses, &[])
     else {
         panic!("admits the unaffected replica");
     };
@@ -544,10 +570,279 @@ fn a_network_namespace_shared_with_another_identity_is_refused_and_withheld() {
         sharer(Some("docker:proxy"), "c-end", "c-mid"),
     ]);
     let SetElements::Admit { elements, refused } =
-        desired_set_elements(&set, &chain, &interfaces, &addresses, None)
+        desired_set_elements(&set, &chain, &interfaces, &addresses, &[])
     else {
         panic!("admits nothing");
     };
     assert!(elements.is_empty());
     assert_eq!(refused.len(), 2, "{refused:?}");
+}
+
+fn diag(code: docker::DiagnosticCode, instance: Option<&str>) -> docker::DiscoveryDiagnostic {
+    docker::DiscoveryDiagnostic {
+        code,
+        message: "test".into(),
+        instance_id: instance.map(str::to_owned),
+    }
+}
+
+/// A sidecar whose inspection failed is in no namespace graph (Docker lists
+/// it but cannot say what network it uses): it may be sharing an admitted
+/// container's namespace, so nothing is admitted and no lease is renewed
+/// while any container is unknown (#65 stage-5 re-audit).
+#[test]
+fn a_failed_inspection_leaves_an_unknown_sharer_so_nothing_is_admitted() {
+    let set = planned();
+    let healthy = || {
+        observed(vec![
+            container(Some("docker:web"), "c-web", &[("web_net", "172.21.0.5")]),
+            container(Some("docker:web"), "c-web-2", &[("web_net", "172.21.0.9")]),
+        ])
+    };
+    assert_eq!(
+        desired(&set, &healthy(), 101),
+        admitted(&["172.21.0.5", "172.21.0.9"])
+    );
+    // The sidecar is missing from the containers (its inspection failed),
+    // only a diagnostic remains, and the outcome is Partial.
+    for code in [
+        docker::DiagnosticCode::InspectionFailed,
+        docker::DiagnosticCode::MalformedContainer,
+        docker::DiagnosticCode::CollectionError,
+        docker::DiagnosticCode::TemporalInconsistency,
+    ] {
+        let mut gap = healthy();
+        gap.outcome = docker::CollectionOutcome::Partial;
+        gap.diagnostics.push(diag(code, Some("c-sidecar")));
+        flushed(desired(&set, &gap, 101), "cannot be excluded");
+        assert!(namespace_evidence_gap(&gap).is_some(), "{code:?}");
+    }
+    // Complete evidence: no gap.
+    assert!(namespace_evidence_gap(&healthy()).is_none());
+    // Other diagnostics are no gap (the containers are known).
+    let mut identity_only = healthy();
+    identity_only.outcome = docker::CollectionOutcome::Partial;
+    identity_only.diagnostics.push(diag(
+        docker::DiagnosticCode::IdentityUnresolved,
+        Some("c-x"),
+    ));
+    assert!(namespace_evidence_gap(&identity_only).is_none());
+}
+
+/// A container selected by the same label whose identity Docker reports as
+/// conflicting is not an established member: it counts as another identity
+/// in its whole connected namespace, so everything in that namespace is
+/// withheld, whatever label selected it; the unaffected replica stays.
+#[test]
+fn an_identity_conflict_propagates_across_the_connected_namespace() {
+    let (interfaces, addresses) = links(101);
+    let set = planned();
+    let web = || {
+        container(
+            Some("docker:web"),
+            "c-web-0123456789ab",
+            &[("web_net", "172.21.0.5")],
+        )
+    };
+    // A sidecar carrying the same ManyFW label (so the label alone says it
+    // is web) whose Compose labels contradict it, sharing web's namespace.
+    let mut sidecar = container(Some("docker:web"), "c-side", &[]);
+    sidecar.network_mode = docker::NetworkMode::Container("c-web-0123456789ab".into());
+    let mut docker = observed(vec![
+        web(),
+        sidecar,
+        container(Some("docker:web"), "c-web-2", &[("web_net", "172.21.0.9")]),
+    ]);
+    // Established members sharing: no conflict.
+    assert_eq!(
+        desired_set_elements(&set, &docker, &interfaces, &addresses, &[]),
+        admitted(&["172.21.0.5", "172.21.0.9"])
+    );
+    docker.outcome = docker::CollectionOutcome::Partial;
+    docker.diagnostics.push(diag(
+        docker::DiagnosticCode::IdentityConflict,
+        Some("c-side"),
+    ));
+    let SetElements::Admit { elements, refused } =
+        desired_set_elements(&set, &docker, &interfaces, &addresses, &[])
+    else {
+        panic!("admits the unaffected replica");
+    };
+    // Web (the namespace's owner) and the conflicted sidecar are both
+    // withheld; the replica elsewhere stays.
+    assert_eq!(
+        elements,
+        BTreeSet::from(["172.21.0.9".parse::<IpAddr>().unwrap()])
+    );
+    assert!(
+        refused
+            .iter()
+            .any(|note| note.contains("c-web-0123456789ab shares its network namespace with container c-side (identity ambiguous)")),
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .iter()
+            .any(|note| note.contains("c-side has an ambiguous identity"))
+    );
+    // The planner refuses the same shape.
+    assert!(
+        plan_docker_source_sets("web", &docker, &interfaces, &addresses)
+            .unwrap_err()
+            .contains("ambiguous")
+    );
+    // A duplicate-identity diagnostic does the same.
+    let mut duplicate = docker.clone();
+    duplicate.diagnostics[0].code = docker::DiagnosticCode::DuplicateLogicalIdentity;
+    assert!(
+        desired_set_elements(&set, &duplicate, &interfaces, &addresses, &[])
+            != admitted(&["172.21.0.5", "172.21.0.9"])
+    );
+}
+
+/// A `container:` target resolves only when it identifies exactly one
+/// container: an ambiguous prefix or replica key joins the sharer to every
+/// candidate (so any admitted candidate is withheld), never to the first.
+#[test]
+fn an_ambiguous_container_target_withholds_every_candidate() {
+    let (interfaces, addresses) = links(101);
+    let set = planned();
+    let a = || container(Some("docker:web"), "abcd1111", &[("web_net", "172.21.0.5")]);
+    let b = || container(Some("docker:web"), "abcd2222", &[("web_net", "172.21.0.9")]);
+    let mut sidecar = container(Some("docker:proxy"), "c-side", &[]);
+    sidecar.network_mode = docker::NetworkMode::Container("abcd".into());
+    let docker = observed(vec![a(), b(), sidecar.clone()]);
+    // Both could be its namespace: both withheld, and no plan.
+    assert_eq!(
+        desired_set_elements(&set, &docker, &interfaces, &addresses, &[]),
+        SetElements::Admit {
+            elements: BTreeSet::new(),
+            refused: vec![
+                "container abcd1111 shares its network namespace with container c-side (docker:proxy): not admitted".into(),
+                "container abcd2222 shares its network namespace with container c-side (docker:proxy): not admitted".into(),
+            ]
+        }
+    );
+    assert!(plan_docker_source_sets("web", &docker, &interfaces, &addresses).is_err());
+    // A unique prefix identifies the one container: only it is shared; the
+    // other replica stays admitted.
+    sidecar.network_mode = docker::NetworkMode::Container("abcd1".into());
+    let docker = observed(vec![a(), b(), sidecar.clone()]);
+    let SetElements::Admit { elements, .. } =
+        desired_set_elements(&set, &docker, &interfaces, &addresses, &[])
+    else {
+        panic!("admits");
+    };
+    assert_eq!(
+        elements,
+        BTreeSet::from(["172.21.0.9".parse::<IpAddr>().unwrap()])
+    );
+    // An exact ID wins over a longer id that merely starts with it.
+    let mut prefixed = container(
+        Some("docker:web"),
+        "abcd11112",
+        &[("web_net", "172.21.0.7")],
+    );
+    prefixed.instance.replica_key = "abcd11112".into();
+    sidecar.network_mode = docker::NetworkMode::Container("abcd1111".into());
+    let docker = observed(vec![a(), prefixed, sidecar]);
+    let SetElements::Admit { elements, .. } =
+        desired_set_elements(&set, &docker, &interfaces, &addresses, &[])
+    else {
+        panic!("admits");
+    };
+    assert_eq!(
+        elements,
+        BTreeSet::from(["172.21.0.7".parse::<IpAddr>().unwrap()])
+    );
+    // An ambiguous replica key is ambiguous too.
+    let mut left = container(Some("docker:web"), "x1", &[("web_net", "172.21.0.5")]);
+    let mut right = container(Some("docker:web"), "x2", &[("web_net", "172.21.0.9")]);
+    left.instance.replica_key = "twin".into();
+    right.instance.replica_key = "twin".into();
+    let mut sidecar = container(Some("docker:proxy"), "c-side", &[]);
+    sidecar.network_mode = docker::NetworkMode::Container("twin".into());
+    let docker = observed(vec![left, right, sidecar]);
+    assert_eq!(
+        desired_set_elements(&set, &docker, &interfaces, &addresses, &[]),
+        SetElements::Admit {
+            elements: BTreeSet::new(),
+            refused: vec![
+                "container x1 shares its network namespace with container c-side (docker:proxy): not admitted".into(),
+                "container x2 shares its network namespace with container c-side (docker:proxy): not admitted".into(),
+            ]
+        }
+    );
+}
+
+/// Both output bounds of a `docker:` source's FORWARD allow (the negative
+/// `oifname != { bridges }` list and a destination zone's positive outputs)
+/// are checked against the live bridges for their own form: a zone-only allow
+/// is no longer read as an empty exclusion list (which every bridge violates),
+/// and a zone naming a Docker bridge now is a violation.
+#[test]
+fn the_two_forward_output_bounds_are_checked_in_their_own_form() {
+    let set = planned();
+    let (interfaces, addresses) = links(101);
+    let docker = || {
+        let mut docker = observed(vec![container(
+            Some("docker:web"),
+            "c-web",
+            &[("web_net", "172.21.0.5")],
+        )]);
+        docker.networks.as_mut().unwrap().networks.push(network(
+            "bridge",
+            "docker0",
+            "172.20.0.0/16",
+            "172.20.0.1",
+        ));
+        docker
+    };
+    let zone = ForwardOutputBound::OnlyOutputs(vec!["eth1".into()]);
+    let list = ForwardOutputBound::ExcludesBridges(vec![BRIDGE.into(), "docker0".into()]);
+    // Positive zone only: the live Docker bridges (docker0 and the planned
+    // one) are not in its outputs: admitted.
+    assert_eq!(
+        desired_set_elements(
+            &set,
+            &docker(),
+            &interfaces,
+            &addresses,
+            std::slice::from_ref(&zone)
+        ),
+        admitted(&["172.21.0.5"])
+    );
+    assert!(
+        forward_bound_violations(&zone, &docker())
+            .unwrap()
+            .is_empty()
+    );
+    // Zone and CIDR sharing the set: both bounds hold.
+    assert_eq!(
+        desired_set_elements(
+            &set,
+            &docker(),
+            &interfaces,
+            &addresses,
+            &[zone.clone(), list.clone()]
+        ),
+        admitted(&["172.21.0.5"])
+    );
+    // A zone that names a Docker bridge now (docker0 was added to its
+    // interfaces, or a network took the name): container-to-container.
+    let naming = ForwardOutputBound::OnlyOutputs(vec!["eth1".into(), "docker0".into()]);
+    assert_eq!(
+        forward_bound_violations(&naming, &docker()).unwrap(),
+        vec!["docker0".to_owned()]
+    );
+    flushed(
+        desired_set_elements(&set, &docker(), &interfaces, &addresses, &[naming]),
+        "now named by the destination zone's output interfaces",
+    );
+    // The negative list still catches a bridge it lacks, even beside a zone.
+    let short = ForwardOutputBound::ExcludesBridges(vec![BRIDGE.into()]);
+    flushed(
+        desired_set_elements(&set, &docker(), &interfaces, &addresses, &[zone, short]),
+        "appeared after planning",
+    );
 }

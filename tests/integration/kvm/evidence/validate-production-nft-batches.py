@@ -43,7 +43,9 @@ def _source_set_family(name):
 
 def _valid_elements(elements, family, operation):
     """A delete names plain addresses; an add names `{"elem":{"val":address,
-    "timeout":30}}` exactly (the owned sets expire what is not refreshed)."""
+    "timeout":N}}` exactly, N from 1 to the fixed 30 (a lease anchored to the
+    observation it came from: the fixed timeout less its age; the owned sets
+    expire what is not refreshed)."""
     if not isinstance(elements, list) or not elements:
         return False
     for element in elements:
@@ -56,7 +58,7 @@ def _valid_elements(elements, family, operation):
                     or not isinstance(element["elem"], dict)
                     or set(element["elem"]) != {"val", "timeout"}
                     or type(element["elem"]["timeout"]) is not int
-                    or element["elem"]["timeout"] != ELEMENT_TIMEOUT):
+                    or not 1 <= element["elem"]["timeout"] <= ELEMENT_TIMEOUT):
                 return False
             value = element["elem"]["val"]
             if not isinstance(value, str):

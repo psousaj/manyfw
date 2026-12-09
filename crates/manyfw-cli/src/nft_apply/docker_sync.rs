@@ -140,12 +140,51 @@ pub(crate) fn owned_set_shape(set: &Value, family: AddressFamily) -> bool {
 
 /// Whether `value` mentions the set reference `@name` anywhere.
 fn mentions_set(value: &Value, reference: &str) -> bool {
+    mention_count(value, reference) > 0
+}
+
+/// How many times `value` mentions the set reference `@name`.
+fn mention_count(value: &Value, reference: &str) -> usize {
     match value {
-        Value::String(text) => text == reference,
-        Value::Array(items) => items.iter().any(|item| mentions_set(item, reference)),
-        Value::Object(fields) => fields.values().any(|item| mentions_set(item, reference)),
-        _ => false,
+        Value::String(text) => usize::from(text == reference),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| mention_count(item, reference))
+            .sum(),
+        Value::Object(fields) => fields
+            .values()
+            .map(|item| mention_count(item, reference))
+            .sum(),
+        _ => 0,
     }
+}
+
+/// How many statements of `expr` are exactly the POSITIVE source-address
+/// lookup `ip saddr @name` (`ip6 saddr @name` for a v6 set): `{"match":{
+/// "op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":
+/// "@name"}}`. A negated lookup, another field, another family's header, or
+/// a reference nested anywhere else is not one.
+fn positive_source_lookups(expr: &Value, name: &str, family: AddressFamily) -> usize {
+    let header = if family == AddressFamily::Ipv4 {
+        "ip"
+    } else {
+        "ip6"
+    };
+    expr.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|statement| {
+            statement
+                .as_object()
+                .is_some_and(|fields| fields.len() == 1)
+                && statement["match"].as_object().is_some_and(|matcher| {
+                    matcher.len() == 3
+                        && matcher["op"] == "=="
+                        && matcher["right"] == format!("@{name}")
+                        && matcher["left"] == json!({"payload":{"protocol":header,"field":"saddr"}})
+                })
+        })
+        .count()
 }
 
 /// The owned sets' plain-address elements by set name, with a note for each
@@ -222,7 +261,15 @@ pub(crate) fn owned_flush_targets(listing: &Value) -> Result<FlushTargets, Strin
             if !mentions_set(&rule["expr"], &reference) {
                 continue;
             }
-            let owned_accept = matches!(rule["chain"].as_str(), Some("input" | "forward"))
+            // One reference validator for every deletion path: the set is
+            // referenced only as a positive same-family source-address
+            // lookup (`ip saddr @set`, never negated, never another field)
+            // in a ManyFW-owned accept: a set a drop uses, or a negated
+            // match, is not a set whose emptying only narrows admissions.
+            let positive_only = mention_count(&rule["expr"], &reference) == 1
+                && positive_source_lookups(&rule["expr"], name, family) == 1;
+            let owned_accept = positive_only
+                && matches!(rule["chain"].as_str(), Some("input" | "forward"))
                 && rule["family"] == "inet"
                 && rule["table"] == TABLE
                 && rule["comment"]
@@ -234,7 +281,7 @@ pub(crate) fn owned_flush_targets(listing: &Value) -> Result<FlushTargets, Strin
                     .is_some_and(|verdict| *verdict == json!({"accept":null}));
             if !owned_accept {
                 return Err(format!(
-                    "set {name} is referenced by a rule that is not one of ManyFW's own INPUT/FORWARD accepts"
+                    "set {name} is referenced by a rule that is not one of ManyFW's own INPUT/FORWARD accepts matching it only as a positive source address (`saddr @set`)"
                 ));
             }
             referenced = true;
@@ -261,19 +308,37 @@ fn set_reference(name: &str) -> Value {
     json!({"family":"inet","table":TABLE,"name":name})
 }
 
-/// The `add element` value of an address: explicit fixed timeout (the set's
+/// The `add element` value of an address: an explicit timeout (the set's
 /// `flags timeout` makes the kernel expire it unless it is refreshed).
-fn timed_element(address: &IpAddr) -> Value {
-    json!({"elem":{
-        "val":address.to_string(),
-        "timeout":manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS
-    }})
+fn timed_element(address: &IpAddr, timeout: u32) -> Value {
+    json!({"elem":{"val":address.to_string(),"timeout":timeout}})
+}
+
+/// The oldest an observation may be when its addresses are submitted: an
+/// older one (a slow inspection, a lock waited for) is no basis to add or
+/// refresh anything, so a container that went away while it was collected is
+/// never admitted again.
+pub(crate) const MAX_OBSERVATION_AGE: Duration = Duration::from_secs(10);
+
+/// The timeout of an element added from an observation that began `age`
+/// ago: the fixed timeout less the age (rounded up to whole seconds), so a
+/// lease never outlives the observation it came from by more than the fixed
+/// timeout. `None` when the observation is too old, or the lease would be
+/// empty.
+pub(crate) fn lease_timeout(age: Duration) -> Option<u32> {
+    if age > MAX_OBSERVATION_AGE {
+        return None;
+    }
+    let fixed = manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS;
+    let spent = u32::try_from(age.as_secs() + u64::from(age.subsec_nanos() > 0)).ok()?;
+    fixed.checked_sub(spent).filter(|timeout| *timeout > 0)
 }
 
 /// The one atomic batch that makes each live set hold its `desired`
 /// elements: for every set whose elements differ, `delete element` of the
 /// live elements it must lose, then `add element` of those it lacks, each
-/// with the fixed element timeout. With `refresh`, every live element that
+/// with `lease` as its timeout ([`lease_timeout`]; `None` adds and refreshes
+/// nothing, only deletes what is no longer wanted). With `refresh`, every live element that
 /// stays is deleted and added again in the same batch, which restarts its
 /// timeout (a refresh; the batch is atomic, so there is no instant at which
 /// it is absent). No `flush`: emptying a set deletes its live elements, and a
@@ -284,11 +349,18 @@ pub(crate) fn sync_document(
     live: &BTreeMap<String, BTreeSet<IpAddr>>,
     desired: &BTreeMap<String, BTreeSet<IpAddr>>,
     refresh: bool,
+    lease: Option<u32>,
 ) -> TxResult<Option<String>> {
     let mut commands = Vec::new();
     for (name, current) in live {
         let wanted = desired.get(name).cloned().unwrap_or_default();
-        let (lose, gain) = if refresh {
+        let (lose, gain) = if lease.is_none() {
+            // No lease to give: only what is no longer wanted goes.
+            (
+                current.difference(&wanted).copied().collect::<Vec<_>>(),
+                Vec::new(),
+            )
+        } else if refresh {
             (
                 current.iter().copied().collect::<Vec<_>>(),
                 wanted.iter().copied().collect::<Vec<_>>(),
@@ -306,7 +378,11 @@ pub(crate) fn sync_document(
         }
         if !gain.is_empty() {
             let mut element = set_reference(name);
-            element["elem"] = json!(gain.iter().map(timed_element).collect::<Vec<_>>());
+            element["elem"] = json!(
+                gain.iter()
+                    .map(|address| timed_element(address, lease.unwrap_or_default()))
+                    .collect::<Vec<_>>()
+            );
             commands.push(json!({"add": {"element": element}}));
         }
     }
@@ -323,7 +399,7 @@ pub(crate) fn sync_document(
 /// `delete element` commands, each on an owned `docker:` source set of
 /// `inet manyfw` that the live table declares (`live`): a delete of plain
 /// addresses of the set's family, an add of `{"elem":{"val":address,
-/// "timeout":<the fixed element timeout>}}` of the set's family. Anything
+/// "timeout":<1 to the fixed element timeout>}}` of the set's family. Anything
 /// else (a flush, a set or rule declaration, another table, another
 /// timeout) refuses before nft runs.
 pub(crate) fn validate_sync_document(
@@ -384,10 +460,15 @@ pub(crate) fn validate_sync_document(
                     .and_then(Value::as_object)
                     .is_some_and(|elem| {
                         elem.len() == 2
-                            && elem.get("timeout")
-                                == Some(&json!(
-                                    manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS
-                                ))
+                            && elem
+                                .get("timeout")
+                                .and_then(Value::as_u64)
+                                .is_some_and(|timeout| {
+                                    (1..=u64::from(
+                                        manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS,
+                                    ))
+                                        .contains(&timeout)
+                                })
                             && element_address(element, family).is_some()
                     })
             }
@@ -440,7 +521,7 @@ pub(crate) fn desired_elements(
         .collect::<BTreeMap<_, DockerSourceSet>>();
     // The output interface exclusion each set's FORWARD allow was planned
     // with: a Docker bridge created since is not in it.
-    let exclusions = manyfw_core::backend::docker_source_forward_exclusions(&operations);
+    let bounds = manyfw_core::backend::docker_source_forward_bounds(&operations);
     for name in live.keys() {
         let elements = match (definitions.get(name), observation) {
             (_, Err(reason)) => {
@@ -465,7 +546,7 @@ pub(crate) fn desired_elements(
                     docker,
                     interfaces,
                     addresses,
-                    exclusions.get(name).map(Vec::as_slice),
+                    bounds.get(name).map_or(&[], Vec::as_slice),
                 ) {
                     SetElements::Admit { elements, refused } => {
                         notes.extend(
@@ -586,6 +667,10 @@ pub(crate) fn sync_once(
     flush: Option<&str>,
     refresh: &mut Refresh,
 ) -> Step {
+    // The observation's clock starts here: it is what every lease is
+    // anchored to, however long the collection and the wait for the lock
+    // take.
+    let observed_at = host.monotonic();
     let observation: Observation = match flush {
         Some(reason) => Err(reason.to_owned()),
         None => Ok((host.docker(), host.links())),
@@ -600,31 +685,50 @@ pub(crate) fn sync_once(
     }
     let now = host.monotonic();
     let due = refresh.due(now);
-    let result = sync_locked(host, &observation, due);
+    let age = now.saturating_sub(observed_at);
+    let result = sync_locked(host, &observation, due, age);
     host.unlock();
     match result {
-        Ok(written) => {
-            if due {
-                refresh.refreshed(now);
+        Ok((written, leased)) => {
+            // Refreshed means every element got a new lease from an
+            // observation that began at `observed_at`: the next refresh is
+            // due REFRESH_INTERVAL after it, so the time spent collecting
+            // is part of the budget.
+            if due && leased {
+                refresh.refreshed(observed_at);
             }
             Step::Synced { written }
+        }
+        Err(TransactionError::Backend(message)) if message.starts_with("REFUSED: ") => {
+            Step::Failed(message["REFUSED: ".len()..].to_owned())
         }
         Err(error) => Step::Failed(error.to_string()),
     }
 }
 
+/// One locked step: whether a batch was written, and whether the elements
+/// that stay were given a new lease (an observation too old to lease from
+/// gives none).
 fn sync_locked(
     host: &mut impl SyncHost,
     observation: &Observation,
     refresh: bool,
-) -> TxResult<bool> {
+    age: Duration,
+) -> TxResult<(bool, bool)> {
     let Some(listing) = host.owned_listing()? else {
-        return Ok(false);
+        return Ok((false, true));
     };
     verify_owned_table_json(&listing)?;
     let live = source_set_elements(&listing)?;
     if live.is_empty() {
-        return Ok(false);
+        return Ok((false, true));
+    }
+    // Every deletion path goes through the one reference validator, the
+    // ordinary step included: the general ownership check accepts shapes
+    // (a ManyFW drop that references the set) whose elements it must never
+    // touch. Refused: nothing is submitted, whatever the desired state.
+    if let Err(reason) = owned_flush_targets(&listing) {
+        return Err(TransactionError::Backend(format!("REFUSED: {reason}")));
     }
     // Records that cannot be read plan nothing: every set is emptied (the
     // same as no plan of this build), never left as it was.
@@ -639,8 +743,19 @@ fn sync_locked(
     for note in &notes {
         host.log(note);
     }
-    let Some(document) = sync_document(&live, &desired, refresh)? else {
-        return Ok(false);
+    // Leases are anchored to the observation: from one older than the bound
+    // nothing is added or refreshed (a container that went away while it was
+    // collected is never admitted again), and each element's timeout is the
+    // fixed one less the observation's age.
+    let lease = lease_timeout(age);
+    if lease.is_none() && desired.values().any(|elements| !elements.is_empty()) {
+        host.log(&format!(
+            "the Docker observation is {} s old: adding and refreshing nothing from it",
+            age.as_secs()
+        ));
+    }
+    let Some(document) = sync_document(&live, &desired, refresh, lease)? else {
+        return Ok((false, lease.is_some()));
     };
     host.submit(&document)?;
     for (name, elements) in &desired {
@@ -659,7 +774,7 @@ fn sync_locked(
             ));
         }
     }
-    Ok(true)
+    Ok((true, lease.is_some()))
 }
 
 /// The emergency flush under the lock, held: deletes every readable
@@ -681,7 +796,7 @@ fn emergency_locked(host: &mut impl SyncHost) -> TxResult<usize> {
         host.log(note);
     }
     let deleted = live.values().map(BTreeSet::len).sum();
-    let Some(document) = sync_document(&live, &BTreeMap::new(), false)? else {
+    let Some(document) = sync_document(&live, &BTreeMap::new(), false, None)? else {
         return Ok(0);
     };
     host.submit(&document)?;

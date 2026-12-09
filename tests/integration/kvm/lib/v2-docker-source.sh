@@ -377,12 +377,38 @@ v2_src_address() {
 v2_src_journal_has() {
     local name=$1 text=$2
     for _ in $(seq 1 "$(scaled 10)"); do
+        # A journal that cannot be read is no evidence either way: fail the
+        # scenario instead of reading it as "the text is absent".
         vm_ssh sudo journalctl -u manyfw-docker-sync.service --no-pager \
-            --output=cat --lines=200 >"$evidence/$name-docker-sync.log" 2>&1 || true
+            --output=cat --lines=200 >"$evidence/$name-docker-sync.log" 2>&1 \
+            || die "the docker-sync journal cannot be read: $name"
         grep -qF -- "$text" "$evidence/$name-docker-sync.log" && return 0
         sleep 1
     done
     return 1
+}
+
+# The seconds the freshest live element of the owned set has left (nft lists
+# `expires` for a set with flags timeout): the lease the watcher last gave.
+v2_src_lease_left() {
+    vm_ssh sudo nft --json list table inet manyfw | python3 -c '
+import json, sys
+sets = [e["set"] for e in json.load(sys.stdin)["nftables"] if "set" in e]
+if len(sets) != 1:
+    raise SystemExit(f"expected one docker: source set, found {sets!r}")
+left = [e["elem"]["expires"] for e in sets[0].get("elem", [])
+        if isinstance(e, dict) and "expires" in e.get("elem", {})]
+if not left:
+    raise SystemExit("no live element with an expiry")
+print(max(left))'
+}
+
+# The guest's monotonic seconds (/proc/uptime), for timing that does not
+# depend on the host's clock or the SSH round trip's start.
+v2_src_guest_uptime() {
+    local line
+    line=$(vm_ssh cat /proc/uptime) || return 1
+    printf '%s' "${line%% *}"
 }
 
 # Holds systemd from restarting the service (a runtime drop-in), so the set
@@ -408,7 +434,7 @@ v2_src_allow_restart() {
 }
 
 v2_docker_source_scenario() {
-    local name=v2-docker-source output transaction_id pending_id token allowed since result
+    local name=v2-docker-source output transaction_id pending_id token allowed since result lease killed_at empty_at
     seam3_begin v2_docker_source_timeout_rollback "$name"
     v2_src_setup
     v2_src_plan "$name"
@@ -549,14 +575,35 @@ v2_docker_source_scenario() {
     v2_src_disable_stop_post || die "cannot mask the docker-sync ExecStopPost"
     v2_src_wait_elements "$name-service-expiry-filled" "$v2_src_readdressed"
     since=$(vm_ssh date '+%Y-%m-%d %H:%M:%S') || die "cannot read the guest clock"
+    lease=$(v2_src_lease_left) || die "cannot read the lease of the live element: $name"
+    killed_at=$(v2_src_guest_uptime) || die "cannot read the guest uptime: $name"
     vm_ssh sudo systemctl kill --signal=SIGKILL --kill-whom=main manyfw-docker-sync.service
     v2_src_wait_elements_within "$name-service-expired" "" "$(scaled 50)"
+    empty_at=$(v2_src_guest_uptime) || die "cannot read the guest uptime: $name"
+    # The set emptied by itself, when the last lease ran out: no earlier (a
+    # flush would be faster), and no later than that lease plus a small
+    # margin, and never past the fixed element timeout plus the margin. The
+    # guest's own clock measures it; the numbers are evidence.
+    python3 - "$lease" "$killed_at" "$empty_at" \
+        >"$evidence/$name-service-expired-timing.json" <<'PY' \
+        || die "the set did not expire when its last lease ran out: $name ($(<"$evidence/$name-service-expired-timing.json"))"
+import json, sys
+lease, killed, empty = float(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
+elapsed = empty - killed
+margin, fixed = 6.0, 30.0
+result = {"last_lease_seconds": lease, "elapsed_seconds": round(elapsed, 3),
+          "margin_seconds": margin, "fixed_timeout_seconds": fixed}
+print(json.dumps(result))
+if not (lease - 3.0 <= elapsed <= lease + margin and elapsed <= fixed + margin):
+    sys.exit(1)
+PY
     result=$(vm_ssh systemctl show --property=Result --value manyfw-docker-sync.service) \
         || die "cannot read the docker-sync service result"
     [[ "$result" == signal ]] \
         || die "the docker-sync service was not killed by a signal (result: $result): $name"
     vm_ssh sudo journalctl -u manyfw-docker-sync.service --no-pager --output=cat \
-        --since "$since" >"$evidence/$name-service-expired-docker-sync.log" 2>&1 || true
+        --since "$since" >"$evidence/$name-service-expired-docker-sync.log" 2>&1 \
+        || die "the docker-sync journal cannot be read: $name"
     if grep -qF -e "emptied the docker: source sets" -e "docker-sync --flush" \
         "$evidence/$name-service-expired-docker-sync.log"; then
         die "a flush ran after the kill; the set did not expire by itself: $name"

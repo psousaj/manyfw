@@ -4813,3 +4813,74 @@ fn closures_use_one_attachment_at_a_time_and_the_emitted_rule_order() {
 mod docker_source;
 mod nat;
 mod output;
+
+/// Discovery now serializes each Docker network's ID, which changes the input
+/// fingerprint of a freshly built bundle. It must change nothing a plan
+/// emits for an operation that does not consume it: for the same topology,
+/// with the IDs observed or not, every v1 and v2 scenario plans identically
+/// (operations, explanations, diagnostics), the fingerprint aside (#65
+/// stage-5 re-audit).
+#[test]
+fn network_ids_change_the_input_fingerprint_and_nothing_emitted() {
+    let without_ids = |input: PlannerInput| {
+        let mut docker = input.observation.docker();
+        if let Some(networks) = docker.networks.as_mut() {
+            for network in &mut networks.networks {
+                network.id = None;
+            }
+        }
+        PlannerInput {
+            observation: snapshot::ObservationSnapshot::compose(docker, input.observation.host()),
+            ..input
+        }
+    };
+    let emitted = |plan: &DiagnosticPlan| {
+        let mut value = serde_json::to_value(plan).unwrap();
+        value["preconditions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("input_fingerprint");
+        value
+    };
+    let mut compared = 0;
+    // The v2 scenarios that observe networks, and v1 scenarios with the same
+    // networks observed.
+    let mut inputs = Vec::new();
+    for name in [
+        "v2-forward-cidr-deny-default",
+        "v2-docker-allow-deny-default",
+        "v2-output-deny-allow-default",
+        "v2-output-zone-deny-default",
+    ] {
+        inputs.push((name.to_owned(), v2_golden_input(name)));
+    }
+    for name in [
+        "docker-iptables",
+        "docker-native-nftables",
+        "docker-userland-proxy",
+    ] {
+        inputs.push((
+            format!("v1 {name}"),
+            with_docker_networks(
+                planner_golden_input(name),
+                &[("bridge", "docker0"), ("web_net", "br-0123456789ab")],
+            ),
+        ));
+    }
+    for (name, input) in inputs {
+        let with_ids = Planner::plan(&input);
+        let without = Planner::plan(&without_ids(input.clone()));
+        assert_eq!(emitted(&with_ids), emitted(&without), "{name}");
+        // A v1 policy consumes no network: its fingerprint-free plan is also
+        // what it was before IDs were observed, and a v2 plan with no
+        // docker: source carries no ID.
+        assert!(
+            !serde_json::to_string(&with_ids.operations)
+                .unwrap()
+                .contains("\"id\""),
+            "{name}: an operation carries a network id"
+        );
+        compared += 1;
+    }
+    assert_eq!(compared, 7);
+}
