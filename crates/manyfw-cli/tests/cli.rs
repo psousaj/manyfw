@@ -374,10 +374,10 @@ fn recover_requires_exactly_one_mode() {
 }
 
 /// `docker-sync` (#65 stage 5) takes `--watch` (the service) and nothing
-/// else (there is no `--flush`: nothing deletes its elements), and only where
-/// Apply may run (root in a marked disposable KVM guest): elsewhere it
-/// refuses before reading Docker or nftables, and touches nothing as root
-/// either. This test runs the refusals only as an ordinary user.
+/// else (there is no `--flush`: nothing deletes its elements), and only as
+/// root (any host: the owner decision of 2026-12-09 removed the guest
+/// requirement): as an ordinary user it refuses before reading Docker or
+/// nftables. This test runs the refusals only as an ordinary user.
 #[test]
 fn docker_sync_requires_watch_and_the_enforcement_environment_and_has_no_flush() {
     // `--watch` is required, and `--flush` (the deletion mode of earlier
@@ -804,4 +804,102 @@ fn plan_input_blocks_no_v2_shape_as_not_yet_supported() {
         .filter_map(|reason| reason["NotYetSupported"]["stage"].as_u64())
         .collect::<std::collections::BTreeSet<_>>();
     assert!(stages.is_empty(), "{stages:?}");
+}
+
+/// Owner decision of 2026-12-09: nothing in the product requires a marked
+/// disposable KVM guest. What remains is the opt-in (`--experimental` where a
+/// command has it) and root: run as an ordinary user, every privileged
+/// command is refused for want of root (never for want of a guest or a
+/// marker), and the opt-in is still required without it. (As root these
+/// refusals cannot be observed, and the test returns.)
+#[test]
+fn no_guest_marker_is_needed_only_the_opt_in_and_root() {
+    // SAFETY: geteuid reads the calling process' effective UID.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+            .args(args)
+            .output()
+            .expect("run manyfw");
+        // `forward-check` reports on stdout (its details name the refusal).
+        (
+            output.status.code(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    };
+    let policy = "../../examples/manyfw-v2.toml";
+    // Root is refused first, with how to obtain it, and no guest is named.
+    for args in [
+        vec!["apply", "-f", "/nonexistent.json", "--experimental"],
+        vec![
+            "apply",
+            "-f",
+            "/nonexistent.json",
+            "--experimental",
+            "--dry-run",
+        ],
+        vec!["plan", "-f", policy, "--observe", "--experimental"],
+        vec!["confirm", "mfw-none"],
+        vec!["recover", "--rollback", "mfw-none"],
+        vec!["forward-check"],
+        vec!["docker-sync", "--watch"],
+    ] {
+        let (code, stderr) = run(&args);
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("requires root"), "{args:?}: {stderr}");
+        for forbidden in ["guest", "KVM", "marked", "disposable"] {
+            assert!(!stderr.contains(forbidden), "{args:?}: {stderr}");
+        }
+    }
+    // The opt-in is still required, ahead of anything else.
+    let (code, stderr) = run(&["apply", "-f", "/nonexistent.json"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("--experimental"), "{stderr}");
+    let (code, stderr) = run(&["plan", "-f", policy, "--observe"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("--experimental"), "{stderr}");
+}
+
+/// The product and its packaging carry no trace of the guest marker or the
+/// KVM check (the KVM harness keeps its own marker for its own bookkeeping).
+#[test]
+fn the_product_and_its_packaging_have_no_guest_gate() {
+    let needles = [
+        ["manyfw", "-disposable-", "vm"].concat(),
+        ["kvm_guest", "_detected"].concat(),
+        ["not a marked ManyFW ", "disposable guest"].concat(),
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    for directory in [
+        "crates/manyfw-cli/src",
+        "crates/manyfw-core/src",
+        "crates/manyfw-linux/src",
+        "packaging",
+    ] {
+        let mut pending = vec![root.join(directory)];
+        while let Some(path) = pending.pop() {
+            for entry in std::fs::read_dir(&path).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if std::fs::read_to_string(&path).is_ok() {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    assert!(files.len() > 50, "{}", files.len());
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        for needle in &needles {
+            assert!(!text.contains(needle), "{} names {needle}", file.display());
+        }
+    }
 }

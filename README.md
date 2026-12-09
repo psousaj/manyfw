@@ -8,11 +8,14 @@ UFW and firewalld instead of overwriting their rules.
 
 > **Status.** The latest release,
 > [v0.4.0](https://github.com/psousaj/manyfw/releases/tag/v0.4.0), adds an
-> opt-in **experimental** Apply that only runs inside marked disposable
-> QEMU/KVM guests; everywhere else it refuses, and the rest of ManyFW is
-> read-only (v0.3.0 and earlier never change firewall rules). Nothing here
-> protects a host yet, and production use is unauthorized. See
-> [Experimental Apply](#experimental-apply).
+> opt-in **experimental** Apply (`--experimental`) that changes the host
+> firewall, behind a confirmation deadline with automatic rollback; the rest
+> of ManyFW is read-only (v0.3.0 and earlier never change firewall rules).
+> v0.4.0 restricted Apply to marked disposable QEMU/KVM guests; that
+> restriction was lifted by the owner on 2026-12-09 and is not in a release
+> yet. It is experimental software: read [Experimental Apply](#experimental-apply)
+> and the [security model](docs/SECURITY.md) before using it on a host you care
+> about.
 
 ## A policy
 
@@ -98,8 +101,7 @@ Available since v0.4.0. This section describes `main`; the conflict analysis
 below (#55) is newer than v0.4.0 and ships in the next release. It is opt-in
 (`--experimental`) and refuses to run unless all of these hold:
 
-- root, inside a **marked disposable QEMU/KVM guest**. ManyFW never elevates
-  itself: run `sudo manyfw …` using the root-owned copy from the
+- root. ManyFW never elevates itself: run `sudo manyfw …` using the root-owned copy from the
   default install. Apply and confirm refuse to run as root from a binary
   other users could replace, such as one in `~/.local/bin`;
 - an active recovery supervisor (systemd or OpenRC units in
@@ -125,18 +127,28 @@ sudo manyfw apply -f bundle.json --experimental              # prints a one-time
 sudo manyfw confirm <transaction-id>                         # token on stdin
 ```
 
-On a disposable guest the product can also observe the host itself, so a policy
-file needs no planner input:
+On a real host the product observes the host itself, so a policy file needs no
+planner input (a VPS with Docker, UFW or firewalld included; ManyFW writes only
+its own `inet manyfw` table):
 
 ```sh
 sudo manyfw plan -f manyfw.toml --observe --experimental --bind > bundle.json  # read-only; review this
 sudo manyfw apply -f manyfw.toml --experimental --dry-run       # observe, plan, check; changes nothing
 sudo manyfw apply -f manyfw.toml --experimental                 # shows the review, then a one-time token
+sudo manyfw confirm <transaction-id>                            # token on stdin, within the deadline
 ```
 
-This is still the experimental, disposable-KVM-guest path, not a host
-protection claim: `plan --observe` needs `--experimental` and the same guest
-check as Apply, because its capability probe runs `nft --check`.
+Install the recovery supervisor first (the systemd or OpenRC unit in
+[`packaging/`](packaging/); Apply refuses without it), keep a second way in
+(console access) when you change a remote host, and confirm within the
+deadline (`-t`, default 60 s, at most 300 s): an unconfirmed change rolls back
+on its own, including after a crash, lost SSH or reboot. With Docker, also run
+the `manyfw-docker-sync` service (it keeps `docker:` sources current; it only
+ever creates timed elements). `plan --observe` needs `--experimental` because
+its capability probe runs `nft --check`, which can load kernel modules.
+This is experimental: it is the lockout protection, not a guarantee, and
+nothing here proves reachability or protects the host from what ManyFW does not
+model (see the [security model](docs/SECURITY.md)).
 
 `--bind` ties the bundle to the ManyFW state you reviewed; Apply refuses it if
 that state changed. `manyfw recover --rollback <id>` retries a rollback after

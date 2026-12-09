@@ -4,9 +4,9 @@ ManyFW's architectural target is a **Linux firewall policy enforcement system**
 using Linux kernel firewall mechanisms while preserving resources owned by
 other components, not a framework requiring an integration with each product.
 The current released CLI is read-only; this checkout's opt-in experimental
-adapter is restricted to verified disposable KVM guests. Expanded enforcement
-is reviewed only for the exact INPUT subset recorded in ADR-0005. This does not
-authorize production or claim protection for a host or unsupported packet path.
+adapter (`--experimental`) no longer requires a disposable KVM guest (owner
+decision, 2026-12-09; ADR-0007). It claims no protection for a host or for an
+unsupported packet path.
 
 ## Initial components
 
@@ -29,8 +29,8 @@ runtime review are recorded in ADR-0005 for the bounded experimental subset;
 the historical clean-input-hook approval alone did not cover this change.
 OUTPUT remains unsupported. The accepted enforcement scope still excludes
 FORWARD; the proposed Issue #51 extension implements only experimental FORWARD
-drops for published Docker destinations. It is authorized only for verified
-disposable-KVM tests and is not approved for development-host or production use;
+drops for published Docker destinations. It was authorized only for verified
+disposable-KVM tests (the guest restriction was later lifted by the owner, ADR-0007);
 KVM evidence and the separate Goal Architecture/Security review are required
 before even that bounded behavior is described as accepted. FORWARD allow rules
 and FORWARD default-drop policies remain refused. The experimental adapter supports explicitly

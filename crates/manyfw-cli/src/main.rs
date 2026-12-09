@@ -11,7 +11,7 @@ mod observe;
 #[command(
     name = "manyfw",
     version,
-    about = "Policy-first firewall manager. Read-only except an opt-in experimental Apply restricted to marked disposable KVM guests; production use is unauthorized."
+    about = "Policy-first firewall manager. Read-only except the opt-in, experimental Apply (--experimental), which changes the host firewall under a confirmation deadline with automatic rollback."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -34,7 +34,7 @@ enum Command {
         after_help = "With --file, print a deterministic policy summary; it is not an executable kernel ruleset.\n\
 With --input, emit the versioned JSON planner bundle for a normalized PlannerInput artifact. \
 Neither mode reads live firewall state.\n\n\
-With --file and --observe (read-only, needs root; experimental: it needs --experimental and a marked disposable KVM guest, like Apply, because its capability probe runs `nft --check`), observe this host (Docker, the network, \
+With --file and --observe (read-only, needs root; experimental: it needs --experimental, like Apply, because its capability probe runs `nft --check`), observe this host (Docker, the network, \
 and the firewall: the nftables listing, an `nft --check` capability probe that never commits, \
 and the verified DNAT of published Docker services), plan the policy against it, and emit the \
 same JSON planner bundle as --input, so `apply -f <bundle>` accepts it. A blocked plan still \
@@ -61,7 +61,7 @@ Apply refuses the bundle if that owned state later changes; re-plan and review a
         /// Observe this host (root, read-only) and plan --file against it; emits the planner bundle.
         #[arg(long, requires = "file", conflicts_with = "input")]
         observe: bool,
-        /// Explicitly opt in to --observe, which runs `nft --check` on this host (isolated guest only).
+        /// Explicitly opt in to --observe, which runs `nft --check` on this host (experimental).
         #[arg(long, requires = "observe", conflicts_with = "input")]
         experimental: bool,
         /// Bind the emitted bundle to the live ManyFW-owned state now, at review time.
@@ -109,11 +109,11 @@ Apply refuses the bundle if that owned state later changes; re-plan and review a
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Apply a reviewed, bound planner bundle or a TOML policy (experimental; disposable KVM guests only).
+    /// Apply a reviewed, bound planner bundle or a TOML policy (experimental; opt-in with --experimental).
     #[command(
-        after_help = "Requires --experimental, root in a marked disposable KVM guest, and an active recovery \
-supervisor (systemd or OpenRC). Production and development hosts are unauthorized. \
-Prints a transaction ID and a one-time confirmation token; unconfirmed changes roll back \
+        after_help = "Experimental. Requires --experimental, root, and an active recovery supervisor \
+(systemd or OpenRC). It changes this host's firewall: review the plan first (`plan --observe --bind`, \
+`--dry-run`). Prints a transaction ID and a one-time confirmation token; unconfirmed changes roll back \
 at the deadline.\n\n\
 FILE is a bound planner bundle (JSON, from `plan --input <PLANNER_INPUT> --bind` or \
 `plan -f <POLICY> --observe --bind`) when its first non-blank character is `{`, and a TOML \
@@ -161,8 +161,8 @@ Needs root to list the owned table."
     #[command(
         after_help = "Checks that each FORWARD drop of the latest confirmed transaction still covers its \
 Docker identity: the identity still publishes the host port, and no other identity does. A \
-recreated or readdressed container is not drift. Requires root in a marked disposable KVM \
-guest and changes no rules. Exits non-zero for drift or unknown."
+recreated or readdressed container is not drift. Requires root and changes no \
+rules. Exits non-zero for drift or unknown."
     )]
     ForwardCheck,
     /// Keep the owned docker: source sets covering the identities' running containers (--watch; a service).
@@ -176,8 +176,8 @@ observation it came from, alternating between the two sets of a pair to renew on
 deletes, updates, or flushes anything, on any path (a stop signal, Docker being unreachable, \
 drift, repeated failures). What it stops justifying, or what stays when it stops, expires on its \
 own within 30 seconds. \
-Normally run by the packaged manyfw-docker-sync systemd or OpenRC service; requires root in a \
-marked disposable KVM guest. There is no --flush: nothing deletes these elements."
+Normally run by the packaged manyfw-docker-sync systemd or OpenRC service; requires root. \
+There is no --flush: nothing deletes these elements."
     )]
     DockerSync {
         /// Run continuously, following Docker's events (a service).
@@ -298,10 +298,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             ..
         } => {
             // The observation runs `nft --check` (which can load kernel
-            // modules), so until the host path is authorized (stage 8) it
-            // has Apply's gate: --experimental and a marked disposable guest.
+            // modules), so it has Apply's opt-in, --experimental, and needs
+            // root; it is read-only and needs no recovery supervisor.
             check_observe_opt_in(*experimental)?;
-            nft_apply::NftBackend::require_isolated_guest()?;
+            nft_apply::NftBackend::require_privileged()?;
             nft_apply::warn_if_untrusted_executable();
             return run_plan_observe(file, *bind);
         }
@@ -899,7 +899,7 @@ fn run_apply(
         FileStore, LinuxClock, OsTokenSource, TokenSource, TransactionRunner,
     };
     check_apply_opt_in(experimental, timeout)?;
-    nft_apply::NftBackend::require_isolated_guest()?;
+    nft_apply::NftBackend::require_apply_ready()?;
     let (bundle, owned_state_binding, plan_source) =
         read_apply_input(&std::fs::read(path)?, &observe::LiveSources::new())?;
     let has_forward_rules = bundle_has_forward_rules(&bundle);
@@ -1010,7 +1010,7 @@ fn awaiting_confirmation_report(
         "plan_source": plan_source,
         "operations_by_chain": operations_by_chain(&bundle.plan),
         "experimental": true,
-        "environment": "disposable-kvm-guest",
+        "environment": "host",
         "composition": apply_composition(has_forward_rules, bundle_has_output_rules(bundle)),
     });
     // Only plans with an OUTPUT deny that may cut a service carry the list,
@@ -1221,7 +1221,7 @@ const APPLY_OWNERSHIP_DOMAIN: &str = nft_apply::OWNERSHIP_DOMAIN;
 fn check_observe_opt_in(experimental: bool) -> Result<(), String> {
     if !experimental {
         return Err(
-            "plan --observe is disabled unless --experimental is explicitly supplied (it runs `nft --check` on this host, and is limited to a disposable KVM guest until the host path is authorized)"
+            "plan --observe is disabled unless --experimental is explicitly supplied (it runs `nft --check` on this host, which can load kernel modules)"
                 .into(),
         );
     }
@@ -1668,7 +1668,7 @@ fn run_confirm(transaction_id: &str) -> Result<(), Box<dyn std::error::Error>> {
         TransactionStore,
     };
     // Privilege and environment refusals come first, before any input is read.
-    nft_apply::NftBackend::require_isolated_guest()?;
+    nft_apply::NftBackend::require_apply_ready()?;
     let mut token = String::new();
     std::io::stdin().read_line(&mut token)?;
     let token = token.trim_end_matches(['\r', '\n']);
@@ -1723,7 +1723,7 @@ fn run_recovery_worker(
     };
     nft_apply::warn_if_untrusted_executable();
     if let Some(transaction_id) = rollback {
-        nft_apply::NftBackend::require_guest()?;
+        nft_apply::NftBackend::require_ready()?;
         nft_apply::NftBackend::prepare_recovery_storage()?;
         let runner = TransactionRunner::new(
             nft_apply::NftBackend,
@@ -1743,10 +1743,10 @@ fn run_recovery_worker(
     if !watch {
         return Err("the independent recovery service must run with --watch".into());
     }
-    // Only the guest and privilege gate at startup: a worker whose nft does
+    // Only the privilege gate at startup: a worker whose nft does
     // not run yet must still expire (abort) waiters that never mutated.
     // Acknowledging a new transaction is what requires a working nft.
-    nft_apply::NftBackend::require_guest_environment()?;
+    nft_apply::NftBackend::require_privileged()?;
     let identity = nft_apply::RecoveryIdentity::this_build();
     let root = std::path::Path::new("/var/lib/manyfw");
     nft_apply::NftBackend::prepare_recovery_storage()?;

@@ -16,8 +16,8 @@ const DRY_RUN_TRANSACTION_ID: &str = "mfw-dry-run";
 
 /// Read-only probes for each Apply admission check.
 pub(crate) trait AdmissionProbe {
-    /// Root, marked disposable KVM guest, nft runtime, active recovery supervisor.
-    fn require_isolated_guest(&self) -> TxResult<()>;
+    /// Root, trusted executable, nft runtime, active recovery supervisor.
+    fn require_apply_ready(&self) -> TxResult<()>;
     /// Live Docker observation for FORWARD revalidation.
     fn live_docker(&self) -> Result<DockerDiscoveryResult, String>;
     /// Live foreign nftables and legacy rules (warnings only).
@@ -144,7 +144,7 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
         "experimental_opt_in",
         crate::check_apply_opt_in(experimental, timeout),
     )?;
-    checks.run("isolated_guest", probe.require_isolated_guest())?;
+    checks.run("apply_environment", probe.require_apply_ready())?;
     let bytes = checks.run("bundle_readable", read_bundle())?;
     // A policy is observed and planned first (read-only); everything after
     // is the dry run of the bundle that produces, exactly as Apply runs it.

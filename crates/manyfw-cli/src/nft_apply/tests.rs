@@ -3084,11 +3084,12 @@ fn missing_root_is_reported_first_with_how_to_obtain_it() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    // The root refusal precedes every environment refusal (marker, KVM,
+    // The root refusal precedes every other refusal (nft, executable,
     // supervisor), so forgetting sudo yields actionable guidance.
     for result in [
-        NftBackend::require_guest(),
-        NftBackend::require_isolated_guest(),
+        NftBackend::require_privileged(),
+        NftBackend::require_ready(),
+        NftBackend::require_apply_ready(),
     ] {
         let Err(TransactionError::Backend(message)) = result else {
             panic!("unprivileged invocation must be refused");

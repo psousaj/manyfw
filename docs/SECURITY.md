@@ -1,8 +1,11 @@
 # Security model
 
 **v0.4.0 adds only the opt-in experimental adapter documented in ADR-0005,**
-restricted to disposable isolated QEMU/KVM guests; v0.3.0 and earlier have no
-privileged enforcement, and production deployment remains unauthorized.
+which that release restricted to disposable isolated QEMU/KVM guests; v0.3.0
+and earlier have no privileged enforcement. Owner decision, 2026-12-09: the
+product no longer requires a marked disposable guest. Host enforcement is
+experimental and opt-in (`--experimental`) on real hosts; see
+[Host enforcement on real hosts](#host-enforcement-on-real-hosts).
 The ordinary CLI validates local policy and analyzes supplied observation
 snapshots. `discover` performs read-only Docker Engine and host-network
 collection; it does not inspect or modify firewall state.
@@ -104,7 +107,7 @@ POSTROUTING, INPUT after priority 100, unplaced hooks). Apply always
 analyses the structured live state.
 Under schema v1, a FORWARD allow is rejected by pre-mutation validation
 even when presented in a stale or crafted plan. Schema v2 (#65 stage 2)
-plans FORWARD allows, still only in disposable KVM guests and only in the
+plans FORWARD allows, experimental and only in the
 v2 layout (a plan carrying connection state). Pre-mutation validation
 admits one only as that layout writes it: a published-service allow
 naming its correlated container bridge and its verified translated
@@ -128,13 +131,12 @@ may reroute traffic onto them; a deny planned from rules observed without
 their statements (a flat projection) is refused, and an OUTPUT allow is
 refused by any route-changing write of its traffic on OUTPUT.
 Apply prints the OUTPUT warnings to stderr before the transaction starts.
-Observed Apply (#65 stage 6; still experimental and disposable-guest only):
+Observed Apply (#65 stage 6; experimental, opt-in):
 `plan -f POLICY --observe` and `apply -f POLICY` observe the host themselves.
 Because the observation runs `nft --check`, which can load kernel modules,
-`plan --observe` has Apply's gate until stage 8 authorizes hosts: it needs
-`--experimental` and a marked disposable KVM guest (root, a root-owned
-executable, an active recovery supervisor), checked before anything is
-observed; `plan --input` (offline) stays ungated.
+`plan --observe` has Apply's opt-in: it needs `--experimental` and root,
+checked before anything is observed (it is read-only and needs no recovery
+supervisor); `plan --input` (offline) stays ungated.
 The only process that runs `nft --check` is ManyFW, for two purposes: the
 capability probe (a batch that creates one throwaway `inet manyfw_probe_<digits>`
 table, never committed; a table of that name already present is refused and
@@ -251,9 +253,9 @@ unresolved security finding. Do not add per-invocation identity infrastructure
 solely to address this accepted boundary.
 
 This acceptance does not weaken non-root authorization or transaction
-protection. Apply remains gated on effective root, a marked disposable KVM
-guest, an active explicitly installed recovery supervisor, and the existing
-durable transaction/arm protocol. OS-enforced ownership, restrictive file
+protection. Apply remains gated on effective root, `--experimental`, an active
+explicitly installed recovery supervisor, and the existing durable
+transaction/arm protocol. OS-enforced ownership, restrictive file
 permissions, process privileges, and applicable service authorization remain
 the controls. Transaction identity and recovery-arm binding continue to scope
 each transaction; they are not represented as cryptographic supervisor-process
@@ -285,7 +287,7 @@ defence against an executable that was already tampered with, which would not
 check itself.
 
 An authorized root operator may invoke `recover --rollback` while the recovery
-supervisor is inactive. That path still requires the marked KVM guest and root,
+supervisor is inactive. That path still requires root,
 prepares/validates protected recovery storage, serializes transaction access,
 verifies transaction/checkpoint integrity and ownership/fingerprint guards,
 restores only ManyFW-owned resources, and verifies the resulting state. This
@@ -293,10 +295,46 @@ manual recovery path does not replace independent supervisor recovery: Apply
 still requires the active supervisor, and unattended interrupted-Apply,
 timeout, and reboot recovery retain their existing supervisor requirements.
 
+## Host enforcement on real hosts
+
+**Owner decision, 2026-12-09.** Nothing in the product requires a marked
+disposable KVM guest any more: the `/etc/manyfw-disposable-vm` marker, the KVM
+CPU check and the systemd units' `ConditionPathExists` are gone, for Apply
+(bundle and policy), `apply --dry-run`, `plan --observe`, `confirm`, recovery
+and `recover --rollback`, `docker-sync` and `forward-check`. Host enforcement
+is experimental and opt-in: `--experimental` stays on `apply` and
+`plan --observe`, and what protected the guest case is unchanged: root (ManyFW
+never elevates itself), a root-owned executable others cannot replace, an
+enabled and active recovery supervisor, the transaction lock, the one-time
+confirmation token with its deadline and **automatic rollback** (including
+after a crash, lost SSH or reboot), the owned-state binding, the live
+conflict analysis and admission checks, and the recovery semantics. The
+confirmation deadline with automatic rollback is the lockout protection.
+
+Residual risks, stated plainly. It is experimental software on a machine you
+may care about:
+- ManyFW can lock you out until the deadline expires (or the supervisor rolls
+  back): a plan that drops your management path is applied and in force for up
+  to the deadline (at most 300 s); keep console access for remote hosts and do
+  not stop the recovery supervisor while a transaction is pending.
+- The conflict analysis refuses what it cannot prove safe, but it assumes one
+  traversal of the hooks and local delivery through the local routing table; it
+  does not model VRF, re-injected traffic, cloud security groups or upstream
+  NAT, and an allow is only as good as the other managers let it be.
+- Evidence is from disposable KVM guests (and `observed-apply` in the shard
+  plan); real hosts differ (other distributions, managers, kernels, Docker
+  versions). A release has not shipped this behavior yet.
+- Rollback restores ManyFW's own table to its checkpoint; it cannot undo what a
+  foreign manager did meanwhile, and connections established under a
+  temporary rule are not reset.
+- Agents and this repository's tests never run Apply, `plan --observe`,
+  `docker-sync` or any firewall or Docker command on a development or WSL
+  host; operators run them on their own hosts.
+
 ## Apply/rollback design gate
 
 Experimental architecture/security approval for implementations developed and
-verified exclusively in disposable isolated QEMU/KVM guests may be performed
+verified in disposable isolated QEMU/KVM guests may be performed
 by the Goal agent through a dedicated review phase, as explicitly authorized
 by the project owner. The phase must be separate from implementation and cover
 ownership and trust boundaries, privileges, failure and recovery, concurrency,
@@ -307,10 +345,11 @@ technical self-review, not independent review. The project owner is the
 project's architecture and experimental-scope approval authority; record both
 the owner's authorization and the review evidence in the applicable ADR.
 
-This approval path is limited to the explicitly approved experiment and its
-verified disposable test environments. It does not permit mutation on the
-WSL/development host, production deployment, unrestricted operations, or
-bypassing mandatory security/integration tests. Production deployment or
+This approval path is limited to the explicitly approved experiment. It does
+not permit agents or the repository's tests to mutate the WSL/development
+host, unrestricted operations, or bypassing mandatory security/integration
+tests. (The product itself may enforce on a real host under the owner decision
+below; an operator, not an agent, runs it there.) Production deployment or
 operation outside the explicitly authorized isolated scope requires separate
 project-owner operational authorization and independent architecture/security review.
 Material changes to the reviewed operation subset, resource ownership,

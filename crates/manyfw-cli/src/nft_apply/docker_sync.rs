@@ -1322,8 +1322,8 @@ impl EventStream for LiveEvents {
     }
 }
 
-/// Runs `checks` (the environment gates of a writer: root, the marked KVM
-/// guest, trusted recovery storage), and only when they pass does anything
+/// Runs `checks` (the environment gates of a writer: root, a working nft,
+/// trusted recovery storage), and only when they pass does anything
 /// else happen. A failed check is final: no lock is created or taken and no
 /// batch is submitted (the kernel-enforced element timeout, not a writer
 /// that failed its own gates, bounds what a stale element admits).
@@ -1332,15 +1332,15 @@ fn gated<T>(checks: impl FnOnce() -> TxResult<()>, writer: impl FnOnce() -> T) -
     Ok(writer())
 }
 
-/// The gates of `--watch`: root in the marked KVM guest with a working nft,
+/// The gates of `--watch`: root with a working nft,
 /// then the recovery storage created and secured.
 fn watch_checks() -> TxResult<()> {
-    NftBackend::require_guest()?;
+    NftBackend::require_ready()?;
     NftBackend::prepare_recovery_storage()
 }
 
-/// `manyfw docker-sync --watch`: root in the enforcement environment (the
-/// marked KVM guest until #65 stage 8), with a working nft; then follows
+/// `manyfw docker-sync --watch`: root (on any host, by the owner decision of
+/// 2026-12-09), with a working nft; then follows
 /// Docker until stopped. A start that fails its gates exits without touching
 /// anything; a stop signal exits without touching anything either (what the
 /// sets hold expires on its own).

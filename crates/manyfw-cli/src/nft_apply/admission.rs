@@ -18,8 +18,8 @@ use crate::dry_run::AdmissionProbe;
 use manyfw_core::transaction::{ChangeArtifact, TransactionPlan, TransactionState};
 
 impl AdmissionProbe for NftBackend {
-    fn require_isolated_guest(&self) -> TxResult<()> {
-        NftBackend::require_isolated_guest()
+    fn require_apply_ready(&self) -> TxResult<()> {
+        NftBackend::require_apply_ready()
     }
 
     fn live_docker(&self) -> Result<manyfw_core::docker::DockerDiscoveryResult, String> {

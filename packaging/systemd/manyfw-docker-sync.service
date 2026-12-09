@@ -11,14 +11,15 @@ Description=ManyFW experimental docker: source set synchronizer
 # failed service leaves nothing admitted for longer than that, and nothing
 # docker-sync does can remove or shorten an element of a table that is not
 # ManyFW's after all. Installed by the KVM harness until `manyfw enable`
-# installs it (#65 stage 8).
+# installs it (#65 stage 8). It runs on any host (owner decision, 2026-12-09):
+# the unit has no environment condition; `manyfw docker-sync` itself requires
+# root and a working nft.
 #
 # Upgrade handoff: stop this service (systemctl stop; the elements expire on
 # their own), install the new binary, start it. A watcher whose executable
 # was replaced exits non-zero, and Restart= starts the installed build.
 After=local-fs.target docker.service manyfw-recovery.service
 Wants=docker.service
-ConditionPathExists=/etc/manyfw-disposable-vm
 
 [Service]
 Type=simple

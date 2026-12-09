@@ -43,7 +43,7 @@ impl Report {
 
 pub(crate) fn forward_check() -> Report {
     check_confirmed_plan_and_sets(
-        NftBackend::require_guest().and_then(|()| latest_confirmed_record(Path::new(STORE), 0)),
+        NftBackend::require_ready().and_then(|()| latest_confirmed_record(Path::new(STORE), 0)),
         |plan| NftBackend.verify_owned_rules(plan),
         |plan| {
             check_source_sets(

@@ -16,6 +16,8 @@ Acceptance requires all of the following:
 - release through the version-bump trigger (#59).
 
 Until then, Apply stays limited to marked disposable KVM guests.
+**Superseded by the owner decision of 2026-12-09, recorded at the end of this
+ADR: nothing requires a marked disposable guest any more.**
 
 ## Context
 
@@ -189,8 +191,8 @@ within the same change; the new-connection confirmation still applies.
 3.1 **The policy-driven commands.**
 
 ```
-sudo manyfw apply -f manyfw.toml [--dry-run] [-t N] [--allow-management-change]
-sudo manyfw plan  -f manyfw.toml --observe [--bind]
+sudo manyfw apply -f manyfw.toml --experimental [--dry-run] [-t N] [--allow-management-change]
+sudo manyfw plan  -f manyfw.toml --observe --experimental [--bind]
 ```
 
 `apply -f` accepts either a bound planner bundle (JSON object) or a TOML
@@ -1539,11 +1541,48 @@ the host's deliverable destinations (`plan_local_delivery`: its addresses, the
 local table's local/broadcast/anycast/AnyIP routes, multicast, the limited
 broadcast; read live by Apply with `local_delivery`) are observed completely
 for the family, its destination is one of them, and a foreign rule that
-requires a destination outside that set is disjoint from it. The allow's
-emitted shape (`fib daddr type local`, any address local at packet time) is
-covered by that set. Still refused: a container address that is one of the
+requires a destination outside that set is disjoint from it. The INPUT
+`host:self` allow has no destination match of its own: it accepts what reaches
+INPUT, that is, what the local routing decision delivered to this host (local,
+broadcast and multicast results), which that set covers (it also holds
+`0.0.0.0`, which the kernel delivers locally). The narrowing is an INPUT
+allow's only: a NAT derived accept (a redirect or a dnat to a local address
+with `destination = "any"`) is never narrowed, because its tuple is the
+PRE-translation destination that foreign prerouting rules before ManyFW's
+dstnat (a raw drop or a notrack on a non-local address, an unanalysable
+statement) see whatever the host delivers locally (found by the audit of
+32ccb4d). The rule applies to schema v1 bundles too: a v1 planner artifact can
+change from refused to applicable in exactly this case (a `host:self` allow
+beside a drop of addresses the host does not deliver to); the rules ManyFW
+emits are unchanged. Still refused: a container address that is one of the
 host's (or covered by an AnyIP route), an incomplete observation, a drop with no
 destination restriction, and any FORWARD or OUTPUT allow (not narrowed).
 Residual: an address of such a drop that is later added to the host would make
 the drop apply to host traffic; it only ever drops (availability), never
 admits, and Apply analyses the live state again.
+
+## Owner decision, 2026-12-09: no guest requirement; supersedes the stage-8 ordering
+
+Explicit owner decision, overriding this ADR's earlier ordering (host
+authorization, enable/disable and boot restore at stage 8 before any real-host
+use) and the "marked disposable KVM guest" restriction of ADR-0005: **nothing in
+the product may require a marked disposable KVM guest.** Everything runs on a
+real host; `--experimental` stays as the opt-in where it exists (`apply`,
+`plan --observe`). Removed from the product: the `/etc/manyfw-disposable-vm`
+marker check and the KVM CPU check (`require_guest_environment`,
+`require_guest`, `require_isolated_guest`, now `require_privileged`,
+`require_ready`, `require_apply_ready`), for Apply (bundle and policy), the dry
+run, `plan --observe`, `confirm`, the recovery worker and `recover --rollback`,
+`docker-sync` and `forward-check`, and the `ConditionPathExists` of the
+packaged systemd units. The dry run's `isolated_guest` check is now
+`apply_environment`, and Apply's report says `"environment": "host"`. Kept,
+unchanged: root (ManyFW never elevates itself), `--experimental`, the
+root-owned executable, the active recovery supervisor for Apply, the
+transaction lock, the confirmation token with its deadline and automatic
+rollback (the lockout protection), every observation, analysis and admission
+check, and the recovery semantics. `plan --observe` needs `--experimental` and
+root (it is read-only and needs no supervisor). The KVM harness keeps its own
+marker for its own bookkeeping, and the test-only ignored tests keep their own
+guest checks; only product code lost the gate. The residual risks are stated in
+the [security model](../SECURITY.md#host-enforcement-on-real-hosts). Agents
+still never run any of it on a development or WSL host (AGENTS.md).

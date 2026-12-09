@@ -1809,8 +1809,8 @@ fn a_failed_ownership_check_or_lock_fails_the_step_and_writes_nothing() {
     assert!(!fake.0.borrow().locked);
 }
 
-/// A failed gate (not root, not the marked guest, an untrusted recovery
-/// store) runs no writer, takes no lock, and submits nothing.
+/// A failed gate (not root, no working nft, an untrusted recovery store)
+/// runs no writer, takes no lock, and submits nothing.
 #[test]
 fn a_failed_gate_runs_no_writer_takes_no_lock_and_submits_nothing() {
     let fake = Fake::new();
@@ -1819,8 +1819,8 @@ fn a_failed_gate_runs_no_writer_takes_no_lock_and_submits_nothing() {
     let submitted = fake.submitted();
     let logs = fake.0.borrow().logs.len();
     for refusal in [
-        "not a marked ManyFW disposable guest",
-        "target is not a verified KVM guest",
+        "this command requires root",
+        "nft executable is unavailable",
         "unsafe recovery-state directory",
     ] {
         let ran = std::cell::Cell::new(false);

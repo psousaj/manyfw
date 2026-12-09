@@ -1,7 +1,6 @@
 [Unit]
 Description=ManyFW experimental firewall recovery supervisor
 After=local-fs.target
-ConditionPathExists=/etc/manyfw-disposable-vm
 
 [Service]
 Type=simple

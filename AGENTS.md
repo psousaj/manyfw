@@ -5,7 +5,7 @@ container, and private-network firewall policy without taking over other manager
 
 ## Map
 
-- [Security model](docs/SECURITY.md): read first for privileges, firewall ownership, backend observation, Apply, recovery, or deployment. It owns the experimental approval and review rules.
+- [Security model](docs/SECURITY.md): read first for privileges, firewall ownership, backend observation, Apply, recovery, or deployment. It owns the experimental approval and review rules and the real-host residual risks.
 - [Architecture](docs/ARCHITECTURE.md): read for component boundaries, new dependencies, or Docker/Linux integration.
 - [Specification](docs/SPECIFICATION.md): read for policy schema, CLI contracts, or behavior changes; see [Explain](docs/EXPLAIN.md) for output consumers.
 - [Domain guide](docs/agents/domain.md): read when using or changing policy terminology or considering an ADR. It points to the glossary and decisions.
@@ -22,10 +22,12 @@ which checks run separately, and how to gather privileged evidence when authoriz
 
 ## Hard rules
 
-- Published v0.4.0's opt-in enforcement is experimental and restricted to
-  verified disposable KVM guests; v0.3.0 and earlier are read-only. Do not
-  mutate a development, WSL or production host firewall or claim this checkout
-  protects a host.
+- The product's opt-in enforcement is experimental (`--experimental`) and, by
+  owner decision of 2026-12-09, may run on real hosts; operators run it, not
+  agents. v0.3.0 and earlier are read-only. Agents never run `apply`,
+  `plan --observe`, `docker-sync`, `nft`, `iptables` or `docker` on a
+  development or WSL host, never mutate its firewall, and never claim this
+  checkout protects a host.
 - Never rewrite or flush foreign firewall state. Unsupported or unknown
   reachability is not safe; address binding alone cannot establish safety.
 - Record discrepancies between a request and the documented contracts.

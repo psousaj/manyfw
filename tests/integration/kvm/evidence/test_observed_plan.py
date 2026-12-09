@@ -242,7 +242,7 @@ class ApplyReportTests(HelperCase):
 
 class DryRunReportTests(HelperCase):
     def report(self):
-        names = ["experimental_opt_in", "isolated_guest", "bundle_readable",
+        names = ["experimental_opt_in", "apply_environment", "bundle_readable",
                  "policy_observation", "bundle_current", "nft_check"]
         return {"status": "would_apply", "plan_source": "policy",
                 "checks": [{"name": name, "status": "passed"} for name in names]

@@ -575,11 +575,14 @@ impl NftBackend {
     }
 
     /// Gate for commands that can change the firewall on request (Apply and
-    /// confirm, plus the read-only `apply --dry-run` that mirrors them).
-    pub(crate) fn require_isolated_guest() -> TxResult<()> {
+    /// confirm, plus the read-only `apply --dry-run` that mirrors them): root,
+    /// a root-owned executable others cannot replace, a working nft, and an
+    /// enabled and active recovery supervisor. There is no environment
+    /// restriction: the opt-in is `--experimental` where a command has it.
+    pub(crate) fn require_apply_ready() -> TxResult<()> {
         Self::require_root()?;
         require_trusted_executable()?;
-        Self::require_guest()?;
+        Self::require_ready()?;
         if !recovery_supervisor_ready() {
             return Err(backend_error(
                 "an enabled and active ManyFW recovery supervisor is required",
@@ -589,7 +592,7 @@ impl NftBackend {
     }
 
     /// ManyFW never elevates itself. A missing privilege is reported first,
-    /// with the way to obtain it, before any environment refusal.
+    /// with the way to obtain it, before any other refusal.
     fn require_root() -> TxResult<()> {
         // SAFETY: geteuid reads the calling process' effective UID.
         if unsafe { libc::geteuid() } != 0 {
@@ -598,26 +601,20 @@ impl NftBackend {
         Ok(())
     }
 
-    /// Root in a marked KVM guest, without the nft readiness check. The
-    /// recovery worker starts with this alone, so it can still expire waiters
-    /// that never mutated while its nft does not run; every path that reads
-    /// or writes nftables state checks nft on its own.
-    pub(crate) fn require_guest_environment() -> TxResult<()> {
-        Self::require_root()?;
-        if !std::path::Path::new("/etc/manyfw-disposable-vm").is_file() {
-            return Err(backend_error("not a marked ManyFW disposable guest"));
-        }
-        if !kvm_guest_detected() {
-            return Err(backend_error("target is not a verified KVM guest"));
-        }
-        Ok(())
+    /// Root, without the nft readiness check. The recovery worker starts with
+    /// this alone, so it can still expire waiters that never mutated while its
+    /// nft does not run; every path that reads or writes nftables state checks
+    /// nft on its own.
+    pub(crate) fn require_privileged() -> TxResult<()> {
+        Self::require_root()
     }
 
-    /// Gate shared with recovery and read-only inspection. It deliberately
-    /// does not check the executable's ownership: recovery must stay
-    /// available, so those commands only warn (`warn_if_untrusted_executable`).
-    pub(crate) fn require_guest() -> TxResult<()> {
-        Self::require_guest_environment()?;
+    /// Gate shared with recovery and read-only inspection: root and a working
+    /// nft. It deliberately does not check the executable's ownership:
+    /// recovery must stay available, so those commands only warn
+    /// (`warn_if_untrusted_executable`).
+    pub(crate) fn require_ready() -> TxResult<()> {
+        Self::require_privileged()?;
         if let Err(reason) = nft_runtime_ready() {
             return Err(backend_error(&reason));
         }
@@ -1126,7 +1123,7 @@ impl NftBackend {
         checkpoint: &Checkpoint,
         deadline: &manyfw_core::transaction::ConfirmationDeadline,
     ) -> TxResult<()> {
-        Self::require_isolated_guest()?;
+        Self::require_apply_ready()?;
         Self::prepare_recovery_storage()?;
         if !checkpoint.is_intact() {
             return Err(TransactionError::CorruptCheckpoint);
@@ -3103,7 +3100,7 @@ impl TransactionBackend for NftBackend {
         if checkpoint.owned_resources.is_empty() {
             return Ok(false);
         }
-        Self::require_guest()?;
+        Self::require_ready()?;
         let arm_path = recovery_arm_path(
             &std::path::Path::new(STORE).join("arm"),
             &record.plan.transaction_id,
@@ -3144,7 +3141,7 @@ impl TransactionBackend for NftBackend {
     }
 
     fn preflight(&self, plan: &TransactionPlan) -> TxResult<()> {
-        Self::require_isolated_guest()?;
+        Self::require_apply_ready()?;
         Self::verify_recovery_arm_directory()?;
         self.validate_plan(plan)?;
         check_owned_state_binding(plan, self.owned_table()?.as_deref())?;
@@ -6395,34 +6392,6 @@ fn recovery_supervisor_ready() -> bool {
     }
 }
 
-// Rust 1.85 exposes these intrinsics as unsafe, while newer toolchains have
-// made them safe. Keep the explicit blocks for the declared MSRV.
-#[allow(unused_unsafe)]
-fn kvm_guest_detected() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: CPUID is available on every x86_64 CPU and reads no memory.
-        let features = unsafe { std::arch::x86_64::__cpuid(1) };
-        if features.ecx & (1 << 31) == 0 {
-            return false;
-        }
-        // SAFETY: CPUID is available on every x86_64 CPU and reads no memory.
-        let leaf = unsafe { std::arch::x86_64::__cpuid(0x4000_0000) };
-        let mut vendor = Vec::with_capacity(12);
-        vendor.extend_from_slice(&leaf.ebx.to_le_bytes());
-        vendor.extend_from_slice(&leaf.ecx.to_le_bytes());
-        vendor.extend_from_slice(&leaf.edx.to_le_bytes());
-        vendor == b"KVMKVMKVM\0\0\0"
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        std::fs::read_to_string("/sys/hypervisor/type").is_ok_and(|value| value.trim() == "kvm")
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        false
-    }
-}
 pub(crate) const ROOT_REQUIRED: &str = "this command requires root and ManyFW never elevates itself: run it as `sudo manyfw <command>`. If sudo cannot find manyfw, install the root-owned system copy with `install.sh --system`";
 
 fn running_executable_trust_violation() -> Option<String> {

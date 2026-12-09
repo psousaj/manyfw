@@ -2,7 +2,7 @@
   "composition": "INPUT and FORWARD: drops are terminal for packets reaching their hook; accepts do not override foreign drops or guarantee reachability",
   "confirmation_token": "TOKEN-FOR-THE-GOLDEN",
   "deadline_seconds": 60,
-  "environment": "disposable-kvm-guest",
+  "environment": "host",
   "experimental": true,
   "forward_default_closures": [],
   "operations_by_chain": {

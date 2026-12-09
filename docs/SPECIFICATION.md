@@ -1,14 +1,16 @@
 # Configuration and CLI
 
 Ordinary ManyFW commands are read-only policy coordination. The separately
-opted-in experimental Apply below changes only verified ManyFW-owned nftables
-state in disposable KVM guests; it does not modify foreign managers' objects
-or prove internet reachability.
+opted-in experimental Apply below (`--experimental`; on a real host since the
+owner decision of 2026-12-09) changes only verified ManyFW-owned nftables
+state; it does not modify foreign managers' objects or prove internet
+reachability.
 
 The latest published version is v0.4.0, whose Apply is experimental and limited
-to marked disposable KVM guests; v0.3.0 and earlier are read-only. Version
-distribution does not authorize applying firewall policy on production or
-development hosts.
+to marked disposable KVM guests; v0.3.0 and earlier are read-only. Since the
+owner decision of 2026-12-09, this checkout's Apply no longer requires a
+guest: it runs on a real host, behind `--experimental` (see
+[ADR-0007](adr/0007-host-enforcement.md)); a release still has to ship it.
 
 The expanded Linux INPUT execution target is specified once in
 [issue #24](specs/issue-24-linux-enforcement.md): exact source interfaces,
@@ -27,10 +29,10 @@ their conntrack original publication (`ct status dnat`, original host address
 when named, host port, protocol). For schema v1 plans, FORWARD allows,
 FORWARD default actions, and OUTPUT rules remain refused; schema v2 plans
 FORWARD allows and the FORWARD default (#65 stage 2, below) and OUTPUT
-rules of `host:` sources (#65 stage 3, below), still only in disposable KVM
-guests. The earlier
+rules of `host:` sources (#65 stage 3, below), experimental (the guest
+restriction was lifted by the owner on 2026-12-09). The earlier
 `experimental-forward` build feature is gone: the default build applies these
-drops under the same guest, root, supervisor, and confirmation gates as INPUT
+drops under the same root, supervisor, and confirmation gates as INPUT
 rules. This
 experimental behavior was accepted on 2026-12-03 for disposable KVM guests
 only, on its own disposable-KVM evidence and Architecture/Security review; it
@@ -285,8 +287,8 @@ derive; see [NAT](#nat-adr-0007-47-65-stage-4)); stage 5 its `docker:`
 sources (owned sets maintained by `manyfw docker-sync`; see [`docker:`
 sources](#docker-sources-adr-0007-46-65-stage-5)). No selector shape is
 blocked as not yet supported any more (see [Planning v2
-policies](#planning-v2-policies)). Apply stays
-restricted to marked disposable KVM guests.
+policies](#planning-v2-policies)). Apply is experimental (`--experimental`)
+and, by the owner decision of 2026-12-09, runs on real hosts.
 
 ```toml
 version = 2
@@ -1269,7 +1271,7 @@ comment, and expression, interface-name set members compared sorted). Anything
 else (a drop that uses a set, a negated lookup, a foreign marker, an untimed
 set, a lone `_a`, a missing or altered twin, a `chains-v10` single set) is
 refused with the reason and zero submissions: the watcher logs the refusal and
-tries again on its next step. `--watch` needs root, the marked KVM guest, and a
+tries again on its next step. `--watch` needs root, a working nft, and a
 trusted recovery store (created and secured by it) before anything else: a
 failed gate creates and takes no lock and submits nothing. All of it writes
 only timed `create element`, under the transaction lock.
@@ -1366,7 +1368,7 @@ refuses a table it cannot verify as owned): the handoff is that the operator
 drains the old watcher (above), verifies the table is ManyFW's (the
 `manyfw-owner-v1` marker; every `docker_src_*` set referenced only by ManyFW's
 own accepts) before removing it (disable or roll back with the old build, or
-delete `inet manyfw` in the disposable guest; never a table that is not
+delete `inet manyfw`; never a table that is not
 provably ManyFW's), re-plans with the v11 build (the stored plan is fenced,
 its records stay readable), and applies it, which declares the pairs.
 
@@ -1590,10 +1592,9 @@ there is no repository-relative default policy path.
   stage 6) observes this host and plans the policy against it, emitting the same versioned
   planner bundle as `plan --input` (the input is the observation it just
   made). Because its capability probe runs `nft --check` (which can load kernel
-  modules), it has Apply's gate until the host path is authorized (stage 8): it
-  refuses without `--experimental`, and outside a marked disposable KVM guest
-  (root, a root-owned executable, an active recovery supervisor), before it
-  observes anything; `--experimental` is accepted only with `--observe`.
+  modules), it has Apply's opt-in: it refuses without `--experimental`, and
+  without root, before it observes anything; `--experimental` is accepted only
+  with `--observe`. (It needs no recovery supervisor: it is read-only.)
   `plan --input` (offline) stays ungated. It is read-only and records no
   transaction: it reads the
   nftables, iptables and Docker state, and probes capabilities with
@@ -1657,7 +1658,7 @@ there is no repository-relative default policy path.
   lock another process (docker-sync's step) holds (`apply` only retries its
   start, which fails `Busy` before it changes anything, and never while holding
   the lock; `confirm` never past the confirmation deadline).
-- `manyfw forward-check` is read-only (root in the marked guest). For each
+- `manyfw forward-check` is read-only (root). For each
   FORWARD drop of the latest confirmed transaction it checks that the Docker
   identity still publishes the host address, port, and protocol the drop
   matches, that no other identity publishes an overlapping tuple, and that
@@ -1686,8 +1687,10 @@ there is no repository-relative default policy path.
   replaces the owned table.
 - `manyfw apply --file <planner-bundle.json> --experimental --dry-run [-t|--timeout N]`
   runs every Apply admission check below without mutating anything: the
-  experimental opt-in and timeout bounds, root in a marked KVM guest from a
-  root-owned non-replaceable executable with an active recovery supervisor, bundle currency and binding format, FORWARD
+  experimental opt-in and timeout bounds, root with a root-owned
+  non-replaceable executable, a working nft and an active recovery supervisor
+  (the `apply_environment` check; it was `isolated_guest` while Apply required a
+  marked guest), bundle currency and binding format, FORWARD
   Docker revalidation, the ruleset fingerprint and transaction-plan
   construction, read-only recovery-state inspection (unsafe directories,
   blocking recovery arms, and pending or rollback-failure transactions refuse;
@@ -1704,8 +1707,9 @@ there is no repository-relative default policy path.
   naming the refusing check. A live race between the dry run and a later
   Apply is not excluded; Apply repeats every check.
 - `manyfw apply --file <planner-bundle.json> --experimental [-t|--timeout N]` is an
-  isolated experimental operation, not a supported production firewall
-  manager. It requires root in a marked KVM guest, a root-owned executable
+  experimental operation, not a supported production firewall manager: it
+  changes this host's firewall, behind the confirmation deadline and automatic
+  rollback. It requires root, a root-owned executable
   that other users cannot replace (see the
   [security model](SECURITY.md#experimental-supervisor-trust-boundary)), an
   active explicitly installed recovery supervisor (verified `manyfw-recovery.service` under
@@ -1839,7 +1843,7 @@ there is no repository-relative default policy path.
   investigate/remediate and may retry the transaction with
   `manyfw recover --rollback <transaction-id>`. This root-authorized manual
   retry is available even while the recovery supervisor is inactive; it still
-  enforces the marked-KVM guard, protected storage, transaction locking,
+  enforces root, protected storage, transaction locking,
   checkpoint integrity, ownership/fingerprint checks, scoped restoration, and
   actual resource verification. It does not relax Apply's active-supervisor
   prerequisite or replace independent recovery for unattended interrupted
@@ -1914,7 +1918,7 @@ there is no repository-relative default policy path.
   lock, so recovery keeps waiting until the last of them exits.
   If an expired transaction's lock stays held for more than 60 seconds, the
   worker reports it as critical, naming the likely holder, and keeps
-  waiting. The worker starts with only the root and guest checks, so it can
+  waiting. The worker starts with only the root check, so it can
   expire (abort) waiters that never mutated even while its nft does not
   run; it handles an expired request before, and independently of, the
   readiness check (nft runs, build identity known) that gates a new
@@ -1924,9 +1928,12 @@ there is no repository-relative default policy path.
   bound), is different: nothing was changed, so the transaction ends as
   `failure` without a rollback attempt and the next Apply can start at once.
 
-Apply is not enabled by default and is not authorized on development/WSL or
-production hosts. The test harness must verify disposable VM identity from
-outside the guest and may mutate firewall state only inside that guest. A
+Apply is not enabled by default: it needs `--experimental`. Since the owner
+decision of 2026-12-09 it does not need a marked disposable guest and may run
+on a real host; agents and the repository's tests never run it on a
+development or WSL host. The KVM test harness verifies disposable VM identity
+from outside the guest and keeps its own marker for its own bookkeeping; the
+product ignores it. A
 successful input-chain rule is not a global reachability guarantee.
 
 All human-readable CLI commands accept `--color auto|always|never`. `auto`
@@ -1948,8 +1955,7 @@ manyfw discover --output snapshot.json  # JSON file
 manyfw discover -F human -v --color always
 ```
 
-Planning and binding at review time (Apply itself is experimental and
-restricted to disposable KVM guests):
+Planning and binding at review time (Apply itself is experimental and opt-in):
 
 ```sh
 manyfw plan --input planner-input.json > plan.json            # unprivileged
@@ -1996,8 +2002,8 @@ stable.
   one-step command, lockout protection, host authorization, boot restore,
   `status`). Stage 2 (INPUT and FORWARD derivation, FORWARD allows and
   default, connection state), stage 3 (OUTPUT), stage 4 (NAT), and stage 5
-  (`docker:` sources and docker-sync) are implemented for disposable KVM
-  guests only; their KVM evidence is pending.
+  (`docker:` sources and docker-sync) are implemented (experimental; their KVM
+  evidence is pending).
 
 Future planners must verify target resolution, backend capabilities, effective
 managed scope, unresolved overlaps, and ownership boundaries before producing

@@ -55,8 +55,8 @@ impl RecordingProbe {
 }
 
 impl AdmissionProbe for RecordingProbe {
-    fn require_isolated_guest(&self) -> TxResult<()> {
-        self.step("require_isolated_guest")
+    fn require_apply_ready(&self) -> TxResult<()> {
+        self.step("require_apply_ready")
     }
     fn live_docker(&self) -> Result<DockerDiscoveryResult, String> {
         self.step("live_docker")
@@ -279,7 +279,7 @@ fn with_forward_drop(mut input: PlannerInput) -> PlannerInput {
 }
 
 const INPUT_ONLY_CALLS: [&str; 9] = [
-    "require_isolated_guest",
+    "require_apply_ready",
     "live_foreign_rules",
     "transaction_fingerprint",
     "check_recovery_state",
@@ -291,7 +291,7 @@ const INPUT_ONLY_CALLS: [&str; 9] = [
 ];
 
 pub(super) const FORWARD_CALLS: [&str; 11] = [
-    "require_isolated_guest",
+    "require_apply_ready",
     "live_docker",
     "live_foreign_rules",
     "transaction_fingerprint",
@@ -325,7 +325,7 @@ fn successful_dry_run_reports_would_apply_after_every_read_only_check() {
         checks,
         [
             ("experimental_opt_in", "passed"),
-            ("isolated_guest", "passed"),
+            ("apply_environment", "passed"),
             ("bundle_readable", "passed"),
             ("bundle_current", "passed"),
             ("forward_docker_revalidation", "not_applicable"),
@@ -366,7 +366,7 @@ fn forward_dry_run_revalidates_docker_and_targets() {
     let error = refusal(dry_run_apply(&probe, true, 60, || Ok(bundle.clone())));
     assert_eq!(error.check, "forward_docker_revalidation");
     assert!(error.reason.contains("changed since planning"), "{error}");
-    assert_eq!(probe.calls(), ["require_isolated_guest", "live_docker"]);
+    assert_eq!(probe.calls(), ["require_apply_ready", "live_docker"]);
 }
 
 #[test]
@@ -443,7 +443,7 @@ fn opt_in_and_bundle_refusals_happen_before_live_reads() {
     assert!(error.reason.contains("stale"));
     assert_eq!(
         probe.calls(),
-        ["require_isolated_guest", "require_isolated_guest"]
+        ["require_apply_ready", "require_apply_ready"]
     );
 }
 
@@ -487,7 +487,7 @@ fn forward_bundles_must_record_the_reviewed_forward_semantics() {
         }));
         assert_eq!(error.check, "bundle_current");
         assert!(error.reason.contains("re-plan, bind"), "{error}");
-        assert_eq!(probe.calls(), ["require_isolated_guest"]);
+        assert_eq!(probe.calls(), ["require_apply_ready"]);
     }
 
     // INPUT-only bundles carry no FORWARD semantics and stay valid.
@@ -1154,7 +1154,7 @@ fn a_dry_run_of_a_policy_observes_it_first_and_then_runs_every_check() {
     assert_eq!(report.status, "would_apply");
     assert_eq!(report.plan_source, "policy");
     let calls = probe.calls();
-    assert_eq!(&calls[..2], ["require_isolated_guest", "observed_bundle"]);
+    assert_eq!(&calls[..2], ["require_apply_ready", "observed_bundle"]);
     assert!(calls.contains(&"check_change_artifact"));
     let names = report
         .checks
@@ -1165,7 +1165,7 @@ fn a_dry_run_of_a_policy_observes_it_first_and_then_runs_every_check() {
         &names[..4],
         [
             "experimental_opt_in",
-            "isolated_guest",
+            "apply_environment",
             "bundle_readable",
             "policy_observation"
         ]
@@ -1205,7 +1205,7 @@ fn a_policy_dry_run_stops_where_the_observation_or_the_file_fails() {
     }));
     assert_eq!(error.check, "policy_observation");
     assert!(error.reason.contains("injected observed_bundle refusal"));
-    assert_eq!(probe.calls(), ["require_isolated_guest", "observed_bundle"]);
+    assert_eq!(probe.calls(), ["require_apply_ready", "observed_bundle"]);
     // The opt-in and the guest are still checked before anything is observed.
     let probe = RecordingProbe::new(manyfw_core::fixtures::docker_result());
     let error = refusal(dry_run_apply(&probe, false, 60, || {
@@ -1218,5 +1218,5 @@ fn a_policy_dry_run_stops_where_the_observation_or_the_file_fails() {
     let error = refusal(dry_run_apply(&probe, true, 60, || Ok(b"[]".to_vec())));
     assert_eq!(error.check, "bundle_current");
     assert!(error.reason.contains("as a bundle: ") && error.reason.contains("as a policy: "));
-    assert_eq!(probe.calls(), ["require_isolated_guest"]);
+    assert_eq!(probe.calls(), ["require_apply_ready"]);
 }

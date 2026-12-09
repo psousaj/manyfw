@@ -490,8 +490,11 @@ fn help_text_states_the_experimental_scope() {
     let help = command.render_help().to_string();
     assert!(!help.contains("preview: read-only"));
     assert!(help.contains("experimental Apply"));
-    assert!(help.contains("disposable KVM"));
-    assert!(help.contains("production use is unauthorized"));
+    assert!(help.contains("--experimental"));
+    // Owner decision of 2026-12-09: nothing requires a disposable KVM guest.
+    assert!(!help.contains("KVM"));
+    assert!(!help.contains("disposable"));
+    assert!(!help.contains("production use is unauthorized"));
     for (name, needle) in [
         ("confirm", "stdin"),
         ("recover", "systemd or OpenRC"),
