@@ -1124,7 +1124,8 @@ the last observation that justified them. An instance Docker reports with an
 `IdentityConflict` or `DuplicateLogicalIdentity` diagnostic is not admitted
 (one that names no instance admits nobody). Elements are created only after an
 observation; a container that takes an address freed by another before the
-freed address expires may be admitted briefly (ADR-0007 residual risk).
+freed address's last lease ends (up to 30 seconds after the last observation
+that justified it) is admitted (ADR-0007 residual risk).
 
 **Every owned source is a PAIR of sets** (`chains-v11`, owner decision
 2026-12-09): `docker_src_<16 hex>_v4_a` and `_v4_b` (`_v6_a`/`_v6_b` for an
@@ -1156,21 +1157,58 @@ constants are fixed in `manyfw-core`: element timeout 30 s, the oldest
 admitted observation `MAX_OBSERVATION_AGE` 5 s (nothing at all is created from
 an older one: a Docker whose collection, the listing, and the record scan add
 up to more than that admits nobody, which fails closed), the renewal threshold
-`T` 12 s, the step period 5 s (a step starts at least 5 s after the previous
-observation began, and right away when the collection took longer). The
-shortest lease is `L = 30 - 5 = 25` s. An address created in one set at `t0`
-for `L` seconds is handed to the other set by the first listing in
-`[t0 + L - T, t0 + L)`, a window `T` wide; the first set is created again by
-the first listing in `[t0 + L, t1 + L')` where `t1` is the hand-over, a window
-at least `L - T` wide. Both are at least 12 s wide, so **for any collection
-time within the age bound, and any gap between the starts of two consecutive
-steps of up to `T - 1 = 11` seconds** (the whole-second rounding of the listed
-expiry), **a healthy watcher leaves no instant at which a running container is
-held by neither set**. The condition is proved by simulation with a fake clock
-(collections of 0 to 4.7 s, steady steps and jitter up to 11 s); beyond it the
-simulation finds a hole at 15 s between steps in the worst phase, and a single
-late step of about 20 s. A late step costs availability for the allowed
-container until the next step re-creates the address, never an exposure.
+`T` 12 s, the step period 5 s. The shortest lease is `L = 30 - 5 = 25` s. An
+address created in one set at `t0` for `L` seconds is handed to the other set
+by the first listing in `[t0 + L - T, t0 + L)`, a window `T` wide; the first
+set is created again by the first listing in `[t0 + L, t1 + L')` where `t1` is
+the hand-over, a window at least `L - T` wide. Both are at least 12 s wide, so
+**a healthy watcher leaves no instant at which a running container is held by
+neither set while the interval between the listings of the owned table of two
+consecutive admitted steps is at most `T - 1 = 11` seconds** (12 s less the
+whole-second rounding of the listed expiry; the commit latency of the create,
+milliseconds, is not modelled). The condition is on the interval between
+LISTINGS, not between step starts: a long start gap followed by a slow
+collection stretches it (steps 11 s apart with collections alternating between
+0.2 s and 4.7 s put listings up to 15.5 s apart), while a constant collection
+time keeps listings exactly as far apart as the starts. Whatever lengthens the
+interval is availability only: lock contention (retried after a second), a
+failed step (retried after a second, doubling for each further failure up to
+10 s), the reconnect backoff (5 s), a wedged Docker. The condition is proved
+by simulation with a fake clock over a grid of constant and alternating
+collection times (0.2 s to 4.7 s) and step-start gaps, asserting that every
+configuration whose measured longest listing interval is within 11 s has no
+hole; beyond it holes appear (at 15 s between listings in the worst phase, and
+for a single late listing about 20 s). A late step costs availability for the
+allowed container until the next step re-creates the address, never an
+exposure.
+
+**docker-sync's own Docker collection.** So that the 5 s age bound is
+reachable on a busy host, docker-sync does not use the planner's and Apply's
+discovery: it asks Docker for no firewall mode (no `version`, no `/info`: the
+set logic does not use it), lists only the containers that can hold an address
+(a status filter at Docker for running, paused and restarting, and the same
+filter again on the summary's state; a summary naming no state is inspected),
+and inspects them concurrently, 8 at a time, each call within 2 s and the whole
+listing and inspection within 3 s (60% of the age bound), with the network
+listing and the link dumps as before. An inspection that fails, times out, or
+is not started in time is an inspection failure: an evidence gap that withholds
+(nothing is admitted or renewed from that observation, and `forward-check` is
+`unknown`), never read as the container's absence. A container listed as
+exited is not observed, so one that restarts within the step is admitted by the
+next step from a fresh observation, never from stale data, and one listed as
+running that stopped before its inspection is projected from that current
+inspection. Every step logs how long the collection took, with a warning above
+3 s. The planner's and Apply's discovery (every container, the firewall mode)
+is unchanged.
+
+**A refused batch and a foreign element.** When nft refuses a batch, its first
+line of stderr (bounded to 300 characters, control characters removed) is
+logged, the step lists again once, and a second refusal fails the step; after
+repeated failures the retry waits 1, 2, 4, 8, then 10 seconds instead of
+collecting Docker every second. An element of an owned set with more than the
+30-second timeout left cannot have been created by docker-sync: it can only be
+a foreign write into the set, so docker-sync refuses the step (nothing is
+submitted, the element is untouched) and `forward-check` reports `drifted`.
 
 **Element lifetime is kernel-enforced and observation-anchored** (audit): every
 element is created as `{"elem":{"val":<address>,"timeout":N}}`. N is the lease:

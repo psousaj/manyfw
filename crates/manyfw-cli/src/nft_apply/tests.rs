@@ -3982,3 +3982,21 @@ fn a_capture_is_retried_a_bounded_number_of_times_and_never_used_inconsistent() 
     assert_eq!(calls, 1);
     assert!(result.is_err());
 }
+
+/// nft's error text for the log: the first non-blank line, at most 300
+/// characters, control characters replaced by spaces; nothing for an empty
+/// stderr.
+#[test]
+fn nft_s_error_detail_is_one_bounded_clean_line() {
+    assert_eq!(nft_error_detail(b""), "");
+    assert_eq!(nft_error_detail(b"\n  \n"), "");
+    assert_eq!(
+        nft_error_detail(
+            b"\n/dev/stdin:1:12-14: Error: Could not process rule: File exists\n{\"create\":{}}\n"
+        ),
+        "/dev/stdin:1:12-14: Error: Could not process rule: File exists"
+    );
+    assert_eq!(nft_error_detail(b"a\x1b[31mb\tc"), "a [31mb c");
+    assert_eq!(nft_error_detail("x".repeat(1000).as_bytes()).len(), 300);
+    assert_eq!(nft_error_detail(&[0xff, b'o', b'k']), "\u{fffd}ok");
+}

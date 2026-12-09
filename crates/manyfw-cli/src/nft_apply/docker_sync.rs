@@ -47,7 +47,7 @@
 
 use super::{
     LiveLinks, NFT_BATCH_FAILED, NftBackend, OWNERSHIP_DOMAIN, STORE, TABLE, TxResult,
-    backend_error, discover_live_docker, record_has_current_recovery_semantics,
+    backend_error, discover_live_docker_for_sync, record_has_current_recovery_semantics,
     verify_owned_table_json,
 };
 use manyfw_core::backend::{AddressFamily, DockerSourceSet, SetElements, SetSlot};
@@ -66,14 +66,19 @@ pub(crate) const SYNC_OWNER: &str = "manyfw-docker-sync";
 /// threshold, which is well inside the element timeout.
 pub(crate) const STEP_INTERVAL: Duration =
     Duration::from_secs(manyfw_core::backend::DOCKER_SOURCE_STEP_SECS);
-/// An address held by one set only is added to the other when this many
+/// An address held by one set only is created in the other when this many
 /// seconds or fewer remain.
 pub(crate) const RENEW_THRESHOLD: u32 = manyfw_core::backend::DOCKER_SOURCE_RENEW_THRESHOLD_SECS;
 /// Retry after the transaction lock was held by someone else, or a step
 /// failed.
 pub(crate) const BUSY_RETRY: Duration = Duration::from_secs(1);
+/// The longest the wait after repeated failed steps grows to.
+pub(crate) const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
 /// Wait before reconnecting to an unreachable Docker.
 pub(crate) const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
+/// A Docker collection longer than this (60% of the age bound) is logged as a
+/// warning every step.
+pub(crate) const SLOW_COLLECTION: Duration = Duration::from_millis(3_000);
 /// The longest the live event wait goes without looking for a stop signal.
 const STOP_POLL: Duration = Duration::from_secs(1);
 
@@ -397,6 +402,29 @@ pub(crate) fn owned_pair_check(listing: &Value) -> Result<(), String> {
     pair_symmetry(objects, &declared)
 }
 
+/// The first element of an owned set that has more time left than the
+/// element timeout: nothing docker-sync creates can (every element has at most
+/// the fixed 30 seconds), so only a write that is not docker-sync's can have
+/// put it there. docker-sync submits nothing while there is one
+/// (`REFUSED`), and `forward-check` reports `drifted`. Elements that list no
+/// expiry are not judged.
+pub(crate) fn over_timeout_element(pairs: &BTreeMap<String, LivePair>) -> Option<String> {
+    let limit = manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS;
+    for (base, pair) in pairs {
+        for (slot, state) in [(SetSlot::A, &pair.a), (SetSlot::B, &pair.b)] {
+            for (address, left) in state {
+                if let Some(left) = left.filter(|left| *left > limit) {
+                    return Some(format!(
+                        "element {address} of {} has {left} s left, more than the {limit} s element timeout: only a write that is not docker-sync's can have put it there",
+                        manyfw_core::backend::docker_source_slot_name(base, slot)
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The pair rules: every declared set has its twin declared, and every rule
 /// referencing a set has exactly one twin referencing the other set of the
 /// pair (chain, comment and everything else equal).
@@ -463,20 +491,20 @@ fn set_reference(name: &str) -> Value {
     json!({"family":"inet","table":TABLE,"name":name})
 }
 
-/// The `add element` value of an address: an explicit timeout (the set's
-/// `flags timeout` makes the kernel expire it unless it is refreshed).
+/// The `create element` value of an address: an explicit timeout (the set's
+/// `flags timeout` makes the kernel expire it unless it is renewed).
 fn timed_element(address: &IpAddr, timeout: u32) -> Value {
     json!({"elem":{"val":address.to_string(),"timeout":timeout}})
 }
 
 /// The oldest an observation may be when its addresses are submitted: an
-/// older one (a slow inspection, a lock waited for) is no basis to add or
-/// refresh anything, so a container that went away while it was collected is
+/// older one (a slow inspection, a lock waited for) is no basis to create or
+/// renew anything, so a container that went away while it was collected is
 /// never admitted again.
 pub(crate) const MAX_OBSERVATION_AGE: Duration =
     Duration::from_secs(manyfw_core::backend::DOCKER_SOURCE_MAX_OBSERVATION_AGE_SECS as u64);
 
-/// The timeout of an element added from an observation that began `age`
+/// The timeout of an element created from an observation that began `age`
 /// ago: the fixed timeout less the age (rounded up to whole seconds), so a
 /// lease never outlives the observation it came from by more than the fixed
 /// timeout. `None` when the observation is too old, or the lease would be
@@ -650,10 +678,11 @@ pub(crate) fn validate_sync_document(
 }
 
 /// One log line per element command of a submitted batch: the set, the verb
-/// (`deleted` / `added`), the addresses, and the lease an add carries. Read
+/// (`deleted` / `added`, the latter for a create), the addresses, and the lease
+/// a create carries. Read
 /// from the document handed to nft, so the log never shows a desired state
 /// that was not (or only partly) submitted, such as a stale observation's
-/// withheld adds.
+/// withheld creates.
 pub(crate) fn describe_submission(document: &str) -> Vec<String> {
     let Ok(value) = serde_json::from_str::<Value>(document) else {
         return Vec::new();
@@ -836,6 +865,22 @@ pub(crate) fn sync_once(host: &mut impl SyncHost) -> Step {
     // take.
     let observed_at = host.monotonic();
     let observation: Observation = (host.docker(), host.links());
+    // How long the collection took, every step: it is most of an
+    // observation's age (the bound is 5 s), so a slow Docker is visible
+    // before it costs admissions.
+    let collected = host.monotonic().saturating_sub(observed_at);
+    host.log(&format!(
+        "docker-sync: collected Docker in {} ms",
+        collected.as_millis()
+    ));
+    if collected > SLOW_COLLECTION {
+        host.log(&format!(
+            "docker-sync: WARNING: the Docker collection took {} ms, over {} ms (60% of the {} s age bound of an observation); a slower one admits nothing",
+            collected.as_millis(),
+            SLOW_COLLECTION.as_millis(),
+            MAX_OBSERVATION_AGE.as_secs()
+        ));
+    }
     match host.lock() {
         Ok(()) => {}
         Err(TransactionError::Busy) => return Step::Busy,
@@ -879,7 +924,7 @@ fn sync_locked(
 /// Whether `error` is `nft` refusing a submitted batch (not a refused guard or
 /// an unreadable listing, which a second pass would repeat for nothing).
 fn submission_refused(error: &TransactionError) -> bool {
-    matches!(error, TransactionError::Backend(message) if message == NFT_BATCH_FAILED)
+    matches!(error, TransactionError::Backend(message) if message.starts_with(NFT_BATCH_FAILED))
 }
 
 /// One listing, decision and submission.
@@ -901,6 +946,11 @@ fn sync_pass(
     // whose elements must never be added to. Refused: nothing is submitted,
     // whatever the desired state.
     if let Err(reason) = owned_pair_check(&listing) {
+        return Err(TransactionError::Backend(format!("REFUSED: {reason}")));
+    }
+    // An element with more time left than the element timeout cannot be
+    // docker-sync's: a foreign write into an owned set. Nothing is submitted.
+    if let Some(reason) = over_timeout_element(&pairs) {
         return Err(TransactionError::Backend(format!("REFUSED: {reason}")));
     }
     // Records that cannot be read plan nothing: nothing is renewed.
@@ -1017,6 +1067,7 @@ pub(crate) fn watch(
         };
         let mut pending = true;
         let mut last_observation = None;
+        let mut failed_in_a_row = 0u32;
         loop {
             if let Some(reason) = host.executable_replaced() {
                 return handoff(host, reason);
@@ -1028,13 +1079,18 @@ pub(crate) fn watch(
             if pending {
                 let started = host.monotonic();
                 let step = sync_once(host);
+                match &step {
+                    Step::Failed(_) => failed_in_a_row = failed_in_a_row.saturating_add(1),
+                    Step::Synced { .. } => failed_in_a_row = 0,
+                    Step::Busy => {}
+                }
                 pending = report(host, step);
                 if !pending {
                     last_observation = Some(started);
                 }
             }
             let wait = if pending {
-                BUSY_RETRY
+                retry_wait(failed_in_a_row)
             } else {
                 last_observation.map_or(STEP_INTERVAL, |started| {
                     STEP_INTERVAL
@@ -1077,6 +1133,19 @@ fn handoff(host: &mut impl SyncHost, reason: String) -> Option<String> {
 /// their own within the element timeout.
 fn stop(host: &mut impl SyncHost) {
     host.log("manyfw docker-sync: stop requested; the docker: source sets expire within the element timeout");
+}
+
+/// How long to wait before trying a step again: a second after a busy lock
+/// or a first failure, then doubling for each further failure in a row up to
+/// [`MAX_RETRY_WAIT`], so a persistently refused batch (or an unreadable
+/// Docker) does not make docker-sync re-collect Docker and re-list the table
+/// every second. A longer wait can leave a gap in a healthy container's
+/// admission (the renewal window is 12 s): availability only, never exposure.
+pub(crate) fn retry_wait(failed_in_a_row: u32) -> Duration {
+    let doublings = failed_in_a_row.saturating_sub(1).min(8);
+    BUSY_RETRY
+        .saturating_mul(1u32 << doublings)
+        .min(MAX_RETRY_WAIT)
 }
 
 /// Logs a step; whether it must be retried.
@@ -1140,7 +1209,8 @@ fn this_executable_replaced() -> Option<String> {
     )
 }
 
-/// Set by SIGTERM and SIGINT: the watcher empties the sets and exits.
+/// Set by SIGTERM and SIGINT: the watcher returns (it touches nothing; what it
+/// created expires on its own).
 static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn request_stop(_signal: libc::c_int) {
@@ -1190,7 +1260,7 @@ impl LiveHost {
 
 impl SyncHost for LiveHost {
     fn docker(&mut self) -> manyfw_core::docker::DockerDiscoveryResult {
-        discover_live_docker()
+        discover_live_docker_for_sync()
     }
     fn links(&mut self) -> LiveLinks {
         manyfw_linux::link_dumps()
@@ -1211,7 +1281,7 @@ impl SyncHost for LiveHost {
     fn submit(&mut self, document: &str) -> TxResult<()> {
         // The nft child inherits the lock this process holds (the
         // submission fence) until it exits.
-        super::run_nft_json(document, OWNERSHIP_DOMAIN)
+        super::run_nft_json_with_detail(document, OWNERSHIP_DOMAIN)
     }
     fn log(&mut self, message: &str) {
         eprintln!("{message}");
@@ -1278,7 +1348,7 @@ pub(crate) fn run_watch() -> TxResult<()> {
     gated(watch_checks, || {
         install_stop_handlers();
         let mut host = LiveHost::new();
-        host.log("manyfw docker-sync: following Docker's events; it only adds timed elements to the docker: source sets, and what it stops justifying expires");
+        host.log("manyfw docker-sync: following Docker's events; it only creates timed elements in the docker: source sets (renewing an address by creating it in the other set of its pair), and what it stops justifying expires");
         watch(
             &mut host,
             || match crate::docker_engine::subscribe_docker_events() {

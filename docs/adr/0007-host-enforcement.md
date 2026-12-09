@@ -1079,21 +1079,25 @@ version bump (0.5.0, #59).
 - Units that bring networking up before `manyfw-restore` are not covered.
 - Foreign drops added after Apply can make an allow ineffective; only `status`
   reports it.
-- Docker address reuse between a container's death and docker-sync's
-  processing of the event can briefly admit another container on the same
-  planned network.
+- Docker address reuse: from a container's death (or Docker becoming
+  unreachable, or docker-sync stopping) until the last lease that justified
+  its address ends, up to 30 s, another container that takes the freed
+  address on the same planned network is admitted, because the set matches
+  addresses. This is the kernel-enforced window below, not a brief gap
+  before docker-sync processes an event.
 - docker-sync failing (or a late step) stops the renewal of the addresses
   concerned, which the kernel then expires within 30 s, cutting allowed
   container-to-host flows (availability, never exposure). Nothing is flushed.
-- A set element outlives its container for at most the element timeout
-  (30 s), kernel-enforced (audit H1 and the kernel-enforced lifetime
-  decision, 4.6): the owned sets are `flags timeout`, docker-sync renews every
-  address by an add to the other set of its pair at least every 15 s (checking
-  every 5 s), and the kernel expires what nobody renews whatever happened to
-  the watcher or the transaction lock. There are no stop hooks and no
-  deletion path (owner decision, 2026-12-09). Container-to-host flows an allow
-  admits are cut for as long as the lock is held against docker-sync beyond
-  that timeout (availability, never exposure).
+- An admission lasts up to 30 s after the last Docker observation that
+  justified it (audit H1, the kernel-enforced lifetime decision and the owner
+  decision, 4.6): the owned sets are `flags timeout`, docker-sync creates
+  every element with a lease of at most 30 s anchored to that observation and
+  renews each address by creating it in the other set of its pair when 12 s or
+  fewer remain (checking every 5 s), and the kernel expires what nobody
+  renews whatever happened to the watcher or the transaction lock. There are
+  no stop hooks and no deletion path. Container-to-host flows an allow admits
+  are cut for as long as the lock is held against docker-sync beyond that
+  timeout (availability, never exposure).
 - Re-audit of 810b34b (2026-12-09). (1) The observation's age is read as late
   as userspace can, immediately before the batch is built, not at the lock;
   the commit instant after `nft` has the batch is unbounded and the ceil of
@@ -1249,11 +1253,33 @@ version bump (0.5.0, #59).
     observation are chosen together: `MAX_OBSERVATION_AGE` 5 s (was 10 s) and
     `T` 12 s (was 15 s), so the shortest lease is 25 s and both renewal
     windows (hand-over to the other set; creation again in the first set once
-    it expired) are at least 12 s wide, for any collection time within the
-    bound and any gap of up to 11 s between steps. A Docker too slow for its
-    observation to be admitted admits nobody (fail closed). Proved by the
-    fake-clock simulation, which now varies the collection time up to the age
-    bound plus jitter; the specification states the exact condition.
+    it expired) are at least 12 s wide. The condition is on the interval
+    between the LISTINGS of consecutive admitted steps, not between step
+    starts (a slow collection after a long start gap stretches it): a healthy
+    watcher is gap-free while that interval is at most 11 s (12 s less the
+    whole-second rounding of the listed expiry; the commit latency of the
+    create, milliseconds, is not modelled). Lock contention, the retry after a
+    failed step (a second, doubling to 10 s) and the reconnect backoff (5 s)
+    stretch the interval and can open a gap: availability only, never
+    exposure. A Docker too slow for its observation to be admitted admits
+    nobody (fail closed). Proved by the fake-clock simulation over a grid of
+    alternating collection times (0.2 s and 4.7 s) and start gaps, asserting
+    the implication on the measured longest listing interval; the
+    specification states it.
+  - *Collection cost and hardening (round 5).* docker-sync has its own
+    Docker collection (the planner's and Apply's discovery is untouched): no
+    firewall-mode probe, only containers that can hold an address are listed
+    (a status filter at Docker) and inspected, concurrently (8 at a time)
+    with a 2 s per-call and a 3 s whole bound, so the 5 s age bound is
+    reachable on a busy host with many exited containers; an inspection that
+    fails or times out is an evidence gap, never an absence, and a container
+    listed as exited is not observed, so one that restarts within the step is
+    admitted from the next, fresh observation. The collection's duration is
+    logged every step (warning above 3 s). A refused batch logs nft's first
+    stderr line and the step backs off 1, 2, 4, 8, 10 s. An element in an owned
+    set with more than 30 s left can only be a foreign write: docker-sync
+    refuses its step (nothing submitted) and `forward-check` reports
+    `drifted`.
   - *Adjacent twins (N4).* The checkpoint grammar and docker-sync's validator
     require the `_b` twin directly after its `_a` rule (the live listing
     verification already compared every chain in order).

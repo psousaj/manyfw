@@ -232,7 +232,7 @@ fn rollback_document(
 /// emitted twice, identical but for the set (`saddr @…_a`, `saddr @…_b`);
 /// the layout, the ownership check, the plan verification, the checkpoint
 /// grammar (a complete, symmetric pair), and the restore require it, and
-/// docker-sync only ever adds elements (alternating between the two). A
+/// docker-sync only ever creates elements (alternating between the two). A
 /// `chains-v10` record declares one set per source, which this build neither
 /// verifies nor restores, so it is not this build's to recover
 /// automatically.
@@ -241,7 +241,7 @@ fn rollback_document(
 /// is declared with `flags timeout` and the fixed element timeout
 /// (`DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS`), which the layout, the ownership
 /// check, the plan verification, the checkpoint grammar, and the restore
-/// require; its elements carry the timeout and docker-sync refreshes them.
+/// require; its elements carry the timeout and docker-sync renews them.
 /// A `chains-v9` record declares the set without them, which this build
 /// neither verifies nor restores, so it is not this build's to recover
 /// automatically.
@@ -1825,6 +1825,17 @@ fn plan_has_forward_rules(plan: &TransactionPlan) -> bool {
 fn discover_live_docker() -> manyfw_core::docker::DockerDiscoveryResult {
     manyfw_core::docker::DockerDiscovery::new(
         super::docker_engine::local_docker_transport(),
+        super::DiscoveryClock,
+    )
+    .collect()
+}
+
+/// docker-sync's own Docker collection (#65 stage 5): the narrower, bounded
+/// one of [`super::docker_engine::local_sync_docker_transport`], not the
+/// planner's and Apply's full discovery (which is untouched).
+pub(crate) fn discover_live_docker_for_sync() -> manyfw_core::docker::DockerDiscoveryResult {
+    manyfw_core::docker::DockerDiscovery::new(
+        super::docker_engine::local_sync_docker_transport(),
         super::DiscoveryClock,
     )
     .collect()
@@ -6043,6 +6054,32 @@ fn run_nft_json(document: &str, domain: &str) -> TxResult<()> {
     PreparedNftBatch::prepare(document, domain)?.submit()
 }
 
+/// [`run_nft_json`] whose refusal carries nft's own first line of error
+/// (bounded, control characters removed), for docker-sync's log: an `EEXIST`
+/// (a `create` of an element that exists) reads "File exists" there.
+pub(crate) fn run_nft_json_with_detail(document: &str, domain: &str) -> TxResult<()> {
+    PreparedNftBatch::prepare(document, domain)?.submit_with_detail(true)
+}
+
+/// The first line of nft's stderr, at most 300 characters, with every control
+/// character replaced by a space.
+fn nft_error_detail(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default()
+        .chars()
+        .take(300)
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
 /// The lock this process holds for the transaction's `domain`, for the
 /// `nft` child to inherit. A batch is only ever submitted under that lock;
 /// without it there is nothing to keep recovery from judging the state
@@ -6104,7 +6141,11 @@ impl PreparedNftBatch {
         let _ = self.child.wait();
     }
 
-    fn submit(mut self) -> TxResult<()> {
+    fn submit(self) -> TxResult<()> {
+        self.submit_with_detail(false)
+    }
+
+    fn submit_with_detail(mut self, detail: bool) -> TxResult<()> {
         // Dropping the handle after the write closes nft's stdin.
         let written = match self.child.stdin.take() {
             Some(mut stdin) => stdin
@@ -6124,7 +6165,12 @@ impl PreparedNftBatch {
             .wait_with_output()
             .map_err(|error| backend_error(&format!("cannot wait for nft: {error}")))?;
         if !output.status.success() {
-            return Err(backend_error(NFT_BATCH_FAILED));
+            let reason = nft_error_detail(&output.stderr);
+            return Err(backend_error(&if detail && !reason.is_empty() {
+                format!("{NFT_BATCH_FAILED}: {reason}")
+            } else {
+                NFT_BATCH_FAILED.to_owned()
+            }));
         }
         Ok(())
     }

@@ -1160,3 +1160,61 @@ fn an_inspection_failure_is_unknown_to_forward_check_and_a_refusal_to_apply() {
     );
     assert_eq!(report.status, Status::Unknown, "{:?}", report.details);
 }
+
+/// An element of an owned set with more time left than the element timeout
+/// can only have been written by someone else: `drifted`, whatever Docker
+/// shows (docker-sync refuses its step for the same element). 30 s itself and
+/// an element with no expiry listed are fine.
+#[test]
+fn an_element_that_outlives_the_timeout_is_drift_in_forward_check() {
+    use crate::nft_apply::docker_sync::tests::{container, docker, links, listing, plan};
+    let plan = plan();
+    let with_element = |expires: serde_json::Value| {
+        let mut listed = listing(&plan);
+        for object in listed["nftables"].as_array_mut().unwrap() {
+            if let Some(set) = object.get_mut("set") {
+                if set["name"]
+                    .as_str()
+                    .is_some_and(|name| name.ends_with("_b"))
+                {
+                    set["elem"] =
+                        json!([{"elem":{"val":"172.21.0.5","timeout":30,"expires":expires}}]);
+                }
+            }
+        }
+        listed
+    };
+    let observed = docker(vec![container("docker:web", "c-web", "172.21.0.5")]);
+    for (expires, drifted) in [(3600, true), (31, true), (30, false), (5, false)] {
+        let health = check_source_sets(
+            &plan,
+            &observed,
+            &links(101),
+            Ok(Some(with_element(json!(expires)))),
+        )
+        .unwrap();
+        if drifted {
+            assert!(
+                matches!(&health, SetHealth::Drift(detail)
+                    if detail.contains("more than the 30 s element timeout")),
+                "{expires}: {health:?}"
+            );
+        } else {
+            assert!(
+                !matches!(health, SetHealth::Drift(_)),
+                "{expires}: {health:?}"
+            );
+        }
+    }
+    // No expiry listed: not judged.
+    let mut listed = with_element(json!(5));
+    for object in listed["nftables"].as_array_mut().unwrap() {
+        if let Some(set) = object.get_mut("set") {
+            if set.get("elem").is_some() {
+                set["elem"] = json!([{"elem":{"val":"172.21.0.5","timeout":30}}]);
+            }
+        }
+    }
+    let health = check_source_sets(&plan, &observed, &links(101), Ok(Some(listed))).unwrap();
+    assert!(!matches!(health, SetHealth::Drift(_)), "{health:?}");
+}

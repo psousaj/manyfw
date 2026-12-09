@@ -248,6 +248,8 @@ struct State {
     exe_replaced: Option<String>,
     /// Every submission fails (nft refuses the batch).
     submit_fails: bool,
+    /// What nft said when it refused (its first line of stderr), if anything.
+    submit_error_detail: Option<String>,
     /// The lock cannot be taken at all (an unusable recovery store).
     lock_fails: bool,
     /// How long one Docker collection takes (the fake clock advances by it
@@ -275,6 +277,8 @@ struct State {
     /// is invisible to listings and to an insert, as the kernel's hash backend
     /// treats an expired element as absent (`nft_rhash_cmp`).
     elements: BTreeMap<(String, IpAddr), (Duration, u64)>,
+    /// When each live listing of the owned table was read (the fake clock).
+    listing_times: Vec<Duration>,
     /// Batches the kernel refused because a `create` named an element the
     /// set already held (`EEXIST`): a healthy step never causes one.
     exists_refusals: usize,
@@ -375,6 +379,7 @@ impl Fake {
             stop: false,
             exe_replaced: None,
             submit_fails: false,
+            submit_error_detail: None,
             lock_fails: false,
             docker_delay: Duration::ZERO,
             advance_before_submit: None,
@@ -385,6 +390,7 @@ impl Fake {
             now: Duration::ZERO,
             elements: BTreeMap::new(),
             exists_refusals: 0,
+            listing_times: Vec::new(),
         })))
     }
 
@@ -503,6 +509,8 @@ impl SyncHost for Fake {
     fn owned_listing(&mut self) -> TxResult<Option<Value>> {
         let delay = self.0.borrow().listing_delay;
         self.0.borrow_mut().advance(delay);
+        let now = self.0.borrow().now;
+        self.0.borrow_mut().listing_times.push(now);
         let state = self.0.borrow();
         assert!(state.locked, "the owned table is read only under the lock");
         if state.ownership_fails {
@@ -531,7 +539,10 @@ impl SyncHost for Fake {
         let mut state = self.0.borrow_mut();
         assert!(state.locked, "a batch is submitted only under the lock");
         if state.submit_fails {
-            return Err(backend_error(NFT_BATCH_FAILED));
+            return Err(backend_error(&match &state.submit_error_detail {
+                Some(detail) => format!("{NFT_BATCH_FAILED}: {detail}"),
+                None => NFT_BATCH_FAILED.to_owned(),
+            }));
         }
         // Time the kernel spends between the listing and the batch: an
         // element may expire in it, and a foreign manager may write.
@@ -902,26 +913,38 @@ fn the_renewal_constants_leave_room_for_a_late_step() {
     assert!(STEP.as_secs() * 2 < u64::from(RENEW_THRESHOLD));
 }
 
-/// Drives `sync_once` at the given gaps (seconds between step starts) with
-/// the Docker collection taking `collection`, the listing 0.2 s and the record
-/// scan 0.1 s, probing every half second whether the address is held by
-/// either set. Returns the instants at which it was held by neither.
-fn simulate(collection: Duration, gaps: &[u64], horizon: Duration) -> Vec<Duration> {
+/// What a simulation found.
+struct Simulation {
+    /// The instants at which the address was held by neither set (once it had
+    /// been admitted).
+    holes: Vec<Duration>,
+    /// The longest time between two consecutive listings of the owned table:
+    /// the interval the renewal windows are measured in.
+    longest_listing_gap: Duration,
+}
+
+/// Drives `sync_once`, each step starting `gaps` seconds (cycled) after the
+/// previous one started, or when the previous one ended if that took longer,
+/// with the Docker collection taking `collections` (cycled; the listing 0.2 s
+/// and the record scan 0.1 s on top), probing every half second whether the
+/// address is held by either set.
+fn simulate_with(collections: &[Duration], gaps: &[u64], horizon: Duration) -> Simulation {
     let fake = Fake::new();
     {
         let mut state = fake.0.borrow_mut();
-        state.docker_delay = collection;
         state.listing_delay = millis(200);
         state.records_delay = millis(100);
     }
     let wanted: IpAddr = "172.21.0.5".parse().unwrap();
     let mut holes = Vec::new();
+    let mut collections = collections.iter().cycle();
     let mut gaps = gaps.iter().cycle();
     let mut next_step = Duration::ZERO;
     let mut admitted_ever = false;
     while fake.now() < horizon {
         if fake.now() >= next_step {
             let started = fake.now();
+            fake.0.borrow_mut().docker_delay = *collections.next().unwrap();
             assert!(matches!(fake.sync(), Step::Synced { .. }));
             next_step = started + secs(*gaps.next().unwrap());
         }
@@ -934,19 +957,133 @@ fn simulate(collection: Duration, gaps: &[u64], horizon: Duration) -> Vec<Durati
     }
     if !admitted_ever {
         // Docker too slow to admit anyone from: every instant is a hole.
-        return vec![Duration::ZERO];
+        holes.push(Duration::ZERO);
+    } else {
+        assert_only_timed_adds(&fake);
     }
-    assert_only_timed_adds(&fake);
-    holes
+    let times = fake.0.borrow().listing_times.clone();
+    let longest_listing_gap = times
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .max()
+        .unwrap_or_default();
+    Simulation {
+        holes,
+        longest_listing_gap,
+    }
 }
 
-/// The exact gap-freedom condition (SPEC, docker: sources): for every Docker
-/// collection time whose observation is still admitted (the collection, the
-/// listing and the record scan within `MAX_OBSERVATION_AGE`, 5 s) and every
-/// gap between the starts of two steps of up to `RENEW_THRESHOLD - 1` seconds
-/// (the whole-second rounding of the listed expiry), a healthy watcher never
-/// leaves a running container unadmitted for an instant. The shortest lease
-/// is `30 - 5 = 25` s and both renewal windows are at least 12 s wide.
+/// [`simulate_with`] for a constant collection time: the holes only.
+fn simulate(collection: Duration, gaps: &[u64], horizon: Duration) -> Vec<Duration> {
+    simulate_with(&[collection], gaps, horizon).holes
+}
+
+/// The documented condition, stated in the interval between the LISTINGS of
+/// consecutive admitted steps (not between step starts: a slow collection
+/// after a long start gap stretches the interval between listings): with the
+/// shortest lease 25 s and the threshold 12 s, a healthy watcher whose
+/// listings are at most `RENEW_THRESHOLD - 1` = 11 s apart (12 s less the
+/// whole-second rounding of the listed expiry; the create's commit latency is
+/// not modelled, a few milliseconds) never leaves an instant at which a
+/// running container is held by neither set. Beyond it a hole can appear.
+const LISTING_GAP_CONDITION: Duration = Duration::from_secs(RENEW_THRESHOLD as u64 - 1);
+
+/// Every combination of (alternating) collection times and step-start gaps:
+/// the condition on the listing interval holds exactly where it is claimed,
+/// and a configuration that breaks it (a long start gap followed by a slow
+/// collection) finds a hole.
+#[test]
+fn the_gap_free_condition_is_on_the_interval_between_listings() {
+    let fast = millis(200);
+    let slow = millis(4_700);
+    let mut within = 0;
+    let mut beyond = 0;
+    let mut holes_beyond = 0;
+    for collections in [
+        vec![fast],
+        vec![slow],
+        vec![fast, slow],
+        vec![slow, fast],
+        vec![fast, fast, slow],
+        vec![millis(2_500), slow, fast],
+    ] {
+        for gaps in [
+            vec![5],
+            vec![7],
+            vec![11],
+            vec![5, 11],
+            vec![11, 5],
+            vec![1, 11, 3, 11],
+            vec![16],
+            vec![11, 11, 16],
+            vec![20],
+        ] {
+            let found = simulate_with(&collections, &gaps, secs(400));
+            if found.longest_listing_gap <= LISTING_GAP_CONDITION {
+                within += 1;
+                assert!(
+                    found.holes.is_empty(),
+                    "collections {collections:?}, start gaps {gaps:?}, longest listing gap {:?}: {:?}",
+                    found.longest_listing_gap,
+                    found.holes
+                );
+            } else if found.longest_listing_gap >= secs(16) {
+                beyond += 1;
+                holes_beyond += usize::from(!found.holes.is_empty());
+            }
+        }
+    }
+    assert!(within >= 20, "the grid exercised the condition ({within})");
+    assert!(beyond >= 10, "the grid exercised the breach ({beyond})");
+    // Beyond the condition a hole is possible (it depends on the phase), and
+    // the grid finds them: the bound is not slack by a whole lease.
+    assert!(
+        holes_beyond >= 5,
+        "{holes_beyond} of {beyond} breaches found a hole"
+    );
+    // A fast collection, a long start gap, then a slow collection: start gaps
+    // of 16 s with alternating collections put the listings 20 s apart (the
+    // slow listing comes 4.5 s later in its step than the fast one): a hole.
+    let found = simulate_with(&[fast, slow], &[16], secs(400));
+    assert!(
+        found.longest_listing_gap > LISTING_GAP_CONDITION,
+        "{:?}",
+        found.longest_listing_gap
+    );
+    assert!(!found.holes.is_empty(), "{:?}", found.longest_listing_gap);
+    // Start gaps of 11 s alone do not decide it: with alternating collections
+    // the listings are up to 15.5 s apart (beyond the condition: a hole is
+    // possible, phase permitting), with a constant collection exactly 11 s.
+    let found = simulate_with(&[fast, slow], &[11], secs(400));
+    assert!(
+        found.longest_listing_gap > LISTING_GAP_CONDITION,
+        "{:?}",
+        found.longest_listing_gap
+    );
+    // The same start gaps with a constant collection keep the listings 11 s
+    // apart: within the condition.
+    let found = simulate_with(&[slow], &[11], secs(400));
+    assert!(found.longest_listing_gap <= LISTING_GAP_CONDITION);
+    assert!(found.holes.is_empty());
+    // And alternating collections at a steady cadence stay within it too.
+    let found = simulate_with(&[fast, slow], &[5], secs(400));
+    assert!(
+        found.longest_listing_gap <= LISTING_GAP_CONDITION,
+        "{:?}",
+        found.longest_listing_gap
+    );
+    assert!(found.holes.is_empty());
+}
+
+/// The gap-freedom condition (SPEC, docker: sources) on the usual shapes:
+/// for every Docker collection time whose observation is still admitted (the
+/// collection, the listing and the record scan within `MAX_OBSERVATION_AGE`,
+/// 5 s) and step starts up to 11 s apart with a CONSTANT collection time (so
+/// the listings are as far apart as the starts), a healthy watcher never leaves
+/// a running container unadmitted for an instant. The general statement, on
+/// the interval between listings, is
+/// `the_gap_free_condition_is_on_the_interval_between_listings`: the shortest
+/// lease is `30 - 5 = 25` s and both renewal windows are at least 12 s wide.
 #[test]
 fn a_healthy_watcher_never_leaves_a_gap_for_any_collection_time_within_the_age_bound() {
     let steady = [STEP.as_secs()];
@@ -1627,10 +1764,14 @@ fn no_path_deletes_a_stop_a_dead_docker_a_broken_stream_failures_or_an_upgrade()
             step(|_| {}, Event::Idle),
         ]))],
     );
+    // A failing step is retried after a second, then after twice as long each
+    // time (never more than MAX_RETRY_WAIT): no re-collecting every second.
+    assert_eq!(timeouts[0], BUSY_RETRY, "{timeouts:?}");
     assert!(
-        timeouts.iter().all(|wait| *wait == BUSY_RETRY),
+        timeouts.windows(2).all(|pair| pair[0] <= pair[1]) && timeouts[1] > timeouts[0],
         "{timeouts:?}"
     );
+    assert!(timeouts.iter().all(|wait| *wait <= MAX_RETRY_WAIT));
     assert_eq!(fake.submitted(), submitted);
     assert_eq!(fake.a(), addresses(&["172.21.0.5"]), "nothing deleted");
     assert!(fake.logged("docker-sync step failed: "));
@@ -2228,15 +2369,15 @@ fn a_create_of_a_held_element_fails_the_whole_batch_and_shortens_nothing() {
     assert_eq!(fake.a(), addresses(&["172.21.0.5", "172.21.0.7"]));
     // Both are due at 10 s left: the batch creates both in `_b`. A foreign
     // manager replaced the table in the interval: its `_b` holds .5 for an
-    // hour (nothing may shorten it).
+    // 30 s (nothing may shorten it).
     fake.advance(secs(20));
     let (_, b) = fake.pair();
-    let foreign_deadline = fake.now() + secs(3600);
+    let foreign_deadline = fake.now() + secs(30);
     let planted = b.clone();
     fake.0.borrow_mut().before_submit = Some(Rc::new(move |state: &mut State| {
         state.elements.insert(
             (planted.clone(), "172.21.0.5".parse().unwrap()),
-            (foreign_deadline, 3600),
+            (foreign_deadline, 30),
         );
     }));
     let submitted = fake.submitted();
@@ -2246,10 +2387,10 @@ fn a_create_of_a_held_element_fails_the_whole_batch_and_shortens_nothing() {
     assert_eq!(fake.0.borrow().exists_refusals, 1);
     assert!(fake.logged("the kernel refused the batch"));
     assert!(fake.logged("listing again and trying once more"));
-    // ... the foreign element keeps its hour ...
+    // ... the foreign element keeps its 30 s ...
     assert_eq!(
         fake.0.borrow().elements[&(b.clone(), "172.21.0.5".parse().unwrap())],
-        (foreign_deadline, 3600)
+        (foreign_deadline, 30)
     );
     // ... and the second pass, which found .5 held by both sets, created only
     // .7 (the planted hook is a one-off in effect: the address is held now).
@@ -2271,7 +2412,7 @@ fn a_batch_refused_twice_fails_the_step_and_never_becomes_an_add() {
     run(&fake, vec![Ok(VecDeque::new())]);
     fake.advance(secs(20));
     let (_, b) = fake.pair();
-    let deadline = fake.now() + secs(3600);
+    let deadline = fake.now() + secs(30);
     let calls = Rc::new(std::cell::Cell::new(0));
     let counted = calls.clone();
     let planted = b.clone();
@@ -2283,10 +2424,9 @@ fn a_batch_refused_twice_fails_the_step_and_never_becomes_an_add() {
             "172.21.0.7"
         };
         counted.set(counted.get() + 1);
-        state.elements.insert(
-            (planted.clone(), address.parse().unwrap()),
-            (deadline, 3600),
-        );
+        state
+            .elements
+            .insert((planted.clone(), address.parse().unwrap()), (deadline, 30));
     }));
     let submitted = fake.submitted();
     let step = fake.sync();
@@ -2300,7 +2440,7 @@ fn a_batch_refused_twice_fails_the_step_and_never_becomes_an_add() {
     for address in ["172.21.0.5", "172.21.0.7"] {
         assert_eq!(
             fake.0.borrow().elements[&(b.clone(), address.parse().unwrap())],
-            (deadline, 3600),
+            (deadline, 30),
             "{address}"
         );
     }
@@ -2337,4 +2477,163 @@ fn assert_only_timed_adds_except_refused(fake: &Fake) {
         assert_eq!((verb.as_str(), kind.as_str()), ("create", "element"));
     }
     assert!(!batch_has_add(fake));
+}
+
+// ---- Retry, collection cost, and a foreign write into an owned set. ----
+
+/// The wait after a failed step doubles from a second up to 10 s, and a
+/// healthy step (or a busy lock) does not count: a persistently refused batch
+/// does not make docker-sync collect Docker and list the table every second.
+#[test]
+fn repeated_failures_back_off_exponentially_up_to_ten_seconds() {
+    let waits = (0..9).map(retry_wait).collect::<Vec<_>>();
+    assert_eq!(
+        waits,
+        [1, 1, 2, 4, 8, 10, 10, 10, 10].map(secs),
+        "{waits:?}"
+    );
+    assert_eq!(retry_wait(u32::MAX), MAX_RETRY_WAIT);
+    // In the watcher: failing steps wait 1, 2, 4, 8, 10, 10 s; a success
+    // resets the count, so the next failure waits a second again.
+    let fake = Fake::new();
+    fake.0.borrow_mut().submit_fails = true;
+    let mut script = (0..6)
+        .map(|_| step(|_| {}, Event::Idle))
+        .collect::<VecDeque<_>>();
+    script.push_back(step(|state| state.submit_fails = false, Event::Idle));
+    script.push_back(step(
+        |state| {
+            // A new container, so the next step has something to create,
+            // and a failing submission again.
+            state
+                .docker
+                .containers
+                .push(container("docker:web", "c-new", "172.21.0.8"));
+            state.submit_fails = true;
+        },
+        Event::Activity,
+    ));
+    script.push_back(step(|_| {}, Event::Idle));
+    let timeouts = run(&fake, vec![Ok(script)]);
+    assert_eq!(
+        timeouts[..7],
+        [1, 2, 4, 8, 10, 10, 10].map(secs),
+        "{timeouts:?}"
+    );
+    assert_eq!(timeouts[7], STEP, "a healthy step waits the step interval");
+    assert_eq!(timeouts[8], BUSY_RETRY, "the count was reset: {timeouts:?}");
+}
+
+/// nft's own error is read into the log when it refuses a batch, and the step
+/// is listed again once (the refusal text does not decide that).
+#[test]
+fn nft_s_error_is_logged_when_it_refuses_a_batch() {
+    let fake = Fake::new();
+    {
+        let mut state = fake.0.borrow_mut();
+        state.submit_fails = true;
+        state.submit_error_detail =
+            Some("/dev/stdin:1:12-14: Error: Could not process rule: File exists".into());
+    }
+    let step = fake.sync();
+    assert!(
+        matches!(&step, Step::Failed(reason) if reason.contains("File exists")),
+        "{step:?}"
+    );
+    assert!(fake.logged("the kernel refused the batch"));
+    assert!(fake.logged("Could not process rule: File exists"));
+    assert!(fake.logged("listing again and trying once more"));
+    // Without a detail only the bare refusal is logged.
+    let fake = Fake::new();
+    fake.0.borrow_mut().submit_fails = true;
+    assert!(matches!(fake.sync(), Step::Failed(_)));
+    assert!(fake.logged("nft JSON batch failed"));
+}
+
+/// The collection's duration is logged every step, and a slow one (over 60%
+/// of the age bound) warns; one past the bound admits nothing.
+#[test]
+fn the_collection_duration_is_logged_every_step_and_a_slow_one_warns() {
+    let fake = Fake::new();
+    fake.0.borrow_mut().docker_delay = millis(700);
+    fake.sync();
+    assert!(fake.logged("docker-sync: collected Docker in 700 ms"));
+    assert!(!fake.logged("WARNING"));
+    fake.sync();
+    let lines = fake
+        .0
+        .borrow()
+        .logs
+        .iter()
+        .filter(|line| line.contains("collected Docker in"))
+        .count();
+    assert_eq!(lines, 2, "once per step");
+    // 3.5 s: over 3 s (60% of 5 s): a warning, still admitted (within the bound).
+    let fake = Fake::new();
+    fake.0.borrow_mut().docker_delay = millis(3_500);
+    fake.sync();
+    assert!(fake.logged("WARNING: the Docker collection took 3500 ms, over 3000 ms"));
+    assert_eq!(fake.a(), addresses(&["172.21.0.5"]));
+    // Exactly at the threshold: no warning.
+    let fake = Fake::new();
+    fake.0.borrow_mut().docker_delay = SLOW_COLLECTION;
+    fake.sync();
+    assert!(!fake.logged("WARNING"));
+    // Past the age bound: a warning and nothing admitted.
+    let fake = Fake::new();
+    fake.0.borrow_mut().docker_delay = millis(5_500);
+    fake.sync();
+    assert!(fake.logged("WARNING"));
+    assert!(fake.elements().is_empty());
+}
+
+/// An element with more time left than the element timeout can only have been
+/// written by someone else: docker-sync submits nothing (refused), and the
+/// element is untouched. 30 s itself is fine, and so is no expiry listed.
+#[test]
+fn an_element_that_outlives_the_timeout_refuses_the_step() {
+    for (address, left, refused) in [
+        ("172.21.0.5", 3600u64, true),
+        ("172.21.0.5", 31, true),
+        ("172.21.0.5", 30, false),
+        ("172.21.0.5", 5, false),
+    ] {
+        let fake = Fake::new();
+        let (a, _) = fake.pair();
+        // A foreign write into `_a`: a set element with `left` seconds.
+        fake.0
+            .borrow_mut()
+            .elements
+            .insert((a.clone(), address.parse().unwrap()), (secs(left), left));
+        let submitted = fake.submitted();
+        let step = fake.sync();
+        if refused {
+            assert!(
+                matches!(&step, Step::Failed(reason)
+                    if reason.contains("more than the 30 s element timeout")
+                        && reason.contains(&a)),
+                "{left}: {step:?}"
+            );
+            assert_eq!(fake.submitted(), submitted, "{left}: nothing submitted");
+            assert_eq!(
+                fake.0.borrow().elements[&(a.clone(), address.parse().unwrap())],
+                (secs(left), left),
+                "{left}: the foreign element is untouched"
+            );
+        } else {
+            assert!(matches!(step, Step::Synced { .. }), "{left}: {step:?}");
+        }
+    }
+    // The helper sees it in either set and ignores an unlisted expiry.
+    let pair = |a: &[(&str, Option<u32>)], b: &[(&str, Option<u32>)]| {
+        BTreeMap::from([(
+            "docker_src_0123456789abcdef_v4".to_owned(),
+            pair_state(a, b),
+        )])
+    };
+    assert!(
+        over_timeout_element(&pair(&[("10.0.0.1", Some(30))], &[("10.0.0.2", None)])).is_none()
+    );
+    let found = over_timeout_element(&pair(&[], &[("10.0.0.2", Some(31))])).unwrap();
+    assert!(found.contains("10.0.0.2") && found.contains("_b") && found.contains("31 s"));
 }

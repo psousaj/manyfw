@@ -31,7 +31,7 @@ use std::net::IpAddr;
 pub const DOCKER_SOURCE_SET_PREFIX: &str = "docker_src_";
 
 /// The kernel-enforced lifetime of every element of an owned `docker:` source
-/// set (`flags timeout`, #65 stage-5 audit): an element nobody refreshes
+/// set (`flags timeout`, #65 stage-5 audit): an element nobody renews
 /// expires on its own, whatever happened to docker-sync or its stop hooks.
 pub const DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS: u32 = 30;
 
@@ -48,13 +48,13 @@ pub const DOCKER_SOURCE_STEP_SECS: u64 = 5;
 /// of it.
 pub const DOCKER_SOURCE_MAX_OBSERVATION_AGE_SECS: u32 = 5;
 
-/// An address present in exactly one set of its pair is added to the other
+/// An address present in exactly one set of its pair is created in the other
 /// (`create`, so never to a set that holds it) when its remaining time is at
 /// most this (seconds). With a lease `L` (at least the element timeout less
 /// [`DOCKER_SOURCE_MAX_OBSERVATION_AGE_SECS`]) and a threshold `T`, the step
 /// that hands an address from one set to the other must land in a window `T`
-/// seconds wide (from `L - T` after the first add to its expiry at `L`), and
-/// the step that re-adds the first set once it has expired in a window of at
+/// seconds wide (from `L - T` after the first create to its expiry at `L`), and
+/// the step that creates the first set's element again once it has expired in a window of at
 /// least `L - T` (until the second set's expiry); both are at least 12
 /// seconds wide at `T = 12`, `L >= 25`. A pair is gap-free for any gap
 /// between two listings (the observation's collection included) of up to

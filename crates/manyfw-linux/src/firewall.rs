@@ -2915,7 +2915,7 @@ fn capture_firewall_with(
 /// elements of ManyFW's own `docker:` source sets).
 ///
 /// The elements of `inet manyfw`'s `docker_src_*` sets are volatile by
-/// design: `manyfw docker-sync` adds timed elements on a schedule and the
+/// design: `manyfw docker-sync` creates timed elements on a schedule and the
 /// kernel counts every one's `expires` down by the second, so two listings
 /// of an untouched ruleset differ whenever a set holds an element (#65
 /// stage-5 KVM run 48328154151: an Apply's capture was refused right after

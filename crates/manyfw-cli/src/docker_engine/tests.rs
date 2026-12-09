@@ -19,6 +19,15 @@ struct FakeApi {
     inspections: HashMap<String, Result<ContainerInspectResponse, DockerApiError>>,
     list_error: Option<DockerApiError>,
     firewall_mode: DockerFirewallMode,
+    /// How many times the firewall mode (Docker's `version` and `/info`) was
+    /// asked for.
+    firewall_calls: std::sync::atomic::AtomicUsize,
+    /// The ids inspected, in call order.
+    inspected: std::sync::Mutex<Vec<String>>,
+    /// How long each inspection takes, and the most that ran at once.
+    inspect_delay: std::time::Duration,
+    in_flight: std::sync::atomic::AtomicUsize,
+    max_in_flight: std::sync::atomic::AtomicUsize,
 }
 
 impl DockerEngineApi for FakeApi {
@@ -28,6 +37,12 @@ impl DockerEngineApi for FakeApi {
     }
 
     fn inspect_container(&self, id: &str) -> Result<ContainerInspectResponse, DockerApiError> {
+        use std::sync::atomic::Ordering;
+        self.inspected.lock().unwrap().push(id.to_owned());
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(self.inspect_delay);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
         self.inspections
             .get(id)
             .cloned()
@@ -35,6 +50,8 @@ impl DockerEngineApi for FakeApi {
     }
 
     fn firewall_mode(&self) -> Result<DockerFirewallMode, DockerApiError> {
+        self.firewall_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.firewall_mode)
     }
 }
@@ -698,5 +715,254 @@ fn container_names_come_from_the_inspection_and_the_listing() {
     assert_eq!(
         container.names,
         vec!["alias".to_owned(), "web-main".to_owned()]
+    );
+}
+
+// ---- docker-sync's own collection (#65 stage 5): narrower and bounded. ----
+
+fn summary_in(id: &str, state: &str) -> ContainerSummary {
+    let mut summary = summary(id);
+    summary.state = Some(state.to_owned());
+    summary
+}
+
+fn sync_limits(concurrency: usize, per_call_ms: u64, budget_ms: u64) -> SyncLimits {
+    SyncLimits {
+        concurrency,
+        per_call: std::time::Duration::from_millis(per_call_ms),
+        budget: std::time::Duration::from_millis(budget_ms),
+    }
+}
+
+/// A fake API the test keeps a handle on after discovery owns the transport.
+struct SharedApi(std::sync::Arc<FakeApi>);
+
+impl DockerEngineApi for SharedApi {
+    fn list_containers(&self) -> Result<Vec<ContainerSummary>, DockerApiError> {
+        self.0.list_containers()
+    }
+    fn inspect_container(&self, id: &str) -> Result<ContainerInspectResponse, DockerApiError> {
+        self.0.inspect_container(id)
+    }
+    fn firewall_mode(&self) -> Result<DockerFirewallMode, DockerApiError> {
+        self.0.firewall_mode()
+    }
+}
+
+fn collect_sync(
+    api: FakeApi,
+    limits: SyncLimits,
+) -> (
+    manyfw_core::docker::DockerDiscoveryResult,
+    std::sync::Arc<FakeApi>,
+) {
+    let api = std::sync::Arc::new(api);
+    let transport = DockerEngineTransport::for_sync(SharedApi(api.clone()), limits);
+    let result = DockerDiscovery::new(transport, SystemClock).collect();
+    (result, api)
+}
+
+/// docker-sync asks Docker for no firewall mode (no `version`, no `/info`),
+/// inspects only what can hold an address (running, paused, restarting; one
+/// that names no state is inspected too), and ignores every exited, created,
+/// dead, or removing container however many there are. The planner's and
+/// Apply's discovery keeps asking for the mode and inspecting everything.
+#[test]
+fn the_sync_collection_skips_the_firewall_mode_and_inspects_only_active_containers() {
+    use std::sync::atomic::Ordering;
+    let mut api = FakeApi::default();
+    let mut expected = Vec::new();
+    for (index, state) in ["running", "paused", "restarting"].into_iter().enumerate() {
+        let id = format!("active-{index}");
+        api.summaries.push(summary_in(&id, state));
+        api.inspections.insert(id.clone(), Ok(inspection(&id)));
+        expected.push(id);
+    }
+    // A summary that names no state is inspected (unknown is not skipped).
+    let mut unknown = summary("unknown-state");
+    unknown.state = None;
+    api.summaries.push(unknown);
+    api.inspections
+        .insert("unknown-state".into(), Ok(inspection("unknown-state")));
+    expected.push("unknown-state".into());
+    // Many containers that cannot hold an address: never inspected.
+    for index in 0..60 {
+        let state = ["exited", "created", "dead", "removing"][index % 4];
+        let id = format!("idle-{index}");
+        api.summaries.push(summary_in(&id, state));
+        api.inspections.insert(id.clone(), Ok(inspection(&id)));
+    }
+    let (result, api) = collect_sync(api, SYNC_LIMITS);
+    assert_eq!(result.outcome, CollectionOutcome::Complete);
+    assert_eq!(api.firewall_calls.load(Ordering::SeqCst), 0);
+    let mut inspected = api.inspected.lock().unwrap().clone();
+    inspected.sort();
+    expected.sort();
+    assert_eq!(inspected, expected);
+    assert_eq!(result.containers.len(), 4);
+    // The full discovery is untouched: the mode is asked, every container is
+    // inspected.
+    let mut full = FakeApi::default();
+    for (index, state) in ["running", "exited", "created"].into_iter().enumerate() {
+        let id = format!("any-{index}");
+        full.summaries.push(summary_in(&id, state));
+        full.inspections.insert(id.clone(), Ok(inspection(&id)));
+    }
+    let full = std::sync::Arc::new(full);
+    let transport = DockerEngineTransport::new(SharedApi(full.clone()));
+    let result = DockerDiscovery::new(transport, SystemClock).collect();
+    assert_eq!(result.containers.len(), 3);
+    assert_eq!(full.firewall_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(full.inspected.lock().unwrap().len(), 3);
+}
+
+/// Inspections run concurrently, never more than the bound at once, and every
+/// result is kept in its container's place.
+#[test]
+fn the_sync_collection_inspects_concurrently_within_the_bound() {
+    use std::sync::atomic::Ordering;
+    let mut api = FakeApi {
+        inspect_delay: std::time::Duration::from_millis(25),
+        ..FakeApi::default()
+    };
+    for index in 0..24 {
+        let id = format!("c-{index:02}");
+        api.summaries.push(summary_in(&id, "running"));
+        api.inspections.insert(id.clone(), Ok(inspection(&id)));
+    }
+    let (result, api) = collect_sync(api, sync_limits(8, 2_000, 5_000));
+    assert_eq!(result.outcome, CollectionOutcome::Complete);
+    assert_eq!(result.containers.len(), 24);
+    let peak = api.max_in_flight.load(Ordering::SeqCst);
+    assert!(peak <= 8, "{peak} inspections at once, bound 8");
+    assert!(peak >= 2, "inspections ran one at a time ({peak})");
+    // A bound of one is serial.
+    let mut serial = FakeApi {
+        inspect_delay: std::time::Duration::from_millis(5),
+        ..FakeApi::default()
+    };
+    for index in 0..6 {
+        let id = format!("s-{index}");
+        serial.summaries.push(summary_in(&id, "running"));
+        serial.inspections.insert(id.clone(), Ok(inspection(&id)));
+    }
+    let (_, serial) = collect_sync(serial, sync_limits(1, 2_000, 5_000));
+    assert_eq!(serial.max_in_flight.load(Ordering::SeqCst), 1);
+}
+
+/// A slow or failing inspection is an evidence gap (an `InspectionFailed`
+/// diagnostic, a Partial collection), never an absence: the container is not
+/// observed and the observation says it could not inspect something.
+#[test]
+fn a_slow_or_failing_sync_inspection_is_an_evidence_gap_never_an_absence() {
+    let mut api = FakeApi::default();
+    for id in ["fine", "broken", "slow"] {
+        api.summaries.push(summary_in(id, "running"));
+    }
+    api.inspections
+        .insert("fine".into(), Ok(inspection("fine")));
+    api.inspections
+        .insert("broken".into(), Err(DockerApiError::Unavailable));
+    api.inspections
+        .insert("slow".into(), Ok(inspection("slow")));
+    // Every call takes 120 ms against a per-call bound of 60 ms: all three
+    // time out here; the failing one fails first.
+    api.inspect_delay = std::time::Duration::from_millis(120);
+    let (result, _) = collect_sync(api, sync_limits(3, 60, 5_000));
+    assert_eq!(result.outcome, CollectionOutcome::Partial);
+    assert!(
+        result.containers.is_empty(),
+        "a timed-out inspection is not an observation"
+    );
+    let failed = result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.code == manyfw_core::docker::DiagnosticCode::InspectionFailed
+        })
+        .count();
+    assert_eq!(failed, 3, "{:?}", result.diagnostics);
+    // Within the bound, the failure alone is the gap and the others are seen.
+    let mut api = FakeApi::default();
+    for id in ["fine", "broken"] {
+        api.summaries.push(summary_in(id, "running"));
+    }
+    api.inspections
+        .insert("fine".into(), Ok(inspection("fine")));
+    api.inspections
+        .insert("broken".into(), Err(DockerApiError::Unavailable));
+    let (result, _) = collect_sync(api, SYNC_LIMITS);
+    assert_eq!(result.outcome, CollectionOutcome::Partial);
+    assert_eq!(result.containers.len(), 1);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(result.diagnostics[0].instance_id.as_deref(), Some("broken"));
+}
+
+/// The whole collection has a budget: inspections not started in time are
+/// timeouts (gaps), so a slow Docker costs a step's admissions, never an
+/// observation older than the age bound.
+#[test]
+fn the_sync_collection_budget_turns_late_inspections_into_gaps() {
+    let mut api = FakeApi {
+        inspect_delay: std::time::Duration::from_millis(40),
+        ..FakeApi::default()
+    };
+    for index in 0..12 {
+        let id = format!("c-{index:02}");
+        api.summaries.push(summary_in(&id, "running"));
+        api.inspections.insert(id.clone(), Ok(inspection(&id)));
+    }
+    // One worker, 40 ms each, a 100 ms budget: a few finish, the rest never
+    // start.
+    let started = std::time::Instant::now();
+    let (result, api) = collect_sync(api, sync_limits(1, 2_000, 100));
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(400),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(result.outcome, CollectionOutcome::Partial);
+    assert!(!result.containers.is_empty() && result.containers.len() < 12);
+    assert_eq!(
+        result.containers.len() + result.diagnostics.len(),
+        12,
+        "every container is either observed or a reported gap"
+    );
+    assert!(
+        api.inspected.lock().unwrap().len() < 12,
+        "late inspections were not even started"
+    );
+}
+
+/// A container listed as exited is not observed (a container that restarts
+/// within the step is admitted by the next one, from a fresh observation, never
+/// from stale data), and one listed as running that exited before its
+/// inspection is projected from that current inspection (not running).
+#[test]
+fn a_container_that_changes_state_within_the_step_is_never_admitted_from_stale_data() {
+    let mut api = FakeApi::default();
+    // Listed exited (restarted a moment later): skipped, never inspected.
+    api.summaries.push(summary_in("was-exited", "exited"));
+    api.inspections
+        .insert("was-exited".into(), Ok(inspection("was-exited")));
+    // Listed running, exited before the inspection.
+    api.summaries.push(summary_in("died-after-list", "running"));
+    let mut dead = inspection("died-after-list");
+    dead.state = Some(serde_json::from_value(json!({"Status": "exited"})).unwrap());
+    api.inspections.insert("died-after-list".into(), Ok(dead));
+    let (result, api) = collect_sync(api, SYNC_LIMITS);
+    assert_eq!(
+        *api.inspected.lock().unwrap(),
+        vec!["died-after-list".to_owned()]
+    );
+    assert_eq!(result.containers.len(), 1);
+    assert_eq!(result.containers[0].instance.id, "died-after-list");
+    assert_ne!(
+        result.containers[0].lifecycle,
+        manyfw_core::docker::LifecycleState::Running
+    );
+    assert_ne!(
+        result.containers[0].operational_status,
+        manyfw_core::docker::OperationalStatus::Running
     );
 }

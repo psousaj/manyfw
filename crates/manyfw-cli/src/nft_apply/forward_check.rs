@@ -162,6 +162,10 @@ pub(super) fn check_source_sets(
     })?;
     // An address counts if either set of its pair lists it.
     let pairs = super::docker_sync::source_pairs(&listing)?;
+    // An element that outlives the timeout was written by someone else: drift.
+    if let Some(reason) = super::docker_sync::over_timeout_element(&pairs) {
+        return Ok(SetHealth::Drift(format!("docker: source sets: {reason}")));
+    }
     let live = pairs
         .iter()
         .map(|(name, pair)| {

@@ -371,12 +371,11 @@ fn recover_requires_exactly_one_mode() {
     }
 }
 
-/// `docker-sync` (#65 stage 5) takes exactly one of `--watch` (the service)
-/// and `--flush` (the one-shot its init stop hooks run), and only where
+/// `docker-sync` (#65 stage 5) takes `--watch` (the service) and nothing
+/// else (there is no `--flush`: nothing deletes its elements), and only where
 /// Apply may run (root in a marked disposable KVM guest): elsewhere it
-/// refuses before reading Docker or nftables. As root a refused start still
-/// empties the owned sets (fail closed, audit H1), which this test never
-/// triggers: it runs the refusals only as an ordinary user.
+/// refuses before reading Docker or nftables, and touches nothing as root
+/// either. This test runs the refusals only as an ordinary user.
 #[test]
 fn docker_sync_requires_watch_and_the_enforcement_environment_and_has_no_flush() {
     // `--watch` is required, and `--flush` (the deletion mode of earlier

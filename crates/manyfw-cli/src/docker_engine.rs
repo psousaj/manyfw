@@ -17,7 +17,15 @@ use manyfw_core::docker::{
     ContainerList, ContainerRecord, DockerFirewallMode, DockerTransport, IdentityLabels,
     InspectionFailure, NetworkRecord, TransportError,
 };
-use std::{io, path::PathBuf, time::SystemTime};
+use std::{
+    io,
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
+};
 use tokio::runtime::{Builder, Runtime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,15 +53,142 @@ trait DockerEngineApi: Send + Sync {
     fn list_networks(&self) -> Option<Result<Vec<Network>, DockerApiError>> {
         None
     }
+
+    /// docker-sync's container listing: only the containers that can hold an
+    /// address (running, paused, restarting), within `limits.budget`. The
+    /// default is the full listing; the live engine filters at Docker and
+    /// bounds the call.
+    fn list_active_containers(
+        &self,
+        _limits: &SyncLimits,
+    ) -> Result<Vec<ContainerSummary>, DockerApiError> {
+        self.list_containers()
+    }
+
+    /// docker-sync's network listing, bounded by `limits.budget` on the live
+    /// engine.
+    fn list_networks_bounded(
+        &self,
+        _limits: &SyncLimits,
+    ) -> Option<Result<Vec<Network>, DockerApiError>> {
+        self.list_networks()
+    }
+
+    /// Inspects `ids` concurrently (at most `limits.concurrency` at a time),
+    /// each call within `limits.per_call` and the whole within `deadline`:
+    /// the result of each, in the order of `ids`. A call that was not started
+    /// before the deadline, or did not finish in its time, is a `Timeout`
+    /// (never an absence). The default runs the worker threads over
+    /// [`DockerEngineApi::inspect_container`] and judges its time afterwards;
+    /// the live engine gives every worker its own connection and cuts a slow
+    /// call off.
+    fn inspect_containers(
+        &self,
+        ids: &[String],
+        limits: &SyncLimits,
+        deadline: Instant,
+    ) -> Vec<Result<ContainerInspectResponse, DockerApiError>> {
+        run_bounded(ids, limits, deadline, |id, _remaining| {
+            self.inspect_container(id)
+        })
+    }
+}
+
+/// The bounds of docker-sync's own Docker collection (#65 stage 5): its
+/// whole container collection must fit well inside the 5-second age bound
+/// of an observation, so a slow Docker yields an evidence gap (nothing is
+/// admitted or renewed from it) rather than a stale observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SyncLimits {
+    /// Inspections in flight at once.
+    pub(crate) concurrency: usize,
+    /// The longest any one Docker call may take.
+    pub(crate) per_call: Duration,
+    /// The whole container collection (listing and inspections).
+    pub(crate) budget: Duration,
+}
+
+/// What docker-sync collects within: 8 inspections at once, each within 2 s,
+/// the whole listing and inspection within 3 s (60% of the 5 s age bound).
+pub(crate) const SYNC_LIMITS: SyncLimits = SyncLimits {
+    concurrency: 8,
+    per_call: Duration::from_secs(2),
+    budget: Duration::from_secs(3),
+};
+
+/// Runs `inspect` for every id on at most `limits.concurrency` scoped worker
+/// threads; results in the order of `ids`. `inspect` gets the time left for
+/// the call (the lesser of the per-call bound and what is left of the
+/// deadline) and a call that was not started in time is a `Timeout`.
+fn run_bounded<T: Send>(
+    ids: &[String],
+    limits: &SyncLimits,
+    deadline: Instant,
+    inspect: impl Fn(&str, Duration) -> Result<T, DockerApiError> + Sync,
+) -> Vec<Result<T, DockerApiError>> {
+    let results: Mutex<Vec<Option<Result<T, DockerApiError>>>> =
+        Mutex::new((0..ids.len()).map(|_| None).collect());
+    let next = AtomicUsize::new(0);
+    let workers = limits.concurrency.max(1).min(ids.len());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(id) = ids.get(index) else { break };
+                    let started = Instant::now();
+                    let left = deadline.saturating_duration_since(started);
+                    let allowed = left.min(limits.per_call);
+                    let result = if allowed.is_zero() {
+                        Err(DockerApiError::Timeout)
+                    } else {
+                        let result = inspect(id, allowed);
+                        if started.elapsed() > allowed {
+                            Err(DockerApiError::Timeout)
+                        } else {
+                            result
+                        }
+                    };
+                    results.lock().expect("results lock")[index] = Some(result);
+                }
+            });
+        }
+    });
+    results
+        .into_inner()
+        .expect("results lock")
+        .into_iter()
+        .map(|result| result.unwrap_or(Err(DockerApiError::Timeout)))
+        .collect()
+}
+
+/// What the transport collects: the full discovery (the planner and Apply
+/// need every container and the firewall mode) or docker-sync's own, narrower
+/// and bounded one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Collection {
+    Discovery,
+    Sync(SyncLimits),
 }
 
 struct DockerEngineTransport<A> {
     api: A,
+    collection: Collection,
 }
 
 impl<A> DockerEngineTransport<A> {
     fn new(api: A) -> Self {
-        Self { api }
+        Self {
+            api,
+            collection: Collection::Discovery,
+        }
+    }
+
+    fn for_sync(api: A, limits: SyncLimits) -> Self {
+        Self {
+            api,
+            collection: Collection::Sync(limits),
+        }
     }
 }
 
@@ -64,8 +199,20 @@ pub(super) fn local_docker_transport() -> impl DockerTransport {
     DockerEngineTransport::new(LocalDockerEngine::connect())
 }
 
+/// docker-sync's own collection (#65 stage 5): no firewall-mode probe (the
+/// set logic does not use it), only the containers that can hold an address
+/// are listed and inspected, the inspections run concurrently, and every
+/// call and the whole are bounded ([`SYNC_LIMITS`]). A call that fails or
+/// times out is an inspection failure: an evidence gap, never an absence.
+pub(super) fn local_sync_docker_transport() -> impl DockerTransport {
+    DockerEngineTransport::for_sync(LocalDockerEngine::connect(), SYNC_LIMITS)
+}
+
 impl<A: DockerEngineApi> DockerTransport for DockerEngineTransport<A> {
     fn list_containers(&self) -> Result<ContainerList, TransportError> {
+        if let Collection::Sync(limits) = self.collection {
+            return self.list_active_containers(limits);
+        }
         let started_at = now_millis();
         let summaries = self.api.list_containers().map_err(to_transport_error)?;
         let mut containers = Vec::new();
@@ -99,16 +246,86 @@ impl<A: DockerEngineApi> DockerTransport for DockerEngineTransport<A> {
     }
 
     fn firewall_mode(&self) -> DockerFirewallMode {
+        // docker-sync's set logic never reads it: no `version`, no `/info`.
+        if matches!(self.collection, Collection::Sync(_)) {
+            return DockerFirewallMode::Unknown;
+        }
         self.api
             .firewall_mode()
             .unwrap_or(DockerFirewallMode::Unknown)
     }
 
     fn list_networks(&self) -> Option<Result<Vec<NetworkRecord>, TransportError>> {
-        self.api.list_networks().map(|listed| {
+        let listed = match self.collection {
+            Collection::Discovery => self.api.list_networks(),
+            Collection::Sync(limits) => self.api.list_networks_bounded(&limits),
+        };
+        listed.map(|listed| {
             listed
                 .map_err(to_transport_error)
                 .and_then(|networks| networks.iter().map(project_network).collect())
+        })
+    }
+}
+
+/// The states of a container that can hold an address: its network namespace
+/// exists (running), or may come back at once (restarting), or is frozen
+/// (paused). `created`, `exited`, `dead`, and `removing` hold none.
+fn holds_namespace(state: Option<&str>) -> bool {
+    // A summary that names no state is inspected: unknown is not skipped.
+    state.is_none_or(|state| matches!(state, "running" | "paused" | "restarting"))
+}
+
+impl<A: DockerEngineApi> DockerEngineTransport<A> {
+    /// docker-sync's container collection: the listing narrowed to the
+    /// containers that can hold an address, inspected concurrently within the
+    /// limits. Any inspection that fails or times out is reported as a
+    /// failure (an evidence gap); a container that was listed as exited is
+    /// not inspected and not observed, so a container that restarts within
+    /// the step is admitted by the next one, never from stale data, and one
+    /// listed as running that stopped before its inspection is projected from
+    /// that (current) inspection.
+    fn list_active_containers(&self, limits: SyncLimits) -> Result<ContainerList, TransportError> {
+        let started_at = now_millis();
+        let deadline = Instant::now() + limits.budget;
+        let summaries = self
+            .api
+            .list_active_containers(&limits)
+            .map_err(to_transport_error)?;
+        let mut containers = Vec::new();
+        let mut inspection_failures = Vec::new();
+        let mut inspected = Vec::new();
+        for summary in summaries {
+            let Some(id) = summary.id.as_ref().filter(|id| !id.is_empty()).cloned() else {
+                inspection_failures.push(InspectionFailure {
+                    instance_id: "unknown".into(),
+                    kind: docker::InspectionFailureKind::Malformed,
+                });
+                continue;
+            };
+            if holds_namespace(summary.state.as_deref()) {
+                inspected.push((id, summary));
+            }
+        }
+        let ids = inspected
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        let responses = self.api.inspect_containers(&ids, &limits, deadline);
+        for ((id, summary), response) in inspected.into_iter().zip(responses) {
+            match response {
+                Ok(response) => match project_container(&id, &summary, response, now_millis()) {
+                    Ok(record) => containers.push(record),
+                    Err(error) => inspection_failures.push(inspection_failure(id, error)),
+                },
+                Err(error) => inspection_failures.push(inspection_failure(id, error)),
+            }
+        }
+        Ok(ContainerList {
+            collected_at: started_at,
+            containers,
+            inspection_failures,
+            inspected_at: Some(now_millis()),
         })
     }
 }
@@ -245,6 +462,85 @@ impl DockerEngineApi for LocalDockerEngine {
     fn firewall_mode(&self) -> Result<DockerFirewallMode, DockerApiError> {
         let bytes = self.read_firewall_info()?;
         Ok(parse_firewall_mode(&bytes))
+    }
+
+    fn list_active_containers(
+        &self,
+        limits: &SyncLimits,
+    ) -> Result<Vec<ContainerSummary>, DockerApiError> {
+        let (docker, runtime) = self.client.as_ref().map_err(|error| *error)?;
+        let filters = std::collections::HashMap::from([(
+            "status".to_owned(),
+            vec![
+                "running".to_owned(),
+                "paused".to_owned(),
+                "restarting".to_owned(),
+            ],
+        )]);
+        runtime
+            .block_on(async {
+                tokio::time::timeout(
+                    limits.budget,
+                    docker.list_containers(Some(ListContainersOptions::<String> {
+                        all: true,
+                        filters,
+                        ..Default::default()
+                    })),
+                )
+                .await
+            })
+            .map_err(|_| DockerApiError::Timeout)?
+            .map_err(classify_bollard_error)
+    }
+
+    fn list_networks_bounded(
+        &self,
+        limits: &SyncLimits,
+    ) -> Option<Result<Vec<Network>, DockerApiError>> {
+        Some(
+            self.client
+                .as_ref()
+                .map_err(|error| *error)
+                .and_then(|(docker, runtime)| {
+                    runtime
+                        .block_on(async {
+                            tokio::time::timeout(
+                                limits.per_call,
+                                docker.list_networks(None::<ListNetworksOptions<String>>),
+                            )
+                            .await
+                        })
+                        .map_err(|_| DockerApiError::Timeout)?
+                        .map_err(classify_bollard_error)
+                }),
+        )
+    }
+
+    /// Every worker thread has its own connection and runtime (a
+    /// current-thread runtime is not meant to be driven by several threads),
+    /// and a slow call is cut off at its time.
+    fn inspect_containers(
+        &self,
+        ids: &[String],
+        limits: &SyncLimits,
+        deadline: Instant,
+    ) -> Vec<Result<ContainerInspectResponse, DockerApiError>> {
+        thread_local! {
+            static WORKER_ENGINE: std::cell::OnceCell<LocalDockerEngine> =
+                const { std::cell::OnceCell::new() };
+        }
+        run_bounded(ids, limits, deadline, |id, allowed| {
+            WORKER_ENGINE.with(|cell| {
+                let engine = cell.get_or_init(LocalDockerEngine::connect);
+                let (docker, runtime) = engine.client.as_ref().map_err(|error| *error)?;
+                runtime
+                    .block_on(async {
+                        tokio::time::timeout(allowed, docker.inspect_container(id, None)).await
+                    })
+                    .map_err(|_| DockerApiError::Timeout)?
+                    .map_err(classify_bollard_error)
+            })
+        })
     }
 
     fn list_networks(&self) -> Option<Result<Vec<Network>, DockerApiError>> {
