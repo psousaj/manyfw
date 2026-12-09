@@ -70,8 +70,8 @@ guest_dir="/var/tmp/manyfw-packet-$run_id"
 [[ "$run_id" =~ ^[a-zA-Z0-9_-]+$ ]] || die 'invalid run id'
 if [[ "$provision" == yes ]]; then
     # Generic packet tooling only; no Docker, UFW, firewalld or vendor setup.
-    vm_ssh sudo apt-get update >"$evidence/provision.log" 2>&1
-    vm_ssh sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    vm_apt update >"$evidence/provision.log" 2>&1
+    vm_apt install -y \
         nftables iproute2 iputils-ping python3 iptables >>"$evidence/provision.log" 2>&1
 fi
 git -C "$REPO_ROOT" rev-parse HEAD >"$evidence/commit.txt"

@@ -714,6 +714,11 @@ fn an_unidentified_container_still_blocks_a_v2_plan() {
                 inspected_at: Some(10),
             })
         }
+        fn list_networks(
+            &self,
+        ) -> Option<Result<Vec<manyfw_core::docker::NetworkRecord>, TransportError>> {
+            Some(Ok(Vec::new()))
+        }
     }
     struct Fixed;
     impl manyfw_core::docker::Clock for Fixed {

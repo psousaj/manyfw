@@ -2555,6 +2555,7 @@ fn docker_limitation_label(value: &manyfw_core::docker::Limitation) -> &'static 
         Limitation::UnknownPublicationMechanism => "publication mechanism unknown",
         Limitation::HostNetworkRequiresHostDiscovery => "host networking requires host observation",
         Limitation::IdentityUnresolved => "service identity unresolved",
+        Limitation::NetworksNotObserved => "Docker networks not observed",
     }
 }
 

@@ -406,27 +406,33 @@ fn resolve_container_target(
 /// whatever their `HostConfig` says (host-network containers excepted: the
 /// host namespace says nothing). The network modes still add their edges
 /// (they are all that an older snapshot has). Anything the two cannot settle
-/// is an evidence gap, withheld for every container of the identity: a
-/// running, paused, or restarting sharer whose `container:` target does not
-/// resolve to a container that currently holds a namespace (unlisted, stopped,
-/// renamed, removed), and a sharer whose namespace differs from its target's
-/// (Docker's claim and `/proc` disagree). The observation's own gaps are
-/// [`namespace_evidence_gap`]'s.
+/// is an evidence gap, withheld for the containers of the identity it could
+/// concern: a running, paused, or restarting sharer whose `container:` target
+/// does not resolve to a container that currently holds a namespace
+/// (unlisted, stopped, renamed, removed) AND whose own namespace is unknown
+/// concerns every identity (one whose own is identified is placed exactly by
+/// that identity); a sharer whose identified namespace differs from its
+/// identified target's (Docker's claim and `/proc` disagree) concerns the
+/// identity's containers in those two namespaces, and those whose own is
+/// unknown. The observation's own gaps are [`namespace_evidence_gap`]'s.
 pub fn shared_namespace_conflicts(
     identity: &str,
     docker: &docker::DockerDiscoveryResult,
 ) -> std::collections::BTreeMap<String, String> {
-    let (mut conflicts, gap) = namespace_analysis(identity, docker);
-    if let Some(reason) = gap {
+    let (mut conflicts, gaps) = namespace_analysis(identity, docker);
+    for gap in &gaps {
         for container in docker
             .containers
             .iter()
-            .filter(|container| runs_identity(container, identity))
+            .filter(|container| runs_identity(container, identity) && gap.affects(container))
         {
             conflicts
                 .entry(container.instance.id.clone())
                 .or_insert_with(|| {
-                    format!("{reason}, which may be container {}", container.instance.id)
+                    format!(
+                        "{}, which may be container {}",
+                        gap.reason, container.instance.id
+                    )
                 });
         }
     }
@@ -442,7 +448,11 @@ pub fn shared_namespace_gap(
     identity: &str,
     docker: &docker::DockerDiscoveryResult,
 ) -> Option<String> {
-    namespace_analysis(identity, docker).1
+    namespace_analysis(identity, docker)
+        .1
+        .into_iter()
+        .next()
+        .map(|gap| gap.reason)
 }
 
 /// The proven conflicts (a sharer of another or not established identity in
@@ -455,13 +465,39 @@ pub fn proven_shared_namespace_conflicts(
     namespace_analysis(identity, docker).0
 }
 
+/// Something the namespace graph cannot settle, and whose containers it could
+/// concern. When the kernel's namespace identity of both ends is known the
+/// grouping is exact, so such a finding concerns only the containers of the
+/// identity in the affected namespaces (and those whose own namespace is
+/// unknown); a finding about a container whose own namespace is unknown
+/// concerns every identity.
+struct NamespaceGap {
+    reason: String,
+    /// The namespaces the finding is about; `None`: any (host-wide).
+    scope: Option<std::collections::BTreeSet<docker::NetnsIdentity>>,
+}
+
+impl NamespaceGap {
+    /// Whether a container of the identity could be in the affected
+    /// namespace: its own is unknown, or is one of the scope's.
+    fn affects(&self, container: &docker::ContainerObservation) -> bool {
+        match (&self.scope, container.netns) {
+            (None, _) | (Some(_), None) => true,
+            (Some(scope), Some(own)) => scope.contains(&own),
+        }
+    }
+}
+
 /// The namespace graph's findings: the proven conflicts by instance ID, and
-/// the evidence gap (a running sharer that may hold one of the identity's
-/// containers), if any.
+/// the evidence gaps (a running sharer that may hold one of the identity's
+/// containers) that concern this identity, in the order found.
 fn namespace_analysis(
     identity: &str,
     docker: &docker::DockerDiscoveryResult,
-) -> (std::collections::BTreeMap<String, String>, Option<String>) {
+) -> (
+    std::collections::BTreeMap<String, String>,
+    Vec<NamespaceGap>,
+) {
     let all = docker.containers.iter().collect::<Vec<_>>();
     let bearing = all
         .iter()
@@ -496,11 +532,8 @@ fn namespace_analysis(
         }
         index
     }
-    // The first thing the graph cannot settle (see the function's doc).
-    let mut gap: Option<String> = None;
-    let mut note_gap = |reason: String| {
-        gap.get_or_insert(reason);
-    };
+    // What the graph cannot settle (see the function's doc).
+    let mut gaps: Vec<NamespaceGap> = Vec::new();
     for (index, container) in bearing.iter().enumerate() {
         let docker::NetworkMode::Container(target) = &container.network_mode else {
             continue;
@@ -519,15 +552,24 @@ fn namespace_analysis(
             })
             .collect::<Vec<_>>();
         if holding.is_empty() {
-            note_gap(format!(
-                "container {} is {} with network mode container:{target}, which is not a container that currently holds a network namespace (unlisted, stopped, renamed, or removed)",
-                container.instance.id,
-                match container.lifecycle {
-                    docker::LifecycleState::Paused => "paused",
-                    docker::LifecycleState::Restarting => "restarting",
-                    _ => "running",
-                }
-            ));
+            // A sharer whose own namespace the kernel identified is placed
+            // exactly by that identity (grouped below with whatever else is in
+            // it, whatever its claim says): its claim settles nothing more.
+            // One whose own is unknown may be anywhere: host-wide.
+            if container.netns.is_none() {
+                gaps.push(NamespaceGap {
+                    reason: format!(
+                        "container {} is {} with network mode container:{target}, which is not a container that currently holds a network namespace (unlisted, stopped, renamed, or removed)",
+                        container.instance.id,
+                        match container.lifecycle {
+                            docker::LifecycleState::Paused => "paused",
+                            docker::LifecycleState::Restarting => "restarting",
+                            _ => "running",
+                        }
+                    ),
+                    scope: None,
+                });
+            }
             continue;
         }
         // A unique target is the one container; an ambiguous one may be any
@@ -535,14 +577,20 @@ fn namespace_analysis(
         for other in holding {
             // Docker's claim against the kernel's: a sharer that is not in
             // its target's namespace is not what the network mode says.
-            if matches!(
-                (container.netns, bearing[other].netns),
-                (Some(own), Some(theirs)) if own != theirs
-            ) {
-                note_gap(format!(
-                    "container {} has network mode container:{target} but is not in the network namespace of container {} (Docker's claim and /proc disagree)",
-                    container.instance.id, bearing[other].instance.id
-                ));
+            // Both identified and different: the kernel's identities are the
+            // truth and no edge is drawn from the claim; what disagrees
+            // concerns only the two namespaces involved.
+            if let (Some(own), Some(theirs)) = (container.netns, bearing[other].netns) {
+                if own != theirs {
+                    gaps.push(NamespaceGap {
+                        reason: format!(
+                            "container {} has network mode container:{target} but is not in the network namespace of container {} (Docker's claim and /proc disagree)",
+                            container.instance.id, bearing[other].instance.id
+                        ),
+                        scope: Some(std::collections::BTreeSet::from([own, theirs])),
+                    });
+                    continue;
+                }
             }
             let (left, right) = (root(&mut parent, index), root(&mut parent, other));
             parent[left] = right;
@@ -604,7 +652,15 @@ fn namespace_analysis(
             );
         }
     }
-    (conflicts, gap)
+    // Only what concerns a container of this identity (or, with none running,
+    // a host-wide finding as before).
+    let members = bearing
+        .iter()
+        .copied()
+        .filter(|container| runs_identity(container, identity))
+        .collect::<Vec<_>>();
+    gaps.retain(|gap| gap.scope.is_none() || members.iter().any(|member| gap.affects(member)));
+    (conflicts, gaps)
 }
 
 /// How a `docker:` source's FORWARD allow keeps its traffic off Docker's

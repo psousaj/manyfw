@@ -41,6 +41,10 @@ impl DockerEngineApi for FakeApi {
             .map_or_else(|| Ok(self.summaries.clone()), Err)
     }
 
+    fn list_networks(&self) -> Option<Result<Vec<Network>, DockerApiError>> {
+        Some(Ok(Vec::new()))
+    }
+
     fn list_networks_bounded(
         &self,
         limits: &SyncLimits,
@@ -760,6 +764,9 @@ impl DockerEngineApi for SharedApi {
     fn firewall_mode(&self) -> Result<DockerFirewallMode, DockerApiError> {
         self.0.firewall_mode()
     }
+    fn list_networks(&self) -> Option<Result<Vec<Network>, DockerApiError>> {
+        self.0.list_networks()
+    }
     fn list_networks_bounded(
         &self,
         limits: &SyncLimits,
@@ -1355,4 +1362,306 @@ fn every_worker_owns_its_state_and_drops_it() {
     let made = made.load(Ordering::SeqCst);
     assert!((1..=4).contains(&made), "{made} workers for a bound of 4");
     assert_eq!(dropped.load(Ordering::SeqCst), made, "every worker dropped");
+}
+
+// ---- The live engine, against a daemon on a real Unix socket (round 7). ----
+
+/// A minimal Docker daemon on a Unix socket: containers, their inspections,
+/// networks, `/info`. Every request path it served is recorded. Detached
+/// threads end with the test process; the socket file is removed by the test.
+struct FakeDaemon {
+    path: PathBuf,
+    served: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl FakeDaemon {
+    fn start(
+        containers: Vec<(ContainerSummary, ContainerInspectResponse)>,
+        networks: serde_json::Value,
+    ) -> Self {
+        use std::io::{Read, Write};
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "manyfw-fake-docker-{}-{}.sock",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind fake docker");
+        let served = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = std::sync::Arc::new((containers, networks));
+        let log = served.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let state = state.clone();
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut pending = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        while !pending.windows(4).any(|window| window == b"\r\n\r\n") {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let end = pending.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                        let head = String::from_utf8_lossy(&pending[..end]).into_owned();
+                        pending.drain(..end);
+                        let target = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                        let path = target.split('?').next().unwrap_or("/").to_owned();
+                        log.lock().unwrap().push(path.clone());
+                        // Strip the `/v1.NN` API version prefix.
+                        let route = match path.strip_prefix("/v") {
+                            Some(rest) => rest.find('/').map_or("/", |i| &rest[i..]).to_owned(),
+                            None => path.clone(),
+                        };
+                        let body = if route == "/containers/json" {
+                            serde_json::to_string(
+                                &state.0.iter().map(|(s, _)| s).collect::<Vec<_>>(),
+                            )
+                        } else if route == "/networks" {
+                            Ok(state.1.to_string())
+                        } else if route == "/info" {
+                            Ok("{}".to_owned())
+                        } else if let Some(id) = route
+                            .strip_prefix("/containers/")
+                            .and_then(|rest| rest.strip_suffix("/json"))
+                        {
+                            state
+                                .0
+                                .iter()
+                                .find(|(summary, _)| summary.id.as_deref() == Some(id))
+                                .map_or_else(
+                                    || Ok("{\"message\":\"no such container\"}".to_owned()),
+                                    |(_, inspected)| serde_json::to_string(inspected),
+                                )
+                        } else {
+                            Ok("{}".to_owned())
+                        }
+                        .unwrap();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if stream.write_all(response.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self { path, served }
+    }
+
+    fn served(&self, path: &str) -> bool {
+        self.served
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|served| served.ends_with(path))
+    }
+}
+
+impl Drop for FakeDaemon {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The REAL engine (not a fake API) populates the network listing in BOTH
+/// collection modes: the planner/Apply/forward-check discovery and
+/// docker-sync's. A regression (the live engine lost its `list_networks`, and
+/// every discovery was `Complete` with no `networks`, so every Docker plan
+/// refused with "networks were not observed") is caught here, over the
+/// engine's own socket client. Never Complete without networks.
+#[test]
+fn the_live_engine_lists_networks_in_both_collection_modes() {
+    let networks = json!([
+        {"Name": "bridge", "Id": "f00dbabe00000000", "Driver": "bridge",
+         "Options": {"com.docker.network.bridge.name": "docker0"},
+         "IPAM": {"Config": [{"Subnet": "172.17.0.0/16", "Gateway": "172.17.0.1"}]}},
+        {"Name": "web_net", "Id": "0123456789abcdef0123", "Driver": "bridge",
+         "IPAM": {"Config": [{"Subnet": "172.21.0.0/16", "Gateway": "172.21.0.1"}]}}
+    ]);
+    for sync in [false, true] {
+        let daemon = FakeDaemon::start(
+            vec![(
+                summary_in("c-1", "running"),
+                with_pid(inspection("c-1"), "running", 7),
+            )],
+            networks.clone(),
+        );
+        let engine = LocalDockerEngine::connect_at(daemon.path.clone());
+        let collection = if sync {
+            Collection::Sync(SYNC_LIMITS)
+        } else {
+            Collection::Discovery
+        };
+        let transport = DockerEngineTransport::with_namespaces(
+            engine,
+            collection,
+            Box::new(TableNamespaces(
+                HashMap::from([("c-1".to_owned(), Ok(NetnsIdentity { dev: 4, ino: 9 }))]),
+                std::sync::Mutex::new(Vec::new()),
+            )),
+        );
+        let result = DockerDiscovery::new(transport, SystemClock).collect();
+        assert!(
+            daemon.served("/networks"),
+            "sync {sync}: the daemon was never asked for networks"
+        );
+        let listed = result
+            .networks
+            .as_ref()
+            .unwrap_or_else(|| panic!("sync {sync}: live discovery has no networks: {result:?}"));
+        assert_eq!(listed.outcome, CollectionOutcome::Complete, "sync {sync}");
+        assert_eq!(
+            listed.bridge_of("web_net"),
+            Some("br-0123456789ab".into()),
+            "sync {sync}"
+        );
+        assert_eq!(
+            listed.bridge_of("bridge"),
+            Some("docker0".into()),
+            "sync {sync}"
+        );
+        assert_eq!(
+            result.outcome,
+            CollectionOutcome::Complete,
+            "sync {sync}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(result.containers.len(), 1, "sync {sync}");
+        assert_eq!(
+            result.containers[0].netns,
+            Some(NetnsIdentity { dev: 4, ino: 9 }),
+            "sync {sync}"
+        );
+        // The serialized snapshot carries `networks` (what `observation.docker`
+        // holds in a bundle).
+        assert!(
+            serde_json::to_value(&result)
+                .unwrap()
+                .get("networks")
+                .is_some(),
+            "sync {sync}: networks missing from the serialized discovery"
+        );
+    }
+}
+
+/// An API that observes no networks yields a Partial discovery with a
+/// diagnostic and the limitation, never `Complete` without `networks`.
+#[test]
+fn an_engine_that_lists_no_networks_is_partial_never_complete() {
+    struct NoNetworks;
+    impl DockerEngineApi for NoNetworks {
+        fn list_containers(&self) -> Result<Vec<ContainerSummary>, DockerApiError> {
+            Ok(Vec::new())
+        }
+        fn inspect_container(&self, _: &str) -> Result<ContainerInspectResponse, DockerApiError> {
+            Err(DockerApiError::Unavailable)
+        }
+        fn list_networks(&self) -> Option<Result<Vec<Network>, DockerApiError>> {
+            None
+        }
+    }
+    for sync in [false, true] {
+        let transport = if sync {
+            DockerEngineTransport::for_sync(NoNetworks, SYNC_LIMITS)
+        } else {
+            DockerEngineTransport::new(NoNetworks)
+        };
+        let result = DockerDiscovery::new(transport, SystemClock).collect();
+        assert!(result.networks.is_none());
+        assert_eq!(result.outcome, CollectionOutcome::Partial, "sync {sync}");
+        assert!(
+            result
+                .limitations
+                .contains(&manyfw_core::docker::Limitation::NetworksNotObserved)
+        );
+        assert!(!result.diagnostics.is_empty());
+    }
+}
+
+// ---- Round 7: a state is required; the cgroup match is a whole component. ----
+
+/// An inspection that does not say the container's state (no `State`, no
+/// `Status`, an empty one) is Malformed, never completed from the listing or
+/// read as "unknown": the state decides whether it holds an address and a
+/// namespace. Both collection modes.
+#[test]
+fn an_inspection_without_a_state_is_malformed_in_both_modes() {
+    let without = |mutate: &dyn Fn(&mut serde_json::Value)| {
+        let mut value = serde_json::to_value(inspection("c-1")).unwrap();
+        mutate(&mut value);
+        serde_json::from_value::<ContainerInspectResponse>(value).unwrap()
+    };
+    let cases = [
+        without(&|value| {
+            value.as_object_mut().unwrap().remove("State");
+        }),
+        without(&|value| value["State"] = json!({})),
+        without(&|value| value["State"] = json!({"Status": ""})),
+    ];
+    for (index, inspected) in cases.into_iter().enumerate() {
+        for sync in [false, true] {
+            let api = FakeApi {
+                summaries: vec![summary_in("c-1", "running")],
+                inspections: HashMap::from([("c-1".to_owned(), Ok(inspected.clone()))]),
+                ..FakeApi::default()
+            };
+            let transport = if sync {
+                DockerEngineTransport::for_sync(api, SYNC_LIMITS)
+            } else {
+                DockerEngineTransport::new(api)
+            };
+            let result = DockerDiscovery::new(transport, SystemClock).collect();
+            assert!(result.containers.is_empty(), "case {index} sync {sync}");
+            assert_eq!(
+                result.outcome,
+                CollectionOutcome::Malformed,
+                "case {index} sync {sync}"
+            );
+        }
+    }
+}
+
+/// The container's cgroup must have a WHOLE path component that is its full
+/// ID (cgroupfs driver) or `docker-<id>.scope` (systemd driver).
+#[test]
+fn the_cgroup_must_name_the_container_by_a_whole_path_component() {
+    let id = CONTAINER_ID;
+    let short = &id[..12];
+    for accepted in [
+        format!("0::/system.slice/docker-{id}.scope\n"),
+        format!("0::/docker/{id}\n"),
+        format!("12:cpu,cpuacct:/docker/{id}\n11:memory:/docker/{id}\n"),
+        format!("0::/docker/{id}/init.scope\n"),
+        // Any one of several lines.
+        format!("0::/user.slice\n1:name=systemd:/docker/{id}\n"),
+    ] {
+        assert!(cgroup_names_container(&accepted, id), "{accepted}");
+    }
+    for refused in [
+        // A substring of a component is not the component.
+        format!("0::/docker/x{id}\n"),
+        format!("0::/docker/{id}x\n"),
+        format!("0::/system.slice/docker-{id}x.scope\n"),
+        format!("0::/system.slice/xdocker-{id}.scope\n"),
+        format!("0::/system.slice/docker-{id}.scopes\n"),
+        // The ID as a prefix of the component, or only a short ID.
+        format!("0::/docker/{short}\n"),
+        format!("0::/system.slice/docker-{short}.scope\n"),
+        // Another container, a user slice, nothing.
+        format!("0::/docker/{}\n", "f".repeat(64)),
+        "0::/user.slice/user-1000.slice\n".to_owned(),
+        String::new(),
+        // The ID in the controller field, not the path.
+        format!("1:{id}:/docker\n"),
+    ] {
+        assert!(!cgroup_names_container(&refused, id), "{refused}");
+    }
+    assert!(!cgroup_names_container("0::/docker/\n", ""));
 }

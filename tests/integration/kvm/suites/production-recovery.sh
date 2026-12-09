@@ -2221,10 +2221,10 @@ if stage_selected managers; then
 # Real manager installations add foreign input-hook ownership. Supported rules
 # must apply and confirm without changing foreign state. This checks ownership
 # coexistence only, not vendor packet-path compatibility or reachability.
-vm_ssh sudo apt-get update
+vm_apt update
 # Set before installation: even a partial install may start a test-owned manager.
 firewall_manager_test_started=yes
-vm_ssh sudo DEBIAN_FRONTEND=noninteractive apt-get install --no-upgrade -y ufw firewalld
+vm_apt install --no-upgrade -y ufw firewalld
 # Installing firewalld starts it; stop it so the UFW phase (and its captured
 # ruleset) has UFW alone. The firewalld phase below enables it again.
 vm_ssh sudo systemctl disable --now firewalld

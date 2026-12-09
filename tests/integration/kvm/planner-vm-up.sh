@@ -8,11 +8,10 @@ check_host_prerequisites
 run_id="mfw-planner-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 start_guest "$run_id"
 
+vm_apt update
+vm_apt install -y iproute2 nftables python3
 vm_ssh sudo bash -s <<'GUEST'
 set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y iproute2 nftables python3
 test "$(systemd-detect-virt)" = kvm
 test -x "$(command -v ip)"
 test -x "$(command -v nft)"

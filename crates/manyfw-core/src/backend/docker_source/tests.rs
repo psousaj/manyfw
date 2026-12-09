@@ -1242,3 +1242,123 @@ fn a_container_whose_namespace_could_not_be_identified_is_an_evidence_gap() {
     // Planning reads proven sharing only (as for an uninspectable container);
     // Apply's admission and docker-sync refuse or withhold on the gap.
 }
+
+/// With the kernel's namespace identity of both ends known the grouping is
+/// exact, so what the graph cannot settle concerns only the identities that
+/// could be in the affected namespace: a sharer whose own namespace is
+/// identified is placed by that identity whatever its (unresolved or
+/// contradicted) claim says; one whose own is unknown still withholds
+/// every identity host-wide (round 7).
+#[test]
+fn a_gap_concerns_only_the_identities_that_could_share_the_affected_namespace() {
+    let (interfaces, addresses) = links(101);
+    let set = planned();
+    let (ns_web, ns_other, ns_third) = (4026532001, 4026532077, 4026532099);
+    let web_in = |ns: Option<u64>| {
+        let web = named(
+            container(
+                Some("docker:web"),
+                "aaaa1111bbbb",
+                &[("web_net", "172.21.0.5")],
+            ),
+            &["web-main"],
+        );
+        match ns {
+            Some(ino) => in_namespace(web, 4, ino),
+            None => web,
+        }
+    };
+    let proxy = |target: &str, ns: Option<u64>| {
+        let mut proxy = named(
+            container(Some("docker:proxy"), "eeee3333ffff", &[]),
+            &["proxy"],
+        );
+        proxy.network_mode = docker::NetworkMode::Container(target.into());
+        match ns {
+            Some(ino) => in_namespace(proxy, 4, ino),
+            None => proxy,
+        }
+    };
+    let admitted = |docker: &docker::DockerDiscoveryResult| match desired_set_elements(
+        &set,
+        docker,
+        &interfaces,
+        &addresses,
+        &[],
+    ) {
+        SetElements::Admit { elements, .. } => elements.len(),
+        other => panic!("{other:?}"),
+    };
+    // 1. An unresolved target, the sharer's own namespace identified and not
+    // web's: web is not affected (no gap, planning and Apply are not held up,
+    // its address is admitted).
+    let apart = observed(vec![web_in(Some(ns_web)), proxy("gone", Some(ns_other))]);
+    assert_eq!(admitted(&apart), 1);
+    assert_eq!(shared_namespace_gap("docker:web", &apart), None);
+    assert!(plan_docker_source_sets("web", &apart, &interfaces, &addresses).is_ok());
+    // ... the same sharer in web's namespace is a proven sharer, by inode ...
+    let together = observed(vec![web_in(Some(ns_web)), proxy("gone", Some(ns_web))]);
+    assert_eq!(admitted(&together), 0);
+    assert!(
+        shared_namespace_conflicts("docker:web", &together)
+            .values()
+            .any(|reason| reason.contains("shares its network namespace"))
+    );
+    // ... and one whose own namespace is unknown may be anywhere: host-wide,
+    // however far web's namespace is from it, and web with no identity of its
+    // own is held back by it as well.
+    for web in [web_in(Some(ns_web)), web_in(None)] {
+        let unknown = observed(vec![web, proxy("gone", None)]);
+        assert_eq!(admitted(&unknown), 0);
+        assert!(
+            shared_namespace_gap("docker:web", &unknown)
+                .unwrap()
+                .contains("currently holds a network namespace")
+        );
+    }
+    // 2. A claim the kernel contradicts (proxy says container:tools but sits in
+    // another namespace) concerns the two namespaces involved, only.
+    let tools = |ns: u64| {
+        let mut tools = in_namespace(
+            named(container(Some("docker:tools"), "tttt0000", &[]), &["tools"]),
+            4,
+            ns,
+        );
+        tools.addresses.clear();
+        tools
+    };
+    // (web elsewhere entirely: unaffected, admitted, no gap)
+    let unaffected = observed(vec![
+        web_in(Some(ns_web)),
+        tools(ns_other),
+        proxy("tools", Some(ns_third)),
+    ]);
+    assert_eq!(admitted(&unaffected), 1);
+    assert_eq!(shared_namespace_gap("docker:web", &unaffected), None);
+    // (web in the sharer's namespace: a proven sharer; web in the target's
+    // namespace, or with no identity: held back by the disagreement)
+    for (label, web) in [
+        ("web in the sharer's namespace", web_in(Some(ns_third))),
+        ("web in the target's namespace", web_in(Some(ns_other))),
+        ("web with no identified namespace", web_in(None)),
+    ] {
+        let affected = observed(vec![web, tools(ns_other), proxy("tools", Some(ns_third))]);
+        assert_eq!(admitted(&affected), 0, "{label}");
+    }
+    let target_side = observed(vec![
+        web_in(Some(ns_other)),
+        tools(ns_other),
+        proxy("tools", Some(ns_third)),
+    ]);
+    assert!(
+        shared_namespace_gap("docker:web", &target_side)
+            .unwrap()
+            .contains("Docker's claim and /proc disagree")
+    );
+    // 3. A container whose own namespace could not be identified at all is
+    // host-wide (`namespace_evidence_gap`), as before.
+    let mut unidentified = proxy("gone", None);
+    unidentified.netns_gap = Some("/proc/9/ns/net is unreadable (Permission denied)".into());
+    let host_wide = observed(vec![web_in(Some(ns_web)), unidentified]);
+    assert!(namespace_evidence_gap(&host_wide).is_some());
+}

@@ -135,6 +135,33 @@ vm_ssh() {
     ssh "${SSH_OPTIONS[@]}" "$GUEST_USER@127.0.0.1" "$remote"
 }
 
+# Runs `apt-get <args>` in the guest, retried: the Ubuntu mirrors sync
+# underneath a run ("File has unexpected size ... Mirror sync in progress?"),
+# which a later attempt does not hit. apt retries its own downloads
+# (Acquire::Retries), and the whole command is attempted up to
+# MANYFW_APT_ATTEMPTS times (default 3) with a 5 s then 20 s pause. The last
+# attempt's failure is returned, never ignored: a guest that cannot install
+# what the suite needs fails the run. Output goes to the caller's redirect
+# (every attempt's, so the log shows the failed ones too).
+vm_apt() {
+    local attempts=${MANYFW_APT_ATTEMPTS:-3} attempt=1 status
+    while :; do
+        status=0
+        vm_ssh sudo env DEBIAN_FRONTEND=noninteractive apt-get \
+            -o Acquire::Retries=3 "$@" || status=$?
+        (( status == 0 )) && return 0
+        if (( attempt >= attempts )); then
+            printf 'error: apt-get %s failed in the guest after %s attempts (last status %s)\n' \
+                "$*" "$attempt" "$status" >&2
+            return "$status"
+        fi
+        printf 'warning: apt-get %s failed in the guest (attempt %s of %s, status %s); retrying\n' \
+            "$*" "$attempt" "$attempts" "$status" >&2
+        sleep "$(( 5 * attempt * attempt ))"
+        attempt=$(( attempt + 1 ))
+    done
+}
+
 vm_scp_to() {
     ssh_options
     scp -F /dev/null -P "$(cat "$CURRENT_DIR/ssh-port")" \

@@ -289,6 +289,10 @@ pub enum Limitation {
     UnknownPublicationMechanism,
     HostNetworkRequiresHostDiscovery,
     IdentityUnresolved,
+    /// The transport lists no Docker networks, so no bridge or subnet can be
+    /// resolved: never a `Complete` discovery (a transport that does not
+    /// observe networks is a defect, not a quiet absence).
+    NetworksNotObserved,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -717,6 +721,18 @@ impl DockerDiscovery {
                 .inspected_at
                 .is_some_and(|at| at < started_at || at > finished_at || at < list.collected_at);
         let inspection_failures = list.inspection_failures;
+        // A discovery whose transport lists no networks is never complete:
+        // bridges, subnets and network IDs are what `docker:` sources, forward
+        // rules and Docker destinations are planned from (a regression that
+        // dropped the live engine's listing once left outcome Complete and
+        // `networks` absent, and every plan refused with "not observed").
+        if networks.is_none() {
+            diagnostics.push(DiscoveryDiagnostic {
+                code: DiagnosticCode::CollectionError,
+                message: "Docker's networks were not observed (the transport lists none)".into(),
+                instance_id: None,
+            });
+        }
         for failure in inspection_failures {
             let (code, message) = match failure.kind {
                 InspectionFailureKind::Failed => (
@@ -832,6 +848,9 @@ impl DockerDiscovery {
             .any(|d| d.code == DiagnosticCode::InspectionFailed)
         {
             limitations.push(Limitation::InspectionFailed);
+        }
+        if networks.is_none() {
+            limitations.push(Limitation::NetworksNotObserved);
         }
         if observations.iter().any(|o| o.logical_identity.is_none()) {
             limitations.push(Limitation::IdentityUnresolved);

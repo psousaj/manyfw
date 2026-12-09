@@ -1324,6 +1324,37 @@ version bump (0.5.0, #59).
   Discovery JSON and input fingerprints gain `netns`/`netns_gap` (an
   observation format change; emitted rules unchanged, tested with every
   container in one namespace and with reasons set).
+- **CAP_SYS_PTRACE for docker-sync (owner decision, 2026-12-09).** Reading
+  `/proc/<pid>/ns/net` of a container of another uid (user-namespaced or
+  rootless) is checked by the kernel's `ptrace_may_access` with
+  `PTRACE_MODE_READ_FSCREDS`, which a root process with only `CAP_NET_ADMIN`
+  fails: every such container was a namespace gap and nothing was admitted
+  under the packaged unit (the audit's H-B). Decided: grant `CAP_SYS_PTRACE`
+  in `CapabilityBoundingSet` and `AmbientCapabilities` of
+  `manyfw-docker-sync.service`, exactly `CAP_NET_ADMIN CAP_SYS_PTRACE` (pinned
+  by `crates/manyfw-cli/tests/packaging_units.rs`), used only for the namespace
+  reads (the service never attaches to, signals, or traces a process).
+  Rationale: docker-sync already holds Docker API access, which is
+  root-equivalent (a container can be started with the host's filesystem and
+  namespaces), so the capability gives an attacker who controls docker-sync
+  nothing it does not have, while without it the exact namespace grouping
+  cannot work. The KVM `v2-docker-source` shard asserts the unit's ambient set
+  and that the SERVICE's own journal shows no namespace gap while the allowed
+  container is admitted. Also decided (round 7): only processes Docker
+  reports are read; a non-container joiner (`nsenter`, `setns`) needs root or
+  `CAP_SYS_ADMIN` and is in the trusted base. Once both ends are identified
+  the grouping is exact, so the gap is scoped: a sharer with an identified
+  namespace is placed by it whatever its unresolved or contradicted claim says,
+  a contradicted claim withholds only the identities in the two namespaces
+  involved (and those with an unknown own), and a container or sharer whose own
+  namespace is unknown still withholds host-wide. An inspection without
+  `State.Status` is malformed. The cgroup check matches a whole path component
+  (`<id>` or `docker-<id>.scope`). The docker: sources need a root
+  observation; a non-root one emits `netns_gap`s. A discovery whose transport
+  lists no networks is `Partial` (`NetworksNotObserved`), never `Complete`: the
+  round-6 refactor had dropped the live engine's network listing, leaving
+  `Complete` without `networks` (KVM run 48360787398), and the engine API
+  now has no default for the listing.
 - A foreign translation added later on a ManyFW NAT port is shadowed by
   ManyFW and visible only through `status`.
 - Cloud security groups, upstream NAT, re-injection/VRF (#55 decision 4) and

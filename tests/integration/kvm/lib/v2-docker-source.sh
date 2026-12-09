@@ -853,6 +853,19 @@ PY
     v2_src_collection_durations "$evidence/$name-healthy-docker-sync.log" \
         "$evidence/$name-healthy-collection-durations.json" \
         || die "docker-sync logged no Docker collection duration during the healthy window: $name"
+    # The service's OWN journal (not a command run from the shell) shows no
+    # namespace gap while the allowed container is admitted: the service reads
+    # /proc/<pid>/ns/net under its packaged capability set (CAP_NET_ADMIN and
+    # CAP_SYS_PTRACE, owner decision 2026-12-09), so a unit that could not
+    # read the namespaces would withhold everything with this text instead.
+    if grep -qE 'could not be identified|not (renewing|admitting) .*network namespace' \
+            "$evidence/$name-healthy-docker-sync.log"; then
+        die "the docker-sync service reported a network namespace it could not identify or share while admitting the allowed container: $name"
+    fi
+    caps=$(vm_ssh systemctl show --property=AmbientCapabilities --value manyfw-docker-sync.service) \
+        || die "cannot read the docker-sync unit's capabilities"
+    [[ "$(tr ' ' '\n' <<<"$caps" | sort | tr '\n' ' ')" == "cap_net_admin cap_sys_ptrace " ]] \
+        || die "the docker-sync unit's ambient capabilities are not exactly CAP_NET_ADMIN and CAP_SYS_PTRACE ($caps): $name"
     mark v2_docker_source_healthy_watcher_continuous Passed
 
     # Nothing ever deletes (owner decision, 2026-12-09): the unit has no

@@ -1406,8 +1406,9 @@ with the same identity are sharers whatever their network modes say
 of another or an unestablished identity refuses the source at planning and
 Apply and withholds the address in docker-sync, and is `drifted` in
 `forward-check`. The pid Docker reports can be reused between its inspection
-and the read, so the process must still be the container's: its cgroup names the
-container's full ID, and its start time (field 22 of `/proc/<pid>/stat`) is the
+and the read, so the process must still be the container's: a whole component
+of one of its cgroup paths is the container's full ID (`/docker/<id>`) or
+`docker-<id>.scope` (a substring or a short ID does not match), and its start time (field 22 of `/proc/<pid>/stat`) is the
 same before and after the namespace is read. A running or paused container
 whose namespace cannot be identified (pid 0 or none reported, `/proc`
 unreadable, a process that is not the container's, a changed start time) is an
@@ -1415,13 +1416,33 @@ evidence gap (nothing is admitted or renewed, Apply refuses, `forward-check` is
 `unknown`); a restarting container holds no namespace now and is not read (its
 sharers hold the namespace through their own processes and are read). The
 network modes still add their edges (an older snapshot has only those), and
-three things the namespace cannot settle are evidence gaps too: **any running,
+two things the namespace cannot settle are evidence gaps too: **a running,
 paused, or restarting sharer whose `container:` target does not resolve to a
 container that currently holds a namespace** (unlisted, stopped, renamed,
-removed: docker-sync's filtered listing and the full discovery agree), and a
-sharer whose own namespace differs from its target's (Docker's claim and `/proc`
-disagree). In every gap every container of the identity is withheld and
-`forward-check` is `unknown`. A container whose identity Docker reports as conflicting or
+removed: docker-sync's filtered listing and the full discovery agree) while its
+own namespace is unknown, and a sharer whose identified namespace differs from
+its identified target's (Docker's claim and `/proc` disagree). Where both ends
+are identified the grouping is exact, so such a finding is scoped: a sharer
+whose own namespace is identified is placed by it whatever its claim says (in
+web's namespace it is a proven sharer, elsewhere it concerns nothing of web's),
+and a contradicted claim withholds only the identity's containers in the two
+namespaces involved and those whose own is unknown. A container whose own
+namespace cannot be identified, or a sharer whose own is unknown, withholds
+every identity host-wide. In a gap the containers it concerns are withheld and
+`forward-check` is `unknown`. An inspection that does not report the container's
+state (no `State`, no `Status`) is malformed, an evidence gap like any
+inspection that failed. Only the processes Docker reports are read: a
+non-container process that joined a container's namespace (`nsenter`, `setns`)
+needs root or `CAP_SYS_ADMIN` and is in the trusted base (SECURITY). The
+reading needs a **root observation** (docker-sync holds `CAP_SYS_PTRACE` for it,
+`packaging/systemd/manyfw-docker-sync.service`): a non-root `discover` or
+`plan --observe` emits a `netns_gap` for every running container, and a
+`docker:` source is neither applied nor admitted from it (planning reads proven
+sharing only; Apply's admission refuses, docker-sync withholds, `forward-check`
+is `unknown`).
+A discovery whose transport lists no Docker networks is never `Complete`: it is
+`Partial` with a diagnostic and the `NetworksNotObserved` limitation (the live
+engine lists them in both collection modes). A container whose identity Docker reports as conflicting or
 duplicated counts as another identity throughout its connected namespace,
 whatever label selected it, so the whole namespace is withheld (an unaffected
 replica elsewhere stays admitted). Docker's ID of each

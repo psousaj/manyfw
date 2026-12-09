@@ -49,10 +49,11 @@ trait DockerEngineApi: Send + Sync {
     }
     /// Docker's networks as the Engine's network listing reports them (the
     /// same `Network` objects `docker network inspect` returns, with their
-    /// driver options); `None` when this API does not observe networks.
-    fn list_networks(&self) -> Option<Result<Vec<Network>, DockerApiError>> {
-        None
-    }
+    /// driver options). Required, with no default: an API that forgot the
+    /// listing once left every live discovery without networks. `None` is for
+    /// an API that deliberately observes none, which discovery reports as a
+    /// partial result.
+    fn list_networks(&self) -> Option<Result<Vec<Network>, DockerApiError>>;
 
     /// docker-sync's container listing: only the containers that can hold an
     /// address (running, paused, restarting), within `limits.budget`. The
@@ -283,6 +284,26 @@ impl<P> ProcNamespaces<P> {
     }
 }
 
+/// Whether a `/proc/<pid>/cgroup` names the container: one of the cgroup
+/// paths has a WHOLE component that is the container's full ID (cgroupfs
+/// driver: `/docker/<id>`) or `docker-<id>.scope` (systemd driver). A substring
+/// is not a match (an ID inside a longer name, or a shorter ID's prefix).
+fn cgroup_names_container(cgroup: &str, container_id: &str) -> bool {
+    if container_id.is_empty() {
+        return false;
+    }
+    let scope = format!("docker-{container_id}.scope");
+    cgroup.lines().any(|line| {
+        // `hierarchy-ID:controllers:path`; the path may itself hold colons.
+        let mut fields = line.splitn(3, ':');
+        let (_, _, Some(path)) = (fields.next(), fields.next(), fields.next()) else {
+            return false;
+        };
+        path.split('/')
+            .any(|component| component == container_id || component == scope)
+    })
+}
+
 /// Field 22 of `/proc/<pid>/stat` (clock ticks since boot at which the process
 /// started), read after the last `)` since the command name may hold any
 /// character.
@@ -305,7 +326,7 @@ impl<P: ProcFs> NamespaceSource for ProcNamespaces<P> {
                 .proc
                 .read(pid, "cgroup")
                 .map_err(|error| unreadable("cgroup", error))?;
-            if container_id.is_empty() || !cgroup.contains(container_id) {
+            if !cgroup_names_container(&cgroup, container_id) {
                 return Err(format!(
                     "process {pid} is not in the container's cgroup (the pid was reused, or the container's cgroup does not name its ID)"
                 ));
@@ -571,6 +592,20 @@ struct LocalDockerEngine {
 }
 
 impl LocalDockerEngine {
+    /// An engine on the Unix socket at `path` (what `connect` makes of a
+    /// `unix://` `DOCKER_HOST`; tests point it at a fake daemon's socket).
+    fn connect_at(path: PathBuf) -> Self {
+        let docker = path
+            .to_str()
+            .ok_or(BollardError::UnsupportedURISchemeError {
+                uri: "non-UTF-8 socket path".into(),
+            })
+            .and_then(|path| {
+                Docker::connect_with_unix(&format!("unix://{path}"), 120, API_DEFAULT_VERSION)
+            });
+        Self::with_client(docker, Some(path))
+    }
+
     fn connect() -> Self {
         let (docker, socket_path) = match std::env::var_os("DOCKER_HOST") {
             None => (
@@ -594,6 +629,10 @@ impl LocalDockerEngine {
                 }
             }
         };
+        Self::with_client(docker, socket_path)
+    }
+
+    fn with_client(docker: Result<Docker, BollardError>, socket_path: Option<PathBuf>) -> Self {
         let client = docker.map_err(classify_bollard_error).and_then(|docker| {
             Builder::new_current_thread()
                 .enable_all()
@@ -717,6 +756,19 @@ impl DockerEngineApi for LocalDockerEngine {
         )
     }
 
+    fn list_networks(&self) -> Option<Result<Vec<Network>, DockerApiError>> {
+        Some(
+            self.client
+                .as_ref()
+                .map_err(|error| *error)
+                .and_then(|(docker, runtime)| {
+                    runtime
+                        .block_on(docker.list_networks(None::<ListNetworksOptions<String>>))
+                        .map_err(classify_bollard_error)
+                }),
+        )
+    }
+
     /// Every worker thread has its own connection and runtime (a
     /// current-thread runtime is not meant to be driven by several threads),
     /// and a slow call is cut off at its time.
@@ -726,11 +778,15 @@ impl DockerEngineApi for LocalDockerEngine {
         limits: &SyncLimits,
         deadline: Instant,
     ) -> Vec<Result<ContainerInspectResponse, DockerApiError>> {
+        let socket = self.socket_path.clone();
         run_bounded(
             ids,
             limits,
             deadline,
-            LocalDockerEngine::connect,
+            move || match &socket {
+                Some(path) => LocalDockerEngine::connect_at(path.clone()),
+                None => LocalDockerEngine::connect(),
+            },
             |engine, id, allowed| {
                 let (docker, runtime) = engine.client.as_ref().map_err(|error| *error)?;
                 runtime
@@ -913,13 +969,15 @@ fn project_container(
         compose_service: label(labels, "com.docker.compose.service"),
     };
 
-    let state = inspection
-        .state
-        .as_ref()
-        .and_then(|state| state.status)
-        .map(container_state)
-        .or_else(|| summary.state.clone())
-        .unwrap_or_else(|| "unknown".into());
+    // The state decides whether the container holds an address and a
+    // namespace, so an inspection that does not say is malformed (an evidence
+    // gap), never completed from the listing or read as "unknown".
+    let state = match inspection.state.as_ref().and_then(|state| state.status) {
+        Some(status) if status != bollard::models::ContainerStateStatusEnum::EMPTY => {
+            container_state(status)
+        }
+        _ => return Err(DockerApiError::Malformed),
+    };
     let network_mode = inspection
         .host_config
         .as_ref()

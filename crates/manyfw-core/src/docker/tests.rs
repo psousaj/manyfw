@@ -7,6 +7,9 @@ impl DockerTransport for Fake {
     fn list_containers(&self) -> Result<ContainerList, TransportError> {
         self.result.clone()
     }
+    fn list_networks(&self) -> Option<Result<Vec<NetworkRecord>, TransportError>> {
+        Some(Ok(Vec::new()))
+    }
 }
 struct T(u64);
 impl Clock for T {
@@ -607,8 +610,8 @@ fn discovery_records_networks_only_when_the_transport_observes_them() {
             .collect()
             .networks
     };
-    // A transport that does not observe networks leaves the result as
-    // before (no `networks` in JSON).
+    // A transport that lists no networks leaves `networks` absent, and that
+    // is never a Complete discovery (see the test below).
     assert_eq!(collect(None), None);
     let observed = collect(Some(Ok(vec![
         network("bridge", "f00dbabe", "bridge", Some("docker0")),
@@ -660,4 +663,45 @@ fn container_names_lose_the_slash_and_unmatchable_names_are_dropped() {
         vec!["a".to_owned(), "b.c_d".to_owned(), "web-main".to_owned()]
     );
     assert!(super::container_names(&[]).is_empty());
+}
+
+/// A transport that lists no networks is a defect, never a quiet absence:
+/// the discovery is Partial with a diagnostic and the `NetworksNotObserved`
+/// limitation, so a snapshot without `networks` can never be `Complete`
+/// (a regression once dropped the live engine's listing and left exactly that,
+/// refusing every Docker-dependent plan with a misleading reason).
+#[test]
+fn a_transport_that_lists_no_networks_is_never_a_complete_discovery() {
+    let result = DockerDiscovery::new(NetworkFake { networks: None }, T(10)).collect();
+    assert_eq!(result.networks, None);
+    assert_eq!(result.outcome, CollectionOutcome::Partial);
+    assert_ne!(result.completeness, Completeness::Complete);
+    assert!(
+        result
+            .limitations
+            .contains(&Limitation::NetworksNotObserved)
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("networks were not observed")),
+        "{:?}",
+        result.diagnostics
+    );
+    // With the listing it is Complete, as ever.
+    let result = DockerDiscovery::new(
+        NetworkFake {
+            networks: Some(Ok(Vec::new())),
+        },
+        T(10),
+    )
+    .collect();
+    assert_eq!(result.outcome, CollectionOutcome::Complete);
+    assert!(result.networks.is_some());
+    assert!(
+        !result
+            .limitations
+            .contains(&Limitation::NetworksNotObserved)
+    );
 }
