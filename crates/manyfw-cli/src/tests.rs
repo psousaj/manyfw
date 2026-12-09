@@ -1148,6 +1148,38 @@ fn plan_observe_argument_matrix() {
         observe(&["manyfw", "plan", "-f", "p.toml"]),
         (true, false, false, false)
     );
+    // --experimental belongs to --observe (a read-only observation that runs
+    // `nft --check`): it is accepted with it, refused without it.
+    let experimental = |args: &[&str]| {
+        let Ok(crate::Cli {
+            command: crate::Command::Plan { experimental, .. },
+            ..
+        }) = parse(args)
+        else {
+            panic!("{args:?} must parse");
+        };
+        experimental
+    };
+    assert!(experimental(&[
+        "manyfw",
+        "plan",
+        "-f",
+        "p.toml",
+        "--observe",
+        "--experimental"
+    ]));
+    assert!(!experimental(&[
+        "manyfw",
+        "plan",
+        "-f",
+        "p.toml",
+        "--observe"
+    ]));
+    assert_eq!(
+        kind(&["manyfw", "plan", "-f", "p.toml", "--experimental"]),
+        Some(clap::error::ErrorKind::MissingRequiredArgument)
+    );
+    assert!(parse(&["manyfw", "plan", "--input", "i.json", "--experimental"]).is_err());
     // --observe needs the policy, and excludes --input.
     assert_eq!(
         kind(&["manyfw", "plan", "--observe"]),
@@ -1354,4 +1386,19 @@ fn apply_s_report_for_an_old_bundle_differs_from_before_by_two_additive_fields()
     // The two additions are what documents say they are.
     assert_eq!(report["plan_source"], "bundle");
     assert!(report["operations_by_chain"].is_object());
+}
+
+/// Decision of 2026-12-09: `plan --observe` runs `nft --check` (which can
+/// load kernel modules), so until stage 8 authorizes hosts it has Apply's
+/// gate. Without `--experimental` it refuses before anything is observed;
+/// `plan --input` (offline) stays ungated.
+#[test]
+fn plan_observe_needs_the_experimental_opt_in_before_it_observes_anything() {
+    let refusal = super::check_observe_opt_in(false).unwrap_err();
+    assert!(refusal.contains("--experimental"), "{refusal}");
+    assert!(refusal.contains("plan --observe"), "{refusal}");
+    assert!(super::check_observe_opt_in(true).is_ok());
+    // The offline plan has no such gate: the opt-in flag does not even parse.
+    use clap::Parser;
+    assert!(crate::Cli::try_parse_from(["manyfw", "plan", "--input", "i.json", "--bind"]).is_ok());
 }

@@ -111,7 +111,7 @@ evidence and review gates above passed.
 ## Implementation Decisions
 
 - **Backend policy (ADR-0006).** nftables is the only enforcement backend. iptables (legacy or nft compatibility) is observed only. There is no fallback. Missing nf_tables or `nft`, or an `nft` below the minimum version, is a hard capability failure that blocks Apply.
-- **Capability observation.** The read-only Linux firewall observation records nf_tables query status, `nft` availability/version, and kernel version. Planner input carries these values; missing or unknown capability remains blocking. `plan --diagnostic-input` (`plan --input`) reports the supplied observation and does not independently query or mutate the live firewall. `plan --file POLICY --observe` (#65 stage 6) is the one-step alternative: it reads the live state itself (root, read-only, plus an `nft --check` capability probe that never commits) and plans the policy against it; the capabilities it establishes are the probe's, not declared.
+- **Capability observation.** The read-only Linux firewall observation records nf_tables query status, `nft` availability/version, and kernel version. Planner input carries these values; missing or unknown capability remains blocking. `plan --diagnostic-input` (`plan --input`) reports the supplied observation and does not independently query or mutate the live firewall. `plan --file POLICY --observe --experimental` (#65 stage 6) is the one-step alternative: it reads the live state itself (root, read-only, in a disposable guest like Apply, plus an `nft --check` capability probe that never commits) and plans the policy against it; the capabilities it establishes are the probe's, not declared.
 - **Minimum versions.** The runtime compatibility gate currently requires `nft` 1.0.9 and Linux 5.10.0; rationale and security limitations are recorded in ADR-0006. These version floors do not prove vendor patch status or absence of unpatched CVEs.
 - **Install-time warning.** The installer checks that the `nft` tool runs (`nft --version`) and prints a prominent "nftables required" warning when it does not. It never reads firewall state and cannot reliably probe kernel nf_tables support without privilege, so kernel support is left to runtime detection, which is authoritative. It does not install nftables or block installation.
 - **Verdict model.** The final verdict of a hook is the conjunction across all base chains: accept is non-final per base chain, drop is final. ManyFW's block is guaranteed; ManyFW's allow is guaranteed only within its own table. ManyFW never mutates foreign objects to change that.
@@ -379,9 +379,20 @@ port> -j DNAT --to-destination <container>:<port>` is disjoint from an allow
 on another port and a conflict for the published port (the traffic leaves
 INPUT). The per-container raw `PREROUTING` drop (`-d <container> ! -i
 <bridge> -j DROP`; no port) matches the container address, so it is
-disjoint from an allow bound to a host address and a possible conflict for
-an allow that names no destination (this host's destination addresses are
-not modelled). The `POSTROUTING` masquerade of the bridge subnet is a source
+disjoint from an allow bound to a host address. For an allow that names no
+destination (`host:self`) it is disjoint too when the host's deliverable
+destinations (its addresses, the local table's local, broadcast, anycast and
+AnyIP routes, multicast and the limited broadcast: `plan_local_delivery`,
+read live by Apply) are observed completely for the family and the container
+address is none of them: an INPUT allow is addressed to this host, so a drop
+that requires another destination cannot concern it (KVM run 48409859852:
+the drop refused every `host:self` allow, SSH included, on a Docker native
+nftables host). A container address that is one of the host's, an incomplete
+observation, and a drop with no destination restriction still refuse. The
+residual: an address of such a drop that is added to this host later would
+make the drop apply to host traffic; it only ever drops (availability),
+never admits, and Apply analyses the live state again. A FORWARD or OUTPUT
+allow is not narrowed. The `POSTROUTING` masquerade of the bridge subnet is a source
 translation (decision 1). Docker's filter drops are reachable only from
 FORWARD. Native nftables mode has the same shapes in `ip docker-bridges`
 with static named verdict maps.
@@ -958,9 +969,9 @@ decision 2 as before.
 
 Real captures (`v2_docker_sources_on_the_real_captures`, KVM run
 47245246082, docker0's `172.17.0.0/16` as the source): Docker's masquerade
-no longer refuses an INPUT allow; one to `host:self` still meets Docker's
-per-container raw PREROUTING drop (the named limit of allows that name no
-destination, below) and UFW's INPUT policy; one to the guest's
+no longer refuses an INPUT allow; one to `host:self` passes Docker's
+per-container raw PREROUTING drop (disjoint once the host's local delivery is
+known, below) and still meets UFW's INPUT policy; one to the guest's
 `host:local-address:` passes every Docker capture; container egress to a
 remote network passes the iptables captures and meets the native capture's
 iptables-nft FORWARD drop policy.
@@ -1000,8 +1011,10 @@ interface, or on the destination still refuses
   extensions are unknown: Docker's DNAT targets and UFW's matches then
   refuse.
 - An allow that names no destination address is a possible conflict with
-  any foreign drop on a specific destination (Docker's per-container raw
-  drop), and loopback-sourced traffic is not tied to the loopback device, so
+  any foreign drop on a specific destination that this host may deliver to
+  (or when its local delivery is not observed completely); Docker's
+  per-container raw drop of a container address is disjoint from it, and
+  loopback-sourced traffic is not tied to the loopback device, so
   an allow from `127.0.0.1` that names no interface reaches UFW's and
   firewalld's later drops.
 - Source translation on the local path refuses an allow whose restricted
@@ -1039,7 +1052,8 @@ drops by UFW's INPUT policy; 9 possible drops on the firewalld host, behind
 its undecided `ct status dnat` accept or its IPv6 reverse-path filter; 2
 possible drops on the UFW host for allows that name no destination; 9
 possible drops on the Docker hosts, its per-container raw drop for allows
-that name no destination; 2 UFW IPv6 allows behind the unverified `rt`
+that name no destination (measured before the local-delivery rule above,
+which makes that drop disjoint); 2 UFW IPv6 allows behind the unverified `rt`
 match; and 4 bridge-subnet allows refused by source translation on the
 local path (decision 1), the only refusals a fail-closed decision causes
 alone. Without a correlating iptables-nft dump, the pre-image check also

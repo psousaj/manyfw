@@ -87,8 +87,16 @@ status`, `fib` reverse-path checks, marks, set lookups, output interfaces)
 and unverified extensions (`rt`, `hl`, `recent`, `hashlimit`) leave a drop behind
 them a possible conflict, which refuses every IPv6 allow on a default UFW or
 firewalld host; without a correlating iptables-nft dump xtables rules are
-unknown; an allow that names no destination address may conflict with any
-foreign drop on a specific destination; and planner inputs that carry only
+unknown; an allow that names no destination address (`host:self`) is delivered to this
+host, so a foreign drop that requires a destination address outside this
+host's deliverable set (its addresses, local, broadcast, anycast and AnyIP
+routes, multicast, the limited broadcast; observed completely, per family)
+is disjoint from it (Docker's per-container `raw` PREROUTING drops no longer
+refuse an SSH allow), while one that can reach that set, a drop with no
+destination restriction, or an unknown set still conflicts: the residual is
+an address of such a drop that is added to this host later, which makes the
+drop apply to host traffic (it only ever drops, never admits, and Apply
+analyses the live state again); and planner inputs that carry only
 flat rule observations are analysed without rewrites, so destinations,
 ports, and interfaces outside INPUT never rule a rule out there, and neither
 do sources where an unseen source translation may have run first (OUTPUT,
@@ -122,6 +130,11 @@ refused by any route-changing write of its traffic on OUTPUT.
 Apply prints the OUTPUT warnings to stderr before the transaction starts.
 Observed Apply (#65 stage 6; still experimental and disposable-guest only):
 `plan -f POLICY --observe` and `apply -f POLICY` observe the host themselves.
+Because the observation runs `nft --check`, which can load kernel modules,
+`plan --observe` has Apply's gate until stage 8 authorizes hosts: it needs
+`--experimental` and a marked disposable KVM guest (root, a root-owned
+executable, an active recovery supervisor), checked before anything is
+observed; `plan --input` (offline) stays ungated.
 The only process that runs `nft --check` is ManyFW, for two purposes: the
 capability probe (a batch that creates one throwaway `inet manyfw_probe_<digits>`
 table, never committed; a table of that name already present is refused and

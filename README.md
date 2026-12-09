@@ -129,14 +129,14 @@ On a disposable guest the product can also observe the host itself, so a policy
 file needs no planner input:
 
 ```sh
-sudo manyfw plan -f manyfw.toml --observe --bind > bundle.json  # read-only; review this
+sudo manyfw plan -f manyfw.toml --observe --experimental --bind > bundle.json  # read-only; review this
 sudo manyfw apply -f manyfw.toml --experimental --dry-run       # observe, plan, check; changes nothing
 sudo manyfw apply -f manyfw.toml --experimental                 # shows the review, then a one-time token
 ```
 
-This is still the experimental, disposable-KVM-guest path (it changes nothing
-about the `--experimental` requirement or the guest check), not a host
-protection claim.
+This is still the experimental, disposable-KVM-guest path, not a host
+protection claim: `plan --observe` needs `--experimental` and the same guest
+check as Apply, because its capability probe runs `nft --check`.
 
 `--bind` ties the bundle to the ManyFW state you reviewed; Apply refuses it if
 that state changed. `manyfw recover --rollback <id>` retries a rollback after
@@ -158,7 +158,7 @@ Current limits:
   traffic, and admits allows UFW, firewalld, or Docker also permit, but it
   still refuses some allows that would work: every IPv6 allow on a default
   UFW or firewalld host, allows behind matches it cannot decide, allows
-  naming no destination next to Docker's per-container drops, and allows from
+  from
   a source a local NAT rule rewrites. It assumes one traversal of the hooks
   and local delivery through the local routing table (no VRF or re-injected
   traffic), and by owner decision `invalid`/`untracked` TCP and UDP packets,

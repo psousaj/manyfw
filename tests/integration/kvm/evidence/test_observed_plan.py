@@ -367,6 +367,93 @@ class CheckBatchCountTests(HelperCase):
         self.fails("check-grew", "probe", both, before)
 
 
+class ContainerIdTests(HelperCase):
+    def plan(self, identity):
+        bundle = docker_bundle()
+        bundle["plan"]["forward_default_closures"][1]["identity"] = identity
+        return self.write("plan.json", bundle)
+
+    def test_only_hex_ids_of_at_least_twelve_characters_identify_a_container(self):
+        self.passes("docker-plan", self.plan("container:" + CONTAINER[:12]), CONTAINER)
+        self.passes("docker-plan", self.plan("container:" + CONTAINER), CONTAINER[:12])
+        for label, identity, container in (
+            ("an eleven-character prefix", "container:" + CONTAINER[:11], CONTAINER),
+            ("a one-character prefix", "container:a", CONTAINER),
+            ("an empty id", "container:", CONTAINER),
+            ("a short container argument", "container:" + CONTAINER, CONTAINER[:11]),
+            ("an empty container argument", "container:" + CONTAINER, ""),
+            ("uppercase", "container:" + CONTAINER[:12].upper(), CONTAINER),
+            ("not hex", "container:" + "g" * 12, "g" * 64),
+            ("a different id", "container:" + "b" * 12, CONTAINER),
+        ):
+            with self.subTest(label):
+                self.fails("docker-plan", self.plan(identity), container)
+
+
+class ReviewAndTableNameTests(HelperCase):
+    TOKEN = "tok-0123456789abcdef"
+
+    def review(self, text, token=None, kind="bare"):
+        path = self.write("apply.stderr", text)
+        completed = subprocess.run(
+            [sys.executable, "-I", str(HELPER), "apply-review", str(path), kind],
+            input=(token or self.TOKEN) + "\n", capture_output=True, text=True, check=False)
+        return completed.returncode, completed.stderr
+
+    GOOD = ("review: Apply observed this host and planned the policy; nothing has changed yet\n"
+            "review: input: rule obs-allowed-port: allow (Ipv4)\n"
+            "review: output: rule obs-no-smtp: deny (Ipv4)\n"
+            "review: closure: container:0123456789ab tcp 0.0.0.0:18083 closed\n"
+            "warning: a warning\n")
+
+    def test_the_review_precedes_the_token_and_holds_none(self):
+        self.assertEqual(self.review(self.GOOD)[0], 0, self.review(self.GOOD)[1])
+        self.assertEqual(self.review(self.GOOD, kind="docker")[0], 0)
+        for label, text, kind, reason in (
+            ("no review", "warning: a warning\n", "bare", "no review"),
+            ("the token leaked", self.GOOD + self.TOKEN + "\n", "bare", "token"),
+            ("the token inside a line", self.GOOD.replace("a warning", self.TOKEN), "bare",
+             "token"),
+            ("another header", self.GOOD.replace("Apply observed", "Apply did"), "bare",
+             "header"),
+            ("no INPUT line", self.GOOD.replace("review: input:", "review: x:"), "bare", "INPUT"),
+            ("no OUTPUT line", self.GOOD.replace("review: output:", "review: x:"), "bare",
+             "OUTPUT"),
+            ("no closure", self.GOOD.replace("review: closure:", "review: x:"), "docker",
+             "closure"),
+            ("the closure of another container",
+             self.GOOD.replace("container:", "docker:"), "docker", "closure"),
+            ("interrupted", self.GOOD.replace("review: output:", "oops\nreview: output:"),
+             "bare", "interrupted"),
+        ):
+            with self.subTest(label):
+                status, stderr = self.review(text, kind=kind)
+                self.assertEqual(status, 1, stderr)
+                self.assertRegex(stderr, reason)
+        # No usable token to look for proves nothing.
+        status, stderr = self.review(self.GOOD, token="x")
+        self.assertEqual(status, 1, stderr)
+
+    def test_the_legacy_table_names_files_are_empty_or_absent(self):
+        for text in ("", "\n", "  \n\n"):
+            self.passes("empty-table-names", self.write("t.txt", text))
+        for text in ("filter\n", "filter\nnat\n", "raw"):
+            self.fails("empty-table-names", self.write("t.txt", text), reason="registered")
+        self.fails("empty-table-names", self.dir / "missing.txt", reason="unusable evidence")
+
+
+class DryRunOrderTests(HelperCase):
+    def test_a_report_without_the_bundle_check_fails_clearly(self):
+        names = ["policy_observation", "nft_check"]
+        report = {"status": "would_apply", "plan_source": "policy",
+                  "checks": [{"name": name, "status": "passed"} for name in names],
+                  "operations_by_chain": {"input": ["x"]}}
+        status, _, stderr = run("dry-run-report", self.write("r.json", report))
+        self.assertEqual(status, 1)
+        self.assertIn("bundle's currency", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+
 class UsageTests(HelperCase):
     def test_an_unknown_or_malformed_command_is_a_usage_error(self):
         for arguments in ((), ("frobnicate",), ("bare-plan",), ("bare-plan", "a", "b"),
@@ -400,10 +487,12 @@ class SuiteContractTests(unittest.TestCase):
         documented = set(re.findall(r"(?m)^  ([a-z]+(?:-[a-z]+)+) ", helper.split('"""')[1]))
         self.assertTrue({"bare-plan", "docker-plan", "apply-report", "dry-run-report",
                          "owned-layout", "empty-ruleset", "empty-iptables", "no-docker-bridge",
-                         "no-probe-table", "check-count", "check-grew", "records-unchanged"}
+                         "no-probe-table", "check-count", "check-grew", "records-unchanged",
+                         "empty-table-names", "apply-review"}
                         <= documented, documented)
         used = set(re.findall(r'\boa_expect "[^"]*" ([a-z]+(?:-[a-z]+)+)', library))
-        used |= set(re.findall(r'"(empty-[a-z]+|no-docker-bridge) \$evidence', library))
+        used |= set(re.findall(r'"(empty-[a-z-]+|no-docker-bridge) \$evidence', library))
+        used |= set(re.findall(r'"\$oa_plan_helper" ([a-z]+(?:-[a-z]+)+)', library))
         used |= set(re.findall(r'observed-plan\.py" ([a-z]+(?:-[a-z]+)+)', suite))
         self.assertLessEqual(used, documented, used - documented)
         self.assertEqual(documented - used, set(), "a command nothing runs")

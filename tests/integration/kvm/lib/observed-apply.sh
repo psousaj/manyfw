@@ -91,6 +91,17 @@ oa_stage_policy() {
     printf '/tmp/observed-%s-policy.toml\n' "$name"
 }
 
+# For a policy Apply prints its review (operations, closures, warnings) to
+# stderr BEFORE it starts the transaction, and the confirmation token only
+# after it: the review is there, in order, and holds no token (the token is
+# given on stdin, never on a command line).
+oa_assert_review() {
+    local name=$1 token=$2 kind=$3 reason
+    reason=$(printf '%s\n' "$token" \
+        | python3 -I "$oa_plan_helper" apply-review "$evidence/$name-apply.stderr" "$kind" 2>&1) \
+        || die "$name: Apply's review is not the expected one: $reason"
+}
+
 # What a scenario must leave alone: the whole ruleset, the transaction and
 # arm records (by content), and the archive of the nft batches the shim saw.
 oa_snapshot() {
@@ -132,6 +143,13 @@ oa_bare_problem() {
         || { echo 'cannot read the ip6tables rules'; return 1; }
     vm_ssh ip -j link show >"$evidence/$name-links.json" 2>/dev/null \
         || { echo 'cannot list the interfaces'; return 1; }
+    # iptables-legacy: no table registered (an absent file means no module).
+    vm_ssh sudo bash -c 'cat /proc/net/ip_tables_names 2>/dev/null || true' \
+        >"$evidence/$name-legacy-tables-v4.txt" 2>/dev/null \
+        || { echo 'cannot read the iptables-legacy table names'; return 1; }
+    vm_ssh sudo bash -c 'cat /proc/net/ip6_tables_names 2>/dev/null || true' \
+        >"$evidence/$name-legacy-tables-v6.txt" 2>/dev/null \
+        || { echo 'cannot read the ip6tables-legacy table names'; return 1; }
     if vm_ssh sudo systemctl is-active --quiet docker.service; then
         echo 'Docker is running'
         return 1
@@ -139,6 +157,8 @@ oa_bare_problem() {
     for check in "empty-ruleset $evidence/$name-ruleset.json" \
         "empty-iptables $evidence/$name-iptables-v4.txt" \
         "empty-iptables $evidence/$name-iptables-v6.txt" \
+        "empty-table-names $evidence/$name-legacy-tables-v4.txt" \
+        "empty-table-names $evidence/$name-legacy-tables-v6.txt" \
         "no-docker-bridge $evidence/$name-links.json"; do
         # shellcheck disable=SC2086
         if ! reason=$(python3 -I "$oa_plan_helper" $check 2>&1); then
@@ -226,7 +246,7 @@ observed_plan_bare_host_scenario() {
     oa_ensure_bare_host "$name-host"
     policy=$(oa_stage_policy "$name" bare a)
     oa_snapshot "$name" before
-    vm_ssh sudo manyfw plan -f "$policy" --observe \
+    vm_ssh sudo manyfw plan -f "$policy" --observe --experimental \
         >"$evidence/$name-plan.json" 2>"$evidence/$name-plan.stderr" || rc=$?
     [[ "$rc" == 0 ]] || die "plan --observe failed on the bare host (status $rc): $(tr '\n' ' ' <"$evidence/$name-plan.stderr")"
     if grep -q 'plan is blocked' "$evidence/$name-plan.stderr"; then
@@ -251,13 +271,15 @@ observed_apply_bare_host_scenario() {
     oa_assert_open "$name-before"
     policy=$(oa_stage_policy "$name" bare a)
     oa_snapshot "$name" before
-    output=$(vm_ssh sudo manyfw apply -f "$policy" --experimental --timeout 60) \
+    output=$(vm_ssh sudo manyfw apply -f "$policy" --experimental --timeout 60 \
+        2>"$evidence/$name-apply.stderr") \
         || die "apply -f POLICY failed on the bare host: $name"
     save_apply "$name-apply" "$output"
     oa_expect "$name: Apply's report is not the expected one" apply-report \
         "$evidence/$name-apply.json" bare
     transaction_id=$(seam3_json_field "$output" transaction_id)
     token=$(seam3_json_field "$output" confirmation_token)
+    oa_assert_review "$name" "$token" bare
     # In force before the confirmation, over a new SSH connection.
     oa_assert_policy_a "$name-pending"
     confirm_apply "$transaction_id" "$token" >"$evidence/$name-confirm.json"
@@ -275,10 +297,12 @@ observed_apply_bare_host_scenario() {
     # A second Apply, left unconfirmed, is in force until its deadline and
     # rolls back to the confirmed table exactly.
     policy=$(oa_stage_policy "$name-second" bare b)
-    output=$(vm_ssh sudo manyfw apply -f "$policy" --experimental --timeout 30) \
+    output=$(vm_ssh sudo manyfw apply -f "$policy" --experimental --timeout 30 \
+        2>"$evidence/$name-second-apply.stderr") \
         || die "the second apply -f POLICY failed: $name"
     save_apply "$name-second-apply" "$output"
     pending_id=$(seam3_json_field "$output" transaction_id)
+    oa_assert_review "$name-second" "$(seam3_json_field "$output" confirmation_token)" bare
     wait_state confirmation 10 "$pending_id" >/dev/null
     seam3_owned_table_snapshot "$evidence/$name-second-pending.json"
     seam3_assert_owned_tables_differ "$evidence/$name-confirmed.json" \
@@ -443,20 +467,22 @@ observed_apply_docker_scenario() {
     oa_docker_controls "$name-before"
     policy=$(oa_stage_policy "$name" docker)
     # The plan alone first (read-only).
-    vm_ssh sudo manyfw plan -f "$policy" --observe \
+    vm_ssh sudo manyfw plan -f "$policy" --observe --experimental \
         >"$evidence/$name-plan.json" 2>"$evidence/$name-plan.stderr" \
         || die "plan --observe failed with Docker in $mode mode: $name ($(tr '\n' ' ' <"$evidence/$name-plan.stderr"))"
     oa_expect "$name: the Docker plan is not the expected one" docker-plan \
         "$evidence/$name-plan.json" "$unlabelled"
     vm_ssh sudo nft --json list ruleset >"$evidence/$name-ruleset-before.json"
     issue51_snapshot_iptables "$name" before
-    output=$(vm_ssh sudo manyfw apply -f "$policy" --experimental --timeout 60) \
+    output=$(vm_ssh sudo manyfw apply -f "$policy" --experimental --timeout 60 \
+        2>"$evidence/$name-apply.stderr") \
         || die "apply -f POLICY failed with Docker in $mode mode: $name"
     save_apply "$name-apply" "$output"
     oa_expect "$name: Apply's report is not the expected one" apply-report \
         "$evidence/$name-apply.json" docker "$unlabelled"
     transaction_id=$(seam3_json_field "$output" transaction_id)
     token=$(seam3_json_field "$output" confirmation_token)
+    oa_assert_review "$name" "$token" docker
     oa_docker_probes "$name-pending"
     confirm_apply "$transaction_id" "$token" >"$evidence/$name-confirm.json"
     wait_state confirmed 10 "$transaction_id" >/dev/null

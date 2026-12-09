@@ -30,12 +30,17 @@ parsed proves nothing and fails.
                                policy needs and no other
   empty-ruleset LISTING        `nft --json list ruleset`: no table at all
   empty-iptables DUMP          `iptables-save` output: no table and no rule
+  empty-table-names FILE       `/proc/net/ip_tables_names` or `ip6_tables_names`:
+                               no iptables-legacy table (an absent file is empty)
   no-docker-bridge LINKS       `ip -j link show`: no `docker0`, no `br-<12 hex>`
   no-probe-table LISTING       no `manyfw_probe_<digits>` table remains
   check-count KIND ARCHIVE     prints the number of CHECK-PROBE (`probe`, the
                                capability probe) or CHECK-OWNED (`owned`, the
                                dry run's change) batches
   check-grew KIND BEFORE AFTER the archive gained at least one of that kind
+  apply-review STDERR [KIND]   Apply's stderr for a policy, the token on stdin:
+                               the review (`review:` header and operation
+                               lines, in order) is there and holds no token
   records-unchanged BEFORE AFTER
                                two listings of the transaction and arm
                                directories are identical
@@ -152,13 +157,21 @@ def bare_plan(path):
         "ManyFW's INPUT chain is not recorded as its own")
 
 
+MIN_ID_PREFIX = 12
+HEX = re.compile(r"[0-9a-f]+")
+
+
 def container_prefixes(identity, container):
-    """`identity` is `container:<id>`, the id Docker's, perhaps a prefix."""
+    """`identity` is `container:<id>`, the id Docker's, perhaps a prefix: both
+    are lowercase hex IDs of at least 12 characters (a short or empty prefix
+    would match any container), and one must be a prefix of the other."""
     if not identity.startswith("container:"):
         return False
     identifier = identity[len("container:"):]
-    return bool(identifier) and (container.startswith(identifier)
-                                 or identifier.startswith(container))
+    for value in (identifier, container):
+        if len(value) < MIN_ID_PREFIX or not HEX.fullmatch(value):
+            return False
+    return container.startswith(identifier) or identifier.startswith(container)
 
 
 def closures(plan):
@@ -226,6 +239,34 @@ def apply_report(path, kind, container=None):
                 "as container:<id>")
 
 
+def apply_review(path, token, kind="bare"):
+    """What Apply printed before it started the transaction of a policy: the
+    review, never the token (it exists only after the start)."""
+    require(isinstance(token, str) and len(token.strip()) >= 8,
+            "the confirmation token to look for is missing or too short")
+    text = read(path)
+    require(token.strip() not in text, "Apply's stderr holds the confirmation token")
+    lines = [line for line in text.splitlines() if line.startswith("review: ")]
+    require(lines, "Apply printed no review before it started")
+    require(lines[0].startswith("review: Apply observed this host and planned the policy"),
+            f"the review does not start with its header: {lines[0]!r}")
+    require(any(line.startswith("review: input: ") for line in lines),
+            "the review lists no INPUT operation")
+    if kind == "bare":
+        require(any(line.startswith("review: output: ") for line in lines),
+                "the review lists no OUTPUT operation")
+    if kind == "docker":
+        require(any(line.startswith("review: closure: ") and "container:" in line
+                    for line in lines),
+                "the review lists no closure of the unlabelled container")
+    # The review is one block: nothing but warnings between its lines.
+    first = next(i for i, line in enumerate(text.splitlines()) if line.startswith("review: "))
+    last = max(i for i, line in enumerate(text.splitlines()) if line.startswith("review: "))
+    between = [line for line in text.splitlines()[first:last + 1]
+               if not line.startswith(("review: ", "warning: "))]
+    require(not between, f"the review is interrupted: {between[:1]!r}")
+
+
 def dry_run_report(path):
     report = as_dict(load(path), "the dry run's output")
     require(report.get("status") == "would_apply",
@@ -238,6 +279,7 @@ def dry_run_report(path):
     require(isinstance(checks, list) and checks, "the dry run reports no check")
     names = [check.get("name") for check in checks if isinstance(check, dict)]
     require("policy_observation" in names, "the dry run did not observe the policy")
+    require("bundle_current" in names, "the dry run did not check the bundle's currency")
     require(names.index("policy_observation") < names.index("bundle_current"),
             "the policy was observed after the bundle was read")
     require("nft_check" in names, "the dry run did not validate the change with nft --check")
@@ -287,6 +329,14 @@ def no_docker_bridge(path):
                 f"a Docker bridge exists: {name}")
 
 
+def empty_table_names(path):
+    """`/proc/net/ip_tables_names` (or ip6): no iptables-legacy table is
+    registered. An absent file (no legacy module) is an empty one."""
+    text = read(path)
+    names = [name for name in text.split() if name]
+    require(not names, f"iptables-legacy tables are registered: {names!r}")
+
+
 def empty_iptables(path):
     lines = [line for line in read(path).splitlines()
              if line.strip() and not line.startswith("#")]
@@ -330,10 +380,14 @@ def main(argv):
         "no-docker-bridge": (no_docker_bridge, 1),
         "owned-layout": (owned_layout, 2), "check-grew": (check_grew, 3),
         "records-unchanged": (records_unchanged, 2),
+        "empty-table-names": (empty_table_names, 1),
     }
     try:
         if len(argv) == 4 and argv[1] == "check-count":
             print(check_count(argv[3], argv[2]))
+            return 0
+        if len(argv) in (3, 4) and argv[1] == "apply-review":
+            apply_review(argv[2], sys.stdin.readline(), *argv[3:])
             return 0
         if len(argv) >= 3 and argv[1] == "apply-report" and len(argv) in (4, 5):
             apply_report(*argv[2:])

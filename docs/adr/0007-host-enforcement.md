@@ -1463,8 +1463,12 @@ protection.
   reads. An endpoint becomes NAT only if all its mappings verify; otherwise it
   stays `Unknown("dnat unverified: ...")`. A wildcard drop never verifies (a
   drop cannot name the bridge Docker's DNAT excludes), as in Apply.
-- **D6. CLI details.** `plan -f POLICY --observe [--bind]` is read-only, needs
-  root, and prints the bundle `plan --input` prints (a blocked plan exits 0 with
+- **D6. CLI details.** `plan -f POLICY --observe --experimental [--bind]` is
+  read-only, needs root, and (decision of 2026-12-09, coordinator under the
+  owner's delegation: its probe runs `nft --check`, which can load kernel
+  modules) has Apply's gate until stage 8 authorizes hosts, `--experimental` and
+  a marked disposable guest, checked before it observes anything (`plan
+  --input` stays ungated); it prints the bundle `plan --input` prints (a blocked plan exits 0 with
   the reasons on stderr). `apply -f FILE` takes a planner bundle (first
   non-blank byte `{`, after a BOM) or a TOML policy; anything else is refused
   with both parse errors. A policy is observed, planned and bound in memory
@@ -1518,3 +1522,28 @@ required dimensions (a failed network listing, host-network discovery, every
 other limitation or diagnostic) on its complete fast path too; the schema v1
 INPUT zone source with exact interfaces is planned on the accepted INPUT
 probe.
+
+**Follow-up, KVM run 48409859852 (2026-12-09, coordinator under the owner's
+delegation): `host:self` beside Docker's per-container raw drops.** The shard's
+native-nftables scenario blocked its own plan: Docker's native backend lists
+`ip daddr <container> iifname != <bridge> drop` per container in
+`raw-PREROUTING` (-300), and the path analysis called every such drop a
+"possible conflict" with an INPUT allow that names no destination
+(`host:self`, SSH included), because `split_addresses` marked any narrower
+destination match "uncertain" while the allow's destination addresses were not
+modelled. That is the old known limit ("host:self refused on Docker
+native-nftables hosts", and `docker:` sources to `host:self`), which would have
+blocked every `host:self` allow on a real Docker nftables host. The rule now:
+an INPUT allow that names no destination is delivered to this host, so when
+the host's deliverable destinations (`plan_local_delivery`: its addresses, the
+local table's local/broadcast/anycast/AnyIP routes, multicast, the limited
+broadcast; read live by Apply with `local_delivery`) are observed completely
+for the family, its destination is one of them, and a foreign rule that
+requires a destination outside that set is disjoint from it. The allow's
+emitted shape (`fib daddr type local`, any address local at packet time) is
+covered by that set. Still refused: a container address that is one of the
+host's (or covered by an AnyIP route), an incomplete observation, a drop with no
+destination restriction, and any FORWARD or OUTPUT allow (not narrowed).
+Residual: an address of such a drop that is later added to the host would make
+the drop apply to host traffic; it only ever drops (availability), never
+admits, and Apply analyses the live state again.

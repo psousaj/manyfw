@@ -50,8 +50,10 @@ def owned_line(commands):
     return OWNED_TAG + line(commands)
 
 
-def table(name=PROBE, family="inet"):
-    return {"add": {"table": {"family": family, "name": name}}}
+def table(name=PROBE, family="inet", verb=None):
+    """A probe table is created exclusively; ManyFW's and others' are added."""
+    verb = verb or ("create" if name.startswith("manyfw_probe_") else "add")
+    return {verb: {"table": {"family": family, "name": name}}}
 
 
 def chain(**fields):
@@ -97,20 +99,33 @@ class ProbeBatchValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no ManyFW table operation"):
             validate(probe_line([table(), chain(), rule()]))
 
-    def test_creates_and_deletes_of_the_probe_table_are_accepted(self):
+    def test_the_probe_creates_its_table_exclusively_and_first(self):
         validate(probe_line([table(), chain(), rule()]), PRODUCTION)
-        validate(probe_line([table(), {"delete": {"table": {"family": "inet", "name": PROBE}}}]),
-                 PRODUCTION)
-        validate(probe_line([{"create": {"table": {"family": "inet", "name": PROBE}}}]),
-                 PRODUCTION)
         for digits in ("0", "7", "4194304", "0123456789"):
             name = f"manyfw_probe_{digits}"
             validate(probe_line([table(name), chain(table=name)]), PRODUCTION)
 
+    def test_the_probe_never_adds_or_deletes_its_table_or_creates_it_twice(self):
+        for label, batch in {
+            "an add of the table": [table(verb="add"), chain(), rule()],
+            "an add of the table alone": [table(verb="add")],
+            "a delete of the table": [table(), {"delete": {"table": {
+                "family": "inet", "name": PROBE}}}],
+            "a delete of the table alone": [{"delete": {"table": {
+                "family": "inet", "name": PROBE}}}],
+            "a create that is not first": [chain(), table(), rule()],
+            "no table command": [chain(), rule()],
+            "the table created twice": [table(), table()],
+            "created, then added again": [table(), table(verb="add")],
+        }.items():
+            with self.subTest(label), self.assertRaisesRegex(
+                    ValueError, "invalid check-only operation"):
+                validate(probe_line(batch), PRODUCTION)
+
     def test_a_probe_tag_carries_nothing_but_the_probe_table(self):
         for label, batch in {
             "ManyFW's own table": [table("manyfw")],
-            "a rule of ManyFW's table": [rule(table="manyfw")],
+            "a rule of ManyFW's table": [table(), rule(table="manyfw")],
             "a foreign table": [table("filter")],
             "a foreign table's chain": [chain(table="filter")],
             "a probe table in another family": [table(family="ip")],
@@ -277,9 +292,16 @@ class ShimTests(unittest.TestCase):
         self.log_dir = base / "log"
         self.calls = base / "nft-calls"
         fake = base / "nft"
+        # The fake records its arguments and the size of the batch file it
+        # was given (a truncated batch is smaller).
         fake.write_text(
             "#!/bin/sh\n"
             f'printf \'%s\\n\' "$*" >>"{self.calls}"\n'
+            'prev=""\n'
+            'for arg in "$@"; do\n'
+            f'  if [ "$prev" = "--file" ] || [ "$prev" = "-f" ]; then wc -c <"$arg" >>"{self.calls}.sizes"; fi\n'
+            '  prev="$arg"\n'
+            "done\n"
             "exit 0\n", encoding="utf-8")
         fake.chmod(0o755)
         text = SHIM.read_text(encoding="utf-8")
@@ -371,6 +393,18 @@ class ShimTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no ManyFW table operation"):
             evidence.validate("\n".join(checks_only))
 
+    def test_a_flush_on_the_command_line_is_logged_as_one_locked_record_per_log(self):
+        completed = subprocess.run(
+            self.command(["flush", "ruleset"]), capture_output=True, text=True,
+            check=False, timeout=30, env=self.env)
+        self.assertEqual(completed.returncode, 44, completed.stderr)
+        self.assertEqual(self.archive(), "flush flush ruleset\n")
+        self.assertEqual((self.run_dir / "manyfw-batches.log").read_text(),
+                         "flush flush ruleset\n")
+        targets = sorted(pathlib.Path(t).name for t in self.locks.read_text().split())
+        self.assertEqual(targets, ["manyfw-batches.log", "production-batches.log"])
+        self.assertFalse(self.calls.exists())
+
     def test_a_flush_is_still_refused_whatever_the_tag(self):
         completed = subprocess.run(
             self.command(["--check", "--json", "--file", "-"]),
@@ -390,6 +424,51 @@ class ShimTests(unittest.TestCase):
                                         "production-batches.log"] * 2), targets)
         for entry in self.records():
             self.assertEqual(entry, entry.strip())
+
+    FAULTS = ("delay-apply", "delay-apply-inline", "truncate-apply", "fail-after-commit",
+              "fail-rollback", "fail-after-rollback-commit", "pause-verification",
+              "pause-after-commit")
+
+    def arm_every_fault(self):
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        for name in self.FAULTS:
+            (self.run_dir / name).write_text("1\n", encoding="utf-8")
+
+    def test_no_fault_is_ever_injected_into_a_check_only_call(self):
+        # The change `apply --dry-run` validates (it creates the owned table and
+        # deletes the verified one), and the capability probe, both with every
+        # fault armed: they run as given, consume nothing, and never fail.
+        owned = line([{"delete": {"table": {"family": "inet", "handle": 7}}},
+                      table("manyfw"), owned_chain(prio=-300), owned_rule()])
+        probe = line([table(), chain(), rule()])
+        for label, batch in (("the owned change", owned), ("the probe", probe)):
+            with self.subTest(label):
+                self.arm_every_fault()
+                for sizes in (pathlib.Path(f"{self.calls}.sizes"),):
+                    sizes.unlink(missing_ok=True)
+                self.run_shim(["--check", "--json", "--file", "-"], batch)
+                # The fake saw the whole batch, once.
+                sizes = pathlib.Path(f"{self.calls}.sizes").read_text().split()
+                self.assertEqual(sizes, [str(len(batch.encode()))], sizes)
+                # Every marker is still armed for the designated submission.
+                for name in self.FAULTS:
+                    self.assertTrue((self.run_dir / name).exists(), name)
+                for marker in ("apply-batch-shim", "apply-batch-handed-off",
+                               "apply-batch-committed", "pause-verification-armed",
+                               "apply-committed"):
+                    self.assertFalse((self.run_dir / marker).exists(), marker)
+
+    def test_the_same_faults_still_fire_on_a_real_submission(self):
+        # The control: without --check the armed truncation fires on the owned
+        # change (so the test above would notice a fault leaking into checks).
+        owned = line([table("manyfw"), owned_chain(prio=-300), owned_rule()])
+        self.arm_every_fault()
+        completed = subprocess.run(
+            self.command(["--json", "--file", "-"]), input=owned, capture_output=True,
+            text=True, check=False, timeout=30, env=self.env)
+        self.assertEqual(completed.returncode, 46, completed.stderr)
+        sizes = pathlib.Path(f"{self.calls}.sizes").read_text().split()
+        self.assertEqual(sizes, [str(len(owned.encode()) // 2)])
 
     def test_overlapping_writers_never_interleave_their_records(self):
         # Large records, so that a write in several pieces would interleave.

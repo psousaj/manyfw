@@ -2517,6 +2517,22 @@ trait ReadOnlyRunner {
     }
 }
 
+/// What a failure to start `program` means. Only a program that is not there
+/// (`NotFound`) is `Unavailable`: it has no rules to show. Any other failure
+/// to start it (resource exhaustion, a text file busy, an argument list too
+/// long, ...) says nothing about its absence, so it is a command failure that
+/// limits the family it reads, never a silent "no iptables".
+fn spawn_failure(error: &std::io::Error, program: &'static str) -> FirewallObservationError {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => FirewallObservationError::PermissionDenied,
+        std::io::ErrorKind::NotFound => FirewallObservationError::Unavailable { program },
+        _ => FirewallObservationError::Failed {
+            program,
+            code: None,
+        },
+    }
+}
+
 struct ProcessRunner;
 
 impl ReadOnlyRunner for ProcessRunner {
@@ -2525,13 +2541,10 @@ impl ReadOnlyRunner for ProcessRunner {
         program: &'static str,
         args: &[&str],
     ) -> Result<Vec<u8>, FirewallObservationError> {
-        let output = Command::new(program).args(args).output().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::PermissionDenied {
-                FirewallObservationError::PermissionDenied
-            } else {
-                FirewallObservationError::Unavailable { program }
-            }
-        })?;
+        let output = Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|error| spawn_failure(&error, program))?;
         checked_output(program, output)
     }
 

@@ -159,7 +159,8 @@ pub fn check_probe_batch(batch: &serde_json::Value, probe_table: &str) -> Result
     if commands.is_empty() {
         return Err(refuse("it has no command"));
     }
-    for command in commands {
+    let mut table_creates = 0;
+    for (index, command) in commands.iter().enumerate() {
         let object = command
             .as_object()
             .filter(|object| object.len() == 1)
@@ -173,6 +174,20 @@ pub fn check_probe_batch(batch: &serde_json::Value, probe_table: &str) -> Result
             .filter(|body| body.len() == 1)
             .and_then(|body| body.iter().next())
             .ok_or_else(|| refuse("a command names no single object"))?;
+        // The probe table is created exclusively (`create table`, first: it
+        // fails when the name exists) and never added; elements are created.
+        if entity == "table" {
+            if operation != "create" || index != 0 {
+                return Err(refuse(
+                    "its table must be created exclusively, as the first command, and never added",
+                ));
+            }
+            table_creates += 1;
+        } else if (entity == "element") != (operation == "create") {
+            return Err(refuse(&format!(
+                "a {operation} command of a {entity} (elements are created, everything else added)"
+            )));
+        }
         let own_table = if entity == "table" {
             details["name"] == probe_table
         } else {
@@ -181,6 +196,9 @@ pub fn check_probe_batch(batch: &serde_json::Value, probe_table: &str) -> Result
         if details["family"] != "inet" || !own_table {
             return Err(refuse("a command names an object outside its own table"));
         }
+    }
+    if table_creates != 1 {
+        return Err(refuse("it must create its table exactly once"));
     }
     Ok(())
 }
@@ -901,6 +919,54 @@ mod tests {
         }
         assert!(is_probe_table_name(&probe_table_name()));
         assert!(is_probe_table_name("manyfw_probe_0123456789"));
+    }
+
+    /// The probe table is created exclusively (`create table`, first, once):
+    /// the product's own guard refuses a batch that adds it, deletes it,
+    /// creates it twice or not first, or has none, and an element must be
+    /// created (never added); nothing of that is ever sent to nft.
+    #[test]
+    fn the_probe_table_is_created_exclusively_first_and_once() {
+        let table = "manyfw_probe_7";
+        check_probe_batch(&probe_batch(table, everything()), table).unwrap();
+        let commands = |batch: &serde_json::Value| batch["nftables"].as_array().unwrap().clone();
+        let batch_of = |commands: Vec<serde_json::Value>| serde_json::json!({"nftables": commands});
+        let good = commands(&probe_batch(table, ProbeScope::default()));
+        assert_eq!(good[0]["create"]["table"]["name"], table);
+        let add_table = serde_json::json!({"add": {"table": {"family": "inet", "name": table}}});
+        let create_table =
+            serde_json::json!({"create": {"table": {"family": "inet", "name": table}}});
+        let mut cases = Vec::new();
+        // `add table` instead of the exclusive create.
+        let mut added = good.clone();
+        added[0] = add_table.clone();
+        cases.push(("an add of the table", added));
+        // Created twice, or created and added.
+        for second in [create_table.clone(), add_table.clone()] {
+            let mut twice = good.clone();
+            twice.insert(1, second);
+            cases.push(("the table twice", twice));
+        }
+        // Created after another command.
+        let mut late = good.clone();
+        late.swap(0, 1);
+        cases.push(("a create that is not first", late));
+        // No table command at all.
+        cases.push(("no table", good[1..].to_vec()));
+        // An element added (not created), a chain created.
+        let mut element = good.clone();
+        element.push(serde_json::json!({"add": {"element": {
+            "family": "inet", "table": table, "name": "docker_src_0123456789abcdef_v4_a",
+            "elem": []}}}));
+        cases.push(("an element added", element));
+        let mut created_chain = good.clone();
+        created_chain.push(serde_json::json!({"create": {"chain": {
+            "family": "inet", "table": table, "name": "x"}}}));
+        cases.push(("a chain created", created_chain));
+        for (label, commands) in cases {
+            let batch = batch_of(commands);
+            assert!(check_probe_batch(&batch, table).is_err(), "{label}");
+        }
     }
 
     #[test]

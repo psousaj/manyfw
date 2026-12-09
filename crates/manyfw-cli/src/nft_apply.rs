@@ -848,12 +848,13 @@ impl NftBackend {
         let (verified_dnat, unverified) = verified_allow_dnat(&allow_mappings, |mapping| {
             manyfw_linux::verify_docker_nat_captured(mapping, &captured)
         })?;
-        validate_foreign_rules_with(
+        validate_foreign_rules_with_delivery(
             &ruleset,
             &planned_operations,
             &legacy,
             &dumps,
             Some(manyfw_linux::local_addresses()),
+            Some(manyfw_linux::local_delivery()),
             &verified_dnat,
         )
         .map_err(|error| with_unverified_reasons(error, &unverified))
@@ -1189,6 +1190,28 @@ impl NftBackend {
     }
 }
 
+/// [`validate_foreign_rules_with_delivery`] without the host's local
+/// delivery (every destination possible), as the fixtures that predate it.
+#[cfg(test)]
+fn validate_foreign_rules_with(
+    ruleset: &serde_json::Value,
+    planned_operations: &[PlanOperation],
+    legacy: &manyfw_linux::LegacyFirewallObservation,
+    dumps: &manyfw_linux::IptablesNftDumps,
+    local_sources: Option<manyfw_core::backend::LocalSources>,
+    verified_dnat: &[manyfw_core::backend::VerifiedDnat],
+) -> TxResult<()> {
+    validate_foreign_rules_with_delivery(
+        ruleset,
+        planned_operations,
+        legacy,
+        dumps,
+        local_sources,
+        None,
+        verified_dnat,
+    )
+}
+
 #[cfg(test)]
 fn validate_foreign_rules(
     ruleset: &serde_json::Value,
@@ -1504,12 +1527,18 @@ fn refuse_stale_nat_addresses(
 /// Path analysis of every planned allow against the live foreign state: the
 /// nft listing (xtables parameters from the iptables-nft dumps when they
 /// correlate) and the readable iptables-legacy chains.
-fn validate_foreign_rules_with(
+///
+/// `local_delivery` is what this host delivers to its own sockets (see
+/// `manyfw_linux::local_delivery`): with it, a foreign rule that requires a
+/// destination outside it is disjoint from an INPUT allow that names no
+/// destination. `None` keeps every destination possible.
+fn validate_foreign_rules_with_delivery(
     ruleset: &serde_json::Value,
     planned_operations: &[PlanOperation],
     legacy: &manyfw_linux::LegacyFirewallObservation,
     dumps: &manyfw_linux::IptablesNftDumps,
     local_sources: Option<manyfw_core::backend::LocalSources>,
+    local_delivery: Option<manyfw_core::backend::LocalSources>,
     verified_dnat: &[manyfw_core::backend::VerifiedDnat],
 ) -> TxResult<()> {
     if !legacy.limitations.is_empty() {
@@ -1526,6 +1555,7 @@ fn validate_foreign_rules_with(
     flat_rules.extend(legacy.rules.iter().cloned());
     let mut structured = manyfw_linux::nft_foreign_ruleset(ruleset, dumps);
     structured.local_sources = local_sources;
+    structured.local_delivery = local_delivery;
     structured.verified_dnat = verified_dnat.to_vec();
     if legacy.chains.is_empty() {
         // An observation that carries legacy rules only in flat form.

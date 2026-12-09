@@ -1586,17 +1586,23 @@ there is no repository-relative default policy path.
   does not apply the plan. `--bind` additionally performs the same read-only
   owned-state read as `manyfw bind` and emits the bundle already bound; the
   output equals the unbound bundle plus `owned_state_binding`.
-- `manyfw plan --file <policy.toml> --observe [--bind]` (#65 stage 6) observes
-  this host and plans the policy against it, emitting the same versioned
+- `manyfw plan --file <policy.toml> --observe --experimental [--bind]` (#65
+  stage 6) observes this host and plans the policy against it, emitting the same versioned
   planner bundle as `plan --input` (the input is the observation it just
-  made). It needs root, is read-only, and records no transaction: it reads the
+  made). Because its capability probe runs `nft --check` (which can load kernel
+  modules), it has Apply's gate until the host path is authorized (stage 8): it
+  refuses without `--experimental`, and outside a marked disposable KVM guest
+  (root, a root-owned executable, an active recovery supervisor), before it
+  observes anything; `--experimental` is accepted only with `--observe`.
+  `plan --input` (offline) stays ungated. It is read-only and records no
+  transaction: it reads the
   nftables, iptables and Docker state, and probes capabilities with
   `nft --check` of a throwaway `inet manyfw_probe_<digits>` table, which never
   commits and leaves nothing (a table of that name already there is refused,
   never removed). `--bind` binds the bundle to the owned state read BEFORE the
   observation. A plan the planner blocks is still printed, exits 0, and lists
   its reasons on stderr (`plan is blocked: ...`). `--observe` needs `--file`,
-  excludes `--input`, and has no `--format`. A bare host (no foreign firewall
+  excludes `--input`, and has no `--format`. (Needs `--experimental`, above.) A bare host (no foreign firewall
   state, Docker disabled) plans INPUT, OUTPUT, NAT and the forward default:
   the plan's `preconditions.hooks_without_foreign_chains` records the hooks
   that rest on the observation's proof that no foreign base chain sits on

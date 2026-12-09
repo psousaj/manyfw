@@ -188,19 +188,35 @@ def _is_probe_operation(operation, entity, details):
 
 def _validate_check_only(number, transaction):
     """A `CHECK-PROBE` batch: the capability probe, which `nft --check`
-    parses and evaluates but never commits. It may create (`add`/`create`)
-    objects of ONE `inet manyfw_probe_<digits>` table, the table itself first
-    or among them, and delete only that table by name; nothing else is
-    accepted, so the tag cannot carry ManyFW's table, a foreign one, or a flush."""
+    parses and evaluates but never commits. It creates its ONE throwaway
+    `inet manyfw_probe_<digits>` table exclusively (`create table`, the first
+    command: it fails if the name exists), then adds objects of that table;
+    it never adds (non-exclusively) or deletes the table, and nothing else is
+    accepted, so the tag cannot carry ManyFW's table, a foreign one, or a
+    flush."""
     tables = set()
-    for command in transaction["nftables"]:
+    creates = 0
+    for index, command in enumerate(transaction["nftables"]):
         decoded = _decode_operation(command, owned=_is_probe_table, by_handle=False)
         if decoded is None or not _is_probe_operation(*decoded):
             raise ValueError(
                 f"production batch archive line {number} has an invalid check-only operation"
             )
         operation, entity, details = decoded
+        if entity == "table":
+            if operation != "create" or index != 0:
+                raise ValueError(
+                    f"production batch archive line {number} has an invalid check-only "
+                    "operation (the probe table is created exclusively, first, and never "
+                    "added or deleted)"
+                )
+            creates += 1
         tables.add(details["name"] if entity == "table" else details["table"])
+    if creates != 1:
+        raise ValueError(
+            f"production batch archive line {number} has an invalid check-only operation "
+            "(the probe creates its table exactly once)"
+        )
     if len(tables) != 1:
         raise ValueError(
             f"production batch archive line {number} has a check-only batch of several tables"

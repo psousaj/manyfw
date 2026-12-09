@@ -913,3 +913,92 @@ fn a_complete_collection_with_a_gap_is_not_complete_except_identities() {
         .limitations
         .push(docker::Limitation::IdentityUnresolved)));
 }
+
+/// KVM run 48409859852, at the planner: Docker's native nftables backend
+/// lists one `ip daddr <container> iifname != <bridge> drop` per container
+/// in `raw-PREROUTING` (priority -300). A `host:self` INPUT allow is
+/// delivered to this host, so with the host's deliverable destinations
+/// observed completely the drops of other addresses cannot concern it;
+/// before, they made the plan blocked ("the foreign rule cannot be fully
+/// analyzed"), on every Docker nftables host, SSH allow included.
+#[test]
+fn a_host_self_allow_is_planned_beside_dockers_per_container_raw_drops() {
+    use crate::backend::paths::Condition;
+    let raw_drop = |address: &str, with_destination: bool| {
+        let mut items = Vec::new();
+        if with_destination {
+            items.push(RuleItem::Match(Condition::DestinationAddress {
+                negated: false,
+                networks: vec![address.parse().unwrap()],
+            }));
+        }
+        items.push(RuleItem::Match(Condition::InputInterface {
+            negated: true,
+            names: vec!["br-bd29ea4244de".into()],
+        }));
+        items.push(RuleItem::Statement(Statement::Drop));
+        ForeignChain {
+            source: "nftables".into(),
+            family: "ip".into(),
+            table: "docker-bridges".into(),
+            name: "raw-PREROUTING".into(),
+            base: Some(BaseChainHook {
+                hook: Hook::Prerouting,
+                priority: Some(-300),
+                policy_drop: false,
+                kind: Some("filter".into()),
+            }),
+            rules: vec![ForeignRule {
+                handle: Some(102),
+                items,
+            }],
+        }
+    };
+    let body = v2_rule("zone:lan", "host:self", "allow");
+    let with_raw = |chain: ForeignChain, forget_local_table: bool| {
+        let mut fixture = bare_host("allow", "", &body);
+        fixture
+            .backend
+            .observation
+            .ruleset
+            .as_mut()
+            .expect("a structured ruleset")
+            .chains
+            .push(chain);
+        if forget_local_table {
+            // A route dump without the local table: the host's deliverable
+            // destinations are unknown.
+            let mut host = fixture.observation.host();
+            host.routes.records.clear();
+            fixture.observation =
+                snapshot::ObservationSnapshot::compose(fixture.observation.docker(), host);
+        }
+        fixture
+    };
+    let conflicts = |plan: &DiagnosticPlan| {
+        plan.operations
+            .iter()
+            .filter_map(|operation| match operation {
+                PlanOperation::Diagnostic { detail, .. } => Some(detail.clone()),
+                _ => None,
+            })
+            .any(|detail| detail.contains("raw-PREROUTING"))
+    };
+    // The container's address is not one of this host's: applicable.
+    let plan = Planner::plan(&with_raw(raw_drop("172.31.70.10/32", true), false));
+    assert_applicable(&plan);
+    assert!(!conflicts(&plan));
+    // It equals a host address (the fixture's 192.0.2.1): still refused.
+    let plan = Planner::plan(&with_raw(raw_drop("192.0.2.1/32", true), false));
+    assert!(conflicts(&plan), "{:?}", plan.applicability);
+    assert!(matches!(
+        plan.applicability,
+        PlanApplicability::Blocked { .. }
+    ));
+    // The host's deliverable destinations are not observed: refused.
+    let plan = Planner::plan(&with_raw(raw_drop("172.31.70.10/32", true), true));
+    assert!(conflicts(&plan), "{:?}", plan.applicability);
+    // A drop with no destination restriction: refused.
+    let plan = Planner::plan(&with_raw(raw_drop("172.31.70.10/32", false), false));
+    assert!(conflicts(&plan), "{:?}", plan.applicability);
+}

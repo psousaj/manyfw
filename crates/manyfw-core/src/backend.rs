@@ -2970,6 +2970,8 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         }
     }
     foreign_ruleset.local_sources = Some(sources);
+    // What this host delivers locally, by the rule Apply applies live.
+    foreign_ruleset.local_delivery = Some(planning_local_delivery.clone());
     let conflict_analysis = analyze_foreign_state(
         &operations,
         &backend.observation.rules,

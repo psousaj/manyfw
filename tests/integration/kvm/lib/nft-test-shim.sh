@@ -127,8 +127,12 @@ raise SystemExit(0 if matches(document) else 1)
 PY
 }
 if [[ "$manyfw_caller" == yes && " $* " == *" flush "* ]]; then
-    printf 'flush %s\n' "$*" >>/run/manyfw-issue24/manyfw-batches.log
-    printf 'flush %s\n' "$*" >>/var/log/manyfw-issue24/production-batches.log
+    # One record per log, appended under the lock like every other record.
+    flush_record=$(mktemp /run/manyfw-issue24/.record.XXXXXX)
+    printf 'flush %s\n' "$*" >"$flush_record"
+    append_record /run/manyfw-issue24/manyfw-batches.log "$flush_record"
+    append_record /var/log/manyfw-issue24/production-batches.log "$flush_record"
+    rm -f "$flush_record"
     printf 'issue24 test shim refused an nftables flush command\n' >&2
     exit 44
 fi
@@ -157,6 +161,26 @@ if [[ "$batch_file" == - ]]; then
         && batch_has_flush "$batch"; then
         printf 'issue24 test shim refused an nftables flush command\n' >&2
         exit 44
+    fi
+    # A check-only call (`nft --check`: the capability probe, `apply
+    # --dry-run`'s validation) never commits, so no fault is ever injected
+    # into it: not a delay, a truncation, a refused delete, a pause, nor an
+    # ambiguous post-commit error, and it never consumes a marker meant for
+    # the designated real submission (it runs the batch as given).
+    if [[ "$check_only" == yes ]]; then
+        check_args=()
+        check_replace=no
+        for arg in "$@"; do
+            if [[ "$check_replace" == yes ]]; then
+                check_args+=("$batch")
+                check_replace=no
+            else
+                check_args+=("$arg")
+                [[ "$arg" == -f || "$arg" == --file ]] && check_replace=yes
+            fi
+        done
+        "$real_nft" "${check_args[@]}"
+        exit $?
     fi
     # One-shot delay for the designated submission only: the first apply
     # batch of a `manyfw apply` CLI after a scenario created a delay file.

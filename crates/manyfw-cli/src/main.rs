@@ -34,7 +34,7 @@ enum Command {
         after_help = "With --file, print a deterministic policy summary; it is not an executable kernel ruleset.\n\
 With --input, emit the versioned JSON planner bundle for a normalized PlannerInput artifact. \
 Neither mode reads live firewall state.\n\n\
-With --file and --observe (read-only, needs root), observe this host (Docker, the network, \
+With --file and --observe (read-only, needs root; experimental: it needs --experimental and a marked disposable KVM guest, like Apply, because its capability probe runs `nft --check`), observe this host (Docker, the network, \
 and the firewall: the nftables listing, an `nft --check` capability probe that never commits, \
 and the verified DNAT of published Docker services), plan the policy against it, and emit the \
 same JSON planner bundle as --input, so `apply -f <bundle>` accepts it. A blocked plan still \
@@ -61,6 +61,9 @@ Apply refuses the bundle if that owned state later changes; re-plan and review a
         /// Observe this host (root, read-only) and plan --file against it; emits the planner bundle.
         #[arg(long, requires = "file", conflicts_with = "input")]
         observe: bool,
+        /// Explicitly opt in to --observe, which runs `nft --check` on this host (isolated guest only).
+        #[arg(long, requires = "observe", conflicts_with = "input")]
+        experimental: bool,
         /// Bind the emitted bundle to the live ManyFW-owned state now, at review time.
         #[arg(long, requires = "bind_target")]
         bind: bool,
@@ -291,8 +294,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             file: Some(file),
             observe: true,
             bind,
+            experimental,
             ..
         } => {
+            // The observation runs `nft --check` (which can load kernel
+            // modules), so until the host path is authorized (stage 8) it
+            // has Apply's gate: --experimental and a marked disposable guest.
+            check_observe_opt_in(*experimental)?;
+            nft_apply::NftBackend::require_isolated_guest()?;
             nft_apply::warn_if_untrusted_executable();
             return run_plan_observe(file, *bind);
         }
@@ -1206,6 +1215,18 @@ fn output_warning_lines(
 
 /// Lock key for the owned inet table (see `nft_apply::OWNERSHIP_DOMAIN`).
 const APPLY_OWNERSHIP_DOMAIN: &str = nft_apply::OWNERSHIP_DOMAIN;
+
+/// `plan --file --observe` runs `nft --check`, which can load kernel
+/// modules: it needs the explicit opt-in Apply needs.
+fn check_observe_opt_in(experimental: bool) -> Result<(), String> {
+    if !experimental {
+        return Err(
+            "plan --observe is disabled unless --experimental is explicitly supplied (it runs `nft --check` on this host, and is limited to a disposable KVM guest until the host path is authorized)"
+                .into(),
+        );
+    }
+    Ok(())
+}
 
 fn check_apply_opt_in(experimental: bool, timeout: u64) -> Result<(), String> {
     if !experimental {

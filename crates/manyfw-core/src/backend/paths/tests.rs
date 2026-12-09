@@ -118,6 +118,7 @@ fn ruleset(chains: Vec<ForeignChain>) -> ForeignRuleset {
         chains,
         unanalysable: Vec::new(),
         local_sources: None,
+        local_delivery: None,
         verified_dnat: Vec::new(),
     }
 }
@@ -1406,3 +1407,223 @@ fn a_rewrite_then_a_local_translation_bypasses_a_cidr_deny() {
 }
 
 mod output;
+
+/// KVM run 48409859852: Docker's native nftables backend drops direct access
+/// to each container address in a raw PREROUTING chain
+/// (`ip daddr <container> iifname != <bridge> drop`). An INPUT allow that
+/// names no destination (`host:self`) is delivered to this host, so a rule
+/// that requires a destination outside the host's observed deliverable set
+/// cannot concern it. Before, "this host's destination addresses are not
+/// modelled" made every such rule a possible conflict.
+fn host_self_tcp(port: u16) -> PlanOperation {
+    allow(Protocol::Tcp, port, "10.0.2.2/32", None)
+}
+
+fn container_drop(address: &str, negated_destination: bool) -> ForeignChain {
+    base(
+        "raw-PREROUTING",
+        Hook::Prerouting,
+        -300,
+        vec![rule(
+            102,
+            vec![
+                m(Condition::DestinationAddress {
+                    negated: negated_destination,
+                    networks: vec![address.parse().unwrap()],
+                }),
+                m(Condition::InputInterface {
+                    negated: true,
+                    names: vec!["br-bd29ea4244de".into()],
+                }),
+                s(Statement::Drop),
+            ],
+        )],
+    )
+}
+
+fn delivery(networks: &[&str]) -> LocalSources {
+    networks
+        .iter()
+        .map(|network| network.parse::<ipnet::IpNet>().unwrap())
+        .collect()
+}
+
+fn with_delivery(chains: Vec<ForeignChain>, delivery: Option<LocalSources>) -> ForeignRuleset {
+    ForeignRuleset {
+        local_delivery: delivery,
+        ..ruleset(chains)
+    }
+}
+
+/// The host's deliverable IPv4 destinations as the planner derives them: its
+/// addresses, the local table's loopback, multicast, and the limited
+/// broadcast.
+const HOST_DELIVERY: [&str; 5] = [
+    "10.0.2.15/32",
+    "127.0.0.0/8",
+    "224.0.0.0/4",
+    "255.255.255.255/32",
+    "172.17.0.1/32",
+];
+
+#[test]
+fn a_host_self_allow_is_disjoint_from_a_drop_of_addresses_this_host_does_not_deliver() {
+    let chains = || vec![container_drop("172.31.70.10/32", false)];
+    // Known delivery that excludes the container address: no finding.
+    let known = with_delivery(chains(), Some(delivery(&HOST_DELIVERY)));
+    assert!(analyze_allows(&[host_self_tcp(22)], &known).is_empty());
+    // Several container addresses, as Docker lists one per container.
+    let two = with_delivery(
+        vec![ForeignChain {
+            rules: vec![
+                container_drop("172.31.70.10/32", false).rules.remove(0),
+                ForeignRule {
+                    handle: Some(103),
+                    ..container_drop("172.31.70.11/32", false).rules.remove(0)
+                },
+            ],
+            ..container_drop("172.31.70.10/32", false)
+        }],
+        Some(delivery(&HOST_DELIVERY)),
+    );
+    assert!(analyze_allows(&[host_self_tcp(22)], &two).is_empty());
+    // Without the delivery (or with a family unknown) it stays "not modelled".
+    for unknown in [
+        None,
+        Some(LocalSources {
+            networks: Vec::new(),
+            unknown: vec![(
+                AddressFamily::Ipv4,
+                "the host address observation is incomplete".into(),
+            )],
+        }),
+    ] {
+        let refused = analyze_allows(
+            &[host_self_tcp(22)],
+            &with_delivery(chains(), unknown.clone()),
+        );
+        assert_eq!(
+            codes(&refused),
+            BTreeSet::from(["foreign_drop_possible_conflict"]),
+            "{unknown:?}"
+        );
+    }
+    // Another family's unknown reason does not concern an IPv4 allow.
+    let v6_unknown = with_delivery(
+        chains(),
+        Some(LocalSources {
+            networks: delivery(&HOST_DELIVERY).networks,
+            unknown: vec![(AddressFamily::Ipv6, "unknown".into())],
+        }),
+    );
+    assert!(analyze_allows(&[host_self_tcp(22)], &v6_unknown).is_empty());
+}
+
+#[test]
+fn a_host_self_allow_still_meets_a_drop_that_can_reach_this_host() {
+    let known = |address: &str, extra: &[&str]| {
+        let mut networks = HOST_DELIVERY.to_vec();
+        networks.extend_from_slice(extra);
+        with_delivery(
+            vec![container_drop(address, false)],
+            Some(delivery(&networks)),
+        )
+    };
+    let possible = BTreeSet::from(["foreign_drop_possible_conflict"]);
+    // A container address that equals a host address.
+    assert_eq!(
+        codes(&analyze_allows(
+            &[host_self_tcp(22)],
+            &known("10.0.2.15/32", &[])
+        )),
+        possible
+    );
+    // An AnyIP / local route covering the container address.
+    assert_eq!(
+        codes(&analyze_allows(
+            &[host_self_tcp(22)],
+            &known("172.31.70.10/32", &["172.31.0.0/16"])
+        )),
+        possible
+    );
+    // A destination that is loopback, multicast or the limited broadcast.
+    for address in ["127.0.0.1/32", "224.0.0.1/32", "255.255.255.255/32"] {
+        assert_eq!(
+            codes(&analyze_allows(&[host_self_tcp(22)], &known(address, &[]))),
+            possible,
+            "{address}"
+        );
+    }
+    // A negated destination match (`ip daddr != X`) covers every host address.
+    let negated = with_delivery(
+        vec![container_drop("172.31.70.10/32", true)],
+        Some(delivery(&HOST_DELIVERY)),
+    );
+    assert!(!analyze_allows(&[host_self_tcp(22)], &negated).is_empty());
+    // A foreign drop with no destination restriction is a real conflict.
+    let unrestricted = with_delivery(
+        vec![base(
+            "raw-PREROUTING",
+            Hook::Prerouting,
+            -300,
+            vec![rule(
+                1,
+                vec![
+                    m(Condition::InputInterface {
+                        negated: true,
+                        names: vec!["br-bd29ea4244de".into()],
+                    }),
+                    s(Statement::Drop),
+                ],
+            )],
+        )],
+        Some(delivery(&HOST_DELIVERY)),
+    );
+    assert_eq!(
+        codes(&analyze_allows(&[host_self_tcp(22)], &unrestricted)),
+        BTreeSet::from(["foreign_drop_conflict"])
+    );
+    // An allow that names a destination is analysed as before: a drop of
+    // that address is a conflict, one of another address is disjoint.
+    let named = allow(Protocol::Tcp, 22, "10.0.2.2/32", Some("10.0.2.15"));
+    let by_address = |address: &str| {
+        with_delivery(
+            vec![container_drop(address, false)],
+            Some(delivery(&HOST_DELIVERY)),
+        )
+    };
+    assert!(!analyze_allows(std::slice::from_ref(&named), &by_address("10.0.2.15/32")).is_empty());
+    assert!(analyze_allows(&[named], &by_address("172.31.70.10/32")).is_empty());
+}
+
+/// The narrowing applies to an INPUT allow only: a FORWARD allow that names
+/// no destination is not delivered to this host, so its set is not the
+/// host's.
+#[test]
+fn the_host_delivery_set_never_narrows_a_forward_allow() {
+    let mut forward = host_self_tcp(22);
+    if let PlanOperation::EnsureRule { path, .. } = &mut forward {
+        *path = PacketPath::Forward;
+    }
+    let chains = vec![base(
+        "fwd",
+        Hook::Forward,
+        0,
+        vec![rule(
+            1,
+            vec![
+                m(Condition::DestinationAddress {
+                    negated: false,
+                    networks: vec!["172.31.70.10/32".parse().unwrap()],
+                }),
+                s(Statement::Drop),
+            ],
+        )],
+    )];
+    let with = analyze_allows(
+        &[forward.clone()],
+        &with_delivery(chains.clone(), Some(delivery(&HOST_DELIVERY))),
+    );
+    let without = analyze_allows(&[forward], &with_delivery(chains, None));
+    assert_eq!(codes(&with), codes(&without));
+}

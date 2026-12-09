@@ -50,6 +50,14 @@ pub struct ForeignRuleset {
     /// [`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`]); `None` keeps every source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_sources: Option<LocalSources>,
+    /// The destinations this host delivers to its own sockets, when observed
+    /// completely (see [`plan_local_delivery`]): what an INPUT allow that
+    /// names no destination (`host:self`) can be addressed to. A foreign
+    /// rule that requires a destination address outside this set cannot
+    /// concern such an allow. `None`, or a family that is unknown, keeps
+    /// every destination possible. Omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_delivery: Option<LocalSources>,
     /// The Docker DNAT rules the NAT verifier proved for published services
     /// in this same listing (#65 stage-2 audit): only these occurrences are
     /// the expected rewrite of a FORWARD allow to that publication, and their
@@ -743,6 +751,7 @@ impl ForeignRuleset {
             chains,
             unanalysable: Vec::new(),
             local_sources: None,
+            local_delivery: None,
             verified_dnat: Vec::new(),
         }
     }
@@ -2999,6 +3008,29 @@ fn analyze_allow(
         {
             if !local.is_empty() {
                 allow.initial.daddr = normalize_networks(local);
+            }
+        }
+    }
+    // An INPUT allow that names no destination (`host:self`) is delivered to
+    // this host only: when the host's deliverable destinations are observed
+    // completely (this family's), its destination is one of them. The
+    // emitted allow matches `fib daddr type local` (any address that is
+    // local when the packet arrives), which this set covers (the host's
+    // addresses, local, broadcast, anycast and AnyIP routes, multicast and
+    // the limited broadcast). A foreign rule that requires a destination
+    // address outside it (Docker's per-container `ip daddr <container>` raw
+    // drop) is then disjoint from the allow instead of "not modelled".
+    // Residual: an address of such a rule that is added to this host later
+    // would make the drop apply to host traffic; that only ever drops
+    // (availability), and Apply analyses the live state again.
+    if allow.expected_dnat.is_none() && !allow.destination_known && path == PacketPath::Input {
+        if let Some(Ok(delivery)) = ruleset
+            .local_delivery
+            .as_ref()
+            .map(|delivery| delivery.of(allow.family))
+        {
+            if !delivery.is_empty() {
+                allow.initial.daddr = normalize_networks(delivery);
             }
         }
     }

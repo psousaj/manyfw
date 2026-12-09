@@ -166,21 +166,28 @@ impl Fixture {
     }
 
     fn apply_with(&self, allow: &Allow, dumps: &manyfw_linux::IptablesNftDumps) -> TxResult<()> {
-        validate_foreign_rules_with(
+        // The host holds the address an allow is bound to.
+        let mut addresses = self.addresses();
+        addresses.extend(
+            allow
+                .host
+                .map(|address| address.parse::<std::net::IpAddr>().unwrap()),
+        );
+        let sources: manyfw_core::backend::LocalSources =
+            addresses.into_iter().map(ipnet::IpNet::from).collect();
+        // What it delivers locally, as the live read derives it.
+        let mut delivery = sources.networks.clone();
+        delivery.push("127.0.0.0/8".parse().unwrap());
+        for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+            delivery.extend(manyfw_core::backend::always_local_delivery(family));
+        }
+        validate_foreign_rules_with_delivery(
             &self.document(),
             &allow.operations(),
             &self.legacy(),
             dumps,
-            Some({
-                // The host holds the address an allow is bound to.
-                let mut addresses = self.addresses();
-                addresses.extend(
-                    allow
-                        .host
-                        .map(|address| address.parse::<std::net::IpAddr>().unwrap()),
-                );
-                addresses.into_iter().map(ipnet::IpNet::from).collect()
-            }),
+            Some(sources),
+            Some(delivery.into()),
             &[],
         )
     }
@@ -476,14 +483,11 @@ fn docker_iptables_published_port_refuses_the_published_port() {
         backend_message(&error).contains("table nat chain DOCKER"),
         "{error:?}"
     );
-    // An allow on the container port that names no host address may be
-    // traffic to the container address, which Docker's raw drop discards.
-    refused(
-        &DOCKER_IPTABLES,
-        &allow(8080, "198.51.100.0/24", None),
-        "foreign_drop_possible_conflict",
-        &["table raw chain PREROUTING"],
-    );
+    // An allow on the container port that names no host address is
+    // delivered to this host, never to the container address Docker's raw
+    // drop discards (KVM run 48409859852): disjoint from it now that the
+    // host's deliverable destinations are known.
+    passes(&DOCKER_IPTABLES, &allow(8080, "198.51.100.0/24", None));
 }
 
 #[test]
@@ -776,6 +780,24 @@ fn measure_realistic_allows() {
         }
     }
     println!("refused {refused} of {total}");
+}
+
+/// What the host of `fixture` delivers locally, as `plan_local_delivery`
+/// derives it from complete address and route observations: its addresses,
+/// the local table's loopback, multicast, and the limited broadcast.
+fn fixture_delivery(fixture: &Fixture) -> manyfw_core::backend::LocalSources {
+    use manyfw_core::backend::{AddressFamily, always_local_delivery};
+    let mut networks = fixture
+        .addresses()
+        .into_iter()
+        .map(ipnet::IpNet::from)
+        .collect::<Vec<_>>();
+    networks.push("127.0.0.0/8".parse().unwrap());
+    networks.extend(always_local_delivery(AddressFamily::Ipv4));
+    networks.extend(always_local_delivery(AddressFamily::Ipv6));
+    networks.sort();
+    networks.dedup();
+    networks.into()
 }
 
 fn validate(
@@ -3131,8 +3153,8 @@ fn v2_docker_sources_on_the_real_captures() {
     };
     for &(name, fixture) in captured::CAPTURED.iter() {
         let document = fixture.document();
-        let validate = |operations: Vec<PlanOperation>| {
-            validate_foreign_rules_with(
+        let validate_with = |operations: Vec<PlanOperation>, delivery| {
+            validate_foreign_rules_with_delivery(
                 &document,
                 &operations,
                 &fixture.legacy(),
@@ -3144,19 +3166,35 @@ fn v2_docker_sources_on_the_real_captures() {
                         .map(ipnet::IpNet::from)
                         .collect(),
                 ),
+                delivery,
                 &[],
             )
             .map_err(|error| backend_message(&error).to_owned())
         };
+        let validate = |operations: Vec<PlanOperation>| {
+            validate_with(operations, Some(fixture_delivery(fixture)))
+        };
         let ufw_input = "allow rule web-out may conflict with foreign drop policy table filter chain INPUT hook Input priority 0";
         let to_self = validate(docker_source_operations(PacketPath::Input, None, 5432));
-        match (docker_raw(name), name) {
-            (Some(location), _) => assert!(
-                to_self.as_ref().unwrap_err().starts_with(&format!(
+        // Without the host's local delivery, a destination that names no
+        // address still meets Docker's per-container raw PREROUTING drop (the
+        // former named limit): its addresses are "not modelled".
+        if let Some(location) = docker_raw(name) {
+            let unmodelled = validate_with(
+                docker_source_operations(PacketPath::Input, None, 5432),
+                None,
+            );
+            assert!(
+                unmodelled.as_ref().unwrap_err().starts_with(&format!(
                     "allow rule web-out may conflict with foreign rule {location}"
                 )),
-                "{name}: {to_self:?}"
-            ),
+                "{name}: {unmodelled:?}"
+            );
+        }
+        match (docker_raw(name), name) {
+            // With it, the per-container drop of an address the host does
+            // not deliver to is disjoint from the allow (KVM run 48409859852).
+            (Some(_), _) => assert_eq!(to_self, Ok(()), "{name}"),
             (None, "captured ufw+fwd+dkr") => assert!(
                 to_self.as_ref().unwrap_err().starts_with(ufw_input),
                 "{name}: {to_self:?}"
@@ -3548,4 +3586,104 @@ fn v2_a_new_bridge_with_an_earlier_foreign_accept_passes_the_analysis_but_not_th
         manyfw_core::backend::unlisted_docker_bridges(&planned, &docker).unwrap(),
         vec!["br-late".to_owned()]
     );
+}
+
+/// The per-container direct-access drop of a Docker capture's raw table.
+fn docker_raw_drop(document: &mut serde_json::Value) -> &mut serde_json::Value {
+    document["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .filter_map(|entry| entry.get_mut("rule"))
+        .find(|rule| {
+            rule["comment"] == "DROP DIRECT ACCESS"
+                || (rule["table"] == "raw" && rule["chain"] == "PREROUTING")
+        })
+        .expect("the capture holds Docker's raw drop")
+}
+
+/// KVM run 48409859852 on the real Docker captures (native nftables'
+/// `docker-bridges raw-PREROUTING` and iptables mode's `raw PREROUTING`):
+/// Docker drops direct access to each container address
+/// (`ip daddr 172.17.0.2 iifname != docker0 drop`). A `host:self` INPUT
+/// allow (SSH!) is delivered to this host, so with the host's deliverable
+/// destinations observed completely that drop is disjoint from it; the
+/// negatives keep the refusal.
+#[test]
+fn a_host_self_allow_passes_dockers_per_container_raw_drops_on_the_real_captures() {
+    let mut checked = 0;
+    for name in ["captured docker-nft", "captured docker-ipt"] {
+        let (_, fixture) = captured::CAPTURED
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .unwrap();
+        let ssh = allow(22, "10.0.2.2/32", None);
+        let run = |document: &serde_json::Value, delivery| {
+            validate_foreign_rules_with_delivery(
+                document,
+                &ssh.operations(),
+                &fixture.legacy(),
+                &fixture.dumps(),
+                Some(
+                    fixture
+                        .addresses()
+                        .into_iter()
+                        .map(ipnet::IpNet::from)
+                        .collect(),
+                ),
+                delivery,
+                &[],
+            )
+            .map_err(|error| backend_message(&error).to_owned())
+        };
+        let may_conflict = |result: &Result<(), String>| {
+            result
+                .as_ref()
+                .unwrap_err()
+                .starts_with("allow rule issue55-allow may conflict with foreign rule table")
+        };
+        let pristine = fixture.document();
+        // Without the delivery the drop of a container address is "not
+        // modelled": the former refusal.
+        assert!(may_conflict(&run(&pristine, None)), "{name}");
+        // With it (the container's 172.17.0.2 is not this host's): passes.
+        assert_eq!(
+            run(&pristine, Some(fixture_delivery(fixture))),
+            Ok(()),
+            "{name}"
+        );
+        // The host's deliverable destinations incompletely observed.
+        let unknown = manyfw_core::backend::LocalSources {
+            networks: Vec::new(),
+            unknown: vec![(
+                manyfw_core::backend::AddressFamily::Ipv4,
+                "the host route observation is incomplete".into(),
+            )],
+        };
+        assert!(may_conflict(&run(&pristine, Some(unknown))), "{name}");
+        // The container address equals a host address, or a local route
+        // (AnyIP) covers it: still refused.
+        for (label, address, extra) in [
+            ("a host address", "10.0.2.15", None),
+            ("an AnyIP route", "172.17.0.2", Some("172.17.0.0/16")),
+        ] {
+            let mut document = fixture.document();
+            let rule = docker_raw_drop(&mut document);
+            rule["expr"][0]["match"]["right"] = serde_json::json!(address);
+            let mut delivery = fixture_delivery(fixture);
+            delivery
+                .networks
+                .extend(extra.map(|network| network.parse::<ipnet::IpNet>().unwrap()));
+            let result = run(&document, Some(delivery));
+            assert!(may_conflict(&result), "{name} {label}: {result:?}");
+        }
+        // A foreign drop without a destination restriction conflicts.
+        let mut document = fixture.document();
+        let rule = docker_raw_drop(&mut document);
+        rule["expr"].as_array_mut().unwrap().remove(0);
+        let result = run(&document, Some(fixture_delivery(fixture)));
+        assert!(result.is_err(), "{name}: {result:?}");
+        checked += 1;
+    }
+    assert_eq!(checked, 2);
 }
