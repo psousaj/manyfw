@@ -260,7 +260,7 @@ jobs:
     name: KVM guest images
     needs: validate-inputs
     if: github.event_name == 'workflow_dispatch' && inputs.kvm_suites != ''
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -291,7 +291,7 @@ jobs:
     name: KVM ${{ matrix.job }}
     needs: [validate-inputs, kvm-images]
     if: github.event_name == 'workflow_dispatch' && inputs.kvm_suites != ''
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -354,7 +354,7 @@ jobs:
     name: KVM production-recovery evidence (all shards)
     needs: [validate-inputs, kvm-suites]
     if: always() && github.event_name == 'workflow_dispatch' && inputs.kvm_suites != '' && needs.validate-inputs.outputs.production_recovery == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read

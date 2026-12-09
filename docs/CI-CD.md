@@ -198,7 +198,8 @@ minimum as coverage grows; never lower it to make a change pass.
 Dispatch `compatibility.yml` manually with `kvm_suites` set to `all` or a
 comma-separated subset (`docker-discovery`, `apply-confirmation`, `planner`,
 `packet-verdicts`, `production-recovery`, `openrc-recovery`). Each suite runs
-in its own `ubuntu-latest` job that enables `/dev/kvm`, runs
+in its own `ubuntu-24.04` job (pinned: a rolling `ubuntu-latest` image once
+shipped without Ubuntu apt sources) that enables `/dev/kvm`, runs
 `tests/integration/kvm/run-suite.sh <suite> [shard]`, and uploads
 `kvm-evidence-<job>-<sha>`. The normal compatibility jobs are skipped for
 such a dispatch. A preceding `kvm-images` job downloads the pinned Ubuntu and

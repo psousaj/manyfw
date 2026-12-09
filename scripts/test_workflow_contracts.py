@@ -94,7 +94,7 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn("github.event_name == 'workflow_dispatch'", condition, job_name)
             self.assertIn("inputs.kvm_suites != ''", condition, job_name)
         job = "\n".join(workflow_job("compatibility.yml", "kvm-suites"))
-        self.assertIn("runs-on: ubuntu-latest", job)
+        self.assertIn("runs-on: ubuntu-24.04", job)
         self.assertNotIn("self-hosted", job)
         self.assertIn("tests/integration/kvm/run-suite.sh", job)
         # Suite names reach the shell only through the validated matrix.
