@@ -14,12 +14,14 @@ use std::net::IpAddr;
 
 mod docker_source;
 pub use docker_source::{
-    DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS, DOCKER_SOURCE_REFRESH_SECS, DOCKER_SOURCE_SET_PREFIX,
-    DockerSourceNetwork, DockerSourceSet, ForwardOutputBound, SetElements,
-    check_docker_source_networks, desired_set_elements, docker_source_identity,
-    docker_source_set_family, docker_source_set_name, forward_bound_violations,
-    namespace_evidence_gap, plan_docker_source_sets, proven_shared_namespace_conflicts,
-    shared_namespace_conflicts, shared_namespace_gap, unlisted_docker_bridges,
+    DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS, DOCKER_SOURCE_RENEW_THRESHOLD_SECS,
+    DOCKER_SOURCE_SET_PREFIX, DOCKER_SOURCE_STEP_SECS, DockerSourceNetwork, DockerSourceSet,
+    ForwardOutputBound, SetElements, SetSlot, check_docker_source_networks, desired_set_elements,
+    docker_source_base_family, docker_source_identity, docker_source_set_family,
+    docker_source_set_name, docker_source_slot_name, docker_source_split_name,
+    forward_bound_violations, namespace_evidence_gap, plan_docker_source_sets,
+    proven_shared_namespace_conflicts, shared_namespace_conflicts, shared_namespace_gap,
+    unlisted_docker_bridges,
 };
 mod paths;
 pub use paths::{
@@ -4789,13 +4791,14 @@ pub fn docker_source_forward_bounds(
 /// One line for the operator about an owned `docker:` source set.
 pub fn docker_source_summary(set: &DockerSourceSet) -> String {
     format!(
-        "docker: source {} ({}) is matched by owned set {} on Docker network(s) {} (bridge(s) {}; subnet(s) {}); manyfw docker-sync maintains its elements, and it admits nobody until docker-sync has filled it",
+        "docker: source {} ({}) is matched by owned set {} and {} (a pair: each of its accepts is emitted once per set) on Docker network(s) {} (bridge(s) {}; subnet(s) {}); manyfw docker-sync only adds timed elements to them, renewing an address by adding it to the other set, and it admits nobody until docker-sync has added the containers' addresses",
         set.identity,
         match set.family {
             AddressFamily::Ipv4 => "IPv4",
             AddressFamily::Ipv6 => "IPv6",
         },
-        set.name,
+        docker_source_slot_name(&set.name, SetSlot::A),
+        docker_source_slot_name(&set.name, SetSlot::B),
         set.networks
             .iter()
             .map(|network| network.name.as_str())

@@ -62,11 +62,10 @@ pub(crate) fn forward_check() -> Report {
                 |docker| {
                     // One capture for every publication's verification and
                     // translation search; an inconsistent one is unknown.
-                    let captured = manyfw_linux::capture_firewall(manyfw_linux::CaptureScope {
+                    let captured = super::capture(manyfw_linux::CaptureScope {
                         nat: true,
                         observation: false,
-                    })
-                    .map_err(super::capture_error)?;
+                    })?;
                     check_forward_docker_targets_with(
                         plan,
                         docker,
@@ -161,12 +160,23 @@ pub(super) fn check_source_sets(
             "the live ManyFW table the docker: source sets were read from is not the confirmed plan's: {error}"
         ))
     })?;
-    let live = super::docker_sync::source_set_elements(&listing)?;
-    let (desired, notes) = super::docker_sync::desired_elements(
-        &live,
-        Some(plan),
-        &Ok((docker.clone(), links.clone())),
-    );
+    // An address counts if either set of its pair lists it.
+    let pairs = super::docker_sync::source_pairs(&listing)?;
+    let live = pairs
+        .iter()
+        .map(|(name, pair)| {
+            (
+                name.clone(),
+                pair.a
+                    .keys()
+                    .chain(pair.b.keys())
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>(),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let (desired, notes) =
+        super::docker_sync::desired_elements(&pairs, Some(plan), &(docker.clone(), links.clone()));
     // An address a set holds that Docker does not justify (a container that
     // died or was readdressed, a flushed decision) is a stale admission, not
     // an availability gap: drift. Only when Docker's inspection can tell
@@ -192,14 +202,14 @@ pub(super) fn check_source_sets(
         }
         if !unjustified.is_empty() {
             return Ok(SetHealth::Drift(format!(
-                "docker: source set {name} holds {} that Docker does not justify for the identity: a stale admission manyfw docker-sync has not removed",
+                "docker: source set {name} holds {} that Docker does not justify for the identity: a stale admission that expires on its own (docker-sync never deletes an element)",
                 unjustified.join(", ")
             )));
         }
     }
-    if let Some(flushed) = notes.iter().find(|note| note.starts_with("flushing")) {
+    if let Some(flushed) = notes.iter().find(|note| note.starts_with("not renewing")) {
         return Ok(SetHealth::Unsynced(format!(
-            "the docker: source sets admit nobody ({flushed}); docker-sync health is reported by `manyfw status` (#65 stage 8)"
+            "the docker: source sets are not being renewed ({flushed}); docker-sync health is reported by `manyfw status` (#65 stage 8)"
         )));
     }
     for (name, elements) in &live {

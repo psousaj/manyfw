@@ -253,10 +253,25 @@ fn set_names_are_digests_of_identity_family_and_networks() {
         .unwrap();
     assert_eq!(digest.len(), 16);
     assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    // The plan names the pair's base; the nft sets are its `_a` and `_b`.
+    assert_eq!(docker_source_set_family(&set.name), None, "a bare base");
     assert_eq!(
-        docker_source_set_family(&set.name),
+        docker_source_base_family(&set.name),
         Some(AddressFamily::Ipv4)
     );
+    let [a, b] = set.slot_names();
+    assert_eq!(a, format!("{}_a", set.name));
+    assert_eq!(b, format!("{}_b", set.name));
+    for (name, slot) in [(&a, SetSlot::A), (&b, SetSlot::B)] {
+        assert_eq!(docker_source_set_family(name), Some(AddressFamily::Ipv4));
+        assert_eq!(
+            docker_source_split_name(name),
+            Some((set.name.as_str(), slot))
+        );
+        assert_eq!(docker_source_slot_name(&set.name, slot), *name);
+    }
+    assert_eq!(SetSlot::A.other(), SetSlot::B);
+    assert_eq!(SetSlot::B.other(), SetSlot::A);
     assert_eq!(
         set.name,
         docker_source_set_name(&set.identity, set.family, &set.networks)
@@ -272,16 +287,27 @@ fn set_names_are_digests_of_identity_family_and_networks() {
         assert_ne!(other, set.name);
     }
     for invalid in [
-        "docker_src_0123456789abcdef_v5",
-        "docker_src_0123456789ABCDEF_v4",
-        "docker_src_0123456789abcde_v4",
-        "other_0123456789abcdef_v4",
+        "docker_src_0123456789abcdef_v5_a",
+        "docker_src_0123456789ABCDEF_v4_a",
+        "docker_src_0123456789abcde_v4_a",
+        "other_0123456789abcdef_v4_a",
+        // No slot, or a third one.
+        "docker_src_0123456789abcdef_v4",
+        "docker_src_0123456789abcdef_v4_c",
+        "docker_src_0123456789abcdef_v4_ab",
+        "docker_src_0123456789abcdef_v4_",
+        "docker_src_0123456789abcdef_v4_a_b",
     ] {
         assert_eq!(docker_source_set_family(invalid), None, "{invalid}");
+        assert_eq!(docker_source_split_name(invalid), None, "{invalid}");
     }
     assert_eq!(
-        docker_source_set_family("docker_src_0123456789abcdef_v6"),
+        docker_source_set_family("docker_src_0123456789abcdef_v6_b"),
         Some(AddressFamily::Ipv6)
+    );
+    assert_eq!(
+        docker_source_base_family("docker_src_0123456789abcdef_v4_a"),
+        None
     );
 }
 

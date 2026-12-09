@@ -29,11 +29,17 @@
 # (nsenter), so they also work while dockerd is stopped.
 #
 # Stale elements admit, so the service's own end is a scenario too (audit
-# H1): `systemctl stop` (SIGTERM: the watcher deletes the elements, then
-# ExecStopPost runs `docker-sync --flush`) and SIGKILL of the main process
-# (the watcher cannot run anything: only ExecStopPost empties the set; the
-# scenario holds Restart= off with a runtime drop-in so the empty set can be
-# observed before systemd would start it again).
+# H1), and since the owner decision of 2026-12-09 nothing deletes an element:
+# docker-sync only ADDS timed elements, alternating between the two sets of
+# an owned pair, and what it stops justifying expires on its own within the
+# element timeout. `systemctl stop` (SIGTERM) and SIGKILL of the main
+# process (the scenario holds Restart= off with a runtime drop-in so the
+# expiry can be observed before systemd would start it again) both leave the
+# kernel to empty the pair; the scenario measures it against the remaining
+# lease sampled after the writer is confirmed gone. A healthy watcher keeps
+# the allowed container admitted without a gap while it renews across the
+# pair (a probe at least every 2 s for more than 60 s, zero failures), and no
+# docker-sync batch or journal line deletes anything.
 
 v2_src_network=issue65-src
 v2_src_bridge=mfw-src0
@@ -91,17 +97,22 @@ v2_src_expect() {
         || die "the connection to $address:$port is not proved $expectation: $name ($(<"$evidence/$name.verdict"))"
 }
 
-# The elements of the owned docker: source set, sorted, one per line.
+# The addresses held by either set of the owned docker: source pair, sorted,
+# one per line (an address counts if listed in either: docker-sync renews by
+# adding it to the other set).
 v2_src_elements() {
     vm_ssh sudo nft --json list table inet manyfw | python3 -c '
 import json, sys
 sets = [e["set"] for e in json.load(sys.stdin)["nftables"] if "set" in e]
-if len(sets) != 1 or not sets[0]["name"].startswith("docker_src_"):
-    raise SystemExit(f"expected one docker: source set, found {sets!r}")
+names = sorted(s["name"] for s in sets)
+if len(sets) != 2 or not names[0].startswith("docker_src_") \
+        or names[0][:-2] != names[1][:-2] or [n[-2:] for n in names] != ["_a", "_b"]:
+    raise SystemExit(f"expected one docker: source set pair, found {names!r}")
 # A set with flags timeout lists each element as an object with its
 # timeout and the time left; a plain string is accepted as well.
-for element in sorted(e["elem"]["val"] if isinstance(e, dict) else e
-                      for e in sets[0].get("elem", [])):
+held = {e["elem"]["val"] if isinstance(e, dict) else e
+        for s in sets for e in s.get("elem", [])}
+for element in sorted(held):
     print(element)'
 }
 
@@ -281,42 +292,50 @@ if len(sets) != 1 or sets[0]["identity"] != "docker:issue65-src-allowed" \
 PY
 }
 
-# The owned table declares the set (ipv4_addr, no flags) and its input and
-# forward rules match it.
 v2_src_assert_owned_layout() {
     local snapshot=$1 name=$2
     python3 - "$snapshot" <<'PY' || die "owned table lacks the docker: source layout: $name"
 import json, sys
 entries = json.load(open(sys.argv[1], encoding="utf-8")).get("nftables", [])
 sets = [e["set"] for e in entries if isinstance(e, dict) and "set" in e]
-if len(sets) != 1 or sets[0].get("type") != "ipv4_addr" \
-        or not sets[0]["name"].startswith("docker_src_") \
-        or sets[0].get("flags") != ["timeout"] or sets[0].get("timeout") != 30:
-    raise SystemExit(f"unexpected sets (the owned shape is ipv4_addr, flags timeout, timeout 30): {sets!r}")
-reference = "@" + sets[0]["name"]
-chains = sorted(e["rule"]["chain"] for e in entries if isinstance(e, dict) and "rule" in e
-                and any(item.get("match", {}).get("right") == reference
-                        for item in e["rule"]["expr"]))
-if chains != ["forward", "input"]:
-    raise SystemExit(f"the set is not matched by one input and one forward rule: {chains!r}")
-# The forward rule excludes the Docker bridges as output interface (and the
-# input rule matches no output interface).
+names = sorted(s["name"] for s in sets)
+if len(sets) != 2 or not names[0].startswith("docker_src_") \
+        or names[0][:-2] != names[1][:-2] or [n[-2:] for n in names] != ["_a", "_b"]:
+    raise SystemExit(f"expected one owned set pair (_a, _b): {names!r}")
+for owned in sets:
+    if owned.get("type") != "ipv4_addr" or owned.get("flags") != ["timeout"] \
+            or owned.get("timeout") != 30:
+        raise SystemExit(f"unexpected set (the owned shape is ipv4_addr, flags timeout, timeout 30): {owned!r}")
+references = {"@" + name: name[-1] for name in names}
+matched = {}
 for entry in entries:
     if not (isinstance(entry, dict) and "rule" in entry):
         continue
     rule = entry["rule"]
-    if not any(item.get("match", {}).get("right") == reference for item in rule["expr"]):
+    hits = [item["match"]["right"] for item in rule["expr"]
+            if item.get("match", {}).get("right") in references]
+    if not hits:
         continue
+    if len(hits) != 1:
+        raise SystemExit(f"a rule matches more than one set of the pair: {hits!r}")
+    matched.setdefault(rule["chain"], []).append(references[hits[0]])
+    # The forward rule excludes the Docker bridges as output interface (and
+    # the input rule matches no output interface).
     exclusions = [item["match"]["right"] for item in rule["expr"]
                   if item.get("match", {}).get("op") == "!="
                   and item["match"].get("left") == {"meta": {"key": "oifname"}}]
     if rule["chain"] == "forward":
-        names = exclusions[0] if len(exclusions) == 1 else None
-        names = names["set"] if isinstance(names, dict) else [names]
-        if "docker0" not in names:
+        names_out = exclusions[0] if len(exclusions) == 1 else None
+        names_out = names_out["set"] if isinstance(names_out, dict) else [names_out]
+        if "docker0" not in names_out:
             raise SystemExit(f"the forward rule does not exclude the Docker bridges: {exclusions!r}")
     elif exclusions:
         raise SystemExit(f"the input rule excludes output interfaces: {exclusions!r}")
+# Every source accept is emitted twice: one rule per set of the pair, in
+# each of the input and forward chains.
+if {chain: sorted(slots) for chain, slots in matched.items()} != \
+        {"forward": ["a", "b"], "input": ["a", "b"]}:
+    raise SystemExit(f"the pair is not matched by one input and one forward rule per set: {matched!r}")
 PY
 }
 
@@ -407,7 +426,7 @@ v2_src_wait_writer_gone() {
     die "the killed docker-sync writer did not exit (MainPID=$pid, $state): $name"
 }
 
-# The longest remaining lease among the set's live elements and the guest's
+# The longest remaining lease among the pair's live elements and the guest's
 # monotonic seconds (/proc/uptime), read in one guest call so both describe
 # the same instant, whatever the SSH round trip costs. Taken only after the
 # writer is confirmed gone: nothing can refresh a lease after it.
@@ -418,9 +437,9 @@ listing = json.loads(subprocess.run(
     ["nft", "--json", "list", "table", "inet", "manyfw"],
     check=True, capture_output=True, text=True).stdout)
 sets = [e["set"] for e in listing["nftables"] if "set" in e]
-if len(sets) != 1:
-    raise SystemExit(f"expected one docker: source set, found {sets!r}")
-left = [e["elem"]["expires"] for e in sets[0].get("elem", [])
+if len(sets) != 2:
+    raise SystemExit(f"expected one docker: source set pair, found {sets!r}")
+left = [e["elem"]["expires"] for s in sets for e in s.get("elem", [])
         if isinstance(e, dict) and "expires" in e.get("elem", {})]
 if not left:
     raise SystemExit("no live element with an expiry")
@@ -436,18 +455,53 @@ v2_src_disable_restart() {
     vm_ssh sudo systemctl daemon-reload
 }
 
-# Masks the unit's ExecStopPost= (a runtime drop-in), so nothing that runs
-# when the main process dies can empty the set: only the kernel can.
-v2_src_disable_stop_post() {
-    vm_ssh sudo install -d -m 0755 /run/systemd/system/manyfw-docker-sync.service.d || return
-    vm_ssh sudo bash -c "printf '[Service]\nExecStopPost=\n' >/run/systemd/system/manyfw-docker-sync.service.d/issue65-no-stop-post.conf" || return
+v2_src_allow_restart() {
+    vm_ssh sudo rm -f /run/systemd/system/manyfw-docker-sync.service.d/issue65-no-restart.conf || return
     vm_ssh sudo systemctl daemon-reload
 }
 
-v2_src_allow_restart() {
-    vm_ssh sudo rm -f /run/systemd/system/manyfw-docker-sync.service.d/issue65-no-restart.conf \
-        /run/systemd/system/manyfw-docker-sync.service.d/issue65-no-stop-post.conf || return
-    vm_ssh sudo systemctl daemon-reload
+# Probes the allowed container's connection to the host service every 0.5 s
+# for `seconds` seconds from inside its network namespace, in one guest
+# call (so the probe rate does not depend on SSH round trips), and fails the
+# scenario on a single failed attempt, a probe gap over 2 s, or fewer than
+# half the possible attempts: the healthy watcher must keep the container
+# admitted without a gap while it renews across the pair.
+v2_src_probe_continuously() {
+    local name=$1 seconds=$2 pid=$3 address=$4
+    vm_ssh sudo nsenter "--net=/proc/$pid/ns/net" python3 -I -c '
+import json, socket, sys, time
+host, port, seconds, own = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
+expected = f"host {own}"
+attempts, failures, longest_gap = 0, [], 0.0
+start = last = time.monotonic()
+while time.monotonic() - start < seconds:
+    attempted = time.monotonic()
+    longest_gap = max(longest_gap, attempted - last)
+    last = attempted
+    attempts += 1
+    try:
+        with socket.create_connection((host, port), timeout=1.5) as connection:
+            data = connection.recv(256).decode("ascii", "replace").strip()
+        if not data.startswith(expected):
+            failures.append([round(attempted - start, 2), f"unexpected answer {data!r}"])
+    except OSError as error:
+        failures.append([round(attempted - start, 2), str(error)])
+    time.sleep(max(0.0, 0.5 - (time.monotonic() - attempted)))
+print(json.dumps({"attempts": attempts, "failures": failures,
+                  "longest_gap_seconds": round(longest_gap, 3),
+                  "duration_seconds": round(time.monotonic() - start, 1)}))
+' "$v2_src_gateway" "$v2_src_host_port" "$seconds" "$address" \
+        >"$evidence/$name-continuous-probe.json" 2>"$evidence/$name-continuous-probe.stderr" \
+        || die "the continuous probe could not run: $name ($(<"$evidence/$name-continuous-probe.stderr"))"
+    python3 - "$evidence/$name-continuous-probe.json" "$seconds" <<'PY' \
+        || die "the allowed container was not admitted continuously: $name ($(<"$evidence/$name-continuous-probe.json"))"
+import json, sys
+result = json.load(open(sys.argv[1], encoding="utf-8"))
+seconds = float(sys.argv[2])
+if result["failures"] or result["longest_gap_seconds"] > 2.0 or result["attempts"] < seconds / 2 \
+        or result["duration_seconds"] < seconds:
+    sys.exit(1)
+PY
 }
 
 v2_docker_source_scenario() {
@@ -462,7 +516,7 @@ v2_docker_source_scenario() {
     # Timeout rollback: the unconfirmed plan is in force once docker-sync
     # fills its set, then the deadline restores the checkpoint (the v1
     # baseline: no set) exactly.
-    # A long deadline: docker-sync fills the set within its 10 s resync,
+    # A long deadline: docker-sync fills the set within its 5 s step,
     # then four probes run, before the deadline rolls back.
     output=$(apply_plan "/tmp/issue65-plan-$name.json" 120)
     save_apply "$name-pending-apply" "$output"
@@ -503,11 +557,12 @@ v2_docker_source_scenario() {
     mark v2_docker_source_allow_and_deny Passed
 
     # Recreate, address reuse, readdress: the dead container's address is
-    # deleted, a container of another identity reusing it is denied, and
-    # the recreated container's new address is synced.
+    # not renewed and expires within the element timeout (nothing deletes
+    # it), a container of another identity reusing it once it is gone is
+    # denied, and the recreated container's new address is synced.
     current_stage=v2_docker_source_recreate_readdress_reuse
     vm_ssh sudo docker rm --force "$v2_src_allowed" >/dev/null
-    v2_src_wait_elements "$name-after-removal" ""
+    v2_src_wait_elements_within "$name-after-removal" "" "$(scaled 50)"
     v2_src_run "$v2_src_reuse" "$v2_src_reuse" "$v2_src_allowed_address"
     v2_src_wait_elements "$name-reused" ""
     v2_src_expect closed "$name-reuse-host" "$(v2_src_pid "$v2_src_reuse")" \
@@ -521,80 +576,60 @@ v2_docker_source_scenario() {
     mark v2_docker_source_recreate_readdress_reuse Passed
 
     # The Docker daemon stops (its containers kept by live-restore): the
-    # event stream breaks and docker-sync empties the set, so the allowed
-    # container is denied; Docker back, the set is refilled.
-    current_stage=v2_docker_source_daemon_stop_flushes
+    # event stream breaks and docker-sync renews nothing (it deletes nothing
+    # either), so the pair expires on its own within the element timeout
+    # and the allowed container is then denied; Docker back, the pair is
+    # refilled.
+    current_stage=v2_docker_source_daemon_stop_expires
     allowed=$(v2_src_pid "$v2_src_allowed")
     vm_ssh sudo systemctl stop docker.socket docker.service
-    v2_src_wait_elements "$name-daemon-stopped" ""
+    v2_src_wait_elements_within "$name-daemon-stopped" "" "$(scaled 50)"
     v2_src_expect closed "$name-daemon-stopped-host" "$allowed" "$v2_src_gateway" "$v2_src_host_port"
     v2_src_expect closed "$name-daemon-stopped-backend" "$allowed" "$v2_src_backend" "$v2_src_backend_port"
     vm_ssh sudo systemctl is-active --quiet manyfw-docker-sync.service \
-        || die "docker-sync stopped with Docker instead of keeping the set empty"
+        || die "docker-sync stopped with Docker instead of staying up without renewing"
     vm_ssh sudo systemctl start docker.socket docker.service
     v2_src_wait_elements "$name-daemon-restarted" "$v2_src_readdressed"
     v2_src_probe_active "$name-daemon-restarted"
-    mark v2_docker_source_daemon_stop_flushes Passed
+    mark v2_docker_source_daemon_stop_expires Passed
 
     # The synchroniser service stops (audit H1: a stale element keeps
-    # admitting): SIGTERM makes the watcher delete the elements before it
-    # exits and ExecStopPost runs the element-only flush, so nothing stays
-    # admitted and the allowed container is denied both destinations;
-    # started again, the set is refilled.
-    current_stage=v2_docker_source_service_stop_flushes
+    # admitting): SIGTERM makes the watcher exit without touching the sets
+    # (there is no flush and no stop hook), so what it added expires on its
+    # own within the element timeout and the allowed container is then
+    # denied both destinations; started again, the pair is refilled.
+    current_stage=v2_docker_source_service_stop_expires
     vm_ssh sudo systemctl stop manyfw-docker-sync.service
-    v2_src_wait_elements "$name-service-stopped" ""
     if vm_ssh sudo systemctl is-active --quiet manyfw-docker-sync.service; then
         die "the docker-sync service is active after systemctl stop"
     fi
+    v2_src_wait_elements_within "$name-service-stopped" "" "$(scaled 50)"
     allowed=$(v2_src_pid "$v2_src_allowed")
     v2_src_expect closed "$name-service-stopped-host" "$allowed" "$v2_src_gateway" "$v2_src_host_port"
     v2_src_expect closed "$name-service-stopped-backend" "$allowed" "$v2_src_backend" "$v2_src_backend_port"
-    v2_src_journal_has "$name-service-stopped" "emptied the docker: source sets (stop requested)" \
-        || die "the stopped watcher did not report emptying the sets on SIGTERM: $name"
+    v2_src_journal_has "$name-service-stopped" "stop requested; the docker: source sets expire within the element timeout" \
+        || die "the stopped watcher did not report leaving the sets to expire: $name"
     vm_ssh sudo systemctl start manyfw-docker-sync.service
     v2_src_wait_elements "$name-service-restarted" "$v2_src_readdressed"
     v2_src_probe_active "$name-service-restarted"
-    mark v2_docker_source_service_stop_flushes Passed
+    mark v2_docker_source_service_stop_expires Passed
 
-    # The watcher is killed (SIGKILL: it can run nothing): the unit's
-    # ExecStopPost flush empties the set. Restart= is held off so the empty
-    # set is observable; the service result must be `signal`, and the
-    # journal must show the flush (not the watcher's SIGTERM path).
-    current_stage=v2_docker_source_service_kill_flushes
+    # The kernel-enforced lifetime (audit): the watcher is killed (SIGKILL:
+    # it can run nothing) with Restart= held off, so nothing at all can
+    # touch the pair, and every element expires on its own. The service
+    # result must be `signal`; with the writer confirmed gone, one guest
+    # call samples the longest remaining lease and the guest's clock, and the
+    # pair must empty when that lease runs out: no earlier, and no later
+    # than it plus a small margin, never past the fixed element timeout plus
+    # the margin. No flush exists (the journal since the kill has no line
+    # about emptying anything), and the allowed container is then denied.
+    current_stage=v2_docker_source_service_kill_expires
     v2_src_disable_restart || die "cannot hold the docker-sync service from restarting"
-    vm_ssh sudo systemctl kill --signal=SIGKILL --kill-whom=main manyfw-docker-sync.service
-    v2_src_wait_elements "$name-service-killed" ""
-    result=$(vm_ssh systemctl show --property=Result --value manyfw-docker-sync.service) \
-        || die "cannot read the docker-sync service result"
-    printf '%s\n' "$result" >"$evidence/$name-service-killed-result.txt"
-    [[ "$result" == signal ]] \
-        || die "the docker-sync service was not killed by a signal (result: $result): $name"
-    v2_src_journal_has "$name-service-killed" "emptied the docker: source sets (docker-sync --flush)" \
-        || die "ExecStopPost did not report emptying the sets after SIGKILL: $name"
-    allowed=$(v2_src_pid "$v2_src_allowed")
-    v2_src_expect closed "$name-service-killed-host" "$allowed" "$v2_src_gateway" "$v2_src_host_port"
-    v2_src_expect closed "$name-service-killed-backend" "$allowed" "$v2_src_backend" "$v2_src_backend_port"
-    v2_src_allow_restart || die "cannot restore the docker-sync service restart policy"
-    vm_ssh sudo systemctl reset-failed manyfw-docker-sync.service || true
-    vm_ssh sudo systemctl start manyfw-docker-sync.service
-    v2_src_wait_elements "$name-service-killed-restarted" "$v2_src_readdressed"
-    v2_src_probe_active "$name-service-killed-restarted"
-    mark v2_docker_source_service_kill_flushes Passed
-
-    # The kernel-enforced lifetime (audit): with the unit's ExecStopPost=
-    # masked and Restart= held off, a killed watcher leaves nothing that can
-    # empty the set, and every element still expires on its own within the
-    # element timeout (30 s) plus a margin. No flush runs (the journal has
-    # none since the kill), and the allowed container is then denied.
-    current_stage=v2_docker_source_service_kill_expires_without_flush
-    v2_src_disable_restart || die "cannot hold the docker-sync service from restarting"
-    v2_src_disable_stop_post || die "cannot mask the docker-sync ExecStopPost"
     v2_src_wait_elements "$name-service-expiry-filled" "$v2_src_readdressed"
     since=$(vm_ssh date '+%Y-%m-%d %H:%M:%S') || die "cannot read the guest clock"
     vm_ssh sudo systemctl kill --signal=SIGKILL --kill-whom=main manyfw-docker-sync.service
     # The writer must be gone before the lease is sampled: until it is, a
-    # refresh may still land and the sample would not be the last lease. One
+    # renewal may still land and the sample would not be the last lease. One
     # guest call then reads the remaining lease and the guest's clock.
     v2_src_wait_writer_gone "$name-service-expired"
     sample=$(v2_src_lease_and_uptime) \
@@ -604,13 +639,13 @@ v2_docker_source_scenario() {
     killed_at=${sample##* }
     v2_src_wait_elements_within "$name-service-expired" "" "$(scaled 50)"
     empty_at=$(vm_ssh cat /proc/uptime | cut -d' ' -f1) || die "cannot read the guest uptime: $name"
-    # The set emptied by itself, when the last lease ran out: no earlier (a
-    # flush would be faster), and no later than that lease plus a small
-    # margin, and never past the fixed element timeout plus the margin. The
-    # guest's own clock measures it; the numbers are evidence.
+    # The pair emptied by itself, when the last lease ran out: no earlier,
+    # and no later than that lease plus a small margin, and never past the
+    # fixed element timeout plus the margin. The guest's own clock measures
+    # it; the numbers are evidence.
     python3 - "$lease" "$killed_at" "$empty_at" \
         >"$evidence/$name-service-expired-timing.json" <<'PY' \
-        || die "the set did not expire when its last lease ran out: $name ($(<"$evidence/$name-service-expired-timing.json"))"
+        || die "the pair did not expire when its last lease ran out: $name ($(<"$evidence/$name-service-expired-timing.json"))"
 import json, sys
 lease, killed, empty = float(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
 elapsed = empty - killed
@@ -628,19 +663,59 @@ PY
     vm_ssh sudo journalctl -u manyfw-docker-sync.service --no-pager --output=cat \
         --since "$since" >"$evidence/$name-service-expired-docker-sync.log" 2>&1 \
         || die "the docker-sync journal cannot be read: $name"
-    if grep -qF -e "emptied the docker: source sets" -e "docker-sync --flush" \
-        "$evidence/$name-service-expired-docker-sync.log"; then
-        die "a flush ran after the kill; the set did not expire by itself: $name"
+    if grep -qiE -e "emptied|flush|deleted" "$evidence/$name-service-expired-docker-sync.log"; then
+        die "something emptied or deleted after the kill; the pair did not expire by itself: $name"
     fi
     allowed=$(v2_src_pid "$v2_src_allowed")
     v2_src_expect closed "$name-service-expired-host" "$allowed" "$v2_src_gateway" "$v2_src_host_port"
     v2_src_expect closed "$name-service-expired-backend" "$allowed" "$v2_src_backend" "$v2_src_backend_port"
-    v2_src_allow_restart || die "cannot restore the docker-sync service units"
+    v2_src_allow_restart || die "cannot restore the docker-sync service restart policy"
     vm_ssh sudo systemctl reset-failed manyfw-docker-sync.service || true
     vm_ssh sudo systemctl start manyfw-docker-sync.service
     v2_src_wait_elements "$name-service-expired-restarted" "$v2_src_readdressed"
     v2_src_probe_active "$name-service-expired-restarted"
-    mark v2_docker_source_service_kill_expires_without_flush Passed
+    mark v2_docker_source_service_kill_expires Passed
+
+    # A healthy watcher keeps the allowed container admitted without a gap
+    # on the guest's real kernel: renewal is an add to the other set of the
+    # pair (never a delete, never a re-add), so a refresh gap would show as
+    # a failed probe. More than 60 s (two renewal rounds and more), a probe
+    # every 0.5 s from inside the container, zero failures. The journal must
+    # show adds to both sets of the pair (the alternation really happened).
+    current_stage=v2_docker_source_healthy_watcher_continuous
+    allowed=$(v2_src_pid "$v2_src_allowed")
+    since=$(vm_ssh date '+%Y-%m-%d %H:%M:%S') || die "cannot read the guest clock"
+    v2_src_probe_continuously "$name-healthy" "$(scaled 70)" "$allowed" "$v2_src_readdressed"
+    vm_ssh sudo journalctl -u manyfw-docker-sync.service --no-pager --output=cat \
+        --since "$since" >"$evidence/$name-healthy-docker-sync.log" 2>&1 \
+        || die "the docker-sync journal cannot be read: $name"
+    for slot in _a _b; do
+        grep -qE "submitted docker_src_[0-9a-f]{16}_v4${slot}: added $v2_src_readdressed" \
+            "$evidence/$name-healthy-docker-sync.log" \
+            || die "no renewal reached the $slot set during the healthy window: $name"
+    done
+    mark v2_docker_source_healthy_watcher_continuous Passed
+
+    # Nothing ever deletes (owner decision, 2026-12-09): the unit has no
+    # stop hook, `docker-sync --flush` is not a mode, and neither the whole
+    # journal of the service nor any archived nft batch holds a delete of an
+    # element (the production batch archive is also validated to hold none).
+    current_stage=v2_docker_source_never_deletes
+    hook=$(vm_ssh systemctl show --property=ExecStopPost --value manyfw-docker-sync.service) \
+        || die "cannot read the docker-sync stop hooks"
+    [[ -z "$hook" ]] || die "the docker-sync unit has a stop hook ($hook): $name"
+    if vm_ssh sudo /usr/bin/manyfw docker-sync --flush >"$evidence/$name-flush-mode.txt" 2>&1; then
+        die "docker-sync --flush exists: $name"
+    fi
+    vm_ssh sudo journalctl -u manyfw-docker-sync.service --no-pager --output=cat \
+        >"$evidence/$name-docker-sync-full.log" 2>&1 \
+        || die "the docker-sync journal cannot be read: $name"
+    if grep -qiE -e "deleted|emptied|emptying|flush" "$evidence/$name-docker-sync-full.log"; then
+        die "the docker-sync journal reports a deletion or a flush: $name"
+    fi
+    grep -qE "submitted docker_src_[0-9a-f]{16}_v4_[ab]: added " "$evidence/$name-docker-sync-full.log" \
+        || die "the docker-sync journal shows no submitted add (the check proves nothing): $name"
+    mark v2_docker_source_never_deletes Passed
 
     # The confirmed plan is now the checkpoint: the suite's v1 baseline left
     # unconfirmed removes the set while pending; at its deadline the

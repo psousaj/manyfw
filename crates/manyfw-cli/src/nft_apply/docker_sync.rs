@@ -1,44 +1,46 @@
 //! `manyfw docker-sync --watch` (ADR-0007 4.6, #65 stage 5).
 //!
-//! Keeps the elements of ManyFW's owned `docker:` source sets
-//! (`docker_src_<digest>_v4`/`_v6` in `inet manyfw`) equal to the addresses
-//! of the identities' running containers on the planned networks, inside
-//! the planned subnets. It follows Docker's event stream and resynchronises
-//! on every event and periodically (a table Apply or rollback replaced, a
-//! bridge deleted without an event).
+//! Keeps the elements of ManyFW's owned `docker:` source set pairs
+//! (`docker_src_<digest>_v4_a`/`_v4_b`, `_v6_a`/`_v6_b` in `inet manyfw`)
+//! covering the addresses of the identities' running containers on the
+//! planned networks, inside the planned subnets. It follows Docker's event
+//! stream and looks again on every event and every [`STEP_INTERVAL`].
 //!
-//! What it may write is fixed: a batch of `add element` and `delete
-//! element` commands on owned `docker_src_*` sets the live, verified owned
-//! table declares, and nothing else ([`validate_sync_document`]); emptying
-//! a set ("flushing" it, ADR-0007 4.6) deletes its live elements, so no
-//! `flush` command is ever submitted. Elements come
-//! from a plan the live table verifies against (elements aside), recorded
-//! under this build's recovery semantics; without one, or when Docker is
-//! unreachable, the event stream breaks, a planned bridge disappears, or a
-//! planned network is recreated, every set is flushed: nobody is admitted
-//! (fail closed). Each step reads the live table, decides, and submits
-//! under the transaction lock, so it never interleaves with a
-//! transaction's checkpoint, apply, or rollback; when the lock is held it
-//! retries shortly instead. Rollback and verification exclude the
-//! elements, so a sync never makes the owned table look changed.
+//! **It only ever adds** (owner decision, 2026-12-09). The one command it may
+//! submit is `add element` with an explicit timeout, on an owned
+//! `docker_src_*` set the live, verified owned table declares
+//! ([`validate_sync_document`]); no `delete`, no `flush`, no other object, on
+//! any path: no flush on a stop signal, on a reconnect, on repeated failure
+//! or on drift, and no `--flush` mode, so nothing docker-sync does can remove
+//! or shorten an element of a table that is not ManyFW's after all. What it
+//! stops justifying simply expires: every element is added with a timeout of
+//! at most the sets' fixed 30 seconds ([`lease_timeout`], anchored to the
+//! observation it came from), and the kernel removes it when it runs out.
 //!
-//! Stale elements admit, so every way the service can end or fail empties
-//! the sets (audit H1: availability, never exposure): SIGTERM and SIGINT
-//! delete the elements before exit; `manyfw docker-sync --flush` is the
-//! one-shot the init systems run after the service stopped or crashed
-//! (systemd `ExecStopPost=`, OpenRC `stop_post`); a step that cannot even
-//! read its inputs (records, Docker) decides an empty state, and after
-//! [`FAILED_STEPS_BEFORE_EMERGENCY`] consecutive failed steps the readable
-//! plain-address elements of every `docker_src_*` set are deleted whatever
-//! the ownership check says. All of these write only `delete element`
-//! of plain addresses on sets named `docker_src_<16 hex>_v4`/`_v6` of
-//! `inet manyfw`, under the transaction lock, and never `flush`.
+//! **Renewal is an add to the other set of the pair.** An address present in
+//! neither set is added to one; present in exactly one with at most
+//! [`RENEW_THRESHOLD`] seconds left, added to the other (where the listing
+//! shows it absent); present in both, left alone ([`renewal_adds`]). It never
+//! adds to a set that already holds the address, so a kernel before 6.12
+//! (which ignores such an `add`) and one from 6.12 (which would update the
+//! timeout) behave identically, and a refresh needs no delete.
+//!
+//! Elements come from a plan the live table verifies against (elements
+//! aside), recorded under this build's recovery semantics; without one, or
+//! when Docker cannot be observed, a planned bridge disappears, a planned
+//! network is recreated, or a namespace is shared, the affected addresses are
+//! simply not renewed. Each step reads the live table, decides, and submits
+//! under the transaction lock, so it never interleaves with a transaction's
+//! checkpoint, apply, or rollback; when the lock is held it retries shortly
+//! instead (a step is short, and the lock is never waited for). Rollback and
+//! verification exclude the elements, so a sync never makes the owned table
+//! look changed.
 
 use super::{
     LiveLinks, NftBackend, OWNERSHIP_DOMAIN, STORE, TABLE, TxResult, backend_error,
     discover_live_docker, record_has_current_recovery_semantics, verify_owned_table_json,
 };
-use manyfw_core::backend::{AddressFamily, DockerSourceSet, SetElements};
+use manyfw_core::backend::{AddressFamily, DockerSourceSet, SetElements, SetSlot};
 use manyfw_core::transaction::{
     FileStore, TransactionError, TransactionPlan, TransactionRecord, TransactionStore,
 };
@@ -50,18 +52,18 @@ use std::time::{Duration, Instant};
 
 /// The transaction-lock owner docker-sync records.
 pub(crate) const SYNC_OWNER: &str = "manyfw-docker-sync";
-/// A full resynchronisation at least this often, events or not.
-pub(crate) const RESYNC_INTERVAL: Duration = Duration::from_secs(10);
-/// Retry after the transaction lock was held by someone else.
+/// A step at least this often, events or not: well inside the renewal
+/// threshold, which is well inside the element timeout.
+pub(crate) const STEP_INTERVAL: Duration =
+    Duration::from_secs(manyfw_core::backend::DOCKER_SOURCE_STEP_SECS);
+/// An address held by one set only is added to the other when this many
+/// seconds or fewer remain.
+pub(crate) const RENEW_THRESHOLD: u32 = manyfw_core::backend::DOCKER_SOURCE_RENEW_THRESHOLD_SECS;
+/// Retry after the transaction lock was held by someone else, or a step
+/// failed.
 pub(crate) const BUSY_RETRY: Duration = Duration::from_secs(1);
 /// Wait before reconnecting to an unreachable Docker.
 pub(crate) const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
-/// Consecutive failed steps after which every readable plain-address element
-/// of the owned sets is deleted whatever the ownership check says.
-pub(crate) const FAILED_STEPS_BEFORE_EMERGENCY: usize = 3;
-/// A flush at exit or by `--flush` retries a held lock this many times,
-/// [`BUSY_RETRY`] apart (a transaction's own steps are short).
-pub(crate) const FLUSH_LOCK_ATTEMPTS: usize = 20;
 /// The longest the live event wait goes without looking for a stop signal.
 const STOP_POLL: Duration = Duration::from_secs(1);
 
@@ -85,11 +87,37 @@ fn element_address(element: &Value, family: AddressFamily) -> Option<IpAddr> {
         .filter(|address| address.is_ipv4() == (family == AddressFamily::Ipv4))
 }
 
-/// The elements of every owned `docker:` source set a verified owned-table
-/// listing declares, by set name. A set whose elements are not plain
-/// addresses of its family is refused (it is not a set docker-sync wrote).
-pub(crate) fn source_set_elements(listing: &Value) -> TxResult<BTreeMap<String, BTreeSet<IpAddr>>> {
-    let mut sets = BTreeMap::new();
+/// The address and the remaining seconds one element of a listed owned set
+/// holds, as nft lists it (`expires`; `None` when none is listed, which a
+/// renewal reads as due). `None` for anything that is not an address of the
+/// family.
+fn element_state(element: &Value, family: AddressFamily) -> Option<(IpAddr, Option<u32>)> {
+    let address = element_address(element, family)?;
+    let expires = element
+        .get("elem")
+        .and_then(|elem| elem.get("expires"))
+        .and_then(Value::as_u64)
+        .map(|seconds| u32::try_from(seconds).unwrap_or(u32::MAX));
+    Some((address, expires))
+}
+
+/// The addresses of one set of a pair, each with its remaining seconds.
+pub(crate) type SetState = BTreeMap<IpAddr, Option<u32>>;
+
+/// One owned pair as listed: its family and what each of its two sets holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LivePair {
+    pub(crate) family: AddressFamily,
+    pub(crate) a: SetState,
+    pub(crate) b: SetState,
+}
+
+/// The owned `docker:` source set pairs a verified owned-table listing
+/// declares, by the pair's base name (the plan's set name). A set whose
+/// elements are not plain addresses of its family is refused (it is not a
+/// set docker-sync wrote), and so is a pair that lacks one of its two sets.
+pub(crate) fn source_pairs(listing: &Value) -> TxResult<BTreeMap<String, LivePair>> {
+    let mut pairs: BTreeMap<String, (AddressFamily, [Option<SetState>; 2])> = BTreeMap::new();
     for set in listing["nftables"]
         .as_array()
         .ok_or_else(|| backend_error("ManyFW JSON lacks nftables objects"))?
@@ -97,25 +125,39 @@ pub(crate) fn source_set_elements(listing: &Value) -> TxResult<BTreeMap<String, 
         .filter_map(|object| object.get("set"))
     {
         let name = set["name"].as_str().unwrap_or_default();
-        let family = manyfw_core::backend::docker_source_set_family(name)
+        let (base, slot) = manyfw_core::backend::docker_source_split_name(name)
             .filter(|_| set["family"] == "inet" && set["table"] == TABLE)
             .ok_or_else(|| {
                 backend_error("the owned table declares a set that is not a docker: source set")
             })?;
-        let mut elements = BTreeSet::new();
+        let family = manyfw_core::backend::docker_source_base_family(base)
+            .expect("a split name has a base of a family");
+        let mut elements = SetState::new();
         for element in set["elem"].as_array().into_iter().flatten() {
-            let address = element_address(element, family).ok_or_else(|| {
+            let (address, expires) = element_state(element, family).ok_or_else(|| {
                 backend_error(&format!(
                     "set {name} holds an element that is not an address of its family"
                 ))
             })?;
-            elements.insert(address);
+            elements.insert(address, expires);
         }
-        if sets.insert(name.to_owned(), elements).is_some() {
+        let entry = pairs
+            .entry(base.to_owned())
+            .or_insert((family, [None, None]));
+        let place = &mut entry.1[usize::from(slot == SetSlot::B)];
+        if place.replace(elements).is_some() {
             return Err(backend_error(&format!("set {name} is declared twice")));
         }
     }
-    Ok(sets)
+    pairs
+        .into_iter()
+        .map(|(base, (family, [a, b]))| match (a, b) {
+            (Some(a), Some(b)) => Ok((base, LivePair { family, a, b })),
+            _ => Err(backend_error(&format!(
+                "the pair {base} does not have both of its sets"
+            ))),
+        })
+        .collect()
 }
 
 /// Whether `set` (a listed `set` object) is declared exactly as Apply adds an
@@ -187,28 +229,81 @@ fn positive_source_lookups(expr: &Value, name: &str, family: AddressFamily) -> u
         .count()
 }
 
-/// The owned sets' plain-address elements by set name, with a note for each
-/// element left alone.
-type FlushTargets = (BTreeMap<String, BTreeSet<IpAddr>>, Vec<String>);
+/// Every owned set reference in `value` (a string `@docker_src_…`).
+fn owned_set_mentions(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            let owned = text
+                .strip_prefix('@')
+                .filter(|name| name.starts_with(manyfw_core::backend::DOCKER_SOURCE_SET_PREFIX));
+            if let Some(name) = owned {
+                found.push(name.to_owned());
+            }
+        }
+        Value::Array(items) => items
+            .iter()
+            .for_each(|item| owned_set_mentions(item, found)),
+        Value::Object(fields) => fields
+            .values()
+            .for_each(|item| owned_set_mentions(item, found)),
+        _ => {}
+    }
+}
 
-/// What the flush paths (`--flush`, the stop and failure fallbacks) may
-/// delete: the plain-address elements of the owned `docker:` source sets of
-/// a listing of `inet manyfw`, by set name, with a note for each element left
-/// alone. Ownership is required before anything is read for deletion, so a
-/// listing that is not ManyFW's refuses (`Err`, with the reason) rather than
-/// being flushed by name:
+/// `value` with every reference to a set of the pair `base` replaced by
+/// `@base`, so the rules of the two sets can be compared.
+fn normalised_reference(value: &Value, base: &str) -> Value {
+    match value {
+        Value::String(text) => {
+            let matches = SetSlot::BOTH.iter().any(|slot| {
+                *text
+                    == format!(
+                        "@{}",
+                        manyfw_core::backend::docker_source_slot_name(base, *slot)
+                    )
+            });
+            if matches {
+                Value::String(format!("@{base}"))
+            } else {
+                value.clone()
+            }
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| normalised_reference(item, base))
+                .collect(),
+        ),
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, item)| (key.clone(), normalised_reference(item, base)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// The reference validator every write of docker-sync (and the checkpoint
+/// grammar) goes through, on a listing of `inet manyfw`: whether the owned
+/// sets it holds are ManyFW's to add to. Nothing is submitted when it
+/// refuses (`Err`, with the reason). A listing with no `docker_src_*` set has
+/// nothing to add to (`Ok`), whatever else it holds; the rest of the table is
+/// verified separately.
 ///
-/// - the listing must be of the `inet manyfw` table carrying ManyFW's
-///   ownership marker (exactly one such table object);
+/// - exactly one table object, `inet manyfw`, carrying ManyFW's ownership
+///   marker;
 /// - each set named like an owned one is declared with the owned shape
-///   ([`owned_set_shape`]);
-/// - each such set is referenced by at least one rule and only by ManyFW's
-///   own INPUT/FORWARD accepts (`manyfw-rule-v1-` comment, accept verdict).
-///
-/// A listing with no `docker_src_*` set has nothing to flush (`Ok`, empty),
-/// whatever else it holds. It does not verify the rest of the table: the
-/// fallback runs precisely when the full verification fails.
-pub(crate) fn owned_flush_targets(listing: &Value) -> Result<FlushTargets, String> {
+///   ([`owned_set_shape`]), once, and its pair is complete (both `_a` and
+///   `_b` declared);
+/// - each such set is referenced by at least one rule, and only by ManyFW's
+///   own INPUT/FORWARD accepts (`manyfw-rule-v1-` comment, accept verdict),
+///   each mentioning exactly one owned set, exactly once, as a positive
+///   same-family source-address lookup (`ip saddr @set`, never negated,
+///   never another field or header, never nested);
+/// - the pair is symmetric: every such rule has exactly one twin, identical
+///   but for the other set of the pair (same chain, comment and expression).
+pub(crate) fn owned_pair_check(listing: &Value) -> Result<(), String> {
     let objects = listing["nftables"]
         .as_array()
         .ok_or_else(|| "the ManyFW table listing has no nftables objects".to_owned())?;
@@ -222,7 +317,7 @@ pub(crate) fn owned_flush_targets(listing: &Value) -> Result<FlushTargets, Strin
         .filter_map(|object| object.get("set"))
         .any(named_like_owned)
     {
-        return Ok((BTreeMap::new(), Vec::new()));
+        return Ok(());
     }
     let tables = objects
         .iter()
@@ -236,11 +331,10 @@ pub(crate) fn owned_flush_targets(listing: &Value) -> Result<FlushTargets, Strin
         || table["comment"] != super::TABLE_MARKER
     {
         return Err(format!(
-            "the inet {TABLE} table does not carry ManyFW's ownership marker: its docker_src_* sets are not ManyFW's to empty"
+            "the inet {TABLE} table does not carry ManyFW's ownership marker: its docker_src_* sets are not ManyFW's to add to"
         ));
     }
-    let mut sets: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
-    let mut notes = Vec::new();
+    let mut declared = BTreeSet::new();
     for set in objects
         .iter()
         .filter_map(|object| object.get("set"))
@@ -250,9 +344,11 @@ pub(crate) fn owned_flush_targets(listing: &Value) -> Result<FlushTargets, Strin
         let family = manyfw_core::backend::docker_source_set_family(name)
             .filter(|family| owned_set_shape(set, *family))
             .ok_or_else(|| {
-                format!("set {name} is not declared with the owned shape (type, flags timeout)")
+                format!(
+                    "set {name} is not declared with the owned shape (a pair's `_a`/`_b` set, type, flags timeout)"
+                )
             })?;
-        if sets.contains_key(name) {
+        if !declared.insert(name.to_owned()) {
             return Err(format!("set {name} is declared twice"));
         }
         let reference = format!("@{name}");
@@ -261,12 +357,10 @@ pub(crate) fn owned_flush_targets(listing: &Value) -> Result<FlushTargets, Strin
             if !mentions_set(&rule["expr"], &reference) {
                 continue;
             }
-            // One reference validator for every deletion path: the set is
-            // referenced only as a positive same-family source-address
-            // lookup (`ip saddr @set`, never negated, never another field)
-            // in a ManyFW-owned accept: a set a drop uses, or a negated
-            // match, is not a set whose emptying only narrows admissions.
-            let positive_only = mention_count(&rule["expr"], &reference) == 1
+            let mut mentions = Vec::new();
+            owned_set_mentions(&rule["expr"], &mut mentions);
+            let positive_only = mentions.len() == 1
+                && mention_count(&rule["expr"], &reference) == 1
                 && positive_source_lookups(&rule["expr"], name, family) == 1;
             let owned_accept = positive_only
                 && matches!(rule["chain"].as_str(), Some("input" | "forward"))
@@ -281,7 +375,7 @@ pub(crate) fn owned_flush_targets(listing: &Value) -> Result<FlushTargets, Strin
                     .is_some_and(|verdict| *verdict == json!({"accept":null}));
             if !owned_accept {
                 return Err(format!(
-                    "set {name} is referenced by a rule that is not one of ManyFW's own INPUT/FORWARD accepts matching it only as a positive source address (`saddr @set`)"
+                    "set {name} is referenced by a rule that is not one of ManyFW's own INPUT/FORWARD accepts matching exactly one owned set only as a positive source address (`saddr @set`)"
                 ));
             }
             referenced = true;
@@ -289,19 +383,55 @@ pub(crate) fn owned_flush_targets(listing: &Value) -> Result<FlushTargets, Strin
         if !referenced {
             return Err(format!("set {name} is referenced by no ManyFW rule"));
         }
-        let elements = sets.entry(name.to_owned()).or_default();
-        for element in set["elem"].as_array().into_iter().flatten() {
-            match element_address(element, family) {
-                Some(address) => {
-                    elements.insert(address);
-                }
-                None => notes.push(format!(
-                    "set {name} holds an element that is not a plain address of its family; left in place"
-                )),
-            }
+    }
+    pair_symmetry(objects, &declared)
+}
+
+/// The pair rules: every declared set has its twin declared, and every rule
+/// referencing a set has exactly one twin referencing the other set of the
+/// pair (chain, comment and everything else equal).
+pub(crate) fn pair_symmetry(objects: &[Value], declared: &BTreeSet<String>) -> Result<(), String> {
+    for name in declared {
+        let (base, slot) = manyfw_core::backend::docker_source_split_name(name)
+            .ok_or_else(|| format!("set {name} is not an owned set"))?;
+        let twin = manyfw_core::backend::docker_source_slot_name(base, slot.other());
+        if !declared.contains(&twin) {
+            return Err(format!("set {name} is declared without its twin {twin}"));
         }
     }
-    Ok((sets, notes))
+    let mut groups: BTreeMap<String, [usize; 2]> = BTreeMap::new();
+    for rule in objects.iter().filter_map(|object| object.get("rule")) {
+        let mut mentions = Vec::new();
+        owned_set_mentions(&rule["expr"], &mut mentions);
+        let [name] = mentions.as_slice() else {
+            if mentions.is_empty() {
+                continue;
+            }
+            return Err("a rule references more than one owned set".to_owned());
+        };
+        let (base, slot) = manyfw_core::backend::docker_source_split_name(name)
+            .ok_or_else(|| format!("a rule references {name}, which is not an owned set"))?;
+        // The members of an interface-name set are listed in nft's order,
+        // which carries no meaning: the twins are compared with them sorted
+        // (as every canonical form holds them).
+        let mut expr = normalised_reference(&rule["expr"], base);
+        for statement in expr.as_array_mut().into_iter().flatten() {
+            if let Some(matcher) = statement.get_mut("match") {
+                super::sort_interface_set_members(matcher);
+            }
+        }
+        let key = format!("{}|{}|{}|{expr}", rule["chain"], rule["comment"], base);
+        groups.entry(key).or_default()[usize::from(slot == SetSlot::B)] += 1;
+    }
+    for (key, [a, b]) in groups {
+        if a != 1 || b != 1 {
+            return Err(format!(
+                "a rule matching a source set pair is not emitted exactly once per set ({a} for _a, {b} for _b): {}",
+                key.split('|').take(2).collect::<Vec<_>>().join(" ")
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn set_reference(name: &str) -> Value {
@@ -334,81 +464,95 @@ pub(crate) fn lease_timeout(age: Duration) -> Option<u32> {
     fixed.checked_sub(spent).filter(|timeout| *timeout > 0)
 }
 
-/// The one atomic batch that makes each live set hold its `desired`
-/// elements: for every set whose elements differ, `delete element` of the
-/// live elements it must lose, then `add element` of those it lacks, each
-/// with `lease` as its timeout ([`lease_timeout`]; `None` adds and refreshes
-/// nothing, only deletes what is no longer wanted). With `refresh`, every live element that
-/// stays is deleted and added again in the same batch, which restarts its
-/// timeout (a refresh; the batch is atomic, so there is no instant at which
-/// it is absent). No `flush`: emptying a set deletes its live elements, and a
-/// set changed since it was read fails the whole batch (nft refuses to
-/// delete an absent element). `None` when every set already holds them and
-/// nothing is refreshed.
-pub(crate) fn sync_document(
-    live: &BTreeMap<String, BTreeSet<IpAddr>>,
+/// The elements docker-sync adds this step, by set name: each desired address
+/// absent from both sets of its pair goes into one (`_a`); one held by
+/// exactly one set with at most [`RENEW_THRESHOLD`] seconds left (or no
+/// expiry listed) goes into the other; one held by both is left alone. An
+/// address is never added to a set the listing shows it in (a kernel before
+/// 6.12 ignores such an `add`, a later one would update it: it is never
+/// relied on), and nothing is ever deleted: an address no longer desired is
+/// not renewed and expires. `lease` of `None` (an observation too old to
+/// lease from) adds nothing.
+pub(crate) fn renewal_adds(
+    pairs: &BTreeMap<String, LivePair>,
     desired: &BTreeMap<String, BTreeSet<IpAddr>>,
-    refresh: bool,
+    lease: Option<u32>,
+) -> BTreeMap<String, BTreeSet<IpAddr>> {
+    let mut adds: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
+    if lease.is_none() {
+        return adds;
+    }
+    for (base, pair) in pairs {
+        for address in desired.get(base).into_iter().flatten() {
+            let into = match (pair.a.get(address), pair.b.get(address)) {
+                (None, None) => Some(SetSlot::A),
+                (Some(left), None) => left
+                    .is_none_or(|left| left <= RENEW_THRESHOLD)
+                    .then_some(SetSlot::B),
+                (None, Some(left)) => left
+                    .is_none_or(|left| left <= RENEW_THRESHOLD)
+                    .then_some(SetSlot::A),
+                (Some(_), Some(_)) => None,
+            };
+            if let Some(slot) = into {
+                adds.entry(manyfw_core::backend::docker_source_slot_name(base, slot))
+                    .or_default()
+                    .insert(*address);
+            }
+        }
+    }
+    adds
+}
+
+/// The one atomic batch of this step: an `add element` per set that gains
+/// addresses, each with `lease` as its timeout ([`lease_timeout`]). `None`
+/// when there is nothing to add. Only ever `add`: there is no delete and no
+/// flush in a batch docker-sync submits ([`validate_sync_document`] refuses
+/// one).
+pub(crate) fn sync_document(
+    adds: &BTreeMap<String, BTreeSet<IpAddr>>,
+    families: &BTreeMap<String, AddressFamily>,
     lease: Option<u32>,
 ) -> TxResult<Option<String>> {
+    let Some(lease) = lease else {
+        return Ok(None);
+    };
     let mut commands = Vec::new();
-    for (name, current) in live {
-        let wanted = desired.get(name).cloned().unwrap_or_default();
-        let (lose, gain) = if lease.is_none() {
-            // No lease to give: only what is no longer wanted goes.
-            (
-                current.difference(&wanted).copied().collect::<Vec<_>>(),
-                Vec::new(),
-            )
-        } else if refresh {
-            (
-                current.iter().copied().collect::<Vec<_>>(),
-                wanted.iter().copied().collect::<Vec<_>>(),
-            )
-        } else {
-            (
-                current.difference(&wanted).copied().collect::<Vec<_>>(),
-                wanted.difference(current).copied().collect::<Vec<_>>(),
-            )
-        };
-        if !lose.is_empty() {
-            let mut element = set_reference(name);
-            element["elem"] = json!(lose.iter().map(ToString::to_string).collect::<Vec<_>>());
-            commands.push(json!({"delete": {"element": element}}));
+    for (name, gain) in adds {
+        if gain.is_empty() {
+            continue;
         }
-        if !gain.is_empty() {
-            let mut element = set_reference(name);
-            element["elem"] = json!(
-                gain.iter()
-                    .map(|address| timed_element(address, lease.unwrap_or_default()))
-                    .collect::<Vec<_>>()
-            );
-            commands.push(json!({"add": {"element": element}}));
-        }
+        let mut element = set_reference(name);
+        element["elem"] = json!(
+            gain.iter()
+                .map(|address| timed_element(address, lease))
+                .collect::<Vec<_>>()
+        );
+        commands.push(json!({"add": {"element": element}}));
     }
     if commands.is_empty() {
         return Ok(None);
     }
     let document = serde_json::to_string(&json!({"nftables":commands}))
         .map_err(|error| backend_error(&format!("cannot serialize nftables JSON: {error}")))?;
-    validate_sync_document(&document, live)?;
+    validate_sync_document(&document, families)?;
     Ok(Some(document))
 }
 
-/// The guard on everything docker-sync submits: only `add element` and
-/// `delete element` commands, each on an owned `docker:` source set of
-/// `inet manyfw` that the live table declares (`live`): a delete of plain
-/// addresses of the set's family, an add of `{"elem":{"val":address,
-/// "timeout":<1 to the fixed element timeout>}}` of the set's family. Anything
-/// else (a flush, a set or rule declaration, another table, another
-/// timeout) refuses before nft runs.
+/// The guard on everything docker-sync submits: only `add element` commands,
+/// each on an owned `docker:` source set of `inet manyfw` that the live table
+/// declares (`families`: its set names and their address families), of
+/// `{"elem":{"val":address,"timeout":<1 to the fixed element timeout>}}`
+/// elements of the set's family. Anything else (a delete, a flush, a set or
+/// rule declaration, another table, another timeout, a plain element
+/// without one) refuses before nft runs.
 pub(crate) fn validate_sync_document(
     document: &str,
-    live: &BTreeMap<String, BTreeSet<IpAddr>>,
+    families: &BTreeMap<String, AddressFamily>,
 ) -> TxResult<()> {
     let refused = || {
         backend_error(
-            "a docker-sync batch may only add and delete elements of owned docker: source sets",
+            "a docker-sync batch may only add timed elements to owned docker: source sets",
         )
     };
     let value: Value = serde_json::from_str(document).map_err(|_| refused())?;
@@ -425,18 +569,21 @@ pub(crate) fn validate_sync_document(
             .filter(|fields| fields.len() == 1)
             .and_then(|fields| fields.iter().next())
             .ok_or_else(refused)?;
+        if verb != "add" {
+            return Err(refused());
+        }
         let target = object
             .as_object()
             .filter(|fields| fields.len() == 1)
             .and_then(|fields| fields.get("element"))
             .ok_or_else(refused)?;
         let name = target["name"].as_str().ok_or_else(refused)?;
-        let family = manyfw_core::backend::docker_source_set_family(name)
+        let family = families
+            .get(name)
+            .copied()
             .filter(|_| {
-                matches!(verb.as_str(), "add" | "delete")
-                    && target["family"] == "inet"
+                target["family"] == "inet"
                     && target["table"] == TABLE
-                    && live.contains_key(name)
                     && target.as_object().is_some_and(|map| {
                         map.keys()
                             .all(|key| ["family", "table", "name", "elem"].contains(&key.as_str()))
@@ -447,337 +594,32 @@ pub(crate) fn validate_sync_document(
             .as_array()
             .filter(|elements| !elements.is_empty())
             .ok_or_else(refused)?;
+        // `{"elem":{"val":address,"timeout":N}}`, exactly.
         let valid = |element: &Value| -> bool {
-            if verb == "delete" {
-                // A plain address.
-                element.as_str().is_some() && element_address(element, family).is_some()
-            } else {
-                // `{"elem":{"val":address,"timeout":N}}`, exactly.
-                element
-                    .as_object()
-                    .filter(|fields| fields.len() == 1)
-                    .and_then(|fields| fields.get("elem"))
-                    .and_then(Value::as_object)
-                    .is_some_and(|elem| {
-                        elem.len() == 2
-                            && elem
-                                .get("timeout")
-                                .and_then(Value::as_u64)
-                                .is_some_and(|timeout| {
-                                    (1..=u64::from(
-                                        manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS,
-                                    ))
-                                        .contains(&timeout)
-                                })
-                            && element_address(element, family).is_some()
-                    })
-            }
+            element
+                .as_object()
+                .filter(|fields| fields.len() == 1)
+                .and_then(|fields| fields.get("elem"))
+                .and_then(Value::as_object)
+                .is_some_and(|elem| {
+                    elem.len() == 2
+                        && elem
+                            .get("timeout")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|timeout| {
+                                (1..=u64::from(
+                                    manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS,
+                                ))
+                                    .contains(&timeout)
+                            })
+                        && element_address(element, family).is_some()
+                })
         };
         if !elements.iter().all(valid) {
             return Err(refused());
         }
     }
     Ok(())
-}
-
-/// The plan whose layout the live owned table is, elements aside: a record
-/// created under this build's recovery semantics whose plan the listing
-/// verifies against. A set's name is the digest of its definition, so every
-/// such plan defines the live sets the same way.
-fn applied_plan(records: &[TransactionRecord], listing: &Value) -> Option<TransactionPlan> {
-    records
-        .iter()
-        .filter(|record| record_has_current_recovery_semantics(record))
-        .find(|record| NftBackend::verify_interrupted_plan(&record.plan, listing).is_ok())
-        .map(|record| record.plan.clone())
-}
-
-/// What docker-sync knows of Docker for one step: the observation and this
-/// namespace's links, or why nothing can be admitted.
-pub(crate) type Observation =
-    Result<(manyfw_core::docker::DockerDiscoveryResult, LiveLinks), String>;
-
-/// The elements each live set should hold, with notes for the log: the
-/// planned definition of a set (from the plan the live table verifies
-/// against) and the observation decide; any doubt flushes it.
-pub(crate) fn desired_elements(
-    live: &BTreeMap<String, BTreeSet<IpAddr>>,
-    plan: Option<&TransactionPlan>,
-    observation: &Observation,
-) -> (BTreeMap<String, BTreeSet<IpAddr>>, Vec<String>) {
-    let mut notes = Vec::new();
-    let mut desired = BTreeMap::new();
-    let operations = plan
-        .map(|plan| {
-            plan.operations
-                .iter()
-                .filter_map(|operation| operation.planned_operation.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let definitions = manyfw_core::backend::docker_source_sets(&operations)
-        .into_iter()
-        .map(|set| (set.name.clone(), set))
-        .collect::<BTreeMap<_, DockerSourceSet>>();
-    // The output interface exclusion each set's FORWARD allow was planned
-    // with: a Docker bridge created since is not in it.
-    let bounds = manyfw_core::backend::docker_source_forward_bounds(&operations);
-    for name in live.keys() {
-        let elements = match (definitions.get(name), observation) {
-            (_, Err(reason)) => {
-                notes.push(format!("flushing {name}: {reason}"));
-                BTreeSet::new()
-            }
-            (None, Ok(_)) => {
-                notes.push(format!(
-                    "flushing {name}: no transaction of this build's recovery semantics planned the live ManyFW table"
-                ));
-                BTreeSet::new()
-            }
-            (Some(_), Ok((_, Err(reason)))) => {
-                notes.push(format!(
-                    "flushing {name}: this namespace's links cannot be read: {reason}"
-                ));
-                BTreeSet::new()
-            }
-            (Some(set), Ok((docker, Ok((interfaces, addresses))))) => {
-                match manyfw_core::backend::desired_set_elements(
-                    set,
-                    docker,
-                    interfaces,
-                    addresses,
-                    bounds.get(name).map_or(&[], Vec::as_slice),
-                ) {
-                    SetElements::Admit { elements, refused } => {
-                        notes.extend(
-                            refused
-                                .into_iter()
-                                .map(|refused| format!("not admitting {refused} into {name}")),
-                        );
-                        elements
-                    }
-                    SetElements::Flush { reason } => {
-                        notes.push(format!("flushing {name}: {reason}"));
-                        BTreeSet::new()
-                    }
-                }
-            }
-        };
-        desired.insert(name.clone(), elements);
-    }
-    (desired, notes)
-}
-
-/// What docker-sync needs from the host; a fake drives the tests.
-pub(crate) trait SyncHost {
-    fn docker(&mut self) -> manyfw_core::docker::DockerDiscoveryResult;
-    fn links(&mut self) -> LiveLinks;
-    /// Takes the transaction lock without waiting: `Busy` when a
-    /// transaction (or its nft batch) holds it.
-    fn lock(&mut self) -> TxResult<()>;
-    fn unlock(&mut self);
-    /// The live, verified owned-table listing, elements included; `None`
-    /// when the table does not exist.
-    fn owned_listing(&mut self) -> TxResult<Option<Value>>;
-    /// The live `inet manyfw` listing as nft prints it, without the
-    /// ownership check (the emergency flush reads set names and elements
-    /// from it and acts on nothing else); `None` when the table does not
-    /// exist.
-    fn raw_listing(&mut self) -> TxResult<Option<Value>>;
-    /// Whether SIGTERM or SIGINT arrived.
-    fn stop_requested(&mut self) -> bool {
-        false
-    }
-    /// Why this process should no longer run: the executable it runs is no
-    /// longer the installed one (replaced by an upgrade, or removed). The
-    /// watcher then empties the sets and exits so the init system starts the
-    /// installed build: an old watcher must not keep writing leases under the
-    /// semantics of a build that was replaced (a recovery-semantics handoff).
-    fn executable_replaced(&mut self) -> Option<String> {
-        None
-    }
-    /// A monotonic reading (time since an arbitrary start): when elements
-    /// were last refreshed. A fake drives the tests.
-    fn monotonic(&mut self) -> Duration;
-    fn records(&mut self) -> TxResult<Vec<TransactionRecord>>;
-    /// Submits a validated batch, under the lock.
-    fn submit(&mut self, document: &str) -> TxResult<()>;
-    fn log(&mut self, message: &str);
-}
-
-/// The result of one synchronisation step.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Step {
-    /// The sets hold what they should (`written`: a batch was submitted).
-    Synced { written: bool },
-    /// The transaction lock was held; nothing was read or written.
-    Busy,
-    /// The step failed; nothing is known to be written.
-    Failed(String),
-}
-
-/// When docker-sync last refreshed the elements of the owned sets, and
-/// whether the lock was contended since: every element carries the fixed
-/// kernel timeout ([`manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS`]),
-/// so a watcher that is gone or blocked leaves nothing admitted for longer
-/// than that, and a healthy one refreshes every element at least every
-/// [`REFRESH_INTERVAL`] and immediately after it finally takes a lock that
-/// was held against it.
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct Refresh {
-    last: Option<Duration>,
-    after_contention: bool,
-}
-
-/// Refresh at least this often (well inside the element timeout).
-pub(crate) const REFRESH_INTERVAL: Duration =
-    Duration::from_secs(manyfw_core::backend::DOCKER_SOURCE_REFRESH_SECS);
-
-impl Refresh {
-    /// Whether every element is due a refresh at `now`.
-    pub(crate) fn due(&self, now: Duration) -> bool {
-        self.after_contention
-            || self
-                .last
-                .is_none_or(|last| now.saturating_sub(last) >= REFRESH_INTERVAL)
-    }
-
-    /// How long the event wait may last at `now`: the resync interval, but
-    /// never past the next refresh.
-    pub(crate) fn wait(&self, now: Duration) -> Duration {
-        match self.last {
-            Some(last) if !self.after_contention => RESYNC_INTERVAL
-                .min(REFRESH_INTERVAL.saturating_sub(now.saturating_sub(last)))
-                .max(Duration::from_millis(100)),
-            _ => RESYNC_INTERVAL,
-        }
-    }
-
-    /// The elements were refreshed (or there were none to refresh) at `now`.
-    fn refreshed(&mut self, now: Duration) {
-        self.last = Some(now);
-        self.after_contention = false;
-    }
-
-    /// A new stream starts: every element is due.
-    pub(crate) fn reset(&mut self) {
-        self.last = None;
-    }
-}
-
-/// One step: observe Docker (outside the lock: the daemon may be slow),
-/// then under the transaction lock read the live owned table, decide, and
-/// submit. `flush` (Docker unreachable, the event stream broken) empties
-/// every set instead of observing Docker. The lock is taken without
-/// waiting; the refresh decision is made once it is held.
-pub(crate) fn sync_once(
-    host: &mut impl SyncHost,
-    flush: Option<&str>,
-    refresh: &mut Refresh,
-) -> Step {
-    // The observation's clock starts here: it is what every lease is
-    // anchored to, however long the collection and the wait for the lock
-    // take.
-    let observed_at = host.monotonic();
-    let observation: Observation = match flush {
-        Some(reason) => Err(reason.to_owned()),
-        None => Ok((host.docker(), host.links())),
-    };
-    match host.lock() {
-        Ok(()) => {}
-        Err(TransactionError::Busy) => {
-            refresh.after_contention = true;
-            return Step::Busy;
-        }
-        Err(error) => return Step::Failed(format!("cannot take the transaction lock: {error}")),
-    }
-    let now = host.monotonic();
-    let due = refresh.due(now);
-    let result = sync_locked(host, &observation, due, observed_at);
-    host.unlock();
-    match result {
-        Ok((written, leased)) => {
-            // Refreshed means every element got a new lease from an
-            // observation that began at `observed_at`: the next refresh is
-            // due REFRESH_INTERVAL after it, so the time spent collecting
-            // is part of the budget.
-            if due && leased {
-                refresh.refreshed(observed_at);
-            }
-            Step::Synced { written }
-        }
-        Err(TransactionError::Backend(message)) if message.starts_with("REFUSED: ") => {
-            Step::Failed(message["REFUSED: ".len()..].to_owned())
-        }
-        Err(error) => Step::Failed(error.to_string()),
-    }
-}
-
-/// One locked step: whether a batch was written, and whether the elements
-/// that stay were given a new lease (an observation too old to lease from
-/// gives none).
-fn sync_locked(
-    host: &mut impl SyncHost,
-    observation: &Observation,
-    refresh: bool,
-    observed_at: Duration,
-) -> TxResult<(bool, bool)> {
-    let Some(listing) = host.owned_listing()? else {
-        return Ok((false, true));
-    };
-    verify_owned_table_json(&listing)?;
-    let live = source_set_elements(&listing)?;
-    if live.is_empty() {
-        return Ok((false, true));
-    }
-    // Every deletion path goes through the one reference validator, the
-    // ordinary step included: the general ownership check accepts shapes
-    // (a ManyFW drop that references the set) whose elements it must never
-    // touch. Refused: nothing is submitted, whatever the desired state.
-    if let Err(reason) = owned_flush_targets(&listing) {
-        return Err(TransactionError::Backend(format!("REFUSED: {reason}")));
-    }
-    // Records that cannot be read plan nothing: every set is emptied (the
-    // same as no plan of this build), never left as it was.
-    let records = host.records().unwrap_or_else(|error| {
-        host.log(&format!(
-            "cannot read the transaction records ({error}): nothing can be admitted"
-        ));
-        Vec::new()
-    });
-    let plan = applied_plan(&records, &listing);
-    let (desired, notes) = desired_elements(&live, plan.as_ref(), observation);
-    for note in &notes {
-        host.log(note);
-    }
-    // Leases are anchored to the observation: from one older than the bound
-    // nothing is added or refreshed (a container that went away while it was
-    // collected is never admitted again), and each element's timeout is the
-    // fixed one less the observation's age. The age is read here, as late as
-    // userspace can (after the listing, the verification, the validator, the
-    // record scan, and the decision, immediately before the batch is built
-    // and handed to nft), not when the lock was taken: those steps take time
-    // too. What is left unbounded is the kernel's commit instant after nft has
-    // the batch; the whole-second rounding up of the age is the only slack
-    // against it.
-    let age = host.monotonic().saturating_sub(observed_at);
-    let lease = lease_timeout(age);
-    if lease.is_none() && desired.values().any(|elements| !elements.is_empty()) {
-        host.log(&format!(
-            "the Docker observation is {} s old: adding and refreshing nothing from it",
-            age.as_secs()
-        ));
-    }
-    let Some(document) = sync_document(&live, &desired, refresh, lease)? else {
-        return Ok((false, lease.is_some()));
-    };
-    host.submit(&document)?;
-    // What was submitted, not what was wanted: the lines are read back from
-    // the batch itself.
-    for line in describe_submission(&document) {
-        host.log(&line);
-    }
-    Ok((true, lease.is_some()))
 }
 
 /// One log line per element command of a submitted batch: the set, the verb
@@ -828,110 +670,233 @@ pub(crate) fn describe_submission(document: &str) -> Vec<String> {
     lines
 }
 
-/// The emergency flush under the lock, held: deletes every readable
-/// plain-address element of the owned `docker_src_*` sets of `inet manyfw`,
-/// from the listing as nft prints it, with element deletes only, after
-/// [`owned_flush_targets`] has established ownership (the marker, the owned
-/// set shape, only ManyFW's own accepts referencing it); a listing that is
-/// not provably ManyFW's is refused with nothing submitted. Returns how many
-/// elements it deleted.
-fn emergency_locked(host: &mut impl SyncHost) -> TxResult<usize> {
-    let Some(listing) = host.raw_listing()? else {
-        return Ok(0);
+/// The plan whose layout the live owned table is, elements aside: a record
+/// created under this build's recovery semantics whose plan the listing
+/// verifies against. A set's name is the digest of its definition, so every
+/// such plan defines the live sets the same way.
+fn applied_plan(records: &[TransactionRecord], listing: &Value) -> Option<TransactionPlan> {
+    records
+        .iter()
+        .filter(|record| record_has_current_recovery_semantics(record))
+        .find(|record| NftBackend::verify_interrupted_plan(&record.plan, listing).is_ok())
+        .map(|record| record.plan.clone())
+}
+
+/// What docker-sync knows of Docker for one step: the observation and this
+/// namespace's links (or why they are unavailable).
+pub(crate) type Observation = (manyfw_core::docker::DockerDiscoveryResult, LiveLinks);
+
+/// The addresses each live pair should hold, by the pair's base name, with
+/// notes for the log: the planned definition of a pair (from the plan the
+/// live table verifies against) and the observation decide; any doubt makes
+/// the pair's desired set empty, which renews nothing (it deletes nothing:
+/// what the pair holds expires on its own).
+pub(crate) fn desired_elements(
+    pairs: &BTreeMap<String, LivePair>,
+    plan: Option<&TransactionPlan>,
+    observation: &Observation,
+) -> (BTreeMap<String, BTreeSet<IpAddr>>, Vec<String>) {
+    let mut notes = Vec::new();
+    let mut desired = BTreeMap::new();
+    let operations = plan
+        .map(|plan| {
+            plan.operations
+                .iter()
+                .filter_map(|operation| operation.planned_operation.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let definitions = manyfw_core::backend::docker_source_sets(&operations)
+        .into_iter()
+        .map(|set| (set.name.clone(), set))
+        .collect::<BTreeMap<_, DockerSourceSet>>();
+    // The output interface exclusion each set's FORWARD allow was planned
+    // with: a Docker bridge created since is not in it.
+    let bounds = manyfw_core::backend::docker_source_forward_bounds(&operations);
+    let (docker, links) = observation;
+    for name in pairs.keys() {
+        let elements = match (definitions.get(name), links) {
+            (None, _) => {
+                notes.push(format!(
+                    "not renewing {name}: no transaction of this build's recovery semantics planned the live ManyFW table"
+                ));
+                BTreeSet::new()
+            }
+            (Some(_), Err(reason)) => {
+                notes.push(format!(
+                    "not renewing {name}: this namespace's links cannot be read: {reason}"
+                ));
+                BTreeSet::new()
+            }
+            (Some(set), Ok((interfaces, addresses))) => {
+                match manyfw_core::backend::desired_set_elements(
+                    set,
+                    docker,
+                    interfaces,
+                    addresses,
+                    bounds.get(name).map_or(&[], Vec::as_slice),
+                ) {
+                    SetElements::Admit { elements, refused } => {
+                        notes.extend(
+                            refused
+                                .into_iter()
+                                .map(|refused| format!("not admitting {refused} into {name}")),
+                        );
+                        elements
+                    }
+                    SetElements::Flush { reason } => {
+                        notes.push(format!("not renewing {name}: {reason}"));
+                        BTreeSet::new()
+                    }
+                }
+            }
+        };
+        desired.insert(name.clone(), elements);
+    }
+    (desired, notes)
+}
+
+/// What docker-sync needs from the host; a fake drives the tests.
+pub(crate) trait SyncHost {
+    fn docker(&mut self) -> manyfw_core::docker::DockerDiscoveryResult;
+    fn links(&mut self) -> LiveLinks;
+    /// Takes the transaction lock without waiting: `Busy` when a
+    /// transaction (or its nft batch) holds it.
+    fn lock(&mut self) -> TxResult<()>;
+    fn unlock(&mut self);
+    /// The live, verified owned-table listing, elements included; `None`
+    /// when the table does not exist.
+    fn owned_listing(&mut self) -> TxResult<Option<Value>>;
+    /// Whether SIGTERM or SIGINT arrived.
+    fn stop_requested(&mut self) -> bool {
+        false
+    }
+    /// Why this process should no longer run: the executable it runs is no
+    /// longer the installed one (replaced by an upgrade, or removed). The
+    /// watcher then exits so the init system starts the installed build: an
+    /// old watcher must not keep writing leases under the semantics of a
+    /// build that was replaced (a recovery-semantics handoff).
+    fn executable_replaced(&mut self) -> Option<String> {
+        None
+    }
+    /// A monotonic reading (time since an arbitrary start): when the
+    /// observation began. A fake drives the tests.
+    fn monotonic(&mut self) -> Duration;
+    fn records(&mut self) -> TxResult<Vec<TransactionRecord>>;
+    /// Submits a validated batch, under the lock.
+    fn submit(&mut self, document: &str) -> TxResult<()>;
+    fn log(&mut self, message: &str);
+}
+
+/// The result of one synchronisation step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The pairs hold what they should (`written`: a batch was submitted).
+    Synced { written: bool },
+    /// The transaction lock was held; nothing was read or written.
+    Busy,
+    /// The step failed; nothing is known to be written.
+    Failed(String),
+}
+
+/// One step: observe Docker (outside the lock: the daemon may be slow), then
+/// under the transaction lock read the live owned table, decide, and submit.
+/// The lock is taken without waiting. The step returns `Step::Synced` with
+/// the observation's start, which the watcher schedules the next step from.
+pub(crate) fn sync_once(host: &mut impl SyncHost) -> Step {
+    // The observation's clock starts here: it is what every lease is
+    // anchored to, however long the collection and the wait for the lock
+    // take.
+    let observed_at = host.monotonic();
+    let observation: Observation = (host.docker(), host.links());
+    match host.lock() {
+        Ok(()) => {}
+        Err(TransactionError::Busy) => return Step::Busy,
+        Err(error) => return Step::Failed(format!("cannot take the transaction lock: {error}")),
+    }
+    let result = sync_locked(host, &observation, observed_at);
+    host.unlock();
+    match result {
+        Ok(written) => Step::Synced { written },
+        Err(TransactionError::Backend(message)) if message.starts_with("REFUSED: ") => {
+            Step::Failed(message["REFUSED: ".len()..].to_owned())
+        }
+        Err(error) => Step::Failed(error.to_string()),
+    }
+}
+
+/// One locked step: whether a batch was written.
+fn sync_locked(
+    host: &mut impl SyncHost,
+    observation: &Observation,
+    observed_at: Duration,
+) -> TxResult<bool> {
+    let Some(listing) = host.owned_listing()? else {
+        return Ok(false);
     };
-    let (live, notes) = match owned_flush_targets(&listing) {
-        Ok(targets) => targets,
-        Err(reason) => return Err(TransactionError::Backend(format!("REFUSED: {reason}"))),
-    };
+    verify_owned_table_json(&listing)?;
+    let pairs = source_pairs(&listing)?;
+    if pairs.is_empty() {
+        return Ok(false);
+    }
+    // The one reference validator, before anything is written: the general
+    // ownership check accepts shapes (a ManyFW drop that references a set)
+    // whose elements must never be added to. Refused: nothing is submitted,
+    // whatever the desired state.
+    if let Err(reason) = owned_pair_check(&listing) {
+        return Err(TransactionError::Backend(format!("REFUSED: {reason}")));
+    }
+    // Records that cannot be read plan nothing: nothing is renewed.
+    let records = host.records().unwrap_or_else(|error| {
+        host.log(&format!(
+            "cannot read the transaction records ({error}): nothing is renewed"
+        ));
+        Vec::new()
+    });
+    let plan = applied_plan(&records, &listing);
+    let (desired, notes) = desired_elements(&pairs, plan.as_ref(), observation);
     for note in &notes {
         host.log(note);
     }
-    let deleted = live.values().map(BTreeSet::len).sum();
-    let Some(document) = sync_document(&live, &BTreeMap::new(), false, None)? else {
-        return Ok(0);
+    // Leases are anchored to the observation: from one older than the bound
+    // nothing is added (a container that went away while it was collected is
+    // never admitted again), and each element's timeout is the fixed one less
+    // the observation's age. The age is read here, as late as userspace can
+    // (after the listing, the verification, the validator, the record scan,
+    // and the decision, immediately before the batch is built and handed to
+    // nft), not when the lock was taken: those steps take time too. What is
+    // left unbounded is the kernel's commit instant after nft has the batch;
+    // the whole-second rounding up of the age is the only slack against it.
+    let age = host.monotonic().saturating_sub(observed_at);
+    let lease = lease_timeout(age);
+    if lease.is_none() && desired.values().any(|elements| !elements.is_empty()) {
+        host.log(&format!(
+            "the Docker observation is {} s old: adding nothing from it",
+            age.as_secs()
+        ));
+    }
+    let adds = renewal_adds(&pairs, &desired, lease);
+    let families = pairs
+        .iter()
+        .flat_map(|(base, pair)| {
+            SetSlot::BOTH.map(|slot| {
+                (
+                    manyfw_core::backend::docker_source_slot_name(base, slot),
+                    pair.family,
+                )
+            })
+        })
+        .collect::<BTreeMap<_, _>>();
+    let Some(document) = sync_document(&adds, &families, lease)? else {
+        return Ok(false);
     };
     host.submit(&document)?;
-    Ok(deleted)
-}
-
-/// What one emergency flush attempt came to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Flushed {
-    /// Done: how many elements were deleted (none: nothing was admitted).
-    Done(usize),
-    /// The transaction lock was held; nothing was read or written.
-    Busy,
-    /// The lock cannot be taken at all (the recovery store is unusable):
-    /// waiting changes nothing.
-    NoLock(String),
-    /// Reading or deleting failed (nft refused the batch, the listing was
-    /// unreadable); a retry may succeed.
-    Failed(String),
-    /// The listing is not provably ManyFW's: nothing was submitted, and a
-    /// retry changes nothing.
-    Refused(String),
-}
-
-/// One emergency flush attempt: the transaction lock without waiting, then
-/// [`emergency_locked`].
-pub(crate) fn emergency_flush_once(host: &mut impl SyncHost) -> Flushed {
-    match host.lock() {
-        Ok(()) => {}
-        Err(TransactionError::Busy) => return Flushed::Busy,
-        Err(error) => return Flushed::NoLock(format!("cannot take the transaction lock: {error}")),
+    // What was submitted, not what was wanted: the lines are read back from
+    // the batch itself.
+    for line in describe_submission(&document) {
+        host.log(&line);
     }
-    let result = emergency_locked(host);
-    host.unlock();
-    match result {
-        Ok(deleted) => Flushed::Done(deleted),
-        Err(TransactionError::Backend(message)) if message.starts_with("REFUSED: ") => {
-            Flushed::Refused(message["REFUSED: ".len()..].to_owned())
-        }
-        Err(error) => Flushed::Failed(error.to_string()),
-    }
-}
-
-/// Empties every owned set (the emergency flush): what a stop signal,
-/// `--flush`, and a failed start run. A held lock is waited for
-/// ([`FLUSH_LOCK_ATTEMPTS`] tries, [`BUSY_RETRY`] apart); a lock that cannot
-/// be taken at all fails at once, and a failed read or batch is tried
-/// [`FAILED_STEPS_BEFORE_EMERGENCY`] times. `Err` says why the sets could not
-/// be emptied.
-pub(crate) fn flush_sets(
-    host: &mut impl SyncHost,
-    why: &str,
-    sleep: &mut impl FnMut(Duration),
-) -> Result<(), String> {
-    let mut last = "the transaction lock stayed held".to_owned();
-    let mut failures = 0;
-    for _ in 0..FLUSH_LOCK_ATTEMPTS {
-        match emergency_flush_once(host) {
-            Flushed::Done(deleted) => {
-                host.log(&if deleted > 0 {
-                    format!("emptied the docker: source sets ({why})")
-                } else {
-                    format!("the docker: source sets hold no element ({why})")
-                });
-                return Ok(());
-            }
-            Flushed::Busy => {}
-            Flushed::NoLock(reason) | Flushed::Refused(reason) => {
-                last = reason;
-                break;
-            }
-            Flushed::Failed(reason) => {
-                last = reason;
-                failures += 1;
-                if failures >= FAILED_STEPS_BEFORE_EMERGENCY {
-                    break;
-                }
-            }
-        }
-        sleep(BUSY_RETRY);
-    }
-    Err(format!(
-        "could not empty the docker: source sets ({why}): {last}"
-    ))
+    Ok(true)
 }
 
 /// One reading of Docker's event stream.
@@ -961,69 +926,77 @@ pub(crate) enum Subscription {
     Stop,
 }
 
-/// Follows Docker: subscribe first, then resynchronise fully (so no event
+/// Follows Docker: subscribe first, then look at the pairs (so no event
 /// between the two is missed), then on every event and at least every
-/// [`RESYNC_INTERVAL`]. When Docker cannot be reached or the stream breaks,
-/// every set is flushed before reconnecting. A step that found the lock
-/// held is retried after [`BUSY_RETRY`]. A step that failed is retried too,
-/// and after [`FAILED_STEPS_BEFORE_EMERGENCY`] in a row the emergency flush
-/// empties the sets whatever the ownership check says. A stop request
-/// (SIGTERM, SIGINT) empties the sets, then returns.
+/// [`STEP_INTERVAL`] after the previous observation began. When Docker cannot
+/// be reached or the stream breaks, nothing is renewed (and nothing deleted:
+/// what the pairs hold expires within the element timeout) until it can be
+/// followed again. A step that found the lock held, or failed, is retried
+/// after [`BUSY_RETRY`]. A stop request (SIGTERM, SIGINT) returns without
+/// touching anything. A replaced executable returns its reason.
 pub(crate) fn watch(
     host: &mut impl SyncHost,
     mut subscribe: impl FnMut() -> Subscription,
     mut sleep: impl FnMut(Duration),
 ) -> Option<String> {
-    let mut failed_steps = 0;
-    let mut refresh = Refresh::default();
     loop {
         if let Some(reason) = host.executable_replaced() {
-            return handoff(host, &mut sleep, reason);
+            return handoff(host, reason);
         }
         if host.stop_requested() {
-            stop(host, &mut sleep);
+            stop(host);
             return None;
         }
         let mut stream = match subscribe() {
             Subscription::Stop => return None,
             Subscription::Unreachable(reason) => {
-                let reason = format!("Docker is unreachable: {reason}");
-                flush_until_done(host, &reason, &mut sleep);
+                host.log(&format!(
+                    "Docker is unreachable ({reason}): nothing is renewed, so the docker: source sets expire within the element timeout"
+                ));
                 sleep(RECONNECT_BACKOFF);
                 continue;
             }
             Subscription::Stream(stream) => stream,
         };
         let mut pending = true;
-        refresh.reset();
+        let mut last_observation = None;
         loop {
             if let Some(reason) = host.executable_replaced() {
-                return handoff(host, &mut sleep, reason);
+                return handoff(host, reason);
             }
             if host.stop_requested() {
-                stop(host, &mut sleep);
+                stop(host);
                 return None;
             }
             if pending {
-                let step = sync_once(host, None, &mut refresh);
-                pending = report(host, step, &mut failed_steps);
+                let started = host.monotonic();
+                let step = sync_once(host);
+                pending = report(host, step);
+                if !pending {
+                    last_observation = Some(started);
+                }
             }
             let wait = if pending {
                 BUSY_RETRY
             } else {
-                refresh.wait(host.monotonic())
+                last_observation.map_or(STEP_INTERVAL, |started| {
+                    STEP_INTERVAL
+                        .saturating_sub(host.monotonic().saturating_sub(started))
+                        .max(Duration::from_millis(100))
+                })
             };
             let event = stream.next(wait);
             if host.stop_requested() {
-                stop(host, &mut sleep);
+                stop(host);
                 return None;
             }
             match event {
                 Event::Stop => return None,
                 Event::Activity | Event::Idle => pending = true,
                 Event::Broken(reason) => {
-                    let reason = format!("the Docker event stream broke: {reason}");
-                    flush_until_done(host, &reason, &mut sleep);
+                    host.log(&format!(
+                        "the Docker event stream broke ({reason}): nothing is renewed until it is followed again"
+                    ));
                     sleep(RECONNECT_BACKOFF);
                     break;
                 }
@@ -1032,94 +1005,33 @@ pub(crate) fn watch(
     }
 }
 
-/// The executable was replaced (an upgrade): the sets are emptied, and the
-/// reason is returned so the process exits non-zero and the init system
-/// starts the installed build, which refills them from a fresh observation.
-fn handoff(
-    host: &mut impl SyncHost,
-    sleep: &mut impl FnMut(Duration),
-    reason: String,
-) -> Option<String> {
+/// The executable was replaced (an upgrade): the watcher returns the reason
+/// so the process exits non-zero and the init system starts the installed
+/// build. Nothing is deleted: the old build's elements expire on their own,
+/// and the new build renews what it justifies.
+fn handoff(host: &mut impl SyncHost, reason: String) -> Option<String> {
     host.log(&format!(
-        "manyfw docker-sync: {reason}; emptying the docker: source sets and exiting so the installed build runs"
+        "manyfw docker-sync: {reason}; exiting so the installed build runs (the elements already added expire on their own)"
     ));
-    if let Err(error) = flush_sets(host, "executable replaced", sleep) {
-        host.log(&format!("CRITICAL: {error}"));
-    }
     Some(reason)
 }
 
-/// A stop signal: the sets are emptied before the process exits (the init
-/// systems' stop hooks run the same flush again after it is gone).
-fn stop(host: &mut impl SyncHost, sleep: &mut impl FnMut(Duration)) {
-    host.log("manyfw docker-sync: stop requested, emptying the docker: source sets before exiting");
-    if let Err(reason) = flush_sets(host, "stop requested", sleep) {
-        host.log(&format!("CRITICAL: {reason}"));
-    }
+/// A stop signal: the watcher returns; the elements already added expire on
+/// their own within the element timeout.
+fn stop(host: &mut impl SyncHost) {
+    host.log("manyfw docker-sync: stop requested; the docker: source sets expire within the element timeout");
 }
 
-/// Logs a step; whether it must be retried. A run of failed steps
-/// ([`FAILED_STEPS_BEFORE_EMERGENCY`]) empties the sets through the
-/// emergency flush.
-fn report(host: &mut impl SyncHost, step: Step, failed_steps: &mut usize) -> bool {
+/// Logs a step; whether it must be retried.
+fn report(host: &mut impl SyncHost, step: Step) -> bool {
     match step {
-        Step::Synced { .. } => {
-            *failed_steps = 0;
-            false
-        }
+        Step::Synced { .. } => false,
         Step::Busy => true,
         Step::Failed(reason) => {
             host.log(&format!("docker-sync step failed: {reason}"));
-            *failed_steps += 1;
-            if *failed_steps >= FAILED_STEPS_BEFORE_EMERGENCY {
-                emergency(host, *failed_steps, &reason);
-            }
             true
         }
     }
-}
-
-/// The emergency flush after a run of failed steps: one attempt, logged.
-fn emergency(host: &mut impl SyncHost, failed_steps: usize, reason: &str) {
-    match emergency_flush_once(host) {
-        Flushed::Done(deleted) if deleted > 0 => host.log(&format!(
-            "CRITICAL: {failed_steps} consecutive docker-sync steps failed ({reason}); emptied the docker: source sets without the ownership check"
-        )),
-        Flushed::Done(_) | Flushed::Busy => {}
-        Flushed::NoLock(error) | Flushed::Failed(error) | Flushed::Refused(error) => host.log(&format!(
-            "CRITICAL: {failed_steps} consecutive docker-sync steps failed ({reason}) and the emergency flush failed too: {error}"
-        )),
-    }
-}
-
-/// Flushes every set, retrying while the lock is held (a pending
-/// transaction's own steps are short), at most a bounded number of times;
-/// after [`FAILED_STEPS_BEFORE_EMERGENCY`] failed attempts through the
-/// emergency flush instead. A stop request ends it (the stop flush follows).
-fn flush_until_done(host: &mut impl SyncHost, reason: &str, sleep: &mut impl FnMut(Duration)) {
-    let mut failed_steps = 0;
-    for _ in 0..30 {
-        if host.stop_requested() {
-            return;
-        }
-        match sync_once(host, Some(reason), &mut Refresh::default()) {
-            Step::Synced { .. } => return,
-            step => {
-                let failed = matches!(step, Step::Failed(_));
-                report(host, step, &mut failed_steps);
-                if failed
-                    && failed_steps >= FAILED_STEPS_BEFORE_EMERGENCY
-                    && matches!(emergency_flush_once(host), Flushed::Done(_))
-                {
-                    return;
-                }
-                sleep(BUSY_RETRY);
-            }
-        }
-    }
-    host.log(&format!(
-        "CRITICAL: could not flush the docker: source sets ({reason}); retrying after reconnecting"
-    ));
 }
 
 /// The (device, inode) of a file, following links.
@@ -1236,9 +1148,6 @@ impl SyncHost for LiveHost {
     fn owned_listing(&mut self) -> TxResult<Option<Value>> {
         NftBackend.owned_listing()
     }
-    fn raw_listing(&mut self) -> TxResult<Option<Value>> {
-        NftBackend.raw_table_listing()
-    }
     fn records(&mut self) -> TxResult<Vec<TransactionRecord>> {
         self.store.list()
     }
@@ -1303,23 +1212,16 @@ fn watch_checks() -> TxResult<()> {
     NftBackend::prepare_recovery_storage()
 }
 
-/// The gates of `--flush`: the same environment as `--watch`, and a recovery
-/// store that already exists and is trusted (root-owned, mode 0700), checked
-/// without creating or changing anything.
-fn flush_checks() -> TxResult<()> {
-    NftBackend::require_guest()?;
-    NftBackend::verify_recovery_storage()
-}
-
 /// `manyfw docker-sync --watch`: root in the enforcement environment (the
 /// marked KVM guest until #65 stage 8), with a working nft; then follows
-/// Docker until stopped. SIGTERM and SIGINT empty the sets before exit. A
-/// start that fails its gates exits without touching anything.
+/// Docker until stopped. A start that fails its gates exits without touching
+/// anything; a stop signal exits without touching anything either (what the
+/// sets hold expires on its own).
 pub(crate) fn run_watch() -> TxResult<()> {
     gated(watch_checks, || {
         install_stop_handlers();
         let mut host = LiveHost::new();
-        host.log("manyfw docker-sync: following Docker's events; the docker: source sets are flushed whenever Docker cannot be followed");
+        host.log("manyfw docker-sync: following Docker's events; it only adds timed elements to the docker: source sets, and what it stops justifying expires");
         watch(
             &mut host,
             || match crate::docker_engine::subscribe_docker_events() {
@@ -1330,24 +1232,6 @@ pub(crate) fn run_watch() -> TxResult<()> {
         )
     })?
     .map_or(Ok(()), |reason| Err(backend_error(&reason)))
-}
-
-/// `manyfw docker-sync --flush`: the one-shot the init systems run after
-/// the service stopped or crashed (systemd `ExecStopPost=`, OpenRC
-/// `stop_post`), best effort: the sets' element timeout is what bounds a
-/// stale element if this cannot run. It passes the same environment gates as
-/// `--watch` and finds the recovery store trusted before it takes the lock,
-/// then deletes the plain-address elements of the owned `docker_src_*` sets
-/// of `inet manyfw`, under the transaction lock, only after the table, the
-/// set declarations, and the rules that reference them have been proved
-/// ManyFW's ([`owned_flush_targets`]); anything ambiguous submits nothing and
-/// exits non-zero.
-pub(crate) fn run_flush() -> TxResult<()> {
-    gated(flush_checks, || {
-        let mut host = LiveHost::new();
-        flush_sets(&mut host, "docker-sync --flush", &mut std::thread::sleep)
-            .map_err(|reason| backend_error(&reason))
-    })?
 }
 
 #[cfg(test)]

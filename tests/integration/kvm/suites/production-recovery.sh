@@ -195,18 +195,20 @@ critical = [
     "v2_nat_refuses_docker_publish_collision", "v2_nat_refuses_foreign_dnat_collision",
     "v2_nat_timeout_rollback", "v2_nat_dnat_redirect_masquerade",
     "v2_nat_first_mapping_wins", "v2_nat_checkpoint_rollback",
-    # Schema v2 docker: sources (#65 stage 5): the owned set's timeout
-    # rollback, the right container allowed to a host service and a cidr:
-    # destination while another on the same network is denied, a recreated
-    # and readdressed container synced (and an address reuse denied), the
-    # set emptied when the Docker daemon stops, the set emptied when the
-    # service stops (SIGTERM) and when it is killed (ExecStopPost), expired by
-    # the kernel when the killed service has no stop hook at all, and the
-    # set declaration restored from a checkpoint.
+    # Schema v2 docker: sources (#65 stage 5, chains-v11): the owned set
+    # pair's timeout rollback, the right container allowed to a host service
+    # and a cidr: destination while another on the same network is denied, a
+    # recreated and readdressed container synced (and an address reuse
+    # denied), the pair expiring on its own when the Docker daemon stops,
+    # when the service stops (SIGTERM) and when it is killed (measured
+    # against the lease sampled once the writer is gone), a healthy watcher
+    # keeping the allowed container admitted without a gap for more than a
+    # minute, nothing ever deleting an element, and the pair declarations
+    # restored from a checkpoint.
     "v2_docker_source_timeout_rollback", "v2_docker_source_allow_and_deny",
-    "v2_docker_source_recreate_readdress_reuse", "v2_docker_source_daemon_stop_flushes",
-    "v2_docker_source_service_stop_flushes", "v2_docker_source_service_kill_flushes",
-    "v2_docker_source_service_kill_expires_without_flush",
+    "v2_docker_source_recreate_readdress_reuse", "v2_docker_source_daemon_stop_expires",
+    "v2_docker_source_service_stop_expires", "v2_docker_source_service_kill_expires",
+    "v2_docker_source_healthy_watcher_continuous", "v2_docker_source_never_deletes",
     "v2_docker_source_checkpoint_rollback",
 ]
 reported = {scenario: statuses.get(scenario, "NotRun") for scenario in critical}

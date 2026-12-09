@@ -9,16 +9,18 @@ import sys
 
 
 ENTITY_OPERATIONS = {
-    # `set` and `element` (#65 stage 5): the owned docker: source sets,
-    # declared by Apply and restore with `flags timeout` and the fixed element
-    # timeout, their elements added (each with that timeout) and deleted by
-    # docker-sync and its flush paths (never flushed).
+    # `set` and `element` (#65 stage 5, chains-v11): the owned docker: source
+    # set PAIRS, declared by Apply and restore with `flags timeout` and the
+    # fixed element timeout, their elements ADDED by docker-sync (each with a
+    # timeout). An element is never deleted and a set is never flushed: the
+    # only delete is of ManyFW's table (rollback).
     "add": {"table", "chain", "rule", "set", "element"},
     "create": {"table"},
-    "delete": {"table", "element"},
+    "delete": {"table"},
 }
-# An owned docker: source set: `docker_src_`, 16 hex digits, the family.
-SOURCE_SET = re.compile(r"docker_src_[0-9a-f]{16}_(v4|v6)")
+# An owned docker: source set: `docker_src_`, 16 hex digits, the family, and
+# the slot of its pair (`_a` or `_b`).
+SOURCE_SET = re.compile(r"docker_src_[0-9a-f]{16}_(v4|v6)_(a|b)")
 # The kernel-enforced lifetime of every element (DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS).
 ELEMENT_TIMEOUT = 30
 ENTITY_FIELDS = {
@@ -42,27 +44,22 @@ def _source_set_family(name):
 
 
 def _valid_elements(elements, family, operation):
-    """A delete names plain addresses; an add names `{"elem":{"val":address,
-    "timeout":N}}` exactly, N from 1 to the fixed 30 (a lease anchored to the
-    observation it came from: the fixed timeout less its age; the owned sets
-    expire what is not refreshed)."""
-    if not isinstance(elements, list) or not elements:
+    """Only an add exists: it names `{"elem":{"val":address,"timeout":N}}`
+    exactly, N from 1 to the fixed 30 (a lease anchored to the observation it
+    came from: the fixed timeout less its age; the owned sets expire what is
+    not renewed). A delete of an element is never valid."""
+    if operation != "add" or not isinstance(elements, list) or not elements:
         return False
     for element in elements:
-        if operation == "delete":
-            value = element
-            if not isinstance(value, str):
-                return False
-        else:
-            if (not isinstance(element, dict) or set(element) != {"elem"}
-                    or not isinstance(element["elem"], dict)
-                    or set(element["elem"]) != {"val", "timeout"}
-                    or type(element["elem"]["timeout"]) is not int
-                    or not 1 <= element["elem"]["timeout"] <= ELEMENT_TIMEOUT):
-                return False
-            value = element["elem"]["val"]
-            if not isinstance(value, str):
-                return False
+        if (not isinstance(element, dict) or set(element) != {"elem"}
+                or not isinstance(element["elem"], dict)
+                or set(element["elem"]) != {"val", "timeout"}
+                or type(element["elem"]["timeout"]) is not int
+                or not 1 <= element["elem"]["timeout"] <= ELEMENT_TIMEOUT):
+            return False
+        value = element["elem"]["val"]
+        if not isinstance(value, str):
+            return False
         try:
             address = ipaddress.ip_address(value)
         except ValueError:

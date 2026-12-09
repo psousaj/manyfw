@@ -73,17 +73,21 @@ fn the_apply_document_declares_each_set_empty_before_the_rules_that_match_it() {
             .iter()
             .position(|command| command["add"].get("set").is_some())
             .unwrap();
-        assert_eq!(
-            commands[declaration],
-            json!({"add":{"set":{"family":"inet","table":"manyfw","name":set.name,"type":"ipv4_addr",
-                "flags":["timeout"],"timeout":30}}})
-        );
+        // A PAIR (chains-v11): `_a`, then `_b`, adjacent, each exactly as
+        // the one set was declared.
+        for (offset, suffix) in ["_a", "_b"].into_iter().enumerate() {
+            assert_eq!(
+                commands[declaration + offset],
+                json!({"add":{"set":{"family":"inet","table":"manyfw","name":format!("{}{suffix}", set.name),"type":"ipv4_addr",
+                    "flags":["timeout"],"timeout":30}}})
+            );
+        }
         assert_eq!(
             commands
                 .iter()
                 .filter(|command| command["add"].get("set").is_some())
                 .count(),
-            1
+            2
         );
         // After every chain, before every rule; never an element.
         assert!(
@@ -92,37 +96,43 @@ fn the_apply_document_declares_each_set_empty_before_the_rules_that_match_it() {
                 .all(|command| command["add"].get("rule").is_none())
         );
         assert!(
-            commands[declaration + 1..]
+            commands[declaration + 2..]
                 .iter()
                 .all(|command| command["add"].get("chain").is_none())
         );
         assert!(!document.to_string().contains("\"element\""));
         // The rule: the planned subnet, the set (it can only narrow it),
         // the bridge, the service, accept.
-        let rule = rules_of(&document, chain)
+        // Emitted twice, identical but for the set of the pair, under one
+        // comment.
+        let rules = rules_of(&document, chain)
             .into_iter()
-            .find(|rule| {
+            .filter(|rule| {
                 rule["comment"]
                     .as_str()
                     .unwrap()
                     .starts_with("manyfw-rule-v1-")
             })
-            .unwrap();
+            .collect::<Vec<_>>();
+        assert_eq!(rules.len(), 2, "{chain}");
+        assert_eq!(rules[0]["comment"], rules[1]["comment"], "{chain}");
         let port = if chain == "input" { 5432 } else { 443 };
-        let mut expected = vec![
-            json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":{"prefix":{"addr":"172.21.0.0","len":16}}}}),
-            json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":format!("@{}", set.name)}}),
-            json!({"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"br-0123456789ab"}}),
-        ];
-        if chain == "forward" {
-            expected.push(json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":{"prefix":{"addr":"198.51.100.0","len":24}}}}));
-            // Container egress only: never out of a Docker bridge (KVM run
-            // 47891106193).
-            expected.push(json!({"match":{"op":"!=","left":{"meta":{"key":"oifname"}},"right":{"set":["br-0123456789ab","docker0"]}}}));
+        for (rule, suffix) in rules.iter().zip(["_a", "_b"]) {
+            let mut expected = vec![
+                json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":{"prefix":{"addr":"172.21.0.0","len":16}}}}),
+                json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":format!("@{}{suffix}", set.name)}}),
+                json!({"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"br-0123456789ab"}}),
+            ];
+            if chain == "forward" {
+                expected.push(json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":{"prefix":{"addr":"198.51.100.0","len":24}}}}));
+                // Container egress only: never out of a Docker bridge (KVM
+                // run 47891106193).
+                expected.push(json!({"match":{"op":"!=","left":{"meta":{"key":"oifname"}},"right":{"set":["br-0123456789ab","docker0"]}}}));
+            }
+            expected.push(json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":port}}));
+            expected.push(json!({"accept":null}));
+            assert_eq!(rule["expr"], json!(expected), "{chain} {suffix}");
         }
-        expected.push(json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":port}}));
-        expected.push(json!({"accept":null}));
-        assert_eq!(rule["expr"], json!(expected), "{chain}");
     }
     // A plan without a docker: source declares no set (every earlier
     // layout is unchanged).
@@ -852,12 +862,28 @@ fn a_docker_source_forward_allow_excludes_the_docker_bridges_everywhere_it_is_re
     }
     // A destination zone's own output interfaces are the other valid shape:
     // exactly `oifname == { ... }` after the destination.
-    let zone = edit(&|expr| {
-        expr[position] =
-            json!({"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"eth1"}});
-    });
+    // Both twins of the pair carry it (the pair is symmetric).
+    let zone = {
+        let mut zone = listing.clone();
+        for twin in [rule, rule + 1] {
+            zone["nftables"][twin]["rule"]["expr"][position] =
+                json!({"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"eth1"}});
+        }
+        zone
+    };
     validate_reboot_checkpoint_json(&zone.to_string()).unwrap();
     restore_document(&zone.to_string()).unwrap();
+    // One twin only is an asymmetric pair: refused by the grammar.
+    assert!(
+        validate_reboot_checkpoint_json(
+            &edit(&|expr| {
+                expr[position] =
+                    json!({"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"eth1"}});
+            })
+            .to_string()
+        )
+        .is_err()
+    );
     // The exclusion on an INPUT rule (no output interface there) is not
     // checkpoint grammar either.
     let input_plan = golden_plan(INPUT_GOLDEN);
@@ -996,12 +1022,17 @@ fn typed_admission_refuses_a_forged_output_interface_exclusion() {
             _ => None,
         })
         .unwrap();
-    assert!(expected_rule_expression(&typed).is_ok());
+    // The accept is emitted once per set of the pair: asking for "the" one
+    // is refused, and the plural gives the twins.
+    assert!(expected_rule_expression(&typed).is_err());
+    let twins = expected_rule_expressions(&typed).unwrap();
+    assert_eq!(twins.len(), 2);
+    assert_ne!(twins[0], twins[1]);
     let mut without_set = typed.clone();
     if let PlanOperation::EnsureRule { source_set, .. } = &mut without_set {
         *source_set = None;
     }
-    assert!(expected_rule_expression(&without_set).is_err());
+    assert!(expected_rule_expressions(&without_set).is_err());
 }
 
 /// Apply's final admission compares the full observed Docker bridge inventory
@@ -1226,4 +1257,165 @@ fn a_new_apply_reads_a_zone_bound_and_refuses_an_unobserved_container() {
             .unwrap();
         assert!(refused.contains("cannot be excluded"), "{refused}");
     }
+}
+
+/// chains-v11: every reader of the owned table requires the pair complete and
+/// symmetric, and a chains-v10 shape (one set per source, one rule) is no
+/// longer any of them: the layout verification, the checkpoint grammar, the
+/// restore, and the ownership check.
+#[test]
+fn every_reader_requires_the_pair_to_be_complete_and_symmetric() {
+    let plan = golden_plan(FORWARD_GOLDEN);
+    let listing = listed(&plan);
+    NftBackend::verify_interrupted_plan(&plan, &listing).unwrap();
+    validate_reboot_checkpoint_json(&listing.to_string()).unwrap();
+    let positions = |listing: &Value, what: &str| -> Vec<usize> {
+        listing["nftables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, object)| match what {
+                "set" => object.get("set").is_some(),
+                _ => object["rule"]["expr"].as_array().is_some_and(|expr| {
+                    expr.iter().any(|item| {
+                        item["match"]["right"]
+                            .as_str()
+                            .is_some_and(|right| right.starts_with("@docker_src_"))
+                    })
+                }),
+            })
+            .map(|(position, _)| position)
+            .collect()
+    };
+    assert_eq!(positions(&listing, "set").len(), 2);
+    assert_eq!(positions(&listing, "rule").len(), 2);
+    type Edit = Box<dyn Fn(&mut Value)>;
+    let cases: Vec<(&str, Edit)> = vec![
+        (
+            "a missing _b declaration",
+            Box::new(|listing| {
+                let at = listing["nftables"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .rposition(|object| object.get("set").is_some())
+                    .unwrap();
+                listing["nftables"].as_array_mut().unwrap().remove(at);
+            }),
+        ),
+        (
+            "a missing _a declaration",
+            Box::new(|listing| {
+                let at = listing["nftables"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .position(|object| object.get("set").is_some())
+                    .unwrap();
+                listing["nftables"].as_array_mut().unwrap().remove(at);
+            }),
+        ),
+        (
+            "a missing _b rule",
+            Box::new(|listing| {
+                let at = listing["nftables"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .rposition(|object| {
+                        object["rule"]["expr"].as_array().is_some_and(|expr| {
+                            expr.iter().any(|item| {
+                                item["match"]["right"] == "@docker_src_490fed18b6259256_v4_b"
+                            })
+                        })
+                    })
+                    .unwrap();
+                listing["nftables"].as_array_mut().unwrap().remove(at);
+            }),
+        ),
+        (
+            "a v10 single set (no slot)",
+            Box::new(|listing| {
+                for object in listing["nftables"].as_array_mut().unwrap() {
+                    if let Some(name) = object["set"]["name"].as_str().map(str::to_owned) {
+                        object["set"]["name"] =
+                            json!(name.trim_end_matches("_a").trim_end_matches("_b"));
+                    }
+                }
+            }),
+        ),
+        (
+            "a third slot",
+            Box::new(|listing| {
+                let at = listing["nftables"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .position(|object| object.get("set").is_some())
+                    .unwrap();
+                let mut third = listing["nftables"][at].clone();
+                let name = third["set"]["name"].as_str().unwrap().replace("_a", "_c");
+                third["set"]["name"] = json!(name);
+                listing["nftables"]
+                    .as_array_mut()
+                    .unwrap()
+                    .insert(at, third);
+            }),
+        ),
+        (
+            "a set that is not timed",
+            Box::new(|listing| {
+                let at = listing["nftables"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .rposition(|object| object.get("set").is_some())
+                    .unwrap();
+                listing["nftables"][at]["set"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("flags");
+            }),
+        ),
+    ];
+    for (label, edit) in cases {
+        let mut edited = listing.clone();
+        edit(&mut edited);
+        assert!(
+            NftBackend::verify_interrupted_plan(&plan, &edited).is_err(),
+            "{label}: plan verification"
+        );
+        assert!(
+            validate_reboot_checkpoint_json(&edited.to_string()).is_err(),
+            "{label}: checkpoint grammar"
+        );
+        assert!(
+            restore_document(&edited.to_string()).is_err()
+                || ensure_restorable_owned_table(Some(&edited.to_string())).is_err(),
+            "{label}: restore"
+        );
+    }
+    // The restore declares both sets, before every rule, and nothing else of
+    // them (no element).
+    let document = restore_document(&listing.to_string()).unwrap();
+    let commands = document["nftables"].as_array().unwrap();
+    let declared = commands
+        .iter()
+        .filter_map(|command| command["add"]["set"]["name"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(declared.len(), 2);
+    assert!(declared[0].ends_with("_a") && declared[1].ends_with("_b"));
+    let first_rule = commands
+        .iter()
+        .position(|command| command["add"].get("rule").is_some())
+        .unwrap();
+    assert!(
+        commands
+            .iter()
+            .position(|command| command["add"].get("set").is_some())
+            .unwrap()
+            < first_rule
+    );
+    assert!(!document.to_string().contains("\"element\""));
 }

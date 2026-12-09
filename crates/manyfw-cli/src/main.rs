@@ -146,28 +146,22 @@ recreated or readdressed container is not drift. Requires root in a marked dispo
 guest and changes no rules. Exits non-zero for drift or unknown."
     )]
     ForwardCheck,
-    /// Keep the owned docker: source sets in sync with Docker (--watch; a service) or empty them (--flush).
+    /// Keep the owned docker: source sets covering the identities' running containers (--watch; a service).
     #[command(
-        after_help = "--watch follows Docker's container and network events and keeps the elements of ManyFW's \
-owned docker: source sets (docker_src_* in inet manyfw) equal to the addresses of the \
-identities' running containers on the planned networks, inside their subnets. It writes \
-nothing else, and empties the sets (nobody admitted) when Docker is unreachable, its event \
-stream breaks, a planned bridge disappears, a planned network is recreated, its steps keep \
-failing, or it receives SIGTERM or SIGINT. Normally run by the packaged manyfw-docker-sync \
-systemd or OpenRC service; requires root in a marked disposable KVM guest. --flush is the \
-one-shot those services run after the watcher stopped or crashed (systemd ExecStopPost=, \
-OpenRC stop_post): it deletes every plain-address element of the owned docker_src_* sets of \
-inet manyfw under the transaction lock (element deletes only, never a flush, nothing else) \
-and exits non-zero if it could not. Exactly one is required.",
-        group(ArgGroup::new("mode").required(true).args(["watch", "flush"]))
+        after_help = "--watch follows Docker's container and network events and keeps ManyFW's owned docker: \
+source set pairs (docker_src_*_a and docker_src_*_b in inet manyfw) covering the addresses of \
+the identities' running containers on the planned networks, inside their subnets. It only ever \
+ADDS elements, each with a timeout of at most 30 seconds anchored to the Docker observation it \
+came from, alternating between the two sets of a pair to renew one: it never deletes or flushes \
+anything, on any path (a stop signal, Docker being unreachable, drift, repeated failures). What \
+it stops justifying, or what stays when it stops, expires on its own within 30 seconds. \
+Normally run by the packaged manyfw-docker-sync systemd or OpenRC service; requires root in a \
+marked disposable KVM guest. There is no --flush: nothing deletes these elements."
     )]
     DockerSync {
         /// Run continuously, following Docker's events (a service).
-        #[arg(long)]
+        #[arg(long, required = true)]
         watch: bool,
-        /// Delete the elements of the owned docker: source sets once, then exit.
-        #[arg(long)]
-        flush: bool,
     },
     /// Run the recovery supervisor (--watch) or retry one rollback (--rollback).
     #[command(
@@ -270,13 +264,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Recover { watch, rollback } => {
             return run_recovery_worker(*watch, rollback.as_deref());
         }
-        Command::DockerSync { watch, flush } => {
+        Command::DockerSync { .. } => {
             nft_apply::warn_if_untrusted_executable();
-            match (*watch, *flush) {
-                (true, false) => nft_apply::run_docker_sync_watch()?,
-                (false, true) => nft_apply::run_docker_sync_flush()?,
-                _ => return Err("docker-sync takes exactly one of --watch and --flush".into()),
-            }
+            nft_apply::run_docker_sync_watch()?;
             return Ok(());
         }
         Command::Plan {
@@ -762,7 +752,23 @@ fn run_apply(
         &mut std::io::stderr().lock(),
         &output_lines,
         &output_warnings,
-        || runner.start(plan).map_err(Into::into),
+        || {
+            // A step of docker-sync (a short, exclusive hold of the
+            // transaction lock) may be running: `start` fails `Busy` before
+            // it changes anything, so wait for it briefly and start again
+            // rather than failing an Apply on a collision with the watcher's
+            // periodic write (#65 stage-5 KVM run 48328154151). The lock is
+            // never waited for beyond the bound, and never held by Apply
+            // while it waits.
+            retry_while_busy(
+                || runner.start(plan.clone()),
+                || false,
+                std::thread::sleep,
+                CONFIRM_BUSY_LIMIT,
+                CONFIRM_BUSY_INTERVAL,
+            )
+            .map_err(Into::into)
+        },
     )?;
     let mut report = serde_json::json!({
         "status": "awaiting_confirmation",
@@ -1114,7 +1120,7 @@ fn apply_warnings(
     let source_sets = bundle_docker_source_sets(bundle);
     if !source_sets.is_empty() {
         warnings.push(format!(
-            "docker: sources: Apply declares their owned sets empty, so the allowed containers are admitted only once `manyfw docker-sync --watch` (the manyfw-docker-sync service) has filled them, and no new admission is made while it is not running or cannot follow Docker. Admissions that already exist last until their lease expires (each element is leased for 30 seconds from the Docker observation it came from and docker-sync renews it about every 10 seconds), so they outlive a stopped or failed watcher by at most 30 seconds; a container that reuses an address before docker-sync processes the event that freed it may be admitted briefly. Sets: {}",
+            "docker: sources: Apply declares their owned sets empty, so the allowed containers are admitted only once `manyfw docker-sync --watch` (the manyfw-docker-sync service) has filled them, and no new admission is made while it is not running or cannot follow Docker. Admissions that already exist last until their lease expires (each element is leased for at most 30 seconds from the Docker observation it came from, and docker-sync renews it by adding it to the other set of the pair, checking every 5 seconds), so they outlive a stopped or failed watcher by at most 30 seconds, and docker-sync never deletes an element; a container that reuses an address before docker-sync processes the event that freed it may be admitted briefly. Sets: {}",
             source_sets
                 .iter()
                 .map(manyfw_core::backend::docker_source_summary)
@@ -1351,13 +1357,13 @@ const CONFIRM_BUSY_INTERVAL: std::time::Duration = std::time::Duration::from_mil
 /// at most `limit` in all and never once `deadline_passed` says the
 /// confirmation deadline is over (or cannot be read); any other outcome, and
 /// the last `Busy`, is returned as it is.
-fn retry_while_busy(
-    mut attempt: impl FnMut() -> Result<(), manyfw_core::transaction::TransactionError>,
+fn retry_while_busy<T>(
+    mut attempt: impl FnMut() -> Result<T, manyfw_core::transaction::TransactionError>,
     mut deadline_passed: impl FnMut() -> bool,
     mut sleep: impl FnMut(std::time::Duration),
     limit: std::time::Duration,
     interval: std::time::Duration,
-) -> Result<(), manyfw_core::transaction::TransactionError> {
+) -> Result<T, manyfw_core::transaction::TransactionError> {
     let mut waited = std::time::Duration::ZERO;
     loop {
         match attempt() {

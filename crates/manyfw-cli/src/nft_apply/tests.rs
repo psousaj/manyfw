@@ -1045,7 +1045,7 @@ fn pending_record(plan: TransactionPlan, checkpoint: Checkpoint) -> TransactionR
 /// not this build's recovery semantics.
 #[test]
 fn recovery_semantics_mark_the_stage_two_audit_boundary() {
-    assert_eq!(RECOVERY_SEMANTICS, "publication-v1+fence-v1+chains-v10");
+    assert_eq!(RECOVERY_SEMANTICS, "publication-v1+fence-v1+chains-v11");
     let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
     let plan = forward_target_plan();
     assert!(record_has_current_recovery_semantics(&pending_record(
@@ -3937,4 +3937,48 @@ fn the_family_dependency_is_omitted_only_before_its_own_header() {
         &serde_json::json!([v4.clone(), drop.clone()]),
         &serde_json::json!([v4.clone(), nfproto("ipv4"), drop.clone()]),
     ));
+}
+
+/// A capture the ruleset changed under is read again, a bounded number of
+/// times, and an inconsistent attempt is never used; one that keeps changing
+/// is refused (#65 stage-5 KVM run 48328154151).
+#[test]
+fn a_capture_is_retried_a_bounded_number_of_times_and_never_used_inconsistent() {
+    use manyfw_linux::{CaptureScope, FirewallObservationError};
+    let scope = CaptureScope::default();
+    let inconsistent = || FirewallObservationError::Inconsistent {
+        detail: "the nftables ruleset changed while it was captured".into(),
+    };
+    // Changes once, then holds: the second attempt is the capture.
+    let mut calls = 0;
+    let result = capture_with(scope, |_| {
+        calls += 1;
+        if calls == 1 {
+            Err(inconsistent())
+        } else {
+            Ok(calls)
+        }
+    });
+    assert_eq!(result.unwrap(), 2);
+    // Keeps changing: refused after exactly CAPTURE_ATTEMPTS, with the reason.
+    let mut calls = 0;
+    let result = capture_with::<()>(scope, |_| {
+        calls += 1;
+        Err(inconsistent())
+    });
+    assert_eq!(calls, CAPTURE_ATTEMPTS);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be captured consistently")
+    );
+    // Any other failure is not retried.
+    let mut calls = 0;
+    let result = capture_with::<()>(scope, |_| {
+        calls += 1;
+        Err(FirewallObservationError::Unavailable { program: "nft" })
+    });
+    assert_eq!(calls, 1);
+    assert!(result.is_err());
 }

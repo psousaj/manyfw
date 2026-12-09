@@ -969,20 +969,87 @@ the suite's cleanup) so the containers survive the daemon stop.
 | `v2_docker_source_timeout_rollback` | production-recovery | The plan is applicable with the docker: source on INPUT and FORWARD, each matching `mfw-src0`, `172.30.65.0/24`, and one IPv4 owned set of `docker:issue65-src-allowed`, and explains the set; an unconfirmed Apply lists it (`docker_source_sets`) and declares it (`ipv4_addr`, no flags) with an input and a forward rule matching it; docker-sync fills it with `172.30.65.10`; while pending the allowed container reaches the host service and the backend, the other container on the same network neither; at the deadline the checkpoint (the v1 baseline, no set) is restored exactly | Pending |
 | `v2_docker_source_allow_and_deny` | production-recovery | The same verdicts after a confirmation over a new SSH connection, the emitted layout kept, foreign nftables state unchanged | Pending |
 | `v2_docker_source_recreate_readdress_reuse` | production-recovery | The allowed container removed: docker-sync deletes its address; a container of another identity reusing `172.30.65.10` stays out of the set and is denied both destinations; the identity recreated at `172.30.65.77`: the set holds only the new address and the verdicts hold again | Pending |
-| `v2_docker_source_daemon_stop_flushes` | production-recovery | Docker stopped (`docker.socket` and `docker.service`; its containers kept by live-restore): docker-sync empties the set and stays active, and the allowed container is denied both destinations; Docker started again: the set is refilled and the verdicts hold | Pending |
-| `v2_docker_source_service_stop_flushes` | production-recovery | `systemctl stop manyfw-docker-sync` (SIGTERM): the set is emptied (the watcher's flush, in the journal) and the allowed container is denied both destinations; the service started again: the set is refilled and the verdicts hold | Pending |
-| `v2_docker_source_service_kill_flushes` | production-recovery | SIGKILL of the service's main process with `Restart=` held off by a runtime drop-in: the unit's result is `signal`, the set is emptied by `ExecStopPost`'s `docker-sync --flush` (in the journal; the watcher ran nothing) and the allowed container is denied both destinations; restart policy restored, service started: the set is refilled | Pending |
-| `v2_docker_source_service_kill_expires_without_flush` | production-recovery | The unit's `ExecStopPost=` masked and `Restart=` held off by runtime drop-ins, the main process killed (SIGKILL): the unit's result is `signal`, nothing can flush (the journal since the kill shows none); with the writer confirmed gone, one guest call samples the set's remaining lease and the guest's monotonic clock, and the set empties on its own by that sample's remaining lease plus a margin, kernel-enforced (not a lease read before the kill); the allowed container is then denied both destinations; units restored, service started: the set is refilled | Pending |
+| `v2_docker_source_daemon_stop_expires` | production-recovery | Docker stopped (`docker.socket` and `docker.service`; its containers kept by live-restore): docker-sync stays active but renews nothing and deletes nothing, so the pair empties on its own within the element timeout (the wait is 50 s at most) and the allowed container is then denied both destinations; Docker started again: the pair is refilled and the verdicts hold | Pending |
+| `v2_docker_source_service_stop_expires` | production-recovery | `systemctl stop manyfw-docker-sync` (SIGTERM): the watcher exits without touching the pair (the journal says the sets expire within the element timeout; there is no flush and no stop hook), the pair empties by expiry and the allowed container is then denied both destinations; the service started again: the pair is refilled and the verdicts hold | Pending |
+| `v2_docker_source_service_kill_expires` | production-recovery | SIGKILL of the service's main process with `Restart=` held off by a runtime drop-in: the unit's result is `signal`; once the writer is confirmed gone (`MainPID` 0, not active), one guest call samples the longest remaining lease across the pair and the guest's monotonic time, and the pair empties by itself when that lease runs out (no earlier than lease − 3 s, no later than lease + 6 s, never past 36 s), with no line about emptying, flushing, or deleting in the journal since the kill; the allowed container is then denied both destinations; restart policy restored, service started: the pair is refilled | Pending |
+| `v2_docker_source_healthy_watcher_continuous` | production-recovery | A healthy watcher keeps the allowed container admitted without a gap on the guest's real kernel: for more than 60 s (`scaled 70`) a probe from inside the container to the host service every 0.5 s (never over 2 s apart) with zero failures, while the journal shows renewals reaching both the `_a` and the `_b` set | Pending |
+| `v2_docker_source_never_deletes` | production-recovery | The unit has no `ExecStopPost=`, `docker-sync --flush` is a usage error, and neither the whole journal of the service nor (by the production batch validator) any archived nft batch holds a delete, an emptying, or a flush; the journal does show submitted adds (the check can see one) | Pending |
 | `v2_docker_source_checkpoint_rollback` | production-recovery | With the plan confirmed (the checkpoint now declares the set), the v1 baseline left unconfirmed removes the set while pending; at its deadline the confirmed table is restored with the set declared and its rules, equal to the confirmed listing with the set's elements excluded (the checkpoint never holds them), and docker-sync refills it; the suite then returns to its v1 baseline | Pending |
 
-The two service marks cover audit H1 (a stale element admits): the stop and
-the kill both empty the set, the latter only through the unit's
-`ExecStopPost=` (the OpenRC `stop_post` and respawn are not run by the KVM
-suite, whose OpenRC guest has no Docker). The production batch validator
-also accepts the flush path's batches (element deletes only, one command per
-set; `test_accepts_only_the_owned_docker_source_sets_and_their_elements`),
-and the contract test pins the packaged units' stop hooks
-(`test_the_packaged_docker_sync_units_empty_the_sets_when_the_service_ends`).
+The service marks cover audit H1 (a stale element admits) under the owner
+decision of 2026-12-09 that nothing deletes an element: the stop, the kill,
+and the daemon stop all leave the pair to expire, the kill measured against
+the lease sampled after the writer is gone (the OpenRC respawn is not run by
+the KVM suite, whose OpenRC guest has no Docker). The production batch
+validator accepts the owned set pairs' declarations (`docker_src_<16 hex>_v4_a`/
+`_v4_b`, `_v6_a`/`_v6_b`) and only timed element adds (1 to 30 s), and refuses
+every delete, flush, replace, bare base name, third slot, and other shape
+(`test_accepts_only_the_owned_docker_source_set_pairs_and_timed_element_adds`);
+the contract test pins the packaged units' lack of any deletion hook
+(`test_the_packaged_docker_sync_units_have_no_deletion_hook`), the
+scenario's registration, producer, unit, probes, waits, ordering of the
+writer-gone check before the lease sample, the pair layout assertion, the
+continuous probe, and the no-delete journal check
+(`test_v2_docker_source_scenarios_are_required_critical_and_marked`).
+
+Local coverage for the owner decision (pairs, add-only docker-sync, `chains-v11`):
+`crates/manyfw-cli/src/nft_apply/docker_sync/tests.rs` against a fake host
+whose kernel models the pre-6.12 semantics (an `add` of a present element
+succeeds and changes nothing; `refresh_on_add` models 6.12+) and counts every
+add that named a held element: renewal adds to the other set only when due
+(`renewal_adds_to_the_set_that_does_not_hold_the_address_and_only_when_due`),
+a healthy watcher with realistic jitter never leaves an instant held by
+neither set on either kernel
+(`a_healthy_watcher_never_leaves_a_gap_on_either_kernel`: steps every 5 s and
+jittered gaps up to 12 s, 10 to 15 minutes, probed every 0.5 s with the
+collection, listing, and record scan each taking time), a step later than the
+bound costs availability only
+(`a_step_later_than_the_bound_costs_availability_only`), a stale address is
+gone from both sets by its last justifying observation + 30 s
+(`a_stale_address_is_gone_within_30_seconds_of_its_last_justifying_observation`),
+nothing is ever deleted on a container's death, a stop, a dead Docker, a
+broken stream, repeated failures, or an upgrade
+(`a_container_that_goes_away_is_never_deleted_its_address_expires`,
+`no_path_deletes_a_stop_a_dead_docker_a_broken_stream_failures_or_an_upgrade`,
+which also asserts the fake kernel never saw a delete), drift, an evidence
+gap, a recreated network, a new bridge, a sharer, a failed inspection,
+unreadable records, and a plan-less table each stop the renewal without a
+delete (`assert_not_renewed` cases), the batch guard refusing every delete,
+flush, replace, bare base, and timeout outside 1 to 30
+(`the_batch_guard_admits_only_timed_adds_to_live_owned_sets`), one reference
+validator guarding every write on both sets of the pair and the pair being
+complete and symmetric (`one_reference_validator_guards_every_write`,
+`the_pair_must_be_complete_and_symmetric`: a missing twin set, a missing or
+altered or duplicated twin rule, one rule naming both sets, a set declared
+twice, a `chains-v10` single set beside the pair), the late lease
+(`the_observation_age_is_read_just_before_the_batch_not_at_the_lock`,
+`a_stale_observation_never_resurrects_an_expired_admission`), an element
+expiring between listing and submission costing nothing, docker-sync
+yielding the lock without a flood after contention
+(`docker_sync_yields_the_lock_and_does_not_flood_after_contention`), the log
+reading the submitted batch, the upgrade handoff
+(`a_replaced_executable_is_noticed_mid_stream`, the executable-replacement
+check), and a table with unpaired sets never written into. The layout and
+the readers (`crates/manyfw-cli/src/nft_apply/tests_v2/docker_source.rs`):
+two declarations before every rule, the accept emitted twice under one
+comment, and the plan verification, the checkpoint grammar, the restore, and
+the ownership check all requiring the complete symmetric pair
+(`every_reader_requires_the_pair_to_be_complete_and_symmetric`). The firewall
+capture (`crates/manyfw-linux/src/firewall/tests.rs`,
+`owned_source_set_elements_are_volatile_and_nothing_else_is`: a ticking
+`expires`, an added or an expired element is the same capture, while a
+foreign table's identically named set, another set of ManyFW's table, the
+declaration, and the rules are still compared; `crates/manyfw-cli/src/nft_apply/tests.rs`,
+`a_capture_is_retried_a_bounded_number_of_times_and_never_used_inconsistent`:
+three attempts, never an inconsistent one used, other failures not retried)
+and `apply`'s bounded `Busy` retry (`retry_while_busy`). The command
+(`docker_sync_requires_watch_and_the_enforcement_environment_and_has_no_flush`)
+and the harness probe (`nft_probes_cover_the_constructs_each_stage_writes`:
+the pair, the accept per set, timed adds, no delete) complete it.
+
+The remaining paragraphs of this section list the coverage of the earlier
+designs; the tests that named the removed flush, fallback, stop-hook, and
+refresh behaviours were replaced by the ones above.
 
 Local coverage for the stage-5 re-audit of 810b34b
 (`crates/manyfw-cli/src/nft_apply/docker_sync/tests.rs`, `forward_check/tests.rs`,
@@ -993,17 +1060,8 @@ an initially empty set, an 8 s one leases to observation + 30 s);
 paused intermediate node and an unplaced sharer withholding; an inspection
 failure is `unknown` in `forward-check` for empty and filled sets and a refusal
 in Apply, while proven drift stays drift; a watcher whose executable was
-replaced empties the sets and returns non-zero (and the inode/` (deleted)`
+replaced returns non-zero without touching the sets (and the inode/` (deleted)`
 check itself); the log shows the submitted batch.
-
-The production batch validator accepts the owned sets' declarations
-(`docker_src_<16 hex>_v4`/`_v6`, exactly `ipv4_addr`/`ipv6_addr`) and
-docker-sync's `add element`/`delete element` of plain addresses of the set's
-family, and keeps refusing every flush, other sets, flags, and other element
-shapes (`test_accepts_only_the_owned_docker_source_sets_and_their_elements`);
-the contract test pins the scenario's registration, producer, unit, probes,
-waits, and comparisons
-(`test_v2_docker_source_scenarios_are_required_critical_and_marked`).
 
 Local coverage: planner (`crates/manyfw-core/src/backend/tests/docker_source.rs`
 and the goldens `v2-docker-source-input-allow-default`,
@@ -1024,82 +1082,39 @@ elements excluded from the binding, the checkpoint, the restore, rollback's
 classification, and the fingerprints, while a foreign set's elements still
 count; set differences as ownership changes; the checkpoint grammar; typed
 admission; Apply's live network revalidation, also without FORWARD rules),
-docker-sync (`crates/manyfw-cli/src/nft_apply/docker_sync/tests.rs`, a fake
-host and event stream: elements added on start and deleted when a container
-dies; a recreated container's new address replacing the old; an address
-outside the planned subnets refused; a vanished bridge, a recreated or
-removed network, unavailable Docker, and a broken stream emptying the set
-before reconnecting; no plan of this build for the live table emptying it;
-no read or write without the transaction lock and a short retry while it is
-held; the batch guard admitting only element writes to live owned sets, an add
-naming exactly the fixed timeout; cross-family audit of 109868d: the flush and
-the failure fallback proving ownership first
-(`the_flush_refuses_whatever_is_not_provably_owned_and_submits_nothing`: an
-unmarked same-named replacement table with the set used by a drop, a foreign
-marker, a rule without ManyFW's comment, another chain, a set without the
-timeout flag or with another timeout or type or field, an unreferenced set, a
-same-named set of another table: zero submissions, not retried); failed gates
-final (`a_failed_gate_runs_no_writer_takes_no_lock_and_submits_nothing`,
-`the_flush_gate_checks_the_recovery_store_without_creating_or_changing_it`: no
-directory, mode change, or lock file); the kernel-enforced lifetime against a
-fake clock with kernel-style expiry (`the_refresh_decision_follows_the_clock_and_contention`,
-`a_healthy_watcher_refreshes_every_element_before_the_kernel_expires_it`,
-`contention_that_outlasts_cleanup_leaves_nothing_admitted_past_the_timeout`,
-`a_stop_whose_cleanup_cannot_take_the_lock_still_leaves_the_sets_empty_after_the_timeout`:
-every add emitted with its timeout); a new bridge, a sharer appearing after
-Apply, and a recreated network (ID only) emptying the sets
-(`a_docker_bridge_created_after_planning_empties_the_set`,
-`a_sharer_appearing_after_apply_or_a_recreated_network_empties_the_set`), at
+docker-sync (the owner-decision coverage above replaces the earlier flush,
+fallback, and refresh tests; the bridge, sharer, ID, zone-bound, namespace,
+and evidence tests of the earlier audits remain, now asserting that the
+renewal stops instead of the set being emptied: `a_docker_bridge_created_after_planning_stops_the_renewal`,
+`a_sharer_appearing_after_apply_or_a_recreated_network_stops_the_renewal`,
+`a_zone_forward_allow_keeps_its_pair_and_a_zone_naming_a_bridge_stops_its_renewal`,
+`a_failed_inspection_stops_the_renewal_of_every_admission`), at
 Apply's admission (`a_new_apply_refuses_a_new_bridge_a_changed_network_id_and_a_shared_namespace`),
 in `forward-check` (`forward_check_reports_drift_for_a_new_bridge_a_sharer_and_a_recreated_network`,
-`forward_check_verifies_the_exact_listing_it_reads_the_elements_from`, `unknown`
-for a partial or unavailable Docker), in the planner
-(`a_shared_namespace_or_an_unobserved_network_id_refuses_the_source`, the core
-shared-namespace and network-ID tests), on the real capture with an earlier
-foreign accept hiding the new bridge from the analysis
+`forward_check_verifies_the_exact_listing_it_reads_the_elements_from`,
+`an_inspection_failure_is_unknown_to_forward_check_and_a_refusal_to_apply`:
+`unknown` for a partial or unavailable Docker, for empty and filled sets), in
+the planner (`a_shared_namespace_or_an_unobserved_network_id_refuses_the_source`,
+`a_container_target_is_an_id_or_a_name_never_a_label_or_replica_key`,
+`a_paused_intermediate_node_stays_in_the_namespace_graph`), on the real
+capture with an earlier foreign accept hiding the new bridge from the
+analysis
 (`v2_a_new_bridge_with_an_earlier_foreign_accept_passes_the_analysis_but_not_the_inventory`),
 the checkpoint grammar requiring the destination and the exclusion (or the
-zone's exact output match) with its removal fixtures refused by validation and
-restore, interface-name set order normalized in the binding, checkpoint,
-restore, and fingerprints, and a pre-stage-5 snapshot not stale against live
-discovery
-(`a_pre_stage_5_snapshot_is_not_stale_against_the_new_fields_unless_a_docker_source_uses_them`); the
-re-audit of 143c1b3: one reference validator on the ordinary step, the
-fallback, and `--flush` (`one_reference_validator_guards_the_ordinary_step_the_fallback_and_the_flush`:
-a drop, negated, destination, other-family, repeated, and nested references,
-zero submissions on each path); observation-anchored leases
-(`a_lease_is_the_fixed_timeout_less_the_observations_age`,
-`a_stale_observation_never_resurrects_an_expired_admission`,
-`the_refresh_is_scheduled_from_when_the_observation_began`); namespace
-evidence (`a_failed_inspection_leaves_an_unknown_sharer_so_nothing_is_admitted`,
-`an_identity_conflict_propagates_across_the_connected_namespace`,
-`an_ambiguous_container_target_withholds_every_candidate`,
-`a_failed_inspection_stops_the_renewal_of_every_admission`); readable `chains-v9`
-history beside a current record and an untimed v9 set never written into
-(`v9_history_stays_readable_and_is_fenced_beside_a_current_record`,
-`a_live_untimed_v9_set_is_never_written_into`); both forward output bounds
-through the planner, Apply, docker-sync, and forward-check
-(`the_planned_forward_allows_yield_a_bound_in_their_own_form`,
+zone's exact output match) on both twins, with its removal fixtures refused by
+validation and restore, interface-name set order normalized in the binding,
+checkpoint, restore, fingerprints, and the pair's symmetry comparison, and a
+pre-stage-5 snapshot not stale against live discovery
+(`a_pre_stage_5_snapshot_is_not_stale_against_the_new_fields_unless_a_docker_source_uses_them`);
+both forward output bounds through the planner, Apply, docker-sync, and
+forward-check (`the_planned_forward_allows_yield_a_bound_in_their_own_form`,
 `the_two_forward_output_bounds_are_checked_in_their_own_form`,
-`a_zone_forward_allow_keeps_its_set_and_a_zone_naming_a_bridge_flushes_it`,
 `a_new_apply_reads_a_zone_bound_and_refuses_an_unobserved_container`,
 `forward_check_reads_both_output_bounds_in_their_own_form`); forward-check
 needing complete evidence before in sync
-(`forward_check_needs_complete_docker_evidence_before_it_reports_synced`); nft's
-whole-batch rollback when an element expires between listing and submission
-(`an_element_expiring_between_listing_and_submission_rolls_the_whole_batch_back`); a
+(`forward_check_needs_complete_docker_evidence_before_it_reports_synced`); a
 fresh bundle's network IDs changing only the input fingerprint
-(`network_ids_change_the_input_fingerprint_and_nothing_emitted`); the KVM
-expiry mark timing the guest against the last lease and requiring a readable
-journal; audit H1:
-a stop signal emptying the sets before the watcher returns, a stop that
-cannot take the lock logging a critical after a bounded wait, `--flush`
-deleting only plain elements of the owned sets (a prefix, a same-named set
-in another table or family, and another set left alone) under the lock with
-its bounded retry and its error, a failed start emptying the sets, unreadable
-records emptying them, and three failed steps in a row, fewer, or with a
-healthy step between, or only a held lock, with the emergency flush ignoring
-the ownership check),
+(`network_ids_change_the_input_fingerprint_and_nothing_emitted`), 
 `manyfw confirm`'s bounded Busy retry
 (`confirm_retries_a_busy_lock_for_a_bounded_time_and_never_past_the_deadline`),
 instances with identity diagnostics not admitted
@@ -1111,13 +1126,14 @@ verification, checkpoint grammar, the real captures),
 (`forward_check_never_reports_in_sync_while_a_docker_source_set_is_flushed_or_unsynced`),
 the real captures (`v2_docker_sources_on_the_real_captures`), Docker
 discovery's attachments (`every_network_attachment_is_projected_published_or_not`),
-the command's gate (`docker_sync_requires_one_mode_and_the_enforcement_environment`),
+the command's gate (`docker_sync_requires_watch_and_the_enforcement_environment_and_has_no_flush`),
 and the harness probe and owned-table check (`nft_probes_cover_the_constructs_each_stage_writes`,
 `an_unexpected_owned_object_is_refused`: only ManyFW's own `docker_src_*`
 sets are accepted in `inet manyfw`).
 
 Owned tables with `docker:` source sets are recovery semantics
-`publication-v1+fence-v1+chains-v10`; `chains-v9` records (the sets without
+`publication-v1+fence-v1+chains-v11`; `chains-v10` records (one set per
+source), `chains-v9` records (the sets without
 `flags timeout`), `chains-v8` records (1573ec9 and
 09db78d, before the output-interface exclusion) and `chains-v7` records
 (1664ae5, the stage-4 head) are not recovered automatically by this build,

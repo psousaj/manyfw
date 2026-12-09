@@ -154,13 +154,13 @@ class NftBatchEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
                     nft_batch_evidence.validate(batch(**bad))
 
-    def test_accepts_only_the_owned_docker_source_sets_and_their_elements(self):
-        # #65 stage 5: Apply and restore declare the owned docker: source
-        # sets with `flags timeout` and the fixed element timeout; docker-sync
-        # and its flush paths add (each element with that timeout) and delete
-        # (plain addresses) their elements. Flushes stay refused, and so does
-        # any other set, flag, timeout, or element shape.
-        name = 'docker_src_0123456789abcdef_v4'
+    def test_accepts_only_the_owned_docker_source_set_pairs_and_timed_element_adds(self):
+        # #65 stage 5 (chains-v11): Apply and restore declare the owned
+        # docker: source set PAIRS (`_a`, `_b`) with `flags timeout` and the
+        # fixed element timeout; docker-sync only ADDS elements, each with a
+        # timeout of 1 to 30, never deletes one. Flushes stay refused, and so
+        # does any other set, flag, timeout, name, or element shape.
+        name = 'docker_src_0123456789abcdef_v4_a'
         def batch(*commands):
             return json.dumps({'nftables': list(commands)})
         def declared(**fields):
@@ -179,22 +179,21 @@ class NftBatchEvidenceTests(unittest.TestCase):
             return {verb: {'element': details}}
         nft_batch_evidence.validate(batch(
             {'create': {'table': {'family': 'inet', 'name': 'manyfw'}}}, declared()))
-        nft_batch_evidence.validate(batch(element('delete'), element()))
-        # The flush path (`docker-sync --flush`, the watcher's stop, the
-        # emergency flush): a batch of element deletes only, one command per
-        # set, any number of sets and families.
-        nft_batch_evidence.validate(batch(element('delete')))
+        # Both sets of a pair are declared, in both families.
         nft_batch_evidence.validate(batch(
-            element('delete', elem=['172.30.65.10', '172.30.65.77']),
-            element('delete', name='docker_src_fedcba9876543210_v6', elem=['fd65::10'])))
+            declared(), declared(name='docker_src_0123456789abcdef_v4_b'),
+            declared(name='docker_src_0123456789abcdef_v6_a', type='ipv6_addr'),
+            declared(name='docker_src_0123456789abcdef_v6_b', type='ipv6_addr')))
+        nft_batch_evidence.validate(batch(element()))
+        # A renewal: the address added to the other set of its pair.
+        nft_batch_evidence.validate(batch(
+            element(), element(name='docker_src_0123456789abcdef_v4_b')))
         # A lease anchored to an observation that began some seconds ago.
         for timeout in (1, 20, 22, 29, 30):
             nft_batch_evidence.validate(batch(element(elem=[timed(timeout=timeout)])))
-        # A refresh: the same element deleted and added again in one batch.
-        nft_batch_evidence.validate(batch(element('delete'), element()))
         nft_batch_evidence.validate(batch(
-            declared(name='docker_src_0123456789abcdef_v6', type='ipv6_addr'),
-            element(name='docker_src_0123456789abcdef_v6', elem=[timed('fd65::10')])))
+            declared(name='docker_src_0123456789abcdef_v6_b', type='ipv6_addr'),
+            element(name='docker_src_0123456789abcdef_v6_b', elem=[timed('fd65::10')])))
         for bad in (
             declared(type='ipv6_addr'),
             declared(flags=['interval']),
@@ -208,10 +207,18 @@ class NftBatchEvidenceTests(unittest.TestCase):
                              'type': 'ipv4_addr', 'flags': ['timeout']}}},
             declared(name='allowed'),
             declared(table='filter'),
+            # A v10 set (no slot), a third slot, and a bare base are not owned sets.
+            declared(name='docker_src_0123456789abcdef_v4'),
+            declared(name='docker_src_0123456789abcdef_v4_c'),
+            declared(name='docker_src_0123456789abcdef_v4_ab'),
+            declared(name='docker_src_0123456789abcdef_v4_a_b'),
+            declared(name='docker_src_0123456789abcdef_v4_', ),
+            element(name='docker_src_0123456789abcdef_v4'),
+            element(name='docker_src_0123456789abcdef_v4_c'),
             element(elem=[timed('fd65::10')]),
             element(elem=[{'prefix': {'addr': '172.30.65.0', 'len': 24}}]),
             element(elem=[]),
-            # An add names its timeout, exactly the fixed one.
+            # An add names its timeout, 1 to the fixed 30.
             element(elem=['172.30.65.10']),
             element(elem=[{'elem': {'val': '172.30.65.10'}}]),
             element(elem=[timed(timeout=3600)]),
@@ -221,8 +228,12 @@ class NftBatchEvidenceTests(unittest.TestCase):
             element(elem=[timed(timeout='30')]),
             element(elem=[timed(expires=5)]),
             element(elem=[timed(comment='x')]),
+            # Nothing is ever deleted: not a plain address, not a timed one, not the set.
+            element('delete'),
             element('delete', elem=[timed()]),
-            element(name='docker_src_0123456789ABCDEF_v4'),
+            element('delete', elem=['172.30.65.10', '172.30.65.77']),
+            element('delete', name='docker_src_0123456789abcdef_v4_b'),
+            element(name='docker_src_0123456789ABCDEF_v4_a'),
             element(timeout=5),
             element(table='filter'),
             element('replace'),
@@ -231,6 +242,9 @@ class NftBatchEvidenceTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
                     nft_batch_evidence.validate(batch(bad))
+        # A delete beside a valid add refuses the whole batch.
+        with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
+            nft_batch_evidence.validate(batch(element(), element('delete')))
         with self.assertRaisesRegex(ValueError, 'flush'):
             nft_batch_evidence.validate(batch(
                 {'flush': {'set': {'family': 'inet', 'table': 'manyfw', 'name': name}}}))
@@ -1045,9 +1059,9 @@ class RecoverySuiteContractTests(unittest.TestCase):
         self.assertIn('nsenter "--net=/proc/$pid/ns/net"', library)
         self.assertIn('"$v2_nat_probe_helper" classify', library)
         # Each step waits for docker-sync's set, never a fixed sleep alone.
-        for step in ('pending', 'after-removal', 'reused', 'readdressed',
-                     'daemon-stopped', 'daemon-restarted', 'service-stopped',
-                     'service-restarted', 'service-killed', 'service-killed-restarted',
+        for step in ('pending', 'reused', 'readdressed',
+                     'daemon-restarted',
+                     'service-restarted',
                      'service-expiry-filled', 'service-expired-restarted',
                      'replacement-refilled'):
             self.assertIn(f'v2_src_wait_elements "$name-{step}"', library)
@@ -1059,33 +1073,37 @@ class RecoverySuiteContractTests(unittest.TestCase):
         # The checkpoint rollback compares declarations, elements excluded.
         self.assertIn('v2_src_assert_same_declarations', library)
         self.assertIn('cleaned.pop("elem", None)', library)
-        # The service's own end (audit H1): stopped (SIGTERM, then the unit's
-        # ExecStopPost flush) and killed (only ExecStopPost can empty the set;
-        # Restart= is held off so it is observable, the result must be a
-        # signal, and the journal must show the flush). The denied probes
-        # follow each, and the drop-in is removed by the suite's cleanup.
+        # The service's own end (audit H1): stopped (SIGTERM) and killed
+        # (SIGKILL, Restart= held off so it is observable, the result must be
+        # a signal): in both nothing deletes, the pair expires on its own,
+        # and the denied probes follow. The drop-in is removed by the suite's
+        # cleanup.
         self.assertIn('systemctl stop manyfw-docker-sync.service', library)
         self.assertIn('systemctl kill --signal=SIGKILL --kill-whom=main manyfw-docker-sync.service', library)
         self.assertIn('Restart=no', library)
         self.assertIn('[[ "$result" == signal ]]', library)
-        self.assertIn('emptied the docker: source sets (stop requested)', library)
-        self.assertIn('emptied the docker: source sets (docker-sync --flush)', library)
-        for step in ('service-stopped', 'service-killed'):
+        self.assertIn('stop requested; the docker: source sets expire within the element timeout', library)
+        self.assertNotIn('emptied the docker: source sets', library)
+        self.assertNotIn('docker-sync --flush)', library)
+        self.assertNotIn('v2_src_disable_stop_post', library)
+        for step in ('service-stopped', 'service-expired', 'daemon-stopped'):
             for target in ('host', 'backend'):
                 self.assertIn(f'v2_src_expect closed "$name-{step}-{target}"', library)
         self.assertIn('v2_src_allow_restart', text)
-        # The kernel-enforced lifetime: with ExecStopPost masked and restarts
-        # held off, the killed watcher's set empties by itself within the
-        # element timeout plus a margin, with no flush in the journal.
-        self.assertIn('ExecStopPost=', library)
-        self.assertIn('v2_src_wait_elements_within "$name-service-expired" "" "$(scaled 50)"', library)
-        self.assertIn('a flush ran after the kill', library)
+        # The Docker daemon stop and the service stop empty the pair by
+        # expiry only, within the element timeout plus a margin.
+        for step in ('daemon-stopped', 'service-stopped', 'service-expired', 'after-removal'):
+            self.assertIn(f'v2_src_wait_elements_within "$name-{step}" "" "$(scaled 50)"', library)
+        # The kernel-enforced lifetime: with restarts held off, the killed
+        # watcher's pair empties by itself, and the journal since the kill
+        # reports nothing emptied, flushed, or deleted.
+        self.assertIn('something emptied or deleted after the kill', library)
         # The journal must be readable (never read as "no flush"), and the
         # expiry is timed on the guest's clock against the last lease.
         self.assertNotIn('--since "$since" >"$evidence/$name-service-expired-docker-sync.log" 2>&1 || true', library)
         self.assertNotRegex(library, r'--output=cat --lines=200 >[^\n]*\|\| true')
         # The lease and the guest clock are sampled in one guest call only
-        # after the writer is confirmed gone (a refresh cannot land after the
+        # after the writer is confirmed gone (a renewal cannot land after the
         # sample), never before the kill.
         self.assertIn('v2_src_wait_writer_gone "$name-service-expired"', library)
         self.assertIn('v2_src_lease_and_uptime', library)
@@ -1102,8 +1120,27 @@ class RecoverySuiteContractTests(unittest.TestCase):
         self.assertIn('MainPID', library)
         self.assertIn('service-expired-timing.json', library)
         self.assertIn('lease - 3.0 <= elapsed <= lease + margin', library)
-        for target in ('host', 'backend'):
-            self.assertIn(f'v2_src_expect closed "$name-service-expired-{target}"', library)
+        # The lease sample reads the longest remaining lease across the PAIR.
+        self.assertIn('for s in sets for e in s.get("elem", [])', library)
+        # A healthy watcher keeps the container admitted without a gap on the
+        # guest's real kernel: more than 60 s, a probe at least every 2 s
+        # (every 0.5 s), zero failures, and the journal shows adds to both
+        # sets of the pair.
+        self.assertIn('v2_src_probe_continuously "$name-healthy" "$(scaled 70)"', library)
+        self.assertIn('result["failures"] or result["longest_gap_seconds"] > 2.0', library)
+        self.assertIn('time.sleep(max(0.0, 0.5 - (time.monotonic() - attempted)))', library)
+        self.assertIn('for slot in _a _b; do', library)
+        self.assertIn('no renewal reached the $slot set during the healthy window', library)
+        # Nothing ever deletes: no stop hook, no `--flush` mode, no delete or
+        # flush in the whole journal, and a proof the check can see an add.
+        self.assertIn('systemctl show --property=ExecStopPost --value manyfw-docker-sync.service', library)
+        self.assertIn('docker-sync --flush >"$evidence/$name-flush-mode.txt"', library)
+        self.assertIn('the docker-sync journal reports a deletion or a flush', library)
+        self.assertIn('the docker-sync journal shows no submitted add', library)
+        # The owned layout the scenario asserts is a PAIR: both sets, and one
+        # input and one forward rule per set.
+        self.assertIn('[n[-2:] for n in names] != ["_a", "_b"]', library)
+        self.assertIn('{"forward": ["a", "b"], "input": ["a", "b"]}', library)
         # The owned declaration the scenario asserts carries the timeout.
         self.assertIn('flags") != ["timeout"]', library)
         # The scenario network's bridge and docker0 are excluded as output
@@ -1114,23 +1151,27 @@ class RecoverySuiteContractTests(unittest.TestCase):
         self.assertIn('config["live-restore"] = True', library)
         self.assertIn('systemctl stop docker.socket docker.service', library)
 
-    def test_the_packaged_docker_sync_units_empty_the_sets_when_the_service_ends(self):
+    def test_the_packaged_docker_sync_units_have_no_deletion_hook(self):
         root = pathlib.Path(__file__).resolve().parents[4] / 'packaging'
         unit = (root / 'systemd' / 'manyfw-docker-sync.service').read_text(encoding='utf-8')
-        # ExecStopPost= runs after every exit of the main process (stop,
-        # crash, SIGKILL), before Restart= starts it again.
-        self.assertIn('ExecStopPost=/usr/bin/manyfw docker-sync --flush', unit)
+        # Nothing deletes an element (owner decision, 2026-12-09): no
+        # ExecStopPost= and no `docker-sync --flush` anywhere in the units.
         self.assertIn('ExecStart=/usr/bin/manyfw docker-sync --watch', unit)
         self.assertIn('Restart=always', unit)
-        # The flush never ignores its own failure.
-        self.assertNotIn('ExecStopPost=-', unit)
+        self.assertNotRegex(unit, r'(?m)^ExecStopPost=')
+        self.assertNotRegex(unit, r'(?m)^ExecStop=')
+        self.assertNotIn('docker-sync --flush', ''.join(
+            line for line in unit.splitlines(keepends=True) if not line.startswith('#')))
         openrc = (root / 'openrc' / 'manyfw-docker-sync').read_text(encoding='utf-8')
-        self.assertRegex(openrc, r'(?m)^stop_post\(\) \{')
-        self.assertIn('docker-sync --flush', openrc)
-        # supervise-daemon never gives up respawning: a give-up has no hook.
+        self.assertNotRegex(openrc, r'(?m)^stop_post\(\)')
+        self.assertNotIn('docker-sync --flush', ''.join(
+            line for line in openrc.splitlines(keepends=True) if not line.lstrip().startswith('#')))
+        # supervise-daemon never gives up respawning.
         self.assertRegex(openrc, r'(?m)^respawn_max=0$')
-        # The unit documentation names the bounded window plainly.
-        self.assertIn('audit H1', unit)
+        # Both units document the bounded window and the upgrade handoff.
+        for text in (unit, openrc):
+            self.assertIn('owner decision, 2026-12-09', text)
+            self.assertIn('Upgrade handoff', text)
 
     def test_submitter_death_scenario_is_required_and_marked(self):
         name = 'cli_kill_before_commit_kills_submitter'

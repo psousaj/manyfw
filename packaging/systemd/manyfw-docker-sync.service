@@ -1,21 +1,21 @@
 [Unit]
 Description=ManyFW experimental docker: source set synchronizer
-# Follows Docker's events and keeps only the elements of ManyFW's owned
-# docker_src_* sets in inet manyfw; it flushes them (nobody admitted) when
-# it cannot follow Docker. Installed by the KVM harness until `manyfw
-# enable` installs it (#65 stage 8).
+# Follows Docker's events and keeps ManyFW's owned docker_src_* set pairs
+# (docker_src_*_a / docker_src_*_b in inet manyfw) covering the running
+# containers of the planned identities. It only ever ADDS timed elements
+# (renewing one by adding it to the other set of its pair) and never deletes
+# or flushes anything, on any path: there is no ExecStopPost= and no
+# `docker-sync --flush` (owner decision, 2026-12-09). Every element is added
+# with a timeout of at most 30 s anchored to the Docker observation it came
+# from and the kernel removes it when it runs out, so a stopped, killed, or
+# failed service leaves nothing admitted for longer than that, and nothing
+# docker-sync does can remove or shorten an element of a table that is not
+# ManyFW's after all. Installed by the KVM harness until `manyfw enable`
+# installs it (#65 stage 8).
 #
-# A stale element would keep admitting a container that is gone (audit H1),
-# so the sets are emptied whenever this service ends: the watcher deletes
-# the elements on SIGTERM/SIGINT, and ExecStopPost= runs the same
-# element-only flush (`docker-sync --flush`) after every exit of the main
-# process, whether it stopped, crashed, or was killed (SIGKILL included),
-# before Restart= starts it again. The flush deletes plain-address elements
-# of the owned docker_src_* sets only, under the transaction lock and only
-# after proving the table ManyFW's, and never runs nft's flush. It is best
-# effort: the sets are `flags timeout` (30 s) and this service refreshes
-# every element, so the kernel expires what nobody refreshes whether or not
-# this hook, the service, or the lock ever runs.
+# Upgrade handoff: stop this service (systemctl stop; the elements expire on
+# their own), install the new binary, start it. A watcher whose executable
+# was replaced exits non-zero, and Restart= starts the installed build.
 After=local-fs.target docker.service manyfw-recovery.service
 Wants=docker.service
 ConditionPathExists=/etc/manyfw-disposable-vm
@@ -23,7 +23,6 @@ ConditionPathExists=/etc/manyfw-disposable-vm
 [Service]
 Type=simple
 ExecStart=/usr/bin/manyfw docker-sync --watch
-ExecStopPost=/usr/bin/manyfw docker-sync --flush
 # Helpers (nft) come only from distribution-managed directories; an
 # administrator's /usr/local copy never runs as the synchronizer.
 Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin

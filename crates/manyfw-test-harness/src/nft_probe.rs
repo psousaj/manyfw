@@ -141,7 +141,7 @@ pub fn verify_owned_table(
             if set["family"] != "inet"
                 || set["table"] != "manyfw"
                 || set["type"] != expected_type
-                // The kernel-enforced element lifetime (chains-v10).
+                // The kernel-enforced element lifetime (chains-v10, kept by v11).
                 || set["flags"] != serde_json::json!(["timeout"])
                 || set["timeout"]
                     != serde_json::json!(manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS)
@@ -560,10 +560,12 @@ pub fn nat_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
     ]
 }
 
-/// The `docker:` source constructs (#65 stage 5), as Apply and docker-sync
-/// write them: an `ipv4_addr` and an `ipv6_addr` set, a forward accept of
-/// the planned subnet narrowed by the set and matched by the bridge, and an
-/// element add (with its timeout) and delete (docker-sync's only writes). The
+/// The `docker:` source constructs (#65 stage 5, chains-v11), as Apply and
+/// docker-sync write them: a PAIR of `ipv4_addr` sets and a pair of
+/// `ipv6_addr` sets (`_a`/`_b`), a forward accept of the planned subnet
+/// narrowed by each set of the pair (the accept emitted twice, identical but
+/// for the set) and matched by the bridge, and docker-sync's only writes:
+/// timed element adds, one per set of a pair. Never a delete or a flush. The
 /// sets carry `flags timeout` with the fixed element timeout, as Apply
 /// declares them.
 pub fn docker_source_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
@@ -573,45 +575,59 @@ pub fn docker_source_capability_rules(probe_table: &str) -> Vec<serde_json::Valu
             "flags": ["timeout"], "timeout": 30
         }}})
     };
-    let v4 = "docker_src_0123456789abcdef_v4";
-    let v6 = "docker_src_0123456789abcdef_v6";
-    vec![
-        set(v4, "ipv4_addr"),
-        set(v6, "ipv6_addr"),
-        serde_json::json!({"add": {"rule": {
+    let v4 = [
+        "docker_src_0123456789abcdef_v4_a",
+        "docker_src_0123456789abcdef_v4_b",
+    ];
+    let v6 = [
+        "docker_src_0123456789abcdef_v6_a",
+        "docker_src_0123456789abcdef_v6_b",
+    ];
+    let mut commands = Vec::new();
+    for name in v4 {
+        commands.push(set(name, "ipv4_addr"));
+    }
+    for name in v6 {
+        commands.push(set(name, "ipv6_addr"));
+    }
+    for name in v4 {
+        commands.push(serde_json::json!({"add": {"rule": {
             "family": "inet", "table": probe_table, "chain": "forward",
             "expr": [
                 {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": {"prefix": {"addr": "172.30.65.0", "len": 24}}}},
-                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": format!("@{v4}")}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": format!("@{name}")}},
                 {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "mfw-src0"}},
                 {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": "198.18.54.2"}},
                 {"match": {"op": "!=", "left": {"meta": {"key": "oifname"}}, "right": {"set": ["docker0", "mfw-src0"]}}},
                 {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 18102}},
                 {"accept": null}
             ]
-        }}}),
-        serde_json::json!({"add": {"rule": {
+        }}}));
+    }
+    for name in v6 {
+        commands.push(serde_json::json!({"add": {"rule": {
             "family": "inet", "table": probe_table, "chain": "forward",
             "expr": [
                 {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "saddr"}}, "right": {"prefix": {"addr": "fd65::", "len": 64}}}},
-                {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "saddr"}}, "right": format!("@{v6}")}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "saddr"}}, "right": format!("@{name}")}},
                 {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "mfw-src0"}},
                 {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 18102}},
                 {"accept": null}
             ]
-        }}}),
-        serde_json::json!({"add": {"element": {
-            "family": "inet", "table": probe_table, "name": v4,
-            "elem": [{"elem": {"val": "172.30.65.2", "timeout": 30}}]
-        }}}),
-        serde_json::json!({"add": {"element": {
-            "family": "inet", "table": probe_table, "name": v6,
-            "elem": [{"elem": {"val": "fd65::2", "timeout": 30}}]
-        }}}),
-        serde_json::json!({"delete": {"element": {
-            "family": "inet", "table": probe_table, "name": v4, "elem": ["172.30.65.2"]
-        }}}),
-    ]
+        }}}));
+    }
+    for (name, address) in [
+        (v4[0], "172.30.65.2"),
+        (v4[1], "172.30.65.2"),
+        (v6[0], "fd65::2"),
+        (v6[1], "fd65::2"),
+    ] {
+        commands.push(serde_json::json!({"add": {"element": {
+            "family": "inet", "table": probe_table, "name": name,
+            "elem": [{"elem": {"val": address, "timeout": 30}}]
+        }}}));
+    }
+    commands
 }
 
 #[cfg(test)]
@@ -676,7 +692,7 @@ mod tests {
         // is refused.
         let source_set = |fields: serde_json::Value| {
             let mut set = serde_json::json!({"family":"inet","table":"manyfw",
-                "name":"docker_src_0123456789abcdef_v4","type":"ipv4_addr","handle":9,
+                "name":"docker_src_0123456789abcdef_v4_a","type":"ipv4_addr","handle":9,
                 "flags":["timeout"],"timeout":30,
                 "elem":[{"elem":{"val":"172.30.65.10","timeout":30,"expires":12}}]});
             for (key, value) in fields.as_object().unwrap() {
@@ -688,7 +704,7 @@ mod tests {
         // Without the timeout flag or value (a chains-v9 declaration).
         for removed in ["flags", "timeout"] {
             let mut set = serde_json::json!({"family":"inet","table":"manyfw",
-                "name":"docker_src_0123456789abcdef_v4","type":"ipv4_addr","handle":9,
+                "name":"docker_src_0123456789abcdef_v4_a","type":"ipv4_addr","handle":9,
                 "flags":["timeout"],"timeout":30});
             set.as_object_mut().unwrap().remove(removed);
             assert!(
@@ -705,7 +721,10 @@ mod tests {
             serde_json::json!({"flags":["timeout","interval"]}),
             serde_json::json!({"timeout":86400}),
             serde_json::json!({"size":65535}),
-            serde_json::json!({"name":"docker_src_0123456789abcdef_v5"}),
+            serde_json::json!({"name":"docker_src_0123456789abcdef_v5_a"}),
+            // A bare pair base is no set that exists, and a third slot is not a slot.
+            serde_json::json!({"name":"docker_src_0123456789abcdef_v4"}),
+            serde_json::json!({"name":"docker_src_0123456789abcdef_v4_c"}),
         ] {
             assert!(
                 verify_owned_table(&source_set(bad.clone())).is_err(),
@@ -777,19 +796,20 @@ mod tests {
             assert!(serialized.contains(construct), "{construct}");
         }
         // #65 stage 5: both set types, the set-narrowed accept, and
-        // docker-sync's element add and delete; never a flush.
+        // docker-sync's timed element adds, one per set of a pair; never a delete or a flush.
         let serialized =
             serde_json::to_string(&docker_source_capability_rules("manyfw_issue65_test_probe"))
                 .unwrap();
         for construct in [
             r#""type":"ipv4_addr""#,
             r#""type":"ipv6_addr""#,
-            r#""right":"@docker_src_0123456789abcdef_v4""#,
-            r#""right":"@docker_src_0123456789abcdef_v6""#,
+            r#""right":"@docker_src_0123456789abcdef_v4_a""#,
+            r#""right":"@docker_src_0123456789abcdef_v4_b""#,
+            r#""right":"@docker_src_0123456789abcdef_v6_a""#,
+            r#""right":"@docker_src_0123456789abcdef_v6_b""#,
             r#""right":"mfw-src0""#,
             r#""op":"!=","right":{"set":["docker0","mfw-src0"]}"#,
             r#"{"add":{"element""#,
-            r#"{"delete":{"element""#,
             // The owned sets' kernel-enforced element lifetime.
             r#""flags":["timeout"]"#,
             r#""timeout":30,"type":"ipv4_addr""#,
@@ -797,7 +817,9 @@ mod tests {
         ] {
             assert!(serialized.contains(construct), "{construct}");
         }
+        // docker-sync never deletes: no delete, no flush.
         assert!(!serialized.contains("flush"));
+        assert!(!serialized.contains("delete"));
     }
 
     /// #65 stage 4: the nat chains are verified at their own hooks and

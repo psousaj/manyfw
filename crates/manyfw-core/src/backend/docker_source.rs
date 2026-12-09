@@ -1,14 +1,20 @@
 //! Schema v2 `docker:` sources (ADR-0007 4.6, #65 stage 5).
 //!
-//! A `docker:` identity used as a source is matched by an owned nftables set
-//! per address family in `inet manyfw` (`docker_src_<digest>_v4`/`_v6`) and
-//! by the bridges of the planned Docker networks (`iifname`). The rule also
-//! matches the planned networks' subnets (`saddr`), so the set can only
-//! narrow what the reviewed plan admits. The set's declaration is owned
-//! state; its elements are volatile, maintained by `manyfw docker-sync`,
-//! which may only add or delete addresses of the identity's running
-//! containers on the planned networks and inside their subnets, and
-//! flushes the set (nobody admitted) whenever it cannot prove that.
+//! A `docker:` identity used as a source is matched by an owned PAIR of
+//! nftables sets per address family in `inet manyfw`
+//! (`docker_src_<digest>_v4_a`/`_v4_b`, `_v6_a`/`_v6_b`; the plan's set name
+//! is the pair's base, `docker_src_<digest>_v4`) and by the bridges of the
+//! planned Docker networks (`iifname`). The rule is emitted twice, identical
+//! but for the set (`saddr @…_a` / `saddr @…_b`), and also matches the
+//! planned networks' subnets (`saddr`), so the pair can only narrow what the
+//! reviewed plan admits. The declarations are owned state; the elements are
+//! volatile, maintained by `manyfw docker-sync`, which only ever ADDS
+//! addresses of the identity's running containers on the planned networks
+//! and inside their subnets, with a timeout, and never deletes one: it
+//! renews an address by adding it to the other set of the pair, and an
+//! address it stops justifying is simply left to expire (owner decision,
+//! 2026-12-09: no deletion path exists, so none can touch a foreign
+//! element).
 //!
 //! Everything here is pure: the planner, Apply's revalidation,
 //! `forward-check`, and docker-sync share these decisions.
@@ -29,17 +35,68 @@ pub const DOCKER_SOURCE_SET_PREFIX: &str = "docker_src_";
 /// expires on its own, whatever happened to docker-sync or its stop hooks.
 pub const DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS: u32 = 30;
 
-/// docker-sync refreshes every element at least this often (seconds), and
-/// right after it takes the lock when the lock was contended: well inside
-/// [`DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS`], so a healthy watcher never lets
-/// one expire.
-pub const DOCKER_SOURCE_REFRESH_SECS: u64 = 10;
+/// docker-sync looks at the sets at least this often (seconds), events or
+/// not (its step period; a Docker event brings a step sooner).
+pub const DOCKER_SOURCE_STEP_SECS: u64 = 5;
+
+/// An address present in exactly one set of its pair is added to the other
+/// when its remaining time is at most this (seconds): well inside the element
+/// timeout and a multiple of the step period, so a watcher that is late by
+/// up to `threshold - step - margin` seconds still renews it before it
+/// expires (pre-6.12 kernels ignore an `add` of a present element, so the
+/// renewal is always an add to the set that does not hold it).
+pub const DOCKER_SOURCE_RENEW_THRESHOLD_SECS: u32 = 15;
+
+/// The two sets of an owned pair: renewal alternates between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SetSlot {
+    A,
+    B,
+}
+
+impl SetSlot {
+    pub const BOTH: [Self; 2] = [Self::A, Self::B];
+
+    /// The name suffix of this slot's set.
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::A => "_a",
+            Self::B => "_b",
+        }
+    }
+
+    /// The other set of the pair.
+    pub const fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+}
+
+/// The nft set name of a pair's `slot`: the plan's set name (the base) and
+/// the slot's suffix.
+pub fn docker_source_slot_name(base: &str, slot: SetSlot) -> String {
+    format!("{base}{}", slot.suffix())
+}
+
+/// The base and slot of a well-formed owned set name
+/// (`docker_src_<16 hex>_v4_a`, `..._v6_b`, ...); `None` for any other.
+pub fn docker_source_split_name(name: &str) -> Option<(&str, SetSlot)> {
+    let (base, slot) = if let Some(base) = name.strip_suffix("_a") {
+        (base, SetSlot::A)
+    } else {
+        (name.strip_suffix("_b")?, SetSlot::B)
+    };
+    docker_source_base_family(base).map(|_| (base, slot))
+}
 
 /// The owned set of one `docker:` identity used as a source, for one
 /// address family, with the networks the plan bound it to.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DockerSourceSet {
-    /// `docker_src_<digest>_v4` or `_v6` (see [`docker_source_set_name`]).
+    /// The pair's base name, `docker_src_<digest>_v4` or `_v6` (see
+    /// [`docker_source_set_name`]); the nft sets are its `_a` and `_b`.
     pub name: String,
     /// The identity, `docker:<id>`.
     pub identity: String,
@@ -71,6 +128,11 @@ pub struct DockerSourceNetwork {
 }
 
 impl DockerSourceSet {
+    /// The names of the pair's two nft sets (`_a`, then `_b`).
+    pub fn slot_names(&self) -> [String; 2] {
+        SetSlot::BOTH.map(|slot| docker_source_slot_name(&self.name, slot))
+    }
+
     /// The bridges of the planned networks, sorted, deduplicated.
     pub fn bridges(&self) -> Vec<String> {
         self.networks
@@ -133,7 +195,7 @@ pub fn docker_source_identity(selector: &str) -> String {
     )
 }
 
-/// The set's name: `docker_src_`, the first 16 hex digits of the SHA-256 of
+/// The set pair's base name: `docker_src_`, the first 16 hex digits of the SHA-256 of
 /// its identity, family, and networks (names, bridges and their ifindexes,
 /// subnets), and `_v4` or `_v6`. A re-plan against other networks (a
 /// network recreated, readdressed, or added) names another set.
@@ -158,9 +220,17 @@ pub fn docker_source_set_name(
     )
 }
 
-/// The family of a well-formed owned set name (`docker_src_` and 16
-/// lower-case hex digits, then `_v4` or `_v6`); `None` for any other name.
+/// The family of a well-formed owned set name as nft knows it (a pair's
+/// base, `docker_src_`, 16 lower-case hex digits and `_v4` or `_v6`, then the
+/// slot's `_a` or `_b`); `None` for any other name, a bare base included (no
+/// set of that name exists).
 pub fn docker_source_set_family(name: &str) -> Option<AddressFamily> {
+    docker_source_split_name(name).and_then(|(base, _)| docker_source_base_family(base))
+}
+
+/// The family of a well-formed pair base (`docker_src_`, 16 lower-case hex
+/// digits, then `_v4` or `_v6`); `None` for any other name.
+pub fn docker_source_base_family(name: &str) -> Option<AddressFamily> {
     let rest = name.strip_prefix(DOCKER_SOURCE_SET_PREFIX)?;
     let (digest, family) = rest.split_once('_')?;
     if digest.len() != 16

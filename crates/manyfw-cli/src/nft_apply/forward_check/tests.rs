@@ -649,13 +649,13 @@ fn forward_check_never_reports_in_sync_while_a_docker_source_set_is_flushed_or_u
         unsynced.details
     );
     assert!(!unsynced.is_success());
-    // Flushed because Docker is unreachable: unknown, never in sync.
+    // Not renewed because Docker is unreachable: unknown, never in sync.
     let mut unreachable = running.clone();
     unreachable.outcome = manyfw_core::docker::CollectionOutcome::Unavailable;
     let flushed = report(&empty, &unreachable, 101);
     assert_eq!(flushed.status, Status::Unknown);
     assert!(
-        flushed.details[0].contains("admit nobody"),
+        flushed.details[0].contains("not being renewed"),
         "{:?}",
         flushed.details
     );

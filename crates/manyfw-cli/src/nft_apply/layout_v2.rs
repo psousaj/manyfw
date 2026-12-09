@@ -29,7 +29,7 @@
 
 use super::{
     TABLE, TxResult, backend_error, compatible_forward_hook, compatible_input_hook,
-    default_deny_exception_rules, expected_rule_expression, fingerprint, valid_interface_name,
+    default_deny_exception_rules, expected_rule_expressions, fingerprint, valid_interface_name,
     valid_protocol_ports, verified_established_related_expression,
     verified_icmpv6_control_expression,
 };
@@ -139,13 +139,16 @@ pub(super) fn source_set_type(family: AddressFamily) -> &'static str {
     }
 }
 
-/// The declaration of an owned `docker:` source set, as Apply adds it:
-/// empty (its elements are docker-sync's), `flags timeout` with the fixed
-/// element timeout, so the kernel expires every element nobody refreshes
-/// (#65 stage-5 audit: a stale element is bounded by it, whatever happened to
-/// docker-sync or its stop hooks).
-pub(super) fn source_set_declaration(set: &manyfw_core::backend::DockerSourceSet) -> Value {
-    source_set_object(&set.name, set.family)
+/// The declarations of an owned `docker:` source set pair, as Apply adds
+/// them: two sets (`_a`, then `_b`), empty (their elements are docker-sync's),
+/// each `flags timeout` with the fixed element timeout, so the kernel expires
+/// every element nobody renews (#65 stage-5 audit: a stale element is bounded
+/// by it, whatever happened to docker-sync).
+pub(super) fn source_set_declarations(set: &manyfw_core::backend::DockerSourceSet) -> Vec<Value> {
+    set.slot_names()
+        .iter()
+        .map(|name| source_set_object(name, set.family))
+        .collect()
 }
 
 /// The owned set object for `name`: also what a restore declares.
@@ -646,14 +649,16 @@ pub(super) fn owned_rules(plan: &TransactionPlan) -> TxResult<Vec<OwnedRule>> {
             } => ipv6_input |= *family == AddressFamily::Ipv6,
             PlanOperation::ConnectionState { .. } => {}
             PlanOperation::EnsureRule { path, .. } => {
-                let rule = (
-                    operation_comment("manyfw-rule-v1-", operation),
-                    expected_rule_expression(operation)?,
-                );
-                match path {
-                    PacketPath::Input => input_rules.push(rule),
-                    PacketPath::Forward => forward_rules.push(rule),
-                    PacketPath::Output => output_rules.push(rule),
+                // One rule, or for a `docker:` source's accept one per set
+                // of its pair, adjacent, under the same comment.
+                let comment = operation_comment("manyfw-rule-v1-", operation);
+                for expression in expected_rule_expressions(operation)? {
+                    let rule = (comment.clone(), expression);
+                    match path {
+                        PacketPath::Input => input_rules.push(rule),
+                        PacketPath::Forward => forward_rules.push(rule),
+                        PacketPath::Output => output_rules.push(rule),
+                    }
                 }
             }
             PlanOperation::SetManagedDefault {
@@ -813,13 +818,15 @@ pub(super) fn verify_listing(plan: &TransactionPlan, state: &Value) -> TxResult<
     let planned_sets = source_sets(plan)
         .map_err(|_| TransactionError::PostApplyFingerprintUnavailable)?
         .iter()
-        .map(|set| {
-            (
-                set.name.clone(),
-                source_set_type(set.family).to_owned(),
-                json!(["timeout"]).to_string(),
-                manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS.to_string(),
-            )
+        .flat_map(|set| {
+            set.slot_names().map(|name| {
+                (
+                    name,
+                    source_set_type(set.family).to_owned(),
+                    json!(["timeout"]).to_string(),
+                    manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS.to_string(),
+                )
+            })
         })
         .collect::<BTreeSet<_>>();
     let listed_sets = objects

@@ -17,7 +17,6 @@ mod admission;
 mod docker_sync;
 mod forward_check;
 mod layout_v2;
-pub(crate) use docker_sync::run_flush as run_docker_sync_flush;
 pub(crate) use docker_sync::run_watch as run_docker_sync_watch;
 pub(crate) use forward_check::forward_check;
 
@@ -227,6 +226,17 @@ fn rollback_document(
 /// any set in an owned table, so a `chains-v7` record (build 1664ae5) is
 /// not this build's to recover automatically.
 ///
+/// `chains-v11` (#65 stage 5, owner decision 2026-12-09): an owned `docker:`
+/// source is a PAIR of sets (`docker_src_<digest>_v4_a`/`_b`, `_v6_a`/`_b`),
+/// each declared as `chains-v10` declares its one, and each of its accepts is
+/// emitted twice, identical but for the set (`saddr @…_a`, `saddr @…_b`);
+/// the layout, the ownership check, the plan verification, the checkpoint
+/// grammar (a complete, symmetric pair), and the restore require it, and
+/// docker-sync only ever adds elements (alternating between the two). A
+/// `chains-v10` record declares one set per source, which this build neither
+/// verifies nor restores, so it is not this build's to recover
+/// automatically.
+///
 /// `chains-v10` (#65 stage-5 audit, 109868d): an owned `docker:` source set
 /// is declared with `flags timeout` and the fixed element timeout
 /// (`DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS`), which the layout, the ownership
@@ -243,7 +253,7 @@ fn rollback_document(
 /// `chains-v8` record (builds 1573ec9 and 09db78d) holds that accept without
 /// the exclusion, which this build neither verifies nor restores, so it is
 /// not this build's to recover automatically.
-pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v10";
+pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v11";
 /// Transaction-plan precondition binding the reviewed list of publications
 /// a schema v2 FORWARD deny default closes (canonical JSON of
 /// `forward_default_closures`), which the backend compares with its own
@@ -467,29 +477,6 @@ impl NftBackend {
         Self::prepare_recovery_storage_at(std::path::Path::new(STORE), 0)
     }
 
-    /// The recovery store as it must already be for a writer that creates
-    /// nothing (`docker-sync --flush`): the root and its `transactions`
-    /// directory exist, are real directories owned by root, and have mode
-    /// 0700. Reads only: it never creates a directory or changes a mode.
-    pub(crate) fn verify_recovery_storage() -> TxResult<()> {
-        Self::verify_recovery_storage_at(std::path::Path::new(STORE), 0)
-    }
-
-    pub(crate) fn verify_recovery_storage_at(
-        root: &std::path::Path,
-        expected_uid: u32,
-    ) -> TxResult<()> {
-        use std::os::unix::fs::MetadataExt;
-        for path in [root.to_path_buf(), root.join("transactions")] {
-            if recovery_directory_metadata(&path, expected_uid)?.mode() & 0o7777 != 0o700 {
-                return Err(TransactionError::Store(
-                    "recovery-state directory must have mode 0700".into(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
     fn prepare_recovery_storage_at(root: &std::path::Path, expected_uid: u32) -> TxResult<()> {
         std::fs::create_dir_all(root)
             .map_err(|error| TransactionError::Store(error.to_string()))?;
@@ -678,35 +665,6 @@ impl NftBackend {
         let value: serde_json::Value = serde_json::from_slice(&output.stdout)
             .map_err(|_| backend_error("invalid ManyFW table JSON"))?;
         inspect_owned_table_json(value).map(Some)
-    }
-
-    /// The live `inet manyfw` listing exactly as nft prints it, with no
-    /// ownership check: docker-sync's emergency flush reads the owned sets'
-    /// names and elements from it when that check fails, and acts on nothing
-    /// else. `None` when the table does not exist.
-    pub(crate) fn raw_table_listing(&self) -> TxResult<Option<serde_json::Value>> {
-        let output = Command::new("nft")
-            .args(["--json", "list", "table", "inet", TABLE])
-            .output()
-            .map_err(|error| backend_error(&format!("cannot inspect ManyFW table: {error}")))?;
-        if !output.status.success() {
-            let ruleset = self.ruleset()?;
-            let table_exists = ruleset["nftables"].as_array().is_some_and(|objects| {
-                objects.iter().any(|entry| {
-                    entry
-                        .get("table")
-                        .is_some_and(|table| table["family"] == "inet" && table["name"] == TABLE)
-                })
-            });
-            return if table_exists {
-                Err(backend_error("ManyFW table inspection failed"))
-            } else {
-                Ok(None)
-            };
-        }
-        serde_json::from_slice(&output.stdout)
-            .map(Some)
-            .map_err(|_| backend_error("invalid ManyFW table JSON"))
     }
 
     /// The live ManyFW table listing as nft prints it, elements of the owned
@@ -957,9 +915,36 @@ fn refuse_unordered_foreign_chains(
     Ok(())
 }
 
+/// How many times a capture that found the ruleset changing under it is read
+/// again before it is refused.
+const CAPTURE_ATTEMPTS: usize = 3;
+
 /// One consistent firewall capture, or a refusal saying why there is none.
+/// A capture the ruleset changed under (another manager's write between the
+/// two listings) is read again, [`CAPTURE_ATTEMPTS`] times in all; each
+/// attempt is checked whole, so an inconsistent one is never used, and a
+/// ruleset that keeps changing is refused with the last attempt's reason.
 fn capture(scope: manyfw_linux::CaptureScope) -> TxResult<manyfw_linux::CapturedFirewall> {
-    manyfw_linux::capture_firewall(scope).map_err(capture_error)
+    capture_with(scope, manyfw_linux::capture_firewall)
+}
+
+fn capture_with<T>(
+    scope: manyfw_linux::CaptureScope,
+    mut read: impl FnMut(
+        manyfw_linux::CaptureScope,
+    ) -> Result<T, manyfw_linux::FirewallObservationError>,
+) -> TxResult<T> {
+    let mut attempt = 1;
+    loop {
+        match read(scope) {
+            Err(manyfw_linux::FirewallObservationError::Inconsistent { .. })
+                if attempt < CAPTURE_ATTEMPTS =>
+            {
+                attempt += 1;
+            }
+            other => return other.map_err(capture_error),
+        }
+    }
 }
 
 fn capture_error(error: manyfw_linux::FirewallObservationError) -> TransactionError {
@@ -1722,7 +1707,9 @@ fn build_v2_apply_document(
     // The owned `docker:` source sets (#65 stage 5), declared empty before
     // the rules that reference them; docker-sync maintains their elements.
     for set in layout_v2::source_sets(plan)? {
-        commands.push(json!({"add":{"set":layout_v2::source_set_declaration(&set)}}));
+        for declaration in layout_v2::source_set_declarations(&set) {
+            commands.push(json!({"add":{"set":declaration}}));
+        }
     }
     for rule in layout_v2::owned_rules(plan)? {
         commands.push(json!({"add":{"rule":{
@@ -3695,7 +3682,33 @@ fn verified_established_related_expression(expression: &serde_json::Value) -> bo
     actual.len() == states.len() && actual == expected
 }
 
+/// The one rule expression of an operation that references no source-set
+/// pair. A `docker:` source's accept is emitted twice, once per set of its
+/// pair ([`expected_rule_expressions`]): asking for the one is refused.
 fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::Value> {
+    expected_rule_expression_in(operation, None)
+}
+
+/// Every rule expression an operation is emitted as: one, or for a `docker:`
+/// source's accept two, identical but for the set of the pair they reference
+/// (`saddr @…_a`, then `saddr @…_b`), under one comment.
+fn expected_rule_expressions(operation: &PlanOperation) -> TxResult<Vec<serde_json::Value>> {
+    match operation {
+        PlanOperation::EnsureRule {
+            source_set: Some(_),
+            ..
+        } => manyfw_core::backend::SetSlot::BOTH
+            .into_iter()
+            .map(|slot| expected_rule_expression_in(operation, Some(slot)))
+            .collect(),
+        _ => Ok(vec![expected_rule_expression(operation)?]),
+    }
+}
+
+fn expected_rule_expression_in(
+    operation: &PlanOperation,
+    slot: Option<manyfw_core::backend::SetSlot>,
+) -> TxResult<serde_json::Value> {
     use serde_json::{Value, json};
     let PlanOperation::EnsureRule {
         source,
@@ -3819,11 +3832,16 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
         (Selector::Docker(_), Some(set))
             if manyfw_core::backend::docker_source_shape_violation(operation).is_none()
                 && set.family == *family
-                && !source_subnets.is_empty() =>
+                && !source_subnets.is_empty()
+                && slot.is_some() =>
         {
+            let slot = slot.expect("checked above");
             expressions.push(condition(
                 json!({"payload":{"protocol":address_protocol,"field":"saddr"}}),
-                json!(format!("@{}", set.name)),
+                json!(format!(
+                    "@{}",
+                    manyfw_core::backend::docker_source_slot_name(&set.name, slot)
+                )),
             ));
         }
         (Selector::Docker(_), _) | (_, Some(_)) => {
@@ -5192,6 +5210,10 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
     if referenced_sets != declared_sets {
         return Err(invalid());
     }
+    // Every owned source is a complete, symmetric PAIR (chains-v11): both
+    // sets declared, and each accept that references one has exactly one
+    // twin identical but for the other set.
+    docker_sync::pair_symmetry(objects, &declared_sets).map_err(|_| invalid())?;
     validate_v2_checkpoint_order(objects)?;
     Ok(value)
 }

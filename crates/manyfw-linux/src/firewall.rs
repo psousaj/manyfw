@@ -2911,11 +2911,40 @@ fn capture_firewall_with(
     Ok(captured)
 }
 
-/// A listing without its volatile parts (counter values, `metainfo`).
+/// A listing without its volatile parts (counter values, `metainfo`, and the
+/// elements of ManyFW's own `docker:` source sets).
+///
+/// The elements of `inet manyfw`'s `docker_src_*` sets are volatile by
+/// design: `manyfw docker-sync` adds timed elements on a schedule and the
+/// kernel counts every one's `expires` down by the second, so two listings
+/// of an untouched ruleset differ whenever a set holds an element (#65
+/// stage-5 KVM run 48328154151: an Apply's capture was refused right after
+/// docker-sync refilled a set). They are no firewall state any capture
+/// consumer depends on (ownership, checkpoints and fingerprints all exclude
+/// them), so they are dropped here and nowhere else: the set's declaration,
+/// every rule, and every other table's sets (a foreign `docker_src_*` set
+/// included) are still compared whole.
 fn canonical_listing(bytes: &[u8]) -> Option<serde_json::Value> {
     fn strip(value: &mut serde_json::Value) {
         match value {
             serde_json::Value::Object(object) => {
+                if let Some(set) = object
+                    .get_mut("set")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    let owned = set.get("family").and_then(serde_json::Value::as_str)
+                        == Some("inet")
+                        && set.get("table").and_then(serde_json::Value::as_str) == Some("manyfw")
+                        && set
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|name| {
+                                name.starts_with(manyfw_core::backend::DOCKER_SOURCE_SET_PREFIX)
+                            });
+                    if owned {
+                        set.remove("elem");
+                    }
+                }
                 if let Some(counter) = object
                     .get_mut("counter")
                     .and_then(serde_json::Value::as_object_mut)

@@ -3335,6 +3335,80 @@ mod single_capture {
         assert!(capture_firewall_with(&counters, scope()).is_ok());
     }
 
+    /// The elements of ManyFW's owned `docker_src_*` sets are volatile (timed,
+    /// counting down, rewritten by docker-sync): they never make a capture
+    /// inconsistent. Everything else of the same listing still does, and so
+    /// do a foreign table's elements.
+    #[test]
+    fn owned_source_set_elements_are_volatile_and_nothing_else_is() {
+        let with_set = |table: &str, name: &str, elements: serde_json::Value| {
+            let mut value: serde_json::Value = serde_json::from_slice(&listing(1)).unwrap();
+            value["nftables"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"set":{
+                    "family":"inet","table":table,"name":name,"type":"ipv4_addr",
+                    "flags":["timeout"],"timeout":30,"elem":elements
+                }}));
+            serde_json::to_vec(&value).unwrap()
+        };
+        let elem = |expires: u32| serde_json::json!([{"elem":{"val":"172.21.0.5","timeout":30,"expires":expires}}]);
+        let owned = "docker_src_0123456789abcdef_v4_a";
+        // The countdown ticking, an element added, and one expired: the same capture.
+        for (first, last) in [
+            (elem(25), elem(24)),
+            (serde_json::json!([]), elem(30)),
+            (elem(1), serde_json::json!([])),
+        ] {
+            let steady = runner(
+                vec![
+                    with_set("manyfw", owned, first.clone()),
+                    with_set("manyfw", owned, last.clone()),
+                ],
+                DUMP,
+            );
+            assert!(
+                capture_firewall_with(&steady, scope()).is_ok(),
+                "{first} -> {last}"
+            );
+        }
+        // A foreign table's identically named set, and a differently named set
+        // of ManyFW's table, are compared whole.
+        for (table, name) in [("foreign", owned), ("manyfw", "not_ours")] {
+            let changed = runner(
+                vec![
+                    with_set(table, name, elem(25)),
+                    with_set(table, name, elem(24)),
+                ],
+                DUMP,
+            );
+            assert!(
+                matches!(
+                    capture_firewall_with(&changed, scope()),
+                    Err(FirewallObservationError::Inconsistent { .. })
+                ),
+                "{table} {name}"
+            );
+        }
+        // The owned set's declaration and the rules are still compared: a
+        // changed timeout, and a removed rule, are inconsistent.
+        let mut retimed: serde_json::Value =
+            serde_json::from_slice(&with_set("manyfw", owned, elem(25))).unwrap();
+        retimed["nftables"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["set"]["timeout"] = serde_json::json!(60);
+        let declaration = runner(
+            vec![
+                with_set("manyfw", owned, elem(25)),
+                serde_json::to_vec(&retimed).unwrap(),
+            ],
+            DUMP,
+        );
+        assert!(capture_firewall_with(&declaration, scope()).is_err());
+    }
+
     #[test]
     fn a_dump_that_does_not_line_up_with_the_listing_is_an_inconsistent_capture() {
         // The listing has no DOCKER rule (removed), or two (replaced by a
