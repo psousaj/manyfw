@@ -1325,11 +1325,16 @@ version bump (0.5.0, #59).
   observation format change; emitted rules unchanged, tested with every
   container in one namespace and with reasons set).
 - **CAP_SYS_PTRACE for docker-sync (owner decision, 2026-12-09).** Reading
-  `/proc/<pid>/ns/net` of a container of another uid (user-namespaced or
-  rootless) is checked by the kernel's `ptrace_may_access` with
-  `PTRACE_MODE_READ_FSCREDS`, which a root process with only `CAP_NET_ADMIN`
-  fails: every such container was a namespace gap and nothing was admitted
-  under the packaged unit (the audit's H-B). Decided: grant `CAP_SYS_PTRACE`
+  `/proc/<pid>/ns/net` is checked by the kernel's `ptrace_may_access` with
+  `PTRACE_MODE_READ_FSCREDS`, whose capability-subset check refuses a caller
+  whose permitted capabilities are not a superset of the target's: the
+  capabilities of an ordinary root container (Docker's defaults: `CAP_CHOWN`,
+  `CAP_NET_RAW`, `CAP_SETUID`, ...) are not a subset of `CAP_NET_ADMIN`, so a
+  root process with only `CAP_NET_ADMIN` is refused for essentially EVERY
+  container (a container of another uid or a user namespace additionally by its
+  uid; rootless Docker is not plannable by `docker:` sources anyway). Every
+  container was a namespace gap and nothing was admitted under the packaged
+  unit (the audit's H-B). Decided: grant `CAP_SYS_PTRACE`
   in `CapabilityBoundingSet` and `AmbientCapabilities` of
   `manyfw-docker-sync.service`, exactly `CAP_NET_ADMIN CAP_SYS_PTRACE` (pinned
   by `crates/manyfw-cli/tests/packaging_units.rs`), used only for the namespace
@@ -1347,7 +1352,10 @@ version bump (0.5.0, #59).
   namespace is placed by it whatever its unresolved or contradicted claim says,
   a contradicted claim withholds only the identities in the two namespaces
   involved (and those with an unknown own), and a container or sharer whose own
-  namespace is unknown still withholds host-wide. An inspection without
+  namespace is unknown still withholds host-wide, except a restarting sharer with
+  no process, which holds no namespace and is read again once it runs (round 8:
+  a crash-looping sidecar with a removed target blocks no other identity). An
+  inspection without
   `State.Status` is malformed. The cgroup check matches a whole path component
   (`<id>` or `docker-<id>.scope`). The docker: sources need a root
   observation; a non-root one emits `netns_gap`s. A discovery whose transport

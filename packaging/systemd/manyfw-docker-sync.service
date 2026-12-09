@@ -34,8 +34,10 @@ UMask=0077
 NoNewPrivileges=true
 # CAP_NET_ADMIN writes the owned sets. CAP_SYS_PTRACE is used only to read
 # /proc/<pid>/ns/net of the containers Docker reports (the kernel's
-# ptrace_may_access, PTRACE_MODE_READ_FSCREDS, which refuses a process of
-# another uid, a user-namespaced or rootless container's, without it): it
+# ptrace_may_access, PTRACE_MODE_READ_FSCREDS, whose capability-subset check
+# refuses essentially every container without it: even an ordinary root
+# container's capabilities (Docker's defaults) are not a subset of
+# CAP_NET_ADMIN; other uids and user namespaces are refused besides): it
 # identifies exactly which containers share a network namespace. docker-sync
 # never attaches to, signals, or traces a process (owner decision, 2026-12-09;
 # docs/adr/0007-host-enforcement.md). The set is pinned exactly by

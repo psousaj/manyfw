@@ -1362,3 +1362,77 @@ fn a_gap_concerns_only_the_identities_that_could_share_the_affected_namespace() 
     let host_wide = observed(vec![web_in(Some(ns_web)), unidentified]);
     assert!(namespace_evidence_gap(&host_wide).is_some());
 }
+
+/// A crash-looping sidecar (restarting: no process now, so no namespace and no
+/// packet) whose `container:` target was removed holds no namespace and does
+/// not block other identities; once it runs again with a namespace that cannot
+/// be established it is a gap again (round 8).
+#[test]
+fn a_restarting_sharer_with_a_removed_target_blocks_nobody_until_it_runs() {
+    let (interfaces, addresses) = links(101);
+    let set = planned();
+    let web = in_namespace(
+        named(
+            container(
+                Some("docker:web"),
+                "aaaa1111bbbb",
+                &[("web_net", "172.21.0.5")],
+            ),
+            &["web-main"],
+        ),
+        4,
+        4026532001,
+    );
+    let sidecar = |lifecycle: docker::LifecycleState| {
+        let mut sidecar = named(
+            container(Some("docker:proxy"), "eeee3333ffff", &[]),
+            &["proxy"],
+        );
+        sidecar.network_mode = docker::NetworkMode::Container("removed-target".into());
+        sidecar.lifecycle = lifecycle;
+        sidecar
+    };
+    let admitted = |docker: &docker::DockerDiscoveryResult| match desired_set_elements(
+        &set,
+        docker,
+        &interfaces,
+        &addresses,
+        &[],
+    ) {
+        SetElements::Admit { elements, .. } => elements.len(),
+        other => panic!("{other:?}"),
+    };
+    // Restarting, no process, target removed: web is admitted, no gap anywhere.
+    let looping = observed(vec![
+        web.clone(),
+        sidecar(docker::LifecycleState::Restarting),
+    ]);
+    assert_eq!(admitted(&looping), 1);
+    assert_eq!(shared_namespace_gap("docker:web", &looping), None);
+    assert!(namespace_evidence_gap(&looping).is_none());
+    assert!(plan_docker_source_sets("web", &looping, &interfaces, &addresses).is_ok());
+    // The same sidecar once running with no established namespace: host-wide.
+    let running = observed(vec![web.clone(), sidecar(docker::LifecycleState::Running)]);
+    assert_eq!(admitted(&running), 0);
+    assert!(
+        shared_namespace_gap("docker:web", &running)
+            .unwrap()
+            .contains("currently holds a network namespace")
+    );
+    // Paused is a process too (it holds its namespace): a gap as well.
+    let paused = observed(vec![web.clone(), sidecar(docker::LifecycleState::Paused)]);
+    assert_eq!(admitted(&paused), 0);
+    // A restarting sidecar whose target DOES resolve to a running container
+    // still joins that container (it may be the one it restarts into): its
+    // claim edge stays, so a target in web's own namespace is a sharer.
+    let mut resolved = sidecar(docker::LifecycleState::Restarting);
+    resolved.network_mode = docker::NetworkMode::Container("web-main".into());
+    let joining = observed(vec![web.clone(), resolved]);
+    assert_eq!(admitted(&joining), 0);
+    // Running with an identified namespace elsewhere is unaffected, as before.
+    let elsewhere = observed(vec![
+        web,
+        in_namespace(sidecar(docker::LifecycleState::Running), 4, 4026532077),
+    ]);
+    assert_eq!(admitted(&elsewhere), 1);
+}

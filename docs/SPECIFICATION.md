@@ -1337,7 +1337,10 @@ fingerprint aside
 with every container in one namespace and with namespace reasons). Only a
 `docker:` source reads them: names to resolve `--network container:<name>`,
 namespace identities to group sharers, IDs to bind a planned network to the one
-Docker has.
+Docker has. Also in discovery, v1 included: a container inspection that reports no
+`State` or no (or an empty) `State.Status` is Malformed (the collection is
+`Malformed`, the container is not observed), never completed from the container
+listing's state or read as `unknown`: it fails closed.
 
 **Upgrade handoff (any `docker-sync` build change).** Stop the running
 watcher before installing the new binary (`systemctl stop
@@ -1420,7 +1423,10 @@ two things the namespace cannot settle are evidence gaps too: **a running,
 paused, or restarting sharer whose `container:` target does not resolve to a
 container that currently holds a namespace** (unlisted, stopped, renamed,
 removed: docker-sync's filtered listing and the full discovery agree) while its
-own namespace is unknown, and a sharer whose identified namespace differs from
+own namespace is unknown (a restarting one, waiting between runs with no
+process, holds no namespace and sends nothing, so it raises no gap until it
+runs again and is read; Docker will not start a container that joins a target
+that is not running), and a sharer whose identified namespace differs from
 its identified target's (Docker's claim and `/proc` disagree). Where both ends
 are identified the grouping is exact, so such a finding is scoped: a sharer
 whose own namespace is identified is placed by it whatever its claim says (in

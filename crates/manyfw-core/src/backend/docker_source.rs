@@ -410,7 +410,7 @@ fn resolve_container_target(
 /// concern: a running, paused, or restarting sharer whose `container:` target
 /// does not resolve to a container that currently holds a namespace
 /// (unlisted, stopped, renamed, removed) AND whose own namespace is unknown
-/// concerns every identity (one whose own is identified is placed exactly by
+/// concerns every identity (unless it is restarting, with no process now) (one whose own is identified is placed exactly by
 /// that identity); a sharer whose identified namespace differs from its
 /// identified target's (Docker's claim and `/proc` disagree) concerns the
 /// identity's containers in those two namespaces, and those whose own is
@@ -555,8 +555,18 @@ fn namespace_analysis(
             // A sharer whose own namespace the kernel identified is placed
             // exactly by that identity (grouped below with whatever else is in
             // it, whatever its claim says): its claim settles nothing more.
-            // One whose own is unknown may be anywhere: host-wide.
-            if container.netns.is_none() {
+            // One whose own is unknown may be anywhere: host-wide. A
+            // restarting container (waiting between runs: no process, so no
+            // namespace and no packet) is not that: it holds no namespace now
+            // and sends nothing; when it runs again it is read again. Docker
+            // also refuses to start a container that joins a target that is
+            // not running, so it cannot rejoin an unresolved target's
+            // namespace.
+            let restarting_without_process = container.lifecycle
+                == docker::LifecycleState::Restarting
+                && container.netns.is_none()
+                && container.netns_gap.is_none();
+            if container.netns.is_none() && !restarting_without_process {
                 gaps.push(NamespaceGap {
                     reason: format!(
                         "container {} is {} with network mode container:{target}, which is not a container that currently holds a network namespace (unlisted, stopped, renamed, or removed)",
