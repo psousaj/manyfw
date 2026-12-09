@@ -261,10 +261,12 @@ pub fn plan_local_sources(
 
 /// Destinations that are always delivered locally whatever the routes say:
 /// multicast (delivered to joined groups without a local-table route in
-/// IPv4) and the IPv4 limited broadcast.
+/// IPv4), the IPv4 limited broadcast, and the IPv4 unspecified address
+/// (`0.0.0.0`, which the kernel delivers to this host).
 pub fn always_local_delivery(family: AddressFamily) -> Vec<ipnet::IpNet> {
     match family {
         AddressFamily::Ipv4 => vec![
+            "0.0.0.0/32".parse().expect("valid network"),
             "224.0.0.0/4".parse().expect("valid network"),
             "255.255.255.255/32".parse().expect("valid network"),
         ],
@@ -3011,19 +3013,30 @@ fn analyze_allow(
             }
         }
     }
-    // An INPUT allow that names no destination (`host:self`) is delivered to
-    // this host only: when the host's deliverable destinations are observed
-    // completely (this family's), its destination is one of them. The
-    // emitted allow matches `fib daddr type local` (any address that is
-    // local when the packet arrives), which this set covers (the host's
-    // addresses, local, broadcast, anycast and AnyIP routes, multicast and
-    // the limited broadcast). A foreign rule that requires a destination
-    // address outside it (Docker's per-container `ip daddr <container>` raw
-    // drop) is then disjoint from the allow instead of "not modelled".
+    // An INPUT allow that names no destination (`host:self`) has no
+    // destination match of its own: it accepts what reaches INPUT, that is,
+    // what the local routing decision delivered to this host (local,
+    // broadcast and multicast results; the emitted rule matches `fib daddr
+    // type local` for TCP). When the host's deliverable destinations are
+    // observed completely for this family (the host's addresses, local,
+    // broadcast, anycast and AnyIP routes, multicast, the limited broadcast
+    // and 0.0.0.0), the allow's traffic is addressed to one of them, so a
+    // foreign rule that requires a destination address outside that set
+    // (Docker's per-container `ip daddr <container>` raw drop) is disjoint
+    // from it instead of "not modelled". It never applies to a NAT derived
+    // accept (`own_translation`): its `initial` tuple is the PRE-translation
+    // destination, which foreign prerouting rules before ManyFW's dstnat see
+    // whatever the host delivers locally (a raw drop or a notrack on a
+    // non-local address, an unanalysable statement), and a published
+    // service's allow keeps its own proof (`expected_dnat`).
     // Residual: an address of such a rule that is added to this host later
     // would make the drop apply to host traffic; that only ever drops
     // (availability), and Apply analyses the live state again.
-    if allow.expected_dnat.is_none() && !allow.destination_known && path == PacketPath::Input {
+    if allow.expected_dnat.is_none()
+        && allow.own_translation.is_none()
+        && !allow.destination_known
+        && path == PacketPath::Input
+    {
         if let Some(Ok(delivery)) = ruleset
             .local_delivery
             .as_ref()

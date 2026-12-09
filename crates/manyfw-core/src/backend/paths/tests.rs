@@ -1627,3 +1627,128 @@ fn the_host_delivery_set_never_narrows_a_forward_allow() {
     let without = analyze_allows(&[forward], &with_delivery(chains, None));
     assert_eq!(codes(&with), codes(&without));
 }
+
+/// Audit of 32ccb4d: the host's local delivery narrows an INPUT allow that
+/// has no destination match of its own (`host:self`), never a NAT derived
+/// accept. Its `initial` tuple is the PRE-translation destination, which
+/// foreign prerouting rules before ManyFW's dstnat see whatever the host
+/// delivers locally, so a raw drop, a notrack or an unknown statement on a
+/// non-local address must still be reported for a redirect or a dnat to a
+/// local address, whose destination is `any`.
+fn derived_accept(redirect: bool) -> PlanOperation {
+    PlanOperation::EnsureTranslationAccept {
+        nat_id: "n1".into(),
+        path: PacketPath::Input,
+        family: AddressFamily::Ipv4,
+        source_interfaces: Vec::new(),
+        source_subnets: vec!["198.51.100.0/24".parse().unwrap()],
+        // `destination = "any"`: no original destination.
+        original_destinations: Vec::new(),
+        original_local: false,
+        protocol: Protocol::Tcp,
+        original_ports: vec![PortRange {
+            start: 8080,
+            end: 8080,
+        }],
+        to_address: (!redirect).then(|| "10.0.2.15".parse().unwrap()),
+        redirect_targets: if redirect {
+            vec!["10.0.2.15/32".parse().unwrap()]
+        } else {
+            Vec::new()
+        },
+        translated_ports: vec![PortRange { start: 80, end: 80 }],
+        priority: 10,
+        managed_resource: Some("manyfw-dstnat-v4".into()),
+    }
+}
+
+/// A prerouting chain at -300 (before ManyFW's dstnat at -110) whose one rule
+/// requires `ip daddr 172.31.70.10` and then `statement`.
+fn prerouting_rule(statement: Statement) -> ForeignChain {
+    base(
+        "raw-PREROUTING",
+        Hook::Prerouting,
+        -300,
+        vec![rule(
+            102,
+            vec![
+                m(Condition::DestinationAddress {
+                    negated: false,
+                    networks: vec!["172.31.70.10/32".parse().unwrap()],
+                }),
+                s(statement),
+            ],
+        )],
+    )
+}
+
+#[test]
+fn a_nat_derived_accept_is_never_narrowed_by_the_hosts_local_delivery() {
+    let notrack = Statement::Rewrite {
+        field: RewriteField::Other,
+        address: None,
+        port: None,
+        detail: "notrack".into(),
+    };
+    let unknown = Statement::Unknown {
+        detail: "a statement the model cannot read".into(),
+    };
+    for (shape, redirect) in [("redirect", true), ("dnat to a local address", false)] {
+        for (label, statement) in [
+            ("a raw drop", Statement::Drop),
+            ("a notrack", notrack.clone()),
+            ("an unknown statement", unknown.clone()),
+        ] {
+            let chains = || vec![prerouting_rule(statement.clone())];
+            let with = analyze_allows(
+                &[derived_accept(redirect)],
+                &with_delivery(chains(), Some(delivery(&HOST_DELIVERY))),
+            );
+            let without =
+                analyze_allows(&[derived_accept(redirect)], &with_delivery(chains(), None));
+            // The host's delivery changes nothing about a derived accept.
+            assert_eq!(with, without, "{shape} beside {label}");
+            if label != "a notrack" {
+                assert!(!with.is_empty(), "{shape} beside {label} is still reported");
+            }
+        }
+    }
+    // The control: the same drop is disjoint from a `host:self` allow once
+    // the delivery is known, and the delivery is what makes it so.
+    let chains = vec![prerouting_rule(Statement::Drop)];
+    assert!(
+        analyze_allows(
+            &[host_self_tcp(22)],
+            &with_delivery(chains.clone(), Some(delivery(&HOST_DELIVERY)))
+        )
+        .is_empty()
+    );
+    assert!(!analyze_allows(&[host_self_tcp(22)], &with_delivery(chains, None)).is_empty());
+}
+
+#[test]
+fn the_unspecified_ipv4_address_is_always_delivered_locally() {
+    use super::always_local_delivery;
+    assert!(
+        always_local_delivery(AddressFamily::Ipv4)
+            .contains(&"0.0.0.0/32".parse::<ipnet::IpNet>().unwrap())
+    );
+    assert!(
+        !always_local_delivery(AddressFamily::Ipv6)
+            .iter()
+            .any(|network| network.addr().is_unspecified())
+    );
+    // A drop of 0.0.0.0 can reach a `host:self` allow whatever else is known.
+    let mut networks = HOST_DELIVERY.to_vec();
+    networks.retain(|network| *network != "0.0.0.0/32");
+    networks.extend(
+        always_local_delivery(AddressFamily::Ipv4)
+            .iter()
+            .map(|network| Box::leak(network.to_string().into_boxed_str()) as &str),
+    );
+    let drop_unspecified = with_delivery(
+        vec![container_drop("0.0.0.0/32", false)],
+        Some(delivery(&networks)),
+    );
+    assert!(!analyze_allows(&[host_self_tcp(22)], &drop_unspecified).is_empty());
+}
