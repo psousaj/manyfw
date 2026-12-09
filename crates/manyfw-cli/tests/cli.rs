@@ -714,7 +714,8 @@ fn plan_summary_shows_v2_rules_and_nat() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("PREVIEW ONLY"));
-    assert!(stdout.contains("the planner blocks every shape v1 could not express"));
+    assert!(stdout.contains("plan --file <POLICY> --observe` (root) plans it against this host"));
+    assert!(!stdout.contains("validated only"));
     assert!(stdout.contains("any -> host:local-address:203.0.113.10 TCP ports=443"));
     assert!(stdout.contains("host:self -> any TCP ports=25 action=deny"));
     assert!(stdout.contains(

@@ -45,6 +45,11 @@ pub(crate) trait AdmissionProbe {
     /// The live `/etc/resolv.conf` (read-only), for the warnings of a plan
     /// with an OUTPUT deny (ADR-0007 4.8). Never called for other plans.
     fn live_resolvers(&self) -> manyfw_core::host::ResolverObservation;
+    /// A policy observed and planned against this host (#65 stage 6): the
+    /// bound bundle `apply -f <policy>` would run, read-only (the
+    /// capability probe is `nft --check`, which never commits). Only
+    /// called when the file is a policy.
+    fn observed_bundle(&self, policy: &manyfw_core::NormalizedPolicy) -> Result<Vec<u8>, String>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -58,6 +63,11 @@ pub(crate) struct DryRunReport {
     pub(crate) status: &'static str,
     pub(crate) warnings: Vec<String>,
     pub(crate) checks: Vec<CheckResult>,
+    /// Where the plan came from: the `bundle` file, or the `policy`
+    /// observed against this host.
+    pub(crate) plan_source: &'static str,
+    /// Every operation of the plan, by owned chain (ADR-0007 3.4).
+    pub(crate) operations_by_chain: std::collections::BTreeMap<&'static str, Vec<String>>,
     /// The OUTPUT denies that may cut DNS, NTP, or package pulls (ADR-0007
     /// 4.8), judged against the live `/etc/resolv.conf`; absent without one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -136,6 +146,21 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
     )?;
     checks.run("isolated_guest", probe.require_isolated_guest())?;
     let bytes = checks.run("bundle_readable", read_bundle())?;
+    // A policy is observed and planned first (read-only); everything after
+    // is the dry run of the bundle that produces, exactly as Apply runs it.
+    let (bytes, plan_source) = match crate::classify_apply_input(&bytes) {
+        Ok(crate::ApplyInput::Bundle(bundle)) => (bundle, "bundle"),
+        Ok(crate::ApplyInput::Policy(policy)) => (
+            checks.run("policy_observation", probe.observed_bundle(&policy))?,
+            "policy",
+        ),
+        Err(reason) => {
+            return Err(DryRunRefusal {
+                check: "bundle_current",
+                reason,
+            });
+        }
+    };
     let (bundle, owned_state_binding) =
         checks.run("bundle_current", crate::parse_apply_bundle(&bytes))?;
     let has_forward_rules = crate::bundle_has_forward_rules(&bundle);
@@ -195,6 +220,8 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
         status: "would_apply",
         warnings,
         checks: checks.0,
+        plan_source,
+        operations_by_chain: crate::operations_by_chain(&bundle.plan),
         output_warnings,
         translations: crate::bundle_translations(&bundle),
         docker_source_sets: crate::bundle_docker_source_sets(&bundle),

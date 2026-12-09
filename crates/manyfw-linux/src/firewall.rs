@@ -3134,6 +3134,32 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
                     target.resources.extend(value.resources);
                     limitations.extend(value.limitations);
                 }
+                // A successful dump that holds no table at all (the
+                // frontend printed only its header and trailer comments) is
+                // an observed, empty family: a host with no iptables table
+                // has nothing for it to show. A failed or unreadable dump
+                // never reaches here (it is an `Err`), and any content that
+                // does not parse stays malformed.
+                None if iptables_dump_is_empty(&bytes) => {
+                    let version_known = match family {
+                        AddressFamily::Ipv4 => ip4_version.is_some(),
+                        AddressFamily::Ipv6 => ip6_version.is_some(),
+                    };
+                    family_completeness.insert(
+                        (BackendKind::Iptables, family),
+                        if version_known {
+                            CapabilityState::Supported
+                        } else {
+                            CapabilityState::Unknown
+                        },
+                    );
+                    if !version_known {
+                        family_limitations
+                            .entry((BackendKind::Iptables, family))
+                            .or_insert_with(Vec::new)
+                            .push("backend version is unknown".into());
+                    }
+                }
                 None => {
                     family_limitations
                         .entry((BackendKind::Iptables, family))
@@ -4573,6 +4599,17 @@ fn parse_ip_network(value: &serde_json::Value) -> Option<ipnet::IpNet> {
     let address: IpAddr = prefix.get("addr")?.as_str()?.parse().ok()?;
     let length: u8 = prefix.get("len")?.as_u64()?.try_into().ok()?;
     ipnet::IpNet::new(address, length).ok()
+}
+
+/// Whether an `iptables-save` dump holds no table: valid UTF-8 of nothing
+/// but blank lines and `#` comments (the header and trailer a frontend prints
+/// around its tables), or nothing at all.
+fn iptables_dump_is_empty(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| {
+        text.lines()
+            .map(str::trim)
+            .all(|line| line.is_empty() || line.starts_with('#'))
+    })
 }
 
 fn parse_iptables(bytes: &[u8], family: AddressFamily) -> Option<BackendObservation> {

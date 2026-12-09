@@ -26,11 +26,6 @@
 //! 8. the projection of the proved facts onto the backend observation,
 //!    including the hooks with no foreign base chain.
 
-// The module is exercised by its tests and wired into `plan --observe` and
-// `apply -f <policy>` by the stage-6 command block; it is not dead code
-// there.
-#![allow(dead_code)]
-
 mod dnat;
 
 use crate::nft_apply;
@@ -58,6 +53,21 @@ impl std::fmt::Display for ObserveError {
 }
 
 impl std::error::Error for ObserveError {}
+
+/// What a refused capability probe's message starts with.
+const PROBE_PREFIX: &str = "capability probe: ";
+
+impl ObserveError {
+    /// The operator's diagnostic, naming the step that failed: the
+    /// capability probe, or the observation.
+    pub(crate) fn diagnostic(&self) -> String {
+        if self.0.starts_with(PROBE_PREFIX) {
+            self.0.clone()
+        } else {
+            format!("observation: {}", self.0)
+        }
+    }
+}
 
 impl From<manyfw_core::transaction::TransactionError> for ObserveError {
     fn from(error: manyfw_core::transaction::TransactionError) -> Self {
@@ -130,7 +140,9 @@ pub(crate) fn observe(
         return Err(ObserveError(FOREIGN_FAMILY_TABLE.into()));
     }
     let owned_table = owned_table_state(&listing, &owned_state_binding)?;
-    sources.probe(probes)?;
+    sources
+        .probe(probes)
+        .map_err(|error| ObserveError(format!("{PROBE_PREFIX}{}", error.0)))?;
     let snapshot = ObservationSnapshot::compose(sources.docker(), sources.host());
     let facts = ObservedFacts {
         proved: ProvedFacts {
@@ -159,6 +171,75 @@ pub(crate) fn observe(
         backend,
         facts,
         captured,
+    })
+}
+
+/// The constructs a policy's plan needs proved by `nft --check`: the input
+/// chain (every plan writes it) and the forward chain, plus the schema v2
+/// constructs, the output chain for a `host:` source, the nat chains for a
+/// `[[nat]]` entry, and the owned sets for a `docker:` source.
+pub(crate) fn probe_scope(policy: &manyfw_core::NormalizedPolicy) -> ProbeScope {
+    ProbeScope {
+        input: true,
+        v2: policy.version == 2,
+        output: policy
+            .rules
+            .iter()
+            .any(|rule| matches!(rule.source, manyfw_core::Selector::Host(_))),
+        nat: !policy.nat.is_empty(),
+        docker_sources: policy
+            .rules
+            .iter()
+            .any(|rule| matches!(rule.source, manyfw_core::Selector::Docker(_))),
+    }
+}
+
+/// A policy planned against the observed host.
+pub(crate) struct ObservedPlan {
+    pub input: manyfw_core::backend::PlannerInput,
+    pub plan: manyfw_core::backend::DiagnosticPlan,
+    /// The owned-table digest read before the observation.
+    pub binding: String,
+}
+
+impl ObservedPlan {
+    /// The versioned planner bundle (`plan --input` prints the same shape).
+    pub(crate) fn bundle(&self) -> serde_json::Value {
+        serde_json::json!({"input": self.input, "plan": self.plan})
+    }
+
+    /// Why the plan cannot become a transaction (empty: it can).
+    pub(crate) fn refusal_reasons(&self) -> Vec<String> {
+        manyfw_core::transaction::TransactionPlan::planner_refusal_reasons(&self.input)
+    }
+}
+
+/// The whole observation of `policy`: [`observe`], the Docker DNAT
+/// enrichment on the same capture, and the plan. The scratch plan of the
+/// enrichment is never reported.
+pub(crate) fn plan_policy(
+    sources: &dyn ObserveSources,
+    policy: manyfw_core::NormalizedPolicy,
+) -> Result<ObservedPlan, ObserveError> {
+    let scope = probe_scope(&policy);
+    let mut observed = observe(sources, scope)?;
+    let snapshot = dnat::enrich_docker_nat(
+        &policy,
+        &observed.snapshot,
+        &mut observed.backend,
+        &observed.captured,
+        observed.facts.proved.v2_probe,
+    );
+    let input = manyfw_core::backend::PlannerInput {
+        policy,
+        observation: snapshot,
+        backend: observed.backend,
+    };
+    let plan = manyfw_core::backend::Planner::plan(&input);
+    Ok(ObservedPlan {
+        input,
+        plan,
+        binding: observed.owned_state_binding,
     })
 }
 
@@ -247,10 +328,13 @@ pub(crate) struct LiveSources {
 
 impl LiveSources {
     pub(crate) fn new() -> Self {
-        Self::with_runner(Box::new(ProcessNftRunner))
+        Self {
+            runner: Box::new(ProcessNftRunner),
+        }
     }
 
     /// With `runner` for the probe's `nft` invocations (tests record them).
+    #[cfg(test)]
     pub(crate) fn with_runner(runner: Box<dyn NftRunner>) -> Self {
         Self { runner }
     }
@@ -288,5 +372,7 @@ impl ObserveSources for LiveSources {
     }
 }
 
+#[cfg(test)]
+mod policy_tests;
 #[cfg(test)]
 mod tests;

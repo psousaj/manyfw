@@ -68,6 +68,10 @@ impl AdmissionProbe for NftBackend {
     fn live_resolvers(&self) -> manyfw_core::host::ResolverObservation {
         manyfw_linux::resolvers()
     }
+
+    fn observed_bundle(&self, policy: &manyfw_core::NormalizedPolicy) -> Result<Vec<u8>, String> {
+        crate::policy_bundle_bytes(&crate::observe::LiveSources::new(), policy.clone())
+    }
 }
 
 /// Read-only counterpart of Apply's recovery-storage preparation, arm

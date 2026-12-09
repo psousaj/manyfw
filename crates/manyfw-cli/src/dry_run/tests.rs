@@ -19,6 +19,8 @@ struct RecordingProbe {
     docker: DockerDiscoveryResult,
     /// Live `inet manyfw` listing the restorable-table check reads.
     owned_table: Option<String>,
+    /// The bound bundle an observed policy becomes.
+    observed: Vec<u8>,
 }
 
 impl RecordingProbe {
@@ -28,6 +30,7 @@ impl RecordingProbe {
             fail: None,
             docker,
             owned_table: None,
+            observed: Vec::new(),
         }
     }
 
@@ -109,6 +112,11 @@ impl AdmissionProbe for RecordingProbe {
     fn check_change_artifact(&self, artifact: &ChangeArtifact) -> TxResult<()> {
         assert_eq!(artifact.format, "nftables-json");
         self.step("check_change_artifact")
+    }
+    fn observed_bundle(&self, _: &manyfw_core::NormalizedPolicy) -> Result<Vec<u8>, String> {
+        self.step("observed_bundle")
+            .map_err(|error| error.to_string())?;
+        Ok(self.observed.clone())
     }
     fn live_resolvers(&self) -> manyfw_core::host::ResolverObservation {
         self.calls.borrow_mut().push("live_resolvers");
@@ -1075,6 +1083,8 @@ fn apply_output_lists_translations_and_their_derived_accepts() {
         status: "would_apply",
         warnings: Vec::new(),
         checks: Vec::new(),
+        plan_source: "bundle",
+        operations_by_chain: Default::default(),
         output_warnings: Vec::new(),
         translations: Vec::new(),
     };
@@ -1126,4 +1136,87 @@ fn apply_warns_about_srcnat_of_host_traffic_and_live_nat_mappings() {
             .iter()
             .any(|line| line.contains("conntrack mapping"))
     );
+}
+
+const POLICY_FILE: &str = "# an INPUT-only policy\nversion = 1\ndefault_action = \"allow\"\n";
+
+/// A policy file is observed and planned first (read-only), then every
+/// check runs on the bound bundle it becomes, exactly as for a bundle file;
+/// the report says where the plan came from.
+#[test]
+fn a_dry_run_of_a_policy_observes_it_first_and_then_runs_every_check() {
+    let probe = {
+        let mut probe = RecordingProbe::new(manyfw_core::fixtures::docker_result());
+        probe.observed = bind(&input_only());
+        probe
+    };
+    let report = dry_run_apply(&probe, true, 60, || Ok(POLICY_FILE.as_bytes().to_vec())).unwrap();
+    assert_eq!(report.status, "would_apply");
+    assert_eq!(report.plan_source, "policy");
+    let calls = probe.calls();
+    assert_eq!(&calls[..2], ["require_isolated_guest", "observed_bundle"]);
+    assert!(calls.contains(&"check_change_artifact"));
+    let names = report
+        .checks
+        .iter()
+        .map(|check| check.name)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        &names[..4],
+        [
+            "experimental_opt_in",
+            "isolated_guest",
+            "bundle_readable",
+            "policy_observation"
+        ]
+    );
+    assert!(names.contains(&"bundle_current") && names.contains(&"nft_check"));
+    // Every operation, by owned chain.
+    assert!(
+        report.operations_by_chain["input"]
+            .iter()
+            .any(|line| line.starts_with("rule deny-lan-ssh"))
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["plan_source"], "policy");
+    assert!(json["operations_by_chain"]["input"].is_array());
+    // A bundle file is never observed.
+    let probe = RecordingProbe::new(manyfw_core::fixtures::docker_result());
+    let report = dry_run_apply(&probe, true, 60, || Ok(bind(&input_only()))).unwrap();
+    assert_eq!(report.plan_source, "bundle");
+    assert!(!probe.calls().contains(&"observed_bundle"));
+    assert!(
+        !report
+            .checks
+            .iter()
+            .any(|check| check.name == "policy_observation")
+    );
+}
+
+#[test]
+fn a_policy_dry_run_stops_where_the_observation_or_the_file_fails() {
+    // The observation refuses: the policy check names it, and nothing after
+    // it runs.
+    let mut probe =
+        RecordingProbe::new(manyfw_core::fixtures::docker_result()).failing("observed_bundle");
+    probe.observed = bind(&input_only());
+    let error = refusal(dry_run_apply(&probe, true, 60, || {
+        Ok(POLICY_FILE.as_bytes().to_vec())
+    }));
+    assert_eq!(error.check, "policy_observation");
+    assert!(error.reason.contains("injected observed_bundle refusal"));
+    assert_eq!(probe.calls(), ["require_isolated_guest", "observed_bundle"]);
+    // The opt-in and the guest are still checked before anything is observed.
+    let probe = RecordingProbe::new(manyfw_core::fixtures::docker_result());
+    let error = refusal(dry_run_apply(&probe, false, 60, || {
+        Ok(POLICY_FILE.as_bytes().to_vec())
+    }));
+    assert_eq!(error.check, "experimental_opt_in");
+    assert!(probe.calls().is_empty());
+    // A bundle that is no bundle (and no policy) is refused as before, with both errors.
+    let probe = RecordingProbe::new(manyfw_core::fixtures::docker_result());
+    let error = refusal(dry_run_apply(&probe, true, 60, || Ok(b"[]".to_vec())));
+    assert_eq!(error.check, "bundle_current");
+    assert!(error.reason.contains("as a bundle: ") && error.reason.contains("as a policy: "));
+    assert_eq!(probe.calls(), ["require_isolated_guest"]);
 }

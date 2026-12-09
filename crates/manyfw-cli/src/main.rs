@@ -29,17 +29,24 @@ enum Command {
         #[arg(short, long, value_name = "POLICY")]
         file: PathBuf,
     },
-    /// Summarize a TOML policy, or emit a planner bundle from --input (read-only).
+    /// Summarize a TOML policy, or emit a planner bundle from --input or --observe (read-only).
     #[command(
         after_help = "With --file, print a deterministic policy summary; it is not an executable kernel ruleset.\n\
 With --input, emit the versioned JSON planner bundle for a normalized PlannerInput artifact. \
 Neither mode reads live firewall state.\n\n\
---bind (with --input) binds the bundle to the live ManyFW-owned table at review time, \
-exactly like `manyfw bind`. It only reads firewall state and needs root to list `inet manyfw`. \
-Apply refuses the bundle if that owned state later changes; re-plan and review again."
+With --file and --observe (read-only, needs root), observe this host (Docker, the network, \
+and the firewall: the nftables listing, an `nft --check` capability probe that never commits, \
+and the verified DNAT of published Docker services), plan the policy against it, and emit the \
+same JSON planner bundle as --input, so `apply -f <bundle>` accepts it. A blocked plan still \
+emits its bundle (exit 0) and says why on stderr.\n\n\
+--bind (with --input or --observe) binds the bundle to the live ManyFW-owned table at review time, \
+exactly like `manyfw bind`: with --observe the owned state is read before the observation, so \
+the binding dates it. It only reads firewall state and needs root to list `inet manyfw`. \
+Apply refuses the bundle if that owned state later changes; re-plan and review again.",
+        group(ArgGroup::new("bind_target").args(["input", "observe"]).multiple(true))
     )]
     Plan {
-        /// TOML policy to summarize.
+        /// TOML policy to summarize (or to plan with --observe).
         #[arg(
             short,
             long,
@@ -51,11 +58,14 @@ Apply refuses the bundle if that owned state later changes; re-plan and review a
         /// Normalized PlannerInput JSON; emits a versioned planner bundle.
         #[arg(long, value_name = "PLANNER_INPUT", visible_alias = "diagnostic-input")]
         input: Option<PathBuf>,
+        /// Observe this host (root, read-only) and plan --file against it; emits the planner bundle.
+        #[arg(long, requires = "file", conflicts_with = "input")]
+        observe: bool,
         /// Bind the emitted bundle to the live ManyFW-owned state now, at review time.
-        #[arg(long, requires = "input", conflicts_with = "file")]
+        #[arg(long, requires = "bind_target")]
         bind: bool,
         /// Policy-summary format; auto is human in a terminal and JSON otherwise.
-        #[arg(short = 'F', long, value_enum, default_value_t = OutputFormat::Human, conflicts_with = "input")]
+        #[arg(short = 'F', long, value_enum, default_value_t = OutputFormat::Human, conflicts_with_all = ["input", "observe"])]
         format: OutputFormat,
     },
     /// Evaluate a normalized policy against a read-only observation snapshot.
@@ -96,18 +106,23 @@ Apply refuses the bundle if that owned state later changes; re-plan and review a
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Apply a reviewed, bound planner bundle (experimental; disposable KVM guests only).
+    /// Apply a reviewed, bound planner bundle or a TOML policy (experimental; disposable KVM guests only).
     #[command(
         after_help = "Requires --experimental, root in a marked disposable KVM guest, and an active recovery \
 supervisor (systemd or OpenRC). Production and development hosts are unauthorized. \
 Prints a transaction ID and a one-time confirmation token; unconfirmed changes roll back \
 at the deadline.\n\n\
+FILE is a bound planner bundle (JSON, from `plan --input <PLANNER_INPUT> --bind` or \
+`plan -f <POLICY> --observe --bind`) when its first non-blank character is `{`, and a TOML \
+policy otherwise. With a policy, one process reads the owned state, observes Docker, the host \
+and the firewall, probes capabilities with `nft --check`, plans, binds, and runs the same \
+transaction as for a bundle; the report says which source the plan came from.\n\n\
 --dry-run runs every admission check read-only (the change is validated with `nft --check`) \
 and records no transaction."
     )]
     Apply {
-        /// Bound planner bundle from `plan --input <PLANNER_INPUT> --bind`.
-        #[arg(short, long, value_name = "BUNDLE")]
+        /// Bound planner bundle (JSON) or TOML policy.
+        #[arg(short, long, value_name = "FILE")]
         file: PathBuf,
         /// Explicitly opt in to the isolated experimental Apply path.
         #[arg(long)]
@@ -273,6 +288,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         Command::Plan {
+            file: Some(file),
+            observe: true,
+            bind,
+            ..
+        } => {
+            nft_apply::warn_if_untrusted_executable();
+            return run_plan_observe(file, *bind);
+        }
+        Command::Plan {
             input: Some(input),
             bind,
             ..
@@ -376,7 +400,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             if policy.version >= 2 {
                 println!(
-                    "  schema v2 constructs are validated only: the planner blocks every shape v1 could not express until #65 implements it"
+                    "  schema v2 policy: this summary lists its entries only; `plan --file <POLICY> --observe` (root) plans it against this host"
                 );
             }
             for rule in policy.rules {
@@ -646,6 +670,162 @@ fn parse_apply_bundle(bytes: &[u8]) -> Result<(ApplyBundle, String), String> {
     Ok((bundle, state))
 }
 
+/// What the FILE of `apply -f` is: a bound planner bundle (JSON), or a TOML
+/// policy to observe the host for and plan (#65 stage 6, ADR-0007 3.1).
+enum ApplyInput {
+    Bundle(Vec<u8>),
+    Policy(Box<manyfw_core::NormalizedPolicy>),
+}
+
+/// Tells a bundle from a policy: a leading UTF-8 byte-order mark is
+/// ignored, and the file is a bundle when its first non-whitespace byte is
+/// `{`, otherwise a TOML policy (`parse_and_normalize`). Anything else (an
+/// empty file, a JSON array, text that is no valid policy) is refused with
+/// both parse errors, so neither reading is hidden.
+fn classify_apply_input(bytes: &[u8]) -> Result<ApplyInput, String> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') {
+        return Ok(ApplyInput::Bundle(bytes.to_vec()));
+    }
+    let bundle_error = match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(_) => "it is JSON, but a planner bundle is a JSON object".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    let policy_error = match std::str::from_utf8(bytes) {
+        Ok(text) => match manyfw_core::parse_and_normalize(text) {
+            Ok(report) => return Ok(ApplyInput::Policy(Box::new(report.policy))),
+            Err(error) => error.to_string(),
+        },
+        Err(error) => format!("the file is not UTF-8: {error}"),
+    };
+    Err(format!(
+        "the file is neither a planner bundle nor a TOML policy; as a bundle: {bundle_error}; as a policy: {policy_error}"
+    ))
+}
+
+/// A policy planned against this host, as one in-memory bound bundle: the
+/// owned-state binding is read before the observation, a plan the planner
+/// refuses is never bound, and the bytes are what `plan --observe --bind`
+/// would print, so the existing `parse_apply_bundle` and Apply path run on
+/// them unchanged.
+fn policy_bundle_bytes(
+    sources: &dyn observe::ObserveSources,
+    policy: manyfw_core::NormalizedPolicy,
+) -> Result<Vec<u8>, String> {
+    let observed = observe::plan_policy(sources, policy).map_err(|error| error.diagnostic())?;
+    let reasons = observed.refusal_reasons();
+    if !reasons.is_empty() {
+        return Err(format!("planner refused: {}", reasons.join("; ")));
+    }
+    let bytes = serde_json::to_vec(&observed.bundle()).map_err(|error| error.to_string())?;
+    let bound = bind_bundle(&bytes, observed.binding)?;
+    serde_json::to_vec(&bound).map_err(|error| error.to_string())
+}
+
+/// The bundle Apply works from and where it came from: `bytes` is a bundle,
+/// or a policy planned against `sources`.
+fn read_apply_input(
+    bytes: &[u8],
+    sources: &dyn observe::ObserveSources,
+) -> Result<(ApplyBundle, String, &'static str), String> {
+    let (bundle_bytes, source) = match classify_apply_input(bytes)? {
+        ApplyInput::Bundle(bundle) => (bundle, "bundle"),
+        ApplyInput::Policy(policy) => (policy_bundle_bytes(sources, *policy)?, "policy"),
+    };
+    let (bundle, binding) = parse_apply_bundle(&bundle_bytes)?;
+    Ok((bundle, binding, source))
+}
+
+/// ADR-0007 3.4: every operation of the plan, by the owned chain it is
+/// written to (`input`, `forward`, `output`, `dstnat`, `srcnat`).
+fn operations_by_chain(
+    plan: &manyfw_core::backend::DiagnosticPlan,
+) -> std::collections::BTreeMap<&'static str, Vec<String>> {
+    use manyfw_core::backend::{PacketPath, PlanOperation};
+    let chain = |path: &PacketPath| match path {
+        PacketPath::Input => "input",
+        PacketPath::Forward => "forward",
+        PacketPath::Output => "output",
+    };
+    let mut chains = std::collections::BTreeMap::<&'static str, Vec<String>>::new();
+    for operation in &plan.operations {
+        let (name, text) = match operation {
+            PlanOperation::EnsureRule {
+                rule_id,
+                path,
+                family,
+                action,
+                ..
+            } => (
+                chain(path),
+                format!("rule {rule_id}: {} ({family:?})", action_label(*action)),
+            ),
+            PlanOperation::SetManagedDefault {
+                action,
+                path,
+                family,
+                ..
+            } => (
+                chain(path),
+                format!("default {} ({family:?})", action_label(*action)),
+            ),
+            PlanOperation::ConnectionState { path, family, .. } => {
+                (chain(path), format!("connection state ({family:?})"))
+            }
+            PlanOperation::ForwardIngressExemption { family, .. } => {
+                ("forward", format!("ingress exemption ({family:?})"))
+            }
+            PlanOperation::EnsureTranslation {
+                nat_id,
+                chain: nat_chain,
+                ..
+            } => (
+                match nat_chain {
+                    manyfw_core::NatChain::Dstnat => "dstnat",
+                    manyfw_core::NatChain::Srcnat => "srcnat",
+                },
+                format!("translation {nat_id}"),
+            ),
+            PlanOperation::EnsureTranslationAccept { nat_id, path, .. } => {
+                (chain(path), format!("derived accept {nat_id}"))
+            }
+            PlanOperation::Diagnostic { .. } => continue,
+        };
+        chains.entry(name).or_default().push(text);
+    }
+    chains
+}
+
+/// `plan --file <POLICY> --observe [--bind]`: the planner bundle of the
+/// policy against this host, and the reasons it is blocked, if it is.
+fn plan_observe_output(
+    sources: &dyn observe::ObserveSources,
+    policy: manyfw_core::NormalizedPolicy,
+    bind: bool,
+) -> Result<(serde_json::Value, Vec<String>), String> {
+    let observed = observe::plan_policy(sources, policy).map_err(|error| error.diagnostic())?;
+    let mut bundle = observed.bundle();
+    if bind {
+        // The binding was read before the observation (the owned state,
+        // not a second read), so it dates what the plan observed.
+        bundle = bind_bundle(
+            &serde_json::to_vec(&bundle).map_err(|error| error.to_string())?,
+            observed.binding.clone(),
+        )?;
+    }
+    Ok((bundle, observed.refusal_reasons()))
+}
+
+fn run_plan_observe(file: &std::path::Path, bind: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let report = manyfw_core::parse_and_normalize(&std::fs::read_to_string(file)?)?;
+    let (bundle, reasons) = plan_observe_output(&observe::LiveSources::new(), report.policy, bind)?;
+    println!("{}", serde_json::to_string_pretty(&bundle)?);
+    for reason in reasons {
+        eprintln!("plan is blocked: {}", escape_terminal_text(&reason));
+    }
+    Ok(())
+}
+
 /// Adds the owned-state binding to an unbound bundle, preserving every other
 /// field. Already-bound bundles are refused so a reviewed binding is never
 /// silently replaced; bind the original unbound plan again instead.
@@ -711,7 +891,8 @@ fn run_apply(
     };
     check_apply_opt_in(experimental, timeout)?;
     nft_apply::NftBackend::require_isolated_guest()?;
-    let (bundle, owned_state_binding) = parse_apply_bundle(&std::fs::read(path)?)?;
+    let (bundle, owned_state_binding, plan_source) =
+        read_apply_input(&std::fs::read(path)?, &observe::LiveSources::new())?;
     let has_forward_rules = bundle_has_forward_rules(&bundle);
     if has_forward_rules {
         #[cfg(target_os = "linux")]
@@ -780,6 +961,8 @@ fn run_apply(
         "deadline_seconds": timeout,
         "warnings": warnings,
         "forward_default_closures": bundle.plan.forward_default_closures,
+        "plan_source": plan_source,
+        "operations_by_chain": operations_by_chain(&bundle.plan),
         "experimental": true,
         "environment": "disposable-kvm-guest",
         "composition": apply_composition(has_forward_rules, bundle_has_output_rules(&bundle)),

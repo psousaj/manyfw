@@ -1106,3 +1106,102 @@ fn a_pre_stage_5_snapshot_is_not_stale_against_the_new_fields_unless_a_docker_so
         false
     ));
 }
+
+/// `plan --observe` and `--bind` (#65 stage 6): --observe needs --file and
+/// excludes --input and --format; --bind binds an --input or an --observe
+/// plan and nothing else.
+#[test]
+fn plan_observe_argument_matrix() {
+    use clap::Parser;
+    let parse = |args: &[&str]| crate::Cli::try_parse_from(args);
+    let kind = |args: &[&str]| parse(args).err().map(|error| error.kind());
+    let observe = |args: &[&str]| {
+        let Ok(crate::Cli {
+            command:
+                crate::Command::Plan {
+                    file,
+                    input,
+                    observe,
+                    bind,
+                    ..
+                },
+            ..
+        }) = parse(args)
+        else {
+            panic!("{args:?} must parse");
+        };
+        (file.is_some(), input.is_some(), observe, bind)
+    };
+    assert_eq!(
+        observe(&["manyfw", "plan", "-f", "p.toml", "--observe"]),
+        (true, false, true, false)
+    );
+    assert_eq!(
+        observe(&["manyfw", "plan", "--file", "p.toml", "--observe", "--bind"]),
+        (true, false, true, true)
+    );
+    assert_eq!(
+        observe(&["manyfw", "plan", "--input", "i.json", "--bind"]),
+        (false, true, false, true)
+    );
+    assert_eq!(
+        observe(&["manyfw", "plan", "-f", "p.toml"]),
+        (true, false, false, false)
+    );
+    // --observe needs the policy, and excludes --input.
+    assert_eq!(
+        kind(&["manyfw", "plan", "--observe"]),
+        Some(clap::error::ErrorKind::MissingRequiredArgument)
+    );
+    assert_eq!(
+        kind(&["manyfw", "plan", "--input", "i.json", "--observe"]),
+        Some(clap::error::ErrorKind::ArgumentConflict)
+    );
+    assert!(
+        parse(&[
+            "manyfw",
+            "plan",
+            "-f",
+            "p.toml",
+            "--input",
+            "i.json",
+            "--observe"
+        ])
+        .is_err()
+    );
+    // --format conflicts with --observe (and still with --input).
+    for format in ["-F", "--format"] {
+        assert_eq!(
+            kind(&[
+                "manyfw",
+                "plan",
+                "-f",
+                "p.toml",
+                "--observe",
+                format,
+                "json"
+            ]),
+            Some(clap::error::ErrorKind::ArgumentConflict),
+            "{format}"
+        );
+    }
+    assert!(parse(&["manyfw", "plan", "--input", "i.json", "-F", "json"]).is_err());
+    // --bind binds a planner bundle only: a policy summary has none.
+    assert!(parse(&["manyfw", "plan", "-f", "p.toml", "--bind"]).is_err());
+    assert!(parse(&["manyfw", "plan", "--bind"]).is_err());
+    // Apply takes one file, bundle or policy, with its flags unchanged.
+    assert!(
+        parse(&[
+            "manyfw",
+            "apply",
+            "-f",
+            "policy.toml",
+            "--experimental",
+            "--dry-run",
+            "-t",
+            "5"
+        ])
+        .is_ok()
+    );
+    assert!(parse(&["manyfw", "apply", "--experimental"]).is_err());
+}
