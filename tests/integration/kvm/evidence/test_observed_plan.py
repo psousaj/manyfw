@@ -8,6 +8,7 @@ fail on every way that evidence can be wrong or missing.
 import copy
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -42,7 +43,10 @@ def bare_bundle():
             "preconditions": {"hooks_without_foreign_chains": list(BARE),
                               "required_hooks": list(BARE)},
             "operations": defaults + [
-                {"EnsureRule": {"path": "input", "rule_id": "obs-allowed-port"}},
+                {"EnsureRule": {"path": "input", "family": "ipv4",
+                                "rule_id": "obs-allowed-port"}},
+                {"EnsureRule": {"path": "input", "family": "ipv6",
+                                "rule_id": "obs-allowed-port-v6"}},
                 {"EnsureRule": {"path": "output", "rule_id": "obs-no-smtp"}},
                 {"EnsureTranslation": {"nat_id": "obs-redirect",
                                        "managed_resource": "manyfw-dstnat-v4"}},
@@ -135,6 +139,15 @@ class BarePlanTests(HelperCase):
             ("no FORWARD default", lambda b: b["plan"].update(operations=[
                 op for op in b["plan"]["operations"]
                 if op.get("SetManagedDefault", {}).get("path") != "forward"]), "FORWARD"),
+            ("no IPv6 INPUT rule", lambda b: b["plan"].update(operations=[
+                op for op in b["plan"]["operations"]
+                if op.get("EnsureRule", {}).get("family") != "ipv6"
+                or op["EnsureRule"].get("path") != "input"]), "both families"),
+            ("only the IPv4 INPUT default", lambda b: b["plan"].update(operations=[
+                op for op in b["plan"]["operations"]
+                if not (op.get("SetManagedDefault", {}).get("path") == "input"
+                        and op["SetManagedDefault"].get("family") == "ipv6")]),
+             "named by the planner"),
             ("no OUTPUT rule", lambda b: b["plan"].update(operations=[
                 op for op in b["plan"]["operations"]
                 if op.get("EnsureRule", {}).get("path") != "output"]), "OUTPUT"),
@@ -496,6 +509,23 @@ class SuiteContractTests(unittest.TestCase):
         used |= set(re.findall(r'observed-plan\.py" ([a-z]+(?:-[a-z]+)+)', suite))
         self.assertLessEqual(used, documented, used - documented)
         self.assertEqual(documented - used, set(), "a command nothing runs")
+
+    def test_the_bare_host_policy_names_both_families_the_plan_is_judged_on(self):
+        # KVM run 48417239192: a policy of IPv4 rules only gets INPUT rules and
+        # an INPUT default for IPv4 alone (the planner derives them from the
+        # families of the policy's INPUT rules), which the strict judgement
+        # `bare-plan` rightly refuses as not covering IPv6. The policy therefore
+        # carries an IPv6 INPUT rule, and the judgement stays strict.
+        library = (self.KVM / "lib" / "observed-apply.sh").read_text(encoding="utf-8")
+        bare = library[library.index("oa_bare_policy() {"):]
+        bare = bare[:bare.index("\n}\n")]
+        self.assertIn('source = "cidr:2001:db8:51::2/128"', bare)
+        self.assertIn('destination = "host:self"', bare)
+        # Rule priorities are unique (NAT entries have their own).
+        priorities = re.findall(r"\[\[rules\]\].*?priority = (\d+)", bare)
+        self.assertEqual(len(priorities), len(set(priorities)), priorities)
+        helper = HELPER.read_text(encoding="utf-8")
+        self.assertIn('{"ipv4", "ipv6"}', helper)
 
     def test_each_scenario_asserts_its_precondition_before_it_acts(self):
         library = (self.KVM / "lib" / "observed-apply.sh").read_text(encoding="utf-8")

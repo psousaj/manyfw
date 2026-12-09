@@ -145,7 +145,9 @@ def bare_plan(path):
     require(forward == {"ipv4": "Deny", "ipv6": "Deny"},
             f"the FORWARD default is not planned: {forward!r}")
     rules = of_kind(plan, "EnsureRule")
-    require(any(r.get("path") == "input" for r in rules), "no INPUT rule is planned")
+    input_families = {r.get("family") for r in rules if r.get("path") == "input"}
+    require(input_families == {"ipv4", "ipv6"},
+            f"INPUT rules are not planned for both families: {sorted(map(str, input_families))}")
     require(any(r.get("path") == "output" for r in rules), "no OUTPUT rule is planned")
     translations = {t.get("managed_resource") for t in of_kind(plan, "EnsureTranslation")}
     require({"manyfw-dstnat-v4", "manyfw-srcnat-v4"} <= translations,

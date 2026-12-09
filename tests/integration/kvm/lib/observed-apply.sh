@@ -59,8 +59,13 @@ oa_bare_policy() {
         "$ssh_source"
     printf '[[rules]]\nid = "obs-allowed-port"\nsource = "cidr:%s/32"\ndestination = "host:self"\nprotocol = "tcp"\nports = [%s]\naction = "allow"\npriority = 10\n\n' \
         "$seam3_planned_source" "$oa_allowed_port"
+    # An IPv6 rule too: the INPUT default is planned for the families the
+    # policy's INPUT rules name, so it is what makes the bare host plan (and
+    # the owned INPUT chain) cover IPv6 as well.
+    printf '[[rules]]\nid = "obs-allowed-port-v6"\nsource = "cidr:2001:db8:51::2/128"\ndestination = "host:self"\nprotocol = "tcp"\nports = [%s]\naction = "allow"\npriority = 11\n\n' \
+        "$oa_allowed_port"
     if [[ "$variant" == b ]]; then
-        printf '[[rules]]\nid = "obs-second-port"\nsource = "cidr:%s/32"\ndestination = "host:self"\nprotocol = "tcp"\nports = [%s]\naction = "allow"\npriority = 11\n\n' \
+        printf '[[rules]]\nid = "obs-second-port"\nsource = "cidr:%s/32"\ndestination = "host:self"\nprotocol = "tcp"\nports = [%s]\naction = "allow"\npriority = 12\n\n' \
             "$seam3_planned_source" "$oa_denied_port"
     fi
     printf '[[rules]]\nid = "obs-no-smtp"\nsource = "host:self"\ndestination = "cidr:198.51.100.0/24"\nprotocol = "tcp"\nports = [25]\naction = "deny"\npriority = 20\n\n'
