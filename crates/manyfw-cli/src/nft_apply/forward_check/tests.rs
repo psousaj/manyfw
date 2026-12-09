@@ -610,7 +610,7 @@ fn a_denied_legacy_table_read_refuses_apply_and_is_unknown_to_forward_check() {
 /// flushed or unsynced sets are `unknown` (docker-sync health is `manyfw
 /// status`'s, #65 stage 8), a recreated network is drift.
 #[test]
-fn forward_check_never_reports_in_sync_while_a_docker_source_set_is_flushed_or_unsynced() {
+fn forward_check_never_reports_in_sync_while_a_docker_source_set_is_unrenewed_or_unsynced() {
     use crate::nft_apply::docker_sync::tests::{container, docker, links, listing, plan};
     let plan = plan();
     let empty = listing(&plan);

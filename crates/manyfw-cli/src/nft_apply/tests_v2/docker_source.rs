@@ -1419,3 +1419,130 @@ fn every_reader_requires_the_pair_to_be_complete_and_symmetric() {
     );
     assert!(!document.to_string().contains("\"element\""));
 }
+
+/// The twins of a pair are adjacent, `_a` first, in every reader: the live
+/// listing verification compares each chain in order, the checkpoint grammar
+/// and docker-sync's validator hold the same (a swapped or separated pair is
+/// refused), and the restore emits them in that order.
+#[test]
+fn the_twins_of_a_pair_are_adjacent_a_first_in_every_reader() {
+    let plan = golden_plan(FORWARD_GOLDEN);
+    let listing = listed(&plan);
+    let rules = |listing: &Value| -> Vec<usize> {
+        listing["nftables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, object)| {
+                object["rule"]["expr"].as_array().is_some_and(|expr| {
+                    expr.iter().any(|item| {
+                        item["match"]["right"]
+                            .as_str()
+                            .is_some_and(|right| right.starts_with("@docker_src_"))
+                    })
+                })
+            })
+            .map(|(position, _)| position)
+            .collect()
+    };
+    let twins = rules(&listing);
+    assert_eq!(twins.len(), 2);
+    assert_eq!(twins[1], twins[0] + 1, "as emitted: adjacent");
+    type Edit<'a> = Box<dyn Fn(&mut Value) + 'a>;
+    let cases: Vec<(&str, Edit<'_>)> = vec![
+        (
+            "swapped (_b first)",
+            Box::new(|listing| {
+                let at = rules(listing)[0];
+                listing["nftables"].as_array_mut().unwrap().swap(at, at + 1);
+            }),
+        ),
+        (
+            "separated by another rule of the chain",
+            Box::new(|listing| {
+                let other = listing["nftables"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .position(|object| {
+                        object["rule"]["chain"] == "forward"
+                            && !object["rule"]["expr"].as_array().is_some_and(|expr| {
+                                expr.iter().any(|item| {
+                                    item["match"]["right"]
+                                        .as_str()
+                                        .is_some_and(|right| right.starts_with("@docker_src_"))
+                                })
+                            })
+                    })
+                    .unwrap();
+                let moved = listing["nftables"].as_array_mut().unwrap().remove(other);
+                let at = rules(listing)[0];
+                listing["nftables"]
+                    .as_array_mut()
+                    .unwrap()
+                    .insert(at + 1, moved);
+            }),
+        ),
+        (
+            "moved to the end of the chain",
+            Box::new(|listing| {
+                let at = rules(listing)[0];
+                let b = listing["nftables"].as_array_mut().unwrap().remove(at + 1);
+                let last = listing["nftables"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .rposition(|object| object["rule"]["chain"] == "forward")
+                    .unwrap();
+                listing["nftables"]
+                    .as_array_mut()
+                    .unwrap()
+                    .insert(last + 1, b);
+            }),
+        ),
+    ];
+    for (label, edit) in cases {
+        let mut edited = listing.clone();
+        edit(&mut edited);
+        assert!(
+            NftBackend::verify_interrupted_plan(&plan, &edited).is_err(),
+            "{label}: live listing verification"
+        );
+        assert!(
+            validate_reboot_checkpoint_json(&edited.to_string()).is_err(),
+            "{label}: checkpoint grammar"
+        );
+        assert!(
+            docker_sync::owned_pair_check(&edited).is_err(),
+            "{label}: docker-sync's validator"
+        );
+        assert!(
+            restore_document(&edited.to_string()).is_err()
+                || ensure_restorable_owned_table(Some(&edited.to_string())).is_err(),
+            "{label}: restore"
+        );
+    }
+    // The restore keeps them adjacent, `_a` first.
+    let document = restore_document(&listing.to_string()).unwrap();
+    let positions = document["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, command)| {
+            command["add"]["rule"]["expr"]
+                .as_array()
+                .is_some_and(|expr| {
+                    expr.iter().any(|item| {
+                        item["match"]["right"]
+                            .as_str()
+                            .is_some_and(|right| right.starts_with("@docker_src_"))
+                    })
+                })
+        })
+        .map(|(position, _)| position)
+        .collect::<Vec<_>>();
+    assert_eq!(positions.len(), 2);
+    assert_eq!(positions[1], positions[0] + 1);
+}

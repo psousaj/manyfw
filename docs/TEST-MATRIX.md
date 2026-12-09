@@ -992,19 +992,42 @@ writer-gone check before the lease sample, the pair layout assertion, the
 continuous probe, and the no-delete journal check
 (`test_v2_docker_source_scenarios_are_required_critical_and_marked`).
 
+Local coverage for the tightening of the owner decision (`create` instead of
+`add`, the age bound and threshold, adjacent twins, the discovery format):
+`a_create_of_a_held_element_fails_the_whole_batch_and_shortens_nothing`
+(the fake kernel refuses a create of a held element whole with EEXIST, and the
+planted foreign element keeps its hour), `a_batch_refused_twice_fails_the_step_and_never_becomes_an_add`,
+`an_expired_element_not_yet_collected_is_no_obstacle_to_a_create`, the batch
+guard refusing a plain `add`, an `insert`, and an `add` beside a valid
+`create` (`the_batch_guard_admits_only_timed_creates_in_live_owned_sets`), the
+nft probe's `create element` and its absence of any element `add`, the KVM
+batch validator accepting only `create` for an element
+(`test_accepts_only_the_owned_docker_source_set_pairs_and_timed_element_creates`),
+the exact gap-freedom condition (`a_healthy_watcher_never_leaves_a_gap_for_any_collection_time_within_the_age_bound`:
+collections of 0 to 4.7 s, steady steps and jitter up to 11 s;
+`past_the_condition_the_cost_is_availability_only`: holes at 15 s between steps
+and one 22 s step, none for an observation the age bound refuses, which admits
+nobody; `the_renewal_constants_leave_room_for_a_late_step`), the twins being
+adjacent in the live verification, the checkpoint grammar, docker-sync's
+validator, and the restore
+(`the_twins_of_a_pair_are_adjacent_a_first_in_every_reader`), and container
+names changing the input fingerprint and nothing a plan emits
+(`container_names_change_the_input_fingerprint_and_nothing_emitted`, beside the
+network IDs' test). Discovery JSON and input fingerprints gain container names
+(when a container has any) and network IDs: an observation format change, not
+policy behaviour; a bundle built before an upgrade is stale against live
+discovery and must be re-planned.
+
 Local coverage for the owner decision (pairs, add-only docker-sync, `chains-v11`):
 `crates/manyfw-cli/src/nft_apply/docker_sync/tests.rs` against a fake host
 whose kernel models the pre-6.12 semantics (an `add` of a present element
 succeeds and changes nothing; `refresh_on_add` models 6.12+) and counts every
 add that named a held element: renewal adds to the other set only when due
 (`renewal_adds_to_the_set_that_does_not_hold_the_address_and_only_when_due`),
-a healthy watcher with realistic jitter never leaves an instant held by
-neither set on either kernel
-(`a_healthy_watcher_never_leaves_a_gap_on_either_kernel`: steps every 5 s and
-jittered gaps up to 12 s, 10 to 15 minutes, probed every 0.5 s with the
-collection, listing, and record scan each taking time), a step later than the
-bound costs availability only
-(`a_step_later_than_the_bound_costs_availability_only`), a stale address is
+a healthy watcher never leaves an instant held by neither set
+(`a_healthy_watcher_never_leaves_a_gap_for_any_collection_time_within_the_age_bound`,
+above), a step later than the bound costs availability only
+(`past_the_condition_the_cost_is_availability_only`), a stale address is
 gone from both sets by its last justifying observation + 30 s
 (`a_stale_address_is_gone_within_30_seconds_of_its_last_justifying_observation`),
 nothing is ever deleted on a container's death, a stop, a dead Docker, a
@@ -1123,7 +1146,7 @@ instances with identity diagnostics not admitted
 and the stage-5 FORWARD exclusion (planner, typed admission, listing
 verification, checkpoint grammar, the real captures),
 `forward-check` never reporting `in_sync` for an unsynced or emptied set
-(`forward_check_never_reports_in_sync_while_a_docker_source_set_is_flushed_or_unsynced`),
+(`forward_check_never_reports_in_sync_while_a_docker_source_set_is_unrenewed_or_unsynced`),
 the real captures (`v2_docker_sources_on_the_real_captures`), Docker
 discovery's attachments (`every_network_attachment_is_projected_published_or_not`),
 the command's gate (`docker_sync_requires_watch_and_the_enforcement_environment_and_has_no_flush`),

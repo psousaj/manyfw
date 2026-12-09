@@ -30,7 +30,7 @@
 #
 # Stale elements admit, so the service's own end is a scenario too (audit
 # H1), and since the owner decision of 2026-12-09 nothing deletes an element:
-# docker-sync only ADDS timed elements, alternating between the two sets of
+# docker-sync only CREATES timed elements (an add with NLM_F_EXCL), alternating between the two sets of
 # an owned pair, and what it stops justifying expires on its own within the
 # element timeout. `systemctl stop` (SIGTERM) and SIGKILL of the main
 # process (the scenario holds Restart= off with a runtime drop-in so the
@@ -677,11 +677,11 @@ PY
     mark v2_docker_source_service_kill_expires Passed
 
     # A healthy watcher keeps the allowed container admitted without a gap
-    # on the guest's real kernel: renewal is an add to the other set of the
-    # pair (never a delete, never a re-add), so a refresh gap would show as
+    # on the guest's real kernel: renewal is a create in the other set of the
+    # pair (never a delete, never an add), so a refresh gap would show as
     # a failed probe. More than 60 s (two renewal rounds and more), a probe
     # every 0.5 s from inside the container, zero failures. The journal must
-    # show adds to both sets of the pair (the alternation really happened).
+    # show creates in both sets of the pair (the alternation really happened).
     current_stage=v2_docker_source_healthy_watcher_continuous
     allowed=$(v2_src_pid "$v2_src_allowed")
     since=$(vm_ssh date '+%Y-%m-%d %H:%M:%S') || die "cannot read the guest clock"

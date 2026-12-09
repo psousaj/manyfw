@@ -154,11 +154,12 @@ class NftBatchEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
                     nft_batch_evidence.validate(batch(**bad))
 
-    def test_accepts_only_the_owned_docker_source_set_pairs_and_timed_element_adds(self):
+    def test_accepts_only_the_owned_docker_source_set_pairs_and_timed_element_creates(self):
         # #65 stage 5 (chains-v11): Apply and restore declare the owned
         # docker: source set PAIRS (`_a`, `_b`) with `flags timeout` and the
-        # fixed element timeout; docker-sync only ADDS elements, each with a
-        # timeout of 1 to 30, never deletes one. Flushes stay refused, and so
+        # fixed element timeout; docker-sync only CREATES elements (an add
+        # with NLM_F_EXCL, so an existing element is never updated), each with
+        # a timeout of 1 to 30, never `add`s an element and never deletes one. Flushes stay refused, and so
         # does any other set, flag, timeout, name, or element shape.
         name = 'docker_src_0123456789abcdef_v4_a'
         def batch(*commands):
@@ -172,9 +173,9 @@ class NftBatchEvidenceTests(unittest.TestCase):
             elem = {'val': address, 'timeout': 30}
             elem.update(fields)
             return {'elem': elem}
-        def element(verb='add', **fields):
+        def element(verb='create', **fields):
             details = {'family': 'inet', 'table': 'manyfw', 'name': name,
-                       'elem': [timed() if verb == 'add' else '172.30.65.10']}
+                       'elem': [timed() if verb in ('create', 'add') else '172.30.65.10']}
             details.update(fields)
             return {verb: {'element': details}}
         nft_batch_evidence.validate(batch(
@@ -185,7 +186,7 @@ class NftBatchEvidenceTests(unittest.TestCase):
             declared(name='docker_src_0123456789abcdef_v6_a', type='ipv6_addr'),
             declared(name='docker_src_0123456789abcdef_v6_b', type='ipv6_addr')))
         nft_batch_evidence.validate(batch(element()))
-        # A renewal: the address added to the other set of its pair.
+        # A renewal: the address created in the other set of its pair.
         nft_batch_evidence.validate(batch(
             element(), element(name='docker_src_0123456789abcdef_v4_b')))
         # A lease anchored to an observation that began some seconds ago.
@@ -228,6 +229,11 @@ class NftBatchEvidenceTests(unittest.TestCase):
             element(elem=[timed(timeout='30')]),
             element(elem=[timed(expires=5)]),
             element(elem=[timed(comment='x')]),
+            # A plain `add` of an element updates the expiry of one that exists
+            # (Linux 6.12 and later): never valid, alone or beside a create.
+            element('add'),
+            element('add', name='docker_src_0123456789abcdef_v4_b'),
+            element('insert'),
             # Nothing is ever deleted: not a plain address, not a timed one, not the set.
             element('delete'),
             element('delete', elem=[timed()]),
@@ -242,9 +248,10 @@ class NftBatchEvidenceTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
                     nft_batch_evidence.validate(batch(bad))
-        # A delete beside a valid add refuses the whole batch.
-        with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
-            nft_batch_evidence.validate(batch(element(), element('delete')))
+        # A delete or an add beside a valid create refuses the whole batch.
+        for other in (element('delete'), element('add')):
+            with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
+                nft_batch_evidence.validate(batch(element(), other))
         with self.assertRaisesRegex(ValueError, 'flush'):
             nft_batch_evidence.validate(batch(
                 {'flush': {'set': {'family': 'inet', 'table': 'manyfw', 'name': name}}}))

@@ -14,14 +14,14 @@ use std::net::IpAddr;
 
 mod docker_source;
 pub use docker_source::{
-    DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS, DOCKER_SOURCE_RENEW_THRESHOLD_SECS,
-    DOCKER_SOURCE_SET_PREFIX, DOCKER_SOURCE_STEP_SECS, DockerSourceNetwork, DockerSourceSet,
-    ForwardOutputBound, SetElements, SetSlot, check_docker_source_networks, desired_set_elements,
-    docker_source_base_family, docker_source_identity, docker_source_set_family,
-    docker_source_set_name, docker_source_slot_name, docker_source_split_name,
-    forward_bound_violations, namespace_evidence_gap, plan_docker_source_sets,
-    proven_shared_namespace_conflicts, shared_namespace_conflicts, shared_namespace_gap,
-    unlisted_docker_bridges,
+    DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS, DOCKER_SOURCE_MAX_OBSERVATION_AGE_SECS,
+    DOCKER_SOURCE_RENEW_THRESHOLD_SECS, DOCKER_SOURCE_SET_PREFIX, DOCKER_SOURCE_STEP_SECS,
+    DockerSourceNetwork, DockerSourceSet, ForwardOutputBound, SetElements, SetSlot,
+    check_docker_source_networks, desired_set_elements, docker_source_base_family,
+    docker_source_identity, docker_source_set_family, docker_source_set_name,
+    docker_source_slot_name, docker_source_split_name, forward_bound_violations,
+    namespace_evidence_gap, plan_docker_source_sets, proven_shared_namespace_conflicts,
+    shared_namespace_conflicts, shared_namespace_gap, unlisted_docker_bridges,
 };
 mod paths;
 pub use paths::{
@@ -4791,7 +4791,7 @@ pub fn docker_source_forward_bounds(
 /// One line for the operator about an owned `docker:` source set.
 pub fn docker_source_summary(set: &DockerSourceSet) -> String {
     format!(
-        "docker: source {} ({}) is matched by owned set {} and {} (a pair: each of its accepts is emitted once per set) on Docker network(s) {} (bridge(s) {}; subnet(s) {}); manyfw docker-sync only adds timed elements to them, renewing an address by adding it to the other set, and it admits nobody until docker-sync has added the containers' addresses",
+        "docker: source {} ({}) is matched by owned set {} and {} (a pair: each of its accepts is emitted once per set) on Docker network(s) {} (bridge(s) {}; subnet(s) {}); manyfw docker-sync only creates timed elements in them (at most 30 seconds from the observation that justified each), renewing an address by creating it in the other set, and it admits nobody until docker-sync has created the containers' addresses",
         set.identity,
         match set.family {
             AddressFamily::Ipv4 => "IPv4",
@@ -4829,7 +4829,7 @@ fn docker_bridge_names(docker: &docker::DockerDiscoveryResult) -> Result<Vec<Str
 }
 
 /// What a plan with `docker:` sources says about them (ADR-0007 4.6).
-pub const MANAGED_DOCKER_SOURCE_EXPLANATION: &str = "ManyFW docker: sources are allow-only rules matching the planned Docker networks' bridges (iifname), their subnets (saddr), and an owned set per identity and family in inet manyfw (saddr @docker_src_<digest>_v4/_v6). Apply declares the sets empty; manyfw docker-sync adds and deletes only their elements, only addresses of the identity's running containers inside the planned subnets, and empties them (deletes every element: nobody admitted) when Docker is unreachable, its event stream breaks, a planned bridge disappears, or a planned network is recreated. The sets' declarations are owned state; their elements are excluded from the binding, the checkpoint, rollback, and verification. A container that reuses an address before docker-sync processes the event that freed it may be admitted briefly";
+pub const MANAGED_DOCKER_SOURCE_EXPLANATION: &str = "ManyFW docker: sources are allow-only rules matching the planned Docker networks' bridges (iifname), their subnets (saddr), and an owned PAIR of sets per identity and family in inet manyfw (saddr @docker_src_<digest>_v4_a and saddr @docker_src_<digest>_v4_b, `_v6_a`/`_v6_b` for IPv6; each accept is emitted once per set). Apply declares the sets empty; manyfw docker-sync only creates timed elements in them (an add that fails if the element exists), only addresses of the identity's running containers inside the planned subnets, renewing an address by creating it in the other set of the pair, and it never deletes or flushes anything. Every element carries a timeout of at most 30 seconds from the Docker observation that justified it and the kernel removes it when that runs out: an admission lasts up to 30 seconds after the last observation that justified it, including after the container died, Docker became unreachable or docker-sync stopped (docker-sync stops renewing whatever it cannot justify, and the kernel expires it), and a container started with an address freed within that window is admitted. The sets' declarations are owned state; their elements are excluded from the binding, the checkpoint, rollback, and verification";
 
 /// Schema v2 resolves exactly `host:self` and `host:local-address:<ip>`
 /// (ADR-0007 4.2); any other v2 host id is unresolved. v1 keeps planning

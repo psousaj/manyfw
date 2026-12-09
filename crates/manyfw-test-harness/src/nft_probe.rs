@@ -565,7 +565,9 @@ pub fn nat_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
 /// `ipv6_addr` sets (`_a`/`_b`), a forward accept of the planned subnet
 /// narrowed by each set of the pair (the accept emitted twice, identical but
 /// for the set) and matched by the bridge, and docker-sync's only writes:
-/// timed element adds, one per set of a pair. Never a delete or a flush. The
+/// timed `create element`s (an add with NLM_F_EXCL, so an element that exists
+/// is never updated), one per set of a pair. Never an `add` of an element, a
+/// delete or a flush. The
 /// sets carry `flags timeout` with the fixed element timeout, as Apply
 /// declares them.
 pub fn docker_source_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
@@ -622,7 +624,7 @@ pub fn docker_source_capability_rules(probe_table: &str) -> Vec<serde_json::Valu
         (v6[0], "fd65::2"),
         (v6[1], "fd65::2"),
     ] {
-        commands.push(serde_json::json!({"add": {"element": {
+        commands.push(serde_json::json!({"create": {"element": {
             "family": "inet", "table": probe_table, "name": name,
             "elem": [{"elem": {"val": address, "timeout": 30}}]
         }}}));
@@ -796,7 +798,7 @@ mod tests {
             assert!(serialized.contains(construct), "{construct}");
         }
         // #65 stage 5: both set types, the set-narrowed accept, and
-        // docker-sync's timed element adds, one per set of a pair; never a delete or a flush.
+        // docker-sync's timed element creates, one per set of a pair; never an add of an element, a delete, or a flush.
         let serialized =
             serde_json::to_string(&docker_source_capability_rules("manyfw_issue65_test_probe"))
                 .unwrap();
@@ -809,7 +811,7 @@ mod tests {
             r#""right":"@docker_src_0123456789abcdef_v6_b""#,
             r#""right":"mfw-src0""#,
             r#""op":"!=","right":{"set":["docker0","mfw-src0"]}"#,
-            r#"{"add":{"element""#,
+            r#"{"create":{"element""#,
             // The owned sets' kernel-enforced element lifetime.
             r#""flags":["timeout"]"#,
             r#""timeout":30,"type":"ipv4_addr""#,
@@ -820,6 +822,9 @@ mod tests {
         // docker-sync never deletes: no delete, no flush.
         assert!(!serialized.contains("flush"));
         assert!(!serialized.contains("delete"));
+        // An element is created, never added (an add of an existing element
+        // updates its expiry from Linux 6.12).
+        assert!(!serialized.contains(r#"{"add":{"element""#));
     }
 
     /// #65 stage 4: the nat chains are verified at their own hooks and

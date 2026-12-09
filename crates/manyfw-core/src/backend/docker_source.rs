@@ -39,13 +39,27 @@ pub const DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS: u32 = 30;
 /// not (its step period; a Docker event brings a step sooner).
 pub const DOCKER_SOURCE_STEP_SECS: u64 = 5;
 
+/// The oldest a Docker observation may be when its addresses are submitted
+/// (seconds): an older one (a slow inspection, a lock waited for) is no basis
+/// to add anything, so a container that went away while it was collected is
+/// never admitted again. Together with [`DOCKER_SOURCE_RENEW_THRESHOLD_SECS`]
+/// it is what makes a healthy watcher gap-free: the shortest lease is
+/// `timeout - age`, and both of the pair's renewal windows are at least half
+/// of it.
+pub const DOCKER_SOURCE_MAX_OBSERVATION_AGE_SECS: u32 = 5;
+
 /// An address present in exactly one set of its pair is added to the other
-/// when its remaining time is at most this (seconds): well inside the element
-/// timeout and a multiple of the step period, so a watcher that is late by
-/// up to `threshold - step - margin` seconds still renews it before it
-/// expires (pre-6.12 kernels ignore an `add` of a present element, so the
-/// renewal is always an add to the set that does not hold it).
-pub const DOCKER_SOURCE_RENEW_THRESHOLD_SECS: u32 = 15;
+/// (`create`, so never to a set that holds it) when its remaining time is at
+/// most this (seconds). With a lease `L` (at least the element timeout less
+/// [`DOCKER_SOURCE_MAX_OBSERVATION_AGE_SECS`]) and a threshold `T`, the step
+/// that hands an address from one set to the other must land in a window `T`
+/// seconds wide (from `L - T` after the first add to its expiry at `L`), and
+/// the step that re-adds the first set once it has expired in a window of at
+/// least `L - T` (until the second set's expiry); both are at least 12
+/// seconds wide at `T = 12`, `L >= 25`. A pair is gap-free for any gap
+/// between two listings (the observation's collection included) of up to
+/// `T` seconds less the whole-second rounding and the commit.
+pub const DOCKER_SOURCE_RENEW_THRESHOLD_SECS: u32 = 12;
 
 /// The two sets of an owned pair: renewal alternates between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -847,9 +861,11 @@ pub enum SetElements {
         elements: BTreeSet<IpAddr>,
         refused: Vec<String>,
     },
-    /// Nothing can be admitted: the reason (Docker not observed completely,
-    /// a planned network removed or recreated, a bridge gone).
-    Flush { reason: String },
+    /// Nothing can be admitted, so nothing is renewed (what the pair holds
+    /// expires on its own; nothing is deleted): the reason (Docker not
+    /// observed completely, a planned network removed or recreated, a bridge
+    /// gone).
+    Withhold { reason: String },
 }
 
 /// The elements `set` should hold for the observation (see [`SetElements`]):
@@ -858,8 +874,8 @@ pub enum SetElements {
 /// A container in the host network namespace contributes nothing.
 ///
 /// `forward_bounds` are the output bounds of the set's FORWARD allows (one
-/// per allow, either form): a Docker bridge one no longer holds off flushes
-/// the set (see [`forward_bound_violations`]).
+/// per allow, either form): a Docker bridge one no longer holds off stops the
+/// renewal of the set (see [`forward_bound_violations`]).
 pub fn desired_set_elements(
     set: &DockerSourceSet,
     docker: &docker::DockerDiscoveryResult,
@@ -868,7 +884,7 @@ pub fn desired_set_elements(
     forward_bounds: &[ForwardOutputBound],
 ) -> SetElements {
     if !set.is_well_formed() {
-        return SetElements::Flush {
+        return SetElements::Withhold {
             reason: format!("set {} is not a well-formed docker: source set", set.name),
         };
     }
@@ -880,32 +896,32 @@ pub fn desired_set_elements(
         docker.outcome,
         docker::CollectionOutcome::Complete | docker::CollectionOutcome::Partial
     ) {
-        return SetElements::Flush {
+        return SetElements::Withhold {
             reason: format!("the Docker observation is {:?}", docker.outcome),
         };
     }
     if let Some(reason) = namespace_evidence_gap(docker) {
-        return SetElements::Flush { reason };
+        return SetElements::Withhold { reason };
     }
     // A diagnostic that names no instance cannot be attributed to any
     // container: no identity is established.
     if ambiguous_identity_instances(docker).1 {
-        return SetElements::Flush {
+        return SetElements::Withhold {
             reason: "Docker reported an identity diagnostic for no instance".to_owned(),
         };
     }
     if let Err(reason) = check_docker_source_networks(set, docker, interfaces, addresses) {
-        return SetElements::Flush { reason };
+        return SetElements::Withhold { reason };
     }
     for bound in forward_bounds {
         match forward_bound_violations(bound, docker) {
             Ok(violations) if violations.is_empty() => {}
             Ok(violations) => {
-                return SetElements::Flush {
+                return SetElements::Withhold {
                     reason: bound.violation(&violations),
                 };
             }
-            Err(reason) => return SetElements::Flush { reason },
+            Err(reason) => return SetElements::Withhold { reason },
         }
     }
     let shared = shared_namespace_conflicts(&set.identity, docker);

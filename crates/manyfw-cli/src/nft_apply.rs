@@ -6035,6 +6035,10 @@ fn nft_ports(ports: &PortScope) -> TxResult<String> {
     }
 }
 
+/// What a submitted nft JSON batch that nft refused reports (nft's own error
+/// goes to stderr); docker-sync recognises it to try a refused batch once more.
+pub(crate) const NFT_BATCH_FAILED: &str = "nft JSON batch failed";
+
 fn run_nft_json(document: &str, domain: &str) -> TxResult<()> {
     PreparedNftBatch::prepare(document, domain)?.submit()
 }
@@ -6120,7 +6124,7 @@ impl PreparedNftBatch {
             .wait_with_output()
             .map_err(|error| backend_error(&format!("cannot wait for nft: {error}")))?;
         if !output.status.success() {
-            return Err(backend_error("nft JSON batch failed"));
+            return Err(backend_error(NFT_BATCH_FAILED));
         }
         Ok(())
     }

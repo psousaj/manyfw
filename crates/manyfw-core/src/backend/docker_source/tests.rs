@@ -191,7 +191,7 @@ fn an_address_outside_the_planned_subnets_or_networks_is_never_admitted() {
 }
 
 #[test]
-fn a_planned_network_removed_recreated_or_its_bridge_gone_flushes() {
+fn a_planned_network_removed_recreated_or_its_bridge_gone_stops_the_renewal() {
     let set = planned();
     let running = || {
         observed(vec![container(
@@ -201,7 +201,7 @@ fn a_planned_network_removed_recreated_or_its_bridge_gone_flushes() {
         )])
     };
     let flushed = |result: SetElements, expected: &str| match result {
-        SetElements::Flush { reason } => assert!(reason.contains(expected), "{reason}"),
+        SetElements::Withhold { reason } => assert!(reason.contains(expected), "{reason}"),
         other => panic!("{expected}: {other:?}"),
     };
     // The bridge recreated (new ifindex).
@@ -262,7 +262,7 @@ fn a_malformed_set_admits_nobody() {
     )]);
     assert!(matches!(
         desired(&set, &docker, 101),
-        SetElements::Flush { .. }
+        SetElements::Withhold { .. }
     ));
 }
 
@@ -308,7 +308,7 @@ fn an_instance_with_an_identity_conflict_or_duplicate_diagnostic_is_not_admitted
         let mut anonymous = base();
         anonymous.diagnostics.push(diagnostic(code, None));
         assert!(
-            matches!(desired(&set, &anonymous, 101), SetElements::Flush { .. }),
+            matches!(desired(&set, &anonymous, 101), SetElements::Withhold { .. }),
             "{code:?}"
         );
     }
@@ -330,7 +330,7 @@ fn an_instance_with_an_identity_conflict_or_duplicate_diagnostic_is_not_admitted
 
 fn flushed(result: SetElements, expected: &str) {
     match result {
-        SetElements::Flush { reason } => assert!(reason.contains(expected), "{reason}"),
+        SetElements::Withhold { reason } => assert!(reason.contains(expected), "{reason}"),
         other => panic!("{expected}: {other:?}"),
     }
 }
@@ -339,7 +339,7 @@ fn flushed(result: SetElements, expected: &str) {
 /// on a reused ifindex, the same link) has another ID: drift, the set is
 /// flushed, and the ID is part of the planned network and of the set's name.
 #[test]
-fn a_changed_network_id_with_an_unchanged_link_flushes() {
+fn a_changed_network_id_with_an_unchanged_link_stops_the_renewal() {
     let set = planned();
     assert_eq!(set.networks[0].id, "web_net-id");
     let running = || {
@@ -385,7 +385,7 @@ fn a_changed_network_id_with_an_unchanged_link_flushes() {
 /// the set is flushed and the plan reported stale; one the plan lists, or one
 /// that disappeared, is no drift.
 #[test]
-fn a_docker_bridge_the_plans_exclusion_does_not_list_flushes_the_set() {
+fn a_docker_bridge_the_plans_exclusion_does_not_list_stops_the_renewal() {
     let set = planned();
     let running = || {
         observed(vec![container(
@@ -451,7 +451,7 @@ fn a_docker_bridge_the_plans_exclusion_does_not_list_flushes_the_set() {
             &addresses,
             &[ForwardOutputBound::ExcludesBridges(exclusion.clone())]
         ),
-        SetElements::Flush { .. }
+        SetElements::Withhold { .. }
     ));
     let mut unobserved = running();
     unobserved.networks = None;
@@ -463,7 +463,7 @@ fn a_docker_bridge_the_plans_exclusion_does_not_list_flushes_the_set() {
             &addresses,
             &[ForwardOutputBound::ExcludesBridges(exclusion.clone())]
         ),
-        SetElements::Flush { .. }
+        SetElements::Withhold { .. }
     ));
 }
 

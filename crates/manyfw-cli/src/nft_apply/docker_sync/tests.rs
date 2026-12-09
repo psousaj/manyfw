@@ -221,6 +221,9 @@ fn millis(value: u64) -> Duration {
     Duration::from_millis(value)
 }
 
+/// A change of the fake kernel's state, run between a listing and a batch.
+type KernelChange = Rc<dyn Fn(&mut State)>;
+
 struct State {
     docker: manyfw_core::docker::DockerDiscoveryResult,
     links: LiveLinks,
@@ -252,6 +255,10 @@ struct State {
     docker_delay: Duration,
     /// Time that passes between the listing and the batch, once.
     advance_before_submit: Option<Duration>,
+    /// A change of the kernel's state between the listing and the batch (a
+    /// foreign manager writing in that interval), run at every submission
+    /// until cleared.
+    before_submit: Option<KernelChange>,
     /// How long reading the live listing and scanning the transaction
     /// records each take (the fake clock advances by it).
     listing_delay: Duration,
@@ -261,26 +268,38 @@ struct State {
     /// The monotonic clock the watcher reads, and the kernel's: elements
     /// added with a timeout expire when it passes their deadline.
     now: Duration,
-    /// Each live element, by (set name, address): its deadline and the
-    /// timeout it was added with, as the kernel keeps them for a set with
-    /// `flags timeout`.
+    /// Each element the kernel still holds, by (set name, address): its
+    /// deadline and the timeout it was added with, as it keeps them for a set
+    /// with `flags timeout`. An element past its deadline stays here (it is
+    /// "expired but not yet collected") until [`State::collect_garbage`]; it
+    /// is invisible to listings and to an insert, as the kernel's hash backend
+    /// treats an expired element as absent (`nft_rhash_cmp`).
     elements: BTreeMap<(String, IpAddr), (Duration, u64)>,
-    /// What the kernel does with an `add` of an element the set already
-    /// holds: from Linux 6.12 it updates the timeout and expiry; before it, it
-    /// succeeds and changes nothing. docker-sync never relies on either.
-    refresh_on_add: bool,
-    /// Adds that named an element the set already held (docker-sync never
-    /// issues one).
-    adds_to_present: usize,
+    /// Batches the kernel refused because a `create` named an element the
+    /// set already held (`EEXIST`): a healthy step never causes one.
+    exists_refusals: usize,
 }
 
 impl State {
-    /// Time passes: the kernel expires every element whose timeout ran out,
-    /// whatever any process did.
+    /// Time passes: every element whose timeout ran out is expired (invisible
+    /// to listings and inserts) whatever any process did; the kernel's garbage
+    /// collector frees it later ([`State::collect_garbage`]).
     fn advance(&mut self, by: Duration) {
         self.now += by;
+    }
+
+    /// The kernel's garbage collector runs: expired elements are freed.
+    fn collect_garbage(&mut self) {
         let now = self.now;
         self.elements.retain(|_, (deadline, _)| *deadline > now);
+    }
+
+    /// The elements that have not expired.
+    fn live(&self) -> impl Iterator<Item = (&(String, IpAddr), &(Duration, u64))> {
+        let now = self.now;
+        self.elements
+            .iter()
+            .filter(move |(_, (deadline, _))| *deadline > now)
     }
 
     /// The table as nft lists it now: the declarations and rules, every set
@@ -294,8 +313,7 @@ impl State {
             };
             let name = set["name"].as_str().unwrap().to_owned();
             let held = self
-                .elements
-                .iter()
+                .live()
                 .filter(|((set_name, _), _)| *set_name == name)
                 .map(|((_, address), (deadline, timeout))| {
                     json!({"elem":{
@@ -360,13 +378,13 @@ impl Fake {
             lock_fails: false,
             docker_delay: Duration::ZERO,
             advance_before_submit: None,
+            before_submit: None,
             listing_delay: Duration::ZERO,
             records_delay: Duration::ZERO,
             rolled_back: 0,
             now: Duration::ZERO,
             elements: BTreeMap::new(),
-            refresh_on_add: false,
-            adds_to_present: 0,
+            exists_refusals: 0,
         })))
     }
 
@@ -380,8 +398,8 @@ impl Fake {
     fn in_set(&self, name: &str) -> BTreeSet<IpAddr> {
         self.0
             .borrow()
-            .elements
-            .keys()
+            .live()
+            .map(|(key, _)| key)
             .filter(|(set, _)| set == name)
             .map(|(_, address)| *address)
             .collect()
@@ -406,9 +424,9 @@ impl Fake {
     fn remaining(&self, set: &str, address: &str) -> Option<Duration> {
         let state = self.0.borrow();
         state
-            .elements
-            .get(&(set.to_owned(), address.parse().unwrap()))
-            .map(|(deadline, _)| deadline.saturating_sub(state.now))
+            .live()
+            .find(|(key, _)| **key == (set.to_owned(), address.parse().unwrap()))
+            .map(|(_, (deadline, _))| deadline.saturating_sub(state.now))
     }
 
     /// Time passes (see [`State::advance`]).
@@ -513,18 +531,23 @@ impl SyncHost for Fake {
         let mut state = self.0.borrow_mut();
         assert!(state.locked, "a batch is submitted only under the lock");
         if state.submit_fails {
-            return Err(backend_error("nft refused the batch"));
+            return Err(backend_error(NFT_BATCH_FAILED));
         }
         // Time the kernel spends between the listing and the batch: an
-        // element may expire in it.
+        // element may expire in it, and a foreign manager may write.
         if let Some(by) = state.advance_before_submit.take() {
             state.advance(by);
         }
-        // Nothing docker-sync submits may delete: the guard has run in
-        // `sync_document`; check it again on what reaches nft.
+        if let Some(change) = state.before_submit.clone() {
+            change(&mut state);
+        }
+        // Nothing docker-sync submits may delete or `add`: the guard has run
+        // in `sync_document`; check it again on what reaches nft.
         assert!(
-            !document.contains("delete") && !document.contains("flush"),
-            "docker-sync submitted a deletion: {document}"
+            !document.contains("delete")
+                && !document.contains("flush")
+                && !document.contains("\"add\""),
+            "docker-sync submitted a deletion or an add: {document}"
         );
         let declared = state.set_names();
         let families = declared
@@ -539,12 +562,15 @@ impl SyncHost for Fake {
         validate_sync_document(document, &families).unwrap();
         let commands: Value = serde_json::from_str(document).unwrap();
         // A batch is atomic: applied to a copy, and a command naming a set
-        // the table does not declare fails the whole batch.
+        // the table does not declare, or a `create` (an add with NLM_F_EXCL)
+        // of an element the set holds, fails the whole batch with nothing
+        // applied: EEXIST on every kernel, no update of the existing element's
+        // expiry on any. An element past its deadline but not yet collected
+        // is absent to an insert (it is replaced).
         let mut elements = state.elements.clone();
-        let (now, refresh) = (state.now, state.refresh_on_add);
-        let mut present = 0;
+        let now = state.now;
         for command in commands["nftables"].as_array().unwrap() {
-            let target = &command["add"]["element"];
+            let target = &command["create"]["element"];
             let name = target["name"].as_str().unwrap().to_owned();
             if !declared.contains(&name) {
                 state.rolled_back += 1;
@@ -555,25 +581,20 @@ impl SyncHost for Fake {
             for element in target["elem"].as_array().unwrap() {
                 let address: IpAddr = element["elem"]["val"].as_str().unwrap().parse().unwrap();
                 let timeout = element["elem"]["timeout"].as_u64().unwrap();
-                match elements.get_mut(&(name.clone(), address)) {
-                    // Present: before 6.12 the add succeeds and changes
-                    // nothing, from 6.12 it updates the timeout.
-                    Some(held) => {
-                        present += 1;
-                        if refresh {
-                            *held = (now + Duration::from_secs(timeout), timeout);
-                        }
-                    }
-                    None => {
-                        elements.insert(
-                            (name.clone(), address),
-                            (now + Duration::from_secs(timeout), timeout),
-                        );
-                    }
+                let held = elements
+                    .get(&(name.clone(), address))
+                    .is_some_and(|(deadline, _)| *deadline > now);
+                if held {
+                    state.rolled_back += 1;
+                    state.exists_refusals += 1;
+                    return Err(backend_error(NFT_BATCH_FAILED));
                 }
+                elements.insert(
+                    (name.clone(), address),
+                    (now + Duration::from_secs(timeout), timeout),
+                );
             }
         }
-        state.adds_to_present += present;
         state.elements = elements;
         state.submitted.push(document.to_owned());
         Ok(())
@@ -656,7 +677,11 @@ fn submitted_commands(fake: &Fake) -> Vec<(String, String, String)> {
 /// owned set: no delete, no flush, no replace, whatever the path.
 fn assert_only_timed_adds(fake: &Fake) {
     for (verb, kind, name) in submitted_commands(fake) {
-        assert_eq!((verb.as_str(), kind.as_str()), ("add", "element"), "{name}");
+        assert_eq!(
+            (verb.as_str(), kind.as_str()),
+            ("create", "element"),
+            "{name}"
+        );
         assert!(manyfw_core::backend::docker_source_set_family(&name).is_some());
     }
     for batch in &fake.0.borrow().submitted {
@@ -666,17 +691,29 @@ fn assert_only_timed_adds(fake: &Fake) {
         );
         let document: Value = serde_json::from_str(batch).unwrap();
         for command in document["nftables"].as_array().unwrap() {
-            for element in command["add"]["element"]["elem"].as_array().unwrap() {
+            for element in command["create"]["element"]["elem"].as_array().unwrap() {
                 let timeout = element["elem"]["timeout"].as_u64().unwrap();
                 assert!((1..=30).contains(&timeout), "{batch}");
             }
         }
     }
-    assert_eq!(
-        fake.0.borrow().adds_to_present,
-        0,
-        "added to a set that held it"
+    assert!(
+        !batch_has_add(fake),
+        "docker-sync submitted a plain add (it may update an element's expiry on Linux 6.12 and later)"
     );
+    assert_eq!(
+        fake.0.borrow().exists_refusals,
+        0,
+        "created an element in a set that held it"
+    );
+}
+
+fn batch_has_add(fake: &Fake) -> bool {
+    fake.0
+        .borrow()
+        .submitted
+        .iter()
+        .any(|batch| batch.contains("\"add\""))
 }
 
 // ---- What a step adds, and that it never deletes. ----
@@ -806,13 +843,13 @@ fn renewal_adds_to_the_set_that_does_not_hold_the_address_and_only_when_due() {
     // Held by neither: into `_a`.
     assert_eq!(adds_for(&[], &[], &[x], Some(30)), one("_a"));
     // Held by one with more than the threshold left: nothing.
-    assert_eq!(adds_for(&[(x, Some(16))], &[], &[x], Some(30)), none);
+    assert_eq!(adds_for(&[(x, Some(13))], &[], &[x], Some(30)), none);
     assert_eq!(adds_for(&[], &[(x, Some(30))], &[x], Some(30)), none);
     // At or below it: the other set, never the one that holds it.
-    assert_eq!(adds_for(&[(x, Some(15))], &[], &[x], Some(30)), one("_b"));
+    assert_eq!(adds_for(&[(x, Some(12))], &[], &[x], Some(30)), one("_b"));
     assert_eq!(adds_for(&[(x, Some(1))], &[], &[x], Some(30)), one("_b"));
     assert_eq!(adds_for(&[(x, Some(0))], &[], &[x], Some(30)), one("_b"));
-    assert_eq!(adds_for(&[], &[(x, Some(15))], &[x], Some(30)), one("_a"));
+    assert_eq!(adds_for(&[], &[(x, Some(12))], &[x], Some(30)), one("_a"));
     // No expiry listed: treated as due.
     assert_eq!(adds_for(&[(x, None)], &[], &[x], Some(30)), one("_b"));
     // Held by both: nothing, whatever remains.
@@ -848,30 +885,32 @@ fn renewal_adds_to_the_set_that_does_not_hold_the_address_and_only_when_due() {
 }
 
 /// The renewal arithmetic is what keeps a healthy container admitted: the
-/// threshold lies strictly inside the element timeout and the step period
-/// leaves room for a late step.
+/// threshold is at most half of the shortest lease (the element timeout less
+/// the oldest admitted observation), so both renewal windows (the hand-over
+/// from one set to the other, and the re-creation in the first set once it
+/// expired) are at least the threshold wide.
 #[test]
 fn the_renewal_constants_leave_room_for_a_late_step() {
     let timeout = manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS;
-    // A freshest lease still outlasts the threshold, so a fresh add is never
-    // immediately "due".
-    assert!(u64::from(RENEW_THRESHOLD) < u64::from(timeout) - MAX_OBSERVATION_AGE.as_secs());
-    // A step may be late by threshold - step - the age of its observation
-    // before an address runs out.
-    assert!(STEP * 2 < Duration::from_secs(u64::from(RENEW_THRESHOLD)));
-    assert!(STEP.as_secs() < u64::from(RENEW_THRESHOLD));
+    let shortest_lease = timeout - manyfw_core::backend::DOCKER_SOURCE_MAX_OBSERVATION_AGE_SECS;
+    assert_eq!(MAX_OBSERVATION_AGE, secs(5));
+    assert_eq!(lease_timeout(MAX_OBSERVATION_AGE), Some(shortest_lease));
+    // Window 1: from `L - T` to `L`: T wide. Window 2: `L - T` wide.
+    assert!(RENEW_THRESHOLD <= shortest_lease - RENEW_THRESHOLD);
+    // A step period well inside the threshold, so a healthy watcher's period
+    // (its collection time at most 5 s) leaves room for jitter.
+    assert!(STEP.as_secs() * 2 < u64::from(RENEW_THRESHOLD));
 }
 
 /// Drives `sync_once` at the given gaps (seconds between step starts) with
-/// the collection, listing and record scan each taking a little, probing
-/// every half second whether the address is held by either set. Returns the
-/// instants at which it was held by neither.
-fn simulate(refresh_on_add: bool, gaps: &[u64], horizon: Duration) -> Vec<Duration> {
+/// the Docker collection taking `collection`, the listing 0.2 s and the record
+/// scan 0.1 s, probing every half second whether the address is held by
+/// either set. Returns the instants at which it was held by neither.
+fn simulate(collection: Duration, gaps: &[u64], horizon: Duration) -> Vec<Duration> {
     let fake = Fake::new();
     {
         let mut state = fake.0.borrow_mut();
-        state.refresh_on_add = refresh_on_add;
-        state.docker_delay = millis(700);
+        state.docker_delay = collection;
         state.listing_delay = millis(200);
         state.records_delay = millis(100);
     }
@@ -879,6 +918,7 @@ fn simulate(refresh_on_add: bool, gaps: &[u64], horizon: Duration) -> Vec<Durati
     let mut holes = Vec::new();
     let mut gaps = gaps.iter().cycle();
     let mut next_step = Duration::ZERO;
+    let mut admitted_ever = false;
     while fake.now() < horizon {
         if fake.now() >= next_step {
             let started = fake.now();
@@ -886,107 +926,126 @@ fn simulate(refresh_on_add: bool, gaps: &[u64], horizon: Duration) -> Vec<Durati
             next_step = started + secs(*gaps.next().unwrap());
         }
         fake.advance(millis(500));
-        if !fake.elements().contains(&wanted) && fake.now() > secs(1) {
+        let held = fake.elements().contains(&wanted);
+        admitted_ever |= held;
+        if admitted_ever && !held {
             holes.push(fake.now());
         }
     }
-    let fake_state = fake.0.borrow();
-    assert_eq!(fake_state.adds_to_present, 0, "added to a set that held it");
-    drop(fake_state);
+    if !admitted_ever {
+        // Docker too slow to admit anyone from: every instant is a hole.
+        return vec![Duration::ZERO];
+    }
     assert_only_timed_adds(&fake);
     holes
 }
 
-/// A healthy watcher never leaves a running container unadmitted, on a
-/// kernel that ignores an `add` of a present element and on one that updates
-/// it (docker-sync never issues one): the periodic step, and steps made
-/// late by jitter up to the documented bound.
+/// The exact gap-freedom condition (SPEC, docker: sources): for every Docker
+/// collection time whose observation is still admitted (the collection, the
+/// listing and the record scan within `MAX_OBSERVATION_AGE`, 5 s) and every
+/// gap between the starts of two steps of up to `RENEW_THRESHOLD - 1` seconds
+/// (the whole-second rounding of the listed expiry), a healthy watcher never
+/// leaves a running container unadmitted for an instant. The shortest lease
+/// is `30 - 5 = 25` s and both renewal windows are at least 12 s wide.
 #[test]
-fn a_healthy_watcher_never_leaves_a_gap_on_either_kernel() {
-    for refresh_on_add in [false, true] {
-        // Steady: a step every STEP seconds (plus the collection time).
-        let holes = simulate(refresh_on_add, &[STEP.as_secs()], secs(600));
-        assert!(
-            holes.is_empty(),
-            "refresh_on_add {refresh_on_add}: {holes:?}"
-        );
-        // Realistic jitter: events bring steps early, a slow Docker or a
-        // held lock late (gaps up to 12 s).
-        let jitter = [1, 5, 12, 2, 9, 5, 12, 3, 11, 5, 7, 12, 1, 1, 6];
-        let holes = simulate(refresh_on_add, &jitter, secs(900));
-        assert!(
-            holes.is_empty(),
-            "refresh_on_add {refresh_on_add}: {holes:?}"
-        );
+fn a_healthy_watcher_never_leaves_a_gap_for_any_collection_time_within_the_age_bound() {
+    let steady = [STEP.as_secs()];
+    // Gaps up to 11 s, early steps (events) among them.
+    let jitter = [1, 5, 11, 2, 9, 5, 11, 3, 10, 5, 7, 11, 1, 1, 6];
+    // Collections from instant to the slowest admitted (the 0.3 s of listing
+    // and scan bring the age to 5.0 s).
+    for collection in [0, 700, 2_000, 3_500, 4_700].map(millis) {
+        for gaps in [&steady[..], &jitter[..], &[11][..]] {
+            let holes = simulate(collection, gaps, secs(900));
+            assert!(
+                holes.is_empty(),
+                "collection {collection:?}, gaps {gaps:?}: {holes:?}"
+            );
+        }
     }
 }
 
-/// A step that is far too late (beyond the bound) leaves a gap, and only a
-/// gap: availability for the allowed container, never an exposure, and the
-/// next step restores it. Steady steps keep it away.
+/// Past the condition the cost is availability only, and it ends: steps
+/// later than the renewal window leave a gap that the next step closes, and a Docker too slow for its observation to be admitted (a
+/// collection past the age bound) admits nobody at all (fail closed).
 #[test]
-fn a_step_later_than_the_bound_costs_availability_only() {
-    for refresh_on_add in [false, true] {
-        let holes = simulate(refresh_on_add, &[5, 5, 20], secs(400));
-        assert!(!holes.is_empty(), "refresh_on_add {refresh_on_add}");
-        // Every hole is closed by the next step: the address returns.
-        let fake_final = simulate(refresh_on_add, &[5, 5, 20], secs(400));
-        assert!(fake_final.len() < 60, "{}", fake_final.len());
+fn past_the_condition_the_cost_is_availability_only() {
+    // Steps 15 s apart (the condition allows 11) leave a hole at the worst
+    // phase, and one 22 s step in a 5 s cadence does too.
+    for gaps in [&[16][..], &[5, 5, 22][..]] {
+        let holes = simulate(millis(700), gaps, secs(400));
+        assert!(!holes.is_empty(), "gaps {gaps:?} leave a hole");
+        // The holes are bounded: the next step re-creates the address.
+        assert!(holes.len() < 200, "{}", holes.len());
     }
-    // Nothing is ever held by a set longer than its lease: after a gap the
-    // address is added afresh, to the set that no longer holds it.
+    // The age bound: 4.7 s of collection is admitted, 4.8 s is not (the age
+    // reaches 5.1 s at the batch).
+    assert!(simulate(millis(4_700), &[5], secs(60)).is_empty());
+    let fake = Fake::new();
+    {
+        let mut state = fake.0.borrow_mut();
+        state.docker_delay = millis(4_800);
+        state.listing_delay = millis(200);
+        state.records_delay = millis(100);
+    }
+    for _ in 0..10 {
+        fake.sync();
+        fake.advance(STEP);
+    }
+    assert!(
+        fake.elements().is_empty(),
+        "admitted from a too-old observation"
+    );
+    assert!(fake.0.borrow().submitted.is_empty());
 }
 
 /// An address whose container went away is gone from both sets by its last
 /// justifying observation + 30 s, however it was spread over the pair.
 #[test]
 fn a_stale_address_is_gone_within_30_seconds_of_its_last_justifying_observation() {
-    for refresh_on_add in [false, true] {
-        let fake = Fake::new();
-        {
-            let mut state = fake.0.borrow_mut();
-            state.refresh_on_add = refresh_on_add;
-            state.docker_delay = millis(700);
-            state.listing_delay = millis(200);
-            state.records_delay = millis(100);
-        }
-        // A healthy minute: steps every 5 s, the address passes through both
-        // sets of the pair.
-        let mut last_justifying = Duration::ZERO;
-        for _ in 0..16 {
-            last_justifying = fake.now();
-            fake.sync();
-            fake.advance(STEP);
-        }
-        assert!(!fake.a().is_empty() || !fake.b().is_empty());
-        // The container goes away; steps go on (they justify nothing).
-        fake.0.borrow_mut().docker.containers.clear();
-        let mut goneness = None;
-        for _ in 0..80 {
-            fake.sync();
-            fake.advance(millis(500));
-            if fake.elements().is_empty() && goneness.is_none() {
-                goneness = Some(fake.now());
-            }
-        }
-        let gone = goneness.expect("it expires");
-        assert!(
-            gone <= last_justifying + secs(30) + millis(500),
-            "refresh_on_add {refresh_on_add}: gone at {gone:?}, last justified at {last_justifying:?}"
-        );
-        assert_only_timed_adds(&fake);
+    let fake = Fake::new();
+    {
+        let mut state = fake.0.borrow_mut();
+        state.docker_delay = millis(700);
+        state.listing_delay = millis(200);
+        state.records_delay = millis(100);
     }
+    // A healthy minute: steps every 5 s, the address passes through both sets
+    // of the pair.
+    let mut last_justifying = Duration::ZERO;
+    for _ in 0..16 {
+        last_justifying = fake.now();
+        fake.sync();
+        fake.advance(STEP);
+    }
+    assert!(!fake.a().is_empty() || !fake.b().is_empty());
+    // The container goes away; steps go on (they justify nothing).
+    fake.0.borrow_mut().docker.containers.clear();
+    let mut goneness = None;
+    for _ in 0..80 {
+        fake.sync();
+        fake.advance(millis(500));
+        if fake.elements().is_empty() && goneness.is_none() {
+            goneness = Some(fake.now());
+        }
+    }
+    let gone = goneness.expect("it expires");
+    assert!(
+        gone <= last_justifying + secs(30) + millis(500),
+        "gone at {gone:?}, last justified at {last_justifying:?}"
+    );
+    assert_only_timed_adds(&fake);
 }
 
 // ---- Doubt stops the renewal; it deletes nothing. ----
 
-/// Adds the web address with 14 s left at the moment `change` is applied and
+/// Adds the web address with 10 s left at the moment `change` is applied and
 /// asserts that the step after it neither adds nor deletes, and that the
 /// address is gone when its lease runs out.
 fn assert_not_renewed(label: &str, fake: Fake, change: impl FnOnce(&mut State)) {
     run(&fake, vec![Ok(VecDeque::new())]);
     assert_eq!(fake.a(), addresses(&["172.21.0.5"]), "{label}");
-    fake.advance(secs(16));
+    fake.advance(secs(20));
     change(&mut fake.0.borrow_mut());
     let submitted = fake.submitted();
     assert!(
@@ -1001,7 +1060,7 @@ fn assert_not_renewed(label: &str, fake: Fake, change: impl FnOnce(&mut State)) 
     assert!(fake.b().is_empty(), "{label}: renewed");
     assert_eq!(fake.a(), addresses(&["172.21.0.5"]), "{label}: deleted");
     assert_only_timed_adds(&fake);
-    fake.advance(secs(14));
+    fake.advance(secs(10));
     assert!(
         fake.elements().is_empty(),
         "{label}: still admitted at its lease's end"
@@ -1136,7 +1195,7 @@ fn a_docker_bridge_created_after_planning_stops_the_renewal() {
     });
     let fake = Fake::forward();
     run(&fake, vec![Ok(VecDeque::new())]);
-    fake.advance(secs(16));
+    fake.advance(secs(20));
     fake.0
         .borrow_mut()
         .docker
@@ -1175,7 +1234,7 @@ fn a_sharer_appearing_after_apply_or_a_recreated_network_stops_the_renewal() {
     });
     let fake = Fake::new();
     run(&fake, vec![Ok(VecDeque::new())]);
-    fake.advance(secs(16));
+    fake.advance(secs(20));
     let mut sidecar = container("docker:proxy", "c-proxy", "172.21.0.5");
     sidecar.addresses.clear();
     sidecar.network_mode = NetworkMode::Container("c-web".into());
@@ -1187,7 +1246,7 @@ fn a_sharer_appearing_after_apply_or_a_recreated_network_stops_the_renewal() {
     });
     let fake = Fake::new();
     run(&fake, vec![Ok(VecDeque::new())]);
-    fake.advance(secs(16));
+    fake.advance(secs(20));
     fake.0
         .borrow_mut()
         .docker
@@ -1223,7 +1282,7 @@ fn a_zone_forward_allow_keeps_its_pair_and_a_zone_naming_a_bridge_stops_its_rene
         );
         // A new bridge: harmless to the positive zone form, but the CIDR
         // allow's frozen exclusion does not list it.
-        fake.advance(secs(16));
+        fake.advance(secs(20));
         fake.0
             .borrow_mut()
             .docker
@@ -1318,13 +1377,13 @@ fn the_next_step_is_due_one_step_interval_after_the_observation_began() {
     assert_eq!(timeouts[0], STEP - secs(1));
     // Once past due, a short wait (never none: the stream must be polled).
     let fake = Fake::new();
-    fake.0.borrow_mut().docker_delay = secs(9);
+    fake.0.borrow_mut().docker_delay = secs(5);
     let timeouts = run(&fake, vec![Ok(VecDeque::from([step(|_| {}, Event::Idle)]))]);
     assert_eq!(timeouts[0], millis(100));
 }
 
 #[test]
-fn the_batch_guard_admits_only_timed_adds_to_live_owned_sets() {
+fn the_batch_guard_admits_only_timed_creates_in_live_owned_sets() {
     let a = "docker_src_0123456789abcdef_v4_a";
     let b = "docker_src_0123456789abcdef_v4_b";
     let families = BTreeMap::from([
@@ -1333,14 +1392,29 @@ fn the_batch_guard_admits_only_timed_adds_to_live_owned_sets() {
     ]);
     let timed = |address: &str| json!({"elem":{"val":address,"timeout":30}});
     let valid = json!({"nftables":[
-        {"add":{"element":{"family":"inet","table":"manyfw","name":a,"elem":[timed("172.21.0.5")]}}},
-        {"add":{"element":{"family":"inet","table":"manyfw","name":b,"elem":[timed("172.21.0.9")]}}}
+        {"create":{"element":{"family":"inet","table":"manyfw","name":a,"elem":[timed("172.21.0.5")]}}},
+        {"create":{"element":{"family":"inet","table":"manyfw","name":b,"elem":[timed("172.21.0.9")]}}}
     ]});
     validate_sync_document(&valid.to_string(), &families).unwrap();
-    let element = |fields: Value| json!({"nftables":[{"add":{"element":fields}}]});
+    let element = |fields: Value| json!({"nftables":[{"create":{"element":fields}}]});
     let on_set =
         |elem: Value| element(json!({"family":"inet","table":"manyfw","name":a,"elem":elem}));
     let deletions = [
+        (
+            "a plain add of a timed element (it updates an existing element's expiry from Linux 6.12)",
+            json!({"nftables":[{"add":{"element":{"family":"inet","table":"manyfw","name":a,"elem":[timed("172.21.0.5")]}}}]}),
+        ),
+        (
+            "a plain add beside a valid create",
+            json!({"nftables":[
+                {"create":{"element":{"family":"inet","table":"manyfw","name":a,"elem":[timed("172.21.0.5")]}}},
+                {"add":{"element":{"family":"inet","table":"manyfw","name":b,"elem":[timed("172.21.0.9")]}}}
+            ]}),
+        ),
+        (
+            "an insert or a replace of an element",
+            json!({"nftables":[{"insert":{"element":{"family":"inet","table":"manyfw","name":a,"elem":[timed("172.21.0.5")]}}}]}),
+        ),
         (
             "a delete of a plain address",
             json!({"nftables":[{"delete":{"element":{"family":"inet","table":"manyfw","name":a,"elem":["172.21.0.5"]}}}]}),
@@ -1352,7 +1426,7 @@ fn the_batch_guard_admits_only_timed_adds_to_live_owned_sets() {
         (
             "a delete beside a valid add",
             json!({"nftables":[
-                {"add":{"element":{"family":"inet","table":"manyfw","name":a,"elem":[timed("172.21.0.5")]}}},
+                {"create":{"element":{"family":"inet","table":"manyfw","name":a,"elem":[timed("172.21.0.5")]}}},
                 {"delete":{"element":{"family":"inet","table":"manyfw","name":b,"elem":["172.21.0.5"]}}}
             ]}),
         ),
@@ -1471,8 +1545,8 @@ fn the_batch_guard_admits_only_timed_adds_to_live_owned_sets() {
     assert_eq!(
         document,
         json!({"nftables":[
-            {"add":{"element":{"family":"inet","table":"manyfw","name":a,"elem":[timed_for("172.21.0.7"),timed_for("172.21.0.9")]}}},
-            {"add":{"element":{"family":"inet","table":"manyfw","name":b,"elem":[timed_for("172.21.0.5")]}}}
+            {"create":{"element":{"family":"inet","table":"manyfw","name":a,"elem":[timed_for("172.21.0.7"),timed_for("172.21.0.9")]}}},
+            {"create":{"element":{"family":"inet","table":"manyfw","name":b,"elem":[timed_for("172.21.0.5")]}}}
         ]})
     );
     assert_eq!(sync_document(&adds, &families, None).unwrap(), None);
@@ -1542,7 +1616,7 @@ fn no_path_deletes_a_stop_a_dead_docker_a_broken_stream_failures_or_an_upgrade()
     let fake = held();
     let submitted = fake.submitted();
     fake.0.borrow_mut().submit_fails = true;
-    fake.advance(secs(16));
+    fake.advance(secs(20));
     let timeouts = run(
         &fake,
         vec![Ok(VecDeque::from([
@@ -1743,7 +1817,7 @@ fn one_reference_validator_guards_every_write() {
             // The validator itself.
             assert!(owned_pair_check(&fake.listing()).is_err(), "{label} {slot}");
             // An ordinary step that would add: refused, nothing submitted.
-            fake.advance(secs(16));
+            fake.advance(secs(20));
             assert!(
                 matches!(fake.sync(), Step::Failed(_)),
                 "{label} {slot}: ordinary step"
@@ -1873,7 +1947,7 @@ fn the_pair_must_be_complete_and_symmetric() {
         let submitted = fake.submitted();
         fake.edit_table(edit);
         // The validator, where the listing still verifies as ManyFW's.
-        fake.advance(secs(16));
+        fake.advance(secs(20));
         let step = fake.sync();
         assert!(matches!(step, Step::Failed(_)), "{label}: {step:?}");
         assert_eq!(fake.submitted(), submitted, "{label}");
@@ -1938,8 +2012,8 @@ fn a_lease_is_the_fixed_timeout_less_the_observations_age() {
     let ms = Duration::from_millis;
     assert_eq!(lease_timeout(Duration::ZERO), Some(30));
     assert_eq!(lease_timeout(ms(1)), Some(29));
-    assert_eq!(lease_timeout(ms(7_300)), Some(22));
-    assert_eq!(lease_timeout(MAX_OBSERVATION_AGE), Some(20));
+    assert_eq!(lease_timeout(ms(3_300)), Some(26));
+    assert_eq!(lease_timeout(MAX_OBSERVATION_AGE), Some(25));
     assert_eq!(lease_timeout(MAX_OBSERVATION_AGE + ms(1)), None);
     assert_eq!(lease_timeout(Duration::from_secs(300)), None);
 }
@@ -1950,33 +2024,34 @@ fn a_lease_is_the_fixed_timeout_less_the_observations_age() {
 /// in the meantime (#65 stage-5 re-audit).
 #[test]
 fn the_observation_age_is_read_just_before_the_batch_not_at_the_lock() {
-    // Initially empty, a 15 s record scan after the lock: stale, nothing added.
+    // Initially empty, a 7 s record scan after the lock: stale (the bound is
+    // 5 s), nothing added.
     let fake = Fake::new();
-    fake.0.borrow_mut().records_delay = secs(15);
+    fake.0.borrow_mut().records_delay = secs(7);
     run(&fake, vec![Ok(VecDeque::new())]);
     assert!(fake.elements().is_empty(), "added from a stale observation");
     assert!(fake.0.borrow().submitted.is_empty());
     assert!(fake.logged("old: adding nothing from it"));
-    // A shorter scan (8 s): added, and the lease ends no later than the
-    // observation + 30 s though the batch is submitted 8 s after it began.
+    // A shorter scan (3 s): added, and the lease ends no later than the
+    // observation + 30 s though the batch is submitted 3 s after it began.
     let fake = Fake::new();
-    fake.0.borrow_mut().records_delay = secs(8);
+    fake.0.borrow_mut().records_delay = secs(3);
     run(&fake, vec![Ok(VecDeque::new())]);
     assert_eq!(fake.a(), addresses(&["172.21.0.5"]));
     let (a, _) = fake.pair();
-    assert_eq!(fake.remaining(&a, "172.21.0.5"), Some(secs(22)));
-    assert!(fake.now() + secs(22) <= secs(8) + secs(22) && fake.now() <= secs(8));
+    assert_eq!(fake.remaining(&a, "172.21.0.5"), Some(secs(27)));
+    assert_eq!(fake.now(), secs(3));
     // The listing's own delay counts too.
     let fake = Fake::new();
-    fake.0.borrow_mut().listing_delay = secs(12);
+    fake.0.borrow_mut().listing_delay = secs(7);
     run(&fake, vec![Ok(VecDeque::new())]);
     assert!(fake.elements().is_empty());
     // Both together, each below the bound alone: their sum is what counts.
     let fake = Fake::new();
     {
         let mut state = fake.0.borrow_mut();
-        state.listing_delay = secs(6);
-        state.records_delay = secs(6);
+        state.listing_delay = secs(3);
+        state.records_delay = secs(3);
     }
     run(&fake, vec![Ok(VecDeque::new())]);
     assert!(fake.elements().is_empty());
@@ -1988,16 +2063,16 @@ fn the_observation_age_is_read_just_before_the_batch_not_at_the_lock() {
 #[test]
 fn a_stale_observation_never_resurrects_an_expired_admission() {
     let fake = Fake::new();
-    fake.0.borrow_mut().docker_delay = secs(7);
+    fake.0.borrow_mut().docker_delay = secs(4);
     fake.sync();
     let (a, _) = fake.pair();
-    // Observation began at 0, the add landed at 7 with 23 s: gone at 30.
-    assert_eq!(fake.remaining(&a, "172.21.0.5"), Some(secs(23)));
-    fake.advance(secs(23));
+    // Observation began at 0, the create landed at 4 with 26 s: gone at 30.
+    assert_eq!(fake.remaining(&a, "172.21.0.5"), Some(secs(26)));
+    fake.advance(secs(26));
     assert!(fake.elements().is_empty());
-    // A collection that takes 11 s is too old to admit anyone from.
+    // A collection that takes 6 s is too old to admit anyone from.
     let fake = Fake::new();
-    fake.0.borrow_mut().docker_delay = secs(11);
+    fake.0.borrow_mut().docker_delay = secs(6);
     fake.sync();
     assert!(fake.elements().is_empty());
     assert!(fake.0.borrow().submitted.is_empty());
@@ -2132,4 +2207,134 @@ fn a_live_table_with_unpaired_sets_is_never_written_into() {
     assert!(matches!(step, Step::Failed(_)), "{step:?}");
     assert!(fake.0.borrow().submitted.is_empty());
     assert!(fake.0.borrow().elements.is_empty());
+}
+
+// ---- `create`, not `add`: nothing that exists is ever updated (H1). ----
+
+/// A `create` of an element a set already holds fails the whole batch with
+/// `EEXIST` on every kernel and changes nothing: not the element's expiry
+/// (a plain `add` would update it from Linux 6.12), and not the batch's other
+/// elements (it is atomic). The step lists again and tries once more, and
+/// what it then finds held it leaves alone.
+#[test]
+fn a_create_of_a_held_element_fails_the_whole_batch_and_shortens_nothing() {
+    let fake = Fake::new();
+    fake.0
+        .borrow_mut()
+        .docker
+        .containers
+        .push(container("docker:web", "c-web-2", "172.21.0.7"));
+    run(&fake, vec![Ok(VecDeque::new())]);
+    assert_eq!(fake.a(), addresses(&["172.21.0.5", "172.21.0.7"]));
+    // Both are due at 10 s left: the batch creates both in `_b`. A foreign
+    // manager replaced the table in the interval: its `_b` holds .5 for an
+    // hour (nothing may shorten it).
+    fake.advance(secs(20));
+    let (_, b) = fake.pair();
+    let foreign_deadline = fake.now() + secs(3600);
+    let planted = b.clone();
+    fake.0.borrow_mut().before_submit = Some(Rc::new(move |state: &mut State| {
+        state.elements.insert(
+            (planted.clone(), "172.21.0.5".parse().unwrap()),
+            (foreign_deadline, 3600),
+        );
+    }));
+    let submitted = fake.submitted();
+    let step = fake.sync();
+    assert!(matches!(step, Step::Synced { written: true }), "{step:?}");
+    // The first pass was refused whole (nothing of it applied) ...
+    assert_eq!(fake.0.borrow().exists_refusals, 1);
+    assert!(fake.logged("the kernel refused the batch"));
+    assert!(fake.logged("listing again and trying once more"));
+    // ... the foreign element keeps its hour ...
+    assert_eq!(
+        fake.0.borrow().elements[&(b.clone(), "172.21.0.5".parse().unwrap())],
+        (foreign_deadline, 3600)
+    );
+    // ... and the second pass, which found .5 held by both sets, created only
+    // .7 (the planted hook is a one-off in effect: the address is held now).
+    assert_eq!(fake.submitted(), submitted + 1);
+    assert_eq!(fake.b(), addresses(&["172.21.0.5", "172.21.0.7"]));
+    assert_only_timed_adds_except_refused(&fake);
+}
+
+/// A batch the kernel refuses twice fails the step (retried a second later):
+/// still no `add`, no delete, and every element that exists is as it was.
+#[test]
+fn a_batch_refused_twice_fails_the_step_and_never_becomes_an_add() {
+    let fake = Fake::new();
+    fake.0
+        .borrow_mut()
+        .docker
+        .containers
+        .push(container("docker:web", "c-web-2", "172.21.0.7"));
+    run(&fake, vec![Ok(VecDeque::new())]);
+    fake.advance(secs(20));
+    let (_, b) = fake.pair();
+    let deadline = fake.now() + secs(3600);
+    let calls = Rc::new(std::cell::Cell::new(0));
+    let counted = calls.clone();
+    let planted = b.clone();
+    // Each submission finds another address of the batch taken in `_b`.
+    fake.0.borrow_mut().before_submit = Some(Rc::new(move |state: &mut State| {
+        let address = if counted.get() == 0 {
+            "172.21.0.5"
+        } else {
+            "172.21.0.7"
+        };
+        counted.set(counted.get() + 1);
+        state.elements.insert(
+            (planted.clone(), address.parse().unwrap()),
+            (deadline, 3600),
+        );
+    }));
+    let submitted = fake.submitted();
+    let step = fake.sync();
+    assert!(
+        matches!(&step, Step::Failed(reason) if reason.contains("nft JSON batch failed")),
+        "{step:?}"
+    );
+    assert_eq!(calls.get(), 2, "one retry, no more");
+    assert_eq!(fake.0.borrow().exists_refusals, 2);
+    assert_eq!(fake.submitted(), submitted, "no batch was applied");
+    for address in ["172.21.0.5", "172.21.0.7"] {
+        assert_eq!(
+            fake.0.borrow().elements[&(b.clone(), address.parse().unwrap())],
+            (deadline, 3600),
+            "{address}"
+        );
+    }
+    assert!(!batch_has_add(&fake));
+}
+
+/// An element that expired but is not yet collected is absent to a `create`
+/// (the kernel's hash backend rejects an expired element when it looks for
+/// the key to insert) and to a listing, so the renewal does not fail with a
+/// spurious `EEXIST`.
+#[test]
+fn an_expired_element_not_yet_collected_is_no_obstacle_to_a_create() {
+    let fake = Fake::new();
+    run(&fake, vec![Ok(VecDeque::new())]);
+    let (a, _) = fake.pair();
+    // 31 s on: the element expired and is still in the kernel's hash.
+    fake.advance(secs(31));
+    assert_eq!(fake.0.borrow().elements.len(), 1, "expired, not collected");
+    assert!(fake.elements().is_empty(), "invisible to a listing");
+    assert!(matches!(fake.sync(), Step::Synced { written: true }));
+    assert_eq!(fake.0.borrow().exists_refusals, 0, "no spurious EEXIST");
+    assert_eq!(fake.a(), addresses(&["172.21.0.5"]));
+    assert_eq!(fake.remaining(&a, "172.21.0.5"), Some(secs(30)));
+    assert!(!fake.logged("the kernel refused the batch"));
+    // The collector later frees only what is expired.
+    fake.0.borrow_mut().collect_garbage();
+    assert_eq!(fake.a(), addresses(&["172.21.0.5"]));
+}
+
+/// Like [`assert_only_timed_adds`], for a fake that refused a batch (a
+/// refused batch is rolled back, so it left no submitted batch).
+fn assert_only_timed_adds_except_refused(fake: &Fake) {
+    for (verb, kind, _) in submitted_commands(fake) {
+        assert_eq!((verb.as_str(), kind.as_str()), ("create", "element"));
+    }
+    assert!(!batch_has_add(fake));
 }

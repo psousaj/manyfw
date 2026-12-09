@@ -1076,10 +1076,15 @@ and the ruleset fingerprints, removes the elements of `inet manyfw`'s
 `docker_src_*` sets (and only those). A checkpoint therefore never holds
 elements, and restoring it declares the sets empty. The ownership check
 accepts such a set only in the v2 layout and only as Apply declares it
-(family, table, name, type, and its elements); the checkpoint grammar also
-requires every declared set to be referenced and every reference declared,
-a set match only in an INPUT or FORWARD accept and only with the planned
-subnets and bridges it narrows.
+(family, table, a pair's `_a` or `_b` name, type, `flags timeout`, the fixed
+`timeout 30`, and its elements); the checkpoint grammar also requires every
+declared set to be referenced and every reference declared, a set match only in
+an INPUT or FORWARD accept and only with the planned subnets and bridges it
+narrows, and the pair complete and symmetric: both sets declared, and each
+accept that references one directly followed by its twin (identical but for the
+other set, `_a` first, in the same chain under the same comment). The live
+listing verification compares every chain in order, which enforces the same
+adjacency, and docker-sync's validator holds the checkpoint's rule.
 
 **`manyfw docker-sync --watch`** (a service: `packaging/systemd/manyfw-docker-sync.service`,
 `packaging/openrc/manyfw-docker-sync`; installed by the KVM harness until
@@ -1095,11 +1100,20 @@ semantics whose plan the table verifies against (elements aside), and
 computes the addresses each pair should cover: those, on the planned
 networks, of the identity's running containers that lie in the planned
 subnets of the pair's family; others are not admitted and are logged.
-**It only ever adds.** The one command it submits is `add element`, with an
-explicit timeout, to an owned `docker_src_*` set of the verified table (a
-guard refuses any other command, table, set, element shape, or timeout: no
-`delete`, no `flush`, no `replace`, no other object). Doubt does not empty
-anything: when Docker is unreachable or its event stream breaks (it
+**It only ever creates.** The one command it submits is `create element`
+(libnftables-json `{"create": {"element": ...}}`: an add with `NLM_F_EXCL`;
+`create` is valid for any `ADD_OBJECT`, an `ELEMENT` included, in
+libnftables-json(5) as shipped with nft 1.0.6 and later), with an explicit
+timeout, in an owned `docker_src_*` set of the verified table (a guard refuses
+any other command, table, set, element shape, or timeout: no `add`, no
+`delete`, no `flush`, no `replace`, no `insert`, no other object). The reason
+for `create` over a plain `add`: an `add` of an element a timed set already
+holds does nothing before Linux 6.12 but **updates its expiry from 6.12**
+(nf_tables commit 4201f3938914, earlier or later), so on 6.12 and later it
+could shorten a foreign element in a replacement set; a `create` of one fails
+with `EEXIST` on every kernel (the kernel returns the error when
+`NLM_F_EXCL` is set and the element exists, whatever the expiry) and the
+batch, being atomic, applies nothing. Doubt does not empty anything: when Docker is unreachable or its event stream breaks (it
 reconnects after 5 seconds), a planned network is removed or recreated, its
 bridge is replaced or gone, its subnets changed, a bridge appeared that the
 plan's frozen exclusion lacks, a namespace is shared, an observation has a
@@ -1108,7 +1122,7 @@ build matches the live table, docker-sync simply stops renewing the
 addresses concerned, and they expire on their own at most 30 seconds after
 the last observation that justified them. An instance Docker reports with an
 `IdentityConflict` or `DuplicateLogicalIdentity` diagnostic is not admitted
-(one that names no instance admits nobody). Elements are added only after an
+(one that names no instance admits nobody). Elements are created only after an
 observation; a container that takes an address freed by another before the
 freed address expires may be admitted briefly (ADR-0007 residual risk).
 
@@ -1120,29 +1134,51 @@ the digest of identity, family, and networks). Every docker-source accept is
 emitted twice, identical but for the set reference (`ip saddr @…_a`, then
 `ip saddr @…_b`, adjacent, under one comment), so an address in either set
 is admitted. Renewal alternates between the sets, because a refresh by
-delete-and-add would need a delete, and re-adding a present element is not
-a refresh on every kernel (before Linux 6.12 the kernel ignores an `add` of a
-present element: it succeeds and changes nothing; from 6.12 it updates the
-timeout). For each desired address docker-sync looks at the listing: held by
-neither set, it is added to `_a`; held by exactly one set with at most 15
-seconds left (or no expiry listed), added to the other; held by both,
-nothing. It never adds to a set whose listing holds the address, so the
-behaviour is identical on every kernel. The step period (5 seconds) and the
-threshold (15 seconds) are fixed in `manyfw-core` and proved with a fake
-clock that models the pre-6.12 semantics: a healthy watcher whose steps are
-late by up to 12 seconds never leaves a running container unadmitted for
-any instant. A step later than that (a wedged Docker, a lock held that long)
-can leave a gap: a container that is running and justified is denied until
-the next step re-adds it. That is availability for the allowed container,
-never an exposure, and fails closed.
+delete-and-create would need a delete, and re-adding a present element is not
+a refresh on every kernel (see above). For each desired address docker-sync
+looks at the listing: held by neither set, it is created in `_a`; held by
+exactly one set with at most 12 seconds left (or no expiry listed), created in
+the other; held by both, nothing. It never creates in a set whose listing holds
+the address, so a batch fails `EEXIST` only when the table changed since the
+listing, in which case it is listed again and tried once more in the same step
+(never turned into an `add`, never a delete; nft's own error is not captured,
+so any refused batch is treated alike), and a second refusal fails the step,
+retried a second later. **An element that expired but is not yet collected is
+no obstacle**: the kernel's hash backend, the only one with timeouts and no
+interval flag, treats an expired element as absent when it looks for the key to
+insert (`nft_rhash_cmp` rejects it: `nft_set_elem_expired` on 5.15 and 6.1,
+`__nft_set_elem_expired` with the transaction timestamp on 6.8 and 6.12), and
+`nft` does not list it, so neither the listing nor the create sees a conflict
+(sources read for 5.15, 6.1, 6.8, and 6.12).
+
+**The exact condition for a healthy watcher never leaving a gap.** The
+constants are fixed in `manyfw-core`: element timeout 30 s, the oldest
+admitted observation `MAX_OBSERVATION_AGE` 5 s (nothing at all is created from
+an older one: a Docker whose collection, the listing, and the record scan add
+up to more than that admits nobody, which fails closed), the renewal threshold
+`T` 12 s, the step period 5 s (a step starts at least 5 s after the previous
+observation began, and right away when the collection took longer). The
+shortest lease is `L = 30 - 5 = 25` s. An address created in one set at `t0`
+for `L` seconds is handed to the other set by the first listing in
+`[t0 + L - T, t0 + L)`, a window `T` wide; the first set is created again by
+the first listing in `[t0 + L, t1 + L')` where `t1` is the hand-over, a window
+at least `L - T` wide. Both are at least 12 s wide, so **for any collection
+time within the age bound, and any gap between the starts of two consecutive
+steps of up to `T - 1 = 11` seconds** (the whole-second rounding of the listed
+expiry), **a healthy watcher leaves no instant at which a running container is
+held by neither set**. The condition is proved by simulation with a fake clock
+(collections of 0 to 4.7 s, steady steps and jitter up to 11 s); beyond it the
+simulation finds a hole at 15 s between steps in the worst phase, and a single
+late step of about 20 s. A late step costs availability for the allowed
+container until the next step re-creates the address, never an exposure.
 
 **Element lifetime is kernel-enforced and observation-anchored** (audit): every
-element is added as `{"elem":{"val":<address>,"timeout":N}}`. N is the lease:
+element is created as `{"elem":{"val":<address>,"timeout":N}}`. N is the lease:
 30 seconds less the age of the Docker observation the address came from,
 counted from when that observation began (the collection and any wait for the
 transaction lock included) and rounded up to whole seconds, so a lease never
-outlives its observation by more than the fixed 30 seconds. docker-sync adds
-nothing from an observation older than 10 seconds, and it reads the
+outlives its observation by more than the fixed 30 seconds. docker-sync creates
+nothing from an observation older than 5 seconds, and it reads the
 observation's age as late as userspace can: immediately before it builds the
 batch and hands it to `nft`, after the listing, the ownership validator, and
 the transaction-record scan (not when the lock was taken), so a slow step after
@@ -1187,7 +1223,7 @@ refused with the reason and zero submissions: the watcher logs the refusal and
 tries again on its next step. `--watch` needs root, the marked KVM guest, and a
 trusted recovery store (created and secured by it) before anything else: a
 failed gate creates and takes no lock and submits nothing. All of it writes
-only timed `add element`, under the transaction lock.
+only timed `create element`, under the transaction lock.
 
 **Residual: the listing-to-commit interval.** The validation is of a listing;
 an nft batch cannot be bound to the table that was listed (libnftables-json
@@ -1198,13 +1234,18 @@ table `owner`/`persist` flags tie a table to one long-lived netlink socket,
 which short-lived `nft` subprocesses are not). A foreign manager that
 replaces `inet manyfw` in that interval (milliseconds, under ManyFW's lock,
 not the foreign manager's) can leave a same-named set of the replacement
-receiving one batch of timed `add element`s of addresses ManyFW had decided
-to admit. The effect lasts at most the element timeout (30 seconds, then the
+receiving timed `create element`s of addresses ManyFW had decided to admit,
+**but only if the replacement set holds none of the batch's addresses**: a
+`create` of an element the set already holds fails the whole batch with
+`EEXIST`, so a replacement set that holds any address in the batch receives
+nothing, and no element of it is updated, shortened, or extended, on any
+kernel (a plain `add` would update it from Linux 6.12, which is why it is not
+used). What can land lasts at most the element timeout (30 seconds, then the
 kernel removes it). A replacement set without `flags timeout` rejects the
-whole batch (a timed add into it is `EINVAL`, and the batch is atomic), so
-nothing is added. No foreign element is ever deleted or shortened by
-docker-sync: it has no delete, no flush, and no way to change the timeout of
-an element it does not add to a set that does not hold it.
+whole batch (a timed create into it is `EINVAL`, and the batch is atomic), so
+nothing is created. No foreign element is ever deleted or shortened by
+docker-sync: it has no delete, no flush, no `add`, and a `create` changes
+nothing that exists.
 
 **Evidence gap versus drift.** The shared revalidation of a plan's sources
 distinguishes proven drift (a recreated network, a bridge outside an
@@ -1231,6 +1272,21 @@ waiting and holds it for one short step, `apply` retries a collision with a
 step for at most 5 seconds (the lock is never held while it waits), and the
 recovery worker's deadline-driven rollback polls the lock, so docker-sync
 cannot starve either.
+
+**Discovery format (not policy behaviour).** Docker discovery now serializes
+two more things: each container's names (without the leading `/`; omitted
+when a container has none, so a snapshot without them serializes as before) and
+each network's Docker ID. They are observation fields: the discovery JSON a
+build emits carries them and the input fingerprint of a freshly built bundle
+binds them, so a bundle built before an upgrade is stale against live
+discovery (re-plan, bind, and Apply), exactly as for any other observed field.
+They change no emitted rule: for every v1 and v2 scenario the plan (operations,
+explanations, diagnostics) is identical with them observed or not, the input
+fingerprint aside
+(`container_names_change_the_input_fingerprint_and_nothing_emitted`,
+`network_ids_change_the_input_fingerprint_and_nothing_emitted`). Only a
+`docker:` source reads them: names to resolve `--network container:<name>`,
+IDs to bind a planned network to the one Docker has.
 
 **Upgrade handoff (any `docker-sync` build change).** Stop the running
 watcher before installing the new binary (`systemctl stop
@@ -1264,14 +1320,15 @@ negative `oifname != { ... }` list of the Docker bridges observed at planning
 is stale), and a destination zone's positive exact `oifname == { ... }` (its
 outputs must stay disjoint from the live Docker bridges). A set shared by
 several allows has one bound per allow, and all must hold. This is checked at
-Apply's final admission (a stale plan), at every docker-sync step (the set is
-emptied), and by `forward-check` (`drifted`), because Docker's own isolation
-drop of traffic to a new bridge is not unconditional; the detection window is
-at most the 10-second resync interval, and the lease bounds it besides. A
+Apply's final admission (a stale plan), at every docker-sync step (the
+affected addresses are no longer renewed and expire), and by `forward-check`
+(`drifted`), because Docker's own isolation drop of traffic to a new bridge is
+not unconditional; the detection window is at most the 5-second step interval
+plus the remaining lease (30 seconds at most), which bounds it besides. A
 container Docker could not inspect (an inspection failure, a malformed
 container, any collection error) leaves a container out of the namespace
 graph, and it may share an admitted container's namespace: nothing is admitted
-or refreshed while the observation has such a gap, Apply's admission refuses,
+or renewed while the observation has such a gap, Apply's admission refuses,
 and `forward-check` is `unknown`, never `in_sync` (it needs complete evidence
 before it reports in sync; drift proven by the complete parts stays drift). A
 container with `--network container:<id>` that shares an admitted identity's
@@ -1294,12 +1351,12 @@ whatever label selected it, so the whole namespace is withheld (an unaffected
 replica elsewhere stays admitted). Docker's ID of each
 planned network is bound into the plan (and the set's name): a network
 recreated under the same name, subnets, bridge name, and link is refused by
-Apply, empties the sets, and is `drifted`.
+Apply, stops the renewal, and is `drifted`.
 
 `forward-check` on a confirmed plan with `docker:` sources reports
 `drifted` when a planned network changed or a set holds an address Docker
 does not justify (a stale admission), and `unknown` (never `in_sync`) while
-a set is emptied or lacks an address docker-sync would write now;
+a set lacks an address docker-sync would create now;
 docker-sync's own health is `manyfw status`'s (#65 stage 8). The listing it
 reads the elements from is verified against the confirmed plan itself
 (declarations included), and a Docker observation that cannot tell a
@@ -1441,7 +1498,7 @@ there is no repository-relative default policy path.
 - `manyfw docker-sync --watch` (#65 stage 5) runs as the docker-sync
   service and keeps the owned `docker:` source set pairs covering the
   identities' running containers; see [`docker:`
-  sources](#docker-sources-adr-0007-46-65-stage-5). It only ever adds timed
+  sources](#docker-sources-adr-0007-46-65-stage-5). It only ever creates timed
   elements (alternating between the two sets of a pair to renew) and deletes
   or flushes nothing, on any path; what it stops justifying expires on its
   own within 30 seconds. `--watch` is required, otherwise it is a usage

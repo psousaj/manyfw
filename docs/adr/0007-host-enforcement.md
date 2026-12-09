@@ -907,7 +907,8 @@ beyond them:
   outputs) and checked in their own form. (7) forward-check needs complete
   Docker evidence before `in_sync`. (8) Observation-anchored leases: the
   element timeout is 30 s less the age of the observation (from when it
-  began), from an observation older than 10 s nothing is added or refreshed,
+  began), from an observation older than 10 s (5 s since the tightening
+  below) nothing is added or refreshed (created or renewed),
   and the refresh is scheduled from the observation's start; a stale
   admission is never resurrected, and a stale element admits until at most 30
   s after the last observation that justified it. Network IDs in discovery
@@ -926,11 +927,12 @@ beyond them:
   accepts and DOCKER-USER precede it), so the conflict analysis cannot
   vouch for it. The full observed bridge inventory is compared with the
   planned exclusion at Apply's final admission (a stale plan), at every
-  docker-sync step (the sets of the allow are emptied and the plan named
+  docker-sync step (the allow's addresses are no longer renewed and the plan named
   stale, in the log), and by `forward-check` (`drifted`). The detection
-  window is at most the resync interval (10 s) from the bridge's creation,
-  and the element timeout bounds it besides (a watcher that cannot step
-  stops refreshing, and the elements expire within 30 s).
+  window is at most the step interval (5 s) from the bridge's creation, and
+  the element timeout bounds it besides (docker-sync stops renewing the
+  allow's addresses, which expire within 30 s; nothing is emptied, see the
+  owner decision below).
 - Shared network namespaces (same audit; decision: refuse). A container with
   `--network container:<id>` sends packets under the address of the
   container whose namespace it shares, so an address-based admission admits
@@ -944,10 +946,12 @@ beyond them:
   `forward-check` reports `drifted`.
 - The Docker network ID is bound into each planned network (and so into the
   set's name): a network recreated under the same name, subnets, bridge
-  name, and link (a reused ifindex) has another ID, so Apply refuses, the
-  sets are emptied, and `forward-check` reports `drifted`. A network whose
+  name, and link (a reused ifindex) has another ID, so Apply refuses, docker-sync
+  stops renewing the addresses (nothing is emptied), and `forward-check`
+  reports `drifted`. A network whose
   ID was not observed cannot be planned or admitted.
-- Recovery semantics `chains-v10`: an owned set carries `flags timeout` and
+- Recovery semantics `chains-v10` (superseded by `chains-v11`, owner decision
+  below: a pair of sets): an owned set carries `flags timeout` and
   the fixed timeout (above); `chains-v9` builds declare it without them and
   their records are not this build's to recover automatically. Earlier:
 - Recovery semantics `chains-v9`: owned tables may declare the sets and
@@ -1154,16 +1158,16 @@ version bump (0.5.0, #59).
     ownership check, the restore, the nft probe, the KVM batch validator, and
     `forward-check` (an address counts if either set lists it) all read the
     pair.
-  - *Add-only renewal.* For each desired address: held by neither set, add to
-    `_a`; held by exactly one with at most 15 s left (or no expiry listed),
-    add to the other; held by both, nothing. Never an add to a set whose
-    listing holds the address, so behaviour is identical below and from 6.12.
+  - *Add-only renewal* (tightened to `create`, below). For each desired
+    address: held by neither set, create in `_a`; held by exactly one with at
+    most 12 s left (or no expiry listed; 15 s before the tightening below),
+    create in the other; held by both, nothing. Never in a set whose
+    listing holds the address.
     The lease is `min(30, observation start + 30 − now)` read late, as `now`,
     immediately before the batch; nothing is added from an observation older
-    than 10 s. Step period 5 s (events bring steps sooner), threshold 15 s,
-    proved with a fake clock that models the pre-6.12 semantics (an `add` of
-    a present element succeeds and changes nothing): a healthy watcher whose
-    steps are late by up to 12 s never leaves an instant at which a running
+    than 5 s (10 s before the tightening). Step period 5 s (events bring steps
+    sooner), threshold 12 s, proved with a fake clock: a healthy watcher whose
+    steps are late by up to 11 s never leaves an instant at which a running
     container is held by neither set, and a stale address is gone from both
     sets by its last justifying observation + 30 s. A step later than the
     renewal margin (a wedged Docker, a lock held over about 12 s) can leave a
@@ -1206,6 +1210,56 @@ version bump (0.5.0, #59).
     and releases it at every step's end, the recovery worker polls it, and a
     contended step is retried one second later without a flood, so it cannot
     starve a deadline-driven rollback or livelock with Apply.
+- **Tightening of the owner decision (2026-12-09; coordinator under the
+  owner's delegation, same-family audit of 4c50b63).** They tighten the
+  decision above, they do not change it.
+  - *`create`, not `add` (H1).* On Linux 6.12 and later (nf_tables commit
+    4201f3938914) a plain `add` of an element a timed set already holds
+    updates its expiry, earlier or later, so "docker-sync never shortens a
+    foreign element" was false there. docker-sync now submits only `create
+    element` (libnftables-json `{"create": {"element": ...}}`, valid for any
+    `ADD_OBJECT` including `ELEMENT`: libnftables-json(5), nft 1.0.6 and
+    later, "identical to add, but returns an error if the object already
+    exists"; nft sets `NLM_F_EXCL`). The kernel returns `EEXIST` for it when
+    the element exists and the batch, being atomic, applies nothing; read in
+    `nf_tables_api.c` at 5.15, 6.1, 6.8 and 6.12: with `NLM_F_EXCL` the
+    existing-element branch keeps `-EEXIST` (without it, 6.1 and earlier
+    return success and 6.12 updates the timeout and expiry). An expired
+    element not yet collected is no obstacle: the timeout-capable hash backend
+    (`nft_set_rhash_type`, the only hash backend with `NFT_SET_TIMEOUT`;
+    pipapo and rbtree need `interval`) rejects an expired element in
+    `nft_rhash_cmp` when it looks for the key to insert (`nft_set_elem_expired`
+    on 5.15 and 6.1, `__nft_set_elem_expired` with the transaction timestamp on
+    6.8 and 6.12), and nft's dump skips expired elements, so neither listing
+    nor create sees a conflict. Because nft's own error is not captured, any
+    refused batch is listed again and tried once more in the same step, never
+    turned into an `add`; a second refusal fails the step. The guard, the
+    fake kernel (it models `EEXIST`, atomic rollback and expired-not-collected
+    elements), the nft probe, and the KVM batch validator (which now accepts
+    `create` and refuses every `add` of an element) all enforce it. Residual,
+    narrowed: a replacement set that holds any address of the batch receives
+    nothing and no element of it is changed; one that holds none can receive
+    the batch's timed creates for at most 30 s.
+  - *Plain statement of the window (H2).* An admission lasts up to 30 s after
+    the last observation that justified it, including after the container
+    dies, Docker becomes unreachable, or docker-sync stops; a container
+    started with a freed address within that window is admitted. The plan
+    explanation, Apply's warning, SECURITY.md and the specification say so.
+  - *Gap-freedom (N1).* The renewal threshold and the oldest admitted
+    observation are chosen together: `MAX_OBSERVATION_AGE` 5 s (was 10 s) and
+    `T` 12 s (was 15 s), so the shortest lease is 25 s and both renewal
+    windows (hand-over to the other set; creation again in the first set once
+    it expired) are at least 12 s wide, for any collection time within the
+    bound and any gap of up to 11 s between steps. A Docker too slow for its
+    observation to be admitted admits nobody (fail closed). Proved by the
+    fake-clock simulation, which now varies the collection time up to the age
+    bound plus jitter; the specification states the exact condition.
+  - *Adjacent twins (N4).* The checkpoint grammar and docker-sync's validator
+    require the `_b` twin directly after its `_a` rule (the live listing
+    verification already compared every chain in order).
+  - *Discovery format (N6).* `ContainerObservation.names` and each network's ID
+    are serialized and bound into the input fingerprint; no emitted rule
+    changes (tested for every v1 and v2 scenario).
 - A foreign translation added later on a ManyFW NAT port is shadowed by
   ManyFW and visible only through `status`.
 - Cloud security groups, upstream NAT, re-injection/VRF (#55 decision 4) and

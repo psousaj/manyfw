@@ -6,24 +6,33 @@
 //! planned networks, inside the planned subnets. It follows Docker's event
 //! stream and looks again on every event and every [`STEP_INTERVAL`].
 //!
-//! **It only ever adds** (owner decision, 2026-12-09). The one command it may
-//! submit is `add element` with an explicit timeout, on an owned
-//! `docker_src_*` set the live, verified owned table declares
-//! ([`validate_sync_document`]); no `delete`, no `flush`, no other object, on
-//! any path: no flush on a stop signal, on a reconnect, on repeated failure
-//! or on drift, and no `--flush` mode, so nothing docker-sync does can remove
-//! or shorten an element of a table that is not ManyFW's after all. What it
-//! stops justifying simply expires: every element is added with a timeout of
-//! at most the sets' fixed 30 seconds ([`lease_timeout`], anchored to the
-//! observation it came from), and the kernel removes it when it runs out.
+//! **It only ever creates** (owner decision, 2026-12-09, tightened the same
+//! day). The one command it may submit is `create element` (an add with
+//! `NLM_F_EXCL`) with an explicit timeout, on an owned `docker_src_*` set the
+//! live, verified owned table declares ([`validate_sync_document`]); no
+//! `add`, no `delete`, no `flush`, no other object, on any path: no flush on a
+//! stop signal, on a reconnect, on repeated failure or on drift, and no
+//! `--flush` mode. A plain `add` of an element the set already holds is a
+//! no-op before Linux 6.12 but updates its expiry from 6.12 (earlier or
+//! later: nf_tables commit 4201f3938914), so it could shorten a foreign
+//! element; a `create` of one fails with `EEXIST` on every kernel and the
+//! batch, which is atomic, applies nothing. So nothing docker-sync does can
+//! remove or shorten an element of a table that is not ManyFW's after all.
+//! What it stops justifying simply expires: every element is created with a
+//! timeout of at most the sets' fixed 30 seconds ([`lease_timeout`], anchored
+//! to the observation it came from), and the kernel removes it when it runs
+//! out.
 //!
-//! **Renewal is an add to the other set of the pair.** An address present in
-//! neither set is added to one; present in exactly one with at most
-//! [`RENEW_THRESHOLD`] seconds left, added to the other (where the listing
+//! **Renewal is a create in the other set of the pair.** An address present
+//! in neither set is created in one; present in exactly one with at most
+//! [`RENEW_THRESHOLD`] seconds left, created in the other (where the listing
 //! shows it absent); present in both, left alone ([`renewal_adds`]). It never
-//! adds to a set that already holds the address, so a kernel before 6.12
-//! (which ignores such an `add`) and one from 6.12 (which would update the
-//! timeout) behave identically, and a refresh needs no delete.
+//! creates in a set whose listing holds the address, and an element that
+//! expired but is not yet collected is no obstacle: the kernel's hash backend
+//! treats an expired element as absent when it inserts (`nft_rhash_cmp`
+//! rejects it), and `nft` does not list it. A batch the kernel refuses (an
+//! address that appeared since the listing) is re-listed and tried once more
+//! in the same step, never turned into an `add`.
 //!
 //! Elements come from a plan the live table verifies against (elements
 //! aside), recorded under this build's recovery semantics; without one, or
@@ -37,8 +46,9 @@
 //! look changed.
 
 use super::{
-    LiveLinks, NftBackend, OWNERSHIP_DOMAIN, STORE, TABLE, TxResult, backend_error,
-    discover_live_docker, record_has_current_recovery_semantics, verify_owned_table_json,
+    LiveLinks, NFT_BATCH_FAILED, NftBackend, OWNERSHIP_DOMAIN, STORE, TABLE, TxResult,
+    backend_error, discover_live_docker, record_has_current_recovery_semantics,
+    verify_owned_table_json,
 };
 use manyfw_core::backend::{AddressFamily, DockerSourceSet, SetElements, SetSlot};
 use manyfw_core::transaction::{
@@ -399,8 +409,13 @@ pub(crate) fn pair_symmetry(objects: &[Value], declared: &BTreeSet<String>) -> R
             return Err(format!("set {name} is declared without its twin {twin}"));
         }
     }
-    let mut groups: BTreeMap<String, [usize; 2]> = BTreeMap::new();
-    for rule in objects.iter().filter_map(|object| object.get("rule")) {
+    // Per twin group, where each set's rule is in the listing.
+    let mut groups: BTreeMap<String, [Vec<usize>; 2]> = BTreeMap::new();
+    for (position, rule) in objects
+        .iter()
+        .enumerate()
+        .filter_map(|(position, object)| object.get("rule").map(|rule| (position, rule)))
+    {
         let mut mentions = Vec::new();
         owned_set_mentions(&rule["expr"], &mut mentions);
         let [name] = mentions.as_slice() else {
@@ -421,13 +436,23 @@ pub(crate) fn pair_symmetry(objects: &[Value], declared: &BTreeSet<String>) -> R
             }
         }
         let key = format!("{}|{}|{}|{expr}", rule["chain"], rule["comment"], base);
-        groups.entry(key).or_default()[usize::from(slot == SetSlot::B)] += 1;
+        groups.entry(key).or_default()[usize::from(slot == SetSlot::B)].push(position);
     }
     for (key, [a, b]) in groups {
-        if a != 1 || b != 1 {
+        let label = key.split('|').take(2).collect::<Vec<_>>().join(" ");
+        if a.len() != 1 || b.len() != 1 {
             return Err(format!(
-                "a rule matching a source set pair is not emitted exactly once per set ({a} for _a, {b} for _b): {}",
-                key.split('|').take(2).collect::<Vec<_>>().join(" ")
+                "a rule matching a source set pair is not emitted exactly once per set ({} for _a, {} for _b): {label}",
+                a.len(),
+                b.len()
+            ));
+        }
+        // As emitted: the `_a` rule, then its `_b` twin directly after it (the
+        // layout verification compares every chain in order, so an Apply
+        // never produces anything else, and a checkpoint is held to it too).
+        if b[0] != a[0] + 1 {
+            return Err(format!(
+                "the twins of a rule matching a source set pair are not adjacent, `_a` first: {label}"
             ));
         }
     }
@@ -448,7 +473,8 @@ fn timed_element(address: &IpAddr, timeout: u32) -> Value {
 /// older one (a slow inspection, a lock waited for) is no basis to add or
 /// refresh anything, so a container that went away while it was collected is
 /// never admitted again.
-pub(crate) const MAX_OBSERVATION_AGE: Duration = Duration::from_secs(10);
+pub(crate) const MAX_OBSERVATION_AGE: Duration =
+    Duration::from_secs(manyfw_core::backend::DOCKER_SOURCE_MAX_OBSERVATION_AGE_SECS as u64);
 
 /// The timeout of an element added from an observation that began `age`
 /// ago: the fixed timeout less the age (rounded up to whole seconds), so a
@@ -464,13 +490,12 @@ pub(crate) fn lease_timeout(age: Duration) -> Option<u32> {
     fixed.checked_sub(spent).filter(|timeout| *timeout > 0)
 }
 
-/// The elements docker-sync adds this step, by set name: each desired address
-/// absent from both sets of its pair goes into one (`_a`); one held by
-/// exactly one set with at most [`RENEW_THRESHOLD`] seconds left (or no
+/// The elements docker-sync creates this step, by set name: each desired
+/// address absent from both sets of its pair goes into one (`_a`); one held
+/// by exactly one set with at most [`RENEW_THRESHOLD`] seconds left (or no
 /// expiry listed) goes into the other; one held by both is left alone. An
-/// address is never added to a set the listing shows it in (a kernel before
-/// 6.12 ignores such an `add`, a later one would update it: it is never
-/// relied on), and nothing is ever deleted: an address no longer desired is
+/// address is never created in a set the listing shows it in (the kernel
+/// would refuse the whole batch with `EEXIST`), and nothing is ever deleted: an address no longer desired is
 /// not renewed and expires. `lease` of `None` (an observation too old to
 /// lease from) adds nothing.
 pub(crate) fn renewal_adds(
@@ -504,11 +529,12 @@ pub(crate) fn renewal_adds(
     adds
 }
 
-/// The one atomic batch of this step: an `add element` per set that gains
+/// The one atomic batch of this step: a `create element` per set that gains
 /// addresses, each with `lease` as its timeout ([`lease_timeout`]). `None`
-/// when there is nothing to add. Only ever `add`: there is no delete and no
-/// flush in a batch docker-sync submits ([`validate_sync_document`] refuses
-/// one).
+/// when there is nothing to create. Only ever `create` (an add that fails
+/// with `EEXIST` rather than touching an element that exists): there is no
+/// `add`, no delete and no flush in a batch docker-sync submits
+/// ([`validate_sync_document`] refuses one).
 pub(crate) fn sync_document(
     adds: &BTreeMap<String, BTreeSet<IpAddr>>,
     families: &BTreeMap<String, AddressFamily>,
@@ -528,7 +554,7 @@ pub(crate) fn sync_document(
                 .map(|address| timed_element(address, lease))
                 .collect::<Vec<_>>()
         );
-        commands.push(json!({"add": {"element": element}}));
+        commands.push(json!({"create": {"element": element}}));
     }
     if commands.is_empty() {
         return Ok(None);
@@ -539,20 +565,21 @@ pub(crate) fn sync_document(
     Ok(Some(document))
 }
 
-/// The guard on everything docker-sync submits: only `add element` commands,
+/// The guard on everything docker-sync submits: only `create element` commands,
 /// each on an owned `docker:` source set of `inet manyfw` that the live table
 /// declares (`families`: its set names and their address families), of
 /// `{"elem":{"val":address,"timeout":<1 to the fixed element timeout>}}`
-/// elements of the set's family. Anything else (a delete, a flush, a set or
-/// rule declaration, another table, another timeout, a plain element
-/// without one) refuses before nft runs.
+/// elements of the set's family. Anything else (an `add`, which would update
+/// the expiry of an element that exists on Linux 6.12 and later; a delete, a
+/// flush, a set or rule declaration, another table, another timeout, a plain
+/// element without one) refuses before nft runs.
 pub(crate) fn validate_sync_document(
     document: &str,
     families: &BTreeMap<String, AddressFamily>,
 ) -> TxResult<()> {
     let refused = || {
         backend_error(
-            "a docker-sync batch may only add timed elements to owned docker: source sets",
+            "a docker-sync batch may only create timed elements in owned docker: source sets",
         )
     };
     let value: Value = serde_json::from_str(document).map_err(|_| refused())?;
@@ -569,7 +596,7 @@ pub(crate) fn validate_sync_document(
             .filter(|fields| fields.len() == 1)
             .and_then(|fields| fields.iter().next())
             .ok_or_else(refused)?;
-        if verb != "add" {
+        if verb != "create" {
             return Err(refused());
         }
         let target = object
@@ -744,7 +771,7 @@ pub(crate) fn desired_elements(
                         );
                         elements
                     }
-                    SetElements::Flush { reason } => {
+                    SetElements::Withhold { reason } => {
                         notes.push(format!("not renewing {name}: {reason}"));
                         BTreeSet::new()
                     }
@@ -825,8 +852,38 @@ pub(crate) fn sync_once(host: &mut impl SyncHost) -> Step {
     }
 }
 
-/// One locked step: whether a batch was written.
+/// One locked step: whether a batch was written. A batch the kernel refuses
+/// (a `create` of an element that exists: an address appeared since the
+/// listing, or a foreign table replaced ManyFW's in the interval; `nft`'s own
+/// error is not captured, so any refusal is treated alike) is re-listed and
+/// tried once more, from the same observation (its age counts), and then fails
+/// the step. Never an `add`, never a delete.
 fn sync_locked(
+    host: &mut impl SyncHost,
+    observation: &Observation,
+    observed_at: Duration,
+) -> TxResult<bool> {
+    match sync_pass(host, observation, observed_at) {
+        Err(error)
+            if matches!(error, TransactionError::Backend(_)) && submission_refused(&error) =>
+        {
+            host.log(&format!(
+                "the kernel refused the batch ({error}); listing again and trying once more"
+            ));
+            sync_pass(host, observation, observed_at)
+        }
+        other => other,
+    }
+}
+
+/// Whether `error` is `nft` refusing a submitted batch (not a refused guard or
+/// an unreadable listing, which a second pass would repeat for nothing).
+fn submission_refused(error: &TransactionError) -> bool {
+    matches!(error, TransactionError::Backend(message) if message == NFT_BATCH_FAILED)
+}
+
+/// One listing, decision and submission.
+fn sync_pass(
     host: &mut impl SyncHost,
     observation: &Observation,
     observed_at: Duration,

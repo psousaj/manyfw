@@ -11,11 +11,13 @@ import sys
 ENTITY_OPERATIONS = {
     # `set` and `element` (#65 stage 5, chains-v11): the owned docker: source
     # set PAIRS, declared by Apply and restore with `flags timeout` and the
-    # fixed element timeout, their elements ADDED by docker-sync (each with a
-    # timeout). An element is never deleted and a set is never flushed: the
-    # only delete is of ManyFW's table (rollback).
-    "add": {"table", "chain", "rule", "set", "element"},
-    "create": {"table"},
+    # fixed element timeout, their elements CREATED by docker-sync (an add with
+    # NLM_F_EXCL, each with a timeout: a create of an element that exists fails
+    # with EEXIST, whereas a plain `add` of one updates its expiry from Linux
+    # 6.12). An element is never added with `add`, never deleted, and a set is
+    # never flushed: the only delete is of ManyFW's table (rollback).
+    "add": {"table", "chain", "rule", "set"},
+    "create": {"table", "element"},
     "delete": {"table"},
 }
 # An owned docker: source set: `docker_src_`, 16 hex digits, the family, and
@@ -44,11 +46,11 @@ def _source_set_family(name):
 
 
 def _valid_elements(elements, family, operation):
-    """Only an add exists: it names `{"elem":{"val":address,"timeout":N}}`
+    """Only a create exists: it names `{"elem":{"val":address,"timeout":N}}`
     exactly, N from 1 to the fixed 30 (a lease anchored to the observation it
     came from: the fixed timeout less its age; the owned sets expire what is
-    not renewed). A delete of an element is never valid."""
-    if operation != "add" or not isinstance(elements, list) or not elements:
+    not renewed). An `add` or a delete of an element is never valid."""
+    if operation != "create" or not isinstance(elements, list) or not elements:
         return False
     for element in elements:
         if (not isinstance(element, dict) or set(element) != {"elem"}
