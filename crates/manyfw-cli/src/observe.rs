@@ -31,6 +31,8 @@
 // there.
 #![allow(dead_code)]
 
+mod dnat;
+
 use crate::nft_apply;
 use manyfw_core::backend::{
     BackendCapabilityObservation, BackendKind, NftRuntimeCapability, OwnedTableState,

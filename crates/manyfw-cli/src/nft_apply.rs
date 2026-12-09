@@ -1195,47 +1195,96 @@ fn validate_foreign_rules(
 /// The Docker DNAT mapping each schema v2 allow to a published service
 /// matches, to verify and locate in the listing the analysis reads.
 fn allow_nat_mappings(operations: &[PlanOperation]) -> Vec<manyfw_linux::DockerNatMapping> {
-    operations
-        .iter()
-        .filter_map(|operation| match operation {
-            PlanOperation::EnsureRule {
-                path: manyfw_core::backend::PacketPath::Forward,
-                destination: Selector::Docker(_),
-                action: Action::Allow,
-                publication: Some(manyfw_core::docker::PublicationMechanism::Nat),
-                protocol,
-                host_port: Some(host_port),
-                container_port: Some(container_port),
-                host_address,
-                source_subnets,
-                container_targets,
-                destination_interfaces,
-                ..
-            } => Some(manyfw_linux::DockerNatMapping {
-                host_address: (**host_address).filter(|address| !address.is_unspecified()),
-                host_port: *host_port,
-                protocol: match protocol {
-                    Protocol::Udp => manyfw_core::docker::TransportProtocol::Udp,
-                    _ => manyfw_core::docker::TransportProtocol::Tcp,
-                },
-                container_port: *container_port,
-                source_subnets: (**source_subnets).clone(),
-                targets: container_targets
-                    .iter()
-                    .map(|target| target.address)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect(),
-                // The allow's bridge, which Docker's DNAT may exclude.
-                own_bridge: match destination_interfaces.as_slice() {
-                    [manyfw_core::InterfaceSelector::Exact(bridge)] => Some(bridge.clone()),
-                    _ => None,
-                },
-            }),
-            _ => None,
-        })
-        .collect()
+    operations.iter().filter_map(allow_nat_mapping).collect()
 }
+
+/// The DNAT mapping of one FORWARD operation to a published Docker service
+/// whose action is `action` (Apply's own derivation, shared with the product
+/// observation, which verifies the same mapping before it plans).
+fn docker_nat_mapping(
+    operation: &PlanOperation,
+    action: Action,
+) -> Option<manyfw_linux::DockerNatMapping> {
+    match operation {
+        PlanOperation::EnsureRule {
+            path: manyfw_core::backend::PacketPath::Forward,
+            destination: Selector::Docker(_),
+            action: operation_action,
+            publication: Some(manyfw_core::docker::PublicationMechanism::Nat),
+            protocol,
+            host_port: Some(host_port),
+            container_port: Some(container_port),
+            host_address,
+            source_subnets,
+            container_targets,
+            destination_interfaces,
+            ..
+        } if *operation_action == action => Some(manyfw_linux::DockerNatMapping {
+            host_address: (**host_address).filter(|address| !address.is_unspecified()),
+            host_port: *host_port,
+            protocol: match protocol {
+                Protocol::Udp => manyfw_core::docker::TransportProtocol::Udp,
+                _ => manyfw_core::docker::TransportProtocol::Tcp,
+            },
+            container_port: *container_port,
+            source_subnets: (**source_subnets).clone(),
+            targets: container_targets
+                .iter()
+                .map(|target| target.address)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            // An allow's bridge, which Docker's DNAT may exclude; a drop
+            // names none.
+            own_bridge: match (action, destination_interfaces.as_slice()) {
+                (Action::Allow, [manyfw_core::InterfaceSelector::Exact(bridge)]) => {
+                    Some(bridge.clone())
+                }
+                _ => None,
+            },
+        }),
+        _ => None,
+    }
+}
+
+/// The mapping of a schema v2 allow to a published service.
+pub(crate) fn allow_nat_mapping(
+    operation: &PlanOperation,
+) -> Option<manyfw_linux::DockerNatMapping> {
+    docker_nat_mapping(operation, Action::Allow)
+}
+
+/// The mapping of a (v1 or v2) FORWARD drop of a published service.
+pub(crate) fn drop_nat_mapping(
+    operation: &PlanOperation,
+) -> Option<manyfw_linux::DockerNatMapping> {
+    docker_nat_mapping(operation, Action::Deny)
+}
+
+/// The publication a mapping names, for a refusal or a reason.
+pub(crate) fn describe_nat_mapping(mapping: &manyfw_linux::DockerNatMapping) -> String {
+    format!(
+        "the DNAT of {} port {}{} to {} port {}",
+        match mapping.protocol {
+            manyfw_core::docker::TransportProtocol::Tcp => "tcp",
+            manyfw_core::docker::TransportProtocol::Udp => "udp",
+        },
+        mapping.host_port,
+        mapping
+            .host_address
+            .map_or_else(String::new, |address| format!(" on {address}")),
+        mapping
+            .targets
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        mapping.container_port
+    )
+}
+
+/// What an unverified mapping lacks, for a refusal or a reason.
+pub(crate) const UNVERIFIED_NAT_SHAPE: &str = "is not verified in the live listing (no rule of Docker's shape, with its ingress and local-destination proofs, was found for it)";
 
 /// Schema v2 `cidr:`/`zone:` destinations are planned on INPUT too unless
 /// they provably cannot be delivered locally (#65 stage-2 audit). Apply
@@ -2493,29 +2542,10 @@ fn verified_allow_dnat(
     let mut verified = Vec::new();
     let mut unverified = Vec::new();
     for mapping in mappings {
-        let publication = format!(
-            "the DNAT of {} port {}{} to {} port {}",
-            match mapping.protocol {
-                manyfw_core::docker::TransportProtocol::Tcp => "tcp",
-                manyfw_core::docker::TransportProtocol::Udp => "udp",
-            },
-            mapping.host_port,
-            mapping
-                .host_address
-                .map_or_else(String::new, |address| format!(" on {address}")),
-            mapping
-                .targets
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", "),
-            mapping.container_port
-        );
+        let publication = describe_nat_mapping(mapping);
         match verify(mapping) {
             Ok(Some(identities)) => verified.extend(identities),
-            Ok(None) => unverified.push(format!(
-                "{publication} is not verified in the live listing (no rule of Docker's shape, with its ingress and local-destination proofs, was found for it)"
-            )),
+            Ok(None) => unverified.push(format!("{publication} {UNVERIFIED_NAT_SHAPE}")),
             Err(error) => {
                 return Err(backend_error(&format!(
                     "live Docker DNAT verification of {publication} failed: {error:?}"

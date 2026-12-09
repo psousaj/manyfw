@@ -2441,17 +2441,12 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                     .iter()
                     .find(|h| h.hook == Hook::Prerouting)
                 {
-                    None => match managed_hook_without_foreign_chains(
-                        &backend.observation,
-                        Hook::Prerouting,
-                    ) {
-                        Some(priority) => {
-                            required_priorities.insert(priority);
-                        }
-                        None => reasons.push(BlockReason::MissingHook {
-                            hook: Hook::Prerouting,
-                        }),
-                    },
+                    // Docker's NAT publication is itself a translation on this
+                    // hook: "no foreign base chain" contradicts it, so the
+                    // evidence of a bare hook is never accepted here.
+                    None => reasons.push(BlockReason::MissingHook {
+                        hook: Hook::Prerouting,
+                    }),
                     Some(h) if h.present == CapabilityState::Unknown => {
                         reasons.push(BlockReason::Capability {
                             name: "prerouting_hook".into(),

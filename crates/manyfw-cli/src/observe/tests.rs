@@ -25,8 +25,8 @@ macro_rules! file {
     };
 }
 
-struct Shape {
-    name: &'static str,
+pub(super) struct Shape {
+    pub(super) name: &'static str,
     ruleset: &'static str,
     save_v4: &'static str,
     save_v6: &'static str,
@@ -57,7 +57,7 @@ macro_rules! shape {
     };
 }
 
-const SHAPES: [Shape; 6] = [
+pub(super) const SHAPES: [Shape; 6] = [
     shape!("docker-iptables-published"),
     shape!("docker-nftables-published"),
     shape!("firewalld-with-docker-iptables"),
@@ -68,7 +68,7 @@ const SHAPES: [Shape; 6] = [
 
 /// The capture a `capture_firewall` of that host reads, as the harness
 /// producers' own tests assemble it.
-fn captured_shape(shape: &Shape) -> CapturedFirewall {
+pub(super) fn captured_shape(shape: &Shape) -> CapturedFirewall {
     let version = |program: &str| {
         shape
             .versions
@@ -163,7 +163,7 @@ fn production_binding(listing: &Value) -> Option<String> {
 // ---------------------------------------------------------------------------
 // Injected sources
 
-struct Fake {
+pub(super) struct Fake {
     calls: RefCell<Vec<String>>,
     captures: RefCell<Vec<CaptureScope>>,
     probes: RefCell<Vec<ProbeScope>>,
@@ -174,7 +174,7 @@ struct Fake {
 }
 
 impl Fake {
-    fn new(captured: CapturedFirewall) -> Self {
+    pub(super) fn new(captured: CapturedFirewall) -> Self {
         // A table that cannot be verified has no binding at all (the live
         // read refuses it); the observation refuses it on its own.
         let binding = production_binding(&captured.listing().unwrap())

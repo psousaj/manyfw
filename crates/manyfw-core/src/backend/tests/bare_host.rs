@@ -713,3 +713,27 @@ fn the_evidence_is_inert_unless_set() {
         }
     }
 }
+
+/// Docker's NAT publication needs a foreign prerouting base chain observed:
+/// "no foreign base chain on the hook" contradicts it, so the evidence of a
+/// bare prerouting hook is never accepted for it, even with every other
+/// condition of the evidence met.
+#[test]
+fn a_docker_nat_publication_never_rests_on_a_bare_prerouting_hook() {
+    let mut fixture =
+        output::with_statements_observed(planner_golden_input("docker-native-nftables"));
+    fixture
+        .backend
+        .observation
+        .hooks
+        .retain(|hook| hook.hook != Hook::Prerouting);
+    fixture.backend.observation.hooks_without_foreign_chains = vec![Hook::Prerouting];
+    let plan = Planner::plan(&fixture);
+    assert!(
+        blocked_reasons(&plan).contains(&BlockReason::MissingHook {
+            hook: Hook::Prerouting
+        }),
+        "{:?}",
+        plan.applicability
+    );
+}
