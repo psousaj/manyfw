@@ -1,4 +1,5 @@
 use super::*;
+use crate::dry_run::unidentified_tests::{GAPS, with_gap, with_unidentified};
 use crate::nft_apply::tests::{
     explicit_forward_host, forward_target_observation, forward_target_plan, interrupted_fixture,
 };
@@ -1218,4 +1219,71 @@ fn an_element_that_outlives_the_timeout_is_drift_in_forward_check() {
     }
     let health = check_source_sets(&plan, &observed, &links(101), Ok(Some(listed))).unwrap();
     assert!(!matches!(health, SetHealth::Drift(_)), "{health:?}");
+}
+
+/// Apply's check that a FORWARD drop's planned targets still hold.
+#[test]
+fn the_forward_targets_check_reads_an_unidentified_container_as_another_identity() {
+    let plan = forward_target_plan();
+    let observed = || forward_target_observation("172.18.0.20", explicit_forward_host());
+    let verified = |_: &manyfw_linux::DockerNatMapping| Ok(NatCheck::verified(true));
+    validate_forward_docker_targets_with(&plan, &with_unidentified(observed(), None), verified)
+        .unwrap();
+    for gap in &GAPS {
+        let error = validate_forward_docker_targets_with(
+            &plan,
+            &with_gap(&with_unidentified(observed(), None), gap),
+            verified,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("live Docker observation is incomplete"),
+            "{}",
+            gap.0
+        );
+    }
+    // Complete Docker still passes, and incomplete-without-identity refuses.
+    validate_forward_docker_targets_with(&plan, &observed(), verified).unwrap();
+}
+
+/// `forward-check` shares the check: an unidentified container passes
+/// unless it publishes an overlapping tuple, which the drop would block: it
+/// counts as a different identity, and is drift.
+#[test]
+fn forward_check_counts_an_unidentified_container_as_a_different_identity() {
+    let plan = forward_target_plan();
+    let observed = forward_target_observation("172.18.0.20", explicit_forward_host());
+    let publication = |docker: &DockerDiscoveryResult| {
+        check_forward_docker_targets_with(
+            &plan,
+            docker,
+            |_| Ok(NatCheck::verified(true)),
+            crate::nft_apply::ForwardDrift::Publication,
+        )
+    };
+    assert_eq!(
+        publication(&with_unidentified(observed.clone(), None)).unwrap(),
+        None
+    );
+    // Publishing a different port: nobody else's.
+    assert_eq!(
+        publication(&with_unidentified(observed.clone(), Some(18081))).unwrap(),
+        None
+    );
+    // Publishing the drop's tuple (tcp 18080, on every address): drift.
+    let drift = publication(&with_unidentified(observed.clone(), Some(18080)))
+        .unwrap()
+        .expect("an overlapping unidentified publication is drift");
+    assert!(
+        drift.contains("published by a different identity"),
+        "{drift}"
+    );
+    // Every other gap is not drift but a refusal to say.
+    for gap in &GAPS {
+        assert!(
+            publication(&with_gap(&with_unidentified(observed.clone(), None), gap)).is_err(),
+            "{}",
+            gap.0
+        );
+    }
 }

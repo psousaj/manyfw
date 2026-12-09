@@ -431,8 +431,9 @@ fn a_docker_source_needs_running_bridged_containers_on_correlated_networks() {
             detail: "Docker observation is incomplete or unavailable".into()
         })
     );
-    // An unidentified container with a published endpoint keeps blocking
-    // (current planner rule; #65 stage 6 revisits it).
+    // An unidentified container with a published endpoint keeps blocking a
+    // policy with a `docker:` source, which is matched by identity (the
+    // owner decision of 2026-12-09 relaxes it for every other consumer).
     let plan = Planner::plan(&with_docker(&|docker| {
         let mut anonymous = docker.containers[1].clone();
         anonymous.logical_identity = None;

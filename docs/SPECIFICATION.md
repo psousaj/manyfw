@@ -917,9 +917,11 @@ chains of `inet manyfw`, and each `dnat` or `redirect` also as the
   own); every other gap (an inspection failure, a malformed container, a
   temporal inconsistency, another limitation, networks not observed
   completely) still refuses (decided 2026-12-07 by the coordinator under
-  the owner's delegation, after KVM run 47880361782). The planner's
-  plan-wide gate on a published endpoint without identity is unchanged
-  (#65 stage 6 revisits it). An entry whose hook (prerouting for dstnat,
+  the owner's delegation, after KVM run 47880361782). The owner extended
+  the exception on 2026-12-09 (#65 stage 6) to every consumer that never
+  reads identities, and the planner's plan-wide gate on a published endpoint
+  without identity now applies only to a policy with a `docker:` source (see
+  ADR-0007). An entry whose hook (prerouting for dstnat,
   postrouting for srcnat) has no observed `ip`/`ip6`/`inet` base chain with
   a priority (`MissingHook`/`MissingPriority`), as for OUTPUT.
 - **Conflict analysis** (`docs/specs/nftables-by-default.md`, decisions
@@ -1022,7 +1024,8 @@ an `any` one. It is planned from the Docker observation:
   ipvlan, overlay), an uncorrelated bridge, or a partial network
   observation refuses the rule. Docker must be observed completely, as for
   a `docker:` destination, and an unidentified container with a published
-  endpoint keeps blocking the plan (#65 stage 6 revisits it). The Docker
+  endpoint keeps blocking the plan (a `docker:` source is matched by
+  identity; ADR-0007, decision of 2026-12-09). The Docker
   observation records every container's network attachments (`addresses`:
   network and address, published or not; omitted when empty, so older
   snapshots are unchanged).

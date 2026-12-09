@@ -1988,11 +1988,9 @@ pub(crate) fn validate_closure_inventory(
     };
     let reviewed: Vec<manyfw_core::backend::PublicationClosure> = serde_json::from_str(binding)
         .map_err(|_| backend_error("the bound FORWARD default closures are unreadable"))?;
-    if !matches!(
-        docker.outcome,
-        manyfw_core::docker::CollectionOutcome::Complete
-            | manyfw_core::docker::CollectionOutcome::Unavailable
-    ) {
+    if docker.outcome != manyfw_core::docker::CollectionOutcome::Unavailable
+        && !docker_observed_completely(docker, plan_has_docker_sources(plan))
+    {
         return Err(backend_error(
             "live Docker cannot be observed completely, so the publications the FORWARD default closes cannot be revalidated; rediscover and re-plan",
         ));
@@ -2620,6 +2618,27 @@ fn verify_forward_nat(
     })
 }
 
+/// Whether `docker` was observed completely enough for a plan's Docker
+/// revalidations (#65 stage 6, owner decision 2026-12-09, tier 2): complete,
+/// or complete but for containers with no identity
+/// ([`manyfw_core::backend::docker_complete_except_identities`]; such a
+/// container is an anonymous identity of its own, `container:<id>`). A plan
+/// with a `docker:` source (`strict`) is matched by identity and keeps the
+/// strict rule; every other gap (an inspection failure, a malformed
+/// container, a temporal inconsistency, networks not observed, ...) refuses
+/// either way.
+pub(crate) fn docker_observed_completely(
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    strict: bool,
+) -> bool {
+    if strict {
+        docker.completeness == manyfw_core::docker::Completeness::Complete
+            && docker.outcome == manyfw_core::docker::CollectionOutcome::Complete
+    } else {
+        manyfw_core::backend::docker_complete_except_identities(docker)
+    }
+}
+
 /// Same-family overlap of two publication host addresses: a wildcard
 /// (`None`) covers every address of its family; IPv4 and IPv6 never overlap.
 fn publication_addresses_overlap(
@@ -2715,9 +2734,7 @@ fn check_forward_docker_targets_with(
         return Ok(None);
     }
 
-    if observed.completeness != manyfw_core::docker::Completeness::Complete
-        || observed.outcome != manyfw_core::docker::CollectionOutcome::Complete
-    {
+    if !docker_observed_completely(observed, plan_has_docker_sources(plan)) {
         return Err(backend_error("live Docker observation is incomplete"));
     }
 

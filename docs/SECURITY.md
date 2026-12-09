@@ -142,6 +142,18 @@ rule (publications of any mechanism, container targets) for every dstnat;
 that rule needs Docker observed completely, a gap of unidentified
 containers alone excepted (it never reads identities, and their
 publications and addresses are still checked; every other gap refuses).
+Since the owner decision of 2026-12-09 (#65 stage 6) that exception is
+shared by every consumer that reads publications, addresses and networks and
+never identities: the planner's Docker gate, Apply's and the dry run's
+revalidation, the deny-default closures, the FORWARD targets check, and
+`forward-check`. An unidentified container counts there as an anonymous
+identity of its own (`container:<id>` in the closures); one that publishes a
+host port, protocol and address a FORWARD rule to a published service also
+matches refuses the plan, and as drift in `forward-check`. A policy that
+consumes no Docker evidence at all (no `docker:` selector, no v2 deny
+default, no NAT) is not held back by Docker's identity gaps. Every other gap
+(an inspection failure, a malformed container, a temporal inconsistency,
+networks not observed, host-network discovery) still refuses.
 ManyFW's own translations are exact rewrite events of the conflict analysis.
 Schema v2 `docker:` sources (#65 stage 5, ADR-0007 4.6) are allow-only (a
 deny or reject would miss a new container address) and never to a `docker:`
@@ -178,7 +190,9 @@ not ManyFW's after all. The binding, the checkpoint, rollback, the firewall
 capture consistency check, and every verification exclude exactly these sets'
 elements (one canonical form); a restored checkpoint declares the sets empty.
 A host-network container cannot be a
-source (no bridge), and an unidentified container keeps blocking as before.
+source (no bridge), and an unidentified container keeps blocking a policy
+with a `docker:` source (matched by identity: the decision of 2026-12-09
+above relaxes it for no other rule than the ones that never read identities).
 
 ## Threat boundaries
 

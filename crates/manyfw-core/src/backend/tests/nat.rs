@@ -1047,24 +1047,23 @@ fn with_unidentified_container(mut fixture: PlannerInput, host_port: Option<u16>
 /// unidentified container is complete enough for it, and that container's
 /// publications and addresses are still checked. Every other gap refuses.
 /// (The planner's plan-wide gate on a published endpoint without identity,
-/// "an observed Docker endpoint has no resolved logical identity", is not
-/// this rule's and is unchanged: an unidentified container that publishes
-/// still blocks every plan at planning; Apply has no such gate.)
+/// "an observed Docker endpoint has no resolved logical identity", now
+/// applies only to a policy with a `docker:` source: the owner decision of
+/// 2026-12-09, tiers 1 and 2, below.)
 #[test]
 fn an_unidentified_container_alone_does_not_hide_docker_from_the_nat_rule() {
     let docker_gap = "NAT entry game: Docker is not observed completely";
     // Admitted: the container owns another address and publishes nothing
-    // (planner); publishing another port, the rule admits it too (the
-    // planner's own identity gate aside).
+    // (planner); publishing another port, the rule admits it too.
     let fixture = with_unidentified_container(nat_fixture("allow", "", GAME, Some("1")), None);
-    assert!(docker_complete_for_translations(
+    assert!(docker_complete_except_identities(
         &fixture.observation.docker()
     ));
     assert_applicable(&Planner::plan(&fixture));
     let published =
         with_unidentified_container(nat_fixture("allow", "", GAME, Some("1")), Some(18098));
     let docker_snapshot = published.observation.docker();
-    assert!(docker_complete_for_translations(&docker_snapshot));
+    assert!(docker_complete_except_identities(&docker_snapshot));
     for operation in Planner::plan(&fixture).operations {
         assert_eq!(
             translation_docker_refusal(&operation, &docker_snapshot, None),
@@ -1104,7 +1103,7 @@ fn an_unidentified_container_alone_does_not_hide_docker_from_the_nat_rule() {
             with_unidentified_container(nat_fixture("allow", "", GAME, Some("1")), None);
         let mut docker_snapshot = fixture.observation.docker();
         change(&mut docker_snapshot);
-        assert!(!docker_complete_for_translations(&docker_snapshot));
+        assert!(!docker_complete_except_identities(&docker_snapshot));
         fixture.observation =
             snapshot::ObservationSnapshot::compose(docker_snapshot, fixture.observation.host());
         let details = blocked_details(&Planner::plan(&fixture));
@@ -1165,4 +1164,199 @@ fn an_unidentified_container_alone_does_not_hide_docker_from_the_nat_rule() {
         docker.diagnostics.clear();
         docker.limitations.clear();
     });
+}
+
+/// `fixture` with one more container without an identity (tier 2 of the
+/// owner decision of 2026-12-09): Docker's discovery is then Partial for
+/// that reason alone. It publishes tcp `host_port` on every address when
+/// given.
+fn plus_unidentified(fixture: PlannerInput, host_port: Option<u16>) -> PlannerInput {
+    let added = with_unidentified_container(fixture.clone(), host_port);
+    let mut anonymous = added.observation.docker().containers.remove(0);
+    for endpoint in &mut anonymous.observed_endpoints {
+        endpoint.protocol = docker::TransportProtocol::Tcp;
+        endpoint.host.address = None;
+        endpoint.family = docker::IpFamily::Ipv4;
+    }
+    let mut docker_snapshot = fixture.observation.docker();
+    docker_snapshot.outcome = docker::CollectionOutcome::Partial;
+    docker_snapshot.completeness = docker::Completeness::Partial;
+    docker_snapshot.diagnostics = vec![docker::DiscoveryDiagnostic {
+        code: docker::DiagnosticCode::IdentityUnresolved,
+        message: "container has no valid ManyFW or Compose service identity".into(),
+        instance_id: Some(anonymous.instance.id.clone()),
+    }];
+    docker_snapshot.limitations = vec![docker::Limitation::IdentityUnresolved];
+    docker_snapshot.containers.push(anonymous);
+    docker_snapshot.networks = Some(docker::NetworkDiscovery {
+        outcome: docker::CollectionOutcome::Complete,
+        networks: Vec::new(),
+    });
+    PlannerInput {
+        observation: snapshot::ObservationSnapshot::compose(
+            docker_snapshot,
+            fixture.observation.host(),
+        ),
+        ..fixture
+    }
+}
+
+/// Owner decision 2026-12-09, tier 1: a policy that consumes no Docker
+/// evidence (no `docker:` selector, no v2 deny default, no NAT) is not held
+/// back by a container with no identity, published or not.
+#[test]
+fn a_policy_that_consumes_no_docker_evidence_ignores_an_unidentified_container() {
+    for published in [None, Some(18098)] {
+        let fixture = plus_unidentified(input(CapabilityState::Supported), published);
+        assert_applicable(&Planner::plan(&fixture));
+    }
+    // What consumes Docker evidence, and what does not.
+    let consumes = |text: &str| {
+        policy_consumes_docker_evidence(&crate::parse_and_normalize(text).unwrap().policy)
+    };
+    assert!(!consumes("version = 1\ndefault_action = \"deny\"\n"));
+    assert!(!consumes("version = 2\ndefault_action = \"allow\"\n"));
+    assert!(consumes("version = 2\ndefault_action = \"deny\"\n"));
+    assert!(consumes(
+        GAME.replace(
+            "[[nat]]",
+            "version = 2\ndefault_action = \"allow\"\n[[nat]]"
+        )
+        .as_str()
+    ));
+    assert!(consumes(
+        "version = 2\ndefault_action = \"allow\"\n\n[[rules]]\nid = \"d\"\nsource = \"cidr:198.51.100.0/24\"\ndestination = \"docker:web\"\nprotocol = \"tcp\"\nports = [80]\naction = \"deny\"\npriority = 1\n"
+    ));
+}
+
+/// Tier 2: a consumer that reads publications, addresses and networks (a
+/// FORWARD drop of a published service) is not held back by a container
+/// with no identity either, published or not; any other gap still is.
+#[test]
+fn a_docker_destination_rule_reads_an_unidentified_container_as_an_anonymous_identity() {
+    let mut base = planner_golden_input("docker-native-nftables");
+    base.policy.default_action = Action::Allow;
+    assert_applicable(&Planner::plan(&base));
+    let plain = Planner::plan(&base);
+    for published in [None, Some(18098)] {
+        let fixture = plus_unidentified(base.clone(), published);
+        let plan = Planner::plan(&fixture);
+        assert_applicable(&plan);
+        // The emitted operations are the ones of the same host without it.
+        assert_eq!(plan.operations, plain.operations, "{published:?}");
+    }
+    // Every other gap of Docker's observation still refuses.
+    type Gap<'a> = (&'a str, &'a dyn Fn(&mut docker::DockerDiscoveryResult));
+    let gaps: [Gap; 6] = [
+        ("inspection failed", &|docker| {
+            docker.diagnostics.push(docker::DiscoveryDiagnostic {
+                code: docker::DiagnosticCode::InspectionFailed,
+                message: "gap".into(),
+                instance_id: None,
+            });
+            docker
+                .limitations
+                .push(docker::Limitation::InspectionFailed);
+        }),
+        ("malformed", &|docker| {
+            docker.diagnostics.push(docker::DiscoveryDiagnostic {
+                code: docker::DiagnosticCode::MalformedContainer,
+                message: "gap".into(),
+                instance_id: None,
+            });
+            docker
+                .limitations
+                .push(docker::Limitation::MalformedContainer);
+        }),
+        ("temporal", &|docker| {
+            docker.diagnostics.push(docker::DiscoveryDiagnostic {
+                code: docker::DiagnosticCode::TemporalInconsistency,
+                message: "gap".into(),
+                instance_id: None,
+            });
+            docker
+                .limitations
+                .push(docker::Limitation::TemporalInconsistency);
+        }),
+        ("networks not observed", &|docker| {
+            docker
+                .limitations
+                .push(docker::Limitation::NetworksNotObserved);
+            docker.networks = None;
+        }),
+        ("host network discovery", &|docker| {
+            docker
+                .limitations
+                .push(docker::Limitation::HostNetworkRequiresHostDiscovery);
+        }),
+        ("collection interrupted", &|docker| {
+            docker.outcome = docker::CollectionOutcome::Partial;
+            docker
+                .limitations
+                .push(docker::Limitation::CollectionInterrupted);
+        }),
+    ];
+    for (label, gap) in gaps {
+        let mut fixture = plus_unidentified(base.clone(), None);
+        let mut docker_snapshot = fixture.observation.docker();
+        gap(&mut docker_snapshot);
+        fixture.observation =
+            snapshot::ObservationSnapshot::compose(docker_snapshot, fixture.observation.host());
+        let plan = Planner::plan(&fixture);
+        assert!(
+            blocked_reasons(&plan).contains(&BlockReason::ObservationIncomplete {
+                detail: "Docker observation is incomplete or unavailable".into()
+            }),
+            "{label}: {:?}",
+            plan.applicability
+        );
+    }
+}
+
+/// An unidentified container is an anonymous identity of its own in overlap
+/// checks: one that publishes the rule's host port would be matched by the
+/// rule's FORWARD match too, so the plan refuses it.
+#[test]
+fn an_unidentified_container_overlapping_a_rule_s_publication_refuses_the_plan() {
+    let mut base = planner_golden_input("docker-native-nftables");
+    base.policy.default_action = Action::Allow;
+    // The golden's web publishes tcp 192.0.2.20:18080 and [2001:db8::20]:18443.
+    let overlapping = plus_unidentified(base.clone(), Some(18080));
+    let details = blocked_details(&Planner::plan(&overlapping));
+    assert!(
+        details.iter().any(|detail| detail.contains(
+            "host port 18080 is also published by an unidentified container (container:anonymous-1)"
+        )),
+        "{details:?}"
+    );
+    // Another port, protocol, or family does not overlap.
+    for (port, protocol) in [
+        (18081, docker::TransportProtocol::Tcp),
+        (18080, docker::TransportProtocol::Udp),
+    ] {
+        let mut fixture = plus_unidentified(base.clone(), Some(port));
+        let mut docker_snapshot = fixture.observation.docker();
+        docker_snapshot
+            .containers
+            .last_mut()
+            .unwrap()
+            .observed_endpoints[0]
+            .protocol = protocol;
+        fixture.observation =
+            snapshot::ObservationSnapshot::compose(docker_snapshot, fixture.observation.host());
+        assert_applicable(&Planner::plan(&fixture));
+    }
+    // A wildcard overlaps every address of its family only.
+    let mut v6 = plus_unidentified(base.clone(), Some(18080));
+    let mut docker_snapshot = v6.observation.docker();
+    docker_snapshot
+        .containers
+        .last_mut()
+        .unwrap()
+        .observed_endpoints[0]
+        .family = docker::IpFamily::Ipv6;
+    v6.observation = snapshot::ObservationSnapshot::compose(docker_snapshot, v6.observation.host());
+    assert_applicable(&Planner::plan(&v6));
+    // An identified container of another identity is not this check's: it
+    // is the identity rules' (they match by identity).
 }

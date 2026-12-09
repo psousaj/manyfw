@@ -13,7 +13,7 @@ const BOUND_DIGEST: &str =
     "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// Records every probe call; `fail` makes that probe refuse.
-struct RecordingProbe {
+pub(super) struct RecordingProbe {
     calls: RefCell<Vec<&'static str>>,
     fail: Option<&'static str>,
     docker: DockerDiscoveryResult,
@@ -24,7 +24,7 @@ struct RecordingProbe {
 }
 
 impl RecordingProbe {
-    fn new(docker: DockerDiscoveryResult) -> Self {
+    pub(super) fn new(docker: DockerDiscoveryResult) -> Self {
         Self {
             calls: RefCell::new(Vec::new()),
             fail: None,
@@ -49,7 +49,7 @@ impl RecordingProbe {
         Ok(())
     }
 
-    fn calls(&self) -> Vec<&'static str> {
+    pub(super) fn calls(&self) -> Vec<&'static str> {
         self.calls.borrow().clone()
     }
 }
@@ -125,7 +125,7 @@ impl AdmissionProbe for RecordingProbe {
     }
 }
 
-fn bind(input: &PlannerInput) -> Vec<u8> {
+pub(super) fn bind(input: &PlannerInput) -> Vec<u8> {
     let plan = Planner::plan(input);
     assert_eq!(
         plan.applicability,
@@ -290,7 +290,7 @@ const INPUT_ONLY_CALLS: [&str; 9] = [
     "check_change_artifact",
 ];
 
-const FORWARD_CALLS: [&str; 11] = [
+pub(super) const FORWARD_CALLS: [&str; 11] = [
     "require_isolated_guest",
     "live_docker",
     "live_foreign_rules",
@@ -304,7 +304,7 @@ const FORWARD_CALLS: [&str; 11] = [
     "check_change_artifact",
 ];
 
-fn refusal(result: Result<super::DryRunReport, DryRunRefusal>) -> DryRunRefusal {
+pub(super) fn refusal(result: Result<super::DryRunReport, DryRunRefusal>) -> DryRunRefusal {
     result.expect_err("dry run must refuse")
 }
 
@@ -543,7 +543,7 @@ fn dry_run_sources_reference_no_mutation_entry_points() {
 /// A schema v2 planner input: a deny default (FORWARD default with the
 /// container-bridge exemption), an INPUT allow, and a routed FORWARD allow,
 /// with Docker's networks observed.
-fn schema_v2_input() -> PlannerInput {
+pub(super) fn schema_v2_input() -> PlannerInput {
     let mut input = input_only();
     input.policy = manyfw_core::parse_and_normalize(
         r#"
@@ -736,7 +736,7 @@ fn foreign_drift_is_reported_only_for_plans_that_observed_foreign_rules() {
 
 /// A publication added after planning: `docker:late`, host port 9090, on
 /// the planned `bridge` network.
-fn add_late_publication(docker: &mut manyfw_core::docker::DockerDiscoveryResult) {
+pub(super) fn add_late_publication(docker: &mut manyfw_core::docker::DockerDiscoveryResult) {
     use manyfw_core::docker::{
         ContainerAddress, ContainerInstance, ContainerObservation, FieldProvenance, HostBinding,
         IpFamily, LifecycleState, LogicalIdentity, NetworkMode, ObservedPublishedEndpoint,

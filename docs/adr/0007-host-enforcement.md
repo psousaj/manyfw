@@ -684,18 +684,47 @@ no identity label, which makes Docker discovery Partial. For the NAT Docker
 rule alone (`translation_docker_refusal`, planner and Apply), an
 observation whose only diagnostics and limitations are `IdentityUnresolved`
 and whose networks are observed completely counts as complete
-(`docker_complete_for_translations`): the rule reads publications,
+(`docker_complete_except_identities`): the rule reads publications,
 container addresses, and networks, never identities, and the unidentified
 container's are still checked. Every other gap (inspection failure,
 malformed container, temporal inconsistency, another limitation, networks
 partly or not observed, Docker unavailable with a Docker-looking bridge)
 still refuses, and every other consumer keeps its completeness rule; the
 planner's plan-wide gate on a published endpoint without identity is
-unchanged (stage 6 revisits it). The rule's container-address check also
+unchanged (the owner relaxed it on 2026-12-09, below). The rule's container-address check also
 reads each container's network attachments (#65 stage 5), not only its
 published endpoints'. The KVM scenario labels its publishing container and
 expects the rule's refusal (`Docker publishes tcp port`), which Apply
 reports before the conflict analysis.
+
+**Owner decision, 2026-12-09 (#65 stage 6): unlabelled containers, tiers 1 and
+2.** The 2026-12-07 exception above (an observation that is partial only
+because some containers have no ManyFW or Compose identity counts as
+complete) is generalized and the plan-wide gate on a published endpoint
+without identity is narrowed:
+
+- *Tier 1.* A policy that consumes no Docker evidence (no `docker:` selector,
+  no schema v2 deny default or exemption, no `[[nat]]` entry) skips the
+  planner's Docker gates altogether, so an unidentified container, published
+  or not, never holds back an INPUT or OUTPUT plan.
+- *Tier 2.* `docker_complete_for_translations` becomes
+  `docker_complete_except_identities` and is the completeness rule of every
+  consumer that reads publications, container addresses and networks, never
+  identities: the planner's Docker gate for a `docker:` destination, Apply's
+  revalidation of the publications and targets (including the deny-default
+  closures), the FORWARD targets check, the dry run, and `forward-check`.
+  Such a container is an anonymous identity of its own: it appears in the
+  closures as `container:<id>`, it counts as a different identity in the
+  overlap checks of `forward-check`, and the planner refuses a FORWARD rule
+  to a published service whose host port, protocol and address overlap one of
+  its publications (the rule would match its connections too).
+- A policy with a `docker:` source keeps the strict rule: its set is matched
+  by identity (and by network namespace), so an unidentified container stays
+  an evidence gap there, in the planner and in every revalidation.
+- Every other gap still refuses: an inspection failure, a malformed
+  container, a temporal inconsistency, networks not observed,
+  host-network discovery, another limitation, and a namespace gap (the last
+  is read only by `docker:` sources).
 
 Interpretations recorded by #65 stage 5 (2026-12-07, implementation; for
 the stage review). The fixed decisions of 4.6 (per-identity, per-family

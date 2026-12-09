@@ -1807,9 +1807,25 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         matches!(rule.destination, Selector::Docker(_))
             || matches!(rule.source, Selector::Docker(_))
     });
+    // A `docker:` source is matched by identity: it keeps the strict Docker
+    // gates. Any other consumer of Docker evidence reads publications,
+    // addresses and networks, so a container with no identity (the only gap
+    // of an otherwise complete observation) does not hide Docker from it, and
+    // counts as an anonymous identity of its own. A policy that consumes no
+    // Docker evidence at all skips the gates (#65 stage 6; owner decision
+    // 2026-12-09, tiers 1 and 2).
+    let docker_sources = input
+        .policy
+        .rules
+        .iter()
+        .any(|rule| matches!(rule.source, Selector::Docker(_)));
     if policy_needs_docker
-        && (docker_snapshot.completeness != crate::docker::Completeness::Complete
-            || docker_snapshot.outcome != crate::docker::CollectionOutcome::Complete)
+        && !(if docker_sources {
+            docker_snapshot.completeness == crate::docker::Completeness::Complete
+                && docker_snapshot.outcome == crate::docker::CollectionOutcome::Complete
+        } else {
+            docker_complete_except_identities(&docker_snapshot)
+        })
     {
         reasons.push(BlockReason::ObservationIncomplete {
             detail: "Docker observation is incomplete or unavailable".into(),
@@ -1863,9 +1879,14 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             unknowns.push(format!("host {dimension} coverage is incomplete"));
         }
     }
-    if docker_snapshot.containers.iter().any(|container| {
-        !container.observed_endpoints.is_empty() && container.logical_identity.is_none()
-    }) {
+    // A published endpoint without an identity blocks only a policy with a
+    // `docker:` source (matched by identity); every other policy reads it as
+    // an anonymous identity, or never reads Docker at all.
+    if docker_sources
+        && docker_snapshot.containers.iter().any(|container| {
+            !container.observed_endpoints.is_empty() && container.logical_identity.is_none()
+        })
+    {
         reasons.push(BlockReason::Unknown {
             detail: "an observed Docker endpoint has no resolved logical identity".into(),
         });
@@ -2759,6 +2780,16 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             &mut reasons,
             &mut unknowns,
         );
+    }
+    // A container with no identity is an anonymous identity of its own: the
+    // FORWARD rules of a published service match connections by host port
+    // and protocol, so one that publishes an overlapping tuple would be
+    // matched by the rule too (#65 stage 6, tier 2).
+    for detail in unidentified_publication_overlaps(&operations, &docker_snapshot) {
+        reasons.push(BlockReason::Unknown {
+            detail: detail.clone(),
+        });
+        unknowns.push(detail);
     }
     // Policy normalization normally orders rules, but the planner is also a
     // public seam and must not make its artifact depend on declaration order.
@@ -5581,18 +5612,111 @@ pub fn nat_local_ipv4(addresses: &[crate::host::InterfaceAddress]) -> Vec<ipnet:
     local
 }
 
-/// Whether a Docker observation is complete enough for the NAT Docker rule
-/// ([`translation_docker_refusal`]): complete, or partial only because some
-/// containers have no ManyFW or Compose identity (decided 2026-12-07 by the
-/// coordinator under the owner's delegation). The rule reads publications,
-/// container addresses, and networks, never identities, and an unidentified
-/// container's publications and addresses are read like any other's: every
-/// failure to read them is a diagnostic of its own (`InspectionFailed`,
-/// `MalformedContainer`, ...) that still refuses. So the only diagnostics
-/// and limitations must be `IdentityUnresolved`, and the networks must be
-/// observed completely. Every other consumer keeps its own completeness
-/// rule.
-pub fn docker_complete_for_translations(docker: &docker::DockerDiscoveryResult) -> bool {
+/// The FORWARD rules to a published Docker service whose host port,
+/// protocol and address overlap a publication of a container with no
+/// identity (an anonymous identity of its own, `container:<id>`): the rule
+/// would match that container's connections too.
+fn unidentified_publication_overlaps(
+    operations: &[PlanOperation],
+    docker: &docker::DockerDiscoveryResult,
+) -> Vec<String> {
+    let mut details = BTreeSet::new();
+    for operation in operations {
+        let PlanOperation::EnsureRule {
+            rule_id,
+            path: PacketPath::Forward,
+            destination: Selector::Docker(_),
+            publication: Some(docker::PublicationMechanism::Nat),
+            host_port: Some(host_port),
+            host_address,
+            family,
+            protocol,
+            action,
+            ..
+        } = operation
+        else {
+            continue;
+        };
+        let planned_address = (**host_address).filter(|address| !address.is_unspecified());
+        for container in docker.containers.iter().filter(|container| {
+            container.logical_identity.is_none()
+                && container.operational_status == docker::OperationalStatus::Running
+        }) {
+            let overlaps = container.observed_endpoints.iter().any(|endpoint| {
+                endpoint_protocol_matches(*protocol, endpoint.protocol)
+                    && endpoint.host.port == *host_port
+                    && {
+                        let endpoint_family = match endpoint.family {
+                            docker::IpFamily::Ipv4 => Some(AddressFamily::Ipv4),
+                            docker::IpFamily::Ipv6 => Some(AddressFamily::Ipv6),
+                            docker::IpFamily::Unspecified => endpoint.host.address.map(|address| {
+                                if address.is_ipv4() {
+                                    AddressFamily::Ipv4
+                                } else {
+                                    AddressFamily::Ipv6
+                                }
+                            }),
+                        };
+                        // A family Docker did not report is not ruled out.
+                        let in_family = |address: Option<IpAddr>, family: AddressFamily| {
+                            address.is_none_or(|address| {
+                                address.is_ipv4() == (family == AddressFamily::Ipv4)
+                            })
+                        };
+                        endpoint_family.is_none_or(|endpoint_family| {
+                            endpoint_family == *family
+                                && in_family(endpoint.host.address, endpoint_family)
+                                && match (planned_address, endpoint.host.address) {
+                                    (Some(left), Some(right)) => left == right,
+                                    _ => true,
+                                }
+                        })
+                    }
+            });
+            if overlaps {
+                details.insert(format!(
+                    "rule {rule_id}: host port {host_port} is also published by an unidentified container (container:{}), which this {} rule would match as well; label that container or change its port",
+                    container.instance.id,
+                    match action {
+                        Action::Allow => "allow",
+                        Action::Deny => "deny",
+                        Action::Reject => "reject",
+                    }
+                ));
+            }
+        }
+    }
+    details.into_iter().collect()
+}
+
+/// Whether the policy reads Docker evidence at all: a `docker:` selector, a
+/// schema v2 deny default (the forward exemption's bridges and the closures
+/// of the publications it closes), or a `[[nat]]` entry (the Docker
+/// collision rule). Every other policy plans, and is applied, without
+/// Docker.
+pub fn policy_consumes_docker_evidence(policy: &NormalizedPolicy) -> bool {
+    policy.rules.iter().any(|rule| {
+        matches!(rule.destination, Selector::Docker(_))
+            || matches!(rule.source, Selector::Docker(_))
+    }) || (policy.version == 2 && policy.default_action == Action::Deny)
+        || !policy.nat.is_empty()
+}
+
+/// Whether a Docker observation is complete enough for a consumer that reads
+/// publications, container addresses, and networks but never identities:
+/// complete, or partial only because some containers have no ManyFW or
+/// Compose identity. First decided 2026-12-07 by the coordinator for the NAT
+/// Docker rule ([`translation_docker_refusal`]); extended 2026-12-09 by the
+/// owner (#65 stage 6, tier 2) to the planner's Docker gate, Apply's
+/// revalidation, the deny-default closures, the FORWARD targets check, the
+/// dry run, and forward-check. An unidentified container's publications and
+/// addresses are read like any other's, as an anonymous identity of its own
+/// (`container:<id>`): every failure to read them is a diagnostic of its own
+/// (`InspectionFailed`, `MalformedContainer`, ...) that still refuses. So the
+/// only diagnostics and limitations must be `IdentityUnresolved`, and the
+/// networks must be observed completely. A `docker:` source keeps the strict
+/// rule: it is matched by identity.
+pub fn docker_complete_except_identities(docker: &docker::DockerDiscoveryResult) -> bool {
     if docker.outcome == docker::CollectionOutcome::Complete
         && docker.completeness == docker::Completeness::Complete
     {
@@ -5622,7 +5746,7 @@ pub fn docker_complete_for_translations(docker: &docker::DockerDiscoveryResult) 
 /// rule included), or a dnat target that is an observed container address
 /// or in an observed Docker network's subnets. Docker must be observed
 /// completely, or completely but for unidentified containers
-/// ([`docker_complete_for_translations`]); otherwise only a host where
+/// ([`docker_complete_except_identities`]); otherwise only a host where
 /// Docker is unavailable and none of whose interfaces (`interfaces`, `None`
 /// when not observed completely) looks like a Docker bridge is free of it.
 /// `None` for every other operation.
@@ -5643,7 +5767,7 @@ pub fn translation_docker_refusal(
     else {
         return None;
     };
-    if !docker_complete_for_translations(docker) {
+    if !docker_complete_except_identities(docker) {
         let unavailable = docker.outcome == docker::CollectionOutcome::Unavailable
             && docker
                 .networks

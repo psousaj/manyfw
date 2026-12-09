@@ -1204,11 +1204,12 @@ fn revalidate_forward_docker(
     // unchanged bridge, would be closed without being listed. Recompute
     // the list on live Docker; any difference is a stale plan.
     if bundle_has_forward_default(bundle) {
-        if !matches!(
-            current.outcome,
-            manyfw_core::docker::CollectionOutcome::Complete
-                | manyfw_core::docker::CollectionOutcome::Unavailable
-        ) {
+        if current.outcome != manyfw_core::docker::CollectionOutcome::Unavailable
+            && !nft_apply::docker_observed_completely(
+                current,
+                plan_consumes_docker_sources(&bundle.plan),
+            )
+        {
             return Err(
                 "live Docker cannot be observed completely, so the publications the FORWARD default closes cannot be revalidated; rediscover and re-plan"
                     .into(),
@@ -1241,10 +1242,9 @@ fn revalidate_forward_docker(
         return Ok(());
     }
     let observed = bundle.input.observation.docker();
-    if observed.completeness != manyfw_core::docker::Completeness::Complete
-        || current.completeness != manyfw_core::docker::Completeness::Complete
-        || observed.outcome != manyfw_core::docker::CollectionOutcome::Complete
-        || current.outcome != manyfw_core::docker::CollectionOutcome::Complete
+    let strict = plan_consumes_docker_sources(&bundle.plan);
+    if !nft_apply::docker_observed_completely(&observed, strict)
+        || !nft_apply::docker_observed_completely(current, strict)
         || observed.firewall_mode != current.firewall_mode
         || !docker_observations_match_for_forward(
             &observed,

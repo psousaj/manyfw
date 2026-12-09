@@ -747,7 +747,7 @@ Stage-2 re-audit of 99509e5 (2026-12-07):
 | H2: closures never "closed to every source" | `closures_follow_the_effective_first_match_forward_rules`, the closure-list planner test (`closed to forwarded traffic, except from the exempted container bridges (and traffic from this host)`) |
 | N-a: IPv6 local routes | `unknown_local_destinations_keep_the_native_wildcard_unverified` (either local table unread) |
 | N-b: drops keep refusing a wildcard behind Docker's raw drop | `only_an_allow_proves_the_raw_drop_disjoint_for_a_wildcard` |
-| An unidentified container still blocks a v2 plan | `an_unidentified_container_still_blocks_a_v2_plan` (the outcome from Docker discovery itself) |
+| An unidentified container alone no longer blocks a v2 plan (owner decision 2026-12-09); any other gap does | `an_unidentified_container_alone_no_longer_blocks_a_v2_plan` (the outcome from Docker discovery itself); core: `a_policy_that_consumes_no_docker_evidence_ignores_an_unidentified_container`, `a_docker_destination_rule_reads_an_unidentified_container_as_an_anonymous_identity`, `an_unidentified_container_overlapping_a_rule_s_publication_refuses_the_plan`; cli: `dry_run/unidentified_tests.rs` (closures, Apply's and the dry run's revalidation, `docker:` source stays strict), `forward_check/tests.rs` (FORWARD targets, `forward-check`) |
 
 `v2_wildcard_docker_allow_{nftables,iptables}` (production-recovery):
 the service publishes `-p 18082:8080` on every address from the default

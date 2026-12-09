@@ -681,13 +681,15 @@ fn an_allow_from_only_the_excluded_bridge_is_refused() {
     }
 }
 
-/// #65 stage-2 re-audit: an unidentified container (no ManyFW label, no
-/// Compose service) still blocks a v2 plan, even one that publishes nothing
-/// on a network of its own. The KVM harness labels its peer so its guest
-/// is fully identified; this keeps that label from hiding a relaxation.
-/// The outcome comes from Docker discovery itself.
+/// #65 stage-2 re-audit, relaxed by the owner decision of 2026-12-09 (stage
+/// 6, tier 2): an unidentified container (no ManyFW label, no Compose
+/// service), which makes Docker's discovery Partial for that reason alone,
+/// no longer blocks a v2 plan that reads publications, addresses and
+/// networks (it counts as an anonymous identity of its own); every other gap
+/// of the discovery still does. The KVM harness still labels its peer so its
+/// guest is fully identified. The outcome comes from Docker discovery itself.
 #[test]
-fn an_unidentified_container_still_blocks_a_v2_plan() {
+fn an_unidentified_container_alone_no_longer_blocks_a_v2_plan() {
     use manyfw_core::docker::{
         ContainerList, ContainerRecord, DockerDiscovery, DockerTransport, IdentityLabels,
         Limitation, TransportError,
@@ -753,8 +755,35 @@ fn an_unidentified_container_still_blocks_a_v2_plan() {
         docker
             .limitations
             .extend(discovered.limitations.iter().cloned());
-        input.observation =
-            manyfw_core::snapshot::ObservationSnapshot::compose(docker, input.observation.host());
+        docker
+            .diagnostics
+            .extend(discovered.diagnostics.iter().cloned());
+        let compose = |docker: &manyfw_core::docker::DockerDiscoveryResult,
+                       input: &PlannerInput| {
+            manyfw_core::snapshot::ObservationSnapshot::compose(
+                docker.clone(),
+                input.observation.host(),
+            )
+        };
+        // The identity gap alone: the plan is as applicable as without it.
+        let mut identity_gap = input.clone();
+        identity_gap.observation = compose(&docker, &input);
+        assert_eq!(
+            Planner::plan(&identity_gap).applicability,
+            PlanApplicability::Applicable,
+            "{}",
+            mode.name
+        );
+        // Any other gap still blocks.
+        docker.limitations.push(Limitation::InspectionFailed);
+        docker
+            .diagnostics
+            .push(manyfw_core::docker::DiscoveryDiagnostic {
+                code: manyfw_core::docker::DiagnosticCode::InspectionFailed,
+                message: "gap".into(),
+                instance_id: None,
+            });
+        input.observation = compose(&docker, &input);
         let plan = Planner::plan(&input);
         assert!(
             format!("{:?}", plan.applicability)
