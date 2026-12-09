@@ -388,27 +388,44 @@ v2_src_journal_has() {
     return 1
 }
 
-# The seconds the freshest live element of the owned set has left (nft lists
-# `expires` for a set with flags timeout): the lease the watcher last gave.
-v2_src_lease_left() {
-    vm_ssh sudo nft --json list table inet manyfw | python3 -c '
-import json, sys
-sets = [e["set"] for e in json.load(sys.stdin)["nftables"] if "set" in e]
+# Waits until the killed writer is really gone: the unit has no main process
+# and is no longer active or starting. Until then a refresh may still land,
+# so no lease sampled before is the last one.
+v2_src_wait_writer_gone() {
+    local name=$1 pid='' state=''
+    for _ in $(seq 1 "$(scaled 20)"); do
+        pid=$(vm_ssh systemctl show --property=MainPID --value manyfw-docker-sync.service) \
+            || die "cannot read the docker-sync main process: $name"
+        state=$(vm_ssh systemctl show --property=ActiveState --value manyfw-docker-sync.service) \
+            || die "cannot read the docker-sync state: $name"
+        if [[ "$pid" == 0 && "$state" != active && "$state" != activating ]]; then
+            printf 'MainPID=%s ActiveState=%s\n' "$pid" "$state" >"$evidence/$name-writer-gone.txt"
+            return 0
+        fi
+        sleep 0.5
+    done
+    die "the killed docker-sync writer did not exit (MainPID=$pid, $state): $name"
+}
+
+# The longest remaining lease among the set's live elements and the guest's
+# monotonic seconds (/proc/uptime), read in one guest call so both describe
+# the same instant, whatever the SSH round trip costs. Taken only after the
+# writer is confirmed gone: nothing can refresh a lease after it.
+v2_src_lease_and_uptime() {
+    vm_ssh sudo python3 -c '
+import json, subprocess, sys
+listing = json.loads(subprocess.run(
+    ["nft", "--json", "list", "table", "inet", "manyfw"],
+    check=True, capture_output=True, text=True).stdout)
+sets = [e["set"] for e in listing["nftables"] if "set" in e]
 if len(sets) != 1:
     raise SystemExit(f"expected one docker: source set, found {sets!r}")
 left = [e["elem"]["expires"] for e in sets[0].get("elem", [])
         if isinstance(e, dict) and "expires" in e.get("elem", {})]
 if not left:
     raise SystemExit("no live element with an expiry")
-print(max(left))'
-}
-
-# The guest's monotonic seconds (/proc/uptime), for timing that does not
-# depend on the host's clock or the SSH round trip's start.
-v2_src_guest_uptime() {
-    local line
-    line=$(vm_ssh cat /proc/uptime) || return 1
-    printf '%s' "${line%% *}"
+uptime = open("/proc/uptime", encoding="ascii").read().split()[0]
+print(max(left), uptime)'
 }
 
 # Holds systemd from restarting the service (a runtime drop-in), so the set
@@ -575,11 +592,18 @@ v2_docker_source_scenario() {
     v2_src_disable_stop_post || die "cannot mask the docker-sync ExecStopPost"
     v2_src_wait_elements "$name-service-expiry-filled" "$v2_src_readdressed"
     since=$(vm_ssh date '+%Y-%m-%d %H:%M:%S') || die "cannot read the guest clock"
-    lease=$(v2_src_lease_left) || die "cannot read the lease of the live element: $name"
-    killed_at=$(v2_src_guest_uptime) || die "cannot read the guest uptime: $name"
     vm_ssh sudo systemctl kill --signal=SIGKILL --kill-whom=main manyfw-docker-sync.service
+    # The writer must be gone before the lease is sampled: until it is, a
+    # refresh may still land and the sample would not be the last lease. One
+    # guest call then reads the remaining lease and the guest's clock.
+    v2_src_wait_writer_gone "$name-service-expired"
+    sample=$(v2_src_lease_and_uptime) \
+        || die "cannot sample the remaining lease and the guest clock: $name"
+    printf '%s\n' "$sample" >"$evidence/$name-service-expired-sample.txt"
+    lease=${sample%% *}
+    killed_at=${sample##* }
     v2_src_wait_elements_within "$name-service-expired" "" "$(scaled 50)"
-    empty_at=$(v2_src_guest_uptime) || die "cannot read the guest uptime: $name"
+    empty_at=$(vm_ssh cat /proc/uptime | cut -d' ' -f1) || die "cannot read the guest uptime: $name"
     # The set emptied by itself, when the last lease ran out: no earlier (a
     # flush would be faster), and no later than that lease plus a small
     # margin, and never past the fixed element timeout plus the margin. The

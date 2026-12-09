@@ -324,6 +324,12 @@ pub struct ContainerObservation {
     /// container without one, so their JSON is unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<ContainerAddress>,
+    /// Docker's names of the container (without the leading `/`), sorted:
+    /// `--network container:<name>` may name a container by it (#65 stage-5
+    /// re-audit). Never a service label or a replica key. Older snapshots
+    /// omit it, and then a name target cannot be resolved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -473,6 +479,9 @@ pub struct ContainerRecord {
     pub observed_at: u64,
     /// Every network attachment the inspection reports (#65 stage 5).
     pub network_addresses: Vec<ContainerAddressRecord>,
+    /// The container's names as Docker reports them (inspection and listing),
+    /// with or without the leading `/`.
+    pub names: Vec<String>,
 }
 
 /// Labels allowlisted by the Docker adapter before they cross the core boundary.
@@ -917,7 +926,22 @@ fn project(
         configured_publications,
         observed_endpoints,
         addresses,
+        names: container_names(&record.names),
     })
+}
+
+/// Docker's container names: the leading `/` removed, only names the adapter
+/// can match exactly kept, sorted and deduplicated.
+fn container_names(names: &[String]) -> Vec<String> {
+    let mut names = names
+        .iter()
+        .map(|name| name.trim_start_matches('/'))
+        .filter(|name| !name.contains('/') && valid_component(name))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// A container's network attachments, sorted; an unparsable address is a

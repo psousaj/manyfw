@@ -1068,3 +1068,95 @@ fn forward_check_reads_both_output_bounds_in_their_own_form() {
         }
     }
 }
+
+/// A container Docker failed to inspect is an evidence gap, not drift: the
+/// shared check says so (an enum, not an `Option`), Apply refuses both, and
+/// forward-check maps a gap to `unknown` for empty and for filled sets, while
+/// proven drift beside the same gap stays drift.
+#[test]
+fn an_inspection_failure_is_unknown_to_forward_check_and_a_refusal_to_apply() {
+    use crate::nft_apply::docker_sync::tests::{container, docker, links, listing, plan};
+    use manyfw_core::docker::{
+        CollectionOutcome, DiagnosticCode, DiscoveryDiagnostic, NetworkMode,
+    };
+    let plan = plan();
+    let empty = listing(&plan);
+    let filled = {
+        let mut filled = empty.clone();
+        for object in filled["nftables"].as_array_mut().unwrap() {
+            if let Some(set) = object.get_mut("set") {
+                set["elem"] = json!([{"elem":{"val":"172.21.0.5","timeout":30,"expires":9}}]);
+            }
+        }
+        filled
+    };
+    let failed = |observed: &mut DockerDiscoveryResult| {
+        observed.outcome = CollectionOutcome::Partial;
+        observed.diagnostics.push(DiscoveryDiagnostic {
+            code: DiagnosticCode::InspectionFailed,
+            message: "Docker inspection failed for an allowlisted instance".into(),
+            instance_id: Some("c-sidecar".into()),
+        });
+    };
+    let mut gap = docker(vec![container("docker:web", "c-web", "172.21.0.5")]);
+    failed(&mut gap);
+    // The shared check: a gap, with the reason.
+    let check = check_source_set_networks(&plan, &gap, &links(101)).unwrap();
+    assert!(
+        matches!(&check, SourceSetCheck::EvidenceGap(reason) if reason.contains("cannot be excluded")),
+        "{check:?}"
+    );
+    assert!(check.clone().refusal().is_some(), "Apply refuses a gap");
+    // forward-check: unknown with a filled set and with an empty one.
+    for (label, set) in [("filled", &filled), ("empty", &empty)] {
+        let report = check_confirmed_plan_and_sets(
+            Ok(Some(confirmed(plan.clone()))),
+            |_| Ok(()),
+            |plan| check_source_sets(plan, &gap, &links(101), Ok(Some(set.clone()))),
+            |_| panic!("not reached"),
+        );
+        assert_eq!(
+            report.status,
+            Status::Unknown,
+            "{label}: {:?}",
+            report.details
+        );
+        assert!(!report.is_success(), "{label}");
+        assert!(
+            report.details[0].contains("cannot be excluded"),
+            "{label}: {:?}",
+            report.details
+        );
+    }
+    // Proven drift beside the gap stays drift: the bridge was recreated.
+    let report = check_confirmed_plan_and_sets(
+        Ok(Some(confirmed(plan.clone()))),
+        |_| Ok(()),
+        |plan| check_source_sets(plan, &gap, &links(102), Ok(Some(filled.clone()))),
+        |_| panic!("not reached"),
+    );
+    assert_eq!(report.status, Status::Drifted, "{:?}", report.details);
+    assert!(matches!(
+        check_source_set_networks(&plan, &gap, &links(102)).unwrap(),
+        SourceSetCheck::Drift(_)
+    ));
+    // A running sharer whose target names no observed container, in a
+    // snapshot that reports no names, is a gap as well (it may be ours).
+    let mut unplaced = docker(vec![container("docker:web", "c-web", "172.21.0.5")]);
+    let mut sidecar = container("docker:proxy", "c-side", "172.21.0.77");
+    sidecar.addresses.clear();
+    sidecar.network_mode = NetworkMode::Container("web-main".into());
+    unplaced.containers.push(sidecar);
+    let check = check_source_set_networks(&plan, &unplaced, &links(101)).unwrap();
+    assert!(
+        matches!(&check, SourceSetCheck::EvidenceGap(reason) if reason.contains("not observed")),
+        "{check:?}"
+    );
+    let report = check_confirmed_plan_and_sets(
+        Ok(Some(confirmed(plan.clone()))),
+        |_| Ok(()),
+        |plan| check_source_sets(plan, &unplaced, &links(101), Ok(Some(filled.clone()))),
+        |_| panic!("not reached"),
+    );
+    assert_eq!(report.status, Status::Unknown, "{:?}", report.details);
+}

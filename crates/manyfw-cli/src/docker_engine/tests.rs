@@ -679,3 +679,24 @@ fn network_listing_projects_only_the_bridge_resolution_fields() {
             .is_none()
     );
 }
+
+/// A container's names (the inspection's `/name` and every name the listing
+/// shows) are collected without the slash, for `--network container:<name>`.
+#[test]
+fn container_names_come_from_the_inspection_and_the_listing() {
+    let mut named = inspection("container-1");
+    named.name = Some("/web-main".into());
+    let mut listed = summary("container-1");
+    listed.names = Some(vec!["/web-main".into(), "/alias".into()]);
+    let api = FakeApi {
+        summaries: vec![listed],
+        inspections: HashMap::from([("container-1".into(), Ok(named))]),
+        ..Default::default()
+    };
+    let result = DockerDiscovery::new(DockerEngineTransport::new(api), SystemClock).collect();
+    let container = &result.containers[0];
+    assert_eq!(
+        container.names,
+        vec!["alias".to_owned(), "web-main".to_owned()]
+    );
+}

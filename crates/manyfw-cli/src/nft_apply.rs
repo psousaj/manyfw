@@ -1864,7 +1864,7 @@ fn validate_live_forward_targets(plan: &TransactionPlan) -> TxResult<()> {
     let docker = discover_live_docker();
     let links = manyfw_linux::link_dumps();
     // The networks a `docker:` source's set is bound to (#65 stage 5).
-    if let Some(detail) = check_source_set_networks(plan, &docker, &links)? {
+    if let Some(detail) = check_source_set_networks(plan, &docker, &links)?.refusal() {
         return Err(backend_error(&detail));
     }
     if !plan_has_forward_rules(plan) {
@@ -1989,11 +1989,38 @@ pub(crate) fn plan_has_docker_sources(plan: &TransactionPlan) -> bool {
 /// network was removed or recreated, its bridge replaced or gone, or its
 /// subnets changed (the plan is stale: Apply refuses, `forward-check`
 /// reports drift); an error when they cannot be observed.
+/// What the shared revalidation of a plan's `docker:` source sets found
+/// (#65 stage-5 re-audit): the two outcomes that are not "holds" are not the
+/// same thing. Apply refuses both; `forward-check` reports drift for the
+/// first and `unknown` for the second.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SourceSetCheck {
+    /// Every planned network, bound, and namespace holds as planned.
+    Holds,
+    /// Something is proven different from the plan (a recreated network, a
+    /// bridge outside an exclusion, a zone naming a bridge, a sharer).
+    Drift(String),
+    /// The observation cannot show that it holds (a container Docker could
+    /// not inspect, a sharer whose target cannot be placed): not drift, and
+    /// not in sync either.
+    EvidenceGap(String),
+}
+
+impl SourceSetCheck {
+    /// Apply's reading: anything but `Holds` refuses, with the reason.
+    pub(crate) fn refusal(self) -> Option<String> {
+        match self {
+            Self::Holds => None,
+            Self::Drift(detail) | Self::EvidenceGap(detail) => Some(detail),
+        }
+    }
+}
+
 pub(crate) fn check_source_set_networks(
     plan: &TransactionPlan,
     docker: &manyfw_core::docker::DockerDiscoveryResult,
     links: &LiveLinks,
-) -> TxResult<Option<String>> {
+) -> TxResult<SourceSetCheck> {
     let operations = plan
         .operations
         .iter()
@@ -2001,7 +2028,7 @@ pub(crate) fn check_source_set_networks(
         .collect::<Vec<_>>();
     let sets = manyfw_core::backend::docker_source_sets(&operations);
     if sets.is_empty() {
-        return Ok(None);
+        return Ok(SourceSetCheck::Holds);
     }
     let (interfaces, addresses) = links.as_ref().map_err(|reason| {
         backend_error(&format!(
@@ -2022,7 +2049,7 @@ pub(crate) fn check_source_set_networks(
         if let Err(reason) =
             manyfw_core::backend::check_docker_source_networks(set, docker, interfaces, addresses)
         {
-            return Ok(Some(format!(
+            return Ok(SourceSetCheck::Drift(format!(
                 "docker: source {} (set {}): {reason}; rediscover, re-plan, bind, and Apply",
                 set.identity, set.name
             )));
@@ -2037,7 +2064,7 @@ pub(crate) fn check_source_set_networks(
             match manyfw_core::backend::forward_bound_violations(bound, docker) {
                 Ok(violations) if violations.is_empty() => {}
                 Ok(violations) => {
-                    return Ok(Some(format!(
+                    return Ok(SourceSetCheck::Drift(format!(
                         "docker: source {} (set {}): {}; rediscover, re-plan, bind, and Apply",
                         set.identity,
                         set.name,
@@ -2051,30 +2078,35 @@ pub(crate) fn check_source_set_networks(
                 }
             }
         }
-        // A container Docker could not observe may share the namespace of
-        // an admitted one, and one of another (or unresolved) identity that
-        // does would be admitted with it.
-        if let Some(reason) = manyfw_core::backend::namespace_evidence_gap(docker) {
-            return Ok(Some(format!(
-                "docker: source {} (set {}): {reason}; rediscover, re-plan, bind, and Apply",
-                set.identity, set.name
-            )));
-        }
-        // A container of another (or unresolved) identity that shares a
-        // namespace with the identity's containers would be admitted with
-        // them.
+        // Proven: a container of another (or unresolved) identity shares a
+        // namespace with the identity's containers (or an identity is
+        // ambiguous), and would be admitted with them.
         if let Some(reason) =
-            manyfw_core::backend::shared_namespace_conflicts(&set.identity, docker)
+            manyfw_core::backend::proven_shared_namespace_conflicts(&set.identity, docker)
                 .into_values()
                 .next()
         {
-            return Ok(Some(format!(
+            return Ok(SourceSetCheck::Drift(format!(
                 "docker: source {} (set {}): {reason}; a network namespace shared with another identity is refused",
                 set.identity, set.name
             )));
         }
     }
-    Ok(None)
+    // Only now, with nothing proven wrong: a check that rests on evidence
+    // Docker could not give. A container Docker could not observe may share
+    // the namespace of an admitted one, and a running sharer whose target
+    // names no observed container may be sharing one of ours.
+    for set in &sets {
+        if let Some(reason) = manyfw_core::backend::namespace_evidence_gap(docker)
+            .or_else(|| manyfw_core::backend::shared_namespace_gap(&set.identity, docker))
+        {
+            return Ok(SourceSetCheck::EvidenceGap(format!(
+                "docker: source {} (set {}): {reason}; rediscover, re-plan, bind, and Apply",
+                set.identity, set.name
+            )));
+        }
+    }
+    Ok(SourceSetCheck::Holds)
 }
 
 /// Whether the plan has a FORWARD rule bound to a Docker publication.

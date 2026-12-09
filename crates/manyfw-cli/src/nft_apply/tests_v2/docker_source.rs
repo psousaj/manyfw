@@ -604,18 +604,21 @@ fn a_new_apply_refuses_a_stale_docker_source_network() {
     };
     assert_eq!(
         check_source_set_networks(&plan, &docker(Some(networks("172.21.0.0/16"))), &links(101))
-            .unwrap(),
+            .unwrap()
+            .refusal(),
         None
     );
     let recreated =
         check_source_set_networks(&plan, &docker(Some(networks("172.21.0.0/16"))), &links(102))
             .unwrap()
+            .refusal()
             .unwrap();
     assert!(recreated.contains(&set.name), "{recreated}");
     assert!(recreated.contains("was recreated"), "{recreated}");
     assert!(
         check_source_set_networks(&plan, &docker(Some(networks("172.22.0.0/16"))), &links(101))
             .unwrap()
+            .refusal()
             .is_some()
     );
     assert!(check_source_set_networks(&plan, &docker(None), &links(101)).is_err());
@@ -1064,7 +1067,8 @@ fn a_new_apply_refuses_a_new_bridge_a_changed_network_id_and_a_shared_namespace(
             &docker(planned("web_net-id"), vec![web()]),
             &links(101)
         )
-        .unwrap(),
+        .unwrap()
+        .refusal(),
         None
     );
     // A Docker bridge created after planning: not in the frozen exclusion.
@@ -1077,6 +1081,7 @@ fn a_new_apply_refuses_a_new_bridge_a_changed_network_id_and_a_shared_namespace(
     ));
     let stale = check_source_set_networks(&plan, &docker(grown, vec![web()]), &links(101))
         .unwrap()
+        .refusal()
         .unwrap();
     assert!(
         stale.contains("br-fedcba987654 appeared after planning") && stale.contains("re-plan"),
@@ -1089,6 +1094,7 @@ fn a_new_apply_refuses_a_new_bridge_a_changed_network_id_and_a_shared_namespace(
         &links(101),
     )
     .unwrap()
+    .refusal()
     .unwrap();
     assert!(
         recreated.contains("has ID another-id now, not the planned web_net-id"),
@@ -1105,6 +1111,7 @@ fn a_new_apply_refuses_a_new_bridge_a_changed_network_id_and_a_shared_namespace(
         &links(101),
     )
     .unwrap()
+    .refusal()
     .unwrap();
     assert!(
         shared.contains("shares its network namespace with container c-proxy (docker:proxy)"),
@@ -1177,7 +1184,9 @@ fn a_new_apply_reads_a_zone_bound_and_refuses_an_unobserved_container() {
         let plan = zone_forward_plan(with_cidr);
         validate_plan_structure_against(&plan, &json!({"nftables":[]}), false).unwrap();
         assert_eq!(
-            check_source_set_networks(&plan, &observed(None), &links()).unwrap(),
+            check_source_set_networks(&plan, &observed(None), &links())
+                .unwrap()
+                .refusal(),
             None,
             "with_cidr {with_cidr}: the zone allow is not an empty exclusion"
         );
@@ -1188,6 +1197,7 @@ fn a_new_apply_reads_a_zone_bound_and_refuses_an_unobserved_container() {
             &links(),
         )
         .unwrap()
+        .refusal()
         .unwrap();
         assert!(
             stale.contains("destination zone's output interfaces"),
@@ -1199,7 +1209,8 @@ fn a_new_apply_reads_a_zone_bound_and_refuses_an_unobserved_container() {
             &observed(Some(network("late", "br-fedcba987654", "172.30.0.0/16"))),
             &links(),
         )
-        .unwrap();
+        .unwrap()
+        .refusal();
         assert_eq!(grown.is_some(), with_cidr, "{grown:?}");
         // A container Docker could not inspect: refused.
         let mut gap = observed(None);
@@ -1211,6 +1222,7 @@ fn a_new_apply_reads_a_zone_bound_and_refuses_an_unobserved_container() {
         });
         let refused = check_source_set_networks(&plan, &gap, &links())
             .unwrap()
+            .refusal()
             .unwrap();
         assert!(refused.contains("cannot be excluded"), "{refused}");
     }

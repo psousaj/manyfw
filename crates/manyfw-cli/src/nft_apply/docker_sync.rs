@@ -588,6 +588,14 @@ pub(crate) trait SyncHost {
     fn stop_requested(&mut self) -> bool {
         false
     }
+    /// Why this process should no longer run: the executable it runs is no
+    /// longer the installed one (replaced by an upgrade, or removed). The
+    /// watcher then empties the sets and exits so the init system starts the
+    /// installed build: an old watcher must not keep writing leases under the
+    /// semantics of a build that was replaced (a recovery-semantics handoff).
+    fn executable_replaced(&mut self) -> Option<String> {
+        None
+    }
     /// A monotonic reading (time since an arbitrary start): when elements
     /// were last refreshed. A fake drives the tests.
     fn monotonic(&mut self) -> Duration;
@@ -685,8 +693,7 @@ pub(crate) fn sync_once(
     }
     let now = host.monotonic();
     let due = refresh.due(now);
-    let age = now.saturating_sub(observed_at);
-    let result = sync_locked(host, &observation, due, age);
+    let result = sync_locked(host, &observation, due, observed_at);
     host.unlock();
     match result {
         Ok((written, leased)) => {
@@ -713,7 +720,7 @@ fn sync_locked(
     host: &mut impl SyncHost,
     observation: &Observation,
     refresh: bool,
-    age: Duration,
+    observed_at: Duration,
 ) -> TxResult<(bool, bool)> {
     let Some(listing) = host.owned_listing()? else {
         return Ok((false, true));
@@ -746,7 +753,14 @@ fn sync_locked(
     // Leases are anchored to the observation: from one older than the bound
     // nothing is added or refreshed (a container that went away while it was
     // collected is never admitted again), and each element's timeout is the
-    // fixed one less the observation's age.
+    // fixed one less the observation's age. The age is read here, as late as
+    // userspace can (after the listing, the verification, the validator, the
+    // record scan, and the decision, immediately before the batch is built
+    // and handed to nft), not when the lock was taken: those steps take time
+    // too. What is left unbounded is the kernel's commit instant after nft has
+    // the batch; the whole-second rounding up of the age is the only slack
+    // against it.
+    let age = host.monotonic().saturating_sub(observed_at);
     let lease = lease_timeout(age);
     if lease.is_none() && desired.values().any(|elements| !elements.is_empty()) {
         host.log(&format!(
@@ -758,23 +772,60 @@ fn sync_locked(
         return Ok((false, lease.is_some()));
     };
     host.submit(&document)?;
-    for (name, elements) in &desired {
-        if live.get(name) != Some(elements) {
-            host.log(&format!(
-                "synced {name}: {}",
-                if elements.is_empty() {
-                    "empty (nobody admitted)".to_owned()
-                } else {
-                    elements
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                }
-            ));
-        }
+    // What was submitted, not what was wanted: the lines are read back from
+    // the batch itself.
+    for line in describe_submission(&document) {
+        host.log(&line);
     }
     Ok((true, lease.is_some()))
+}
+
+/// One log line per element command of a submitted batch: the set, the verb
+/// (`deleted` / `added`), the addresses, and the lease an add carries. Read
+/// from the document handed to nft, so the log never shows a desired state
+/// that was not (or only partly) submitted, such as a stale observation's
+/// withheld adds.
+pub(crate) fn describe_submission(document: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<Value>(document) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for command in value["nftables"].as_array().into_iter().flatten() {
+        let Some((verb, object)) = command.as_object().and_then(|fields| fields.iter().next())
+        else {
+            continue;
+        };
+        let element = &object["element"];
+        let name = element["name"].as_str().unwrap_or("?");
+        let mut timeouts = BTreeSet::new();
+        let addresses = element["elem"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                if let Some(timeout) = item["elem"]["timeout"].as_u64() {
+                    timeouts.insert(timeout);
+                }
+                item["elem"]["val"].as_str().or_else(|| item.as_str())
+            })
+            .collect::<Vec<_>>();
+        let lease = timeouts
+            .iter()
+            .map(|timeout| format!("(lease {timeout} s)"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let lease = if lease.is_empty() {
+            lease
+        } else {
+            format!(" {lease}")
+        };
+        lines.push(format!(
+            "submitted {name}: {} {}{lease}",
+            if verb == "delete" { "deleted" } else { "added" },
+            addresses.join(", ")
+        ));
+    }
+    lines
 }
 
 /// The emergency flush under the lock, held: deletes every readable
@@ -922,15 +973,19 @@ pub(crate) fn watch(
     host: &mut impl SyncHost,
     mut subscribe: impl FnMut() -> Subscription,
     mut sleep: impl FnMut(Duration),
-) {
+) -> Option<String> {
     let mut failed_steps = 0;
     let mut refresh = Refresh::default();
     loop {
+        if let Some(reason) = host.executable_replaced() {
+            return handoff(host, &mut sleep, reason);
+        }
         if host.stop_requested() {
-            return stop(host, &mut sleep);
+            stop(host, &mut sleep);
+            return None;
         }
         let mut stream = match subscribe() {
-            Subscription::Stop => return,
+            Subscription::Stop => return None,
             Subscription::Unreachable(reason) => {
                 let reason = format!("Docker is unreachable: {reason}");
                 flush_until_done(host, &reason, &mut sleep);
@@ -942,8 +997,12 @@ pub(crate) fn watch(
         let mut pending = true;
         refresh.reset();
         loop {
+            if let Some(reason) = host.executable_replaced() {
+                return handoff(host, &mut sleep, reason);
+            }
             if host.stop_requested() {
-                return stop(host, &mut sleep);
+                stop(host, &mut sleep);
+                return None;
             }
             if pending {
                 let step = sync_once(host, None, &mut refresh);
@@ -956,10 +1015,11 @@ pub(crate) fn watch(
             };
             let event = stream.next(wait);
             if host.stop_requested() {
-                return stop(host, &mut sleep);
+                stop(host, &mut sleep);
+                return None;
             }
             match event {
-                Event::Stop => return,
+                Event::Stop => return None,
                 Event::Activity | Event::Idle => pending = true,
                 Event::Broken(reason) => {
                     let reason = format!("the Docker event stream broke: {reason}");
@@ -970,6 +1030,23 @@ pub(crate) fn watch(
             }
         }
     }
+}
+
+/// The executable was replaced (an upgrade): the sets are emptied, and the
+/// reason is returned so the process exits non-zero and the init system
+/// starts the installed build, which refills them from a fresh observation.
+fn handoff(
+    host: &mut impl SyncHost,
+    sleep: &mut impl FnMut(Duration),
+    reason: String,
+) -> Option<String> {
+    host.log(&format!(
+        "manyfw docker-sync: {reason}; emptying the docker: source sets and exiting so the installed build runs"
+    ));
+    if let Err(error) = flush_sets(host, "executable replaced", sleep) {
+        host.log(&format!("CRITICAL: {error}"));
+    }
+    Some(reason)
 }
 
 /// A stop signal: the sets are emptied before the process exits (the init
@@ -1043,6 +1120,55 @@ fn flush_until_done(host: &mut impl SyncHost, reason: &str, sleep: &mut impl FnM
     host.log(&format!(
         "CRITICAL: could not flush the docker: source sets ({reason}); retrying after reconnecting"
     ));
+}
+
+/// The (device, inode) of a file, following links.
+fn file_identity(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+/// Whether the executable a process runs is still the installed file: its
+/// `/proc/self/exe` link target (the path it was started from, with
+/// ` (deleted)` appended by the kernel once the file was unlinked), the
+/// identity of the image it runs, and the identity of whatever the path is
+/// now. An in-place `install` writes a new file and renames it over the path
+/// (the old inode is unlinked), so either signal shows it. The recovery
+/// worker's executable check is the model; this one only decides whether to
+/// stop, never whether to trust.
+pub(crate) fn executable_replacement(
+    link_target: &std::path::Path,
+    running: std::io::Result<(u64, u64)>,
+    installed: std::io::Result<(u64, u64)>,
+) -> Option<String> {
+    let target = link_target.to_string_lossy();
+    if let Some(path) = target.strip_suffix(" (deleted)") {
+        return Some(format!(
+            "the executable this process runs ({path}) was replaced or removed"
+        ));
+    }
+    match (running, installed) {
+        (Ok(running), Ok(installed)) if running == installed => None,
+        (Ok(_), Ok(_)) => Some(format!(
+            "the installed executable {target} is not the one this process runs (it was replaced)"
+        )),
+        (_, Err(error)) => Some(format!(
+            "the installed executable {target} cannot be read ({error})"
+        )),
+        (Err(error), _) => Some(format!(
+            "the executable this process runs cannot be identified ({error})"
+        )),
+    }
+}
+
+/// [`executable_replacement`] for this process.
+fn this_executable_replaced() -> Option<String> {
+    let link = std::fs::read_link("/proc/self/exe").ok()?;
+    executable_replacement(
+        &link,
+        file_identity(std::path::Path::new("/proc/self/exe")),
+        file_identity(&link),
+    )
 }
 
 /// Set by SIGTERM and SIGINT: the watcher empties the sets and exits.
@@ -1127,6 +1253,9 @@ impl SyncHost for LiveHost {
     fn stop_requested(&mut self) -> bool {
         STOP.load(Ordering::SeqCst)
     }
+    fn executable_replaced(&mut self) -> Option<String> {
+        this_executable_replaced()
+    }
     fn monotonic(&mut self) -> Duration {
         static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         START.get_or_init(Instant::now).elapsed()
@@ -1198,8 +1327,9 @@ pub(crate) fn run_watch() -> TxResult<()> {
                 Err(reason) => Subscription::Unreachable(reason),
             },
             interruptible_sleep,
-        );
-    })
+        )
+    })?
+    .map_or(Ok(()), |reason| Err(backend_error(&reason)))
 }
 
 /// `manyfw docker-sync --flush`: the one-shot the init systems run after

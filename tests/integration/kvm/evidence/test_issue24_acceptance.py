@@ -1084,8 +1084,22 @@ class RecoverySuiteContractTests(unittest.TestCase):
         # expiry is timed on the guest's clock against the last lease.
         self.assertNotIn('--since "$since" >"$evidence/$name-service-expired-docker-sync.log" 2>&1 || true', library)
         self.assertNotRegex(library, r'--output=cat --lines=200 >[^\n]*\|\| true')
-        self.assertIn('v2_src_lease_left', library)
-        self.assertIn('v2_src_guest_uptime', library)
+        # The lease and the guest clock are sampled in one guest call only
+        # after the writer is confirmed gone (a refresh cannot land after the
+        # sample), never before the kill.
+        self.assertIn('v2_src_wait_writer_gone "$name-service-expired"', library)
+        self.assertIn('v2_src_lease_and_uptime', library)
+        self.assertNotIn('v2_src_lease_left', library)
+        self.assertNotIn('v2_src_guest_uptime', library)
+        self.assertLess(
+            library.index('v2_src_wait_writer_gone "$name-service-expired"'),
+            library.index('sample=$(v2_src_lease_and_uptime)'),
+        )
+        self.assertLess(
+            library.index('sample=$(v2_src_lease_and_uptime)'),
+            library.index('v2_src_wait_elements_within "$name-service-expired"'),
+        )
+        self.assertIn('MainPID', library)
         self.assertIn('service-expired-timing.json', library)
         self.assertIn('lease - 3.0 <= elapsed <= lease + margin', library)
         for target in ('host', 'backend'):

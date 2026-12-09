@@ -857,7 +857,9 @@ beyond them:
   (type, `flags timeout`, the timeout, no other field), and each is
   referenced, and only, by ManyFW's own INPUT/FORWARD accepts (a
   `manyfw-rule-v1-` comment and an accept verdict). Anything else is
-  refused: zero submissions, a non-zero exit, and the reason (not retried).
+  refused with the reason and zero submissions: `--flush` exits non-zero
+  without a retry; the watcher logs it, submits nothing and tries again on its
+  next step (counted toward the three failed steps).
   A listing with no `docker_src_*` set has nothing to empty.
 - Re-audit of 143c1b3 (2026-12-09, coordinator decisions). (1) One reference
   validator guards every deletion path, the ordinary watcher step included
@@ -886,7 +888,9 @@ beyond them:
   observation (below). (5) The network id is optional in storage so `chains-
   v9` history stays readable (still fenced by the semantics); required for
   new plans. The v9-to-v10 handoff: v10 never writes into an untimed v9 set;
-  the operator removes the v9 table and applies with v10. (6) The planner's
+  the operator drains the v9 watcher, verifies ownership (marker, sets only
+  referenced by ManyFW accepts) before removing the v9 table, re-plans and
+  applies with v10. (6) The planner's
   two output-bound forms are kept (negative bridge list, positive zone
   outputs) and checked in their own form. (7) forward-check needs complete
   Docker evidence before `in_sync`. (8) Observation-anchored leases: the
@@ -1073,6 +1077,20 @@ version bump (0.5.0, #59).
   OpenRC's `stop_post` and respawn) only empty the sets sooner. Container-
   to-host flows an allow admits are cut for as long as the lock is held
   against docker-sync beyond that timeout (availability, never exposure).
+- Re-audit of 810b34b (2026-12-09). (1) The observation's age is read as late
+  as userspace can, immediately before the batch is built, not at the lock;
+  the commit instant after `nft` has the batch is unbounded and the ceil of
+  the age is the only slack. (2) `container:<target>` resolves by exact ID,
+  exact name, then ID prefix (>= 4), never by service label or replica key;
+  paused and restarting containers stay in the namespace graph; an unplaced
+  running sharer withholds the identity unless provably not ours. (3) One
+  check distinguishes drift (Apply refuses, `forward-check` drifted) from an
+  evidence gap (Apply refuses, `forward-check` unknown). (4) Upgrades stop and
+  drain the watcher first; a watcher whose executable was replaced empties the
+  sets and exits non-zero (inode/` (deleted)` check). (5) docker-sync logs the
+  batch it submitted, not the desired state. (6) The KVM lease evidence
+  confirms the writer exited, then samples the remaining lease and the guest
+  clock in one guest call.
 - A foreign translation added later on a ManyFW NAT port is shadowed by
   ManyFW and visible only through `status`.
 - Cloud security groups, upstream NAT, re-injection/VRF (#55 decision 4) and

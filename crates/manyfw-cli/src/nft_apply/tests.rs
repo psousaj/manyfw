@@ -423,6 +423,7 @@ pub(super) fn forward_target_observation(
         },
         firewall_mode: DockerFirewallMode::Iptables,
         containers: vec![ContainerObservation {
+            names: Vec::new(),
             addresses: Vec::new(),
             logical_identity: Some(LogicalIdentity {
                 value: "docker:web".into(),

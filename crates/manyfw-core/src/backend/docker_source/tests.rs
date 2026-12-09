@@ -40,6 +40,7 @@ fn container(
     attachments: &[(&str, &str)],
 ) -> docker::ContainerObservation {
     docker::ContainerObservation {
+        names: Vec::new(),
         logical_identity: identity.map(|value| docker::LogicalIdentity {
             value: value.into(),
             source: docker::IdentitySource::ManyfwLabel,
@@ -755,23 +756,178 @@ fn an_ambiguous_container_target_withholds_every_candidate() {
         elements,
         BTreeSet::from(["172.21.0.7".parse::<IpAddr>().unwrap()])
     );
-    // An ambiguous replica key is ambiguous too.
-    let mut left = container(Some("docker:web"), "x1", &[("web_net", "172.21.0.5")]);
-    let mut right = container(Some("docker:web"), "x2", &[("web_net", "172.21.0.9")]);
-    left.instance.replica_key = "twin".into();
-    right.instance.replica_key = "twin".into();
-    let mut sidecar = container(Some("docker:proxy"), "c-side", &[]);
-    sidecar.network_mode = docker::NetworkMode::Container("twin".into());
-    let docker = observed(vec![left, right, sidecar]);
+}
+
+fn named(
+    mut container: docker::ContainerObservation,
+    names: &[&str],
+) -> docker::ContainerObservation {
+    container.names = names.iter().map(|name| (*name).to_owned()).collect();
+    container
+}
+
+/// `container:<target>` resolves as Docker resolves a container reference:
+/// an exact ID, else an exact name, else an ID prefix; never a service label
+/// or a replica key (#65 stage-5 re-audit).
+#[test]
+fn a_container_target_is_an_id_or_a_name_never_a_label_or_replica_key() {
+    let (interfaces, addresses) = links(101);
+    let set = planned();
+    // web's container is named `web-main` (its service label says `web`).
+    let web = || {
+        let mut web = named(
+            container(
+                Some("docker:web"),
+                "aaaa1111bbbb",
+                &[("web_net", "172.21.0.5")],
+            ),
+            &["web-main"],
+        );
+        web.instance.replica_key = "web".into();
+        web
+    };
+    let other = || {
+        let mut other = named(
+            container(
+                Some("docker:web"),
+                "cccc2222dddd",
+                &[("web_net", "172.21.0.9")],
+            ),
+            &["web-2"],
+        );
+        other.instance.replica_key = "web".into();
+        other
+    };
+    let sidecar = |target: &str| {
+        let mut sidecar = named(
+            container(Some("docker:proxy"), "eeee3333ffff", &[]),
+            &["proxy"],
+        );
+        sidecar.network_mode = docker::NetworkMode::Container(target.into());
+        sidecar
+    };
+    let admitted_of = |docker: &docker::DockerDiscoveryResult| match desired_set_elements(
+        &set,
+        docker,
+        &interfaces,
+        &addresses,
+        &[],
+    ) {
+        SetElements::Admit { elements, .. } => elements,
+        other => panic!("{other:?}"),
+    };
+    let both = BTreeSet::from([
+        "172.21.0.5".parse::<IpAddr>().unwrap(),
+        "172.21.0.9".parse::<IpAddr>().unwrap(),
+    ]);
+    // By name: a name distinct from the service label binds the sidecar to the
+    // one container that bears it, and only that one is withheld.
+    let by_name = observed(vec![web(), other(), sidecar("web-main")]);
+    assert_eq!(
+        admitted_of(&by_name),
+        BTreeSet::from(["172.21.0.9".parse::<IpAddr>().unwrap()])
+    );
+    assert!(plan_docker_source_sets("web", &by_name, &interfaces, &addresses).is_err());
+    // A leading slash is not part of a name, and a target never matches one.
+    assert_eq!(
+        admitted_of(&observed(vec![web(), other(), sidecar("web-2")])),
+        BTreeSet::from(["172.21.0.5".parse::<IpAddr>().unwrap()])
+    );
+    // By exact id, and by unique id prefix.
+    for target in ["aaaa1111bbbb", "aaaa1"] {
+        assert_eq!(
+            admitted_of(&observed(vec![web(), other(), sidecar(target)])),
+            BTreeSet::from(["172.21.0.9".parse::<IpAddr>().unwrap()]),
+            "{target}"
+        );
+    }
+    // A misleading label: `web` is both containers' service label and replica
+    // key but the name of neither, so the sidecar is bound to neither (it
+    // names a container that is not observed, which every observed
+    // container's reported names prove it is not one of ours).
+    let misleading = observed(vec![web(), other(), sidecar("web")]);
+    assert_eq!(admitted_of(&misleading), both);
+    assert!(plan_docker_source_sets("web", &misleading, &interfaces, &addresses).is_ok());
+    // The same target with a snapshot that carries no names proves nothing:
+    // it may be one of ours, so every container of the identity is withheld.
+    let mut nameless = misleading.clone();
+    for container in &mut nameless.containers {
+        container.names.clear();
+    }
+    assert!(admitted_of(&nameless).is_empty());
+    assert!(plan_docker_source_sets("web", &nameless, &interfaces, &addresses).is_err());
+    // A full-length id that no observed container has is provably not ours,
+    // names or not.
+    let absent = "0".repeat(64);
+    let mut absent_target = observed(vec![web(), other(), sidecar(&absent)]);
+    for container in &mut absent_target.containers {
+        container.names.clear();
+    }
+    assert_eq!(admitted_of(&absent_target), both);
+    // Docker's precedence: an exact id beats a name that is also an id prefix.
+    let mut tricky = web();
+    tricky.names = vec!["cccc2222".into()];
+    let docker = observed(vec![tricky, other(), sidecar("cccc2222dddd")]);
+    assert_eq!(
+        admitted_of(&docker),
+        BTreeSet::from(["172.21.0.5".parse::<IpAddr>().unwrap()])
+    );
+}
+
+/// A paused container in the middle of a chain keeps its namespace and joins
+/// its ends: the owner of a namespace shared through it is withheld.
+#[test]
+fn a_paused_intermediate_node_stays_in_the_namespace_graph() {
+    let (interfaces, addresses) = links(101);
+    let set = planned();
+    let web = named(
+        container(
+            Some("docker:web"),
+            "aaaa1111bbbb",
+            &[("web_net", "172.21.0.5")],
+        ),
+        &["web-main"],
+    );
+    // M (paused, another identity) joins web's namespace; S joins M's.
+    let mut middle = named(container(Some("docker:tools"), "mmmm0000", &[]), &["tools"]);
+    middle.network_mode = docker::NetworkMode::Container("web-main".into());
+    let mut end = named(
+        container(Some("docker:proxy"), "eeee3333ffff", &[]),
+        &["proxy"],
+    );
+    end.network_mode = docker::NetworkMode::Container("tools".into());
+    for lifecycle in [
+        docker::LifecycleState::Running,
+        docker::LifecycleState::Paused,
+        docker::LifecycleState::Restarting,
+    ] {
+        let mut paused = middle.clone();
+        paused.lifecycle = lifecycle;
+        paused.operational_status = match lifecycle {
+            docker::LifecycleState::Running => docker::OperationalStatus::Running,
+            docker::LifecycleState::Paused => docker::OperationalStatus::Paused,
+            _ => docker::OperationalStatus::Restarting,
+        };
+        let docker = observed(vec![web.clone(), paused, end.clone()]);
+        let SetElements::Admit { elements, refused } =
+            desired_set_elements(&set, &docker, &interfaces, &addresses, &[])
+        else {
+            panic!("admits");
+        };
+        assert!(elements.is_empty(), "{lifecycle:?}: {refused:?}");
+        assert!(
+            plan_docker_source_sets("web", &docker, &interfaces, &addresses).is_err(),
+            "{lifecycle:?}"
+        );
+    }
+    // A stopped intermediate has no namespace to join: the chain is cut.
+    let mut stopped = middle.clone();
+    stopped.lifecycle = docker::LifecycleState::Exited;
+    stopped.operational_status = docker::OperationalStatus::Stopped;
+    let docker = observed(vec![web, stopped, end]);
     assert_eq!(
         desired_set_elements(&set, &docker, &interfaces, &addresses, &[]),
-        SetElements::Admit {
-            elements: BTreeSet::new(),
-            refused: vec![
-                "container x1 shares its network namespace with container c-side (docker:proxy): not admitted".into(),
-                "container x2 shares its network namespace with container c-side (docker:proxy): not admitted".into(),
-            ]
-        }
+        admitted(&["172.21.0.5"])
     );
 }
 

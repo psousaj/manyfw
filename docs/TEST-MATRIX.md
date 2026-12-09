@@ -972,7 +972,7 @@ the suite's cleanup) so the containers survive the daemon stop.
 | `v2_docker_source_daemon_stop_flushes` | production-recovery | Docker stopped (`docker.socket` and `docker.service`; its containers kept by live-restore): docker-sync empties the set and stays active, and the allowed container is denied both destinations; Docker started again: the set is refilled and the verdicts hold | Pending |
 | `v2_docker_source_service_stop_flushes` | production-recovery | `systemctl stop manyfw-docker-sync` (SIGTERM): the set is emptied (the watcher's flush, in the journal) and the allowed container is denied both destinations; the service started again: the set is refilled and the verdicts hold | Pending |
 | `v2_docker_source_service_kill_flushes` | production-recovery | SIGKILL of the service's main process with `Restart=` held off by a runtime drop-in: the unit's result is `signal`, the set is emptied by `ExecStopPost`'s `docker-sync --flush` (in the journal; the watcher ran nothing) and the allowed container is denied both destinations; restart policy restored, service started: the set is refilled | Pending |
-| `v2_docker_source_service_kill_expires_without_flush` | production-recovery | The unit's `ExecStopPost=` masked and `Restart=` held off by runtime drop-ins, the main process killed (SIGKILL): the unit's result is `signal`, nothing can flush (the journal since the kill shows none), and the set still empties on its own within the element timeout (30 s) plus a margin, kernel-enforced; the allowed container is then denied both destinations; units restored, service started: the set is refilled | Pending |
+| `v2_docker_source_service_kill_expires_without_flush` | production-recovery | The unit's `ExecStopPost=` masked and `Restart=` held off by runtime drop-ins, the main process killed (SIGKILL): the unit's result is `signal`, nothing can flush (the journal since the kill shows none); with the writer confirmed gone, one guest call samples the set's remaining lease and the guest's monotonic clock, and the set empties on its own by that sample's remaining lease plus a margin, kernel-enforced (not a lease read before the kill); the allowed container is then denied both destinations; units restored, service started: the set is refilled | Pending |
 | `v2_docker_source_checkpoint_rollback` | production-recovery | With the plan confirmed (the checkpoint now declares the set), the v1 baseline left unconfirmed removes the set while pending; at its deadline the confirmed table is restored with the set declared and its rules, equal to the confirmed listing with the set's elements excluded (the checkpoint never holds them), and docker-sync refills it; the suite then returns to its v1 baseline | Pending |
 
 The two service marks cover audit H1 (a stale element admits): the stop and
@@ -983,6 +983,18 @@ also accepts the flush path's batches (element deletes only, one command per
 set; `test_accepts_only_the_owned_docker_source_sets_and_their_elements`),
 and the contract test pins the packaged units' stop hooks
 (`test_the_packaged_docker_sync_units_empty_the_sets_when_the_service_ends`).
+
+Local coverage for the stage-5 re-audit of 810b34b
+(`crates/manyfw-cli/src/nft_apply/docker_sync/tests.rs`, `forward_check/tests.rs`,
+`crates/manyfw-core/src/backend/docker_source/tests.rs`): the observation age
+is read just before the batch (a 15 s record or listing delay adds nothing to
+an initially empty set, an 8 s one leases to observation + 30 s);
+`container:` targets resolve by ID, name and ID prefix, never by label, with a
+paused intermediate node and an unplaced sharer withholding; an inspection
+failure is `unknown` in `forward-check` for empty and filled sets and a refusal
+in Apply, while proven drift stays drift; a watcher whose executable was
+replaced empties the sets and returns non-zero (and the inode/` (deleted)`
+check itself); the log shows the submitted batch.
 
 The production batch validator accepts the owned sets' declarations
 (`docker_src_<16 hex>_v4`/`_v6`, exactly `ipv4_addr`/`ipv6_addr`) and

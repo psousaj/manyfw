@@ -663,6 +663,7 @@ fn attach_docker_endpoint(input: &mut PlannerInput, mechanism: docker::Publicati
     docker_observation
         .containers
         .push(docker::ContainerObservation {
+            names: Vec::new(),
             addresses: Vec::new(),
             logical_identity: Some(docker::LogicalIdentity {
                 value: "docker:web".into(),
@@ -730,6 +731,7 @@ fn planner_golden_input(name: &str) -> PlannerInput {
             docker_observation
                 .containers
                 .push(docker::ContainerObservation {
+                    names: Vec::new(),
                     addresses: Vec::new(),
                     logical_identity: Some(docker::LogicalIdentity {
                         value: "docker:web".into(),
@@ -3925,6 +3927,7 @@ fn v2_deny_default_lists_the_publications_it_closes() {
 
 fn host_network_container() -> docker::ContainerObservation {
     docker::ContainerObservation {
+        names: Vec::new(),
         addresses: Vec::new(),
         logical_identity: Some(docker::LogicalIdentity {
             value: "docker:hostnet".into(),
@@ -4652,6 +4655,7 @@ fn closures_use_one_attachment_at_a_time_and_the_emitted_rule_order() {
     // Two attachments: 172.20.0.5 on `front` (br-front), 172.21.0.5 on
     // `back` (br-back).
     docker.containers = vec![ContainerObservation {
+        names: Vec::new(),
         addresses: Vec::new(),
         logical_identity: Some(LogicalIdentity {
             value: "docker:multi".into(),

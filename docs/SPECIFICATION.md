@@ -1116,7 +1116,14 @@ that observation began (the collection and any wait for the transaction lock
 included) and rounded up to whole seconds, so a lease never outlives its
 observation by more than the fixed 30 seconds. docker-sync refuses to add or
 refresh anything from an observation older than 10 seconds (it still deletes
-what is no longer wanted), schedules the next refresh 10 seconds after the
+what is no longer wanted), and it reads the observation's age as late as
+userspace can: immediately before it builds the batch and hands it to `nft`,
+after the listing, the ownership validator, and the transaction-record scan
+(not when the lock was taken), so a slow step after the lock counts against
+the lease and an empty set is not filled from an observation that went stale
+meanwhile. The instant the kernel commits the batch after `nft` has it is not
+bounded by userspace; the whole-second rounding up of the age is the only slack
+against it, schedules the next refresh 10 seconds after the
 observation began (so a slow collection is part of the budget), and refreshes
 immediately after it takes a lock that was contended. A refresh deletes and
 adds the same element again in one atomic batch, which nft either applies
@@ -1151,8 +1158,10 @@ accept that mentions it exactly once, as a positive same-family
 source-address lookup (`ip saddr @set`, `ip6 saddr @set` for a v6 set; never
 negated, never another field or header, never nested), at least one rule
 doing so. Anything else (a drop that uses the set, a negated lookup, a
-foreign marker, an untimed set) is refused with the reason: zero submissions,
-a non-zero exit, no retry. `--watch` and `--flush` need root, the marked KVM
+foreign marker, an untimed set) is refused with the reason and zero
+submissions: `--flush` exits non-zero and does not retry (it cannot change the
+answer); the watcher logs the refusal, submits nothing, and tries again on its
+next step (each refused step counts toward the three failed steps). `--watch` and `--flush` need root, the marked KVM
 guest, and a trusted recovery store (`--flush` verifies it read only;
 `--watch` creates and secures it) before anything else: a failed gate creates
 and takes no lock and submits nothing. All of it writes only `delete element`
@@ -1170,15 +1179,38 @@ the replacement receiving one `add element` of an address ManyFW had decided
 to admit; deletes and refreshes fail the whole batch unless the replacement
 holds the very same element. The effect lasts at most the element timeout.
 
+**Evidence gap versus drift.** The shared revalidation of a plan's sources
+distinguishes proven drift (a recreated network, a bridge outside an
+exclusion, a zone naming a bridge, a proven shared namespace) from
+insufficient evidence (a container Docker could not inspect, a sharer whose
+target cannot be placed). Apply refuses both. `forward-check` reports drift
+for the first and `unknown` for the second, whether the sets are empty or
+filled; drift proven alongside a gap stays drift.
+
+**Upgrade handoff (any `docker-sync` build change, `chains-v9` included).**
+Stop and drain the running watcher before installing the new binary
+(`systemctl stop manyfw-docker-sync` / `rc-service manyfw-docker-sync stop`:
+SIGTERM empties the sets, then the stop hook runs `--flush`), install, then
+start it. As a backstop the watcher checks on every loop that the executable it
+runs is still the installed file (the `/proc/self/exe` link not ` (deleted)`,
+its inode equal to the path's, as the recovery worker checks its own); when it
+is not, it empties the sets, logs the reason and exits non-zero so the init
+system starts the installed build. An old watcher therefore never keeps
+writing leases under replaced semantics.
+
 **Upgrade from `chains-v9`.** Records written by a `chains-v9` build stay
 readable (the planned network's `id` is optional in storage; required of every
 new plan and admission) and are fenced by the recovery semantics: never
 recovered or synced by v10. A live `chains-v9` table declares its set without
 `flags timeout`, which v10 refuses to write into (the step, the fallback, and
 `--flush` all refuse, and Apply refuses a table it cannot verify as owned):
-the handoff is that the operator removes the v9 table (disable or roll back
-with the v9 build, or delete `inet manyfw` in the disposable guest) and
-applies the plan with the v10 build, which declares the timed sets.
+the handoff is that the operator drains the v9 watcher (above), verifies the
+table is ManyFW's (the `manyfw-owner-v1` marker; every `docker_src_*` set
+referenced only by ManyFW's own accepts) before removing it (disable or roll
+back with the v9 build, or delete `inet manyfw` in the disposable guest; never
+a table that is not provably ManyFW's), re-plans with the v10 build (the
+stored v9 plan is fenced, its records stay readable), and applies it, which
+declares the timed sets.
 
 **Drift the sets and the plan must notice.** A FORWARD allow keeps its traffic
 off Docker's bridges in one of two forms, each checked in its own form: the
@@ -1201,10 +1233,17 @@ container with `--network container:<id>` that shares an admitted identity's
 network namespace (transitively) with a different or unresolved identity is
 refused at planning, withheld by docker-sync (a sharer appearing after Apply
 included), and `drifted` in `forward-check`; one that shares the namespace
-of a container that is not observed is refused too. A target resolves only
-when it identifies exactly one container (an exact ID, else a unique ID
-prefix or replica key); an ambiguous target joins the sharer to every
-candidate. A container whose identity Docker reports as conflicting or
+of a container that is not observed is refused too. A `container:<target>`
+resolves as Docker resolves a container reference: an exact container ID, else
+an exact container name (Docker's names, collected at discovery, without the
+leading `/`), else an ID prefix of at least four characters; never a service
+label or replica key, which name no container. An ambiguous target joins the
+sharer to every candidate, and a paused or restarting container (it keeps its
+namespace) stays in the graph as an intermediate node. A running sharer whose
+target names no observed container is missing evidence: unless the target is a
+full 64-character ID or every observed container reported its names (proof it
+is not one of ours), every container of the identity is withheld and
+`forward-check` is `unknown`. A container whose identity Docker reports as conflicting or
 duplicated counts as another identity throughout its connected namespace,
 whatever label selected it, so the whole namespace is withheld (an unaffected
 replica elsewhere stays admitted). Docker's ID of each

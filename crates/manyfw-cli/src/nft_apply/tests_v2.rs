@@ -937,6 +937,7 @@ fn published_containers(
         })
         .collect();
     ContainerObservation {
+        names: Vec::new(),
         addresses: Vec::new(),
         logical_identity: Some(LogicalIdentity {
             value: "docker:web".into(),

@@ -146,6 +146,7 @@ pub(crate) fn listing(plan: &TransactionPlan) -> Value {
 
 pub(crate) fn container(identity: &str, id: &str, address: &str) -> ContainerObservation {
     ContainerObservation {
+        names: Vec::new(),
         logical_identity: Some(LogicalIdentity {
             value: identity.into(),
             source: IdentitySource::ManyfwLabel,
@@ -224,6 +225,8 @@ struct State {
     records_fail: bool,
     /// A stop signal arrived.
     stop: bool,
+    /// Set once the installed executable is no longer the one running.
+    exe_replaced: Option<String>,
     /// Every submission fails (nft refuses the batch).
     submit_fails: bool,
     /// The lock cannot be taken at all (an unusable recovery store).
@@ -233,6 +236,10 @@ struct State {
     docker_delay: Duration,
     /// Time that passes between the listing and the batch, once.
     advance_before_submit: Option<Duration>,
+    /// How long reading the live listing and scanning the transaction
+    /// records each take (the fake clock advances by it).
+    listing_delay: Duration,
+    records_delay: Duration,
     /// Batches nft rolled back whole.
     rolled_back: usize,
     /// The monotonic clock the watcher reads, and the kernel's: elements
@@ -318,10 +325,13 @@ impl Fake {
             ownership_fails: false,
             records_fail: false,
             stop: false,
+            exe_replaced: None,
             submit_fails: false,
             lock_fails: false,
             docker_delay: Duration::ZERO,
             advance_before_submit: None,
+            listing_delay: Duration::ZERO,
+            records_delay: Duration::ZERO,
             rolled_back: 0,
             now: Duration::ZERO,
             expiry: BTreeMap::new(),
@@ -406,6 +416,8 @@ impl SyncHost for Fake {
         state.locked = false;
     }
     fn owned_listing(&mut self) -> TxResult<Option<Value>> {
+        let delay = self.0.borrow().listing_delay;
+        self.0.borrow_mut().advance(delay);
         let state = self.0.borrow();
         assert!(state.locked, "the owned table is read only under the lock");
         if state.ownership_fails {
@@ -421,10 +433,15 @@ impl SyncHost for Fake {
     fn stop_requested(&mut self) -> bool {
         self.0.borrow().stop
     }
+    fn executable_replaced(&mut self) -> Option<String> {
+        self.0.borrow().exe_replaced.clone()
+    }
     fn monotonic(&mut self) -> Duration {
         self.0.borrow().now
     }
     fn records(&mut self) -> TxResult<Vec<TransactionRecord>> {
+        let delay = self.0.borrow().records_delay;
+        self.0.borrow_mut().advance(delay);
         if self.0.borrow().records_fail {
             return Err(TransactionError::Store("records unreadable".into()));
         }
@@ -617,7 +634,125 @@ fn it_adds_the_identity_s_addresses_on_start_and_deletes_them_when_containers_di
     assert!(!state.submitted[0].contains("172.21.0.6"));
     drop(state);
     assert!(fake.elements().is_empty());
-    assert!(fake.logged("empty (nobody admitted)"));
+    // The log says what was submitted: the adds with their lease, then the
+    // deletes.
+    assert!(fake.logged("submitted docker_src_"));
+    assert!(fake.logged("added 172.21.0.5 (lease 30 s)"));
+    assert!(fake.logged("deleted 172.21.0.5"));
+}
+
+/// The log is read back from the batch, not from the desired state: a stale
+/// observation's withheld add is never logged as synced.
+#[test]
+fn the_log_shows_what_was_submitted_not_what_was_desired() {
+    let fake = Fake::new();
+    fake.0.borrow_mut().records_delay = Duration::from_secs(15);
+    run(&fake, vec![Ok(VecDeque::new())]);
+    assert!(fake.0.borrow().submitted.is_empty());
+    assert!(!fake.logged("submitted"));
+    assert!(!fake.logged("172.21.0.5"));
+    assert!(describe_submission("not json").is_empty());
+    assert_eq!(
+        describe_submission(
+            r#"{"nftables":[{"delete":{"element":{"family":"inet","table":"manyfw","name":"s","elem":["10.0.0.1","10.0.0.2"]}}},{"add":{"element":{"family":"inet","table":"manyfw","name":"s","elem":[{"elem":{"val":"10.0.0.3","timeout":7}}]}}}]}"#
+        ),
+        vec![
+            "submitted s: deleted 10.0.0.1, 10.0.0.2".to_owned(),
+            "submitted s: added 10.0.0.3 (lease 7 s)".to_owned()
+        ]
+    );
+}
+
+/// A watcher whose executable was replaced (an upgrade) empties the sets and
+/// returns the reason, so the process exits non-zero and init starts the
+/// installed build; it does not subscribe or sync again.
+#[test]
+fn a_replaced_executable_empties_the_sets_and_hands_off() {
+    let fake = Fake::new();
+    run(&fake, vec![Ok(VecDeque::new())]);
+    assert_eq!(fake.elements(), addresses(&["172.21.0.5"]));
+    fake.0.borrow_mut().exe_replaced = Some("the installed executable was replaced".into());
+    let mut host = fake.clone();
+    let reason = watch(
+        &mut host,
+        || panic!("a replaced watcher never subscribes"),
+        |_| {},
+    );
+    assert_eq!(
+        reason.as_deref(),
+        Some("the installed executable was replaced")
+    );
+    assert!(fake.elements().is_empty());
+    assert!(
+        fake.logged("emptying the docker: source sets and exiting so the installed build runs")
+    );
+    assert!(fake.logged("emptied the docker: source sets (executable replaced)"));
+    // Replacement discovered while the stream waits: the same, after the step
+    // that was running.
+    let fake = Fake::new();
+    let reason = {
+        let mut host = fake.clone();
+        let state = fake.0.clone();
+        let mut queue = VecDeque::from([Ok::<Script, String>(VecDeque::from([
+            step(
+                |state| state.exe_replaced = Some("replaced mid-stream".into()),
+                Event::Idle,
+            ),
+            step(|state| state.docker.containers.clear(), Event::Activity),
+        ]))]);
+        let timeouts = Rc::new(RefCell::new(Vec::new()));
+        watch(
+            &mut host,
+            move || match queue.pop_front() {
+                Some(Ok(script)) => Subscription::Stream(Box::new(FakeStream {
+                    state: state.clone(),
+                    script,
+                    timeouts: timeouts.clone(),
+                })),
+                _ => Subscription::Stop,
+            },
+            |_| {},
+        )
+    };
+    assert_eq!(reason.as_deref(), Some("replaced mid-stream"));
+    assert!(fake.elements().is_empty());
+}
+
+/// The executable check: replaced or removed means stop; the same file
+/// means carry on; an unreadable installed path or image is a reason too.
+#[test]
+fn the_executable_replacement_check_compares_the_running_image_to_the_installed_file() {
+    use std::path::Path;
+    let same = || Ok((1, 5));
+    assert_eq!(
+        executable_replacement(Path::new("/usr/sbin/manyfw"), same(), same()),
+        None
+    );
+    assert!(
+        executable_replacement(Path::new("/usr/sbin/manyfw (deleted)"), same(), same())
+            .unwrap()
+            .contains("replaced or removed")
+    );
+    // The path now names another inode: an upgrade renamed a new file over it.
+    assert!(
+        executable_replacement(Path::new("/usr/sbin/manyfw"), same(), Ok((1, 9)))
+            .unwrap()
+            .contains("was replaced")
+    );
+    assert!(executable_replacement(Path::new("/usr/sbin/manyfw"), same(), Ok((2, 5))).is_some());
+    let unreadable = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    assert!(
+        executable_replacement(Path::new("/usr/sbin/manyfw"), same(), unreadable())
+            .unwrap()
+            .contains("cannot be read")
+    );
+    assert!(
+        executable_replacement(Path::new("/usr/sbin/manyfw"), unreadable(), same())
+            .unwrap()
+            .contains("cannot be identified")
+    );
+    // This test binary is the running image and its own path: not replaced.
+    assert_eq!(this_executable_replaced(), None);
 }
 
 #[test]
@@ -2442,4 +2577,60 @@ fn a_failed_inspection_stops_the_renewal_of_every_admission() {
     run(&fake, vec![Ok(VecDeque::new())]);
     assert!(fake.elements().is_empty());
     assert!(fake.logged("cannot be excluded"));
+}
+
+/// The age of the observation is read as late as userspace can: a slow record
+/// scan or listing after the lock was taken counts against the lease, and a
+/// set that starts empty is not filled from an observation that went stale in
+/// the meantime (#65 stage-5 re-audit).
+#[test]
+fn the_observation_age_is_read_just_before_the_batch_not_at_the_lock() {
+    // Initially empty set, a 15 s record scan after the lock: the
+    // observation is stale by the time the batch would be built, so nothing
+    // is added.
+    let fake = Fake::new();
+    assert!(fake.elements().is_empty());
+    fake.0.borrow_mut().records_delay = Duration::from_secs(15);
+    run(&fake, vec![Ok(VecDeque::new())]);
+    assert!(fake.elements().is_empty(), "added from a stale observation");
+    assert!(fake.0.borrow().submitted.is_empty());
+    assert!(fake.logged("old: adding and refreshing nothing from it"));
+    // A shorter scan (8 s): added, and the lease ends no later than the
+    // observation + 30 s, though the batch is submitted 8 s after it began.
+    let fake = Fake::new();
+    fake.0.borrow_mut().records_delay = Duration::from_secs(8);
+    run(&fake, vec![Ok(VecDeque::new())]);
+    assert_eq!(fake.elements(), addresses(&["172.21.0.5"]));
+    let state = fake.0.borrow();
+    let deadline = state.expiry.values().next().unwrap();
+    assert!(
+        *deadline <= ELEMENT_TIMEOUT,
+        "{deadline:?} past observation + 30 s"
+    );
+    assert_eq!(*deadline, Duration::from_secs(8 + 22));
+    drop(state);
+    // The listing's own delay counts too (the lock was taken at age 0).
+    let fake = Fake::new();
+    fake.0.borrow_mut().listing_delay = Duration::from_secs(12);
+    run(&fake, vec![Ok(VecDeque::new())]);
+    assert!(fake.elements().is_empty());
+    // Both together, each below the bound alone: their sum is what counts.
+    let fake = Fake::new();
+    {
+        let mut state = fake.0.borrow_mut();
+        state.listing_delay = Duration::from_secs(6);
+        state.records_delay = Duration::from_secs(6);
+    }
+    run(&fake, vec![Ok(VecDeque::new())]);
+    assert!(fake.elements().is_empty());
+    // What is no longer wanted is still deleted from a stale observation.
+    let fake = Fake::new();
+    run(&fake, vec![Ok(VecDeque::new())]);
+    {
+        let mut state = fake.0.borrow_mut();
+        state.docker.containers.clear();
+        state.records_delay = Duration::from_secs(15);
+    }
+    run(&fake, vec![Ok(VecDeque::new())]);
+    assert!(fake.elements().is_empty());
 }

@@ -599,6 +599,14 @@ fn project_container(
         // Every attachment, published or not (#65 stage 5, `docker:`
         // sources).
         network_addresses: container_addresses,
+        // `container:<name>` may name a container by its name (#65 stage-5
+        // re-audit): the inspection's, and every name the listing shows.
+        names: inspection
+            .name
+            .iter()
+            .chain(summary.names.iter().flatten())
+            .cloned()
+            .collect(),
     })
 }
 

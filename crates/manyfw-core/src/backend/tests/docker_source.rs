@@ -15,6 +15,7 @@ fn container(
     attachments: &[(&str, &str)],
 ) -> docker::ContainerObservation {
     docker::ContainerObservation {
+        names: Vec::new(),
         logical_identity: Some(docker::LogicalIdentity {
             value: identity.into(),
             source: docker::IdentitySource::ManyfwLabel,

@@ -32,6 +32,7 @@ fn record(id: &str, labels: &[(&str, &str)]) -> ContainerRecord {
         }
     }
     ContainerRecord {
+        names: Vec::new(),
         network_addresses: Vec::new(),
         id: id.into(),
         labels: identity_labels,
@@ -635,4 +636,26 @@ fn discovery_records_networks_only_when_the_transport_observes_them() {
     ])))
     .unwrap();
     assert!(unresolved.bridges().unwrap_err().contains("plugin"));
+}
+
+/// Docker's container names are kept without the leading slash, sorted and
+/// deduplicated, and only those the adapter can match exactly; they are what
+/// `container:<name>` resolves against (never a label).
+#[test]
+fn container_names_lose_the_slash_and_unmatchable_names_are_dropped() {
+    let names = [
+        "/web-main",
+        "web-main",
+        "/b.c_d",
+        "/a",
+        "weird name",
+        "/x/y",
+        "",
+    ]
+    .map(String::from);
+    assert_eq!(
+        super::container_names(&names),
+        vec!["a".to_owned(), "b.c_d".to_owned(), "web-main".to_owned()]
+    );
+    assert!(super::container_names(&[]).is_empty());
 }

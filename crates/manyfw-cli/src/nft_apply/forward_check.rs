@@ -1,8 +1,8 @@
 use super::{
-    ForwardDrift, LiveLinks, NftBackend, STORE, TxResult, backend_error, check_allow_bridges,
-    check_forward_docker_targets_with, check_forward_exemptions, check_source_set_networks,
-    discover_live_docker, plan_has_docker_sources, plan_has_forward_rules,
-    recovery_directory_metadata, verify_forward_nat,
+    ForwardDrift, LiveLinks, NftBackend, STORE, SourceSetCheck, TxResult, backend_error,
+    check_allow_bridges, check_forward_docker_targets_with, check_forward_exemptions,
+    check_source_set_networks, discover_live_docker, plan_has_docker_sources,
+    plan_has_forward_rules, recovery_directory_metadata, verify_forward_nat,
 };
 use manyfw_core::transaction::{
     TransactionError, TransactionPlan, TransactionRecord, TransactionState,
@@ -144,8 +144,11 @@ pub(super) fn check_source_sets(
     links: &LiveLinks,
     listing: TxResult<Option<serde_json::Value>>,
 ) -> TxResult<SetHealth> {
-    if let Some(detail) = check_source_set_networks(plan, docker, links)? {
-        return Ok(SetHealth::Drift(detail));
+    // Proven drift is drift; evidence Docker could not give is `unknown`.
+    match check_source_set_networks(plan, docker, links)? {
+        SourceSetCheck::Holds => {}
+        SourceSetCheck::Drift(detail) => return Ok(SetHealth::Drift(detail)),
+        SourceSetCheck::EvidenceGap(detail) => return Ok(SetHealth::Unsynced(detail)),
     }
     let listing = listing?.ok_or_else(|| backend_error("the ManyFW table is missing"))?;
     // The very listing the elements are read from must be the confirmed

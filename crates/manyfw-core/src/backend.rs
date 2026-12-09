@@ -18,8 +18,8 @@ pub use docker_source::{
     DockerSourceNetwork, DockerSourceSet, ForwardOutputBound, SetElements,
     check_docker_source_networks, desired_set_elements, docker_source_identity,
     docker_source_set_family, docker_source_set_name, forward_bound_violations,
-    namespace_evidence_gap, plan_docker_source_sets, shared_namespace_conflicts,
-    unlisted_docker_bridges,
+    namespace_evidence_gap, plan_docker_source_sets, proven_shared_namespace_conflicts,
+    shared_namespace_conflicts, shared_namespace_gap, unlisted_docker_bridges,
 };
 mod paths;
 pub use paths::{
