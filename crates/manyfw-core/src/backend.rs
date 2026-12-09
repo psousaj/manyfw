@@ -14,9 +14,10 @@ use std::net::IpAddr;
 
 mod docker_source;
 pub use docker_source::{
-    DOCKER_SOURCE_SET_PREFIX, DockerSourceNetwork, DockerSourceSet, SetElements,
-    check_docker_source_networks, desired_set_elements, docker_source_identity,
-    docker_source_set_family, docker_source_set_name, plan_docker_source_sets,
+    DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS, DOCKER_SOURCE_REFRESH_SECS, DOCKER_SOURCE_SET_PREFIX,
+    DockerSourceNetwork, DockerSourceSet, SetElements, check_docker_source_networks,
+    desired_set_elements, docker_source_identity, docker_source_set_family, docker_source_set_name,
+    plan_docker_source_sets, shared_namespace_conflicts, unlisted_docker_bridges,
 };
 mod paths;
 pub use paths::{
@@ -4735,6 +4736,34 @@ pub fn docker_source_sets(operations: &[PlanOperation]) -> Vec<DockerSourceSet> 
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// The output interface exclusion each owned `docker:` source set's FORWARD
+/// allow was planned with, by set name (the intersection when a set has more
+/// than one FORWARD allow: the most that is certainly excluded). A set with
+/// no FORWARD allow has none.
+pub fn docker_source_forward_exclusions(
+    operations: &[PlanOperation],
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut exclusions: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for operation in operations {
+        if let PlanOperation::EnsureRule {
+            path: PacketPath::Forward,
+            source_set: Some(set),
+            excluded_destination_interfaces,
+            ..
+        } = operation
+        {
+            exclusions
+                .entry(set.name.clone())
+                .and_modify(|known| {
+                    known.retain(|name| excluded_destination_interfaces.contains(name));
+                })
+                .or_insert_with(|| (**excluded_destination_interfaces).clone());
+        }
+    }
+    exclusions
 }
 
 /// One line for the operator about an owned `docker:` source set.

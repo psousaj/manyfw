@@ -164,6 +164,7 @@ fn a_docker_source_to_this_host_is_planned_on_input_with_its_set_bridges_and_sub
     assert_eq!(
         set.networks,
         vec![DockerSourceNetwork {
+            id: "web_net-id".into(),
             name: "web_net".into(),
             bridge: BridgeLink {
                 name: WEB_NET_BRIDGE.into(),
@@ -360,6 +361,7 @@ fn a_docker_source_needs_running_bridged_containers_on_correlated_networks() {
         with_docker(&|docker| {
             let networks = docker.networks.as_mut().unwrap();
             networks.networks.push(docker::NetworkObservation {
+                id: None,
                 name: "vlan".into(),
                 driver: "macvlan".into(),
                 bridge: docker::NetworkBridge::NotApplicable,
@@ -827,4 +829,70 @@ fn docker_s_masquerade_of_the_subnet_never_refuses_a_docker_source_input_allow()
         "{:?}",
         details(&refused)
     );
+}
+
+/// The planner refuses a `docker:` source whose container shares its network
+/// namespace with another identity's (`--network container:<id>`), fully
+/// observed (#65 stage-5 audit), and one whose network's ID was not observed.
+#[test]
+fn a_shared_namespace_or_an_unobserved_network_id_refuses_the_source() {
+    let base = || source_fixture("allow", &source_rule("host:self", 5432));
+    let with_docker = |edit: &dyn Fn(&mut docker::DockerDiscoveryResult)| {
+        let fixture = base();
+        let mut docker = fixture.observation.docker();
+        edit(&mut docker);
+        PlannerInput {
+            observation: snapshot::ObservationSnapshot::compose(docker, fixture.observation.host()),
+            ..fixture
+        }
+    };
+    assert_applicable(&Planner::plan(&base()));
+    let shared = with_docker(&|docker| {
+        let mut sidecar = container("docker:sidecar", "c-sidecar", &[]);
+        sidecar.network_mode = docker::NetworkMode::Container("c-web".into());
+        docker.containers.push(sidecar);
+    });
+    let plan = Planner::plan(&shared);
+    assert!(rule_operations(&plan, "web-out").is_empty());
+    assert!(
+        details(&plan).iter().any(|detail| detail
+            .contains("shares its network namespace with container c-sidecar (docker:sidecar)")
+            && detail.contains("refused")),
+        "{:?}",
+        details(&plan)
+    );
+    // An unresolved sharer too.
+    let unlabelled = with_docker(&|docker| {
+        let mut sidecar = container("docker:sidecar", "c-sidecar", &[]);
+        sidecar.logical_identity = None;
+        sidecar.network_mode = docker::NetworkMode::Container("c-web".into());
+        docker.containers.push(sidecar);
+    });
+    let plan = Planner::plan(&unlabelled);
+    assert!(rule_operations(&plan, "web-out").is_empty());
+    assert!(
+        details(&plan)
+            .iter()
+            .any(|detail| detail.contains("identity unresolved"))
+    );
+    // The network's ID is bound into the plan, and must be observed.
+    let plan = Planner::plan(&base());
+    let set = planned_set(&plan);
+    assert_eq!(set.networks[0].id, "web_net-id");
+    let anonymous = with_docker(&|docker| {
+        for network in &mut docker.networks.as_mut().unwrap().networks {
+            network.id = None;
+        }
+    });
+    let plan = Planner::plan(&anonymous);
+    assert!(rule_operations(&plan, "web-out").is_empty());
+    assert!(
+        details(&plan)
+            .iter()
+            .any(|detail| detail.contains("was not observed"))
+    );
+    // A forged plan without the ID is not well formed.
+    let mut forged = set.clone();
+    forged.networks[0].id = String::new();
+    assert!(!forged.is_well_formed());
 }

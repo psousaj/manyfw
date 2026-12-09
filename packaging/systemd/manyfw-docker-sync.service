@@ -11,9 +11,11 @@ Description=ManyFW experimental docker: source set synchronizer
 # element-only flush (`docker-sync --flush`) after every exit of the main
 # process, whether it stopped, crashed, or was killed (SIGKILL included),
 # before Restart= starts it again. The flush deletes plain-address elements
-# of the owned docker_src_* sets only, under the transaction lock, and never
-# runs nft's flush. It cannot run only if systemd itself is gone or this
-# unit file is removed while the sets are filled.
+# of the owned docker_src_* sets only, under the transaction lock and only
+# after proving the table ManyFW's, and never runs nft's flush. It is best
+# effort: the sets are `flags timeout` (30 s) and this service refreshes
+# every element, so the kernel expires what nobody refreshes whether or not
+# this hook, the service, or the lock ever runs.
 After=local-fs.target docker.service manyfw-recovery.service
 Wants=docker.service
 ConditionPathExists=/etc/manyfw-disposable-vm

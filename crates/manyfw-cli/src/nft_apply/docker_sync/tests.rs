@@ -18,8 +18,17 @@ const GOLDEN: &str = include_str!(
 );
 const BRIDGE: &str = "br-0123456789ab";
 
+const FORWARD_GOLDEN: &str = include_str!(
+    "../../../../manyfw-core/tests/golden/planner/v2-docker-source-forward-deny-default.json"
+);
+
 pub(crate) fn plan() -> TransactionPlan {
-    let mut plan: manyfw_core::backend::DiagnosticPlan = serde_json::from_str(GOLDEN).unwrap();
+    plan_of(GOLDEN)
+}
+
+/// The transaction of a planner golden, as docker-sync reads it.
+pub(crate) fn plan_of(golden: &str) -> TransactionPlan {
+    let mut plan: manyfw_core::backend::DiagnosticPlan = serde_json::from_str(golden).unwrap();
     plan.unknowns.clear();
     plan.local_source_advisories.clear();
     let mut transaction = TransactionPlan::from_diagnostic_plan(
@@ -54,22 +63,7 @@ fn record(plan: TransactionPlan) -> TransactionRecord {
 /// The owned table as nft lists it after Apply: the batch's objects, the
 /// set empty.
 pub(crate) fn listing(plan: &TransactionPlan) -> Value {
-    let document: Value =
-        serde_json::from_str(&super::super::build_apply_document(plan, None).unwrap()).unwrap();
-    let mut objects = Vec::new();
-    for command in document["nftables"].as_array().unwrap() {
-        if let Some(table) = command["create"].get("table") {
-            let mut table = table.clone();
-            table["handle"] = json!(9);
-            objects.push(json!({ "table": table }));
-        }
-        for kind in ["chain", "set", "rule"] {
-            if let Some(object) = command["add"].get(kind) {
-                objects.push(json!({ kind: object }));
-            }
-        }
-    }
-    json!({ "nftables": objects })
+    super::super::tests_v2::listed(plan)
 }
 
 pub(crate) fn container(identity: &str, id: &str, address: &str) -> ContainerObservation {
@@ -104,6 +98,7 @@ pub(crate) fn docker(
     docker.networks = Some(NetworkDiscovery {
         outcome: CollectionOutcome::Complete,
         networks: vec![NetworkObservation {
+            id: Some("web_net-id".into()),
             name: "web_net".into(),
             driver: "bridge".into(),
             bridge: NetworkBridge::Interface(BRIDGE.into()),
@@ -155,6 +150,56 @@ struct State {
     submit_fails: bool,
     /// The lock cannot be taken at all (an unusable recovery store).
     lock_fails: bool,
+    /// The monotonic clock the watcher reads, and the kernel's: elements
+    /// added with a timeout expire when it passes their deadline.
+    now: Duration,
+    /// Each live element's expiry (set name and address), as the kernel keeps
+    /// it for a set with `flags timeout`.
+    expiry: BTreeMap<(String, String), Duration>,
+}
+
+impl State {
+    /// Time passes: the kernel expires every element whose timeout ran out,
+    /// whatever any process did.
+    fn advance(&mut self, by: Duration) {
+        self.now += by;
+        let now = self.now;
+        let gone = self
+            .expiry
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for (set, address) in gone {
+            self.expiry.remove(&(set.clone(), address.clone()));
+            for object in self.listing.as_mut().unwrap()["nftables"]
+                .as_array_mut()
+                .unwrap()
+            {
+                let Some(fields) = object.get_mut("set") else {
+                    continue;
+                };
+                if fields["name"] != set.as_str() {
+                    continue;
+                }
+                let kept = fields["elem"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|element| {
+                        element_address(element, AddressFamily::Ipv4)
+                            .is_none_or(|value| value.to_string() != address)
+                    })
+                    .collect::<Vec<_>>();
+                if kept.is_empty() {
+                    fields.as_object_mut().unwrap().remove("elem");
+                } else {
+                    fields["elem"] = json!(kept);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -162,7 +207,16 @@ struct Fake(Rc<RefCell<State>>);
 
 impl Fake {
     fn new() -> Self {
-        let plan = plan();
+        Self::with_plan(plan())
+    }
+
+    /// The same host with the FORWARD plan: its allow carries the frozen
+    /// `oifname != { every Docker bridge }` exclusion.
+    fn forward() -> Self {
+        Self::with_plan(plan_of(FORWARD_GOLDEN))
+    }
+
+    fn with_plan(plan: TransactionPlan) -> Self {
         Self(Rc::new(RefCell::new(State {
             docker: docker(vec![
                 container("docker:web", "c-web", "172.21.0.5"),
@@ -181,6 +235,8 @@ impl Fake {
             stop: false,
             submit_fails: false,
             lock_fails: false,
+            now: Duration::ZERO,
+            expiry: BTreeMap::new(),
         })))
     }
 
@@ -191,9 +247,39 @@ impl Fake {
         live.into_values().next().unwrap()
     }
 
+    /// Time passes (see [`State::advance`]).
+    fn advance(&self, by: Duration) {
+        self.0.borrow_mut().advance(by);
+    }
+
     fn logged(&self, text: &str) -> bool {
         self.0.borrow().logs.iter().any(|line| line.contains(text))
     }
+}
+
+/// Every owned set's addresses of a listing, with no ownership check (the
+/// fake nft's view of what a batch names).
+fn lenient_elements(listing: &Value) -> BTreeMap<String, BTreeSet<IpAddr>> {
+    let mut sets = BTreeMap::new();
+    for set in listing["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|object| object.get("set"))
+        .filter(|set| set["table"] == "manyfw" && set["family"] == "inet")
+    {
+        let name = set["name"].as_str().unwrap().to_owned();
+        let family = manyfw_core::backend::docker_source_set_family(&name);
+        let Some(family) = family else { continue };
+        sets.entry(name).or_insert_with(BTreeSet::new).extend(
+            set["elem"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|element| element_address(element, family)),
+        );
+    }
+    sets
 }
 
 pub(crate) fn addresses(values: &[&str]) -> BTreeSet<IpAddr> {
@@ -242,6 +328,9 @@ impl SyncHost for Fake {
     fn stop_requested(&mut self) -> bool {
         self.0.borrow().stop
     }
+    fn monotonic(&mut self) -> Duration {
+        self.0.borrow().now
+    }
     fn records(&mut self) -> TxResult<Vec<TransactionRecord>> {
         if self.0.borrow().records_fail {
             return Err(TransactionError::Store("records unreadable".into()));
@@ -254,12 +343,13 @@ impl SyncHost for Fake {
         if state.submit_fails {
             return Err(backend_error("nft refused the batch"));
         }
-        let live = readable_source_set_elements(state.listing.as_ref().unwrap()).0;
+        let live = lenient_elements(state.listing.as_ref().unwrap());
         // What nft would accept: the guard has already run in
         // `sync_document`; check it again on what reaches nft.
         validate_sync_document(document, &live).unwrap();
         let commands: Value = serde_json::from_str(document).unwrap();
-        let listing = state.listing.as_mut().unwrap();
+        let mut deferred: Vec<((String, String), Option<Duration>)> = Vec::new();
+        let mut listing = state.listing.take().unwrap();
         for command in commands["nftables"].as_array().unwrap() {
             let (verb, target) = command.as_object().unwrap().iter().next().unwrap();
             let target = &target["element"];
@@ -273,28 +363,65 @@ impl SyncHost for Fake {
                 {
                     continue;
                 }
-                // Plain addresses are compared as text; any other element
-                // (a prefix) is carried along untouched.
+                // Elements are kept as nft lists a set with `flags timeout`:
+                // `{"elem":{"val":...,"timeout":...,"expires":...}}`; any
+                // other element (a prefix) is carried along untouched.
                 let mut current = set["elem"].as_array().cloned().unwrap_or_default();
+                let now = state.now;
                 for element in target["elem"].as_array().unwrap() {
+                    let address = element_address(element, AddressFamily::Ipv4)
+                        .or_else(|| element_address(element, AddressFamily::Ipv6))
+                        .map(|address| address.to_string());
+                    let position = current.iter().position(|value| {
+                        address.is_some()
+                            && element_address(value, AddressFamily::Ipv4)
+                                .or_else(|| element_address(value, AddressFamily::Ipv6))
+                                .map(|value| value.to_string())
+                                == address
+                    });
                     // nft refuses to delete an absent element or (in a
                     // batch) to add a present one twice: the batch fails.
-                    let position = current.iter().position(|value| value == element);
                     let changed = if verb == "delete" {
+                        assert!(element.is_string(), "a delete names a plain address");
                         position.map(|index| current.remove(index)).is_some()
                     } else if position.is_none() {
-                        current.push(element.clone());
+                        let timeout = element["elem"]["timeout"].as_u64().unwrap();
+                        current.push(json!({"elem":{
+                            "val":element["elem"]["val"],
+                            "timeout":timeout,
+                            "expires":timeout
+                        }}));
                         true
                     } else {
                         false
                     };
                     assert!(changed, "{verb} of {target} does not match the live set");
+                    if let Some(address) = address {
+                        let key = (target["name"].as_str().unwrap().to_owned(), address);
+                        if verb == "delete" {
+                            deferred.push((key, None));
+                        } else {
+                            let timeout = element["elem"]["timeout"].as_u64().unwrap();
+                            deferred.push((key, Some(now + Duration::from_secs(timeout))));
+                        }
+                    }
                 }
                 current.sort_by_key(ToString::to_string);
                 if current.is_empty() {
                     set.as_object_mut().unwrap().remove("elem");
                 } else {
                     set["elem"] = json!(current);
+                }
+            }
+        }
+        state.listing = Some(listing);
+        for (key, deadline) in deferred {
+            match deadline {
+                Some(deadline) => {
+                    state.expiry.insert(key, deadline);
+                }
+                None => {
+                    state.expiry.remove(&key);
                 }
             }
         }
@@ -536,51 +663,73 @@ fn it_retries_while_a_transaction_holds_the_lock_and_never_reads_or_writes_witho
     assert!(!fake.0.borrow().locked);
 }
 
+/// `{"elem":{"val":address,"timeout":30}}`: how every add names an element.
+fn timed(address: &str) -> Value {
+    json!({"elem":{"val":address,"timeout":30}})
+}
+
 #[test]
 fn the_batch_guard_admits_only_element_writes_to_live_owned_sets() {
     let set = "docker_src_0123456789abcdef_v4";
     let live = BTreeMap::from([(set.to_owned(), addresses(&["172.21.0.5"]))]);
     let valid = json!({"nftables":[
         {"delete":{"element":{"family":"inet","table":"manyfw","name":set,"elem":["172.21.0.5"]}}},
-        {"add":{"element":{"family":"inet","table":"manyfw","name":set,"elem":["172.21.0.9"]}}}
+        {"add":{"element":{"family":"inet","table":"manyfw","name":set,"elem":[timed("172.21.0.9")]}}}
     ]});
     validate_sync_document(&valid.to_string(), &live).unwrap();
     let element = |fields: Value| json!({"nftables":[{"add":{"element":fields}}]});
+    let on_set =
+        |elem: Value| element(json!({"family":"inet","table":"manyfw","name":set,"elem":elem}));
     for (label, document) in [
         (
             "another table",
-            element(json!({"family":"inet","table":"filter","name":set,"elem":["172.21.0.5"]})),
+            element(
+                json!({"family":"inet","table":"filter","name":set,"elem":[timed("172.21.0.5")]}),
+            ),
         ),
         (
             "another family",
-            element(json!({"family":"ip","table":"manyfw","name":set,"elem":["172.21.0.5"]})),
+            element(
+                json!({"family":"ip","table":"manyfw","name":set,"elem":[timed("172.21.0.5")]}),
+            ),
         ),
         (
             "a set the table does not declare",
             element(
-                json!({"family":"inet","table":"manyfw","name":"docker_src_fedcba9876543210_v4","elem":["172.21.0.5"]}),
+                json!({"family":"inet","table":"manyfw","name":"docker_src_fedcba9876543210_v4","elem":[timed("172.21.0.5")]}),
             ),
         ),
         (
             "a foreign set name",
             element(
-                json!({"family":"inet","table":"manyfw","name":"allowed","elem":["172.21.0.5"]}),
+                json!({"family":"inet","table":"manyfw","name":"allowed","elem":[timed("172.21.0.5")]}),
             ),
         ),
         (
             "a prefix element",
-            element(
-                json!({"family":"inet","table":"manyfw","name":set,"elem":[{"prefix":{"addr":"172.21.0.0","len":16}}]}),
-            ),
+            on_set(json!([{"prefix":{"addr":"172.21.0.0","len":16}}])),
+        ),
+        ("an IPv6 element", on_set(json!([timed("fd00::5")]))),
+        // An add names its timeout, exactly the fixed one: a plain address
+        // would depend on the set's default, any other value is not
+        // docker-sync's.
+        ("an add of a plain address", on_set(json!(["172.21.0.5"]))),
+        (
+            "an add with another timeout",
+            on_set(json!([{"elem":{"val":"172.21.0.5","timeout":3600}}])),
         ),
         (
-            "an IPv6 element",
-            element(json!({"family":"inet","table":"manyfw","name":set,"elem":["fd00::5"]})),
+            "an add without a timeout",
+            on_set(json!([{"elem":{"val":"172.21.0.5"}}])),
         ),
         (
-            "an element timeout",
+            "an add with an expiry or a comment",
+            on_set(json!([{"elem":{"val":"172.21.0.5","timeout":30,"comment":"x"}}])),
+        ),
+        (
+            "a set-level timeout on the command",
             element(
-                json!({"family":"inet","table":"manyfw","name":set,"elem":["172.21.0.5"],"timeout":5}),
+                json!({"family":"inet","table":"manyfw","name":set,"elem":[timed("172.21.0.5")],"timeout":5}),
             ),
         ),
         (
@@ -609,7 +758,11 @@ fn the_batch_guard_admits_only_element_writes_to_live_owned_sets() {
         ),
         (
             "replacing an element",
-            json!({"nftables":[{"replace":{"element":{"family":"inet","table":"manyfw","name":set,"elem":["172.21.0.5"]}}}]}),
+            json!({"nftables":[{"replace":{"element":{"family":"inet","table":"manyfw","name":set,"elem":[timed("172.21.0.5")]}}}]}),
+        ),
+        (
+            "a delete naming a timed object",
+            json!({"nftables":[{"delete":{"element":{"family":"inet","table":"manyfw","name":set,"elem":[timed("172.21.0.5")]}}}]}),
         ),
         ("nothing", json!({"nftables":[]})),
     ] {
@@ -618,26 +771,54 @@ fn the_batch_guard_admits_only_element_writes_to_live_owned_sets() {
             "{label}"
         );
     }
-    // What sync_document builds: the elements to lose, then those to gain.
+    // What sync_document builds: the elements to lose, then those to gain,
+    // each gained one with the fixed timeout.
     let desired = BTreeMap::from([(set.to_owned(), addresses(&["172.21.0.7", "172.21.0.9"]))]);
     let document: Value =
-        serde_json::from_str(&sync_document(&live, &desired).unwrap().unwrap()).unwrap();
+        serde_json::from_str(&sync_document(&live, &desired, false).unwrap().unwrap()).unwrap();
     assert_eq!(
         document,
         json!({"nftables":[
             {"delete":{"element":{"family":"inet","table":"manyfw","name":set,"elem":["172.21.0.5"]}}},
-            {"add":{"element":{"family":"inet","table":"manyfw","name":set,"elem":["172.21.0.7","172.21.0.9"]}}}
+            {"add":{"element":{"family":"inet","table":"manyfw","name":set,"elem":[timed("172.21.0.7"),timed("172.21.0.9")]}}}
         ]})
     );
-    let emptied: Value =
-        serde_json::from_str(&sync_document(&live, &BTreeMap::new()).unwrap().unwrap()).unwrap();
+    let emptied: Value = serde_json::from_str(
+        &sync_document(&live, &BTreeMap::new(), false)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         emptied,
         json!({"nftables":[
             {"delete":{"element":{"family":"inet","table":"manyfw","name":set,"elem":["172.21.0.5"]}}}
         ]})
     );
-    assert_eq!(sync_document(&desired, &desired).unwrap(), None);
+    assert_eq!(sync_document(&desired, &desired, false).unwrap(), None);
+    // A refresh deletes and adds every element again in one batch (the same
+    // elements stay, their timeouts restart); with nothing desired it only
+    // deletes.
+    let same = BTreeMap::from([(set.to_owned(), addresses(&["172.21.0.5"]))]);
+    let refreshed: Value =
+        serde_json::from_str(&sync_document(&live, &same, true).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        refreshed,
+        json!({"nftables":[
+            {"delete":{"element":{"family":"inet","table":"manyfw","name":set,"elem":["172.21.0.5"]}}},
+            {"add":{"element":{"family":"inet","table":"manyfw","name":set,"elem":[timed("172.21.0.5")]}}}
+        ]})
+    );
+    assert_eq!(
+        sync_document(
+            &BTreeMap::from([(set.to_owned(), addresses(&[]))]),
+            &same,
+            true
+        )
+        .unwrap()
+        .map(|document| document.contains("\"delete\"")),
+        Some(false)
+    );
 }
 
 // ---- Audit H1: stale elements admit, so every way the service can end or
@@ -731,8 +912,7 @@ fn the_flush_command_deletes_only_plain_elements_of_the_owned_sets() {
     assert_eq!(fake.elements(), addresses(&["172.21.0.5"]));
     let owned = {
         let state = fake.0.borrow();
-        readable_source_set_elements(state.listing.as_ref().unwrap())
-            .0
+        lenient_elements(state.listing.as_ref().unwrap())
             .into_keys()
             .next()
             .unwrap()
@@ -760,10 +940,6 @@ fn the_flush_command_deletes_only_plain_elements_of_the_owned_sets() {
             json!({"set":{"family":"inet","table":"manyfw","name":"allowed",
             "type":"ipv4_addr","elem":["192.0.2.1"]}}),
         );
-        objects.push(json!({"set":{"family":"inet","table":"other","name":owned,
-            "type":"ipv4_addr","elem":["192.0.2.2"]}}));
-        objects.push(json!({"set":{"family":"ip","table":"manyfw","name":owned,
-            "type":"ipv4_addr","elem":["192.0.2.3"]}}));
     }
     let before = fake.0.borrow().submitted.len();
     let mut host = fake.clone();
@@ -799,14 +975,6 @@ fn the_flush_command_deletes_only_plain_elements_of_the_owned_sets() {
         Some(json!(["192.0.2.1"]))
     );
     assert_eq!(
-        set_elements("other", "inet", &owned),
-        Some(json!(["192.0.2.2"]))
-    );
-    assert_eq!(
-        set_elements("manyfw", "ip", &owned),
-        Some(json!(["192.0.2.3"]))
-    );
-    assert_eq!(
         set_elements("manyfw", "inet", &owned),
         Some(json!([{"prefix":{"addr":"172.21.1.0","len":24}}]))
     );
@@ -817,6 +985,171 @@ fn the_flush_command_deletes_only_plain_elements_of_the_owned_sets() {
     assert_eq!(fake.0.borrow().submitted.len(), before);
     assert!(fake.logged("hold no element (test)"));
     assert!(!fake.0.borrow().locked);
+}
+
+/// Ownership comes before any deletion (audit): a listing that is not
+/// provably ManyFW's, however it is named, is refused with nothing submitted
+/// and no retry, and the elements stay.
+#[test]
+fn the_flush_refuses_whatever_is_not_provably_owned_and_submits_nothing() {
+    fn owned_rule(fake: &Fake) -> usize {
+        let state = fake.0.borrow();
+        let listing = state.listing.as_ref().unwrap();
+        let reference = format!("@{}", lenient_elements(listing).into_keys().next().unwrap());
+        listing["nftables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|object| mentions_set(&object["rule"]["expr"], &reference))
+            .unwrap()
+    }
+    type Edit = Box<dyn Fn(&Fake, &mut Vec<Value>)>;
+    let cases: Vec<(&str, Edit)> = vec![
+        (
+            "an unmarked table of the same name (a replacement)",
+            Box::new(|_, objects| {
+                let table = objects
+                    .iter_mut()
+                    .find_map(|object| object.get_mut("table"))
+                    .unwrap();
+                table.as_object_mut().unwrap().remove("comment");
+            }),
+        ),
+        (
+            "a table marked by someone else",
+            Box::new(|_, objects| {
+                let table = objects
+                    .iter_mut()
+                    .find_map(|object| object.get_mut("table"))
+                    .unwrap();
+                table["comment"] = json!("other-tool");
+            }),
+        ),
+        (
+            "the set used by a drop",
+            Box::new(|fake, objects| {
+                let rule = owned_rule(fake);
+                let last = objects[rule]["rule"]["expr"].as_array().unwrap().len() - 1;
+                objects[rule]["rule"]["expr"][last] = json!({"drop":null});
+            }),
+        ),
+        (
+            "the set used by a rule without ManyFW's comment",
+            Box::new(|fake, objects| {
+                let rule = owned_rule(fake);
+                objects[rule]["rule"]["comment"] = json!("someone-else");
+            }),
+        ),
+        (
+            "the set used by a rule of a chain that is not input or forward",
+            Box::new(|fake, objects| {
+                let rule = owned_rule(fake);
+                objects[rule]["rule"]["chain"] = json!("output");
+            }),
+        ),
+        (
+            "a set without the timeout flag",
+            Box::new(|_, objects| {
+                for object in objects.iter_mut() {
+                    if let Some(set) = object.get_mut("set") {
+                        set.as_object_mut().unwrap().remove("flags");
+                    }
+                }
+            }),
+        ),
+        (
+            "a set with another timeout",
+            Box::new(|_, objects| {
+                for object in objects.iter_mut() {
+                    if let Some(set) = object.get_mut("set") {
+                        set["timeout"] = json!(86400);
+                    }
+                }
+            }),
+        ),
+        (
+            "a set of the wrong type",
+            Box::new(|_, objects| {
+                for object in objects.iter_mut() {
+                    if let Some(set) = object.get_mut("set") {
+                        set["type"] = json!("ipv6_addr");
+                    }
+                }
+            }),
+        ),
+        (
+            "a set no rule references",
+            Box::new(|_, objects| {
+                objects.retain(|object| object.get("rule").is_none());
+            }),
+        ),
+        (
+            "a same-named set of another table",
+            Box::new(|_, objects| {
+                for object in objects.iter_mut() {
+                    if let Some(set) = object.get_mut("set") {
+                        set["table"] = json!("filter");
+                    }
+                }
+            }),
+        ),
+        (
+            "a set carrying a size or other field",
+            Box::new(|_, objects| {
+                for object in objects.iter_mut() {
+                    if let Some(set) = object.get_mut("set") {
+                        set["size"] = json!(65535);
+                    }
+                }
+            }),
+        ),
+    ];
+    for (label, edit) in cases {
+        let fake = Fake::new();
+        run(&fake, vec![Ok(VecDeque::new())]);
+        assert_eq!(fake.elements(), addresses(&["172.21.0.5"]), "{label}");
+        {
+            let mut listing = fake.0.borrow().listing.clone().unwrap();
+            edit(&fake, listing["nftables"].as_array_mut().unwrap());
+            let mut state = fake.0.borrow_mut();
+            state.listing = Some(listing);
+            state.lock_attempts = 0;
+        }
+        let submitted = fake.0.borrow().submitted.len();
+        let mut host = fake.clone();
+        let error = flush_sets(&mut host, "test", &mut |_| {}).unwrap_err();
+        assert_eq!(
+            fake.0.borrow().submitted.len(),
+            submitted,
+            "{label}: {error}"
+        );
+        assert_eq!(fake.0.borrow().lock_attempts, 1, "{label}: never retried");
+        assert!(!fake.0.borrow().locked, "{label}");
+        assert!(
+            error.contains("could not empty the docker: source sets"),
+            "{label}: {error}"
+        );
+        assert!(!fake.logged("emptied the docker"), "{label}");
+        // The emergency flush after failed steps refuses the same way.
+        let before = fake.0.borrow().submitted.len();
+        assert!(
+            matches!(emergency_flush_once(&mut fake.clone()), Flushed::Refused(_)),
+            "{label}"
+        );
+        assert_eq!(fake.0.borrow().submitted.len(), before, "{label}");
+    }
+    // A listing with no owned-named set has nothing to empty, whatever else
+    // it holds: not an error, nothing submitted.
+    let fake = Fake::new();
+    {
+        let mut state = fake.0.borrow_mut();
+        state.listing = Some(json!({"nftables":[
+            {"table":{"family":"inet","name":"manyfw"}},
+            {"set":{"family":"inet","table":"manyfw","name":"allowed","type":"ipv4_addr"}}
+        ]}));
+    }
+    flush_sets(&mut fake.clone(), "test", &mut |_| {}).unwrap();
+    assert!(fake.0.borrow().submitted.is_empty());
 }
 
 #[test]
@@ -896,29 +1229,111 @@ fn the_flush_command_retries_a_held_lock_a_bounded_number_of_times() {
     assert!(fake.0.borrow().submitted.is_empty());
 }
 
-/// A start whose checks fail empties the sets before returning the failure.
+/// A failed gate (root, the marked guest, trusted recovery storage) is final:
+/// the writer never runs, so no lock is taken or created and nothing is
+/// submitted, for `--watch` and `--flush` alike (the element timeout, not a
+/// writer that failed its own gates, bounds what stays admitted).
 #[test]
-fn a_failed_start_empties_the_sets_before_it_fails() {
+fn a_failed_gate_runs_no_writer_takes_no_lock_and_submits_nothing() {
     let fake = Fake::new();
     run(&fake, vec![Ok(VecDeque::new())]);
     assert_eq!(fake.elements(), addresses(&["172.21.0.5"]));
-    let mut host = fake.clone();
-    // Healthy checks touch nothing.
-    start_or_empty(&mut host, || Ok(()), &mut |_| {}).unwrap();
+    {
+        let mut state = fake.0.borrow_mut();
+        state.lock_attempts = 0;
+    }
+    let submitted = fake.0.borrow().submitted.len();
+    let logs = fake.0.borrow().logs.len();
+    for refusal in [
+        "not a marked ManyFW disposable guest",
+        "target is not a verified KVM guest",
+        "unsafe recovery-state directory",
+    ] {
+        let ran = std::cell::Cell::new(false);
+        let result = gated(
+            || Err(backend_error(refusal)),
+            || {
+                ran.set(true);
+                flush_sets(&mut fake.clone(), "test", &mut |_| {})
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains(refusal));
+        assert!(!ran.get(), "{refusal}: the writer ran");
+    }
+    assert_eq!(fake.0.borrow().lock_attempts, 0);
+    assert_eq!(fake.0.borrow().submitted.len(), submitted);
+    assert_eq!(fake.0.borrow().logs.len(), logs);
     assert_eq!(fake.elements(), addresses(&["172.21.0.5"]));
-    let error = start_or_empty(
-        &mut host,
-        || Err(backend_error("not a marked ManyFW disposable guest")),
-        &mut |_| {},
-    )
-    .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("not a marked ManyFW disposable guest")
+    // Passing gates let the writer run.
+    let result = gated(
+        || Ok(()),
+        || flush_sets(&mut fake.clone(), "test", &mut |_| {}),
     );
+    assert_eq!(result.unwrap(), Ok(()));
     assert!(fake.elements().is_empty());
-    assert!(fake.logged("manyfw docker-sync cannot start"));
+}
+
+/// `--flush` finds the recovery store trusted before it may take a lock,
+/// reading only: nothing is created, no mode is changed, no lock file
+/// appears, whatever is wrong.
+#[test]
+fn the_flush_gate_checks_the_recovery_store_without_creating_or_changing_it() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let base = std::env::temp_dir().join(format!("manyfw-flush-gate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    // SAFETY: geteuid reads the calling process' effective UID.
+    let uid = unsafe { libc::geteuid() };
+    let tree = |root: &std::path::Path| {
+        let mut found = Vec::new();
+        fn walk(path: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+                found.push(entry.path().to_string_lossy().into_owned());
+                if entry.path().is_dir() {
+                    walk(&entry.path(), found);
+                }
+            }
+        }
+        walk(root, &mut found);
+        found.sort();
+        found
+    };
+    // Missing: refused, and nothing is created.
+    let root = base.join("var-lib-manyfw");
+    assert!(NftBackend::verify_recovery_storage_at(&root, uid).is_err());
+    assert!(!root.exists());
+    // The root exists with a loose mode: refused, mode untouched, no
+    // `transactions` directory made, no lock file.
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(NftBackend::verify_recovery_storage_at(&root, uid).is_err());
+    assert_eq!(std::fs::metadata(&root).unwrap().mode() & 0o7777, 0o755);
+    assert!(tree(&root).is_empty());
+    // A trusted root without `transactions`: refused, nothing created.
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(NftBackend::verify_recovery_storage_at(&root, uid).is_err());
+    assert!(tree(&root).is_empty());
+    // `transactions` with a loose mode: refused, mode untouched.
+    let transactions = root.join("transactions");
+    std::fs::create_dir(&transactions).unwrap();
+    std::fs::set_permissions(&transactions, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(NftBackend::verify_recovery_storage_at(&root, uid).is_err());
+    assert_eq!(
+        std::fs::metadata(&transactions).unwrap().mode() & 0o7777,
+        0o770
+    );
+    assert_eq!(tree(&root).len(), 1);
+    // Another owner: refused.
+    std::fs::set_permissions(&transactions, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(NftBackend::verify_recovery_storage_at(&root, uid.wrapping_add(1)).is_err());
+    // A symlink in place of a directory: refused.
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    assert!(NftBackend::verify_recovery_storage_at(&link, uid).is_err());
+    // Trusted: accepted, and still nothing created.
+    NftBackend::verify_recovery_storage_at(&root, uid).unwrap();
+    assert_eq!(tree(&root).len(), 1);
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// A step whose inputs cannot be read decides an empty state: unreadable
@@ -1013,4 +1428,337 @@ fn an_unreachable_docker_with_a_failing_ownership_check_still_empties_the_sets()
             || fake.logged("docker-sync step failed")
     );
     assert!(fake.logged("emptied the docker: source sets without the ownership check"));
+}
+
+// ---- Kernel-enforced element lifetime (audit): every element carries the
+// fixed timeout, the watcher refreshes them well inside it, and whatever
+// keeps the watcher (or its cleanup) from running, the kernel expires them.
+
+const ELEMENT_TIMEOUT: Duration =
+    Duration::from_secs(manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS as u64);
+
+/// Every `add element` that reached nft carried exactly the fixed timeout.
+fn assert_every_add_is_timed(fake: &Fake) {
+    let mut adds = 0;
+    for batch in &fake.0.borrow().submitted {
+        let document: Value = serde_json::from_str(batch).unwrap();
+        for command in document["nftables"].as_array().unwrap() {
+            if let Some(add) = command.get("add") {
+                for element in add["element"]["elem"].as_array().unwrap() {
+                    assert_eq!(
+                        element["elem"]["timeout"],
+                        json!(ELEMENT_TIMEOUT.as_secs()),
+                        "{batch}"
+                    );
+                    adds += 1;
+                }
+            }
+        }
+    }
+    assert!(adds > 0, "no element was ever added");
+}
+
+/// The refresh decision is made once the lock is held, from a monotonic
+/// clock: due at the refresh interval, at once after contention, and the
+/// event wait never goes past the next refresh.
+#[test]
+fn the_refresh_decision_follows_the_clock_and_contention() {
+    let second = Duration::from_secs;
+    let mut refresh = Refresh::default();
+    // Nothing refreshed yet: due, and the wait is the resync interval.
+    assert!(refresh.due(second(0)));
+    assert_eq!(refresh.wait(second(0)), RESYNC_INTERVAL);
+    refresh.refreshed(second(100));
+    assert!(!refresh.due(second(100)));
+    assert!(!refresh.due(second(109)));
+    assert!(refresh.due(second(110)));
+    // The wait shrinks so the next step lands on the refresh, never later.
+    assert_eq!(refresh.wait(second(100)), second(10));
+    assert_eq!(refresh.wait(second(104)), second(6));
+    assert!(refresh.wait(second(109)) <= second(1));
+    // Always well inside the element timeout.
+    assert!(REFRESH_INTERVAL * 2 < ELEMENT_TIMEOUT);
+    // A lock held against the watcher makes the next step refresh at once.
+    refresh.after_contention = true;
+    assert!(refresh.due(second(101)));
+    refresh.refreshed(second(101));
+    assert!(!refresh.after_contention);
+    assert!(!refresh.due(second(102)));
+    // A new stream starts due.
+    refresh.reset();
+    assert!(refresh.due(second(102)));
+}
+
+/// A healthy watcher over minutes: every element is refreshed inside its
+/// timeout, so the kernel never expires an admitted address, and the refresh
+/// batches delete and add it again in one atomic batch.
+#[test]
+fn a_healthy_watcher_refreshes_every_element_before_the_kernel_expires_it() {
+    let fake = Fake::new();
+    let mut script = VecDeque::new();
+    // 12 minutes of ten-second idle waits.
+    for _ in 0..72 {
+        script.push_back(step(
+            |state| state.advance(Duration::from_secs(10)),
+            Event::Idle,
+        ));
+    }
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    // After every wait the address is still live (the kernel has not
+    // expired it): checked inside the script, before the next step.
+    let recorder = seen.clone();
+    script.push_back(step(
+        move |state| {
+            let live = lenient_elements(state.listing.as_ref().unwrap());
+            recorder
+                .borrow_mut()
+                .push(live.into_values().next().unwrap());
+        },
+        Event::Stop,
+    ));
+    run(&fake, vec![Ok(script)]);
+    assert_eq!(seen.borrow().as_slice(), [addresses(&["172.21.0.5"])]);
+    assert_eq!(fake.elements(), addresses(&["172.21.0.5"]));
+    assert_every_add_is_timed(&fake);
+    // First fill, then one refresh (delete + add) per interval: never one per
+    // event wait, never none.
+    let refreshes = fake
+        .0
+        .borrow()
+        .submitted
+        .iter()
+        .filter(|batch| batch.contains("\"delete\"") && batch.contains("\"add\""))
+        .count();
+    assert!((60..=74).contains(&refreshes), "{refreshes}");
+    // Between refreshes nothing is written (events that arrive early are
+    // not refreshes).
+    let fake = Fake::new();
+    let mut script = VecDeque::new();
+    for _ in 0..8 {
+        script.push_back(step(
+            |state| state.advance(Duration::from_secs(1)),
+            Event::Activity,
+        ));
+    }
+    run(&fake, vec![Ok(script)]);
+    assert_eq!(
+        fake.0.borrow().submitted.len(),
+        1,
+        "fill only, no refresh yet"
+    );
+}
+
+/// The regression the kernel timeout exists for: contention outlasts any
+/// cleanup. The lock stays held against the watcher for longer than the
+/// element timeout (a stuck transaction, a wedged process), so nothing can
+/// refresh or flush, and the kernel expires every element on its own. The
+/// elements were emitted with timeouts, and the watcher refreshes at once when
+/// the lock frees.
+#[test]
+fn contention_that_outlasts_cleanup_leaves_nothing_admitted_past_the_timeout() {
+    let fake = Fake::new();
+    let admitted_during_contention = Rc::new(RefCell::new(Vec::new()));
+    let log = admitted_during_contention.clone();
+    let mut script = VecDeque::new();
+    // Filled at the start. Then the lock is held for 45 s, in busy retries.
+    script.push_back(step(
+        |state| {
+            state.busy = usize::MAX;
+            state.advance(Duration::from_secs(5));
+        },
+        Event::Idle,
+    ));
+    for _ in 0..9 {
+        let log = log.clone();
+        script.push_back(step(
+            move |state| {
+                state.advance(Duration::from_secs(5));
+                log.borrow_mut().push((
+                    state.now,
+                    lenient_elements(state.listing.as_ref().unwrap())
+                        .into_values()
+                        .next()
+                        .unwrap(),
+                ));
+            },
+            Event::Idle,
+        ));
+    }
+    // The lock frees: the next step refills (it refreshes at once).
+    script.push_back(step(|state| state.busy = 0, Event::Idle));
+    run(&fake, vec![Ok(script)]);
+    let log = admitted_during_contention.borrow();
+    // While the lock was held and within the timeout of the last refresh,
+    // the element was still there; once the timeout passed it was gone, with
+    // no flush, no deletion, and no writer involved.
+    assert!(
+        log.iter()
+            .filter(|(now, _)| *now < ELEMENT_TIMEOUT)
+            .all(|(_, live)| *live == addresses(&["172.21.0.5"])),
+        "{log:?}"
+    );
+    assert!(
+        log.iter()
+            .filter(|(now, _)| *now > ELEMENT_TIMEOUT + Duration::from_secs(1))
+            .all(|(_, live)| live.is_empty()),
+        "{log:?}"
+    );
+    assert!(log.iter().any(|(_, live)| live.is_empty()));
+    assert_every_add_is_timed(&fake);
+    // The watcher took the lock again and refilled the set at once.
+    assert_eq!(fake.elements(), addresses(&["172.21.0.5"]));
+}
+
+/// A stop whose cleanup cannot take the lock (held for good) cannot empty the
+/// sets, and does not need to: the elements expire within the timeout.
+#[test]
+fn a_stop_whose_cleanup_cannot_take_the_lock_still_leaves_the_sets_empty_after_the_timeout() {
+    let fake = Fake::new();
+    run(&fake, vec![Ok(VecDeque::new())]);
+    assert_eq!(fake.elements(), addresses(&["172.21.0.5"]));
+    {
+        let mut state = fake.0.borrow_mut();
+        state.stop = true;
+        state.busy = usize::MAX;
+    }
+    let mut host = fake.clone();
+    watch(
+        &mut host,
+        || panic!("a stopped watcher never subscribes"),
+        |_| {},
+    );
+    assert!(fake.logged("CRITICAL: could not empty the docker: source sets (stop requested)"));
+    // The cleanup failed: the element is still admitted for now...
+    fake.advance(ELEMENT_TIMEOUT - Duration::from_secs(1));
+    assert_eq!(fake.elements(), addresses(&["172.21.0.5"]));
+    // ...and gone once its timeout runs out, with nobody having deleted it.
+    fake.advance(Duration::from_secs(2));
+    assert!(fake.elements().is_empty());
+    assert_every_add_is_timed(&fake);
+}
+
+fn another_network(name: &str, bridge: &str, subnet: &str) -> NetworkObservation {
+    NetworkObservation {
+        id: Some(format!("{name}-id")),
+        name: name.into(),
+        driver: "bridge".into(),
+        bridge: NetworkBridge::Interface(bridge.into()),
+        subnets: vec![subnet.parse().unwrap()],
+        gateways: vec![subnet.replace(".0.0/16", ".0.1").parse().unwrap()],
+    }
+}
+
+/// A Docker bridge created after planning is not in the FORWARD allow's
+/// frozen exclusion, and Docker's own isolation drop of traffic to it is not
+/// unconditional: docker-sync empties the set at its next step (within the
+/// resync interval, and the element timeout bounds it besides). The bridges
+/// the plan lists are no drift, and an INPUT-only plan has no exclusion.
+#[test]
+fn a_docker_bridge_created_after_planning_empties_the_set() {
+    // docker0 and the planned bridge only: what the plan lists.
+    let fake = Fake::forward();
+    fake.0
+        .borrow_mut()
+        .docker
+        .networks
+        .as_mut()
+        .unwrap()
+        .networks
+        .push(another_network("bridge", "docker0", "172.20.0.0/16"));
+    run(&fake, vec![Ok(VecDeque::new())]);
+    assert_eq!(
+        fake.elements(),
+        addresses(&["172.21.0.5"]),
+        "{:?}",
+        fake.0.borrow().logs
+    );
+    assert!(!fake.logged("appeared after planning"));
+    // A new network and bridge appear while the watcher runs.
+    run(
+        &fake,
+        vec![Ok(VecDeque::from([step(
+            |state| {
+                state
+                    .docker
+                    .networks
+                    .as_mut()
+                    .unwrap()
+                    .networks
+                    .push(another_network("late", "br-fedcba987654", "172.30.0.0/16"));
+            },
+            Event::Idle,
+        )]))],
+    );
+    assert!(fake.elements().is_empty());
+    assert!(fake.logged("Docker bridge(s) br-fedcba987654 appeared after planning"));
+    assert!(fake.logged("the plan is stale"));
+    // It stays empty while the bridge exists, and is refilled once a plan
+    // that lists it is applied (here: the bridge is removed again).
+    fake.0
+        .borrow_mut()
+        .docker
+        .networks
+        .as_mut()
+        .unwrap()
+        .networks
+        .pop();
+    run(&fake, vec![Ok(VecDeque::new())]);
+    assert_eq!(fake.elements(), addresses(&["172.21.0.5"]));
+    // The INPUT-only plan has no FORWARD allow, so no exclusion to compare.
+    let fake = Fake::new();
+    fake.0
+        .borrow_mut()
+        .docker
+        .networks
+        .as_mut()
+        .unwrap()
+        .networks
+        .push(another_network("late", "br-fedcba987654", "172.30.0.0/16"));
+    run(&fake, vec![Ok(VecDeque::new())]);
+    assert_eq!(fake.elements(), addresses(&["172.21.0.5"]));
+}
+
+/// A sharer of another identity appearing after Apply withholds the address
+/// at the next step; and a network recreated under the same name, subnet,
+/// bridge name, and link (only its ID changed) empties the set.
+#[test]
+fn a_sharer_appearing_after_apply_or_a_recreated_network_empties_the_set() {
+    let fake = Fake::new();
+    run(&fake, vec![Ok(VecDeque::new())]);
+    assert_eq!(fake.elements(), addresses(&["172.21.0.5"]));
+    run(
+        &fake,
+        vec![Ok(VecDeque::from([step(
+            |state| {
+                let mut sidecar = container("docker:proxy", "c-proxy", "172.21.0.5");
+                sidecar.addresses.clear();
+                sidecar.network_mode = NetworkMode::Container("c-web".into());
+                state.docker.containers.push(sidecar);
+            },
+            Event::Activity,
+        )]))],
+    );
+    assert!(fake.elements().is_empty());
+    assert!(fake.logged("shares its network namespace with container c-proxy (docker:proxy)"));
+    // The sharer goes: the address is admitted again.
+    fake.0
+        .borrow_mut()
+        .docker
+        .containers
+        .retain(|c| c.instance.id != "c-proxy");
+    run(&fake, vec![Ok(VecDeque::new())]);
+    assert_eq!(fake.elements(), addresses(&["172.21.0.5"]));
+    // Only the ID changed.
+    run(
+        &fake,
+        vec![Ok(VecDeque::from([step(
+            |state| {
+                state.docker.networks.as_mut().unwrap().networks[0].id =
+                    Some("recreated-id".into());
+            },
+            Event::Idle,
+        )]))],
+    );
+    assert!(fake.elements().is_empty());
+    assert!(fake.logged("has ID recreated-id now, not the planned web_net-id"));
 }

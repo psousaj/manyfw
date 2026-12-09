@@ -1058,6 +1058,7 @@ fn revalidate_forward_docker(
             &observed,
             current,
             plan_consumes_docker_networks(&bundle.plan),
+            plan_consumes_docker_sources(&bundle.plan),
         )
     {
         return Err(
@@ -1245,13 +1246,52 @@ fn plan_consumes_docker_networks(plan: &manyfw_core::backend::DiagnosticPlan) ->
     })
 }
 
+/// Whether the plan matches a `docker:` source through an owned set (#65
+/// stage 5): only then do the containers' network attachments and the
+/// networks' IDs matter.
+fn plan_consumes_docker_sources(plan: &manyfw_core::backend::DiagnosticPlan) -> bool {
+    use manyfw_core::backend::PlanOperation;
+    plan.operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PlanOperation::EnsureRule {
+                source_set: Some(_),
+                ..
+            }
+        )
+    })
+}
+
 fn docker_observations_match_for_forward(
     observed: &manyfw_core::docker::DockerDiscoveryResult,
     current: &manyfw_core::docker::DockerDiscoveryResult,
     compare_networks: bool,
+    compare_source_fields: bool,
 ) -> bool {
     let mut observed = observed.clone();
     let mut current = current.clone();
+    // The stage-5 fields (every container's network attachments, each
+    // network's ID) are compared only when the plan consumes them (a `docker:`
+    // source): a snapshot recorded before they existed lacks them, and a v1
+    // operation consumes neither, so live discovery populating them must not
+    // make that plan stale.
+    if !compare_source_fields {
+        for container in observed
+            .containers
+            .iter_mut()
+            .chain(&mut current.containers)
+        {
+            container.addresses.clear();
+        }
+        for network in observed
+            .networks
+            .iter_mut()
+            .chain(&mut current.networks)
+            .flat_map(|discovery| discovery.networks.iter_mut())
+        {
+            network.id = None;
+        }
+    }
     // Networks are compared only when the plan's operations consume them
     // (a schema v2 exemption or allow): an unrelated network created between
     // planning and Apply never refuses a plan that does not depend on it,

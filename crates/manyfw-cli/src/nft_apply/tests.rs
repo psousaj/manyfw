@@ -1044,7 +1044,7 @@ fn pending_record(plan: TransactionPlan, checkpoint: Checkpoint) -> TransactionR
 /// not this build's recovery semantics.
 #[test]
 fn recovery_semantics_mark_the_stage_two_audit_boundary() {
-    assert_eq!(RECOVERY_SEMANTICS, "publication-v1+fence-v1+chains-v9");
+    assert_eq!(RECOVERY_SEMANTICS, "publication-v1+fence-v1+chains-v10");
     let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
     let plan = forward_target_plan();
     assert!(record_has_current_recovery_semantics(&pending_record(

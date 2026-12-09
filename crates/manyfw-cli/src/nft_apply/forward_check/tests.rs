@@ -680,9 +680,25 @@ fn forward_check_never_reports_in_sync_while_a_docker_source_set_is_flushed_or_u
     );
     let readdressed = docker(vec![container("docker:web", "c-web-2", "172.21.0.9")]);
     assert_eq!(report(&filled, &readdressed, 101).status, Status::Drifted);
+    // An observation that cannot tell a container that is gone from one it
+    // failed to inspect (the daemon unavailable, an inspection that failed)
+    // is `unknown`, never `drifted`.
     let stale_unreachable = report(&filled, &unreachable, 101);
-    assert_eq!(stale_unreachable.status, Status::Drifted);
+    assert_eq!(stale_unreachable.status, Status::Unknown);
     assert!(!stale_unreachable.is_success());
+    let mut partial = running.clone();
+    partial.outcome = manyfw_core::docker::CollectionOutcome::Partial;
+    partial.containers.clear();
+    let unsure = report(&filled, &partial, 101);
+    assert_eq!(unsure.status, Status::Unknown, "{:?}", unsure.details);
+    assert!(
+        unsure.details[0]
+            .contains("cannot tell a container that is gone from one it failed to inspect"),
+        "{:?}",
+        unsure.details
+    );
+    // The same address with a complete observation: drift.
+    assert_eq!(report(&filled, &died, 101).status, Status::Drifted);
     // One justified and one stale address: still drift; a set that merely
     // lacks an address stays unknown (the earlier case above).
     let mut partly = filled.clone();
@@ -714,4 +730,188 @@ fn forward_check_never_reports_in_sync_while_a_docker_source_set_is_flushed_or_u
         |_| panic!("not reached"),
     );
     assert_eq!(unreadable.status, Status::Unknown);
+}
+
+/// The listing the elements are compared from is verified against the
+/// confirmed plan itself (declarations included), not trusted because some
+/// other listing verified: a table whose set declaration differs, or whose set
+/// is missing, is `unknown`, whatever it holds.
+#[test]
+fn forward_check_verifies_the_exact_listing_it_reads_the_elements_from() {
+    use crate::nft_apply::docker_sync::tests::{container, docker, links, listing, plan};
+    let plan = plan();
+    let good = listing(&plan);
+    let running = docker(vec![container("docker:web", "c-web", "172.21.0.5")]);
+    let filled = |listing: &Value| {
+        let mut filled = listing.clone();
+        for object in filled["nftables"].as_array_mut().unwrap() {
+            if let Some(set) = object.get_mut("set") {
+                set["elem"] = json!([{"elem":{"val":"172.21.0.5","timeout":30,"expires":9}}]);
+            }
+        }
+        filled
+    };
+    let check = |listing: Value| {
+        // The generic ownership check of some other read passes: only the
+        // listing the elements come from is in question.
+        check_confirmed_plan_and_sets(
+            Ok(Some(confirmed(plan.clone()))),
+            |_| Ok(()),
+            |plan| check_source_sets(plan, &running, &links(101), Ok(Some(listing.clone()))),
+            |_| panic!("an INPUT-only plan has no FORWARD rule to check"),
+        )
+    };
+    // The plan's own table: in sync (as timed elements nft lists).
+    let report = check(filled(&good));
+    assert_eq!(
+        report.status,
+        Status::NoForwardRules,
+        "{:?}",
+        report.details
+    );
+    let tamper = |change: &dyn Fn(&mut Vec<Value>)| {
+        let mut edited = filled(&good);
+        change(edited["nftables"].as_array_mut().unwrap());
+        edited
+    };
+    for (label, edited) in [
+        (
+            "the set declared without its timeout",
+            tamper(&|objects| {
+                for object in objects.iter_mut() {
+                    if let Some(set) = object.get_mut("set") {
+                        set.as_object_mut().unwrap().remove("flags");
+                        set.as_object_mut().unwrap().remove("timeout");
+                    }
+                }
+            }),
+        ),
+        (
+            "another timeout",
+            tamper(&|objects| {
+                for object in objects.iter_mut() {
+                    if let Some(set) = object.get_mut("set") {
+                        set["timeout"] = json!(86400);
+                    }
+                }
+            }),
+        ),
+        (
+            "the planned set missing",
+            tamper(&|objects| objects.retain(|object| object.get("set").is_none())),
+        ),
+        (
+            "another set than the planned",
+            tamper(&|objects| {
+                for object in objects.iter_mut() {
+                    if let Some(set) = object.get_mut("set") {
+                        set["name"] = json!("docker_src_0123456789abcdef_v4");
+                    }
+                }
+            }),
+        ),
+        (
+            "a rule removed",
+            tamper(&|objects| {
+                let last = objects
+                    .iter()
+                    .rposition(|object| object.get("rule").is_some())
+                    .unwrap();
+                objects.remove(last);
+            }),
+        ),
+    ] {
+        let report = check(edited);
+        assert_eq!(
+            report.status,
+            Status::Unknown,
+            "{label}: {:?}",
+            report.details
+        );
+        assert!(!report.is_success(), "{label}");
+        assert!(
+            report.details[0].contains("is not the confirmed plan's"),
+            "{label}: {:?}",
+            report.details
+        );
+    }
+}
+
+/// A new Docker bridge the confirmed FORWARD allow's frozen exclusion does not
+/// list, a sharer of another identity in the namespace of an admitted
+/// container, and a network recreated under the same name and link (only its
+/// ID changed) are drift, not in sync and not unknown.
+#[test]
+fn forward_check_reports_drift_for_a_new_bridge_a_sharer_and_a_recreated_network() {
+    use crate::nft_apply::docker_sync::tests::{container, docker, links, listing, plan_of};
+    const FORWARD: &str = include_str!(
+        "../../../../manyfw-core/tests/golden/planner/v2-docker-source-forward-deny-default.json"
+    );
+    let plan = plan_of(FORWARD);
+    let good = listing(&plan);
+    let filled = |good: &Value| {
+        let mut filled = good.clone();
+        for object in filled["nftables"].as_array_mut().unwrap() {
+            if let Some(set) = object.get_mut("set") {
+                set["elem"] = json!([{"elem":{"val":"172.21.0.5","timeout":30,"expires":9}}]);
+            }
+        }
+        filled
+    };
+    let listing = filled(&good);
+    use manyfw_core::docker::{NetworkBridge, NetworkMode, NetworkObservation};
+    let network = |name: &str, bridge: &str, subnet: &str| NetworkObservation {
+        id: Some(format!("{name}-id")),
+        name: name.into(),
+        driver: "bridge".into(),
+        bridge: NetworkBridge::Interface(bridge.into()),
+        subnets: vec![subnet.parse().unwrap()],
+        gateways: vec![subnet.replace(".0.0/16", ".0.1").parse().unwrap()],
+    };
+    let running = || {
+        let mut running = docker(vec![container("docker:web", "c-web", "172.21.0.5")]);
+        running.networks.as_mut().unwrap().networks.push(network(
+            "bridge",
+            "docker0",
+            "172.20.0.0/16",
+        ));
+        running
+    };
+    let check = |observed: &DockerDiscoveryResult| {
+        check_confirmed_plan_and_sets(
+            Ok(Some(confirmed(plan.clone()))),
+            |_| Ok(()),
+            |plan| check_source_sets(plan, observed, &links(101), Ok(Some(listing.clone()))),
+            |_| Ok(None),
+        )
+    };
+    // As planned: the FORWARD rules are then checked (none here fail).
+    assert_eq!(
+        check(&running()).status,
+        Status::InSync,
+        "{:?}",
+        check(&running()).details
+    );
+    let mut grown = running();
+    grown.networks.as_mut().unwrap().networks.push(network(
+        "late",
+        "br-fedcba987654",
+        "172.30.0.0/16",
+    ));
+    let report = check(&grown);
+    assert_eq!(report.status, Status::Drifted, "{:?}", report.details);
+    assert!(report.details[0].contains("br-fedcba987654 appeared after planning"));
+    let mut shared = running();
+    let mut sidecar = container("docker:proxy", "c-proxy", "172.21.0.5");
+    sidecar.addresses.clear();
+    sidecar.network_mode = NetworkMode::Container("c-web".into());
+    shared.containers.push(sidecar);
+    let report = check(&shared);
+    assert_eq!(report.status, Status::Drifted, "{:?}", report.details);
+    assert!(report.details[0].contains("shares its network namespace with container c-proxy"));
+    let mut recreated = running();
+    recreated.networks.as_mut().unwrap().networks[0].id = Some("recreated-id".into());
+    let report = check(&recreated);
+    assert_eq!(report.status, Status::Drifted, "{:?}", report.details);
+    assert!(report.details[0].contains("has ID recreated-id now, not the planned web_net-id"));
 }

@@ -156,20 +156,29 @@ class NftBatchEvidenceTests(unittest.TestCase):
 
     def test_accepts_only_the_owned_docker_source_sets_and_their_elements(self):
         # #65 stage 5: Apply and restore declare the owned docker: source
-        # sets; docker-sync adds and deletes their elements. Flushes stay
-        # refused, and so does any other set.
+        # sets with `flags timeout` and the fixed element timeout; docker-sync
+        # and its flush paths add (each element with that timeout) and delete
+        # (plain addresses) their elements. Flushes stay refused, and so does
+        # any other set, flag, timeout, or element shape.
         name = 'docker_src_0123456789abcdef_v4'
         def batch(*commands):
             return json.dumps({'nftables': list(commands)})
-        declaration = {'add': {'set': {'family': 'inet', 'table': 'manyfw', 'name': name,
-                                       'type': 'ipv4_addr'}}}
+        def declared(**fields):
+            details = {'family': 'inet', 'table': 'manyfw', 'name': name,
+                       'type': 'ipv4_addr', 'flags': ['timeout'], 'timeout': 30}
+            details.update(fields)
+            return {'add': {'set': details}}
+        def timed(address='172.30.65.10', **fields):
+            elem = {'val': address, 'timeout': 30}
+            elem.update(fields)
+            return {'elem': elem}
         def element(verb='add', **fields):
             details = {'family': 'inet', 'table': 'manyfw', 'name': name,
-                       'elem': ['172.30.65.10']}
+                       'elem': [timed() if verb == 'add' else '172.30.65.10']}
             details.update(fields)
             return {verb: {'element': details}}
         nft_batch_evidence.validate(batch(
-            {'create': {'table': {'family': 'inet', 'name': 'manyfw'}}}, declaration))
+            {'create': {'table': {'family': 'inet', 'name': 'manyfw'}}}, declared()))
         nft_batch_evidence.validate(batch(element('delete'), element()))
         # The flush path (`docker-sync --flush`, the watcher's stop, the
         # emergency flush): a batch of element deletes only, one command per
@@ -178,22 +187,35 @@ class NftBatchEvidenceTests(unittest.TestCase):
         nft_batch_evidence.validate(batch(
             element('delete', elem=['172.30.65.10', '172.30.65.77']),
             element('delete', name='docker_src_fedcba9876543210_v6', elem=['fd65::10'])))
+        # A refresh: the same element deleted and added again in one batch.
+        nft_batch_evidence.validate(batch(element('delete'), element()))
         nft_batch_evidence.validate(batch(
-            {'add': {'set': {'family': 'inet', 'table': 'manyfw',
-                             'name': 'docker_src_0123456789abcdef_v6', 'type': 'ipv6_addr'}}},
-            element(name='docker_src_0123456789abcdef_v6', elem=['fd65::10'])))
+            declared(name='docker_src_0123456789abcdef_v6', type='ipv6_addr'),
+            element(name='docker_src_0123456789abcdef_v6', elem=[timed('fd65::10')])))
         for bad in (
+            declared(type='ipv6_addr'),
+            declared(flags=['interval']),
+            declared(flags=['timeout', 'interval']),
+            declared(timeout=3600),
+            declared(timeout='30'),
+            declared(size=65535),
             {'add': {'set': {'family': 'inet', 'table': 'manyfw', 'name': name,
-                             'type': 'ipv6_addr'}}},
+                             'type': 'ipv4_addr'}}},
             {'add': {'set': {'family': 'inet', 'table': 'manyfw', 'name': name,
-                             'type': 'ipv4_addr', 'flags': ['interval']}}},
-            {'add': {'set': {'family': 'inet', 'table': 'manyfw', 'name': 'allowed',
-                             'type': 'ipv4_addr'}}},
-            {'add': {'set': {'family': 'inet', 'table': 'filter', 'name': name,
-                             'type': 'ipv4_addr'}}},
-            element(elem=['fd65::10']),
+                             'type': 'ipv4_addr', 'flags': ['timeout']}}},
+            declared(name='allowed'),
+            declared(table='filter'),
+            element(elem=[timed('fd65::10')]),
             element(elem=[{'prefix': {'addr': '172.30.65.0', 'len': 24}}]),
             element(elem=[]),
+            # An add names its timeout, exactly the fixed one.
+            element(elem=['172.30.65.10']),
+            element(elem=[{'elem': {'val': '172.30.65.10'}}]),
+            element(elem=[timed(timeout=3600)]),
+            element(elem=[timed(timeout='30')]),
+            element(elem=[timed(expires=5)]),
+            element(elem=[timed(comment='x')]),
+            element('delete', elem=[timed()]),
             element(name='docker_src_0123456789ABCDEF_v4'),
             element(timeout=5),
             element(table='filter'),
@@ -1020,6 +1042,7 @@ class RecoverySuiteContractTests(unittest.TestCase):
         for step in ('pending', 'after-removal', 'reused', 'readdressed',
                      'daemon-stopped', 'daemon-restarted', 'service-stopped',
                      'service-restarted', 'service-killed', 'service-killed-restarted',
+                     'service-expiry-filled', 'service-expired-restarted',
                      'replacement-refilled'):
             self.assertIn(f'v2_src_wait_elements "$name-{step}"', library)
         # The other container on the same network is probed denied, and a
@@ -1045,6 +1068,16 @@ class RecoverySuiteContractTests(unittest.TestCase):
             for target in ('host', 'backend'):
                 self.assertIn(f'v2_src_expect closed "$name-{step}-{target}"', library)
         self.assertIn('v2_src_allow_restart', text)
+        # The kernel-enforced lifetime: with ExecStopPost masked and restarts
+        # held off, the killed watcher's set empties by itself within the
+        # element timeout plus a margin, with no flush in the journal.
+        self.assertIn('ExecStopPost=', library)
+        self.assertIn('v2_src_wait_elements_within "$name-service-expired" "" "$(scaled 50)"', library)
+        self.assertIn('a flush ran after the kill', library)
+        for target in ('host', 'backend'):
+            self.assertIn(f'v2_src_expect closed "$name-service-expired-{target}"', library)
+        # The owned declaration the scenario asserts carries the timeout.
+        self.assertIn('flags") != ["timeout"]', library)
         # The scenario network's bridge and docker0 are excluded as output
         # interface by the FORWARD allow (KVM run 47891106193).
         self.assertIn('excluded_destination_interfaces', library)

@@ -141,7 +141,16 @@ pub fn verify_owned_table(
             if set["family"] != "inet"
                 || set["table"] != "manyfw"
                 || set["type"] != expected_type
-                || !object_fields_are(set, &["family", "table", "name", "type", "handle", "elem"])
+                // The kernel-enforced element lifetime (chains-v10).
+                || set["flags"] != serde_json::json!(["timeout"])
+                || set["timeout"]
+                    != serde_json::json!(manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS)
+                || !object_fields_are(
+                    set,
+                    &[
+                        "family", "table", "name", "type", "handle", "flags", "timeout", "elem",
+                    ],
+                )
             {
                 return Err("live ManyFW set failed ownership verification".into());
             }
@@ -554,11 +563,14 @@ pub fn nat_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
 /// The `docker:` source constructs (#65 stage 5), as Apply and docker-sync
 /// write them: an `ipv4_addr` and an `ipv6_addr` set, a forward accept of
 /// the planned subnet narrowed by the set and matched by the bridge, and an
-/// element add and delete (docker-sync's only writes).
+/// element add (with its timeout) and delete (docker-sync's only writes). The
+/// sets carry `flags timeout` with the fixed element timeout, as Apply
+/// declares them.
 pub fn docker_source_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
     let set = |name: &str, kind: &str| {
         serde_json::json!({"add": {"set": {
-            "family": "inet", "table": probe_table, "name": name, "type": kind
+            "family": "inet", "table": probe_table, "name": name, "type": kind,
+            "flags": ["timeout"], "timeout": 30
         }}})
     };
     let v4 = "docker_src_0123456789abcdef_v4";
@@ -589,7 +601,12 @@ pub fn docker_source_capability_rules(probe_table: &str) -> Vec<serde_json::Valu
             ]
         }}}),
         serde_json::json!({"add": {"element": {
-            "family": "inet", "table": probe_table, "name": v4, "elem": ["172.30.65.2"]
+            "family": "inet", "table": probe_table, "name": v4,
+            "elem": [{"elem": {"val": "172.30.65.2", "timeout": 30}}]
+        }}}),
+        serde_json::json!({"add": {"element": {
+            "family": "inet", "table": probe_table, "name": v6,
+            "elem": [{"elem": {"val": "fd65::2", "timeout": 30}}]
         }}}),
         serde_json::json!({"delete": {"element": {
             "family": "inet", "table": probe_table, "name": v4, "elem": ["172.30.65.2"]
@@ -660,16 +677,34 @@ mod tests {
         let source_set = |fields: serde_json::Value| {
             let mut set = serde_json::json!({"family":"inet","table":"manyfw",
                 "name":"docker_src_0123456789abcdef_v4","type":"ipv4_addr","handle":9,
-                "elem":["172.30.65.10"]});
+                "flags":["timeout"],"timeout":30,
+                "elem":[{"elem":{"val":"172.30.65.10","timeout":30,"expires":12}}]});
             for (key, value) in fields.as_object().unwrap() {
                 set[key] = value.clone();
             }
             owned_table_objects(&listing(vec![serde_json::json!({ "set": set })]))
         };
         assert!(verify_owned_table(&source_set(serde_json::json!({}))).is_ok());
+        // Without the timeout flag or value (a chains-v9 declaration).
+        for removed in ["flags", "timeout"] {
+            let mut set = serde_json::json!({"family":"inet","table":"manyfw",
+                "name":"docker_src_0123456789abcdef_v4","type":"ipv4_addr","handle":9,
+                "flags":["timeout"],"timeout":30});
+            set.as_object_mut().unwrap().remove(removed);
+            assert!(
+                verify_owned_table(&owned_table_objects(&listing(vec![
+                    serde_json::json!({ "set": set })
+                ])))
+                .is_err(),
+                "{removed}"
+            );
+        }
         for bad in [
             serde_json::json!({"type":"ipv6_addr"}),
             serde_json::json!({"flags":["interval"]}),
+            serde_json::json!({"flags":["timeout","interval"]}),
+            serde_json::json!({"timeout":86400}),
+            serde_json::json!({"size":65535}),
             serde_json::json!({"name":"docker_src_0123456789abcdef_v5"}),
         ] {
             assert!(
@@ -755,6 +790,10 @@ mod tests {
             r#""op":"!=","right":{"set":["docker0","mfw-src0"]}"#,
             r#"{"add":{"element""#,
             r#"{"delete":{"element""#,
+            // The owned sets' kernel-enforced element lifetime.
+            r#""flags":["timeout"]"#,
+            r#""timeout":30,"type":"ipv4_addr""#,
+            r#""elem":[{"elem":{"timeout":30,"val":"172.30.65.2"}}]"#,
         ] {
             assert!(serialized.contains(construct), "{construct}");
         }

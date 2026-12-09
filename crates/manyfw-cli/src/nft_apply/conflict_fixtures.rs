@@ -3038,6 +3038,7 @@ fn docker_source_operations_on(
 ) -> Vec<PlanOperation> {
     use manyfw_core::backend::{BridgeLink, DockerSourceNetwork, DockerSourceSet};
     let networks = vec![DockerSourceNetwork {
+        id: "net-id".into(),
         name: "bridge".into(),
         bridge: BridgeLink {
             name: bridge.into(),
@@ -3206,55 +3207,85 @@ fn with_second_docker_bridge(
     fixture: &Fixture,
     bridge: &str,
 ) -> (serde_json::Value, manyfw_linux::IptablesNftDumps) {
+    with_docker_bridges(fixture, &[bridge])
+}
+
+/// [`with_second_docker_bridge`] for several bridges, one after another.
+fn with_docker_bridges(
+    fixture: &Fixture,
+    bridges: &[&str],
+) -> (serde_json::Value, manyfw_linux::IptablesNftDumps) {
     let mut document = fixture.document();
     let mut dumps = fixture.dumps();
-    let entries = document["nftables"].as_array_mut().unwrap();
-    let has_docker_chains = entries.iter().any(|entry| {
-        entry["chain"]["table"] == "filter" && entry["chain"]["name"] == "DOCKER-FORWARD"
-    });
-    let Some(dump) = dumps.ipv4.as_mut().filter(|_| has_docker_chains) else {
+    let has_docker_chains = document["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| {
+            entry["chain"]["table"] == "filter" && entry["chain"]["name"] == "DOCKER-FORWARD"
+        });
+    if !has_docker_chains || dumps.ipv4.is_none() {
         return (document, dumps);
-    };
-    let interface = |op: &str, key: &str| serde_json::json!({"match":{"op":op,"left":{"meta":{"key":key}},"right":bridge}});
-    let additions = [
-        (
-            "DOCKER-FORWARD",
-            serde_json::json!([interface("==", "iifname"), {"accept":null}]),
-            format!("-A DOCKER-FORWARD -i {bridge} -j ACCEPT"),
-        ),
-        (
-            "DOCKER",
-            serde_json::json!([interface("!=", "iifname"), interface("==", "oifname"), {"drop":null}]),
-            format!("-A DOCKER ! -i {bridge} -o {bridge} -j DROP"),
-        ),
-        (
-            "DOCKER-BRIDGE",
-            serde_json::json!([interface("==", "oifname"), {"jump":{"target":"DOCKER"}}]),
-            format!("-A DOCKER-BRIDGE -o {bridge} -j DOCKER"),
-        ),
-    ];
-    for (handle, (chain, expr, line)) in (901..).zip(additions) {
-        entries.push(rule_json("filter", chain, handle, expr));
-        // After the chain's last rule in the dump's filter section.
-        let mut lines = dump.lines().map(str::to_owned).collect::<Vec<_>>();
-        let start = lines.iter().position(|line| line == "*filter").unwrap();
-        let end = start
-            + lines[start..]
-                .iter()
-                .position(|line| line == "COMMIT")
-                .unwrap();
-        let last = (start..end)
-            .rev()
-            .find(|&index| {
-                lines[index]
-                    .split_once("] ")
-                    .is_some_and(|(_, rule)| rule.starts_with(&format!("-A {chain} ")))
-            })
-            .unwrap();
-        lines.insert(last + 1, format!("[0:0] {line}"));
-        *dump = lines.join("\n") + "\n";
+    }
+    for (index, bridge) in bridges.iter().enumerate() {
+        let interface = |op: &str, key: &str| serde_json::json!({"match":{"op":op,"left":{"meta":{"key":key}},"right":bridge}});
+        let additions = [
+            (
+                "DOCKER-FORWARD",
+                serde_json::json!([interface("==", "iifname"), {"accept":null}]),
+                format!("-A DOCKER-FORWARD -i {bridge} -j ACCEPT"),
+            ),
+            (
+                "DOCKER",
+                serde_json::json!([interface("!=", "iifname"), interface("==", "oifname"), {"drop":null}]),
+                format!("-A DOCKER ! -i {bridge} -o {bridge} -j DROP"),
+            ),
+            (
+                "DOCKER-BRIDGE",
+                serde_json::json!([interface("==", "oifname"), {"jump":{"target":"DOCKER"}}]),
+                format!("-A DOCKER-BRIDGE -o {bridge} -j DOCKER"),
+            ),
+        ];
+        for (handle, (chain, expr, line)) in ((901 + 10 * index as u64)..).zip(additions) {
+            add_filter_rule(&mut document, &mut dumps, chain, handle, expr, &line);
+        }
     }
     (document, dumps)
+}
+
+/// A rule appended to `chain` of Docker's `ip filter` table, in the nft
+/// listing and (after the chain's last rule, or at the end of the section for
+/// a chain with none yet) in the iptables-save dump it is correlated with.
+fn add_filter_rule(
+    document: &mut serde_json::Value,
+    dumps: &mut manyfw_linux::IptablesNftDumps,
+    chain: &str,
+    handle: u64,
+    expr: serde_json::Value,
+    line: &str,
+) {
+    document["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .push(rule_json("filter", chain, handle, expr));
+    let dump = dumps.ipv4.as_mut().unwrap();
+    let mut lines = dump.lines().map(str::to_owned).collect::<Vec<_>>();
+    let start = lines.iter().position(|line| line == "*filter").unwrap();
+    let end = start
+        + lines[start..]
+            .iter()
+            .position(|line| line == "COMMIT")
+            .unwrap();
+    let last = (start..end)
+        .rev()
+        .find(|&index| {
+            lines[index]
+                .split_once("] ")
+                .is_some_and(|(_, rule)| rule.starts_with(&format!("-A {chain} ")))
+        })
+        .unwrap_or(end - 1);
+    lines.insert(last + 1, format!("[0:0] {line}"));
+    *dump = lines.join("\n") + "\n";
 }
 
 /// KVM run 47891106193 (`v2-docker-source`, Docker iptables mode): the
@@ -3410,4 +3441,109 @@ fn v2_docker_source_egress_still_meets_genuinely_matching_foreign_drops() {
     // And without the exclusion that drop (and Docker's own isolation drop
     // of traffic to docker0) refuses.
     assert!(judge(to_bridge, &[]).is_err());
+}
+
+/// A bridge created after planning, with an earlier foreign accept (a
+/// DOCKER-USER accept ahead of Docker's isolation drop): the conflict analysis
+/// of the stale plan passes, because the accept takes the traffic before any
+/// drop, though the allow's frozen exclusion does not list the bridge. The
+/// analysis alone is no protection, so Apply, docker-sync, and forward-check
+/// compare the full bridge inventory with the exclusion; without the earlier
+/// accept the analysis does refuse (Docker's drop is then reached). Real
+/// iptables Docker capture plus the rules Docker adds per bridge.
+#[test]
+fn v2_a_new_bridge_with_an_earlier_foreign_accept_passes_the_analysis_but_not_the_inventory() {
+    let (_, fixture) = captured::CAPTURED
+        .iter()
+        .find(|(name, _)| *name == "captured docker-ipt")
+        .unwrap();
+    let stale_exclusion = ["docker0", "mfw-src0"];
+    let egress = || {
+        docker_source_operations_on(
+            ("mfw-src0", "172.30.65.0/24"),
+            &stale_exclusion,
+            PacketPath::Forward,
+            Some("198.51.100.0/24"),
+            None,
+            443,
+        )
+    };
+    let judge = |document: &serde_json::Value, dumps: &manyfw_linux::IptablesNftDumps| {
+        validate_foreign_rules_with(
+            document,
+            &egress(),
+            &fixture.legacy(),
+            dumps,
+            Some(
+                fixture
+                    .addresses()
+                    .into_iter()
+                    .map(ipnet::IpNet::from)
+                    .collect(),
+            ),
+            &[],
+        )
+        .map_err(|error| backend_message(&error).to_owned())
+    };
+    // The plan's world: docker0 and mfw-src0.
+    let (document, dumps) = with_docker_bridges(fixture, &["mfw-src0"]);
+    assert_eq!(judge(&document, &dumps), Ok(()));
+    // br-late appears. Docker adds its isolation drop: the allow, which does
+    // not exclude it, would meet it, and the analysis refuses...
+    let (mut document, mut dumps) = with_docker_bridges(fixture, &["mfw-src0", "br-late"]);
+    assert!(
+        judge(&document, &dumps).is_err(),
+        "Docker's isolation drop of the new bridge refuses the stale allow"
+    );
+    // ...unless a foreign accept is evaluated first (DOCKER-USER precedes
+    // Docker's own chains): then nothing refuses, though the allow would
+    // match traffic routed onto the new bridge.
+    let interface = |op: &str, key: &str, name: &str| serde_json::json!({"match":{"op":op,"left":{"meta":{"key":key}},"right":name}});
+    add_filter_rule(
+        &mut document,
+        &mut dumps,
+        "DOCKER-USER",
+        950,
+        serde_json::json!([
+            interface("==", "iifname", "mfw-src0"),
+            interface("==", "oifname", "br-late"),
+            {"accept":null}
+        ]),
+        "-A DOCKER-USER -i mfw-src0 -o br-late -j ACCEPT",
+    );
+    assert_eq!(
+        judge(&document, &dumps),
+        Ok(()),
+        "the earlier accept hides the new bridge from the analysis"
+    );
+    // The inventory comparison is what catches it.
+    use manyfw_core::docker::{
+        CollectionOutcome, NetworkBridge, NetworkDiscovery, NetworkObservation,
+    };
+    let network = |name: &str, bridge: &str, subnet: &str| NetworkObservation {
+        id: Some(format!("{name}-id")),
+        name: name.into(),
+        driver: "bridge".into(),
+        bridge: NetworkBridge::Interface(bridge.into()),
+        subnets: vec![subnet.parse().unwrap()],
+        gateways: vec![],
+    };
+    let mut docker = manyfw_core::fixtures::empty_snapshot().docker();
+    docker.outcome = CollectionOutcome::Complete;
+    docker.networks = Some(NetworkDiscovery {
+        outcome: CollectionOutcome::Complete,
+        networks: vec![
+            network("bridge", "docker0", "172.17.0.0/16"),
+            network("issue65-src", "mfw-src0", "172.30.65.0/24"),
+            network("late", "br-late", "172.31.0.0/24"),
+        ],
+    });
+    let planned = stale_exclusion
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        manyfw_core::backend::unlisted_docker_bridges(&planned, &docker).unwrap(),
+        vec!["br-late".to_owned()]
+    );
 }

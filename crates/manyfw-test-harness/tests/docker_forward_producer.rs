@@ -227,6 +227,7 @@ fn snapshot(mode: &Mode) -> manyfw_core::snapshot::ObservationSnapshot {
     docker.networks = Some(NetworkDiscovery {
         outcome: docker::CollectionOutcome::Complete,
         networks: vec![NetworkObservation {
+            id: None,
             name: "bridge".into(),
             driver: "bridge".into(),
             bridge: NetworkBridge::Interface("docker0".into()),

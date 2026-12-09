@@ -3095,6 +3095,7 @@ fn with_docker_networks(mut input: PlannerInput, bridges: &[(&str, &str)]) -> Pl
         let gateway: IpAddr = format!("172.{octet}.0.1").parse().unwrap();
         let index = 100 + position as u32;
         networks.push(NetworkObservation {
+            id: Some(format!("{name}-id")),
             name: (*name).into(),
             driver: "bridge".into(),
             bridge: NetworkBridge::Interface((*bridge).into()),
@@ -3118,6 +3119,7 @@ fn with_docker_networks(mut input: PlannerInput, bridges: &[(&str, &str)]) -> Pl
     }
     for (name, driver) in [("host", "host"), ("none", "null")] {
         networks.push(NetworkObservation {
+            id: None,
             name: name.into(),
             driver: driver.into(),
             bridge: NetworkBridge::NotApplicable,
@@ -3263,6 +3265,7 @@ fn v2_forward_default_refuses_unresolvable_container_bridges() {
         .unwrap()
         .networks
         .push(crate::docker::NetworkObservation {
+            id: None,
             name: "plugin".into(),
             driver: "weave".into(),
             bridge: crate::docker::NetworkBridge::Unresolved(
@@ -4696,6 +4699,7 @@ fn closures_use_one_attachment_at_a_time_and_the_emitted_rule_order() {
         ]
         .into_iter()
         .map(|(name, bridge, subnet)| NetworkObservation {
+            id: None,
             name: name.into(),
             driver: "bridge".into(),
             bridge: NetworkBridge::Interface(bridge.into()),

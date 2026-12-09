@@ -48,12 +48,13 @@
         "host_address": null,
         "managed_resource": "manyfw-input-v4",
         "source_set": {
-          "name": "docker_src_c053fea52348d97f_v4",
+          "name": "docker_src_490fed18b6259256_v4",
           "identity": "docker:web",
           "family": "ipv4",
           "networks": [
             {
               "name": "web_net",
+              "id": "web_net-id",
               "bridge": {
                 "name": "br-0123456789ab",
                 "ifindex": 101
@@ -76,7 +77,7 @@
     }
   ],
   "preconditions": {
-    "input_fingerprint": "fnv1a64:b7ecb41c525856eb",
+    "input_fingerprint": "fnv1a64:89a33301edc6ad58",
     "observation_generation": 7,
     "backend_identity": "nftables",
     "backend_version": "1",
@@ -109,7 +110,7 @@
     "plan generation is read-only and produces typed diagnostic operations",
     "native nftables mode is evaluated independently and does not require DOCKER-USER",
     "ManyFW docker: sources are allow-only rules matching the planned Docker networks' bridges (iifname), their subnets (saddr), and an owned set per identity and family in inet manyfw (saddr @docker_src_<digest>_v4/_v6). Apply declares the sets empty; manyfw docker-sync adds and deletes only their elements, only addresses of the identity's running containers inside the planned subnets, and empties them (deletes every element: nobody admitted) when Docker is unreachable, its event stream breaks, a planned bridge disappears, or a planned network is recreated. The sets' declarations are owned state; their elements are excluded from the binding, the checkpoint, rollback, and verification. A container that reuses an address before docker-sync processes the event that freed it may be admitted briefly",
-    "docker: source docker:web (IPv4) is matched by owned set docker_src_c053fea52348d97f_v4 on Docker network(s) web_net (bridge(s) br-0123456789ab ifindex 101; subnet(s) 172.21.0.0/16); manyfw docker-sync maintains its elements, and it admits nobody until docker-sync has filled it",
+    "docker: source docker:web (IPv4) is matched by owned set docker_src_490fed18b6259256_v4 on Docker network(s) web_net (bridge(s) br-0123456789ab ifindex 101; subnet(s) 172.21.0.0/16); manyfw docker-sync maintains its elements, and it admits nobody until docker-sync has filled it",
     "nft runtime: nf_tables=Supported, nft_binary=Supported, nft_version=nftables v1.1.3 (stable), kernel_version=6.8.0",
     "foreign manager resources are preserved and global atomicity is not assumed"
   ]

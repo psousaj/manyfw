@@ -777,9 +777,9 @@ beyond them:
   A destination zone that names a Docker bridge as output interface (or a
   pattern that may match one) is refused for a `docker:` source; its other
   output interfaces need no exclusion. A bridge created after planning is
-  not in the list: the allow may then match traffic to it, which that
-  bridge's own isolation drops (never an exposure), and a later plan lists
-  it. The shape is checked by typed admission, the emitter, the verification
+  not in the list; that is detected, not assumed harmless (see "A Docker
+  bridge created after planning" below: Docker's drop of traffic to it is
+  not unconditional). The shape is checked by typed admission, the emitter, the verification
   of the listing (nft may list the names in another order), and the checkpoint
   grammar (a FORWARD accept narrowed by an owned set, after the destination).
 - Stale elements (audit H1, 2026-12-09; High). An owned set's elements are
@@ -798,9 +798,11 @@ beyond them:
     changed), a bounded wait for a held lock (20 tries, one second apart,
     never silently skipped: it exits non-zero when it could not), and it
     leaves anything that is not a plain address of the set's family in
-    place. systemd runs it as `ExecStopPost=`; OpenRC as `stop_post`. A
-    start whose checks fail (marker, recovery storage) attempts it before
-    exiting.
+    place. (Superseded in part: it now needs root, the marked guest, a
+    trusted recovery store, and a proof of ownership, below.) systemd runs it as `ExecStopPost=`; OpenRC as `stop_post`. (The
+    first version of this decision ran it without any gate and also after a
+    start whose checks failed; the ownership and gate decisions below
+    replace both.)
   - A step that cannot read its inputs decides an empty state: unreadable
     transaction records, or no plan of this build for the live table, empty
     the sets rather than fail the step with them filled. After three
@@ -808,22 +810,90 @@ beyond them:
     fail) the readable plain-address elements of every `docker_src_*` set
     are deleted even when the full ownership verification fails. A held
     lock is not a failure.
-  - Considered, not adopted: `flags timeout` on the sets, with elements
-    added with a short timeout and refreshed by the watcher, as a
-    dead-man's switch that needs no process to empty them. Rejected for
-    now: it adds set flags to the owned grammar (declaration, restore,
-    checkpoint, validator, ownership check) and changes the volatile-element
-    contract of 4.6; a refresh every few seconds that races a busy lock or
-    a slow step would drop admissions that are valid (more availability
-    loss, for a risk the stop hooks already bound); and the timeout still
-    leaves a window of its own length. It remains the answer if the stop
-    hooks prove insufficient.
+  - `flags timeout` as a dead-man's switch was considered and not adopted
+    on 2026-12-09 (it adds set flags to the owned grammar, and a refresh
+    that races a busy lock would drop valid admissions); it is **adopted**
+    by the decision below, which supersedes this note.
   - Elements also skip any container instance with an `IdentityConflict` or
     `DuplicateLogicalIdentity` diagnostic (its identity is not
     established); a diagnostic that names no instance admits nothing.
     `manyfw confirm` waits up to five seconds, never past the deadline, for
     a lock docker-sync's step holds. `forward-check` reports `drifted`, not
     `unknown`, while a set holds an address Docker does not justify.
+- Kernel-enforced element lifetime (2026-12-09, cross-family audit of
+  109868d; coordinator under the owner's delegation; supersedes the
+  "considered, not adopted" note above). A stop whose cleanup cannot take
+  the lock (contention, a wedged holder), a flush that fails its gates, or
+  any end of the service the hooks do not see left stale elements
+  indefinitely. The owned sets are therefore declared `flags timeout` with a
+  set timeout of 30 s, and every element is added with `timeout 30`
+  explicitly (`{"elem":{"val":<address>,"timeout":30}}`). docker-sync
+  refreshes every element at least every 10 s (a refresh deletes and adds
+  the element again in one atomic batch, so its timeout restarts and it is
+  never absent) and immediately after it takes a lock that was contended; the
+  event wait is shortened so the next step lands on the refresh. The kernel
+  expires what nobody refreshes, whatever the watcher, its stop hooks, or
+  the lock did: a stale element admits for at most the element timeout.
+  The stop and flush hooks stay as best effort (they empty the sets
+  at once). Ownership grammar: the declaration, restore, the ownership
+  check, the plan verification, the checkpoint grammar, the nft probe, and
+  the KVM batch validator all require `flags timeout` and the fixed timeout,
+  and an add naming another timeout, none, or a plain address is refused by
+  docker-sync's own guard and the validator. The canonical form still
+  excludes the elements (and so their expiry): the binding, checkpoint,
+  rollback, and verification never see them, nft's `{"elem":{"val":...,
+  "timeout":...,"expires":...}}` listing form is read like a plain address.
+  A transaction (or any holder) that keeps the lock for longer than the
+  timeout makes the sets expire: an availability loss of allowed containers
+  for as long as the lock is held and until the next refresh, never an
+  exposure. Recovery semantics `chains-v10`.
+- Ownership before any deletion (same audit). `--flush` and the failure
+  fallback select sets by name, so a replacement table of the same name
+  could have had its same-named sets emptied. They now submit nothing unless
+  the listing proves the sets ManyFW's: the `inet manyfw` table carries the
+  ownership marker, each `docker_src_*` set is declared with the owned shape
+  (type, `flags timeout`, the timeout, no other field), and each is
+  referenced, and only, by ManyFW's own INPUT/FORWARD accepts (a
+  `manyfw-rule-v1-` comment and an accept verdict). Anything else is
+  refused: zero submissions, a non-zero exit, and the reason (not retried).
+  A listing with no `docker_src_*` set has nothing to empty.
+- Failed gates are final (same audit). `--watch` and `--flush` both need
+  root, the marked KVM guest, and (for `--flush`, read only; for `--watch`,
+  created and secured) a trusted recovery store (root-owned, mode 0700)
+  before anything else: when one fails no lock file is created or taken and
+  nothing is submitted (the reverse of the earlier "flush before exiting on
+  a failed start", which could write from a process that failed its own
+  gates). The element timeout covers those cases.
+- A Docker bridge created after planning (same audit): the FORWARD allow's
+  `oifname != { ... }` is frozen at planning, and Docker's own isolation
+  drop of traffic to a new bridge is not unconditional (published-port
+  accepts and DOCKER-USER precede it), so the conflict analysis cannot
+  vouch for it. The full observed bridge inventory is compared with the
+  planned exclusion at Apply's final admission (a stale plan), at every
+  docker-sync step (the sets of the allow are emptied and the plan named
+  stale, in the log), and by `forward-check` (`drifted`). The detection
+  window is at most the resync interval (10 s) from the bridge's creation,
+  and the element timeout bounds it besides (a watcher that cannot step
+  stops refreshing, and the elements expire within 30 s).
+- Shared network namespaces (same audit; decision: refuse). A container with
+  `--network container:<id>` sends packets under the address of the
+  container whose namespace it shares, so an address-based admission admits
+  it too. If any running container shares an admitted identity's namespace
+  with a different or unresolved identity (resolved through the observed
+  containers, transitively), the plan refuses the source; if the target is
+  not observed at all the identity's container is refused too. A same-
+  identity sharer is no conflict and contributes no address of its own.
+  docker-sync withholds the affected containers' addresses (a sharer that
+  appears after Apply included), Apply's final admission refuses, and
+  `forward-check` reports `drifted`.
+- The Docker network ID is bound into each planned network (and so into the
+  set's name): a network recreated under the same name, subnets, bridge
+  name, and link (a reused ifindex) has another ID, so Apply refuses, the
+  sets are emptied, and `forward-check` reports `drifted`. A network whose
+  ID was not observed cannot be planned or admitted.
+- Recovery semantics `chains-v10`: an owned set carries `flags timeout` and
+  the fixed timeout (above); `chains-v9` builds declare it without them and
+  their records are not this build's to recover automatically. Earlier:
 - Recovery semantics `chains-v9`: owned tables may declare the sets and
   their rules may match them, and a `docker:` source's FORWARD accept
   excludes every Docker bridge as output interface (below); `chains-v8`
@@ -954,19 +1024,15 @@ version bump (0.5.0, #59).
   planned network.
 - docker-sync failure flushes the sets, cutting allowed container-to-host flows
   (availability, never exposure).
-- A set element outlives its container only while nothing empties it, and
-  something does on every way the service can end (audit H1, below): the
-  watcher deletes the elements on SIGTERM/SIGINT; systemd's `ExecStopPost=`
-  runs `docker-sync --flush` after every exit of the main process (stop,
-  crash, SIGKILL) before it restarts; OpenRC's `stop_post` does after a
-  stop, and a crash or SIGKILL is covered by the supervisor's respawn (never
-  giving up: `respawn_max=0`), whose first synchronisation deletes every
-  element Docker does not justify. So the stale window is bounded by the
-  init system's stop/crash handling (on OpenRC, by the respawn delay and the
-  restarted watcher's first step). It is unbounded only if the unit is lost
-  entirely: the service removed or disabled while the sets are filled, or
-  the init system or supervisor killed. ManyFW does not protect against
-  that, and says so here.
+- A set element outlives its container for at most the element timeout
+  (30 s), kernel-enforced (audit H1 and the kernel-enforced lifetime
+  decision, 4.6): the owned sets are `flags timeout`, docker-sync refreshes
+  every element at least every 10 s, and the kernel expires what nobody
+  refreshes whatever happened to the watcher, its stop hooks, or the
+  transaction lock. The hooks (SIGTERM/SIGINT, systemd's `ExecStopPost=`,
+  OpenRC's `stop_post` and respawn) only empty the sets sooner. Container-
+  to-host flows an allow admits are cut for as long as the lock is held
+  against docker-sync beyond that timeout (availability, never exposure).
 - A foreign translation added later on a ManyFW NAT port is shadowed by
   ManyFW and visible only through `status`.
 - Cloud security groups, upstream NAT, re-injection/VRF (#55 decision 4) and

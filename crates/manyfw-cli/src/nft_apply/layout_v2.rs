@@ -140,13 +140,23 @@ pub(super) fn source_set_type(family: AddressFamily) -> &'static str {
 }
 
 /// The declaration of an owned `docker:` source set, as Apply adds it:
-/// empty (its elements are docker-sync's), no flags, no timeout.
+/// empty (its elements are docker-sync's), `flags timeout` with the fixed
+/// element timeout, so the kernel expires every element nobody refreshes
+/// (#65 stage-5 audit: a stale element is bounded by it, whatever happened to
+/// docker-sync or its stop hooks).
 pub(super) fn source_set_declaration(set: &manyfw_core::backend::DockerSourceSet) -> Value {
+    source_set_object(&set.name, set.family)
+}
+
+/// The owned set object for `name`: also what a restore declares.
+pub(super) fn source_set_object(name: &str, family: AddressFamily) -> Value {
     json!({
         "family":"inet",
         "table":TABLE,
-        "name":set.name,
-        "type":source_set_type(set.family)
+        "name":name,
+        "type":source_set_type(family),
+        "flags":["timeout"],
+        "timeout":manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS
     })
 }
 
@@ -803,7 +813,14 @@ pub(super) fn verify_listing(plan: &TransactionPlan, state: &Value) -> TxResult<
     let planned_sets = source_sets(plan)
         .map_err(|_| TransactionError::PostApplyFingerprintUnavailable)?
         .iter()
-        .map(|set| (set.name.clone(), source_set_type(set.family).to_owned()))
+        .map(|set| {
+            (
+                set.name.clone(),
+                source_set_type(set.family).to_owned(),
+                json!(["timeout"]).to_string(),
+                manyfw_core::backend::DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS.to_string(),
+            )
+        })
         .collect::<BTreeSet<_>>();
     let listed_sets = objects
         .iter()
@@ -812,6 +829,8 @@ pub(super) fn verify_listing(plan: &TransactionPlan, state: &Value) -> TxResult<
             (
                 set["name"].as_str().unwrap_or_default().to_owned(),
                 set["type"].as_str().unwrap_or_default().to_owned(),
+                set["flags"].to_string(),
+                set["timeout"].to_string(),
             )
         })
         .collect::<Vec<_>>();

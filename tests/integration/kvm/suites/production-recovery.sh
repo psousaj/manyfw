@@ -200,11 +200,13 @@ critical = [
     # destination while another on the same network is denied, a recreated
     # and readdressed container synced (and an address reuse denied), the
     # set emptied when the Docker daemon stops, the set emptied when the
-    # service stops (SIGTERM) and when it is killed (ExecStopPost), and the
+    # service stops (SIGTERM) and when it is killed (ExecStopPost), expired by
+    # the kernel when the killed service has no stop hook at all, and the
     # set declaration restored from a checkpoint.
     "v2_docker_source_timeout_rollback", "v2_docker_source_allow_and_deny",
     "v2_docker_source_recreate_readdress_reuse", "v2_docker_source_daemon_stop_flushes",
     "v2_docker_source_service_stop_flushes", "v2_docker_source_service_kill_flushes",
+    "v2_docker_source_service_kill_expires_without_flush",
     "v2_docker_source_checkpoint_rollback",
 ]
 reported = {scenario: statuses.get(scenario, "NotRun") for scenario in critical}

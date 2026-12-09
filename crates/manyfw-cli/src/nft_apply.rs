@@ -227,6 +227,15 @@ fn rollback_document(
 /// any set in an owned table, so a `chains-v7` record (build 1664ae5) is
 /// not this build's to recover automatically.
 ///
+/// `chains-v10` (#65 stage-5 audit, 109868d): an owned `docker:` source set
+/// is declared with `flags timeout` and the fixed element timeout
+/// (`DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS`), which the layout, the ownership
+/// check, the plan verification, the checkpoint grammar, and the restore
+/// require; its elements carry the timeout and docker-sync refreshes them.
+/// A `chains-v9` record declares the set without them, which this build
+/// neither verifies nor restores, so it is not this build's to recover
+/// automatically.
+///
 /// `chains-v9` (#65 stage 5, KVM run 47891106193): a `docker:` source's
 /// FORWARD accept excludes every Docker bridge as output interface
 /// (`oifname != { ... }`, after the destination), which the layout, the
@@ -234,7 +243,7 @@ fn rollback_document(
 /// `chains-v8` record (builds 1573ec9 and 09db78d) holds that accept without
 /// the exclusion, which this build neither verifies nor restores, so it is
 /// not this build's to recover automatically.
-pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v9";
+pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v10";
 /// Transaction-plan precondition binding the reviewed list of publications
 /// a schema v2 FORWARD deny default closes (canonical JSON of
 /// `forward_default_closures`), which the backend compares with its own
@@ -456,6 +465,29 @@ fn forward_diverting_statement(value: &serde_json::Value) -> Option<&'static str
 impl NftBackend {
     pub(crate) fn prepare_recovery_storage() -> TxResult<()> {
         Self::prepare_recovery_storage_at(std::path::Path::new(STORE), 0)
+    }
+
+    /// The recovery store as it must already be for a writer that creates
+    /// nothing (`docker-sync --flush`): the root and its `transactions`
+    /// directory exist, are real directories owned by root, and have mode
+    /// 0700. Reads only: it never creates a directory or changes a mode.
+    pub(crate) fn verify_recovery_storage() -> TxResult<()> {
+        Self::verify_recovery_storage_at(std::path::Path::new(STORE), 0)
+    }
+
+    pub(crate) fn verify_recovery_storage_at(
+        root: &std::path::Path,
+        expected_uid: u32,
+    ) -> TxResult<()> {
+        use std::os::unix::fs::MetadataExt;
+        for path in [root.to_path_buf(), root.join("transactions")] {
+            if recovery_directory_metadata(&path, expected_uid)?.mode() & 0o7777 != 0o700 {
+                return Err(TransactionError::Store(
+                    "recovery-state directory must have mode 0700".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn prepare_recovery_storage_at(root: &std::path::Path, expected_uid: u32) -> TxResult<()> {
@@ -1985,12 +2017,48 @@ pub(crate) fn check_source_set_networks(
             "live Docker networks cannot be observed, so the networks of the docker: sources cannot be revalidated",
         ));
     }
+    let exclusions = manyfw_core::backend::docker_source_forward_exclusions(&operations);
     for set in &sets {
         if let Err(reason) =
             manyfw_core::backend::check_docker_source_networks(set, docker, interfaces, addresses)
         {
             return Ok(Some(format!(
                 "docker: source {} (set {}): {reason}; rediscover, re-plan, bind, and Apply",
+                set.identity, set.name
+            )));
+        }
+        // The FORWARD allow's frozen `oifname != { ... }` must still list
+        // every Docker bridge: one created since planning is not excluded,
+        // and Docker's own isolation drop of traffic to it is not
+        // unconditional (published-port accepts and DOCKER-USER precede it).
+        if let Some(planned) = exclusions.get(&set.name) {
+            match manyfw_core::backend::unlisted_docker_bridges(planned, docker) {
+                Ok(unlisted) if unlisted.is_empty() => {}
+                Ok(unlisted) => {
+                    return Ok(Some(format!(
+                        "docker: source {} (set {}): Docker bridge(s) {} appeared after planning and the allow's output interface exclusion does not list them; rediscover, re-plan, bind, and Apply",
+                        set.identity,
+                        set.name,
+                        unlisted.join(", ")
+                    )));
+                }
+                Err(reason) => {
+                    return Err(backend_error(&format!(
+                        "the Docker bridge inventory cannot be compared with the plan's exclusion: {reason}"
+                    )));
+                }
+            }
+        }
+        // A container of another (or unresolved) identity that shares a
+        // namespace with the identity's containers would be admitted with
+        // them.
+        if let Some(reason) =
+            manyfw_core::backend::shared_namespace_conflicts(&set.identity, docker)
+                .into_values()
+                .next()
+        {
+            return Ok(Some(format!(
+                "docker: source {} (set {}): {reason}; a network namespace shared with another identity is refused",
                 set.identity, set.name
             )));
         }
@@ -4378,15 +4446,7 @@ fn verify_owned_table_json(value: &serde_json::Value) -> TxResult<()> {
             let declared = set["name"]
                 .as_str()
                 .and_then(manyfw_core::backend::docker_source_set_family)
-                .is_some_and(|family| {
-                    set["family"] == "inet"
-                        && set["table"] == TABLE
-                        && set["type"] == layout_v2::source_set_type(family)
-                        && only_object_fields(
-                            set,
-                            &["family", "table", "name", "type", "handle", "elem"],
-                        )
-                });
+                .is_some_and(|family| docker_sync::owned_set_shape(set, family));
             if !v2_layout || !declared {
                 return Err(TransactionError::OwnershipChanged);
             }
@@ -4502,6 +4562,26 @@ fn managed_input_default_denied_families(plan: &TransactionPlan) -> BTreeSet<Add
         .collect()
 }
 
+/// Sorts the members of an anonymous `meta iifname`/`meta oifname` name set
+/// in a `match` expression (nothing else changes).
+fn sort_interface_set_members(matcher: &mut serde_json::Value) {
+    if !matches!(
+        matcher["left"]["meta"]["key"].as_str(),
+        Some("iifname" | "oifname")
+    ) {
+        return;
+    }
+    if let Some(names) = matcher
+        .get_mut("right")
+        .and_then(|right| right.get_mut("set"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        if names.iter().all(serde_json::Value::is_string) {
+            names.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+        }
+    }
+}
+
 /// Removes what changes without a ManyFW transaction: counters, handles,
 /// and the elements of ManyFW's owned `docker:` source sets (#65 stage 5,
 /// ADR-0007 4.6), which docker-sync maintains. Every canonical form (the
@@ -4514,6 +4594,14 @@ fn strip_volatile_counters(value: &mut serde_json::Value) {
             object.remove("packets");
             object.remove("bytes");
             object.remove("handle");
+            // nft may list the members of an anonymous interface-name set
+            // (`oifname != { "docker0", "br-x" }`) in another order than they
+            // were written; the order carries no meaning, so every canonical
+            // form (the binding, the checkpoint and its restore, the
+            // fingerprints) holds them sorted.
+            if let Some(matcher) = object.get_mut("match") {
+                sort_interface_set_members(matcher);
+            }
             if let Some(set) = object
                 .get_mut("set")
                 .and_then(serde_json::Value::as_object_mut)
@@ -4979,6 +5067,20 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
                     && ranks.contains(&CheckpointMatch::Interface.details().0))
             {
                 return Err(invalid());
+            }
+            // A set-narrowed FORWARD accept is container egress to a
+            // destination network and never onto a Docker bridge: it must
+            // match the destination, and either exclude every Docker bridge
+            // as output interface (`oifname != { ... }`) or match its
+            // destination zone's exact output interfaces (`oifname == ...`).
+            // Without them the accept would admit traffic routed onto a
+            // bridge (#65 stage-5 audit).
+            if ranks.contains(&set_rank) && in_forward_chain {
+                let destination = CheckpointMatch::Destination4.details().0;
+                let output = CheckpointMatch::OutputInterface.details().0;
+                if !ranks.contains(&destination) || !ranks.contains(&output) {
+                    return Err(invalid());
+                }
             }
             if !has_transport
                 || (action != CheckpointAction::Reject && family.is_none())
@@ -5784,14 +5886,18 @@ fn restore_document(saved: &str) -> TxResult<serde_json::Value> {
         .iter()
         .filter_map(|entry| entry.get("set"))
         .map(|set| {
-            json!({"add":{"set":{
-                "family":set["family"],
-                "table":set["table"],
-                "name":set["name"],
-                "type":set["type"]
-            }}})
+            // The checkpoint was validated (`verify_owned_table_json`), so
+            // the name is an owned set's: declared as Apply declares it.
+            let family = set["name"]
+                .as_str()
+                .and_then(manyfw_core::backend::docker_source_set_family)
+                .ok_or(TransactionError::CorruptCheckpoint)?;
+            Ok(json!({"add":{"set":layout_v2::source_set_object(
+                set["name"].as_str().unwrap_or_default(),
+                family
+            )}}))
         })
-        .collect::<Vec<_>>();
+        .collect::<TxResult<Vec<_>>>()?;
     let mut sets_added = sets.is_empty();
     for entry in entries {
         if !sets_added && entry.get("rule").is_some() {

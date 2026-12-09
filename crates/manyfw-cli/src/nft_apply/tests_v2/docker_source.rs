@@ -75,7 +75,8 @@ fn the_apply_document_declares_each_set_empty_before_the_rules_that_match_it() {
             .unwrap();
         assert_eq!(
             commands[declaration],
-            json!({"add":{"set":{"family":"inet","table":"manyfw","name":set.name,"type":"ipv4_addr"}}})
+            json!({"add":{"set":{"family":"inet","table":"manyfw","name":set.name,"type":"ipv4_addr",
+                "flags":["timeout"],"timeout":30}}})
         );
         assert_eq!(
             commands
@@ -145,8 +146,23 @@ fn elements_are_excluded_from_binding_checkpoint_rollback_and_verification() {
         let empty = with_elements(&listed(&plan), &[]);
         let filled = with_elements(&listed(&plan), &["172.21.0.5"]);
         let other = with_elements(&listed(&plan), &["172.21.0.9", "172.21.0.7"]);
+        // As nft lists a set with `flags timeout`: each element an object
+        // with its timeout and the time left.
+        let timed = {
+            let mut timed = listed(&plan);
+            for object in timed["nftables"].as_array_mut().unwrap() {
+                if let Some(set) = object.get_mut("set") {
+                    set["handle"] = json!(3);
+                    set["elem"] = json!([
+                        {"elem":{"val":"172.21.0.5","timeout":30,"expires":12}},
+                        {"elem":{"val":"172.21.0.8","timeout":30,"expires":29}}
+                    ]);
+                }
+            }
+            timed
+        };
         let binding = owned_state_binding(Some(&empty.to_string())).unwrap();
-        for listing in [&empty, &filled, &other] {
+        for listing in [&empty, &filled, &other, &timed] {
             verify_owned_table_json(listing).unwrap();
             NftBackend::verify_interrupted_plan(&plan, listing).unwrap();
             validate_reboot_checkpoint_json(&listing.to_string()).unwrap();
@@ -169,6 +185,13 @@ fn elements_are_excluded_from_binding_checkpoint_rollback_and_verification() {
                 .unwrap();
             assert!(commands[declaration]["add"]["set"].get("elem").is_none());
             assert!(commands[declaration]["add"]["set"].get("handle").is_none());
+            // Restored declared as Apply declares it: with the element
+            // timeout, so a restored set also expires what nobody refreshes.
+            assert_eq!(
+                commands[declaration]["add"]["set"]["flags"],
+                json!(["timeout"])
+            );
+            assert_eq!(commands[declaration]["add"]["set"]["timeout"], json!(30));
             let first_rule = commands
                 .iter()
                 .position(|command| command["add"].get("rule").is_some())
@@ -285,11 +308,68 @@ fn listings_whose_sets_differ_from_the_plan_are_ownership_changes() {
                 objects[set]["set"]["name"] = json!("allowed");
             }),
         ),
+        // The kernel-enforced element lifetime is part of the owned
+        // declaration (chains-v10): exactly `flags timeout` and the fixed
+        // timeout.
+        (
+            "no timeout flag",
+            edit(&|objects| {
+                objects[set]["set"].as_object_mut().unwrap().remove("flags");
+            }),
+        ),
+        (
+            "no timeout value",
+            edit(&|objects| {
+                objects[set]["set"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("timeout");
+            }),
+        ),
+        (
+            "another timeout",
+            edit(&|objects| {
+                objects[set]["set"]["timeout"] = json!(86400);
+            }),
+        ),
+        (
+            "an extra flag",
+            edit(&|objects| {
+                objects[set]["set"]["flags"] = json!(["timeout", "interval"]);
+            }),
+        ),
+        (
+            "another field",
+            edit(&|objects| {
+                objects[set]["set"]["size"] = json!(65535);
+            }),
+        ),
     ] {
         assert!(
             NftBackend::verify_interrupted_plan(&plan, &edited).is_err(),
             "{label}"
         );
+        // The declaration's own shape is owned state: the plan-free
+        // ownership check (and so the checkpoint grammar and restore) refuses
+        // a set not declared exactly so.
+        if matches!(
+            label,
+            "wrong type"
+                | "flags"
+                | "no timeout flag"
+                | "no timeout value"
+                | "another timeout"
+                | "an extra flag"
+                | "another field"
+        ) {
+            assert_eq!(
+                verify_owned_table_json(&edited),
+                Err(TransactionError::OwnershipChanged),
+                "{label}"
+            );
+            assert!(validate_reboot_checkpoint_json(&edited.to_string()).is_err());
+            assert!(restore_document(&edited.to_string()).is_err());
+        }
     }
     // A rule matching another set than the planned one.
     let rule = rule_with_set(&listing);
@@ -496,6 +576,7 @@ fn a_new_apply_refuses_a_stale_docker_source_network() {
     let networks = |subnet: &str| NetworkDiscovery {
         outcome: CollectionOutcome::Complete,
         networks: vec![NetworkObservation {
+            id: Some("web_net-id".into()),
             name: "web_net".into(),
             driver: "bridge".into(),
             bridge: NetworkBridge::Interface("br-0123456789ab".into()),
@@ -614,6 +695,33 @@ fn a_docker_source_forward_allow_excludes_the_docker_bridges_everywhere_it_is_re
     };
     NftBackend::verify_interrupted_plan(&plan, &reordered).unwrap();
     validate_reboot_checkpoint_json(&reordered.to_string()).unwrap();
+    // The order carries no meaning, so it is no state: the binding, the
+    // canonical form, the checkpoint a listing yields, the restore of it, and
+    // the whole-ruleset fingerprint are the same for either order.
+    assert_eq!(
+        owned_state_binding(Some(&listing.to_string())).unwrap(),
+        owned_state_binding(Some(&reordered.to_string())).unwrap()
+    );
+    let canonical = |value: &Value| inspect_owned_table_json(value.clone()).unwrap().canonical;
+    assert_eq!(canonical(&listing), canonical(&reordered));
+    assert!(owned_table_json_equal(&listing.to_string(), &reordered.to_string()).unwrap());
+    assert_eq!(
+        restore_document(&canonical(&listing)).unwrap(),
+        restore_document(&canonical(&reordered)).unwrap()
+    );
+    assert_eq!(
+        ruleset_fingerprint(&listing).unwrap(),
+        ruleset_fingerprint(&reordered).unwrap()
+    );
+    // Only the order is normalized: other members are other state.
+    let mut other_members = reordered.clone();
+    other_members["nftables"][rule]["rule"]["expr"][position]["match"]["right"] =
+        json!({"set":["docker0","br-fedcba987654"]});
+    assert_ne!(canonical(&listing), canonical(&other_members));
+    assert_ne!(
+        owned_state_binding(Some(&listing.to_string())).unwrap(),
+        owned_state_binding(Some(&other_members.to_string())).unwrap()
+    );
     let edit = |change: &dyn Fn(&mut Vec<Value>)| {
         let mut edited = listing.clone();
         let expr = edited["nftables"][rule]["rule"]["expr"]
@@ -701,12 +809,52 @@ fn a_docker_source_forward_allow_excludes_the_docker_bridges_everywhere_it_is_re
                 expr.insert(position + 1, copy);
             }),
         ),
+        // The set-narrowed FORWARD accept must carry its destination and
+        // either the exclusion or an exact destination-zone output match
+        // (#65 stage-5 audit): the removal fixtures.
+        (
+            "without the output exclusion",
+            edit(&|expr| {
+                expr.remove(position);
+            }),
+        ),
+        (
+            "without the destination",
+            edit(&|expr| {
+                expr.retain(|item| item["match"]["left"]["payload"]["field"] != "daddr");
+            }),
+        ),
+        (
+            "without the destination or the exclusion",
+            edit(&|expr| {
+                expr.remove(position);
+                expr.retain(|item| item["match"]["left"]["payload"]["field"] != "daddr");
+            }),
+        ),
     ] {
         assert!(
             validate_reboot_checkpoint_json(&edited.to_string()).is_err(),
             "{label}"
         );
+        // What the grammar refuses is neither restorable nor restored.
+        assert!(
+            ensure_restorable_owned_table(Some(&edited.to_string())).is_err(),
+            "{label}"
+        );
+        assert!(restore_document(&edited.to_string()).is_err(), "{label}");
+        assert!(
+            reboot_restore_script(&edited.to_string()).is_err(),
+            "{label}"
+        );
     }
+    // A destination zone's own output interfaces are the other valid shape:
+    // exactly `oifname == { ... }` after the destination.
+    let zone = edit(&|expr| {
+        expr[position] =
+            json!({"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"eth1"}});
+    });
+    validate_reboot_checkpoint_json(&zone.to_string()).unwrap();
+    restore_document(&zone.to_string()).unwrap();
     // The exclusion on an INPUT rule (no output interface there) is not
     // checkpoint grammar either.
     let input_plan = golden_plan(INPUT_GOLDEN);
@@ -851,4 +999,125 @@ fn typed_admission_refuses_a_forged_output_interface_exclusion() {
         *source_set = None;
     }
     assert!(expected_rule_expression(&without_set).is_err());
+}
+
+/// Apply's final admission compares the full observed Docker bridge inventory
+/// with the plan's frozen output interface exclusion, the networks' IDs, and
+/// the namespaces the containers share (#65 stage-5 audit): a new bridge, a
+/// recreated network with an unchanged link, and a sharer of another identity
+/// are each a stale plan, with the full inventory unobservable an error.
+#[test]
+fn a_new_apply_refuses_a_new_bridge_a_changed_network_id_and_a_shared_namespace() {
+    use manyfw_core::docker::{
+        CollectionOutcome, NetworkBridge, NetworkDiscovery, NetworkMode, NetworkObservation,
+    };
+    let plan = golden_plan(FORWARD_GOLDEN);
+    let network = |name: &str, bridge: &str, subnet: &str, id: &str| NetworkObservation {
+        id: Some(id.into()),
+        name: name.into(),
+        driver: "bridge".into(),
+        bridge: NetworkBridge::Interface(bridge.into()),
+        subnets: vec![subnet.parse().unwrap()],
+        gateways: vec![subnet.replace(".0.0/16", ".0.1").parse().unwrap()],
+    };
+    let docker = |networks: Vec<NetworkObservation>,
+                  containers: Vec<manyfw_core::docker::ContainerObservation>| {
+        let mut docker = manyfw_core::fixtures::empty_snapshot().docker();
+        docker.outcome = CollectionOutcome::Complete;
+        docker.containers = containers;
+        docker.networks = Some(NetworkDiscovery {
+            outcome: CollectionOutcome::Complete,
+            networks,
+        });
+        docker
+    };
+    let links = |index: u32| -> LiveLinks {
+        Ok((
+            vec![manyfw_core::host::NetworkInterface {
+                index,
+                name: "br-0123456789ab".into(),
+                administrative_state: manyfw_core::host::InterfaceState::Up,
+                operational_state: manyfw_core::host::InterfaceState::Up,
+                kind: Some("bridge".into()),
+            }],
+            vec![manyfw_core::host::InterfaceAddress {
+                interface_index: Some(index),
+                interface_name: Some("br-0123456789ab".into()),
+                address: "172.21.0.1".parse().unwrap(),
+                prefix_length: Some(16),
+                scope: manyfw_core::host::AddressScope::Global,
+            }],
+        ))
+    };
+    let planned = |id: &str| {
+        vec![
+            network("bridge", "docker0", "172.20.0.0/16", "bridge-id"),
+            network("web_net", "br-0123456789ab", "172.21.0.0/16", id),
+        ]
+    };
+    let web =
+        || crate::nft_apply::docker_sync::tests::container("docker:web", "c-web", "172.21.0.5");
+    // As planned (docker0 and the planned bridge: exactly the plan's list).
+    assert_eq!(
+        check_source_set_networks(
+            &plan,
+            &docker(planned("web_net-id"), vec![web()]),
+            &links(101)
+        )
+        .unwrap(),
+        None
+    );
+    // A Docker bridge created after planning: not in the frozen exclusion.
+    let mut grown = planned("web_net-id");
+    grown.push(network(
+        "late",
+        "br-fedcba987654",
+        "172.30.0.0/16",
+        "late-id",
+    ));
+    let stale = check_source_set_networks(&plan, &docker(grown, vec![web()]), &links(101))
+        .unwrap()
+        .unwrap();
+    assert!(
+        stale.contains("br-fedcba987654 appeared after planning") && stale.contains("re-plan"),
+        "{stale}"
+    );
+    // The same name, subnets, bridge name, and link: only the ID changed.
+    let recreated = check_source_set_networks(
+        &plan,
+        &docker(planned("another-id"), vec![web()]),
+        &links(101),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        recreated.contains("has ID another-id now, not the planned web_net-id"),
+        "{recreated}"
+    );
+    // A sharer of another identity in the namespace of the admitted container.
+    let mut sidecar =
+        crate::nft_apply::docker_sync::tests::container("docker:proxy", "c-proxy", "172.21.0.5");
+    sidecar.addresses.clear();
+    sidecar.network_mode = NetworkMode::Container("c-web".into());
+    let shared = check_source_set_networks(
+        &plan,
+        &docker(planned("web_net-id"), vec![web(), sidecar]),
+        &links(101),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        shared.contains("shares its network namespace with container c-proxy (docker:proxy)"),
+        "{shared}"
+    );
+    // A bridge whose name Docker cannot resolve: the inventory cannot be
+    // compared with the plan's, so it is an error, never "unchanged".
+    let mut unresolved = planned("web_net-id");
+    unresolved.push(NetworkObservation {
+        bridge: NetworkBridge::Unresolved("odd".into()),
+        ..network("odd", "x", "172.31.0.0/16", "odd-id")
+    });
+    assert!(
+        check_source_set_networks(&plan, &docker(unresolved, vec![web()]), &links(101)).is_err()
+    );
 }

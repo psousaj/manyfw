@@ -605,6 +605,7 @@ fn a_new_apply_repeats_the_docker_rule_for_every_dstnat() {
         networks: Some(NetworkDiscovery {
             outcome: CollectionOutcome::Complete,
             networks: vec![NetworkObservation {
+                id: None,
                 name: "vpn".into(),
                 driver: "bridge".into(),
                 bridge: NetworkBridge::Interface("br-0123456789ab".into()),

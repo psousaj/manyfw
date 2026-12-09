@@ -45,7 +45,7 @@ fn forward_revalidation_ignores_unknown_reason_text_but_not_target_changes() {
     let mut current = current;
     current.collected_at.finished_at += 100;
     assert!(docker_observations_match_for_forward(
-        &observed, &current, false
+        &observed, &current, false, false
     ));
 
     snapshot["docker"]["containers"][0]["observed_endpoints"][0]["mechanism"] =
@@ -53,7 +53,7 @@ fn forward_revalidation_ignores_unknown_reason_text_but_not_target_changes() {
     let planned: manyfw_core::docker::DockerDiscoveryResult =
         serde_json::from_value(snapshot["docker"].clone()).unwrap();
     assert!(docker_observations_match_for_forward(
-        &planned, &current, false
+        &planned, &current, false, false
     ));
 
     snapshot["docker"]["containers"][0]["observed_endpoints"][0]["container_addresses"][0]["address"] =
@@ -61,7 +61,7 @@ fn forward_revalidation_ignores_unknown_reason_text_but_not_target_changes() {
     let changed: manyfw_core::docker::DockerDiscoveryResult =
         serde_json::from_value(snapshot["docker"].clone()).unwrap();
     assert!(!docker_observations_match_for_forward(
-        &planned, &changed, false
+        &planned, &changed, false, false
     ));
 }
 
@@ -82,6 +82,7 @@ fn network_only_drift_refuses_only_plans_that_consume_networks() {
     let mut planned: manyfw_core::docker::DockerDiscoveryResult =
         serde_json::from_value(snapshot["docker"].clone()).unwrap();
     let network = |name: &str, bridge: &str| NetworkObservation {
+        id: None,
         name: name.into(),
         driver: "bridge".into(),
         bridge: NetworkBridge::Interface(bridge.into()),
@@ -101,16 +102,17 @@ fn network_only_drift_refuses_only_plans_that_consume_networks() {
         .push(network("unrelated", "br-0123456789ab"));
     // A v1 publication drop does not consume networks.
     assert!(docker_observations_match_for_forward(
-        &planned, &current, false
+        &planned, &current, false, false
     ));
     // A v2 exemption or allow does.
     assert!(!docker_observations_match_for_forward(
-        &planned, &current, true
+        &planned, &current, true, false
     ));
     assert!(docker_observations_match_for_forward(
         &planned,
         &planned.clone(),
-        true
+        true,
+        false
     ));
     // A plan that consumes networks needs them observed on both sides.
     let mut unobserved = planned.clone();
@@ -118,11 +120,13 @@ fn network_only_drift_refuses_only_plans_that_consume_networks() {
     assert!(!docker_observations_match_for_forward(
         &planned,
         &unobserved,
-        true
+        true,
+        false
     ));
     assert!(docker_observations_match_for_forward(
         &planned,
         &unobserved,
+        false,
         false
     ));
 }
@@ -999,4 +1003,102 @@ fn confirm_retries_a_busy_lock_for_a_bounded_time_and_never_past_the_deadline() 
         assert_eq!(attempts, 1);
         assert!(sleeps.borrow().is_empty());
     }
+}
+
+/// A snapshot recorded before stage 5 (no container `addresses`, no network
+/// IDs) must not be stale against live discovery that populates them when
+/// the plan's operations consume neither (a v1 drop, a v2 exemption or
+/// allow): only a `docker:` source compares them. What the operation does
+/// consume (a published endpoint's target address, the networks) still does.
+#[test]
+fn a_pre_stage_5_snapshot_is_not_stale_against_the_new_fields_unless_a_docker_source_uses_them() {
+    use manyfw_core::docker::{
+        CollectionOutcome, ContainerAddress, FieldProvenance, NetworkBridge, NetworkDiscovery,
+        NetworkObservation,
+    };
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/empty-snapshot.json")).unwrap();
+    snapshot["docker"]["outcome"] = serde_json::json!("Complete");
+    snapshot["docker"]["completeness"] = serde_json::json!("Complete");
+    snapshot["docker"]["containers"] = serde_json::json!([{
+        "logical_identity": {"value": "docker:web", "source": "ManyfwLabel"},
+        "instance": {"id": "container-id", "replica_key": "container-id"},
+        "lifecycle": "Running",
+        "operational_status": "Running",
+        "network_mode": {"Custom": "net"},
+        "configured_publications": [],
+        "observed_endpoints": []
+    }]);
+    // As recorded before stage 5.
+    let mut recorded: manyfw_core::docker::DockerDiscoveryResult =
+        serde_json::from_value(snapshot["docker"].clone()).unwrap();
+    let network = |id: Option<&str>| NetworkObservation {
+        id: id.map(str::to_owned),
+        name: "net".into(),
+        driver: "bridge".into(),
+        bridge: NetworkBridge::Interface("br-0123456789ab".into()),
+        subnets: vec!["172.21.0.0/16".parse().unwrap()],
+        gateways: vec!["172.21.0.1".parse().unwrap()],
+    };
+    recorded.networks = Some(NetworkDiscovery {
+        outcome: CollectionOutcome::Complete,
+        networks: vec![network(None)],
+    });
+    // Live discovery today populates both.
+    let mut live = recorded.clone();
+    live.containers[0].addresses = vec![ContainerAddress {
+        network: "net".into(),
+        address: "172.21.0.5".parse().unwrap(),
+        provenance: FieldProvenance::DockerInspection,
+    }];
+    live.networks.as_mut().unwrap().networks[0] = network(Some("0123456789abcdef"));
+    // A plan that does not use them (a v1 publication drop, or a v2
+    // exemption or allow that consumes the networks): not stale.
+    assert!(docker_observations_match_for_forward(
+        &recorded, &live, false, false
+    ));
+    assert!(docker_observations_match_for_forward(
+        &recorded, &live, true, false
+    ));
+    // A `docker:` source consumes both: the recorded snapshot lacks them, so
+    // it is stale (re-plan against stage-5 discovery).
+    assert!(!docker_observations_match_for_forward(
+        &recorded, &live, true, true
+    ));
+    // Not comparing them does not hide what the operation does consume.
+    let mut moved = live.clone();
+    moved.networks.as_mut().unwrap().networks[0].subnets = vec!["172.22.0.0/16".parse().unwrap()];
+    assert!(!docker_observations_match_for_forward(
+        &recorded, &moved, true, false
+    ));
+    let mut renamed = live.clone();
+    renamed.containers[0].instance.id = "other".into();
+    assert!(!docker_observations_match_for_forward(
+        &recorded, &renamed, true, false
+    ));
+    // A snapshot that recorded them compares them when a docker: source uses them.
+    recorded = live.clone();
+    assert!(docker_observations_match_for_forward(
+        &recorded, &live, true, true
+    ));
+    let mut readdressed = live.clone();
+    readdressed.containers[0].addresses[0].address = "172.21.0.9".parse().unwrap();
+    assert!(!docker_observations_match_for_forward(
+        &recorded,
+        &readdressed,
+        true,
+        true
+    ));
+    let mut recreated = live.clone();
+    recreated.networks.as_mut().unwrap().networks[0].id = Some("fedcba9876543210".into());
+    assert!(!docker_observations_match_for_forward(
+        &recorded, &recreated, true, true
+    ));
+    // ...and a v1 plan ignores both even then.
+    assert!(docker_observations_match_for_forward(
+        &recorded,
+        &readdressed,
+        true,
+        false
+    ));
 }

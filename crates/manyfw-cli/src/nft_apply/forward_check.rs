@@ -148,6 +148,16 @@ pub(super) fn check_source_sets(
         return Ok(SetHealth::Drift(detail));
     }
     let listing = listing?.ok_or_else(|| backend_error("the ManyFW table is missing"))?;
+    // The very listing the elements are read from must be the confirmed
+    // plan's table: its declarations (every planned set, type, `flags
+    // timeout`, and the timeout) and rules, elements aside. Another listing
+    // than the one verified elsewhere (the table changed in between) is
+    // `unknown`, never read as in sync.
+    NftBackend::verify_interrupted_plan(plan, &listing).map_err(|error| {
+        backend_error(&format!(
+            "the live ManyFW table the docker: source sets were read from is not the confirmed plan's: {error}"
+        ))
+    })?;
     let live = super::docker_sync::source_set_elements(&listing)?;
     let (desired, notes) = super::docker_sync::desired_elements(
         &live,
@@ -156,13 +166,27 @@ pub(super) fn check_source_sets(
     );
     // An address a set holds that Docker does not justify (a container that
     // died or was readdressed, a flushed decision) is a stale admission, not
-    // an availability gap: drift, whatever else is wrong (audit H1).
+    // an availability gap: drift. Only when Docker's inspection can tell
+    // absence from failure: a partial or unavailable observation (an
+    // inspection that failed, a daemon that did not answer) shows a missing
+    // container just as a vanished one does, so then it is `unknown`.
+    let observed_completely = docker.outcome == manyfw_core::docker::CollectionOutcome::Complete
+        && docker.networks.as_ref().is_some_and(|networks| {
+            networks.outcome == manyfw_core::docker::CollectionOutcome::Complete
+        });
     for (name, elements) in &live {
         let wanted = desired.get(name).cloned().unwrap_or_default();
         let unjustified = elements
             .difference(&wanted)
             .map(ToString::to_string)
             .collect::<Vec<_>>();
+        if !unjustified.is_empty() && !observed_completely {
+            return Ok(SetHealth::Unsynced(format!(
+                "docker: source set {name} holds {} that the current Docker observation ({:?}) does not show, but that observation cannot tell a container that is gone from one it failed to inspect; docker-sync health is reported by `manyfw status` (#65 stage 8)",
+                unjustified.join(", "),
+                docker.outcome
+            )));
+        }
         if !unjustified.is_empty() {
             return Ok(SetHealth::Drift(format!(
                 "docker: source set {name} holds {} that Docker does not justify for the identity: a stale admission manyfw docker-sync has not removed",

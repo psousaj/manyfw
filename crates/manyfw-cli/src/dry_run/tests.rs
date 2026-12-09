@@ -569,6 +569,7 @@ priority = 200
     observed.networks = Some(docker::NetworkDiscovery {
         outcome: docker::CollectionOutcome::Complete,
         networks: vec![docker::NetworkObservation {
+            id: None,
             name: "bridge".into(),
             driver: "bridge".into(),
             bridge: docker::NetworkBridge::Interface("docker0".into()),
@@ -970,6 +971,7 @@ priority = 10
     observed.networks = Some(docker::NetworkDiscovery {
         outcome: docker::CollectionOutcome::Complete,
         networks: vec![docker::NetworkObservation {
+            id: None,
             name: "bridge".into(),
             driver: "bridge".into(),
             bridge: docker::NetworkBridge::Interface("docker0".into()),

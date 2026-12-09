@@ -972,6 +972,7 @@ the suite's cleanup) so the containers survive the daemon stop.
 | `v2_docker_source_daemon_stop_flushes` | production-recovery | Docker stopped (`docker.socket` and `docker.service`; its containers kept by live-restore): docker-sync empties the set and stays active, and the allowed container is denied both destinations; Docker started again: the set is refilled and the verdicts hold | Pending |
 | `v2_docker_source_service_stop_flushes` | production-recovery | `systemctl stop manyfw-docker-sync` (SIGTERM): the set is emptied (the watcher's flush, in the journal) and the allowed container is denied both destinations; the service started again: the set is refilled and the verdicts hold | Pending |
 | `v2_docker_source_service_kill_flushes` | production-recovery | SIGKILL of the service's main process with `Restart=` held off by a runtime drop-in: the unit's result is `signal`, the set is emptied by `ExecStopPost`'s `docker-sync --flush` (in the journal; the watcher ran nothing) and the allowed container is denied both destinations; restart policy restored, service started: the set is refilled | Pending |
+| `v2_docker_source_service_kill_expires_without_flush` | production-recovery | The unit's `ExecStopPost=` masked and `Restart=` held off by runtime drop-ins, the main process killed (SIGKILL): the unit's result is `signal`, nothing can flush (the journal since the kill shows none), and the set still empties on its own within the element timeout (30 s) plus a margin, kernel-enforced; the allowed container is then denied both destinations; units restored, service started: the set is refilled | Pending |
 | `v2_docker_source_checkpoint_rollback` | production-recovery | With the plan confirmed (the checkpoint now declares the set), the v1 baseline left unconfirmed removes the set while pending; at its deadline the confirmed table is restored with the set declared and its rules, equal to the confirmed listing with the set's elements excluded (the checkpoint never holds them), and docker-sync refills it; the suite then returns to its v1 baseline | Pending |
 
 The two service marks cover audit H1 (a stale element admits): the stop and
@@ -1018,7 +1019,39 @@ outside the planned subnets refused; a vanished bridge, a recreated or
 removed network, unavailable Docker, and a broken stream emptying the set
 before reconnecting; no plan of this build for the live table emptying it;
 no read or write without the transaction lock and a short retry while it is
-held; the batch guard admitting only element writes to live owned sets; audit H1:
+held; the batch guard admitting only element writes to live owned sets, an add
+naming exactly the fixed timeout; cross-family audit of 109868d: the flush and
+the failure fallback proving ownership first
+(`the_flush_refuses_whatever_is_not_provably_owned_and_submits_nothing`: an
+unmarked same-named replacement table with the set used by a drop, a foreign
+marker, a rule without ManyFW's comment, another chain, a set without the
+timeout flag or with another timeout or type or field, an unreferenced set, a
+same-named set of another table: zero submissions, not retried); failed gates
+final (`a_failed_gate_runs_no_writer_takes_no_lock_and_submits_nothing`,
+`the_flush_gate_checks_the_recovery_store_without_creating_or_changing_it`: no
+directory, mode change, or lock file); the kernel-enforced lifetime against a
+fake clock with kernel-style expiry (`the_refresh_decision_follows_the_clock_and_contention`,
+`a_healthy_watcher_refreshes_every_element_before_the_kernel_expires_it`,
+`contention_that_outlasts_cleanup_leaves_nothing_admitted_past_the_timeout`,
+`a_stop_whose_cleanup_cannot_take_the_lock_still_leaves_the_sets_empty_after_the_timeout`:
+every add emitted with its timeout); a new bridge, a sharer appearing after
+Apply, and a recreated network (ID only) emptying the sets
+(`a_docker_bridge_created_after_planning_empties_the_set`,
+`a_sharer_appearing_after_apply_or_a_recreated_network_empties_the_set`), at
+Apply's admission (`a_new_apply_refuses_a_new_bridge_a_changed_network_id_and_a_shared_namespace`),
+in `forward-check` (`forward_check_reports_drift_for_a_new_bridge_a_sharer_and_a_recreated_network`,
+`forward_check_verifies_the_exact_listing_it_reads_the_elements_from`, `unknown`
+for a partial or unavailable Docker), in the planner
+(`a_shared_namespace_or_an_unobserved_network_id_refuses_the_source`, the core
+shared-namespace and network-ID tests), on the real capture with an earlier
+foreign accept hiding the new bridge from the analysis
+(`v2_a_new_bridge_with_an_earlier_foreign_accept_passes_the_analysis_but_not_the_inventory`),
+the checkpoint grammar requiring the destination and the exclusion (or the
+zone's exact output match) with its removal fixtures refused by validation and
+restore, interface-name set order normalized in the binding, checkpoint,
+restore, and fingerprints, and a pre-stage-5 snapshot not stale against live
+discovery
+(`a_pre_stage_5_snapshot_is_not_stale_against_the_new_fields_unless_a_docker_source_uses_them`); audit H1:
 a stop signal emptying the sets before the watcher returns, a stop that
 cannot take the lock logging a critical after a bounded wait, `--flush`
 deleting only plain elements of the owned sets (a prefix, a same-named set
@@ -1044,7 +1077,8 @@ and the harness probe and owned-table check (`nft_probes_cover_the_constructs_ea
 sets are accepted in `inet manyfw`).
 
 Owned tables with `docker:` source sets are recovery semantics
-`publication-v1+fence-v1+chains-v9`; `chains-v8` records (1573ec9 and
+`publication-v1+fence-v1+chains-v10`; `chains-v9` records (the sets without
+`flags timeout`), `chains-v8` records (1573ec9 and
 09db78d, before the output-interface exclusion) and `chains-v7` records
 (1664ae5, the stage-4 head) are not recovered automatically by this build,
 and the stage 2 to 4 scenarios above must run again on this candidate.

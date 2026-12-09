@@ -98,16 +98,25 @@ import json, sys
 sets = [e["set"] for e in json.load(sys.stdin)["nftables"] if "set" in e]
 if len(sets) != 1 or not sets[0]["name"].startswith("docker_src_"):
     raise SystemExit(f"expected one docker: source set, found {sets!r}")
-for element in sorted(sets[0].get("elem", [])):
+# A set with flags timeout lists each element as an object with its
+# timeout and the time left; a plain string is accepted as well.
+for element in sorted(e["elem"]["val"] if isinstance(e, dict) else e
+                      for e in sets[0].get("elem", [])):
     print(element)'
 }
 
 # Waits (bounded) until the set holds exactly `expected` (space-separated,
 # empty: nothing), as docker-sync keeps it.
 v2_src_wait_elements() {
-    local name=$1 expected=$2 actual=
+    v2_src_wait_elements_within "$1" "$2" "$(scaled 40)"
+}
+
+# As above, for at most `limit` seconds (the kernel-enforced expiry: the
+# element timeout plus a margin, with nothing else able to empty the set).
+v2_src_wait_elements_within() {
+    local name=$1 expected=$2 limit=$3 actual=
     expected=$(tr ' ' '\n' <<<"$expected" | sed '/^$/d' | sort)
-    for _ in $(seq 1 "$(scaled 40)"); do
+    for _ in $(seq 1 "$limit"); do
         actual=$(v2_src_elements) || die "the owned docker: source set cannot be read: $name"
         [[ "$actual" == "$expected" ]] && break
         sleep 1
@@ -281,8 +290,9 @@ import json, sys
 entries = json.load(open(sys.argv[1], encoding="utf-8")).get("nftables", [])
 sets = [e["set"] for e in entries if isinstance(e, dict) and "set" in e]
 if len(sets) != 1 or sets[0].get("type") != "ipv4_addr" \
-        or not sets[0]["name"].startswith("docker_src_") or "flags" in sets[0]:
-    raise SystemExit(f"unexpected sets: {sets!r}")
+        or not sets[0]["name"].startswith("docker_src_") \
+        or sets[0].get("flags") != ["timeout"] or sets[0].get("timeout") != 30:
+    raise SystemExit(f"unexpected sets (the owned shape is ipv4_addr, flags timeout, timeout 30): {sets!r}")
 reference = "@" + sets[0]["name"]
 chains = sorted(e["rule"]["chain"] for e in entries if isinstance(e, dict) and "rule" in e
                 and any(item.get("match", {}).get("right") == reference
@@ -383,13 +393,22 @@ v2_src_disable_restart() {
     vm_ssh sudo systemctl daemon-reload
 }
 
+# Masks the unit's ExecStopPost= (a runtime drop-in), so nothing that runs
+# when the main process dies can empty the set: only the kernel can.
+v2_src_disable_stop_post() {
+    vm_ssh sudo install -d -m 0755 /run/systemd/system/manyfw-docker-sync.service.d || return
+    vm_ssh sudo bash -c "printf '[Service]\nExecStopPost=\n' >/run/systemd/system/manyfw-docker-sync.service.d/issue65-no-stop-post.conf" || return
+    vm_ssh sudo systemctl daemon-reload
+}
+
 v2_src_allow_restart() {
-    vm_ssh sudo rm -f /run/systemd/system/manyfw-docker-sync.service.d/issue65-no-restart.conf || return
+    vm_ssh sudo rm -f /run/systemd/system/manyfw-docker-sync.service.d/issue65-no-restart.conf \
+        /run/systemd/system/manyfw-docker-sync.service.d/issue65-no-stop-post.conf || return
     vm_ssh sudo systemctl daemon-reload
 }
 
 v2_docker_source_scenario() {
-    local name=v2-docker-source output transaction_id pending_id token allowed
+    local name=v2-docker-source output transaction_id pending_id token allowed since result
     seam3_begin v2_docker_source_timeout_rollback "$name"
     v2_src_setup
     v2_src_plan "$name"
@@ -519,6 +538,38 @@ v2_docker_source_scenario() {
     v2_src_wait_elements "$name-service-killed-restarted" "$v2_src_readdressed"
     v2_src_probe_active "$name-service-killed-restarted"
     mark v2_docker_source_service_kill_flushes Passed
+
+    # The kernel-enforced lifetime (audit): with the unit's ExecStopPost=
+    # masked and Restart= held off, a killed watcher leaves nothing that can
+    # empty the set, and every element still expires on its own within the
+    # element timeout (30 s) plus a margin. No flush runs (the journal has
+    # none since the kill), and the allowed container is then denied.
+    current_stage=v2_docker_source_service_kill_expires_without_flush
+    v2_src_disable_restart || die "cannot hold the docker-sync service from restarting"
+    v2_src_disable_stop_post || die "cannot mask the docker-sync ExecStopPost"
+    v2_src_wait_elements "$name-service-expiry-filled" "$v2_src_readdressed"
+    since=$(vm_ssh date '+%Y-%m-%d %H:%M:%S') || die "cannot read the guest clock"
+    vm_ssh sudo systemctl kill --signal=SIGKILL --kill-whom=main manyfw-docker-sync.service
+    v2_src_wait_elements_within "$name-service-expired" "" "$(scaled 50)"
+    result=$(vm_ssh systemctl show --property=Result --value manyfw-docker-sync.service) \
+        || die "cannot read the docker-sync service result"
+    [[ "$result" == signal ]] \
+        || die "the docker-sync service was not killed by a signal (result: $result): $name"
+    vm_ssh sudo journalctl -u manyfw-docker-sync.service --no-pager --output=cat \
+        --since "$since" >"$evidence/$name-service-expired-docker-sync.log" 2>&1 || true
+    if grep -qF -e "emptied the docker: source sets" -e "docker-sync --flush" \
+        "$evidence/$name-service-expired-docker-sync.log"; then
+        die "a flush ran after the kill; the set did not expire by itself: $name"
+    fi
+    allowed=$(v2_src_pid "$v2_src_allowed")
+    v2_src_expect closed "$name-service-expired-host" "$allowed" "$v2_src_gateway" "$v2_src_host_port"
+    v2_src_expect closed "$name-service-expired-backend" "$allowed" "$v2_src_backend" "$v2_src_backend_port"
+    v2_src_allow_restart || die "cannot restore the docker-sync service units"
+    vm_ssh sudo systemctl reset-failed manyfw-docker-sync.service || true
+    vm_ssh sudo systemctl start manyfw-docker-sync.service
+    v2_src_wait_elements "$name-service-expired-restarted" "$v2_src_readdressed"
+    v2_src_probe_active "$name-service-expired-restarted"
+    mark v2_docker_source_service_kill_expires_without_flush Passed
 
     # The confirmed plan is now the checkpoint: the suite's v1 baseline left
     # unconfirmed removes the set while pending; at its deadline the

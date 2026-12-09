@@ -10,14 +10,17 @@ import sys
 
 ENTITY_OPERATIONS = {
     # `set` and `element` (#65 stage 5): the owned docker: source sets,
-    # declared by Apply and restore, their elements added and deleted by
-    # docker-sync (never flushed).
+    # declared by Apply and restore with `flags timeout` and the fixed element
+    # timeout, their elements added (each with that timeout) and deleted by
+    # docker-sync and its flush paths (never flushed).
     "add": {"table", "chain", "rule", "set", "element"},
     "create": {"table"},
     "delete": {"table", "element"},
 }
 # An owned docker: source set: `docker_src_`, 16 hex digits, the family.
 SOURCE_SET = re.compile(r"docker_src_[0-9a-f]{16}_(v4|v6)")
+# The kernel-enforced lifetime of every element (DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS).
+ELEMENT_TIMEOUT = 30
 ENTITY_FIELDS = {
     "table": {"family", "name", "comment", "flags", "handle"},
     "chain": {
@@ -28,7 +31,7 @@ ENTITY_FIELDS = {
         "family", "table", "chain", "handle", "index", "expr",
         "position", "position_id", "comment",
     },
-    "set": {"family", "table", "name", "type"},
+    "set": {"family", "table", "name", "type", "flags", "timeout"},
     "element": {"family", "table", "name", "elem"},
 }
 
@@ -38,14 +41,28 @@ def _source_set_family(name):
     return None if match is None else match.group(1)
 
 
-def _valid_elements(elements, family):
+def _valid_elements(elements, family, operation):
+    """A delete names plain addresses; an add names `{"elem":{"val":address,
+    "timeout":30}}` exactly (the owned sets expire what is not refreshed)."""
     if not isinstance(elements, list) or not elements:
         return False
     for element in elements:
-        if not isinstance(element, str):
-            return False
+        if operation == "delete":
+            value = element
+            if not isinstance(value, str):
+                return False
+        else:
+            if (not isinstance(element, dict) or set(element) != {"elem"}
+                    or not isinstance(element["elem"], dict)
+                    or set(element["elem"]) != {"val", "timeout"}
+                    or type(element["elem"]["timeout"]) is not int
+                    or element["elem"]["timeout"] != ELEMENT_TIMEOUT):
+                return False
+            value = element["elem"]["val"]
+            if not isinstance(value, str):
+                return False
         try:
-            address = ipaddress.ip_address(element)
+            address = ipaddress.ip_address(value)
         except ValueError:
             return False
         if address.version != (4 if family == "v4" else 6):
@@ -89,11 +106,16 @@ def _decode_operation(command):
         if family is None:
             return None
         if entity == "set" and (
-            set(details) != {"family", "table", "name", "type"}
+            set(details) != {"family", "table", "name", "type", "flags", "timeout"}
             or details["type"] != ("ipv4_addr" if family == "v4" else "ipv6_addr")
+            or details["flags"] != ["timeout"]
+            or type(details["timeout"]) is not int
+            or details["timeout"] != ELEMENT_TIMEOUT
         ):
             return None
-        if entity == "element" and not _valid_elements(details.get("elem"), family):
+        if entity == "element" and not _valid_elements(
+            details.get("elem"), family, operation
+        ):
             return None
     if entity == "chain" and "hook" in details:
         # ManyFW's filter chains (input, forward, output), and its two nat

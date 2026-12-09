@@ -24,6 +24,17 @@ use std::net::IpAddr;
 /// Every owned `docker:` source set's name starts with this.
 pub const DOCKER_SOURCE_SET_PREFIX: &str = "docker_src_";
 
+/// The kernel-enforced lifetime of every element of an owned `docker:` source
+/// set (`flags timeout`, #65 stage-5 audit): an element nobody refreshes
+/// expires on its own, whatever happened to docker-sync or its stop hooks.
+pub const DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS: u32 = 30;
+
+/// docker-sync refreshes every element at least this often (seconds), and
+/// right after it takes the lock when the lock was contended: well inside
+/// [`DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS`], so a healthy watcher never lets
+/// one expire.
+pub const DOCKER_SOURCE_REFRESH_SECS: u64 = 10;
+
 /// The owned set of one `docker:` identity used as a source, for one
 /// address family, with the networks the plan bound it to.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -43,6 +54,9 @@ pub struct DockerSourceSet {
 pub struct DockerSourceNetwork {
     /// The Docker network name.
     pub name: String,
+    /// Docker's ID of the network at planning: a network recreated under
+    /// the same name, subnets, and bridge name has another one.
+    pub id: String,
     /// Its bridge, as correlated with its link at planning (name and
     /// ifindex): a network deleted and recreated gets a new link.
     pub bridge: BridgeLink,
@@ -85,6 +99,7 @@ impl DockerSourceSet {
                 .all(|pair| pair[0].name < pair[1].name)
             && self.networks.iter().all(|network| {
                 !network.name.is_empty()
+                    && !network.id.is_empty()
                     && network.bridge.ifindex > 0
                     && docker::valid_bridge_name(&network.bridge.name)
                     && !network.subnets.is_empty()
@@ -167,6 +182,116 @@ fn runs_identity(container: &docker::ContainerObservation, identity: &str) -> bo
             .is_some_and(|observed| docker_source_identity(&observed.value) == identity)
 }
 
+/// The running containers of `identity` whose network namespace another
+/// container with a different or unresolved identity shares
+/// (`--network container:<id>`, #65 stage-5 audit), by instance ID, each with
+/// the reason. Such a container's packets leave under an address the other
+/// container can also use, so an address-based admission would admit the
+/// sharer: nothing of it is admitted, and a plan refuses the source. A
+/// container of the identity that shares a namespace with a container that is
+/// not observed at all is withheld too (what it shares cannot be known).
+pub fn shared_namespace_conflicts(
+    identity: &str,
+    docker: &docker::DockerDiscoveryResult,
+) -> std::collections::BTreeMap<String, String> {
+    let running = docker
+        .containers
+        .iter()
+        .filter(|container| {
+            container.operational_status == docker::OperationalStatus::Running
+                && container.lifecycle == docker::LifecycleState::Running
+        })
+        .collect::<Vec<_>>();
+    // Union-find over the running containers by "shares the namespace of".
+    let mut parent = (0..running.len()).collect::<Vec<_>>();
+    fn root(parent: &mut [usize], mut index: usize) -> usize {
+        while parent[index] != index {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        index
+    }
+    let mut unresolved = BTreeSet::new();
+    for (index, container) in running.iter().enumerate() {
+        let docker::NetworkMode::Container(target) = &container.network_mode else {
+            continue;
+        };
+        let found = running.iter().position(|other| {
+            other.instance.id == *target
+                || (target.len() >= 4 && other.instance.id.starts_with(target.as_str()))
+                || other.instance.replica_key == *target
+        });
+        match found {
+            Some(other) => {
+                let (left, right) = (root(&mut parent, index), root(&mut parent, other));
+                parent[left] = right;
+            }
+            None => {
+                unresolved.insert(index);
+            }
+        }
+    }
+    let mut conflicts = std::collections::BTreeMap::new();
+    for index in 0..running.len() {
+        if !runs_identity(running[index], identity) {
+            continue;
+        }
+        let group = root(&mut parent, index);
+        if unresolved.contains(&index) {
+            conflicts.insert(
+                running[index].instance.id.clone(),
+                format!(
+                    "container {} shares the network namespace of a container that is not observed",
+                    running[index].instance.id
+                ),
+            );
+            continue;
+        }
+        let sharer = (0..running.len()).find(|&other| {
+            other != index
+                && root(&mut parent, other) == group
+                && !runs_identity(running[other], identity)
+        });
+        if let Some(other) = sharer {
+            conflicts.insert(
+                running[index].instance.id.clone(),
+                format!(
+                    "container {} shares its network namespace with container {} ({})",
+                    running[index].instance.id,
+                    running[other].instance.id,
+                    running[other]
+                        .logical_identity
+                        .as_ref()
+                        .map_or("identity unresolved", |observed| observed.value.as_str())
+                ),
+            );
+        }
+    }
+    conflicts
+}
+
+/// Every Docker bridge the observation shows that a plan's frozen output
+/// interface exclusion (`oifname != { ... }` of a `docker:` source's FORWARD
+/// allow) does not list. Such a bridge was created after planning: the
+/// allow may match traffic routed onto it, and Docker's own isolation drop of
+/// that traffic is not unconditional (published-port accepts and DOCKER-USER
+/// come first), so the plan is stale. `Err` when the inventory is not
+/// observed completely.
+pub fn unlisted_docker_bridges(
+    planned: &[String],
+    docker: &docker::DockerDiscoveryResult,
+) -> Result<Vec<String>, String> {
+    let observed = docker
+        .networks
+        .as_ref()
+        .ok_or_else(|| "Docker's networks are not observed".to_owned())?
+        .bridges()?;
+    Ok(observed
+        .into_iter()
+        .filter(|bridge| !planned.contains(bridge))
+        .collect())
+}
+
 /// The one observed network named `name`, its bridge correlated with its
 /// link (the planner's rule for container bridges, applied to this network
 /// alone, so an unrelated network does not decide it).
@@ -206,6 +331,11 @@ fn correlated_network(
     let [link] = links.as_slice() else {
         return Err(format!("Docker network {name} has no correlated bridge"));
     };
+    if network.id.as_deref().is_none_or(str::is_empty) {
+        return Err(format!(
+            "the ID of Docker network {name} was not observed, so a recreated network cannot be told from this one"
+        ));
+    }
     Ok(((*network).clone(), link.clone()))
 }
 
@@ -235,12 +365,26 @@ pub fn plan_docker_source_sets(
             "no running container of {identity} is observed, so the networks its traffic comes from cannot be planned"
         ));
     }
+    if let Some(reason) = shared_namespace_conflicts(&identity, docker)
+        .into_values()
+        .next()
+    {
+        return Err(format!(
+            "{identity}: {reason}, so the sharer would be admitted with it (a network namespace shared with another identity is refused)"
+        ));
+    }
     let mut planned = std::collections::BTreeMap::new();
     for container in &containers {
         if container.network_mode == docker::NetworkMode::Host {
             return Err(format!(
                 "a container of {identity} runs in the host network namespace: its traffic is this host's own and has no bridge to match; name host:self as the source instead"
             ));
+        }
+        // A container in another container's namespace (of this identity:
+        // the conflict check above refused any other) uses that container's
+        // attachments, which are planned from it.
+        if matches!(container.network_mode, docker::NetworkMode::Container(_)) {
+            continue;
         }
         if container.addresses.is_empty() {
             return Err(format!(
@@ -282,6 +426,7 @@ pub fn plan_docker_source_sets(
                     .collect::<Vec<_>>();
                 (!subnets.is_empty()).then(|| DockerSourceNetwork {
                     name: name.clone(),
+                    id: network.id.clone().unwrap_or_default(),
                     bridge: link.clone(),
                     subnets,
                 })
@@ -321,6 +466,14 @@ pub fn check_docker_source_networks(
     };
     for planned in &set.networks {
         let (network, link) = correlated_network(networks, &planned.name, interfaces, addresses)?;
+        if network.id.as_deref() != Some(planned.id.as_str()) {
+            return Err(format!(
+                "Docker network {} has ID {} now, not the planned {}: the network was recreated",
+                planned.name,
+                network.id.as_deref().unwrap_or_default(),
+                planned.id
+            ));
+        }
         if link != planned.bridge {
             return Err(format!(
                 "the bridge of Docker network {} is {} (ifindex {}), not the planned {} (ifindex {}): the network or its bridge was recreated",
@@ -362,11 +515,16 @@ pub enum SetElements {
 /// the addresses, on the planned networks, of the running containers of
 /// the set's identity that lie inside the planned subnets of its family.
 /// A container in the host network namespace contributes nothing.
+///
+/// `planned_exclusion` is the output interface exclusion of the set's FORWARD
+/// allow, when it has one: a Docker bridge it does not list flushes the set
+/// (see [`unlisted_docker_bridges`]).
 pub fn desired_set_elements(
     set: &DockerSourceSet,
     docker: &docker::DockerDiscoveryResult,
     interfaces: &[crate::host::NetworkInterface],
     addresses: &[crate::host::InterfaceAddress],
+    planned_exclusion: Option<&[String]>,
 ) -> SetElements {
     if !set.is_well_formed() {
         return SetElements::Flush {
@@ -386,6 +544,21 @@ pub fn desired_set_elements(
     if let Err(reason) = check_docker_source_networks(set, docker, interfaces, addresses) {
         return SetElements::Flush { reason };
     }
+    if let Some(planned) = planned_exclusion {
+        match unlisted_docker_bridges(planned, docker) {
+            Ok(unlisted) if unlisted.is_empty() => {}
+            Ok(unlisted) => {
+                return SetElements::Flush {
+                    reason: format!(
+                        "Docker bridge(s) {} appeared after planning and the allow's output interface exclusion does not list them: the plan is stale",
+                        unlisted.join(", ")
+                    ),
+                };
+            }
+            Err(reason) => return SetElements::Flush { reason },
+        }
+    }
+    let shared = shared_namespace_conflicts(&set.identity, docker);
     // An instance whose identity Docker's labels contradict (ManyFW and
     // Compose labels naming different identities, or one instance resolved
     // to conflicting ones, or returned twice) is not admitted: its identity
@@ -421,6 +594,10 @@ pub fn desired_set_elements(
         .filter(|container| runs_identity(container, &set.identity))
         .filter(|container| container.network_mode != docker::NetworkMode::Host)
     {
+        if let Some(reason) = shared.get(&container.instance.id) {
+            refused.push(format!("{reason}: not admitted"));
+            continue;
+        }
         if ambiguous.contains(container.instance.id.as_str()) {
             refused.push(format!(
                 "container {} has an ambiguous identity (Docker reported conflicting or duplicate identity diagnostics for it)",

@@ -38,6 +38,11 @@ pub struct NetworkDiscovery {
 pub struct NetworkObservation {
     /// The network name (sanitized).
     pub name: String,
+    /// Docker's network ID (sanitized), as inspection reports it: a network
+    /// deleted and recreated under the same name, subnet, and bridge name
+    /// has another one (#65 stage-5 audit). Older snapshots omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub driver: String,
     pub bridge: NetworkBridge,
     /// The network's IPAM subnets and gateways (#65 stage-2 audit): a
@@ -143,6 +148,7 @@ pub fn resolve_network(record: &NetworkRecord) -> NetworkObservation {
     gateways.dedup();
     NetworkObservation {
         name: sanitize_token(&record.name),
+        id: (!record.id.is_empty()).then(|| sanitize_token(&record.id)),
         driver: sanitize_token(&driver),
         bridge,
         subnets,

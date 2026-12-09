@@ -14,8 +14,9 @@ description="ManyFW experimental docker: source set synchronizer"
 # it after respawn_delay and its first synchronisation deletes every element
 # Docker does not justify. supervise-daemon never gives up here
 # (respawn_max=0): a give-up would leave a crashed service with no hook to
-# empty the sets. The window is bounded by the respawn delay, and is
-# unbounded only if the supervisor itself is gone while the sets are filled.
+# empty the sets. All of this is best effort: the sets are `flags timeout`
+# (30 s) and the watcher refreshes every element, so the kernel expires what
+# nobody refreshes whether or not the watcher, this hook, or the lock runs.
 command="/usr/bin/manyfw"
 command_args_foreground="docker-sync --watch"
 command_user="root:root"

@@ -55,7 +55,7 @@ fn comments(rules: &[&Value]) -> Vec<String> {
 /// in the forms nft canonicalizes: `==` for the state matches, the ICMPv6
 /// types and exemption interfaces reordered, and a `meta nfproto` match
 /// omitted before an `ip`/`ip6` header match of its family.
-fn listed(plan: &TransactionPlan) -> Value {
+pub(super) fn listed(plan: &TransactionPlan) -> Value {
     without_family_dependency(&listed_as_emitted(plan))
 }
 
@@ -579,6 +579,7 @@ fn docker_with_networks(
                 .iter()
                 .enumerate()
                 .map(|(position, bridge)| NetworkObservation {
+                    id: None,
                     name: format!("net-{bridge}"),
                     driver: "bridge".into(),
                     bridge: NetworkBridge::Interface((*bridge).into()),
