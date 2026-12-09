@@ -89,7 +89,7 @@ class WorkflowContractTests(unittest.TestCase):
         )
 
     def test_kvm_suites_run_only_on_manual_dispatch_with_read_permissions(self) -> None:
-        for job_name in ("kvm-images", "kvm-suites"):
+        for job_name in ("kvm-images", "kvm-suites", "kvm-production-recovery-evidence"):
             condition = top_level_job_condition("compatibility.yml", job_name)
             self.assertIn("github.event_name == 'workflow_dispatch'", condition, job_name)
             self.assertIn("inputs.kvm_suites != ''", condition, job_name)
@@ -105,6 +105,41 @@ class WorkflowContractTests(unittest.TestCase):
                 top_level_job_condition("compatibility.yml", job_name),
                 job_name,
             )
+
+    def test_production_recovery_runs_as_shards_accepted_only_as_their_union(self) -> None:
+        source = (WORKFLOWS / "compatibility.yml").read_text(encoding="utf-8")
+        # The matrix is the shard plan's expansion of the requested suites: one
+        # entry per suite and one per production recovery shard.
+        validate = "\n".join(workflow_job("compatibility.yml", "validate-inputs"))
+        self.assertIn("tests/integration/kvm/lib/production_recovery_shards.py matrix", validate)
+        job = "\n".join(workflow_job("compatibility.yml", "kvm-suites"))
+        self.assertIn(
+            "include: ${{ fromJSON(needs.validate-inputs.outputs.kvm_matrix) }}", job
+        )
+        # Entry fields reach the shell only through env, never interpolated.
+        self.assertIn("SHARD: ${{ matrix.shard }}", job)
+        self.assertIn('run-suite.sh "$SUITE" ${SHARD:+"$SHARD"}', job)
+        self.assertNotIn("run: tests/integration/kvm/run-suite.sh ${{", job)
+        # One evidence artifact per shard, bound to the commit.
+        self.assertIn("name: kvm-evidence-${{ matrix.job }}-${{ github.sha }}", job)
+        self.assertEqual(source.count("kvm-evidence-${{ matrix.job }}"), 1)
+        # Fresh guest per job, and no cache write races between shards.
+        self.assertIn("key: ${{ matrix.suite }}", job)
+        self.assertIn("save-if: ${{ matrix.shard == '' || matrix.shard == 'core' }}", job)
+        # The gate runs even when a shard job failed or never ran, takes every
+        # shard artifact of this commit, and fails on a missing or foreign one.
+        gate = "\n".join(workflow_job("compatibility.yml", "kvm-production-recovery-evidence"))
+        condition = top_level_job_condition("compatibility.yml", "kvm-production-recovery-evidence")
+        self.assertTrue(condition.startswith("always() &&"), condition)
+        self.assertIn("needs.validate-inputs.outputs.production_recovery == 'true'", condition)
+        self.assertIn("needs: [validate-inputs, kvm-suites]", gate)
+        self.assertIn("pattern: kvm-evidence-production-recovery-*-${{ github.sha }}", gate)
+        self.assertIn('--recovery-only --expected-commit "$GITHUB_SHA"', gate)
+        self.assertIn("tests/integration/kvm/evidence/issue24-acceptance.py", gate)
+        self.assertIn("contents: read", gate)
+        self.assertNotIn("self-hosted", gate)
+        # The receipt's artifact name cannot match the shard pattern it consumes.
+        self.assertIn("name: kvm-receipt-production-recovery-${{ github.sha }}", gate)
 
     def test_no_workflow_uses_a_self_hosted_runner_or_is_callable(self) -> None:
         # Privileged evidence comes only from the disposable-KVM suites on
