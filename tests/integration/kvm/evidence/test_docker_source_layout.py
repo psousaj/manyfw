@@ -24,7 +24,7 @@ def heredoc(function):
     """The Python program of the heredoc inside shell function `function`."""
     text = LIBRARY.read_text(encoding='utf-8')
     body = text[text.index(f'{function}() {{'):]
-    match = re.search(r"<<'PY'[^\n]*\n(.*?)\nPY\n", body, re.S)
+    match = re.search(r"<<'PY'(?:[^\n]*\\\n)*[^\n]*\n(.*?)\nPY\n", body, re.S)
     assert match, function
     return match.group(1)
 
@@ -169,6 +169,80 @@ class CollectionDurationTests(unittest.TestCase):
                   / 'docker_sync.rs').read_text(encoding='utf-8')
         self.assertIn('docker-sync: WARNING: the Docker collection took', source)
         self.assertIn('docker-sync: collected Docker in {} ms', source)
+
+
+class NamespaceChainTests(unittest.TestCase):
+    """The namespace-chain scenario's guest assertions, on synthetic data."""
+
+    WEB = 'a' * 64
+    SIDECAR = 'b' * 64
+
+    def container(self, container_id, **fields):
+        return dict({'instance': {'id': container_id}, 'names': ['x']}, **fields)
+
+    def identity(self, web, sidecar, kernel='64 4026532001\n'):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / 'obs.json').write_text(json.dumps(
+                {'docker': {'containers': [web, sidecar]}}), encoding='utf-8')
+            (root / 'ns.txt').write_text(kernel, encoding='utf-8')
+            result = subprocess.run(
+                [sys.executable, '-I', '-', str(root / 'obs.json'), self.WEB, self.SIDECAR,
+                 str(root / 'ns.txt'), str(root / 'out.json')],
+                input=heredoc('v2_src_record_namespace_identity'),
+                capture_output=True, text=True, check=False)
+            out = root / 'out.json'
+            return result, json.loads(out.read_text()) if out.exists() else None
+
+    def test_one_inode_for_web_and_the_sidecar_is_recorded(self):
+        namespace = {'dev': 64, 'ino': 4026532001}
+        result, summary = self.identity(self.container(self.WEB, netns=namespace),
+                                        self.container(self.SIDECAR, netns=namespace))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(summary['kernel'], {'dev': 64, 'ino': 4026532001})
+        self.assertEqual(summary['web']['netns'], summary['sidecar']['netns'])
+
+    def test_a_gap_a_missing_or_different_namespace_is_refused(self):
+        namespace = {'dev': 64, 'ino': 4026532001}
+        other = {'dev': 64, 'ino': 4026532099}
+        for web, sidecar, kernel, message in (
+            (self.container(self.WEB, netns_gap='no pid'), self.container(self.SIDECAR, netns=namespace),
+             '64 4026532001', 'could not be identified'),
+            (self.container(self.WEB), self.container(self.SIDECAR, netns=namespace),
+             '64 4026532001', 'shows no netns'),
+            (self.container(self.WEB, netns=namespace), self.container(self.SIDECAR, netns=other),
+             '64 4026532001', 'differ'),
+            (self.container(self.WEB, netns=namespace), self.container(self.SIDECAR, netns=namespace),
+             '64 4026532777', "is not the kernel's"),
+        ):
+            with self.subTest(message=message):
+                result, summary = self.identity(web, sidecar, kernel)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('Traceback', result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def forward_check(self, report, rc):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'report.json'
+            path.write_text(json.dumps(report), encoding='utf-8')
+            return subprocess.run(
+                [sys.executable, '-I', '-', str(path), str(rc)],
+                input=heredoc('v2_src_forward_check_not_in_sync'),
+                capture_output=True, text=True, check=False)
+
+    def test_forward_check_must_not_be_in_sync_while_an_address_is_withheld(self):
+        for status in ('unknown', 'drifted'):
+            self.assertEqual(self.forward_check({'status': status, 'details': []}, 1).returncode, 0)
+        for status, rc in (('in_sync', 0), ('no_forward_rules', 0), ('unknown', 0), ('drifted', 2)):
+            with self.subTest(status=status, rc=rc):
+                self.assertNotEqual(self.forward_check({'status': status, 'details': []}, rc).returncode, 0)
+
+    def test_the_scenario_is_registered_in_the_shard_that_runs_it(self):
+        plan_path = LIBRARY.parent / 'production_recovery_shards.py'
+        text = plan_path.read_text(encoding='utf-8')
+        self.assertIn('"v2_docker_source_namespace_chain_withheld"', text)
+        library = LIBRARY.read_text(encoding='utf-8')
+        self.assertIn('mark v2_docker_source_namespace_chain_withheld Passed', library)
 
 
 if __name__ == '__main__':

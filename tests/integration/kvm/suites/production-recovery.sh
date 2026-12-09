@@ -226,6 +226,7 @@ critical = [
     "v2_docker_source_recreate_readdress_reuse", "v2_docker_source_daemon_stop_expires",
     "v2_docker_source_service_stop_expires", "v2_docker_source_service_kill_expires",
     "v2_docker_source_healthy_watcher_continuous", "v2_docker_source_never_deletes",
+    "v2_docker_source_namespace_chain_withheld",
     "v2_docker_source_checkpoint_rollback",
 ]
 # A shard reports exactly the marks it owns (the whole list when unsharded);

@@ -1319,6 +1319,31 @@ class RecoverySuiteContractTests(unittest.TestCase):
         # The Docker daemon stop keeps the containers (live-restore).
         self.assertIn('config["live-restore"] = True', library)
         self.assertIn('systemctl stop docker.socket docker.service', library)
+        # Exact network namespaces (stage-5 round-6 audit): web <- M (the same
+        # identity) <- S (another identity), M stopped. The renewal stops for
+        # the namespace reason, the pair empties by expiry, web is denied,
+        # forward-check is not in sync, and the identity is read on the guest.
+        self.assertIn('--network "container:$target"', library)
+        self.assertIn('v2_src_run_in_namespace_of "$v2_src_chain_middle" "$web" "$web"', library)
+        self.assertIn('v2_src_run_in_namespace_of "$v2_src_chain_sidecar" "issue65-src-chain-sidecar" "$v2_src_chain_middle"', library)
+        self.assertIn('docker stop --time 1 "$v2_src_chain_middle"', library)
+        self.assertIn("'not (renewing|admitting) .*network namespace'", library)
+        self.assertIn('v2_src_wait_elements_within "$name-withheld" "" "$(scaled 50)"', library)
+        self.assertIn('v2_src_expect closed "$name-withheld-host"', library)
+        self.assertIn('v2_src_expect closed "$name-withheld-backend"', library)
+        self.assertIn('report.get("status") not in ("unknown", "drifted") or sys.argv[2] != "1"', library)
+        self.assertIn('v2_src_wait_elements "$name-readmitted" "$address"', library)
+        self.assertIn('"/proc/$pid/cgroup"', library)
+        self.assertIn('grep -qF -- "$id" "$evidence/$name-$who-cgroup.txt"', library)
+        self.assertIn('if found["web"]["netns"] != found["sidecar"]["netns"]', library)
+        self.assertIn('v2_src_namespace_chain "$name-namespace-chain"', library)
+        # It runs after the never-deletes check (which reads the whole journal)
+        # and before the checkpoint rollback.
+        self.assertLess(library.index('v2_docker_source_never_deletes Passed'),
+                        library.index('v2_docker_source_namespace_chain_withheld Passed'))
+        self.assertLess(library.index('v2_docker_source_namespace_chain_withheld Passed'),
+                        library.index('v2_docker_source_checkpoint_rollback Passed'))
+        self.assertIn('"$v2_src_chain_sidecar" "$v2_src_chain_middle" \\\n        "$v2_src_allowed"', library)
 
     def test_the_packaged_docker_sync_units_have_no_deletion_hook(self):
         root = pathlib.Path(__file__).resolve().parents[4] / 'packaging'

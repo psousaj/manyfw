@@ -435,7 +435,7 @@ order, and that the shards agree with the suite and the gate.
 | `docker-forward-rollback` | 9 + `no_global_or_table_flush` | Docker's native nftables mode (`docker_native_nftables`): FORWARD packet drops v4/v6, IP change, timeout rollback and CLI kill; then Docker's iptables mode: timeout rollback, so `rollback_timeliness` (which states that both timeout rollbacks met the guest-clock bound) is owned by the guest that ran both |
 | `docker-forward-recovery` | 20 + `no_global_or_table_flush` | Docker iptables baseline (`docker_iptables`, `docker_forward_drop_iptables`); native nftables mode: container churn, `forward-check` drift, reboot restore, schema v2 FORWARD default and wildcard; iptables mode: IP change, drift, schema v2 FORWARD default and wildcard |
 | `v2-output-nat-coexistence` | 22 + `no_global_or_table_flush` | Schema v2 OUTPUT and NAT, issue #55 conflict analysis (Docker published port, foreign drop, UFW, firewalld), external-manager divergence, readable iptables-legacy, UFW and firewalld coexistence and reload |
-| `v2-docker-source` | 9 + `no_global_or_table_flush` | Schema v2 `docker:` sources and docker-sync: timeout and checkpoint rollback, recreate/readdress/reuse, daemon stop, service stop and kill expiry, the healthy-watcher minute-long probe, never-deletes |
+| `v2-docker-source` | 10 + `no_global_or_table_flush` | Schema v2 `docker:` sources and docker-sync: timeout and checkpoint rollback, recreate/readdress/reuse, daemon stop, service stop and kill expiry, the healthy-watcher minute-long probe, never-deletes, and the namespace chain (about a minute more, so this shard runs about as long as `core`) |
 
 Every scenario and assertion runs exactly as in the single-guest suite
 (`run-suite.sh production-recovery` without a shard still runs every stage in
@@ -1045,6 +1045,7 @@ the suite's cleanup) so the containers survive the daemon stop.
 | `v2_docker_source_service_kill_expires` | production-recovery | SIGKILL of the service's main process with `Restart=` held off by a runtime drop-in: the unit's result is `signal`; once the writer is confirmed gone (`MainPID` 0, not active), one guest call samples the longest remaining lease across the pair and the guest's monotonic time, and the pair empties by itself when that lease runs out (no earlier than lease − 3 s, no later than lease + 6 s, never past 36 s), with no line about emptying, flushing, or deleting in the journal since the kill; the allowed container is then denied both destinations; restart policy restored, service started: the pair is refilled | Pending |
 | `v2_docker_source_healthy_watcher_continuous` | production-recovery | A healthy watcher keeps the allowed container admitted without a gap on the guest's real kernel: for more than 60 s (`scaled 70`) a probe from inside the container to the host service every 0.5 s (never over 2 s apart) with zero failures, while the journal shows renewals reaching both the `_a` and the `_b` set; the journal of that window holds no `docker-sync: WARNING: the Docker collection took` line (a Docker collection over 3 s, 60% of the 5 s age bound, which would admit nothing), and the `docker-sync: collected Docker in N ms` lines docker-sync logs every step are kept as `v2-docker-source-healthy-collection-durations.json` (steps, minimum, median, maximum: the real-host margin; the whole scenario's are in `v2-docker-source-collection-durations.json`, informational) | Pending |
 | `v2_docker_source_never_deletes` | production-recovery | The unit has no `ExecStopPost=`, `docker-sync --flush` is a usage error, and neither the whole journal of the service nor (by the production batch validator) any archived nft batch holds a delete, an emptying, or a flush; the journal does show submitted adds (the check can see one) | Pending |
+| `v2_docker_source_namespace_chain_withheld` | production-recovery | With docker-sync healthy and the allowed container (web) admitted, M (`--network container:<web>`, web's identity label) and S (`--network container:<M>`, another identity label) are started and M is stopped: S stays in web's namespace, which only the namespace inode shows. docker-sync's journal says why it stops renewing (`not renewing`/`not admitting` ... `network namespace`), the pair empties by expiry (within the 50 s wait: the lease plus a margin; nothing is deleted), web's connections to the allowed host service and backend are denied, and `forward-check` is `unknown` or `drifted` (exit 1), never in sync. Evidence that the identity was read on this guest: `manyfw discover` JSON with the same `netns` (device and inode, no `netns_gap`) for web and S, equal to the guest's own `stat -L` of `/proc/<pid>/ns/net` (inode compared), and each process's `/proc/<pid>/cgroup` line, which must name the full container ID (`...-identity-*-cgroup.txt`, `-ns-net.txt`, `-namespace-identity.json`). With S and M removed web is admitted again and the probes hold | Pending |
 | `v2_docker_source_checkpoint_rollback` | production-recovery | With the plan confirmed (the checkpoint now declares the set), the v1 baseline left unconfirmed removes the set while pending; at its deadline the confirmed table is restored with the set declared and its rules, equal to the confirmed listing with the set's elements excluded (the checkpoint never holds them), and docker-sync refills it; the suite then returns to its v1 baseline | Pending |
 
 The service marks cover audit H1 (a stale element admits) under the owner
@@ -1085,9 +1086,13 @@ validator, and the restore
 names changing the input fingerprint and nothing a plan emits
 (`container_names_change_the_input_fingerprint_and_nothing_emitted`, beside the
 network IDs' test). Discovery JSON and input fingerprints gain container names
-(when a container has any) and network IDs: an observation format change, not
-policy behaviour; a bundle built before an upgrade is stale against live
-discovery and must be re-planned.
+(when a container has any), network IDs, and the namespace identity (`netns`:
+the device and inode of `/proc/<State.Pid>/ns/net`, read for every running or
+paused container and verified by the process cgroup naming the full container
+ID and an unchanged start time; `netns_gap` says why one could not be read; a
+`container:` target that is unresolved or stopped is an evidence gap, never
+"joins nothing"): an observation format change, not policy behaviour; a bundle
+built before an upgrade is stale against live discovery and must be re-planned.
 
 The gap-free condition is stated on the interval between the LISTINGS of
 consecutive admitted steps, not on the step period or the step starts: the
@@ -1121,6 +1126,24 @@ run by `bash scripts/verify.sh` (`cargo test --workspace`):
 | `repeated_failures_back_off_exponentially_up_to_ten_seconds` | `docker_sync/tests.rs` | After repeated failed steps the wait is 1, 1, 2, 4, 8, then 10 s at most, and a success resets it |
 | `nft_s_error_is_logged_when_it_refuses_a_batch` | `docker_sync/tests.rs` | nft's own error text is logged when it refuses a batch, and the step lists again once |
 | `the_collection_duration_is_logged_every_step_and_a_slow_one_warns` | `docker_sync/tests.rs` | `docker-sync: collected Docker in N ms` once per step; a `WARNING` above 3 s (still admitted within the 5 s age bound) and none at exactly 3 s; past the age bound a warning and nothing admitted |
+
+Exact network namespaces (stage-5 round-6 audit): two containers are sharers when
+their namespaces have the same device and inode, whatever their network modes say,
+because Docker joins a `container:` target through the target's process and so a
+sharer outlives the target's stopping, renaming or removal in the same namespace.
+Local tests run by `bash scripts/verify.sh`:
+
+| Test | Where | Proves |
+| --- | --- | --- |
+| `containers_in_one_namespace_are_sharers_without_any_network_mode_hint` | `crates/manyfw-core/src/backend/docker_source/tests.rs` | Two containers with one inode are sharers though both claim a bridge network: web of one identity and a sidecar of another are refused and withheld; different inodes are not sharers |
+| `a_sharer_that_outlives_its_target_stays_in_the_namespace_the_inode_shows` | `docker_source/tests.rs` | web <- M (`container:web`) <- S (`container:M`, another identity), then M stops (gone from the listing, renamed, or removed): S stays in web's namespace and every variant withholds web |
+| `a_container_whose_namespace_could_not_be_identified_is_an_evidence_gap` | `docker_source/tests.rs` | A running or paused container with a `netns_gap` is a gap for the whole observation: docker-sync withholds, Apply's admission refuses and `forward-check` says `unknown`, as for an uninspectable container |
+| `a_sharer_in_web_s_namespace_stops_the_renewal_however_it_is_found` | `crates/manyfw-cli/src/nft_apply/docker_sync/tests.rs` | Web's renewal stops (nothing deleted) for a sharer found by inode with no network-mode hint, through a `container:` target no longer listed, through a target that holds no namespace, and when a namespace could not be identified |
+| `the_namespace_identity_is_the_inode_of_the_process_namespace` | `crates/manyfw-cli/src/docker_engine/tests.rs` | The identity is the device and inode of the process namespace: equal for containers whose processes share one, different otherwise, with no reference to any network mode |
+| `an_unreadable_or_mismatched_process_is_a_gap_never_an_identity` | `docker_engine/tests.rs` | No pid, an unreadable `/proc`, a process that is not the container's (a reused pid: the cgroup does not name the full ID) and a changing start time each give a reason, never an identity |
+| `both_collection_paths_attach_the_namespace_identity` | `docker_engine/tests.rs` | The planner's and Apply's discovery and docker-sync's collection attach `netns` to every running or paused container and a reason for one that could not be identified; restarting, stopped and host-networked containers are not asked; the collection stays Complete |
+| `the_sync_budget_covers_the_network_listing` | `docker_engine/tests.rs` | docker-sync's deadline covers the network listing: it gets what is left of the container collection's budget (at most the per-call bound), and a collection that used it all lists no networks (a gap) |
+| `every_worker_owns_its_state_and_drops_it` | `docker_engine/tests.rs` | Each inspection worker builds its own state and drops it when done, with no thread-local left behind, and no more workers than the bound |
 
 Local coverage for the owner decision (pairs, add-only docker-sync, `chains-v11`):
 `crates/manyfw-cli/src/nft_apply/docker_sync/tests.rs` against a fake host

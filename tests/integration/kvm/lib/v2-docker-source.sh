@@ -47,6 +47,10 @@ v2_src_subnet=172.30.65.0/24
 v2_src_gateway=172.30.65.1
 v2_src_allowed=issue65-src-allowed
 v2_src_other=issue65-src-other
+# The namespace chain scenario: M joins the allowed container's namespace
+# (the same identity), S joins M's (another identity).
+v2_src_chain_middle=issue65-src-chain-middle
+v2_src_chain_sidecar=issue65-src-chain-sidecar
 v2_src_reuse=issue65-src-reuse
 v2_src_allowed_address=172.30.65.10
 v2_src_other_address=172.30.65.11
@@ -191,7 +195,8 @@ v2_src_teardown() {
     vm_ssh sudo systemctl stop manyfw-docker-sync.service
     v2_nat_stop_listener issue65-src-host || die "the host listener did not stop"
     v2_nat_stop_listener issue65-src-backend || die "the backend listener did not stop"
-    vm_ssh sudo docker rm --force "$v2_src_allowed" "$v2_src_other" "$v2_src_reuse" >/dev/null 2>&1 || true
+    vm_ssh sudo docker rm --force "$v2_src_chain_sidecar" "$v2_src_chain_middle" \
+        "$v2_src_allowed" "$v2_src_other" "$v2_src_reuse" >/dev/null 2>&1 || true
     vm_ssh sudo docker network rm "$v2_src_network" >/dev/null
     vm_ssh sudo ip netns delete "$v2_src_backend_ns" >/dev/null 2>&1 || true
     vm_ssh sudo ip link delete mfw-src-host >/dev/null 2>&1 || true
@@ -527,6 +532,127 @@ if result["failures"] or result["longest_gap_seconds"] > 2.0 or result["attempts
 PY
 }
 
+# Starts an idle, labelled container in the network namespace of `target`
+# (`--network container:<target>`: Docker joins the target's process).
+v2_src_run_in_namespace_of() {
+    local name=$1 identity=$2 target=$3
+    vm_ssh sudo docker rm --force "$name" >/dev/null 2>&1 || true
+    vm_ssh sudo docker run --detach --restart=no --name "$name" \
+        --label "com.manyfw.service-id=$identity" --network "container:$target" \
+        "$v2_src_image" python3 -c 'import time; time.sleep(10**9)' \
+        >"$evidence/v2-docker-source-$name-id.txt"
+}
+
+# Records that the namespace identity was read on this guest: the guest's own
+# stat of the namespace files, the cgroup line format the verification reads
+# (the process cgroup names the full container ID), and manyfw's discovery
+# JSON, whose `netns` of both containers must be the same device and inode
+# the kernel reports (they share one namespace) with no `netns_gap`.
+v2_src_record_namespace_identity() {
+    local name=$1 web=$2 sidecar=$3 web_pid=$4 sidecar_pid=$5 web_id sidecar_id who pid id
+    web_id=$(vm_ssh sudo docker inspect --format '{{.Id}}' "$web") || die "cannot read the ID of $web"
+    sidecar_id=$(vm_ssh sudo docker inspect --format '{{.Id}}' "$sidecar") || die "cannot read the ID of $sidecar"
+    for who in web sidecar; do
+        if [[ "$who" == web ]]; then pid=$web_pid id=$web_id; else pid=$sidecar_pid id=$sidecar_id; fi
+        vm_ssh sudo cat "/proc/$pid/cgroup" >"$evidence/$name-$who-cgroup.txt" \
+            || die "cannot read the cgroup of the $who process: $name"
+        vm_ssh sudo stat -L -c '%d %i' "/proc/$pid/ns/net" >"$evidence/$name-$who-ns-net.txt" \
+            || die "cannot stat the network namespace of the $who process: $name"
+        grep -qF -- "$id" "$evidence/$name-$who-cgroup.txt" \
+            || die "the cgroup of the $who process does not name the full container ID on this guest: $name"
+    done
+    [[ "$(<"$evidence/$name-web-ns-net.txt")" == "$(<"$evidence/$name-sidecar-ns-net.txt")" ]] \
+        || die "the sidecar is not in the allowed container's network namespace: $name"
+    vm_ssh sudo manyfw discover --output "/tmp/issue65-$name-observation.json" \
+        || die "manyfw discovery failed: $name"
+    vm_ssh sudo cat "/tmp/issue65-$name-observation.json" >"$evidence/$name-observation.json" \
+        || die "cannot read the discovery output: $name"
+    python3 - "$evidence/$name-observation.json" "$web_id" "$sidecar_id" \
+        "$evidence/$name-web-ns-net.txt" "$evidence/$name-namespace-identity.json" <<'PY' \
+        || die "discovery did not identify the shared network namespace of both containers: $name"
+import json, pathlib, sys
+containers = json.load(open(sys.argv[1], encoding="utf-8"))["docker"]["containers"]
+found = {}
+for label, container_id in (("web", sys.argv[2]), ("sidecar", sys.argv[3])):
+    matches = [c for c in containers if c["instance"]["id"] in (container_id, container_id[:12])
+               or container_id.startswith(c["instance"]["id"])]
+    if len(matches) != 1:
+        raise SystemExit(f"{label}: expected one discovered container, found {len(matches)}")
+    found[label] = matches[0]
+    if matches[0].get("netns_gap"):
+        raise SystemExit(f"{label}: the namespace could not be identified: {matches[0]['netns_gap']}")
+    if not isinstance(matches[0].get("netns"), dict):
+        raise SystemExit(f"{label}: discovery shows no netns")
+if found["web"]["netns"] != found["sidecar"]["netns"]:
+    raise SystemExit(f"web and sidecar differ: {found['web']['netns']} {found['sidecar']['netns']}")
+kernel_dev, kernel_ino = (int(v) for v in pathlib.Path(sys.argv[4]).read_text().split())
+if found["web"]["netns"].get("ino") != kernel_ino:
+    raise SystemExit(f"discovery inode {found['web']['netns']} is not the kernel's {kernel_ino}")
+json.dump({"web": {"names": found["web"].get("names"), "netns": found["web"]["netns"]},
+           "sidecar": {"names": found["sidecar"].get("names"), "netns": found["sidecar"]["netns"]},
+           "kernel": {"dev": kernel_dev, "ino": kernel_ino}},
+          open(sys.argv[5], "w", encoding="utf-8"), indent=2)
+PY
+}
+
+# `manyfw forward-check` must not report the pair as in sync (it is `unknown`
+# or `drifted`, exit status 1) while docker-sync withholds an address.
+v2_src_forward_check_not_in_sync() {
+    local name=$1 rc=0
+    vm_ssh sudo manyfw forward-check >"$evidence/$name.json" 2>"$evidence/$name.err" || rc=$?
+    printf '%s\n' "$rc" >"$evidence/$name.exit-status.txt"
+    python3 - "$evidence/$name.json" "$rc" <<'PY' \
+        || die "forward-check reported the pair as in sync (or not at all) while an address is withheld: $name"
+import json, sys
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+if report.get("status") not in ("unknown", "drifted") or sys.argv[2] != "1":
+    raise SystemExit(f"forward-check status {report.get('status')!r}, exit {sys.argv[2]}: {report.get('details')!r}")
+PY
+}
+
+# The round-6 chain: web <- M (`container:web`, the same identity) <- S
+# (`container:M`, another identity), then M stops. S stays in web's namespace
+# (its process holds it), which only the inode shows: docker-sync must stop
+# renewing web's address (nothing is deleted: the pair expires on its own),
+# web's connections to the allowed destinations are denied, and
+# `forward-check` is not in sync. With S and M removed, web is admitted again.
+v2_src_namespace_chain() {
+    local name=$1 web=$2 address=$3 web_pid sidecar_pid since seen=no
+    web_pid=$(v2_src_pid "$web")
+    v2_src_wait_elements "$name-before" "$address"
+    v2_src_expect "answered:host $address" "$name-before-host" "$web_pid" "$v2_src_gateway" "$v2_src_host_port"
+    since=$(vm_ssh date '+%Y-%m-%d %H:%M:%S') || die "cannot read the guest clock"
+    v2_src_run_in_namespace_of "$v2_src_chain_middle" "$web" "$web"
+    v2_src_run_in_namespace_of "$v2_src_chain_sidecar" "issue65-src-chain-sidecar" "$v2_src_chain_middle"
+    sidecar_pid=$(v2_src_pid "$v2_src_chain_sidecar")
+    v2_src_record_namespace_identity "$name-identity" "$web" "$v2_src_chain_sidecar" "$web_pid" "$sidecar_pid"
+    vm_ssh sudo docker stop --time 1 "$v2_src_chain_middle" >/dev/null \
+        || die "cannot stop the middle container: $name"
+    # docker-sync says why it stops renewing (the namespace), then the pair
+    # empties by expiry within the element timeout plus a margin.
+    for _ in $(seq 1 "$(scaled 30)"); do
+        vm_ssh sudo journalctl -u manyfw-docker-sync.service --no-pager --output=cat \
+            --since "$since" >"$evidence/$name-docker-sync.log" 2>&1 \
+            || die "the docker-sync journal cannot be read: $name"
+        if grep -qE 'not (renewing|admitting) .*network namespace' "$evidence/$name-docker-sync.log"; then
+            seen=yes
+            break
+        fi
+        sleep 1
+    done
+    [[ "$seen" == yes ]] \
+        || die "docker-sync did not report the shared network namespace as the reason it withholds web: $name"
+    v2_src_wait_elements_within "$name-withheld" "" "$(scaled 50)"
+    v2_src_expect closed "$name-withheld-host" "$web_pid" "$v2_src_gateway" "$v2_src_host_port"
+    v2_src_expect closed "$name-withheld-backend" "$web_pid" "$v2_src_backend" "$v2_src_backend_port"
+    v2_src_forward_check_not_in_sync "$name-forward-check"
+    # Removing the sidecars returns web to its own namespace alone.
+    vm_ssh sudo docker rm --force "$v2_src_chain_sidecar" "$v2_src_chain_middle" >/dev/null \
+        || die "cannot remove the chain containers: $name"
+    v2_src_wait_elements "$name-readmitted" "$address"
+    v2_src_probe_active "$name-readmitted"
+}
+
 v2_docker_source_scenario() {
     local name=v2-docker-source output transaction_id pending_id token allowed since result lease killed_at empty_at
     seam3_begin v2_docker_source_timeout_rollback "$name"
@@ -754,6 +880,14 @@ PY
         "$evidence/$name-collection-durations.json" \
         || die "the docker-sync journal logs no Docker collection duration: $name"
     mark v2_docker_source_never_deletes Passed
+
+    # Exact network namespaces (stage-5 round-6 audit): a sidecar of another
+    # identity that outlives its target stays in web's namespace, and only the
+    # namespace inode shows it. Run after the never-deletes check, which reads
+    # the whole journal, so its withhold lines are not part of that evidence.
+    current_stage=v2_docker_source_namespace_chain_withheld
+    v2_src_namespace_chain "$name-namespace-chain" "$v2_src_allowed" "$v2_src_readdressed"
+    mark v2_docker_source_namespace_chain_withheld Passed
 
     # The confirmed plan is now the checkpoint: the suite's v1 baseline left
     # unconfirmed removes the set while pending; at its deadline the

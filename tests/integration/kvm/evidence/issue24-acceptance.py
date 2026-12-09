@@ -70,7 +70,9 @@ V2_NAT_RECOVERY = {'v2_nat_refuses_docker_publish_collision',
 # (SIGTERM), and when it is killed, measured against the lease sampled after
 # the writer is gone; a healthy watcher keeping the container admitted
 # without a gap for more than a minute; no delete anywhere; the pair
-# declarations restored from a checkpoint).
+# declarations restored from a checkpoint; a sidecar of another identity that
+# outlives its target stays in the allowed container's network namespace, so
+# the address is withheld, found by the namespace inode alone).
 V2_DOCKER_SOURCE_RECOVERY = {'v2_docker_source_timeout_rollback',
                              'v2_docker_source_allow_and_deny',
                              'v2_docker_source_recreate_readdress_reuse',
@@ -79,6 +81,7 @@ V2_DOCKER_SOURCE_RECOVERY = {'v2_docker_source_timeout_rollback',
                              'v2_docker_source_service_kill_expires',
                              'v2_docker_source_healthy_watcher_continuous',
                              'v2_docker_source_never_deletes',
+                             'v2_docker_source_namespace_chain_withheld',
                              'v2_docker_source_checkpoint_rollback'}
 RECOVERY = (SEAM3_RECOVERY | ISSUE55_RECOVERY | V2_FORWARD_RECOVERY
             | V2_OUTPUT_RECOVERY | V2_NAT_RECOVERY | V2_DOCKER_SOURCE_RECOVERY) | set('''partial_apply ambiguous_apply_commit_recovered cli_kill_after_batch

@@ -149,7 +149,7 @@ SHARDS = {
             "ufw_coexistence", "firewalld_coexistence",
         ),
     },
-    # ~6.4 min: schema v2 docker: sources and docker-sync (daemon, service stop
+    # ~7.4 min: schema v2 docker: sources and docker-sync (daemon, service stop
     # and kill expiry waits, the minute-long healthy-watcher probe).
     "v2-docker-source": {
         "stages": ("shard-baseline", "v2-docker-source"),
@@ -159,6 +159,7 @@ SHARDS = {
             "v2_docker_source_daemon_stop_expires", "v2_docker_source_service_stop_expires",
             "v2_docker_source_service_kill_expires",
             "v2_docker_source_healthy_watcher_continuous", "v2_docker_source_never_deletes",
+            "v2_docker_source_namespace_chain_withheld",
             "v2_docker_source_checkpoint_rollback",
         ),
     },
