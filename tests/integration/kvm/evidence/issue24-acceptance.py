@@ -263,6 +263,10 @@ def production_path(name):
             name in ('build.rs', 'rust-toolchain', 'rust-toolchain.toml'))
 
 
+# The repository root: this file is tests/integration/kvm/evidence/<name>.
+REPOSITORY_ROOT = pathlib.Path(__file__).resolve().parents[4]
+
+
 def production_inventory(root):
     """Include every crate file, not just Rust: build scripts may read fixtures."""
     names = subprocess.check_output([
@@ -710,7 +714,7 @@ def aggregate(recovery, packet, expected_commit=None):
     roots = [recovery] if isinstance(recovery, pathlib.Path) else list(recovery)
 
     try:
-        inventory = production_inventory(pathlib.Path(__file__).resolve().parents[2])
+        inventory = production_inventory(REPOSITORY_ROOT)
         pg = document(packet, 'gate.json')
         recovery_commit, binary, shard_names, recovery_manifest, tailscale = recovery_shards(
             evidence, roots, inventory, expected_commit)
@@ -784,7 +788,7 @@ def aggregate_recovery(roots, expected_commit=None):
                'evidence': [], 'blockers': []}
     try:
         evidence = Evidence(receipt)
-        inventory = production_inventory(pathlib.Path(__file__).resolve().parents[2])
+        inventory = production_inventory(REPOSITORY_ROOT)
         commit, binary, shards, _, _ = recovery_shards(
             evidence, [recovery_dir(root) for root in roots], inventory, expected_commit)
         receipt.update(recovery_evidence_gates_passed=True, candidate_commit=commit,

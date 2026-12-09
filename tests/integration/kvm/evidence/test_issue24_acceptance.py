@@ -873,6 +873,18 @@ class AcceptanceTests(unittest.TestCase):
             self.assertEqual(actual, {'Cargo.toml', 'Cargo.lock', 'crates/demo/build.rs',
                                       'crates/demo/data.txt', '.cargo/config.toml'})
 
+    def test_the_gates_read_the_inventory_of_the_repository_root(self):
+        # Run 48368177532: the gates listed tests/integration instead of the
+        # repository, so the inventory was empty and every manifest mismatched.
+        root = acceptance.REPOSITORY_ROOT
+        self.assertTrue((root / 'Cargo.toml').is_file())
+        self.assertTrue((root / '.git').exists())
+        inventory = REAL_INVENTORY(root)
+        self.assertIn('Cargo.toml', inventory)
+        self.assertIn('crates/manyfw-core/Cargo.toml', inventory)
+        source = pathlib.Path(acceptance.__file__).read_text(encoding='utf-8')
+        self.assertNotIn('production_inventory(pathlib.Path(__file__)', source)
+
     def test_reject_wrong_code_fails_for_each_family(self):
         for name, wrong_code, correct_code in (('Tcp-Reject', 4, 3),
                                                 ('Tcp-ipv6-Reject', 3, 4)):
