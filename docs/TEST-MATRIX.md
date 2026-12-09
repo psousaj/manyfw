@@ -416,6 +416,77 @@ critical scenario is `Failed`, `Skipped`, or `NotApplicable`. The release
 workflow does not run these suites or infer eligibility from build or smoke
 success. No workflow in this repository applies host firewall rules.
 
+### Production recovery shards
+
+The `production-recovery` suite takes one 36.6 minute job when run as a single
+guest (KVM run 48314833973: setup 0.5 min, guest boot and Docker 1 min, build 2
+min, scenarios 33 min), so CI runs it as parallel shards, each a separate job on
+its own fresh disposable guest. The shard plan is
+`tests/integration/kvm/lib/production_recovery_shards.py`, read by the suite
+(which stages a guest runs, and which marks its release gate reports), by the
+workflow matrix, and by `issue24-acceptance.py`; the contract tests
+(`test_production_recovery_shards.py`) pin that the shards partition the
+suite's critical list exactly, that every stage runs and keeps the suite's
+order, and that the shards agree with the suite and the gate.
+
+| Shard | Scenarios | Covers |
+| --- | --- | --- |
+| `core` | 27 + `no_global_or_table_flush` | The issue #24 baseline: reboots (before Apply, during Applying, Verifying and confirmation, pending, non-empty checkpoint), partial and ambiguous commits, CLI and submitter kill, SSH loss, supervisor retry and loss, corrupt checkpoint/store, arm mismatch/missing/orphan, wrong and expired token, wall-clock rollback, confirmation, IPv4/IPv6 loopback |
+| `docker-forward-rollback` | 9 + `no_global_or_table_flush` | Docker's native nftables mode (`docker_native_nftables`): FORWARD packet drops v4/v6, IP change, timeout rollback and CLI kill; then Docker's iptables mode: timeout rollback, so `rollback_timeliness` (which states that both timeout rollbacks met the guest-clock bound) is owned by the guest that ran both |
+| `docker-forward-recovery` | 20 + `no_global_or_table_flush` | Docker iptables baseline (`docker_iptables`, `docker_forward_drop_iptables`); native nftables mode: container churn, `forward-check` drift, reboot restore, schema v2 FORWARD default and wildcard; iptables mode: IP change, drift, schema v2 FORWARD default and wildcard |
+| `v2-output-nat-coexistence` | 22 + `no_global_or_table_flush` | Schema v2 OUTPUT and NAT, issue #55 conflict analysis (Docker published port, foreign drop, UFW, firewalld), external-manager divergence, readable iptables-legacy, UFW and firewalld coexistence and reload |
+| `v2-docker-source` | 9 + `no_global_or_table_flush` | Schema v2 `docker:` sources and docker-sync: timeout and checkpoint rollback, recreate/readdress/reuse, daemon stop, service stop and kill expiry, the healthy-watcher minute-long probe, never-deletes |
+
+Every scenario and assertion runs exactly as in the single-guest suite
+(`run-suite.sh production-recovery` without a shard still runs every stage in
+one guest). A shard sets up inside its own guest everything its scenarios need:
+a fresh guest with Docker, the candidate binary, the recovery supervisor and
+the nft shim, then (for every shard but `core`) an Apply and confirmation of the
+suite's v1 baseline plan, which the monolithic run's earlier scenarios leave in
+place and the later ones plan against or restore; the two shards that use
+Docker's native nftables mode each switch to it and restore it themselves
+(`docker_native_nftables` is marked by one of them). `no_global_or_table_flush`
+is marked by every shard, because each guest's own nft batch log is validated.
+Scenario order inside a shard is the suite's order, and the plan keeps together
+what depends on it (`rollback_timeliness` with both timeout rollbacks; a
+`native-*` stage with its Docker-mode bracket).
+
+Evidence is assembled per shard and accepted only as a union. Each shard's
+artifact is `kvm-evidence-production-recovery-<shard>-<sha>`, holding its own
+`status.tsv`, `issue24-release-gate.json` (which names its `shard` and reports
+exactly the marks it owns), `metadata.txt` (`recovery_shard`, commit, binary
+hash), `source-manifest.json`, `installed-binary.sha256` and `vm-down.log`.
+`issue24-acceptance.py` takes the evidence directory of every shard
+(`RECOVERY_DIR... PACKET_DIR OUTPUT_JSON`, or `--recovery-only` for the
+recovery suite alone) and passes only when all of these hold: every shard of the
+plan is present once (an unsharded run stands alone and is never mixed with
+shards); each shard's guest was destroyed, its gate is `recovery_eligible`, and
+every mark it owns is `Passed` in both `status.tsv` and the gate; the shards
+together own every scenario the contract requires; all shards report the same
+candidate commit (and the one given with `--expected-commit`), the same binary
+hash, the same production source manifest, and an installed guest binary equal
+to it. A missing, failed, incomplete or foreign-commit shard blocks the receipt.
+The workflow's `kvm-production-recovery-evidence` job runs
+`issue24-acceptance.py --recovery-only --expected-commit "$GITHUB_SHA"` over the
+shard artifacts of the run (even when a shard job failed or never started) and
+keeps its receipt as `kvm-receipt-production-recovery-<sha>`. Offline coverage:
+`AcceptanceTests.test_sharded_recovery_evidence_is_accepted_as_a_complete_union`
+and its siblings in `test_issue24_acceptance.py`.
+
+Measured breakdown of run 48314833973 (one job, 36.6 min; UTC, from the job
+log's timestamps and the timestamps inside the evidence; the suite did not
+record per-scenario times): runner setup 0.5 min; guest boot 0.3 min; Docker
+provisioning in the guest 0.7 min; release builds and install 1.9 min; issue #24
+baseline scenarios 6.8 min; Docker iptables and non-empty reboot 0.8 min;
+native-nftables mode with the Seam 3 scenarios 9.8 min (the CLI-kill one 3.3
+min of it, which is mostly its fixed delay) and the iptables ones 3.2 min;
+schema v2 OUTPUT and NAT about 4.2 min; `docker:` sources 6.2 min (expiry waits
+of up to 150 s each, and the 70-second continuous probe); issue #55, manager
+divergence, iptables-legacy, UFW and firewalld 1.6 min; evidence upload 5 s.
+Image pulls cost 3 s (`python:3.12-alpine`, once). Expected wall time of the
+sharded suite is the longest shard, about 7.5 min of scenarios plus about 3 min
+of setup, so about 10 to 11 min, against 36.6.
+
 ## nftables-only backend final candidate evidence (2026-12-03)
 
 Candidate `6fffc212c220089ed8cc38f09417bb96602f13bf`, default build, hosted-runner run
@@ -972,7 +1043,7 @@ the suite's cleanup) so the containers survive the daemon stop.
 | `v2_docker_source_daemon_stop_expires` | production-recovery | Docker stopped (`docker.socket` and `docker.service`; its containers kept by live-restore): docker-sync stays active but renews nothing and deletes nothing, so the pair empties on its own within the element timeout (the wait is 50 s at most) and the allowed container is then denied both destinations; Docker started again: the pair is refilled and the verdicts hold | Pending |
 | `v2_docker_source_service_stop_expires` | production-recovery | `systemctl stop manyfw-docker-sync` (SIGTERM): the watcher exits without touching the pair (the journal says the sets expire within the element timeout; there is no flush and no stop hook), the pair empties by expiry and the allowed container is then denied both destinations; the service started again: the pair is refilled and the verdicts hold | Pending |
 | `v2_docker_source_service_kill_expires` | production-recovery | SIGKILL of the service's main process with `Restart=` held off by a runtime drop-in: the unit's result is `signal`; once the writer is confirmed gone (`MainPID` 0, not active), one guest call samples the longest remaining lease across the pair and the guest's monotonic time, and the pair empties by itself when that lease runs out (no earlier than lease − 3 s, no later than lease + 6 s, never past 36 s), with no line about emptying, flushing, or deleting in the journal since the kill; the allowed container is then denied both destinations; restart policy restored, service started: the pair is refilled | Pending |
-| `v2_docker_source_healthy_watcher_continuous` | production-recovery | A healthy watcher keeps the allowed container admitted without a gap on the guest's real kernel: for more than 60 s (`scaled 70`) a probe from inside the container to the host service every 0.5 s (never over 2 s apart) with zero failures, while the journal shows renewals reaching both the `_a` and the `_b` set | Pending |
+| `v2_docker_source_healthy_watcher_continuous` | production-recovery | A healthy watcher keeps the allowed container admitted without a gap on the guest's real kernel: for more than 60 s (`scaled 70`) a probe from inside the container to the host service every 0.5 s (never over 2 s apart) with zero failures, while the journal shows renewals reaching both the `_a` and the `_b` set; the journal of that window holds no `docker-sync: WARNING: the Docker collection took` line (a Docker collection over 3 s, 60% of the 5 s age bound, which would admit nothing), and the `docker-sync: collected Docker in N ms` lines docker-sync logs every step are kept as `v2-docker-source-healthy-collection-durations.json` (steps, minimum, median, maximum: the real-host margin; the whole scenario's are in `v2-docker-source-collection-durations.json`, informational) | Pending |
 | `v2_docker_source_never_deletes` | production-recovery | The unit has no `ExecStopPost=`, `docker-sync --flush` is a usage error, and neither the whole journal of the service nor (by the production batch validator) any archived nft batch holds a delete, an emptying, or a flush; the journal does show submitted adds (the check can see one) | Pending |
 | `v2_docker_source_checkpoint_rollback` | production-recovery | With the plan confirmed (the checkpoint now declares the set), the v1 baseline left unconfirmed removes the set while pending; at its deadline the confirmed table is restored with the set declared and its rules, equal to the confirmed listing with the set's elements excluded (the checkpoint never holds them), and docker-sync refills it; the suite then returns to its v1 baseline | Pending |
 
@@ -1017,6 +1088,39 @@ network IDs' test). Discovery JSON and input fingerprints gain container names
 (when a container has any) and network IDs: an observation format change, not
 policy behaviour; a bundle built before an upgrade is stale against live
 discovery and must be re-planned.
+
+The gap-free condition is stated on the interval between the LISTINGS of
+consecutive admitted steps, not on the step period or the step starts: the
+shortest lease is 25 s (the 30 s element timeout less the 5 s age bound), the
+renewal threshold 12 s, so a healthy watcher whose consecutive admitted
+listings are at most 11 s apart (`RENEW_THRESHOLD` less the whole-second
+rounding of a listed expiry; the create's commit latency of a few milliseconds
+is not modelled) never leaves an instant at which a running container is held
+by neither set. A slow collection after a long start gap stretches that
+interval (the listing is taken after the collection), so the collection time
+is part of it. The steady step period is 5 s, but lock contention (a step
+retries after 1 s instead of waiting for the lock), the wait after a failed
+step (1, 1, 2, 4, 8, then 10 s, reset by a success), and the 5 s backoff
+before reconnecting to an unreachable Docker can stretch the interval past
+11 s: that costs availability only, never an element's safety, because an
+unrenewed element expires on its own at its lease and nothing is ever
+admitted from an observation older than the age bound. docker-sync logs the
+duration of its Docker collection every step and warns above 3 s. Unit tests,
+run by `bash scripts/verify.sh` (`cargo test --workspace`):
+
+| Test | Where | Proves |
+| --- | --- | --- |
+| `the_gap_free_condition_is_on_the_interval_between_listings` | `crates/manyfw-cli/src/nft_apply/docker_sync/tests.rs` | Over a grid of alternating collection times (0.2 to 4.7 s) and step-start gaps, no hole where the longest listing interval is at most 11 s, and a hole found beyond it (a 16 s start gap with alternating collections lists 20 s apart) |
+| `the_sync_collection_skips_the_firewall_mode_and_inspects_only_active_containers` | `crates/manyfw-cli/src/docker_engine/tests.rs` | docker-sync's own Docker collection asks for no firewall mode and inspects only what can hold an address (running, paused, restarting, or naming no state); exited, created, dead and removing containers are ignored however many there are, while the planner's and Apply's discovery keeps asking for the mode and inspecting everything |
+| `the_sync_collection_inspects_concurrently_within_the_bound` | `docker_engine/tests.rs` | Inspections run concurrently, never more than the bound at once, and every result stays in its container's place |
+| `a_slow_or_failing_sync_inspection_is_an_evidence_gap_never_an_absence` | `docker_engine/tests.rs` | A slow or failing inspection is an `InspectionFailed` diagnostic and a Partial collection (nothing renewed from it, nothing deleted), never an absence |
+| `the_sync_collection_budget_turns_late_inspections_into_gaps` | `docker_engine/tests.rs` | The whole collection has a budget: inspections not started in time are timeouts (gaps), so a slow Docker costs a step's admissions, never an observation older than the age bound |
+| `a_container_that_changes_state_within_the_step_is_never_admitted_from_stale_data` | `docker_engine/tests.rs` | A container listed as exited is skipped (admitted by the next step from a fresh observation), and one listed as running that exited before its inspection is projected from that inspection (not running) |
+| `an_element_that_outlives_the_timeout_refuses_the_step` | `docker_sync/tests.rs` | An element with more than the 30 s timeout left (3600 s, 31 s) can only have been written by someone else: the step submits nothing (refused) and the element is untouched; 30 s and 5 s are fine |
+| `an_element_that_outlives_the_timeout_is_drift_in_forward_check` | `crates/manyfw-cli/src/nft_apply/forward_check/tests.rs` | `forward-check` reports such an element as `drifted`, whatever Docker shows; 30 s and an element with no expiry listed are fine |
+| `repeated_failures_back_off_exponentially_up_to_ten_seconds` | `docker_sync/tests.rs` | After repeated failed steps the wait is 1, 1, 2, 4, 8, then 10 s at most, and a success resets it |
+| `nft_s_error_is_logged_when_it_refuses_a_batch` | `docker_sync/tests.rs` | nft's own error text is logged when it refuses a batch, and the step lists again once |
+| `the_collection_duration_is_logged_every_step_and_a_slow_one_warns` | `docker_sync/tests.rs` | `docker-sync: collected Docker in N ms` once per step; a `WARNING` above 3 s (still admitted within the 5 s age bound) and none at exactly 3 s; past the age bound a warning and nothing admitted |
 
 Local coverage for the owner decision (pairs, add-only docker-sync, `chains-v11`):
 `crates/manyfw-cli/src/nft_apply/docker_sync/tests.rs` against a fake host

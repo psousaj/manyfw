@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
 """Read-only evidence receipt, not architecture review or operational authorization.
 
-Usage: issue24-acceptance.py RECOVERY_DIR PACKET_DIR OUTPUT_JSON
+Usage: issue24-acceptance.py [--expected-commit SHA] RECOVERY_DIR... PACKET_DIR OUTPUT_JSON
+       issue24-acceptance.py --recovery-only [--expected-commit SHA] RECOVERY_DIR...
+
+The production recovery suite runs as parallel shards, each on its own guest
+(lib/production_recovery_shards.py). Pass the evidence directory of EVERY shard
+(or one directory for an unsharded run): the receipt is only passed when all
+shards are present, destroyed their guest, passed every mark they own, came from
+the same commit (and `--expected-commit`, when given) and tested the same binary
+and sources, and together own every required scenario. A shard's downloaded
+artifact root (holding one issue24-production-* directory) is accepted too.
 SHA-256 receipts detect corruption; they do not authenticate evidence producers.
 """
 import argparse
 import hashlib
+import importlib.util
 import ipaddress
 import io
 import json
@@ -543,16 +553,34 @@ def archive_evidence(data, results):
     require(rules > 0 and wire > 0, 'missing effective rules or wire packets')
 
 
-def aggregate(recovery, packet):
-    # This tool verifies producer evidence only. The dedicated review and its
-    # approval record are an independent acceptance gate, not caller-supplied
-    # booleans in an evidence bundle.
-    receipt = {'contract_version': CONTRACT, 'evidence_gates_passed': False,
-               'generic_linux_accepted': False,
-               'production_authorized': False, 'source_runtime_review': 'pending',
-               'compatibility_scenarios': {}, 'evidence': [], 'blockers': []}
+def shard_plan():
+    """The production recovery shard plan the suite, the workflow and this gate share."""
+    path = pathlib.Path(__file__).resolve().parents[1] / 'lib' / 'production_recovery_shards.py'
+    spec = importlib.util.spec_from_file_location('production_recovery_shards', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
-    def read_bytes(root, name):
+
+def recovery_dir(root):
+    """An evidence directory, or an artifact root holding exactly one
+    `issue24-production-*` directory (what downloading a shard's artifact gives)."""
+    root = pathlib.Path(root)
+    require(not root.is_symlink(), 'symlink evidence directory: ' + str(root))
+    if (root / 'issue24-release-gate.json').exists():
+        return root
+    runs = sorted(path for path in root.glob('issue24-production-*') if path.is_dir())
+    require(len(runs) == 1, 'expected exactly one issue24-production-* run in ' + str(root))
+    return runs[0]
+
+
+class Evidence:
+    """Reads evidence files and records the SHA-256 of every one it reads."""
+
+    def __init__(self, receipt):
+        self.receipt = receipt
+
+    def read_bytes(self, root, name):
         require(not root.is_symlink(), 'symlink evidence directory: ' + str(root))
         relative = safe_relative(name)
         path = root
@@ -560,18 +588,18 @@ def aggregate(recovery, packet):
             path = path / part
             require(not path.is_symlink(), 'symlink evidence: ' + str(path))
         data = path.read_bytes()
-        receipt['evidence'].append({'path': str(path.resolve()),
-                                    'sha256': hashlib.sha256(data).hexdigest()})
+        self.receipt['evidence'].append({'path': str(path.resolve()),
+                                         'sha256': hashlib.sha256(data).hexdigest()})
         return data
 
-    def read(root, name):
-        return read_bytes(root, name).decode('utf-8')
+    def read(self, root, name):
+        return self.read_bytes(root, name).decode('utf-8')
 
-    def document(root, name):
-        return json.loads(read(root, name), object_pairs_hook=lambda rows: pairs(rows))
+    def document(self, root, name):
+        return json.loads(self.read(root, name), object_pairs_hook=lambda rows: pairs(rows))
 
-    def manifest(root, expected_contract):
-        value = document(root, 'source-manifest.json')
+    def manifest(self, root, expected_contract, inventory):
+        value = self.document(root, 'source-manifest.json')
         require(value['contract_version'] == expected_contract,
                 'source manifest contract mismatch: ' + str(root))
         sources = pairs((e['path'], e) for e in value['sources'])
@@ -586,33 +614,109 @@ def aggregate(recovery, packet):
                 any(n.endswith('.rs') for n in selected), 'incomplete production source manifest')
         return selected
 
-    try:
-        inventory = production_inventory(pathlib.Path(__file__).resolve().parents[2])
-        rg = document(recovery, 'issue24-release-gate.json')
-        pg = document(packet, 'gate.json')
-        receipt['compatibility_scenarios'] = rg.get('compatibility_scenarios', {})
-        require(rg.get('recovery_eligible') is True and rg.get('release_eligible') is False,
+
+def recovery_shards(evidence, roots, inventory, expected_commit=None):
+    """Validate the production recovery evidence of every shard and require the
+    union: each guest from the same commit and the same binary, destroyed, with
+    every mark it owns Passed, and the shards together owning every required
+    scenario exactly once. Returns (commit, binary, shard names, tailscale)."""
+    plan = shard_plan()
+    shards = {}
+    for root in roots:
+        gate = evidence.document(root, 'issue24-release-gate.json')
+        # Evidence of an unsharded run (and of the runs before sharding) has
+        # no `shard`: one guest that ran every stage.
+        shard = gate.get('shard', plan.ALL)
+        require(shard == plan.ALL or shard in plan.SHARDS, 'unknown recovery shard: ' + str(shard))
+        require(shard not in shards, 'duplicate recovery shard evidence: ' + shard)
+        shards[shard] = (root, gate)
+    require(shards, 'no recovery evidence')
+    if plan.ALL in shards:
+        require(len(shards) == 1, 'unsharded recovery evidence cannot be mixed with shard evidence')
+    else:
+        missing = sorted(set(plan.SHARDS) - set(shards))
+        require(not missing, 'missing recovery shard evidence: ' + ', '.join(missing))
+    required = RECOVERY | set(plan.COMMON)
+    covered = set()
+    commits, binaries, manifests, tailscale = set(), set(), [], {}
+    for shard, (root, gate) in sorted(shards.items()):
+        require(gate['contract_version'] == RECOVERY_CONTRACT, 'gate contract mismatch')
+        require(gate['teardown'] == 'destroyed', 'guest not destroyed: ' + str(root))
+        require('Stopped and removed disposable guest state.' in evidence.read(root, 'vm-down.log'),
+                'missing successful teardown log')
+        require(gate['suite_type'] == 'production_recovery', 'wrong recovery suite')
+        require(gate.get('recovery_eligible') is True and gate.get('release_eligible') is False,
                 'recovery gate eligibility is inconsistent')
-        tailscale = receipt['compatibility_scenarios'].get('tailscale_interoperability', {})
+        tailscale = gate.get('compatibility_scenarios', {}).get('tailscale_interoperability', {})
         require(tailscale.get('status') == 'NotApplicable' and
                 tailscale.get('deferred_contract') == 'docs/specs/issue-24-linux-enforcement.md',
                 'separate Tailscale compatibility contract is not retained')
-        for root, gate, expected_contract in (
-            (recovery, rg, RECOVERY_CONTRACT),
-            (packet, pg, PACKET_CONTRACT),
-        ):
-            require(gate['contract_version'] == expected_contract, 'gate contract mismatch')
-            require(gate['teardown'] == 'destroyed', 'guest not destroyed: ' + str(root))
-            require('Stopped and removed disposable guest state.' in read(root, 'vm-down.log'),
-                    'missing successful teardown log')
-        require(rg['suite_type'] == 'production_recovery', 'wrong recovery suite')
-        statuses = pairs(line.split('\t', 1) for line in read(recovery, 'status.tsv').splitlines() if line)
-        for name in sorted(RECOVERY):
-            require(statuses.get(name) == 'Passed' and rg['critical_scenarios'].get(name) == 'Passed',
+        owned = set(plan.scenarios(shard))
+        reported = gate['critical_scenarios']
+        statuses = pairs(line.split('\t', 1) for line in
+                         evidence.read(root, 'status.tsv').splitlines() if line)
+        # A sharded gate names every mark its guest owns, so every one of
+        # them must have passed, as status.tsv and the gate both say; the
+        # earlier whole-suite evidence is checked for the required marks.
+        checked = owned if 'shard' in gate else required & owned
+        for name in sorted(checked):
+            require(statuses.get(name) == 'Passed' and reported.get(name) == 'Passed',
                     'recovery scenario not passed: ' + name)
-        require(all(value == 'Passed' for value in rg['critical_scenarios'].values()),
+        require(all(value == 'Passed' for value in reported.values()),
                 'additional recovery critical scenario not passed')
-        require(rg['critical_scenarios'].get('harness_completion') == 'Passed', 'recovery incomplete')
+        require(reported.get('harness_completion') == 'Passed', 'recovery incomplete')
+        if 'shard' in gate:
+            # A shard's gate reports exactly the marks the plan assigns to it.
+            require(set(reported) == owned | {'harness_completion'},
+                    'recovery shard reports marks other than its own: ' + shard)
+        covered |= owned
+        metadata = pairs(line.split('=', 1) for line in evidence.read(root, 'metadata.txt').splitlines())
+        require(metadata.get('recovery_shard', plan.ALL) == shard,
+                'recovery shard metadata disagrees with its gate: ' + shard)
+        commits.add(metadata['candidate_commit'])
+        binaries.add(sha(metadata['binary_sha256']))
+        manifests.append(evidence.manifest(root, RECOVERY_CONTRACT, inventory))
+        require(hashes(evidence.read(root, 'installed-binary.sha256')).get('/usr/bin/manyfw')
+                == metadata['binary_sha256'], 'installed guest binary mismatch')
+    require(required <= covered, 'recovery scenarios owned by no shard: ' +
+            ', '.join(sorted(required - covered)))
+    require(len(commits) == 1, 'recovery shards come from different commits: ' +
+            ', '.join(sorted(commits)))
+    commit = next(iter(commits))
+    require(re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', commit), 'invalid recovery candidate commit')
+    require(expected_commit is None or commit == expected_commit,
+            'recovery evidence is not from the expected commit')
+    require(len(binaries) == 1, 'recovery shards tested different binaries')
+    require(all(manifest == manifests[0] for manifest in manifests),
+            'recovery shards have different production source manifests')
+    return commit, next(iter(binaries)), sorted(shards), manifests[0], tailscale
+
+
+def aggregate(recovery, packet, expected_commit=None):
+    """`recovery` is one evidence directory or a sequence of them (one per
+    production recovery shard); the union of the shards is what is accepted."""
+    # This tool verifies producer evidence only. The dedicated review and its
+    # approval record are an independent acceptance gate, not caller-supplied
+    # booleans in an evidence bundle.
+    receipt = {'contract_version': CONTRACT, 'evidence_gates_passed': False,
+               'generic_linux_accepted': False,
+               'production_authorized': False, 'source_runtime_review': 'pending',
+               'compatibility_scenarios': {}, 'evidence': [], 'blockers': []}
+    evidence = Evidence(receipt)
+    read, read_bytes, document = evidence.read, evidence.read_bytes, evidence.document
+    roots = [recovery] if isinstance(recovery, pathlib.Path) else list(recovery)
+
+    try:
+        inventory = production_inventory(pathlib.Path(__file__).resolve().parents[2])
+        pg = document(packet, 'gate.json')
+        recovery_commit, binary, shard_names, recovery_manifest, tailscale = recovery_shards(
+            evidence, roots, inventory, expected_commit)
+        receipt['compatibility_scenarios'] = {'tailscale_interoperability': tailscale}
+        receipt['recovery_shards'] = shard_names
+        require(pg['contract_version'] == PACKET_CONTRACT, 'gate contract mismatch')
+        require(pg['teardown'] == 'destroyed', 'guest not destroyed: ' + str(packet))
+        require('Stopped and removed disposable guest state.' in read(packet, 'vm-down.log'),
+                'missing successful teardown log')
         require(pg['suite'] == 'linux-input-packets', 'wrong packet suite')
         require(pg.get('packet_eligible') is True, 'packet producer not eligible')
         require(pg.get('release_eligible') is False,
@@ -633,16 +737,13 @@ def aggregate(recovery, packet):
             require(isinstance(ledger, list) and len(ledger) == len(set(ledger)) and
                     set(ledger) == packet_cases(), 'packet ledger mismatch: ' + key)
         require(results['missing_coverage'] == [], 'packet missing coverage')
-        metadata = pairs(line.split('=', 1) for line in read(recovery, 'metadata.txt').splitlines())
         commit = read(packet, 'commit.txt').strip()
         require(re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', commit) and
-                metadata['candidate_commit'] == commit, 'candidate HEAD mismatch')
-        require(manifest(recovery, RECOVERY_CONTRACT) ==
-                manifest(packet, PACKET_CONTRACT), 'production source manifest mismatch')
-        binary = sha(metadata['binary_sha256'])
-        for root in (recovery, packet):
-            require(hashes(read(root, 'installed-binary.sha256')).get('/usr/bin/manyfw') == binary,
-                    'installed guest binary mismatch')
+                recovery_commit == commit, 'candidate HEAD mismatch')
+        require(recovery_manifest == evidence.manifest(packet, PACKET_CONTRACT, inventory),
+                'production source manifest mismatch')
+        require(hashes(read(packet, 'installed-binary.sha256')).get('/usr/bin/manyfw') == binary,
+                'installed guest binary mismatch')
         artifacts = hashes(read(packet, 'artifacts.sha256'))
         helpers = [v for n, v in artifacts.items() if n.endswith('/issue24-linux-packet-guest.py')]
         installed_helpers = hashes(read(packet, 'installed-binary.sha256'))
@@ -673,17 +774,51 @@ def aggregate(recovery, packet):
     return receipt
 
 
+def aggregate_recovery(roots, expected_commit=None):
+    """The production recovery evidence alone: every shard present, passed, and
+    from the same commit (CI's gate over the shard artifacts of one run)."""
+    receipt = {'contract_version': RECOVERY_CONTRACT, 'recovery_evidence_gates_passed': False,
+               'evidence': [], 'blockers': []}
+    try:
+        evidence = Evidence(receipt)
+        inventory = production_inventory(pathlib.Path(__file__).resolve().parents[2])
+        commit, binary, shards, _, _ = recovery_shards(
+            evidence, [recovery_dir(root) for root in roots], inventory, expected_commit)
+        receipt.update(recovery_evidence_gates_passed=True, candidate_commit=commit,
+                       binary_sha256=binary, recovery_shards=shards)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError,
+            subprocess.SubprocessError) as error:
+        receipt['blockers'].append(str(error))
+    return receipt
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('recovery_dir', type=pathlib.Path)
-    parser.add_argument('packet_dir', type=pathlib.Path)
-    parser.add_argument('output_json', type=pathlib.Path)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--expected-commit',
+                        help='require every recovery shard to come from this commit')
+    parser.add_argument('--recovery-only', action='store_true',
+                        help='validate only the production recovery shards; print the receipt')
+    parser.add_argument('paths', type=pathlib.Path, nargs='+',
+                        help='RECOVERY_DIR... PACKET_DIR OUTPUT_JSON (only RECOVERY_DIR... '
+                             'with --recovery-only)')
     args = parser.parse_args()
-    output = args.output_json.resolve()
-    for root in (args.recovery_dir.resolve(), args.packet_dir.resolve()):
-        require(not output.is_relative_to(root), 'output must not overwrite input evidence')
-    result = aggregate(args.recovery_dir, args.packet_dir)
-    args.output_json.write_text(json.dumps(result, indent=2) + '\n')
+    if args.recovery_only:
+        result = aggregate_recovery(args.paths, args.expected_commit)
+        print(json.dumps(result, indent=2))
+        return 0 if result['recovery_evidence_gates_passed'] else 1
+    if len(args.paths) < 3:
+        parser.error('expected RECOVERY_DIR... PACKET_DIR OUTPUT_JSON')
+    *recovery_dirs, packet_dir, output_json = args.paths
+    output = output_json.resolve()
+    try:
+        recoveries = [recovery_dir(root) for root in recovery_dirs]
+        for root in (*(root.resolve() for root in recoveries), packet_dir.resolve()):
+            require(not output.is_relative_to(root), 'output must not overwrite input evidence')
+    except ValueError as error:
+        parser.error(str(error))
+    result = aggregate(recoveries, packet_dir, args.expected_commit)
+    output_json.write_text(json.dumps(result, indent=2) + '\n')
     return 0 if result['evidence_gates_passed'] else 1
 
 

@@ -312,8 +312,12 @@ for entry in entries:
     if not (isinstance(entry, dict) and "rule" in entry):
         continue
     rule = entry["rule"]
+    # A match's `right` is a string (a set reference such as "@name") or a
+    # JSON object (set, prefix, range, ...): an object is never a set
+    # reference, and cannot be looked up in a dict (it is unhashable).
     hits = [item["match"]["right"] for item in rule["expr"]
-            if item.get("match", {}).get("right") in references]
+            if isinstance(item.get("match", {}).get("right"), str)
+            and item["match"]["right"] in references]
     if not hits:
         continue
     if len(hits) != 1:
@@ -326,7 +330,7 @@ for entry in entries:
                   and item["match"].get("left") == {"meta": {"key": "oifname"}}]
     if rule["chain"] == "forward":
         names_out = exclusions[0] if len(exclusions) == 1 else None
-        names_out = names_out["set"] if isinstance(names_out, dict) else [names_out]
+        names_out = names_out.get("set", []) if isinstance(names_out, dict) else [names_out]
         if "docker0" not in names_out:
             raise SystemExit(f"the forward rule does not exclude the Docker bridges: {exclusions!r}")
     elif exclusions:
@@ -405,6 +409,25 @@ v2_src_journal_has() {
         sleep 1
     done
     return 1
+}
+
+# docker-sync logs "docker-sync: collected Docker in N ms" every step (and a
+# WARNING above 3 s, 60% of the 5 s age bound of an observation). Saves the
+# steps' count, minimum, median and maximum of one journal as evidence: the
+# real-host margin against that bound. Fails when the log has no such line.
+v2_src_collection_durations() {
+    python3 - "$1" "$2" <<'PY'
+import json, re, statistics, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+millis = [int(m) for m in re.findall(r"docker-sync: collected Docker in ([0-9]+) ms", text)]
+if not millis:
+    raise SystemExit("no collection duration is logged")
+summary = {"steps": len(millis), "min_ms": min(millis), "median_ms": statistics.median(millis),
+           "max_ms": max(millis), "warning_threshold_ms": 3000, "age_bound_ms": 5000}
+with open(sys.argv[2], "w", encoding="utf-8") as target:
+    json.dump(summary, target, indent=2)
+    target.write("\n")
+PY
 }
 
 # Waits until the killed writer is really gone: the unit has no main process
@@ -694,6 +717,16 @@ PY
             "$evidence/$name-healthy-docker-sync.log" \
             || die "no renewal reached the $slot set during the healthy window: $name"
     done
+    # The collection of Docker is most of an observation's age (the bound is
+    # 5 s): a healthy watcher on this guest never warns of a slow one, and the
+    # durations it logged every step are kept as the real-host margin.
+    if grep -qF 'docker-sync: WARNING: the Docker collection took' \
+            "$evidence/$name-healthy-docker-sync.log"; then
+        die "docker-sync warned of a slow Docker collection during the healthy window: $name"
+    fi
+    v2_src_collection_durations "$evidence/$name-healthy-docker-sync.log" \
+        "$evidence/$name-healthy-collection-durations.json" \
+        || die "docker-sync logged no Docker collection duration during the healthy window: $name"
     mark v2_docker_source_healthy_watcher_continuous Passed
 
     # Nothing ever deletes (owner decision, 2026-12-09): the unit has no
@@ -715,6 +748,11 @@ PY
     fi
     grep -qE "submitted docker_src_[0-9a-f]{16}_v4_[ab]: added " "$evidence/$name-docker-sync-full.log" \
         || die "the docker-sync journal shows no submitted add (the check proves nothing): $name"
+    # Informational: the collection durations of the whole scenario (daemon
+    # stops and restarts included); only the healthy window above is asserted.
+    v2_src_collection_durations "$evidence/$name-docker-sync-full.log" \
+        "$evidence/$name-collection-durations.json" \
+        || die "the docker-sync journal logs no Docker collection duration: $name"
     mark v2_docker_source_never_deletes Passed
 
     # The confirmed plan is now the checkpoint: the suite's v1 baseline left

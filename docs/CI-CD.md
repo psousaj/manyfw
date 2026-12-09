@@ -134,9 +134,10 @@ not publish an artifact if a build, checksum, or final smoke test fails.
 Conventional CI and compatibility jobs do not execute privileged firewall
 recovery. The bounded #8/#24 generic packet and recovery suites have separate
 disposable-QEMU/KVM evidence recorded in `docs/TEST-MATRIX.md`; Tailscale remains
-pending in #42. Each KVM suite uploads candidate-SHA-bound evidence, and the
-recovery suite's own release gate fails closed on any critical scenario that
-is not `Passed`. `release.yml` does not itself run the
+pending in #42. Each KVM suite uploads candidate-SHA-bound evidence (the recovery
+suite one artifact per shard, accepted only as the union of all of them), and
+each recovery guest's own release gate fails closed on any critical scenario it
+owns that is not `Passed`. `release.yml` does not itself run the
 privileged packet/recovery suites or infer release eligibility from ordinary
 build/smoke success. Before merging a version bump (or dispatching a
 publication), the owner must review the candidate-bound packet and recovery
@@ -198,23 +199,89 @@ Dispatch `compatibility.yml` manually with `kvm_suites` set to `all` or a
 comma-separated subset (`docker-discovery`, `apply-confirmation`, `planner`,
 `packet-verdicts`, `production-recovery`, `openrc-recovery`). Each suite runs
 in its own `ubuntu-latest` job that enables `/dev/kvm`, runs
-`tests/integration/kvm/run-suite.sh <suite>`, and uploads
-`kvm-evidence-<suite>-<sha>`. The normal compatibility jobs are skipped for
+`tests/integration/kvm/run-suite.sh <suite> [shard]`, and uploads
+`kvm-evidence-<job>-<sha>`. The normal compatibility jobs are skipped for
 such a dispatch. A preceding `kvm-images` job downloads the pinned Ubuntu and
 Alpine base images once (`tests/integration/kvm/fetch-images.sh`) and caches
 them with `actions/cache`, keyed on `tests/integration/kvm/lib/images.env`;
 suites re-verify each digest before using a cached copy, and fall back to
-downloading on a cache miss. Guest package installs inside the VMs are not
-cached. The production recovery evidence contract is
-`issue24-linux-packets-v4`; its `rollback_timeliness` scenario requires
-rollback within the persisted monotonic deadline plus a fixed 10 s margin
-that the time scale never widens. Suite jobs set `MANYFW_KVM_TIME_SCALE=3`, which multiplies only
-observer patience (state polling, SSH connect/retry budgets, guest boot), never
-transaction deadlines or "nothing happens for N seconds" checks. The run uses the dispatched ref, so dispatch it on the
-candidate branch. Evidence still needs the candidate-bound gates and review
-in [ADR-0005](adr/0005-scoped-experimental-nftables-apply.md#hosted-runner-execution-environment-2026-12-02)
+downloading on a cache miss. That verification is unchanged, and guest package
+installs inside the VMs are not cached. The production recovery evidence
+contract is `issue24-linux-packets-v4`; its `rollback_timeliness` scenario
+requires rollback within the persisted monotonic deadline plus a fixed 10 s
+margin that the time scale never widens. Suite jobs set
+`MANYFW_KVM_TIME_SCALE=3`, which multiplies only observer patience (state
+polling, SSH connect/retry budgets, guest boot), never transaction deadlines or
+"nothing happens for N seconds" checks. Jobs time out after 60 minutes. The
+run uses the dispatched ref, so dispatch it on the candidate branch. Evidence
+still needs the candidate-bound gates and review in
+[ADR-0005](adr/0005-scoped-experimental-nftables-apply.md#hosted-runner-execution-environment-2026-12-02)
 before it counts. With the GitHub CLI:
 `gh workflow run compatibility.yml --ref <branch> -f kvm_suites=all`.
+
+#### Production recovery runs as parallel shards
+
+`production-recovery` is the one long suite: as a single guest it took 36.6
+minutes (run 48314833973; the other suites take 2 to 7), so it is split into
+five shards, one matrix job each (`KVM production-recovery-<shard>`), every one
+on its own fresh disposable guest with the prerequisites its scenarios need set
+up inside that guest (no state crosses shards). `kvm_suites=production-recovery`
+and `kvm_suites=all` both run all five; there is no way to dispatch a subset of
+them, because the suite is accepted only as the union. The plan (shards, the
+stages each runs, and the scenario marks each owns) is
+`tests/integration/kvm/lib/production_recovery_shards.py`, read by the suite, by
+the workflow matrix (`validate-inputs` expands the requested suites with its
+`matrix` command) and by the acceptance gate, and pinned against the suite's
+critical list by `test_production_recovery_shards.py`. The shards, their
+contents, the measured timing of the single-guest run, and the expected wall
+time (about 10 to 11 minutes, the longest shard) are in the
+[test matrix](TEST-MATRIX.md#production-recovery-shards). Running
+`run-suite.sh production-recovery` without a shard, as local runs do, still
+runs every stage in one guest.
+
+Each shard uploads its own artifact, `kvm-evidence-production-recovery-<shard>-<sha>`
+(its `issue24-production-<run>` directory: `status.tsv`, the release gate that
+names the shard and the marks it owns, `metadata.txt`, the source manifest,
+`vm-down.log`, ...). The `kvm-production-recovery-evidence` job then downloads
+every `kvm-evidence-production-recovery-*-<sha>` artifact of the run and runs
+
+```sh
+python3 tests/integration/kvm/evidence/issue24-acceptance.py \
+  --recovery-only --expected-commit "$GITHUB_SHA" shard-evidence/*/
+```
+
+which fails the job unless every shard of the plan is present exactly once,
+destroyed its guest, passed every mark it owns, and came from the dispatched
+commit with the same binary and source manifest, and the shards together own
+every scenario the contract requires. It runs even when a shard job failed or
+never started, so a missing or failed shard is a red workflow, never a silent
+gap, and keeps its receipt as `kvm-receipt-production-recovery-<sha>`. The
+packet suite and the acceptance review stay separate: pass every shard's
+directory to the full gate,
+`issue24-acceptance.py [--expected-commit SHA] RECOVERY_DIR... PACKET_DIR OUTPUT_JSON`
+(a downloaded artifact root holding one `issue24-production-*` directory is
+accepted as is). Offline tests of the plan and of the union rules:
+`python3 -B -m unittest discover -s tests/integration/kvm/evidence -p 'test_*.py'`.
+
+Speed-ups that were measured and adopted or rejected (run 48314833973):
+
+- Adopted: the release builds of the production suite start while the guest
+  boots and installs Docker (`run-suite.sh`), about a minute in which the host
+  only waited; the suite still builds, hashes and verifies the same binaries
+  with the same commands. The shards share one Rust cache key and only the
+  `core` shard saves it.
+- Not adopted: building the binary once in a separate job and sharing it as an
+  artifact. The five builds run in parallel, so it would shorten no wall time
+  (the shards would wait for the build job) and would add a transfer between
+  the build and the evidence that names `binary_sha256`; each shard keeps
+  testing a binary it built and hashed itself.
+- Not adopted: caching Docker image pulls or guest packages. The only image is
+  `python:3.12-alpine`, whose pull took 3 s; guest packages are part of the
+  fresh-guest baseline.
+- Unchanged: the CLI-kill scenario's fixed 60 s (scaled 180 s) hold of the
+  delayed batch and the `docker:` source scenarios' expiry waits and 70 s
+  probe are scenario semantics, not setup; they set the floor of the two
+  longest shards.
 
 ### KVM runner fallback
 

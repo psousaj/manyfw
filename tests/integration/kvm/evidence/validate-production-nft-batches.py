@@ -121,17 +121,23 @@ def _decode_operation(command):
     if entity == "chain" and "hook" in details:
         # ManyFW's filter chains (input, forward, output), and its two nat
         # chains (#65 stage 4) at exactly their hooks and priorities.
-        nat = (details.get("hook"), details.get("prio")) in {
-            ("prerouting", -110),
-            ("postrouting", 90),
-        }
+        # `hook` and `prio` come from archived JSON: only a string hook and an
+        # int priority may be hashed into a set (a dict or list there is a
+        # malformed batch to refuse, never a crash).
+        hook, prio = details.get("hook"), details.get("prio")
+        nat = (
+            isinstance(hook, str)
+            and type(prio) is int
+            and (hook, prio) in {("prerouting", -110), ("postrouting", 90)}
+        )
         if (
             details.get("policy") != "accept"
-            or type(details.get("prio")) is not int
+            or type(prio) is not int
             or not (
                 (
                     details.get("type") == "filter"
-                    and details.get("hook") in {"input", "forward", "output"}
+                    and isinstance(hook, str)
+                    and hook in {"input", "forward", "output"}
                 )
                 or (details.get("type") == "nat" and nat)
             )

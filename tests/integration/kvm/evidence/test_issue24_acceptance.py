@@ -7,6 +7,7 @@ import importlib.util
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 import tempfile
 import tarfile
@@ -127,8 +128,11 @@ class NftBatchEvidenceTests(unittest.TestCase):
                 {'add': {'chain': details}},
             ]})
         nft_batch_evidence.validate(batch())
+        # An object or list where a hook or priority belongs is a malformed
+        # batch to refuse, never an unhashable-value crash.
         for bad in ({'hook': 'prerouting'}, {'hook': 'postrouting'}, {'type': 'nat'},
-                    {'policy': 'drop'}, {'prio': 'x'}):
+                    {'policy': 'drop'}, {'prio': 'x'}, {'hook': {'set': ['output']}},
+                    {'hook': ['output']}, {'prio': {'x': 1}}, {'prio': [-180]}):
             with self.subTest(bad=bad):
                 with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
                     nft_batch_evidence.validate(batch(**bad))
@@ -149,7 +153,8 @@ class NftBatchEvidenceTests(unittest.TestCase):
         for bad in ({'prio': -100}, {'hook': 'postrouting'}, {'hook': 'output', 'prio': -110},
                     {'hook': 'input'}, {'policy': 'drop'}, {'type': 'route'},
                     {'name': 'srcnat', 'hook': 'postrouting', 'prio': 100},
-                    {'type': 'filter'}):
+                    {'type': 'filter'}, {'hook': {'set': ['prerouting']}}, {'prio': [-110]},
+                    {'type': 'nat', 'hook': ['prerouting'], 'prio': {'a': 1}}):
             with self.subTest(bad=bad):
                 with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
                     nft_batch_evidence.validate(batch(**bad))
@@ -948,6 +953,163 @@ class AcceptanceTests(unittest.TestCase):
         self.write(self.recovery, 'issue24-release-gate.json',
                    dict(self.rg, contract_version='issue24-linux-packets-v3'))
         self.assertFalse(self.result()['evidence_gates_passed'])
+
+    # The production recovery suite runs as shards on separate guests; the
+    # gate accepts only the union of every shard's evidence.
+    def shard_dirs(self, **overrides):
+        """One evidence directory per shard, as the sharded suite writes them."""
+        plan = acceptance.shard_plan()
+        roots = {}
+        for shard in plan.SHARDS:
+            root = pathlib.Path(self.temp.name) / f'shard-{shard}'
+            shutil.rmtree(root, ignore_errors=True)
+            root.mkdir()
+            for name in ('vm-down.log', 'source-manifest.json', 'installed-binary.sha256'):
+                shutil.copy(self.recovery / name, root / name)
+            owned = plan.scenarios(shard)
+            (root / 'status.tsv').write_text(''.join(f'{name}\tPassed\n' for name in owned))
+            gate = dict(self.rg, shard=shard, critical_scenarios=dict(
+                {name: 'Passed' for name in owned}, harness_completion='Passed'))
+            self.write(root, 'issue24-release-gate.json', gate)
+            (root / 'metadata.txt').write_text(
+                f'recovery_shard={shard}\ncandidate_commit=' + 'c' * 40
+                + '\nbinary_sha256=' + 'b' * 64 + '\n')
+            roots[shard] = root
+        return roots
+
+    def sharded(self, roots):
+        return acceptance.aggregate(list(roots.values()), self.packet)
+
+    def test_sharded_recovery_evidence_is_accepted_as_a_complete_union(self):
+        roots = self.shard_dirs()
+        result = self.sharded(roots)
+        self.assertTrue(result['evidence_gates_passed'], result['blockers'])
+        self.assertEqual(result['recovery_shards'], sorted(roots))
+        only = acceptance.aggregate_recovery(list(roots.values()), 'c' * 40)
+        self.assertTrue(only['recovery_evidence_gates_passed'], only['blockers'])
+
+    def test_a_missing_recovery_shard_blocks_the_union(self):
+        roots = self.shard_dirs()
+        gone = next(iter(roots))
+        del roots[gone]
+        for result in (self.sharded(roots),
+                       acceptance.aggregate_recovery(list(roots.values()))):
+            self.assertEqual(result['blockers'], ['missing recovery shard evidence: ' + gone])
+
+    def test_a_failed_or_incomplete_shard_blocks_the_union(self):
+        for shard in acceptance.shard_plan().SHARDS:
+            with self.subTest(shard=shard, defect='mark'):
+                roots = self.shard_dirs()
+                name = acceptance.shard_plan().scenarios(shard)[0]
+                (roots[shard] / 'status.tsv').write_text(
+                    (roots[shard] / 'status.tsv').read_text().replace(
+                        name + '\tPassed', name + '\tFailed'))
+                self.assertIn('recovery scenario not passed: ' + name,
+                              self.sharded(roots)['blockers'])
+            with self.subTest(shard=shard, defect='harness'):
+                roots = self.shard_dirs()
+                gate = json.loads((roots[shard] / 'issue24-release-gate.json').read_text())
+                gate['critical_scenarios']['harness_completion'] = 'NotRun'
+                self.write(roots[shard], 'issue24-release-gate.json', gate)
+                self.assertIn('additional recovery critical scenario not passed',
+                              self.sharded(roots)['blockers'])
+            with self.subTest(shard=shard, defect='teardown'):
+                roots = self.shard_dirs()
+                gate = json.loads((roots[shard] / 'issue24-release-gate.json').read_text())
+                self.write(roots[shard], 'issue24-release-gate.json',
+                           dict(gate, teardown='diagnostic-retained'))
+                self.assertEqual(self.sharded(roots)['blockers'],
+                                 ['guest not destroyed: ' + str(roots[shard])])
+
+    def test_a_shard_from_another_commit_binary_or_sources_blocks_the_union(self):
+        roots = self.shard_dirs()
+        victim = roots['core']
+        metadata = (victim / 'metadata.txt').read_text()
+        (victim / 'metadata.txt').write_text(metadata.replace('c' * 40, 'e' * 40))
+        self.assertTrue(any('different commits' in blocker
+                            for blocker in self.sharded(roots)['blockers']))
+        # Every shard agrees but not with the commit the run was dispatched on.
+        roots = self.shard_dirs()
+        for root in roots.values():
+            (root / 'metadata.txt').write_text(
+                (root / 'metadata.txt').read_text().replace('c' * 40, 'e' * 40))
+        result = acceptance.aggregate_recovery(list(roots.values()), 'c' * 40)
+        self.assertEqual(result['blockers'], ['recovery evidence is not from the expected commit'])
+        roots = self.shard_dirs()
+        (roots['v2-docker-source'] / 'metadata.txt').write_text(
+            (roots['v2-docker-source'] / 'metadata.txt').read_text().replace('b' * 64, 'f' * 64))
+        (roots['v2-docker-source'] / 'installed-binary.sha256').write_text('f' * 64 + '  /usr/bin/manyfw\n')
+        self.assertTrue(any('different binaries' in blocker
+                            for blocker in self.sharded(roots)['blockers']))
+        roots = self.shard_dirs()
+        manifest = json.loads((roots['core'] / 'source-manifest.json').read_text())
+        manifest['sources'][0]['sha256'] = '9' * 64
+        self.write(roots['core'], 'source-manifest.json', manifest)
+        self.assertTrue(any('different production source manifests' in blocker
+                            for blocker in self.sharded(roots)['blockers']))
+
+    def test_shard_evidence_must_be_unambiguous_and_match_its_plan(self):
+        roots = self.shard_dirs()
+        # The same shard twice.
+        twice = list(roots.values()) + [roots['core']]
+        self.assertEqual(acceptance.aggregate(twice, self.packet)['blockers'],
+                         ['duplicate recovery shard evidence: core'])
+        # An unsharded run mixed with shards.
+        mixed = list(roots.values()) + [self.recovery]
+        self.assertEqual(acceptance.aggregate(mixed, self.packet)['blockers'],
+                         ['unsharded recovery evidence cannot be mixed with shard evidence'])
+        # A shard that claims another shard's marks, or drops its own.
+        for change in ('claims', 'drops'):
+            roots = self.shard_dirs()
+            gate = json.loads((roots['core'] / 'issue24-release-gate.json').read_text())
+            if change == 'claims':
+                gate['critical_scenarios']['v2_nat_timeout_rollback'] = 'Passed'
+            else:
+                del gate['critical_scenarios']['partial_apply']
+            self.write(roots['core'], 'issue24-release-gate.json', gate)
+            self.assertTrue(any('recovery scenario not passed' in blocker
+                                or 'reports marks other than its own' in blocker
+                                for blocker in self.sharded(roots)['blockers']), change)
+        # A shard name the plan does not have.
+        roots = self.shard_dirs()
+        gate = json.loads((roots['core'] / 'issue24-release-gate.json').read_text())
+        self.write(roots['core'], 'issue24-release-gate.json', dict(gate, shard='bogus'))
+        self.assertEqual(self.sharded(roots)['blockers'], ['unknown recovery shard: bogus'])
+        # The metadata and the gate must name the same shard.
+        roots = self.shard_dirs()
+        (roots['core'] / 'metadata.txt').write_text(
+            (roots['core'] / 'metadata.txt').read_text().replace(
+                'recovery_shard=core', 'recovery_shard=v2-nat'))
+        self.assertEqual(self.sharded(roots)['blockers'],
+                         ['recovery shard metadata disagrees with its gate: core'])
+
+    def test_a_required_scenario_owned_by_no_shard_blocks_the_union(self):
+        plan = acceptance.shard_plan()
+        dropped = plan.SHARDS['v2-docker-source']['scenarios'][0]
+        shards = dict(plan.SHARDS)
+        shards['v2-docker-source'] = dict(
+            shards['v2-docker-source'],
+            scenarios=tuple(n for n in shards['v2-docker-source']['scenarios'] if n != dropped))
+        # The shards ran under a plan that forgot a required scenario.
+        with mock.patch.object(plan, 'SHARDS', shards), \
+                mock.patch.object(acceptance, 'shard_plan', return_value=plan):
+            result = self.sharded(self.shard_dirs())
+        self.assertIn('owned by no shard', ' '.join(result['blockers']))
+        self.assertIn(dropped, ' '.join(result['blockers']))
+
+    def test_the_downloaded_artifact_root_of_a_shard_is_accepted(self):
+        roots = self.shard_dirs()
+        wrapped = []
+        for shard, root in roots.items():
+            outer = pathlib.Path(self.temp.name) / f'artifact-{shard}'
+            outer.mkdir()
+            root.rename(outer / 'issue24-production-mfw-test')
+            wrapped.append(outer)
+        result = acceptance.aggregate_recovery(wrapped)
+        self.assertTrue(result['recovery_evidence_gates_passed'], result['blockers'])
+        empty = pathlib.Path(self.temp.name) / 'artifact-empty'
+        empty.mkdir()
+        self.assertFalse(acceptance.aggregate_recovery([empty])['recovery_evidence_gates_passed'])
 
 
 class RecoverySuiteContractTests(unittest.TestCase):
