@@ -73,6 +73,10 @@ class ShardPlanTests(unittest.TestCase):
     def test_each_shard_starts_from_the_confirmed_baseline_the_monolith_leaves(self):
         for shard in plan.SHARDS:
             stages = plan.stages(shard)
+            if shard == 'observed-apply':
+                # Starts from a bare host, which its scenarios establish.
+                self.assertNotIn('shard-baseline', stages)
+                continue
             self.assertEqual('baseline' in stages, 'shard-baseline' not in stages, shard)
             if 'baseline' not in stages:
                 self.assertEqual(stages[0], 'shard-baseline')
@@ -119,6 +123,28 @@ class ShardPlanTests(unittest.TestCase):
             owners = [shard for shard, entry in plan.SHARDS.items() if stage in plan.stages(shard)]
             self.assertEqual(len(owners), 1, stage)
             self.assertLessEqual(marks, set(plan.SHARDS[owners[0]]['scenarios']), stage)
+
+    def test_observed_apply_starts_bare_and_brackets_its_native_stage(self):
+        stages = plan.stages('observed-apply')
+        # No per-shard baseline: its bare-host scenarios need an empty ruleset
+        # (which they establish and assert themselves), not a confirmed plan.
+        self.assertNotIn('shard-baseline', stages)
+        self.assertNotIn('baseline', stages)
+        self.assertEqual(stages, ['native-mode', 'native-observed-apply', 'observed-apply'])
+        # The native stage lives in the bracket (so its guard sits with the
+        # other native stages); the other one is appended at the end of the suite.
+        self.assertIn('native-observed-apply', plan.NATIVE_STAGES)
+        self.assertEqual(plan.STAGES[-1], 'observed-apply')
+        self.assertLess(plan.STAGES.index('native-v2-forward'),
+                        plan.STAGES.index('native-observed-apply'))
+        self.assertLess(plan.STAGES.index('native-observed-apply'),
+                        plan.STAGES.index('iptables-ip-change'))
+        # Its native mark is the nftables one, and `docker_native_nftables`
+        # stays owned by the shard that always owned it.
+        self.assertIn('observed_apply_docker_published_allow_nftables',
+                      plan.SHARDS['observed-apply']['scenarios'])
+        self.assertNotIn('docker_native_nftables', plan.SHARDS['observed-apply']['scenarios'])
+        self.assertEqual(len(plan.SHARDS['observed-apply']['scenarios']), 5)
 
     def test_matrix_expands_only_the_production_recovery_suite(self):
         jobs = plan.matrix(['planner', 'production-recovery', 'planner'])

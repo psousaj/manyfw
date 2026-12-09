@@ -228,6 +228,17 @@ critical = [
     "v2_docker_source_healthy_watcher_continuous", "v2_docker_source_never_deletes",
     "v2_docker_source_namespace_chain_withheld",
     "v2_docker_source_checkpoint_rollback",
+    # Observed Apply (#65 stage 6): the product observes the host itself.
+    # `plan -f POLICY --observe` on a bare host plans INPUT, OUTPUT, NAT and
+    # the forward default with the hooks proved free of foreign base chains
+    # and changes nothing; `apply -f POLICY` on that host is in force, is
+    # confirmed, and a second Apply left unconfirmed rolls back; `--dry-run`
+    # is read-only; a `docker run -p` published service is allowed under the
+    # forward default next to an UNLABELLED publishing container the default
+    # closes (`container:<id>`), in both Docker modes.
+    "observed_plan_bare_host_hooks_absent", "observed_apply_bare_host_confirm_and_rollback",
+    "observed_apply_docker_published_allow_iptables",
+    "observed_apply_docker_published_allow_nftables", "observed_plan_dry_run_is_read_only",
 ]
 # A shard reports exactly the marks it owns (the whole list when unsharded);
 # the plan and this list must agree, or the gate could not be complete.
@@ -263,6 +274,8 @@ issue55_container_started=no
 issue55_foreign_table_added=no
 issue55_listener_started=no
 issue55_hostfwd_added=no
+observed_docker_disabled=no
+observed_containers_started=no
 issue55_forward_port=""
 ssh_loss_observed=0
 issue51_diagnostic_name=""
@@ -349,6 +362,18 @@ cleanup() {
         if [[ "$issue55_foreign_table_added" == yes ]]; then
             vm_ssh sudo /usr/sbin/nft delete table inet issue55_foreign >/dev/null 2>&1 \
                 || record_cleanup_failure 'remove the issue #55 foreign drop table'
+        fi
+        if [[ "$observed_containers_started" == yes ]]; then
+            vm_ssh sudo docker rm --force issue51-forward observed-unlabelled >/dev/null 2>&1 \
+                || record_cleanup_failure 'remove the observed-apply containers'
+        fi
+        v2_nat_stop_listener issue65-obs-allowed >/dev/null 2>&1 \
+            || record_cleanup_failure 'stop the observed-apply allowed-port listener'
+        v2_nat_stop_listener issue65-obs-denied >/dev/null 2>&1 \
+            || record_cleanup_failure 'stop the observed-apply denied-port listener'
+        if [[ "$observed_docker_disabled" == yes ]]; then
+            vm_ssh sudo systemctl enable --now docker.socket docker.service >/dev/null 2>&1 \
+                || record_cleanup_failure 'enable Docker again after the observed-apply bare-host scenarios'
         fi
         if vm_ssh sudo test -f /etc/systemd/system/manyfw-docker-sync.service; then
             v2_src_allow_restart >/dev/null 2>&1 \
@@ -750,6 +775,8 @@ source "$KVM_DIR/lib/v2-output.sh"
 source "$KVM_DIR/lib/v2-nat.sh"
 # shellcheck source=../lib/v2-docker-source.sh
 source "$KVM_DIR/lib/v2-docker-source.sh"
+# shellcheck source=../lib/observed-apply.sh
+source "$KVM_DIR/lib/observed-apply.sh"
 confirm_apply() {
     local transaction_id=$1 token=$2
     printf '%s\n' "$token" | vm_ssh sudo manyfw confirm "$transaction_id"
@@ -1623,6 +1650,14 @@ else
         v2_forward_default_scenario nftables
         v2_wildcard_allow_scenario nftables
     fi
+    # Observed Apply (#65 stage 6) in native nftables mode: a policy file, the
+    # published service allowed, an unlabelled container closed. It sits in
+    # this bracket, which switches the guest's Docker to the native backend
+    # and restores it, so its guard is here and not with `observed-apply`.
+    if stage_selected native-observed-apply; then
+        observed_apply_docker_scenario nftables
+        mark observed_apply_docker_published_allow_nftables Passed
+    fi
     current_stage=docker_native_nftables
     vm_ssh sudo systemctl is-active --quiet docker
 fi
@@ -2316,6 +2351,23 @@ mark ufw_coexistence Passed
 mark firewalld_coexistence Passed
 fi
 
+# Observed Apply (#65 stage 6): `plan -f POLICY --observe` and `apply -f POLICY`
+# take a policy file and observe the host themselves. A bare host first (Docker
+# disabled and the guest rebooted, so the ruleset is empty: each scenario
+# establishes and asserts that), then the dry run on the policy that was
+# confirmed there, then Docker in iptables mode (the native mode is the
+# `native-observed-apply` stage of Docker's native bracket).
+if stage_selected observed-apply; then
+observed_plan_bare_host_scenario
+mark observed_plan_bare_host_hooks_absent Passed
+observed_apply_bare_host_scenario
+mark observed_apply_bare_host_confirm_and_rollback Passed
+observed_plan_dry_run_scenario
+mark observed_plan_dry_run_is_read_only Passed
+observed_apply_docker_scenario iptables
+mark observed_apply_docker_published_allow_iptables Passed
+fi
+
 # Tailscale requires authorized tailnet credentials and peer access not present
 # in this isolated guest. Never infer absence from observation; record the
 # explicit compatibility skip separately from mandatory generic Linux recovery.
@@ -2331,6 +2383,19 @@ vm_ssh sudo cat /var/log/manyfw-issue24/production-batches.log >"$evidence/produ
 python3 "$KVM_DIR/evidence/validate-production-nft-batches.py" \
     "$evidence/production-nft-batches.txt" \
     || die 'production nft batch evidence is malformed, contains a flush, or has no ManyFW transaction'
+# A shard that observes the host archived the `nft --check` batches of the
+# capability probe (CHECK-PROBE) and of the dry run's change (CHECK-OWNED), as
+# the shim tagged them, and the validator accepted each against its grammar.
+if shard_owns observed_plan_bare_host_hooks_absent; then
+    for check_kind in probe owned; do
+        check_batches=$(python3 -I "$KVM_DIR/lib/observed-plan.py" check-count "$check_kind" \
+            "$evidence/production-nft-batches.txt") \
+            || die "the nft batch archive could not be searched for $check_kind check-only batches"
+        printf '%s\n' "$check_batches" >"$evidence/check-$check_kind-batches.count"
+        [[ "$check_batches" =~ ^[1-9][0-9]*$ ]] \
+            || die "the observed-apply evidence holds no CHECK-${check_kind^^} nft batch"
+    done
+fi
 mark no_global_or_table_flush Passed
 
 printf 'Issue #24 production recovery evidence: %s\n' "$evidence"

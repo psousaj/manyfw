@@ -1586,6 +1586,43 @@ there is no repository-relative default policy path.
   does not apply the plan. `--bind` additionally performs the same read-only
   owned-state read as `manyfw bind` and emits the bundle already bound; the
   output equals the unbound bundle plus `owned_state_binding`.
+- `manyfw plan --file <policy.toml> --observe [--bind]` (#65 stage 6) observes
+  this host and plans the policy against it, emitting the same versioned
+  planner bundle as `plan --input` (the input is the observation it just
+  made). It needs root, is read-only, and records no transaction: it reads the
+  nftables, iptables and Docker state, and probes capabilities with
+  `nft --check` of a throwaway `inet manyfw_probe_<digits>` table, which never
+  commits and leaves nothing (a table of that name already there is refused,
+  never removed). `--bind` binds the bundle to the owned state read BEFORE the
+  observation. A plan the planner blocks is still printed, exits 0, and lists
+  its reasons on stderr (`plan is blocked: ...`). `--observe` needs `--file`,
+  excludes `--input`, and has no `--format`. A bare host (no foreign firewall
+  state, Docker disabled) plans INPUT, OUTPUT, NAT and the forward default:
+  the plan's `preconditions.hooks_without_foreign_chains` records the hooks
+  that rest on the observation's proof that no foreign base chain sits on
+  them, and `owned_table` records `absent` or the verified table's chains. For
+  such a plan ManyFW's INPUT chain is named by the planner
+  (`manyfw-input-v4`, `manyfw-input-v6`), where a plan resting on an observed
+  chain names the observed resource (`manyfw/input`); the difference is
+  intended. Observation and planner failures are reported as
+  `observation: ...`, `capability probe: ...` and `planner refused: ...`.
+- `manyfw apply --file <FILE> --experimental` takes a planner bundle or a TOML
+  policy. The file is a bundle when its first non-blank byte, after a UTF-8 BOM,
+  is `{`; otherwise it is parsed as a policy; a file that is neither is
+  refused with both parse errors. A policy is observed, planned and bound in
+  memory by the one pipeline of `plan --observe --bind` and then goes through
+  the unchanged Apply path. For a policy, Apply prints and flushes a review
+  (every operation by owned chain, the publications the forward default
+  closes, the warnings) to stderr before the transaction starts; the
+  confirmation token exists only after the start. With `--dry-run` a policy
+  runs a `policy_observation` check first, then every check below on the
+  bundle it produced. The Apply and dry-run reports gain `plan_source`
+  (`bundle` or `policy`) and `operations_by_chain` (every operation by owned
+  chain: `input`, `forward`, `output`, `dstnat`, `srcnat`). These are the only
+  additions to those JSON reports: byte-identity covers the planner's artifacts
+  and the emitted rules, not the reports, and the golden
+  `crates/manyfw-cli/tests/golden/apply-report-bundle.json` shows an old
+  bundle's report with just those two fields added.
 - `manyfw bind --file <planner-bundle.json> [--output <path>]` is read-only. It
   checks that the bundle is current with its input, reads the ManyFW-owned
   `inet manyfw` table (verifying its marker), and records its canonical

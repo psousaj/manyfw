@@ -316,6 +316,10 @@ class AcceptanceTests(unittest.TestCase):
             (root / 'installed-binary.sha256').write_text('b' * 64 + '  /usr/bin/manyfw\n')
         statuses = {name: 'Passed' for name in acceptance.RECOVERY}
         (self.recovery / 'status.tsv').write_text(''.join(f'{n}\t{s}\n' for n, s in statuses.items()))
+        # An unsharded run owns the observed-apply mark: its guest archived both
+        # kinds of check-only batch.
+        (self.recovery / 'production-nft-batches.txt').write_text(
+            'CHECK-PROBE {"nftables":[]}\nCHECK-OWNED {"nftables":[]}\n{"nftables":[]}\n')
         self.rg = {'contract_version': acceptance.RECOVERY_CONTRACT, 'suite_type': 'production_recovery',
                    'teardown': 'destroyed', 'critical_scenarios': dict(statuses, harness_completion='Passed'),
                    'recovery_eligible': True, 'release_eligible': False, 'compatibility_scenarios': {
@@ -979,6 +983,12 @@ class AcceptanceTests(unittest.TestCase):
             for name in ('vm-down.log', 'source-manifest.json', 'installed-binary.sha256'):
                 shutil.copy(self.recovery / name, root / name)
             owned = plan.scenarios(shard)
+            if acceptance.OBSERVED_APPLY_MARK in owned:
+                # The guest that observed the host archived both kinds of
+                # check-only batch (as the shim tags them).
+                (root / 'production-nft-batches.txt').write_text(
+                    'CHECK-PROBE {"nftables":[]}\nCHECK-OWNED {"nftables":[]}\n'
+                    '{"nftables":[]}\n')
             (root / 'status.tsv').write_text(''.join(f'{name}\tPassed\n' for name in owned))
             gate = dict(self.rg, shard=shard, critical_scenarios=dict(
                 {name: 'Passed' for name in owned}, harness_completion='Passed'))
@@ -999,6 +1009,41 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(result['recovery_shards'], sorted(roots))
         only = acceptance.aggregate_recovery(list(roots.values()), 'c' * 40)
         self.assertTrue(only['recovery_evidence_gates_passed'], only['blockers'])
+
+    def observed_apply_root(self, **batches):
+        roots = self.shard_dirs()
+        root = roots['observed-apply']
+        if batches:
+            (root / 'production-nft-batches.txt').write_text(batches['text'])
+        else:
+            (root / 'production-nft-batches.txt').unlink()
+        return roots
+
+    def test_observed_apply_evidence_needs_both_kinds_of_check_only_batch(self):
+        probe = 'CHECK-PROBE {"nftables":[]}\n'
+        owned = 'CHECK-OWNED {"nftables":[]}\n'
+        production = '{"nftables":[]}\n'
+        self.assertTrue(self.sharded(self.observed_apply_root(text=probe + owned + production))
+                        ['evidence_gates_passed'])
+        for label, text in {
+            'only probes': probe + production,
+            'only owned checks': owned + production,
+            'the old tag': 'CHECK-ONLY {"nftables":[]}\n' + production,
+            'a tag that is not at the start of a line': ' ' + probe + ' ' + owned + production,
+            'none': production,
+        }.items():
+            with self.subTest(label):
+                result = self.sharded(self.observed_apply_root(text=text))
+                self.assertFalse(result['evidence_gates_passed'], label)
+        with self.subTest('no archive'):
+            self.assertFalse(self.sharded(self.observed_apply_root())['evidence_gates_passed'])
+
+    def test_the_other_shards_need_no_check_only_batch(self):
+        roots = self.shard_dirs()
+        for shard, root in roots.items():
+            if shard != 'observed-apply':
+                self.assertFalse((root / 'production-nft-batches.txt').exists(), shard)
+        self.assertTrue(self.sharded(roots)['evidence_gates_passed'])
 
     def test_a_missing_recovery_shard_blocks_the_union(self):
         roots = self.shard_dirs()
@@ -1215,6 +1260,24 @@ class RecoverySuiteContractTests(unittest.TestCase):
         # The first-mapping proof keeps its control and its counter check.
         self.assertIn('shadow-control', library)
         self.assertIn('v2_nat_foreign_counter', library)
+
+    def test_observed_apply_scenarios_are_required_critical_and_marked(self):
+        scenarios = acceptance.OBSERVED_APPLY_RECOVERY
+        self.assertTrue(scenarios <= acceptance.RECOVERY)
+        self.assertEqual(scenarios - set(self.suite_critical()), set())
+        self.assertEqual(scenarios - self.marked_scenarios(), set())
+        self.assertIn(acceptance.OBSERVED_APPLY_MARK, scenarios)
+        text = self.suite_text()
+        self.assertIn('source "$KVM_DIR/lib/observed-apply.sh"', text)
+        for call in ('observed_plan_bare_host_scenario', 'observed_apply_bare_host_scenario',
+                     'observed_plan_dry_run_scenario', 'observed_apply_docker_scenario iptables',
+                     'observed_apply_docker_scenario nftables'):
+            self.assertRegex(text, rf'(?m)^\s*{call}$')
+        # The shard's own evidence is searched for both check-only kinds, and
+        # the gate requires them too.
+        self.assertIn('observed-plan.py" check-count', text)
+        self.assertIn("CHECK-${check_kind^^}", text)
+        self.assertEqual(acceptance.CHECK_ONLY_TAGS, ('CHECK-PROBE ', 'CHECK-OWNED '))
 
     def test_v2_docker_source_scenarios_are_required_critical_and_marked(self):
         scenarios = acceptance.V2_DOCKER_SOURCE_RECOVERY

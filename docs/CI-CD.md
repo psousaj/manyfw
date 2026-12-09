@@ -224,10 +224,10 @@ before it counts. With the GitHub CLI:
 
 `production-recovery` is the one long suite: as a single guest it took 36.6
 minutes (run 48314833973; the other suites take 2 to 7), so it is split into
-five shards, one matrix job each (`KVM production-recovery-<shard>`), every one
+six shards, one matrix job each (`KVM production-recovery-<shard>`), every one
 on its own fresh disposable guest with the prerequisites its scenarios need set
 up inside that guest (no state crosses shards). `kvm_suites=production-recovery`
-and `kvm_suites=all` both run all five; there is no way to dispatch a subset of
+and `kvm_suites=all` both run all six; there is no way to dispatch a subset of
 them, because the suite is accepted only as the union. The plan (shards, the
 stages each runs, and the scenario marks each owns) is
 `tests/integration/kvm/lib/production_recovery_shards.py`, read by the suite, by

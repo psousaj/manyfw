@@ -1414,3 +1414,107 @@ docker-sync; 6 live observation and the one-step command; 7 lockout
 protection; 8 host authorization, enable/disable, boot restore, status (first
 commit that enables the host path, after lockout protection); 9 VPS KVM suite;
 10 docs consolidation; 11 candidate run, audit, release.
+
+## Stage 6 note: live observation and the one-step command (2026-12-09)
+
+Stage 6 makes the product observe the host itself, so that a policy file is
+planned and applied in one step (`plan -f POLICY --observe`, `apply -f POLICY`)
+without a harness bundle builder. The earlier notes above that say a hook "is
+blocked until stage 6 establishes capabilities live" describe the state before
+this stage and are left as written; this note records what stage 6 decided.
+D1 is the owner's decision; D2 to D9 were decided by the coordinator under the
+owner's delegation. Everything stays inside the experimental, disposable-KVM
+authorization (`apply` needs `--experimental`): this note claims no host
+protection.
+
+- **D1 (owner). Unlabelled containers.** Tiers 1 and 2, recorded above under
+  "Owner decision, 2026-12-09 (#65 stage 6): unlabelled containers".
+- **D2. A hook with no foreign base chain is proved, not assumed.** A hook is
+  recorded in `hooks_without_foreign_chains` only when all four hold: the
+  nftables listing was fully read; it holds no `ip`, `ip6` or `inet` base
+  chain on the hook other than ManyFW's own (a chain with a base chain's type,
+  priority or policy and no readable hook counts for every hook); iptables-legacy
+  is inactive or readable and its structured chains hold none; and the
+  capability probe accepted ManyFW's chain on that hook. The planner places
+  ManyFW's chain at its own priority on such a hook and records it in the
+  plan's preconditions. Apply accepts "no base chain on the hook" for exactly
+  those hooks, and only while the SAME predicate (nftables AND iptables-legacy,
+  fully read) still holds on the live capture it binds; recovery, rollback and
+  the changed-boot restore never run that recheck. The legacy evidence is
+  sampled again in the capture's consistency pass. A Docker NAT publication is
+  never admitted on a bare prerouting hook: it is itself a translation on it.
+- **D3. The probe lives in `manyfw-linux` and only checks.** The capability probe
+  is `nft --check --json --file -` of a batch that creates one throwaway
+  `inet manyfw_probe_<digits>` table exclusively (`create table`), bracketed by
+  two listings: a table of that name and family already present is a name
+  collision, refused before the check and never cleaned up (it is not ours);
+  one that appears afterwards is a mutation by a check that must never commit.
+  The probe's batch is a fixed grammar (add/create of objects of its own table,
+  no flush, delete, insert, replace or rename), checked before every run.
+- **D4. The probe is per feature.** Its scope follows the policy: the INPUT
+  chain always (and its `iifname` match, which is the interface-match
+  capability of a schema v1 INPUT zone source), the v2 constructs for a v2
+  policy, the output chain for a `host:` source, the nat chains for a `[[nat]]`
+  entry, the owned sets for a `docker:` source. A construct nobody writes is
+  never probed.
+- **D5. Docker DNAT is verified in two passes on one capture.** A scratch plan
+  sets every unknown bridged or custom endpoint to NAT and derives Apply's own
+  mappings; each mapping is verified against the same capture Apply's verifier
+  reads. An endpoint becomes NAT only if all its mappings verify; otherwise it
+  stays `Unknown("dnat unverified: ...")`. A wildcard drop never verifies (a
+  drop cannot name the bridge Docker's DNAT excludes), as in Apply.
+- **D6. CLI details.** `plan -f POLICY --observe [--bind]` is read-only, needs
+  root, and prints the bundle `plan --input` prints (a blocked plan exits 0 with
+  the reasons on stderr). `apply -f FILE` takes a planner bundle (first
+  non-blank byte `{`, after a BOM) or a TOML policy; anything else is refused
+  with both parse errors. A policy is observed, planned and bound in memory
+  (the owned-state binding is read BEFORE the observation), then runs the same
+  admission and Apply path as a bundle. For a policy the review (operations by
+  chain, the closed publications, the warnings) is printed and flushed to
+  stderr BEFORE the transaction starts; the confirmation token exists only
+  after the start. Diagnostics are prefixed `observation:`, `capability probe:`
+  or `planner refused:`. `apply --dry-run` of a policy adds a
+  `policy_observation` check first. The Apply and dry-run reports gain two
+  additive fields, `plan_source` and `operations_by_chain`; byte-identity covers
+  planner artifacts and emitted rules, not the CLI's JSON reports (an old-bundle
+  report golden shows exactly those two additions).
+- **D7. The harness builders stay until stage 9/10.** `docker-forward-bundle`
+  and its siblings remain as test tooling and as the parity reference
+  (`the_product_facts_equal_the_harness_facts_on_every_captured_host`); the
+  new KVM shard uses none of them. Their removal belongs to the suite
+  consolidation.
+- **D8. A new KVM shard, `observed-apply`.** Five marks: `plan -f --observe` on
+  a bare host (hooks absent, nothing changed, no probe table left); `apply -f`
+  on it with a confirmation and a rollback at the deadline; `apply -f
+  --dry-run` read-only; a `docker run -p` published service allowed under the
+  forward default beside an unlabelled publishing container, in Docker's
+  iptables mode and (inside the native bracket) native nftables mode. Each
+  scenario establishes and asserts its precondition. The test nft shim tags the
+  archived `--check` batches by what they name (`CHECK-PROBE` for the probe,
+  `CHECK-OWNED` for the dry run's change), the batch validator judges each
+  against its own grammar and counts neither as a transaction, and each archive
+  record is one append under a lock.
+- **D9. Typed owned-table state, and what counts as an observed-empty family.**
+  The backend observation carries `owned_table`: `Absent` (no `manyfw` table in
+  any family) or `Verified { chains }`; the planner then names ManyFW's INPUT
+  chain itself (`manyfw-input-v4` and `manyfw-input-v6`, where an observed
+  resource would be `manyfw/input`; the difference is intended) and the ownership
+  of ManyFW's own table is no unresolved limitation. A SUCCESSFUL
+  `iptables-save` dump holding no table (only comments) is an observed-empty
+  family when the frontend version is known; a failed, unavailable-version,
+  malformed or unreadable dump is not. A frontend that FAILED (permission,
+  inconsistent capture, a failing command, a malformed dump) leaves that
+  family's rules unobserved for the nftables candidate too, and blocks plans in
+  it; a frontend that is not installed has no rules to show and limits nothing.
+
+Cross-family audit of stage 6 (2026-12-09), decisions recorded with their
+fixes: a FORWARD rule's overlap with any other identity's publication,
+anonymous included, is checked before the drift mode is chosen, in the final
+Apply and in `forward-check`, for allows and drops; a v2 deny default closes
+and lists every observed publication, so it needs publications observed
+completely with or without a `docker:` selector (the Docker-unavailable /
+no-bridge exception is kept); `docker_complete_except_identities` checks the
+required dimensions (a failed network listing, host-network discovery, every
+other limitation or diagnostic) on its complete fast path too; the schema v1
+INPUT zone source with exact interfaces is planned on the accepted INPUT
+probe.

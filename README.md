@@ -125,6 +125,19 @@ sudo manyfw apply -f bundle.json --experimental              # prints a one-time
 sudo manyfw confirm <transaction-id>                         # token on stdin
 ```
 
+On a disposable guest the product can also observe the host itself, so a policy
+file needs no planner input:
+
+```sh
+sudo manyfw plan -f manyfw.toml --observe --bind > bundle.json  # read-only; review this
+sudo manyfw apply -f manyfw.toml --experimental --dry-run       # observe, plan, check; changes nothing
+sudo manyfw apply -f manyfw.toml --experimental                 # shows the review, then a one-time token
+```
+
+This is still the experimental, disposable-KVM-guest path (it changes nothing
+about the `--experimental` requirement or the guest check), not a host
+protection claim.
+
 `--bind` ties the bundle to the ManyFW state you reviewed; Apply refuses it if
 that state changed. `manyfw recover --rollback <id>` retries a rollback after
 you fix what blocked it.

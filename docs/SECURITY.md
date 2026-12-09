@@ -120,6 +120,23 @@ may reroute traffic onto them; a deny planned from rules observed without
 their statements (a flat projection) is refused, and an OUTPUT allow is
 refused by any route-changing write of its traffic on OUTPUT.
 Apply prints the OUTPUT warnings to stderr before the transaction starts.
+Observed Apply (#65 stage 6; still experimental and disposable-guest only):
+`plan -f POLICY --observe` and `apply -f POLICY` observe the host themselves.
+The only process that runs `nft --check` is ManyFW, for two purposes: the
+capability probe (a batch that creates one throwaway `inet manyfw_probe_<digits>`
+table, never committed; a table of that name already present is refused and
+never touched) and `apply --dry-run`'s validation of the change. Neither can
+mutate. A hook (INPUT, OUTPUT, prerouting, postrouting) with no foreign base
+chain is accepted as the place for ManyFW's chain only on a four-part proof: the
+nftables listing fully read with no `ip`, `ip6` or `inet` base chain on it (a
+chain with base attributes and no readable hook counts for every hook),
+iptables-legacy inactive or readable with none on it, and the probe having
+accepted ManyFW's chain there. Apply repeats that same proof on the live capture
+it binds, in nftables and in iptables-legacy, and refuses a plan that relied on a
+bare hook when a foreign chain has appeared; recovery never repeats it. A failed
+iptables frontend dump leaves its family unobserved and blocks plans in it. For
+a policy, the review of what Apply is about to do is shown before the
+transaction starts.
 Schema v2 `[[nat]]` entries (#65 stage 4, IPv4 only) are written only in the
 v2 layout's own nat chains of `inet manyfw` (`dstnat` on prerouting at -110,
 `srcnat` on postrouting at 90, before Docker's -100 and 100); each `dnat` or

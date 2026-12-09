@@ -83,8 +83,25 @@ V2_DOCKER_SOURCE_RECOVERY = {'v2_docker_source_timeout_rollback',
                              'v2_docker_source_never_deletes',
                              'v2_docker_source_namespace_chain_withheld',
                              'v2_docker_source_checkpoint_rollback'}
+# Issue #65 stage 6: the product observes the host itself. `plan -f POLICY
+# --observe` on a bare host plans INPUT, OUTPUT, NAT and the forward default
+# on hooks it proved have no foreign base chain, and changes nothing;
+# `apply -f POLICY` on that host is in force, confirmed, and a second Apply left
+# unconfirmed rolls back; `apply -f POLICY --dry-run` is read-only; a
+# `docker run -p` published service is allowed under the forward default next
+# to an unlabelled publishing container the default closes, in both Docker
+# modes. The shard's nft batch archive holds the check-only batches of the
+# capability probe (CHECK-PROBE) and of the dry run's change (CHECK-OWNED).
+OBSERVED_APPLY_RECOVERY = {'observed_plan_bare_host_hooks_absent',
+                           'observed_apply_bare_host_confirm_and_rollback',
+                           'observed_apply_docker_published_allow_iptables',
+                           'observed_apply_docker_published_allow_nftables',
+                           'observed_plan_dry_run_is_read_only'}
+OBSERVED_APPLY_MARK = 'observed_plan_bare_host_hooks_absent'
+CHECK_ONLY_TAGS = ('CHECK-PROBE ', 'CHECK-OWNED ')
 RECOVERY = (SEAM3_RECOVERY | ISSUE55_RECOVERY | V2_FORWARD_RECOVERY
-            | V2_OUTPUT_RECOVERY | V2_NAT_RECOVERY | V2_DOCKER_SOURCE_RECOVERY) | set('''partial_apply ambiguous_apply_commit_recovered cli_kill_after_batch
+            | V2_OUTPUT_RECOVERY | V2_NAT_RECOVERY | V2_DOCKER_SOURCE_RECOVERY
+            | OBSERVED_APPLY_RECOVERY) | set('''partial_apply ambiguous_apply_commit_recovered cli_kill_after_batch
 cli_kill_before_commit_kills_submitter
 ssh_loss_and_recovery successful_confirmation rollback_failure_and_retry
 ambiguous_rollback_commit_retry corrupt_checkpoint_refusal_and_retry
@@ -676,6 +693,13 @@ def recovery_shards(evidence, roots, inventory, expected_commit=None):
             # A shard's gate reports exactly the marks the plan assigns to it.
             require(set(reported) == owned | {'harness_completion'},
                     'recovery shard reports marks other than its own: ' + shard)
+        if OBSERVED_APPLY_MARK in owned:
+            # The guest that observed the host archived both kinds of
+            # check-only batch (the shim tags what it saw).
+            batches = evidence.read(root, 'production-nft-batches.txt').splitlines()
+            for tag in CHECK_ONLY_TAGS:
+                require(any(line.startswith(tag) for line in batches),
+                        'observed-apply evidence holds no ' + tag.strip() + ' nft batch')
         covered |= owned
         metadata = pairs(line.split('=', 1) for line in evidence.read(root, 'metadata.txt').splitlines())
         require(metadata.get('recovery_shard', plan.ALL) == shard,

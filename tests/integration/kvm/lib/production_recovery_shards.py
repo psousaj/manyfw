@@ -43,6 +43,7 @@ STAGES = (
     "native-drift",
     "native-reboot-restore",
     "native-v2-forward",
+    "native-observed-apply",
     "iptables-ip-change",
     "iptables-timeout",
     "iptables-drift",
@@ -54,6 +55,7 @@ STAGES = (
     "concurrent-external",
     "legacy-readable",
     "managers",
+    "observed-apply",
 )
 
 # `native-mode` brackets the stages of Docker's native nftables mode: it
@@ -161,6 +163,22 @@ SHARDS = {
             "v2_docker_source_healthy_watcher_continuous", "v2_docker_source_never_deletes",
             "v2_docker_source_namespace_chain_withheld",
             "v2_docker_source_checkpoint_rollback",
+        ),
+    },
+    # ~6 min: observed Apply (#65 stage 6), where the product observes the host
+    # itself (`plan -f POLICY --observe`, `apply -f POLICY`). It starts from a
+    # fresh guest with no baseline plan: the bare-host scenarios need an empty
+    # ruleset, which they establish and assert themselves (Docker disabled and
+    # the guest rebooted). Its nftables scenario is the `native-observed-apply`
+    # stage of Docker's native bracket (`native-mode`), which runs first.
+    "observed-apply": {
+        "stages": ("native-mode", "native-observed-apply", "observed-apply"),
+        "scenarios": (
+            "observed_apply_docker_published_allow_nftables",
+            "observed_plan_bare_host_hooks_absent",
+            "observed_apply_bare_host_confirm_and_rollback",
+            "observed_plan_dry_run_is_read_only",
+            "observed_apply_docker_published_allow_iptables",
         ),
     },
 }

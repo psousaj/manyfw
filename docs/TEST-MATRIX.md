@@ -436,14 +436,15 @@ order, and that the shards agree with the suite and the gate.
 | `docker-forward-recovery` | 20 + `no_global_or_table_flush` | Docker iptables baseline (`docker_iptables`, `docker_forward_drop_iptables`); native nftables mode: container churn, `forward-check` drift, reboot restore, schema v2 FORWARD default and wildcard; iptables mode: IP change, drift, schema v2 FORWARD default and wildcard |
 | `v2-output-nat-coexistence` | 22 + `no_global_or_table_flush` | Schema v2 OUTPUT and NAT, issue #55 conflict analysis (Docker published port, foreign drop, UFW, firewalld), external-manager divergence, readable iptables-legacy, UFW and firewalld coexistence and reload |
 | `v2-docker-source` | 10 + `no_global_or_table_flush` | Schema v2 `docker:` sources and docker-sync: timeout and checkpoint rollback, recreate/readdress/reuse, daemon stop, service stop and kill expiry, the healthy-watcher minute-long probe, never-deletes, and the namespace chain (about a minute more, so this shard runs about as long as `core`) |
+| `observed-apply` | 5 + `no_global_or_table_flush` | Observed Apply (#65 stage 6): the product observes the host itself, with a policy file and no harness bundle builder. A bare host (Docker disabled and the guest rebooted, so the ruleset is empty) for `plan -f --observe`, `apply -f` with a confirmation and a rollback at the deadline, and `apply -f --dry-run`; then a `docker run -p` published service in Docker's iptables and (inside the native bracket) native nftables modes, with an unlabelled publishing container. About 6 minutes. It starts from a fresh guest with no baseline plan, because its bare-host scenarios need an empty ruleset |
 
 Every scenario and assertion runs exactly as in the single-guest suite
 (`run-suite.sh production-recovery` without a shard still runs every stage in
 one guest). A shard sets up inside its own guest everything its scenarios need:
 a fresh guest with Docker, the candidate binary, the recovery supervisor and
-the nft shim, then (for every shard but `core`) an Apply and confirmation of the
+the nft shim, then (for every shard but `core` and `observed-apply`) an Apply and confirmation of the
 suite's v1 baseline plan, which the monolithic run's earlier scenarios leave in
-place and the later ones plan against or restore; the two shards that use
+place and the later ones plan against or restore; the three shards that use
 Docker's native nftables mode each switch to it and restore it themselves
 (`docker_native_nftables` is marked by one of them). `no_global_or_table_flush`
 is marked by every shard, because each guest's own nft batch log is validated.
@@ -1047,6 +1048,29 @@ the suite's cleanup) so the containers survive the daemon stop.
 | `v2_docker_source_never_deletes` | production-recovery | The unit has no `ExecStopPost=`, `docker-sync --flush` is a usage error, and neither the whole journal of the service nor (by the production batch validator) any archived nft batch holds a delete, an emptying, or a flush; the journal does show submitted adds (the check can see one) | Pending |
 | `v2_docker_source_namespace_chain_withheld` | production-recovery | With docker-sync healthy and the allowed container (web) admitted, M (`--network container:<web>`, web's identity label) and S (`--network container:<M>`, another identity label) are started and M is stopped: S stays in web's namespace, which only the namespace inode shows. docker-sync's journal says why it stops renewing (`not renewing`/`not admitting` ... `network namespace`), the pair empties by expiry (within the 50 s wait: the lease plus a margin; nothing is deleted), web's connections to the allowed host service and backend are denied, and `forward-check` is `unknown` or `drifted` (exit 1), never in sync. Evidence that the identity was read on this guest: `manyfw discover` JSON with the same `netns` (device and inode, no `netns_gap`) for web and S, equal to the guest's own `stat -L` of `/proc/<pid>/ns/net` (inode compared), and each process's `/proc/<pid>/cgroup` line, which must name the full container ID (`...-identity-*-cgroup.txt`, `-ns-net.txt`, `-namespace-identity.json`). With S and M removed web is admitted again and the probes hold | Pending |
 | `v2_docker_source_checkpoint_rollback` | production-recovery | With the plan confirmed (the checkpoint now declares the set), the v1 baseline left unconfirmed removes the set while pending; at its deadline the confirmed table is restored with the set declared and its rules, equal to the confirmed listing with the set's elements excluded (the checkpoint never holds them), and docker-sync refills it; the suite then returns to its v1 baseline | Pending |
+| `observed_plan_bare_host_hooks_absent` | production-recovery (`observed-apply`) | Docker disabled and the guest rebooted, the ruleset, iptables and interfaces asserted empty (established if not); `sudo manyfw plan -f POLICY --observe` plans INPUT, OUTPUT, NAT and the forward default with `hooks_without_foreign_chains` recorded for all five hooks, `owned_table` absent and INPUT named `manyfw-input-v4/v6`; the ruleset is unchanged, no transaction or arm record changed, no `manyfw_probe_*` table remains, and the shim archived a CHECK-PROBE batch | Pending |
+| `observed_apply_bare_host_confirm_and_rollback` | production-recovery (`observed-apply`) | On that bare host `apply -f POLICY --experimental` reports `plan_source: policy` and its operations by chain; the allowed port answers its source only, the other port and source are closed (positive controls first), and a new SSH connection works, pending and confirmed; the owned table has the five base chains; a second Apply left unconfirmed is in force, then rolls back at its deadline to the confirmed table exactly | Pending |
+| `observed_plan_dry_run_is_read_only` | production-recovery (`observed-apply`) | With the confirmed bare-host policy in force, `apply -f POLICY --dry-run` reports `would_apply` from the policy (`policy_observation` first, `nft_check` passed); the normalized ruleset, the owned table and the transaction and arm records are unchanged, no probe table remains, and the shim archived a CHECK-PROBE and a CHECK-OWNED batch | Pending |
+| `observed_apply_docker_published_allow_iptables` / `_nftables` | production-recovery (`observed-apply`; the nftables one in Docker's native bracket) | A `docker run -p` labelled service allowed by a v2 rule through `apply -f POLICY` (no bundle builder), beside an UNLABELLED publishing container: the plan lists it as `container:<id>` closed, the allowed port is reachable from the planned source only, the unlabelled one from nobody (positive controls first), Docker's iptables and foreign nftables state unchanged | Pending |
+
+The `observed-apply` judgements are `lib/observed-plan.py`, tested offline by
+`evidence/test_observed_plan.py`; the shim and validator by
+`evidence/test_nft_check_batches.py` (probe, owned-change and production
+grammars, mislabelled batches, a probe + owned dry run + real transaction
+archive, checks alone, overlapping writers). Local coverage of the stage-6
+cross-family audit: `a_chain_with_base_attributes_but_no_hook_is_unreadable_never_a_user_chain`
+(H4), `a_failed_iptables_family_is_carried_into_the_product_candidate_both_pairings`
+(H2), `a_bare_output_hook_is_refused_live_for_a_legacy_only_chain_on_it` and
+`a_bare_nat_hook_is_refused_live_for_a_legacy_only_chain_on_it` (H3),
+`an_anonymous_overlapping_publication_is_drift_in_every_mode_and_for_allows` (H1),
+`a_deny_default_needs_publication_completeness_without_any_docker_selector` (M1),
+`a_complete_collection_with_a_gap_is_not_complete_except_identities` (M2),
+`a_policy_review_is_flushed_before_apply_starts_and_never_holds_the_token` (M3),
+`a_v1_input_zone_source_with_exact_interfaces_is_planned_on_the_input_probe` (M5),
+`apply_s_report_for_an_old_bundle_differs_from_before_by_two_additive_fields` (a),
+`iptables_legacy_state_that_changes_during_a_capture_is_inconsistent` (b),
+`a_colliding_probe_table_is_refused_and_never_cleaned_up` and
+`a_probe_table_that_appears_is_a_mutation_whatever_the_check_said` (c).
 
 The service marks cover audit H1 (a stale element admits) under the owner
 decision of 2026-12-09 that nothing deletes an element: the stop, the kill,
