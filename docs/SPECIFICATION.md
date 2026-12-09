@@ -1189,8 +1189,12 @@ set logic does not use it), lists only the containers that can hold an address
 (a status filter at Docker for running, paused and restarting, and the same
 filter again on the summary's state; a summary naming no state is inspected),
 and inspects them concurrently, 8 at a time, each call within 2 s and the whole
-listing and inspection within 3 s (60% of the age bound), with the network
-listing and the link dumps as before. An inspection that fails, times out, or
+within 3 s (60% of the age bound): the budget covers the container listing, the
+inspections and the network listing (which gets what is left of it, at most 2 s,
+and is a timeout, so a gap, when nothing is left); the link dumps are local
+netlink reads outside it. Each worker thread has its own connection and runtime,
+dropped when its work is done. Namespace identities are read for each running or
+paused container as described above. An inspection that fails, times out, or
 is not started in time is an inspection failure: an evidence gap that withholds
 (nothing is admitted or renewed from that observation, and `forward-check` is
 `unknown`), never read as the container's absence. A container listed as
@@ -1209,6 +1213,10 @@ collecting Docker every second. An element of an owned set with more than the
 30-second timeout left cannot have been created by docker-sync: it can only be
 a foreign write into the set, so docker-sync refuses the step (nothing is
 submitted, the element is untouched) and `forward-check` reports `drifted`.
+Residual: a writer with root can put such an element there, and docker-sync then
+stops renewing (fail closed: nothing is admitted or renewed from that table
+until the element expires, however long that is); this is availability, and
+docker-sync still never deletes or shortens it.
 
 **Element lifetime is kernel-enforced and observation-anchored** (audit): every
 element is created as `{"elem":{"val":<address>,"timeout":N}}`. N is the lease:
@@ -1312,9 +1320,12 @@ recovery worker's deadline-driven rollback polls the lock, so docker-sync
 cannot starve either.
 
 **Discovery format (not policy behaviour).** Docker discovery now serializes
-two more things: each container's names (without the leading `/`; omitted
-when a container has none, so a snapshot without them serializes as before) and
-each network's Docker ID. They are observation fields: the discovery JSON a
+three more things: each container's names (without the leading `/`; omitted
+when a container has none, so a snapshot without them serializes as before),
+each running or paused container's network namespace identity (`netns`: the
+device and inode of its `/proc/<pid>/ns/net`, omitted when not collected) or
+the reason it could not be identified (`netns_gap`), and each network's Docker
+ID. They are observation fields: the discovery JSON a
 build emits carries them and the input fingerprint of a freshly built bundle
 binds them, so a bundle built before an upgrade is stale against live
 discovery (re-plan, bind, and Apply), exactly as for any other observed field.
@@ -1322,9 +1333,11 @@ They change no emitted rule: for every v1 and v2 scenario the plan (operations,
 explanations, diagnostics) is identical with them observed or not, the input
 fingerprint aside
 (`container_names_change_the_input_fingerprint_and_nothing_emitted`,
-`network_ids_change_the_input_fingerprint_and_nothing_emitted`). Only a
+`network_ids_change_the_input_fingerprint_and_nothing_emitted`, the first also
+with every container in one namespace and with namespace reasons). Only a
 `docker:` source reads them: names to resolve `--network container:<name>`,
-IDs to bind a planned network to the one Docker has.
+namespace identities to group sharers, IDs to bind a planned network to the one
+Docker has.
 
 **Upgrade handoff (any `docker-sync` build change).** Stop the running
 watcher before installing the new binary (`systemctl stop
@@ -1379,10 +1392,35 @@ an exact container name (Docker's names, collected at discovery, without the
 leading `/`), else an ID prefix of at least four characters; never a service
 label or replica key, which name no container. An ambiguous target joins the
 sharer to every candidate, and a paused or restarting container (it keeps its
-namespace) stays in the graph as an intermediate node. A running sharer whose
-target names no observed container is missing evidence: unless the target is a
-full 64-character ID or every observed container reported its names (proof it
-is not one of ours), every container of the identity is withheld and
+namespace) stays in the graph as an intermediate node. **Network namespaces
+are grouped exactly, by the namespace itself**: Docker joins a `container:`
+target through the target's process, so in web <- M (`container:web`) <- S
+(`container:M`, another identity) S stays in web's namespace after M stops, is
+renamed, or is removed, which no `HostConfig` name shows. For every running or
+paused container that has a namespace of its own the Docker adapter reads the
+device and inode of `/proc/<State.Pid>/ns/net` (as root, in the initial pid
+namespace; in docker-sync's collection and in the planner's, Apply's and
+`forward-check`'s discovery alike) and the observation carries it. Containers
+with the same identity are sharers whatever their network modes say
+(host-network containers excepted: the host namespace says nothing); a sharer
+of another or an unestablished identity refuses the source at planning and
+Apply and withholds the address in docker-sync, and is `drifted` in
+`forward-check`. The pid Docker reports can be reused between its inspection
+and the read, so the process must still be the container's: its cgroup names the
+container's full ID, and its start time (field 22 of `/proc/<pid>/stat`) is the
+same before and after the namespace is read. A running or paused container
+whose namespace cannot be identified (pid 0 or none reported, `/proc`
+unreadable, a process that is not the container's, a changed start time) is an
+evidence gap (nothing is admitted or renewed, Apply refuses, `forward-check` is
+`unknown`); a restarting container holds no namespace now and is not read (its
+sharers hold the namespace through their own processes and are read). The
+network modes still add their edges (an older snapshot has only those), and
+three things the namespace cannot settle are evidence gaps too: **any running,
+paused, or restarting sharer whose `container:` target does not resolve to a
+container that currently holds a namespace** (unlisted, stopped, renamed,
+removed: docker-sync's filtered listing and the full discovery agree), and a
+sharer whose own namespace differs from its target's (Docker's claim and `/proc`
+disagree). In every gap every container of the identity is withheld and
 `forward-check` is `unknown`. A container whose identity Docker reports as conflicting or
 duplicated counts as another identity throughout its connected namespace,
 whatever label selected it, so the whole namespace is withheld (an unaffected

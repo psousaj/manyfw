@@ -330,6 +330,31 @@ pub struct ContainerObservation {
     /// omit it, and then a name target cannot be resolved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
+    /// The identity of the container's network namespace: the device and
+    /// inode of `/proc/<State.Pid>/ns/net`, read as root in the initial pid
+    /// namespace by the Docker adapter for a running or paused container
+    /// (#65 stage-5 round-6 audit). Containers with the same identity share a
+    /// namespace, whatever their `HostConfig` says: Docker joins a
+    /// `container:` target through the target's process, so a sharer outlives
+    /// the target's stopping, renaming, or removal in the same namespace.
+    /// `None` when it was not collected (an older snapshot, a container with
+    /// no namespace of its own); then only the network mode is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netns: Option<NetnsIdentity>,
+    /// Why the namespace of a running or paused container could not be
+    /// identified (no pid, `/proc` unreadable, the process is not the
+    /// container's, a changed start time): an evidence gap for every
+    /// consumer that needs exact namespace sharing (`docker:` sources).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netns_gap: Option<String>,
+}
+
+/// The identity of a network namespace: the device and inode of its nsfs
+/// file (`stat` of `/proc/<pid>/ns/net`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NetnsIdentity {
+    pub dev: u64,
+    pub ino: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,6 +507,10 @@ pub struct ContainerRecord {
     /// The container's names as Docker reports them (inspection and listing),
     /// with or without the leading `/`.
     pub names: Vec<String>,
+    /// The network namespace identity the adapter read, and why it could not
+    /// (see [`ContainerObservation::netns`]).
+    pub netns: Option<NetnsIdentity>,
+    pub netns_gap: Option<String>,
 }
 
 /// Labels allowlisted by the Docker adapter before they cross the core boundary.
@@ -927,6 +956,8 @@ fn project(
         observed_endpoints,
         addresses,
         names: container_names(&record.names),
+        netns: record.netns,
+        netns_gap: record.netns_gap.clone(),
     })
 }
 

@@ -663,6 +663,8 @@ fn attach_docker_endpoint(input: &mut PlannerInput, mechanism: docker::Publicati
     docker_observation
         .containers
         .push(docker::ContainerObservation {
+            netns: None,
+            netns_gap: None,
             names: Vec::new(),
             addresses: Vec::new(),
             logical_identity: Some(docker::LogicalIdentity {
@@ -731,6 +733,8 @@ fn planner_golden_input(name: &str) -> PlannerInput {
             docker_observation
                 .containers
                 .push(docker::ContainerObservation {
+                    netns: None,
+                    netns_gap: None,
                     names: Vec::new(),
                     addresses: Vec::new(),
                     logical_identity: Some(docker::LogicalIdentity {
@@ -3927,6 +3931,8 @@ fn v2_deny_default_lists_the_publications_it_closes() {
 
 fn host_network_container() -> docker::ContainerObservation {
     docker::ContainerObservation {
+        netns: None,
+        netns_gap: None,
         names: Vec::new(),
         addresses: Vec::new(),
         logical_identity: Some(docker::LogicalIdentity {
@@ -4655,6 +4661,8 @@ fn closures_use_one_attachment_at_a_time_and_the_emitted_rule_order() {
     // Two attachments: 172.20.0.5 on `front` (br-front), 172.21.0.5 on
     // `back` (br-back).
     docker.containers = vec![ContainerObservation {
+        netns: None,
+        netns_gap: None,
         names: Vec::new(),
         addresses: Vec::new(),
         logical_identity: Some(LogicalIdentity {
@@ -4818,8 +4826,8 @@ mod docker_source;
 mod nat;
 mod output;
 
-/// Discovery now serializes each container's names (when it has any), which
-/// changes the input fingerprint of a freshly built bundle. Names are only
+/// Discovery now serializes each container's names and network namespace
+/// identity (when it has any), which changes the input fingerprint of a freshly built bundle. Names are only
 /// read by the `container:<name>` namespace resolution of a `docker:` source;
 /// for every other scenario they change nothing a plan emits: v1 and v2 plans
 /// are identical (operations, explanations, diagnostics) with the names
@@ -4828,10 +4836,18 @@ mod output;
 /// specification as an observation format change, not policy behaviour).
 #[test]
 fn container_names_change_the_input_fingerprint_and_nothing_emitted() {
-    let with_names = |input: PlannerInput| {
+    // Names, and the network namespace identity of every container (all in ONE
+    // namespace in the second variant: for a policy with no `docker:` source
+    // nothing reads sharing, so it still emits the same).
+    let with_names = |input: PlannerInput, one_namespace: bool| {
         let mut docker = input.observation.docker();
-        for container in &mut docker.containers {
+        for (index, container) in docker.containers.iter_mut().enumerate() {
             container.names = vec![format!("name-{}", container.instance.id)];
+            container.netns = Some(docker::NetnsIdentity {
+                dev: 4,
+                ino: if one_namespace { 1 } else { 100 + index as u64 },
+            });
+            container.netns_gap = (index % 2 == 1).then(|| "gap-text-never-emitted".into());
         }
         PlannerInput {
             observation: snapshot::ObservationSnapshot::compose(docker, input.observation.host()),
@@ -4872,15 +4888,18 @@ fn container_names_change_the_input_fingerprint_and_nothing_emitted() {
     let mut fingerprints_changed = 0;
     for (name, input) in inputs {
         let plain = Planner::plan(&input);
-        let named_input = with_names(input.clone());
+        let named_input = with_names(input.clone(), false);
         let named = Planner::plan(&named_input);
         assert_eq!(emitted(&plain), emitted(&named), "{name}");
-        assert!(
-            !serde_json::to_string(&named.operations)
-                .unwrap()
-                .contains("name-"),
-            "{name}: an operation carries a container name"
-        );
+        let one = Planner::plan(&with_names(input.clone(), true));
+        assert_eq!(emitted(&plain), emitted(&one), "{name}: one namespace");
+        for plan in [&named, &one] {
+            let operations = serde_json::to_string(&plan.operations).unwrap();
+            assert!(
+                !operations.contains("name-") && !operations.contains("gap-text"),
+                "{name}: an operation carries a container name or a namespace reason"
+            );
+        }
         if !input.observation.docker().containers.is_empty() {
             with_containers += 1;
             let fingerprint = |plan: &DiagnosticPlan| {
@@ -4894,14 +4913,15 @@ fn container_names_change_the_input_fingerprint_and_nothing_emitted() {
     assert!(with_containers > 0, "the comparison saw no container");
     // The input fingerprint binds the observation, names included.
     assert_eq!(fingerprints_changed, with_containers);
-    // A container without names serializes as it always did.
+    // A container without names or a namespace identity serializes as it
+    // always did.
     let plain_docker = serde_json::to_string(
         &v2_golden_input("v2-docker-allow-deny-default")
             .observation
             .docker(),
     )
     .unwrap();
-    assert!(!plain_docker.contains("\"names\""));
+    assert!(!plain_docker.contains("\"names\"") && !plain_docker.contains("netns"));
 }
 
 /// Discovery now serializes each Docker network's ID, which changes the input

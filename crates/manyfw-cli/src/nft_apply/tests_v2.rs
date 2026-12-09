@@ -937,6 +937,8 @@ fn published_containers(
         })
         .collect();
     ContainerObservation {
+        netns: None,
+        netns_gap: None,
         names: Vec::new(),
         addresses: Vec::new(),
         logical_identity: Some(LogicalIdentity {

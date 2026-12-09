@@ -15,6 +15,8 @@ fn container(
     attachments: &[(&str, &str)],
 ) -> docker::ContainerObservation {
     docker::ContainerObservation {
+        netns: None,
+        netns_gap: None,
         names: Vec::new(),
         logical_identity: Some(docker::LogicalIdentity {
             value: identity.into(),

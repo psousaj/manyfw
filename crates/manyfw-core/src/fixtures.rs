@@ -119,6 +119,8 @@ pub fn container_with_endpoint(
     mechanism: docker::PublicationMechanism,
 ) -> docker::ContainerObservation {
     docker::ContainerObservation {
+        netns: None,
+        netns_gap: None,
         names: Vec::new(),
         addresses: Vec::new(),
         logical_identity: Some(docker::LogicalIdentity {

@@ -10,6 +10,8 @@ fn snapshot_for_identities(identities: &[&str]) -> snapshot::ObservationSnapshot
             .iter()
             .enumerate()
             .map(|(index, identity)| docker::ContainerObservation {
+                netns: None,
+                netns_gap: None,
                 names: Vec::new(),
                 addresses: Vec::new(),
                 logical_identity: Some(docker::LogicalIdentity {
@@ -142,6 +144,8 @@ fn explain_golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::Observati
             finished_at: 20,
         },
         containers: vec![ContainerObservation {
+            netns: None,
+            netns_gap: None,
             names: Vec::new(),
             addresses: Vec::new(),
             logical_identity: Some(LogicalIdentity {
@@ -499,6 +503,8 @@ fn ipv6_host_bindings_are_bracketed_in_terminal_details() {
 #[test]
 fn non_running_container_never_produces_an_observed_runtime_path() {
     let container_for = |lifecycle, operational_status| docker::ContainerObservation {
+        netns: None,
+        netns_gap: None,
         names: Vec::new(),
         addresses: Vec::new(),
         logical_identity: None,

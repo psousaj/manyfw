@@ -11,6 +11,8 @@ fn docker_result(endpoint: docker::ObservedPublishedEndpoint) -> docker::DockerD
         completeness: docker::Completeness::Complete,
         firewall_mode: docker::DockerFirewallMode::Unknown,
         containers: vec![docker::ContainerObservation {
+            netns: None,
+            netns_gap: None,
             names: Vec::new(),
             addresses: Vec::new(),
             logical_identity: Some(docker::LogicalIdentity {

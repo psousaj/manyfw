@@ -40,6 +40,8 @@ fn container(
     attachments: &[(&str, &str)],
 ) -> docker::ContainerObservation {
     docker::ContainerObservation {
+        netns: None,
+        netns_gap: None,
         names: Vec::new(),
         logical_identity: identity.map(|value| docker::LogicalIdentity {
             value: value.into(),
@@ -533,7 +535,7 @@ fn a_network_namespace_shared_with_another_identity_is_refused_and_withheld() {
     assert!(
         plan_docker_source_sets("web", &observed(vec![lonely]), &interfaces, &addresses)
             .unwrap_err()
-            .contains("not observed")
+            .contains("not a container that currently holds a network namespace")
     );
 
     // docker-sync: planned and admitted while the web container is alone;
@@ -816,10 +818,6 @@ fn a_container_target_is_an_id_or_a_name_never_a_label_or_replica_key() {
         SetElements::Admit { elements, .. } => elements,
         other => panic!("{other:?}"),
     };
-    let both = BTreeSet::from([
-        "172.21.0.5".parse::<IpAddr>().unwrap(),
-        "172.21.0.9".parse::<IpAddr>().unwrap(),
-    ]);
     // By name: a name distinct from the service label binds the sidecar to the
     // one container that bears it, and only that one is withheld.
     let by_name = observed(vec![web(), other(), sidecar("web-main")]);
@@ -842,28 +840,30 @@ fn a_container_target_is_an_id_or_a_name_never_a_label_or_replica_key() {
         );
     }
     // A misleading label: `web` is both containers' service label and replica
-    // key but the name of neither, so the sidecar is bound to neither (it
-    // names a container that is not observed, which every observed
-    // container's reported names prove it is not one of ours).
+    // key but the name of neither, so the sidecar is bound to neither: a
+    // running sharer whose target is not a container that currently holds a
+    // namespace is missing evidence (the target may be a stopped, renamed, or
+    // removed container whose namespace the sharer still sits in), so every
+    // container of the identity is withheld, whatever names were reported.
     let misleading = observed(vec![web(), other(), sidecar("web")]);
-    assert_eq!(admitted_of(&misleading), both);
-    assert!(plan_docker_source_sets("web", &misleading, &interfaces, &addresses).is_ok());
-    // The same target with a snapshot that carries no names proves nothing:
-    // it may be one of ours, so every container of the identity is withheld.
+    assert!(admitted_of(&misleading).is_empty());
+    assert!(
+        plan_docker_source_sets("web", &misleading, &interfaces, &addresses)
+            .unwrap_err()
+            .contains("currently holds a network namespace")
+    );
+    // The same with a snapshot that carries no names.
     let mut nameless = misleading.clone();
     for container in &mut nameless.containers {
         container.names.clear();
     }
     assert!(admitted_of(&nameless).is_empty());
     assert!(plan_docker_source_sets("web", &nameless, &interfaces, &addresses).is_err());
-    // A full-length id that no observed container has is provably not ours,
-    // names or not.
+    // A full-length id that no observed container has is no exception: it may
+    // be a removed container's, and the sharer still in its namespace.
     let absent = "0".repeat(64);
-    let mut absent_target = observed(vec![web(), other(), sidecar(&absent)]);
-    for container in &mut absent_target.containers {
-        container.names.clear();
-    }
-    assert_eq!(admitted_of(&absent_target), both);
+    let absent_target = observed(vec![web(), other(), sidecar(&absent)]);
+    assert!(admitted_of(&absent_target).is_empty());
     // Docker's precedence: an exact id beats a name that is also an id prefix.
     let mut tricky = web();
     tricky.names = vec!["cccc2222".into()];
@@ -920,15 +920,36 @@ fn a_paused_intermediate_node_stays_in_the_namespace_graph() {
             "{lifecycle:?}"
         );
     }
-    // A stopped intermediate has no namespace to join: the chain is cut.
+    // A STOPPED intermediate does not cut the chain: Docker joins a target
+    // through the target's process, so S (container:M) stays in web's
+    // namespace after M stops. A running sharer whose target is not a
+    // container that currently holds a namespace is missing evidence, so web
+    // is withheld, in the full discovery (M listed as exited) ...
     let mut stopped = middle.clone();
     stopped.lifecycle = docker::LifecycleState::Exited;
     stopped.operational_status = docker::OperationalStatus::Stopped;
-    let docker = observed(vec![web, stopped, end]);
-    assert_eq!(
-        desired_set_elements(&set, &docker, &interfaces, &addresses, &[]),
-        admitted(&["172.21.0.5"])
+    let docker = observed(vec![web.clone(), stopped, end.clone()]);
+    let SetElements::Admit { elements, refused } =
+        desired_set_elements(&set, &docker, &interfaces, &addresses, &[])
+    else {
+        panic!("admits");
+    };
+    assert!(elements.is_empty(), "{refused:?}");
+    assert!(
+        refused
+            .iter()
+            .any(|reason| reason.contains("currently holds a network namespace"))
     );
+    assert!(plan_docker_source_sets("web", &docker, &interfaces, &addresses).is_err());
+    // ... and in docker-sync's filtered listing (M not listed at all): the
+    // same result, never "the target is provably not ours".
+    let filtered = observed(vec![web, end]);
+    let SetElements::Admit { elements, .. } =
+        desired_set_elements(&set, &filtered, &interfaces, &addresses, &[])
+    else {
+        panic!("admits");
+    };
+    assert!(elements.is_empty());
 }
 
 /// Both output bounds of a `docker:` source's FORWARD allow (the negative
@@ -1001,4 +1022,223 @@ fn the_two_forward_output_bounds_are_checked_in_their_own_form() {
         desired_set_elements(&set, &docker(), &interfaces, &addresses, &[zone, short]),
         "appeared after planning",
     );
+}
+
+// ---- Exact namespace grouping by the namespace's own identity (round 6). ----
+
+fn in_namespace(
+    mut container: docker::ContainerObservation,
+    dev: u64,
+    ino: u64,
+) -> docker::ContainerObservation {
+    container.netns = Some(docker::NetnsIdentity { dev, ino });
+    container
+}
+
+/// Two containers whose namespaces have the same inode are sharers, whatever
+/// their network modes say (here both claim a bridge network: no `container:`
+/// hint at all): web of one identity and a sidecar of another in one
+/// namespace are refused and withheld. Different inodes: not sharers.
+#[test]
+fn containers_in_one_namespace_are_sharers_without_any_network_mode_hint() {
+    let (interfaces, addresses) = links(101);
+    let set = planned();
+    let web = in_namespace(
+        named(
+            container(
+                Some("docker:web"),
+                "aaaa1111bbbb",
+                &[("web_net", "172.21.0.5")],
+            ),
+            &["web-main"],
+        ),
+        4,
+        4026532001,
+    );
+    let sidecar = |ino: u64| {
+        in_namespace(
+            named(
+                container(Some("docker:proxy"), "eeee3333ffff", &[]),
+                &["proxy"],
+            ),
+            4,
+            ino,
+        )
+    };
+    let admitted_with = |docker: &docker::DockerDiscoveryResult| match desired_set_elements(
+        &set,
+        docker,
+        &interfaces,
+        &addresses,
+        &[],
+    ) {
+        SetElements::Admit { elements, .. } => elements,
+        other => panic!("{other:?}"),
+    };
+    // Same inode, no hint: withheld, and the plan refuses the source.
+    let shared = observed(vec![web.clone(), sidecar(4026532001)]);
+    assert!(admitted_with(&shared).is_empty());
+    let reason = plan_docker_source_sets("web", &shared, &interfaces, &addresses).unwrap_err();
+    assert!(reason.contains("shares its network namespace"), "{reason}");
+    // Another inode: not a sharer.
+    let apart = observed(vec![web.clone(), sidecar(4026532002)]);
+    assert_eq!(
+        admitted_with(&apart),
+        BTreeSet::from(["172.21.0.5".parse::<IpAddr>().unwrap()])
+    );
+    assert!(plan_docker_source_sets("web", &apart, &interfaces, &addresses).is_ok());
+    // Same inode on another device is another namespace.
+    let mut other_device = sidecar(4026532001);
+    other_device.netns = Some(docker::NetnsIdentity {
+        dev: 5,
+        ino: 4026532001,
+    });
+    assert_eq!(
+        admitted_with(&observed(vec![web.clone(), other_device])).len(),
+        1
+    );
+    // A sharer of the same identity is no conflict.
+    let mut twin = in_namespace(
+        named(
+            container(Some("docker:web"), "cccc2222dddd", &[]),
+            &["web-twin"],
+        ),
+        4,
+        4026532001,
+    );
+    twin.addresses.clear();
+    assert_eq!(admitted_with(&observed(vec![web.clone(), twin])).len(), 1);
+    // Host-network containers all share the host's namespace and say nothing
+    // about each other: they are not sharers, and not an owner's conflict.
+    let host = |id: &str, identity: &str| {
+        let mut host = in_namespace(
+            named(container(Some(identity), id, &[]), &[id]),
+            4,
+            4026531840,
+        );
+        host.network_mode = docker::NetworkMode::Host;
+        host
+    };
+    let hosts = observed(vec![
+        web,
+        host("hhhh1111", "docker:agent"),
+        host("hhhh2222", "docker:web"),
+    ]);
+    assert_eq!(admitted_with(&hosts).len(), 1);
+}
+
+/// web <- M (container:web) <- S (container:M, another identity), then M
+/// stops: S remains in web's namespace (the inode shows it, with M gone from
+/// the listing, renamed, or removed), and every variant withholds web.
+#[test]
+fn a_sharer_that_outlives_its_target_stays_in_the_namespace_the_inode_shows() {
+    let (interfaces, addresses) = links(101);
+    let set = planned();
+    let ns = 4026532001;
+    let web = in_namespace(
+        named(
+            container(
+                Some("docker:web"),
+                "aaaa1111bbbb",
+                &[("web_net", "172.21.0.5")],
+            ),
+            &["web-main"],
+        ),
+        4,
+        ns,
+    );
+    let sharer = |target: &str| {
+        let mut sharer = in_namespace(
+            named(
+                container(Some("docker:proxy"), "eeee3333ffff", &[]),
+                &["proxy"],
+            ),
+            4,
+            ns,
+        );
+        sharer.network_mode = docker::NetworkMode::Container(target.into());
+        sharer
+    };
+    let admitted_with = |docker: &docker::DockerDiscoveryResult| match desired_set_elements(
+        &set,
+        docker,
+        &interfaces,
+        &addresses,
+        &[],
+    ) {
+        SetElements::Admit { elements, .. } => elements,
+        other => panic!("{other:?}"),
+    };
+    // M removed (never listed), renamed (the sharer still names the old
+    // name), or listed stopped: all withheld.
+    for (label, containers) in [
+        ("M removed", vec![web.clone(), sharer("tools")]),
+        (
+            "target renamed",
+            vec![web.clone(), sharer("tools-old-name")],
+        ),
+    ] {
+        assert!(admitted_with(&observed(containers)).is_empty(), "{label}");
+    }
+    // The inode alone withholds it too: a sharer naming a target that DOES
+    // resolve (another container) but sitting in web's namespace.
+    let mut elsewhere = in_namespace(
+        named(container(Some("docker:tools"), "tttt0000", &[]), &["tools"]),
+        4,
+        4026532077,
+    );
+    elsewhere.addresses.clear();
+    let mismatch = observed(vec![web.clone(), elsewhere, sharer("tools")]);
+    assert!(admitted_with(&mismatch).is_empty());
+    let reason = plan_docker_source_sets("web", &mismatch, &interfaces, &addresses).unwrap_err();
+    assert!(reason.contains("shares its network namespace"), "{reason}");
+    // The disagreement is also an evidence gap on its own.
+    let gap = shared_namespace_gap("docker:web", &mismatch).unwrap();
+    assert!(gap.contains("Docker's claim and /proc disagree"), "{gap}");
+    // A running sharer whose target is a container that holds a namespace and
+    // whose own namespace is that target's is the ordinary case: grouped.
+    let mut tools = in_namespace(
+        named(container(Some("docker:tools"), "tttt0000", &[]), &["tools"]),
+        4,
+        ns,
+    );
+    tools.network_mode = docker::NetworkMode::Container("web-main".into());
+    tools.addresses.clear();
+    let chain = observed(vec![web, tools, sharer("tools")]);
+    assert!(admitted_with(&chain).is_empty());
+}
+
+/// A running or paused container whose namespace could not be identified
+/// (`netns_gap`) is an evidence gap for the whole observation: docker-sync
+/// withholds, and Apply's admission and forward-check refuse or say `unknown`
+/// through the same gap as an uninspectable container.
+#[test]
+fn a_container_whose_namespace_could_not_be_identified_is_an_evidence_gap() {
+    let (interfaces, addresses) = links(101);
+    let set = planned();
+    let web = named(
+        container(
+            Some("docker:web"),
+            "aaaa1111bbbb",
+            &[("web_net", "172.21.0.5")],
+        ),
+        &["web-main"],
+    );
+    let mut unreadable = named(container(Some("docker:other"), "oooo9999", &[]), &["other"]);
+    unreadable.netns_gap = Some("/proc/4242/ns/net is unreadable: Permission denied".into());
+    let docker = observed(vec![web.clone(), unreadable]);
+    let reason = namespace_evidence_gap(&docker).unwrap();
+    assert!(
+        reason.contains("oooo9999") && reason.contains("Permission denied"),
+        "{reason}"
+    );
+    assert!(namespace_evidence_gap(&observed(vec![web.clone()])).is_none());
+    let SetElements::Withhold { reason } =
+        desired_set_elements(&set, &docker, &interfaces, &addresses, &[])
+    else {
+        panic!("withholds");
+    };
+    assert!(reason.contains("could not be identified"), "{reason}");
+    // Planning reads proven sharing only (as for an uninspectable container);
+    // Apply's admission and docker-sync refuse or withhold on the gap.
 }

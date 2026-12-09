@@ -150,6 +150,8 @@ pub(crate) fn listing(plan: &TransactionPlan) -> Value {
 
 pub(crate) fn container(identity: &str, id: &str, address: &str) -> ContainerObservation {
     ContainerObservation {
+        netns: None,
+        netns_gap: None,
         names: Vec::new(),
         logical_identity: Some(LogicalIdentity {
             value: identity.into(),
@@ -2636,4 +2638,86 @@ fn an_element_that_outlives_the_timeout_refuses_the_step() {
     );
     let found = over_timeout_element(&pair(&[], &[("10.0.0.2", Some(31))])).unwrap();
     assert!(found.contains("10.0.0.2") && found.contains("_b") && found.contains("31 s"));
+}
+
+// ---- Exact network namespaces: the audit's chain, in docker-sync's listing. ----
+
+/// The renewal of web's address stops (nothing deleted) when a sharer of
+/// another identity sits in its namespace: by inode with no network-mode hint,
+/// through a `container:` target that is no longer listed (docker-sync's
+/// filtered listing omits a stopped middle container), through a target that
+/// does not hold a namespace, and when a namespace could not be identified.
+#[test]
+fn a_sharer_in_web_s_namespace_stops_the_renewal_however_it_is_found() {
+    use manyfw_core::docker::NetnsIdentity;
+    let identified = |mut container: ContainerObservation, ino: u64| {
+        container.netns = Some(NetnsIdentity { dev: 4, ino });
+        container
+    };
+    let sidecar = |network_mode: NetworkMode| {
+        let mut sidecar = container("docker:proxy", "c-proxy", "172.21.0.5");
+        sidecar.addresses.clear();
+        sidecar.network_mode = network_mode;
+        sidecar
+    };
+    // 1. The same inode, a bridge network mode: no `container:` hint at all.
+    assert_not_renewed("same inode, no hint", Fake::new(), move |state| {
+        state.docker.containers[0] = identified(state.docker.containers[0].clone(), 4026532001);
+        state.docker.containers.push(identified(
+            sidecar(NetworkMode::Custom("web_net".into())),
+            4026532001,
+        ));
+    });
+    // 2. web <- M (container:web) <- S (container:M), M stopped: docker-sync's
+    // filtered listing has web and S only. S's target does not resolve.
+    assert_not_renewed("stopped middle of a chain", Fake::new(), move |state| {
+        state.docker.containers[0] = identified(state.docker.containers[0].clone(), 4026532001);
+        state.docker.containers.push(identified(
+            sidecar(NetworkMode::Container("tools".into())),
+            4026532001,
+        ));
+    });
+    // 3. The target named by the sharer was renamed or removed: the same.
+    assert_not_renewed("target renamed or removed", Fake::new(), move |state| {
+        state
+            .docker
+            .containers
+            .push(sidecar(NetworkMode::Container("old-name".into())));
+    });
+    // 4. A container whose namespace could not be identified.
+    assert_not_renewed("unreadable namespace", Fake::new(), move |state| {
+        let mut other = sidecar(NetworkMode::Custom("web_net".into()));
+        other.netns_gap = Some("/proc/9/ns/net is unreadable (Permission denied)".into());
+        state.docker.containers.push(other);
+    });
+    // The log says why.
+    let fake = Fake::new();
+    run(&fake, vec![Ok(VecDeque::new())]);
+    fake.advance(secs(20));
+    fake.0
+        .borrow_mut()
+        .docker
+        .containers
+        .push(sidecar(NetworkMode::Container("tools".into())));
+    fake.sync();
+    assert!(fake.logged("currently holds a network namespace"));
+    // Control: a sharer in ANOTHER namespace, with a resolvable target that
+    // holds one, is no conflict and web is renewed.
+    let fake = Fake::new();
+    run(&fake, vec![Ok(VecDeque::new())]);
+    fake.advance(secs(20));
+    {
+        let mut state = fake.0.borrow_mut();
+        state.docker.containers[0] = identified(state.docker.containers[0].clone(), 4026532001);
+        state.docker.containers.push(identified(
+            sidecar(NetworkMode::Custom("web_net".into())),
+            4026532099,
+        ));
+    }
+    fake.sync();
+    assert_eq!(
+        fake.b(),
+        addresses(&["172.21.0.5"]),
+        "renewed into the twin"
+    );
 }

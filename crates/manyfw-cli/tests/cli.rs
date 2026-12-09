@@ -391,14 +391,16 @@ fn docker_sync_requires_watch_and_the_enforcement_environment_and_has_no_flush()
             .expect("run manyfw docker-sync");
         assert_eq!(output.status.code(), Some(2), "{args:?}");
     }
-    // The help states the contract: only adds, no flush.
+    // The help states the contract: only creates, no flush.
     let help = Command::new(env!("CARGO_BIN_EXE_manyfw"))
         .args(["docker-sync", "--help"])
         .output()
         .expect("run manyfw docker-sync --help");
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("only ever"), "{help}");
-    assert!(help.contains("never deletes or flushes"), "{help}");
+    assert!(help.contains("CREATES"), "{help}");
+    assert!(!help.contains("ADDS"), "{help}");
+    assert!(help.contains("deletes, updates, or flushes"), "{help}");
     assert!(!help.contains("--flush  "), "{help}");
     // SAFETY: geteuid reads the calling process' effective UID.
     if unsafe { libc::geteuid() } == 0 {

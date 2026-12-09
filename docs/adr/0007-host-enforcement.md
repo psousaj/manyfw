@@ -1104,7 +1104,8 @@ version bump (0.5.0, #59).
   the age is the only slack. (2) `container:<target>` resolves by exact ID,
   exact name, then ID prefix (>= 4), never by service label or replica key;
   paused and restarting containers stay in the namespace graph; an unplaced
-  running sharer withholds the identity unless provably not ours. (3) One
+  running sharer withholds the identity (round 6 removed the "unless
+  provably not ours" exception). (3) One
   check distinguishes drift (Apply refuses, `forward-check` drifted) from an
   evidence gap (Apply refuses, `forward-check` unknown). (4) Upgrades stop the
   watcher first; a watcher whose executable was replaced exits non-zero
@@ -1286,6 +1287,43 @@ version bump (0.5.0, #59).
   - *Discovery format (N6).* `ContainerObservation.names` and each network's ID
     are serialized and bound into the input fingerprint; no emitted rule
     changes (tested for every v1 and v2 scenario).
+- **Exact network-namespace grouping (round 6; coordinator under the
+  owner's delegation, 2026-12-09).** A same-family audit found that web <- M
+  (`container:web`) <- S (`container:M`, another identity) leaves S in web's
+  namespace after M stops, because Docker joins a `container:` target through
+  the target's process: the full discovery treated the stopped M as "joins
+  nothing", and docker-sync's filtered listing (no stopped containers) made M
+  unresolved and then provably "not ours", so web was admitted; a renamed or
+  removed target behaved the same. The old test asserting that result was
+  wrong and is inverted. Decided: (1) the Docker adapter reads the device and
+  inode of `/proc/<State.Pid>/ns/net` for every running or paused container
+  with its own namespace (a host-network container's says nothing, a
+  restarting one holds none now), as root in the initial pid namespace, in
+  both docker-sync's collection and the planner's, Apply's and forward-check's
+  discovery; core stays pure and receives it in the observation
+  (`netns`, or the reason it could not be read, `netns_gap`). Containers with
+  one identity are sharers whatever their network modes say. The pid can be
+  reused between Docker's inspection and the read, so the process must still be
+  the container's (its cgroup names the container's full ID, and its start
+  time is unchanged across the read); pid 0, an unreadable `/proc`, a foreign
+  process or a changed start time is an evidence gap (nothing admitted or
+  renewed, Apply refuses, forward-check `unknown`). A restarting container
+  with pid 0 holds no namespace and is not a gap: its sharers hold the
+  namespace through their own processes and are read (a deliberate narrowing
+  of "pid 0 is a gap" so one crash-looping container does not withhold every
+  `docker:` source on a host). (2) Whatever the namespaces say, any running,
+  paused, or restarting sharer whose `container:` target does not resolve to a
+  container that currently holds a namespace (unlisted, stopped, renamed,
+  removed) is an evidence gap, and so is a sharer whose namespace differs from
+  its target's; `unresolved_target_is_excluded` is deleted, so a full ID or
+  reported names no longer prove a target "not ours". (3) docker-sync's 3 s
+  collection budget covers the container listing, the inspections and the
+  network listing (link dumps are local netlink reads outside it); each worker
+  owns and drops its engine (no thread-local). A root writer's over-long
+  element in an owned set stops renewals until it expires: fail closed.
+  Discovery JSON and input fingerprints gain `netns`/`netns_gap` (an
+  observation format change; emitted rules unchanged, tested with every
+  container in one namespace and with reasons set).
 - A foreign translation added later on a ManyFW NAT port is shadowed by
   ManyFW and visible only through `status`.
 - Cloud security groups, upstream NAT, re-injection/VRF (#55 decision 4) and

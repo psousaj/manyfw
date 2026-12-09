@@ -130,6 +130,8 @@ fn golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::ObservationSnapsh
         )
         .collect::<Vec<_>>();
     docker_observation.containers.push(ContainerObservation {
+        netns: None,
+        netns_gap: None,
         names: Vec::new(),
         addresses: Vec::new(),
         logical_identity: Some(LogicalIdentity {
@@ -389,6 +391,8 @@ fn docker_published_port_fixture() -> (crate::NormalizedPolicy, snapshot::Observ
     docker_observation
         .containers
         .push(docker::ContainerObservation {
+            netns: None,
+            netns_gap: None,
             names: Vec::new(),
             addresses: Vec::new(),
             logical_identity: Some(docker::LogicalIdentity {
@@ -665,6 +669,8 @@ fn failed_collection_outcome_cannot_be_reported_as_complete_coverage() {
     docker_observation
         .containers
         .push(docker::ContainerObservation {
+            netns: None,
+            netns_gap: None,
             names: Vec::new(),
             addresses: Vec::new(),
             logical_identity: None,
@@ -704,6 +710,8 @@ fn failed_collection_outcome_cannot_be_reported_as_complete_coverage() {
 fn endpoint_assessment_is_deterministic_and_sanitized() {
     let mut d = docker(docker::CollectionOutcome::Complete);
     d.containers.push(docker::ContainerObservation {
+        netns: None,
+        netns_gap: None,
         names: Vec::new(),
         addresses: Vec::new(),
         logical_identity: Some(docker::LogicalIdentity {

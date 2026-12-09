@@ -1140,8 +1140,9 @@ fn an_inspection_failure_is_unknown_to_forward_check_and_a_refusal_to_apply() {
         check_source_set_networks(&plan, &gap, &links(102)).unwrap(),
         SourceSetCheck::Drift(_)
     ));
-    // A running sharer whose target names no observed container, in a
-    // snapshot that reports no names, is a gap as well (it may be ours).
+    // A running sharer whose target is not a container that currently holds a
+    // namespace (unlisted, stopped, renamed, removed) is a gap as well: it may
+    // still sit in that target's namespace.
     let mut unplaced = docker(vec![container("docker:web", "c-web", "172.21.0.5")]);
     let mut sidecar = container("docker:proxy", "c-side", "172.21.0.77");
     sidecar.addresses.clear();
@@ -1149,7 +1150,7 @@ fn an_inspection_failure_is_unknown_to_forward_check_and_a_refusal_to_apply() {
     unplaced.containers.push(sidecar);
     let check = check_source_set_networks(&plan, &unplaced, &links(101)).unwrap();
     assert!(
-        matches!(&check, SourceSetCheck::EvidenceGap(reason) if reason.contains("not observed")),
+        matches!(&check, SourceSetCheck::EvidenceGap(reason) if reason.contains("currently holds a network namespace")),
         "{check:?}"
     );
     let report = check_confirmed_plan_and_sets(

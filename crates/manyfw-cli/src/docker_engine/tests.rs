@@ -28,12 +28,25 @@ struct FakeApi {
     inspect_delay: std::time::Duration,
     in_flight: std::sync::atomic::AtomicUsize,
     max_in_flight: std::sync::atomic::AtomicUsize,
+    /// How long the container listing takes, and the time the bounded network
+    /// listing was given.
+    list_delay: std::time::Duration,
+    networks_limit: std::sync::Mutex<Option<std::time::Duration>>,
 }
 
 impl DockerEngineApi for FakeApi {
     fn list_containers(&self) -> Result<Vec<ContainerSummary>, DockerApiError> {
+        std::thread::sleep(self.list_delay);
         self.list_error
             .map_or_else(|| Ok(self.summaries.clone()), Err)
+    }
+
+    fn list_networks_bounded(
+        &self,
+        limits: &SyncLimits,
+    ) -> Option<Result<Vec<Network>, DockerApiError>> {
+        *self.networks_limit.lock().unwrap() = Some(limits.per_call);
+        Some(Ok(Vec::new()))
     }
 
     fn inspect_container(&self, id: &str) -> Result<ContainerInspectResponse, DockerApiError> {
@@ -747,6 +760,12 @@ impl DockerEngineApi for SharedApi {
     fn firewall_mode(&self) -> Result<DockerFirewallMode, DockerApiError> {
         self.0.firewall_mode()
     }
+    fn list_networks_bounded(
+        &self,
+        limits: &SyncLimits,
+    ) -> Option<Result<Vec<Network>, DockerApiError>> {
+        self.0.list_networks_bounded(limits)
+    }
 }
 
 fn collect_sync(
@@ -965,4 +984,375 @@ fn a_container_that_changes_state_within_the_step_is_never_admitted_from_stale_d
         result.containers[0].operational_status,
         manyfw_core::docker::OperationalStatus::Running
     );
+}
+
+// ---- Exact network namespace identity (round 6). ----
+
+/// The successive reads of one `/proc` file.
+type Reads = Vec<io::Result<String>>;
+
+/// A fake `/proc`: each file's successive reads (the last repeats), and the
+/// namespace of each pid.
+#[derive(Default)]
+struct FakeProc {
+    files: std::sync::Mutex<HashMap<(i64, String), Reads>>,
+    namespaces: HashMap<i64, io::Result<(u64, u64)>>,
+}
+
+impl FakeProc {
+    fn process(mut self, pid: i64, container: &str, start: u64, namespace: (u64, u64)) -> Self {
+        self.set(
+            pid,
+            "cgroup",
+            vec![Ok(format!("0::/system.slice/docker-{container}.scope\n"))],
+        );
+        self.set(pid, "stat", vec![Ok(stat(pid, start))]);
+        self.namespaces.insert(pid, Ok(namespace));
+        self
+    }
+    fn set(&mut self, pid: i64, name: &str, reads: Vec<io::Result<String>>) {
+        self.files
+            .lock()
+            .unwrap()
+            .insert((pid, name.to_owned()), reads);
+    }
+}
+
+impl ProcFs for FakeProc {
+    fn read(&self, pid: i64, name: &str) -> io::Result<String> {
+        let mut files = self.files.lock().unwrap();
+        let reads = files
+            .get_mut(&(pid, name.to_owned()))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        if reads.len() > 1 {
+            reads.remove(0)
+        } else {
+            match &reads[0] {
+                Ok(text) => Ok(text.clone()),
+                Err(error) => Err(io::Error::from(error.kind())),
+            }
+        }
+    }
+    fn netns(&self, pid: i64) -> io::Result<(u64, u64)> {
+        match self.namespaces.get(&pid) {
+            Some(Ok(identity)) => Ok(*identity),
+            Some(Err(error)) => Err(io::Error::from(error.kind())),
+            None => Err(io::Error::from(io::ErrorKind::NotFound)),
+        }
+    }
+}
+
+/// A `/proc/<pid>/stat` line whose command name holds spaces and parentheses.
+fn stat(pid: i64, start: u64) -> String {
+    format!(
+        "{pid} (we ird) name) S 1 {pid} {pid} 0 -1 4194560 100 0 0 0 1 1 0 0 20 0 1 0 {start} 1000 100 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n"
+    )
+}
+
+const CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn a_process_start_time_is_field_22_after_the_last_parenthesis() {
+    assert_eq!(process_start_time(&stat(4242, 987_654)), Some(987_654));
+    assert_eq!(process_start_time("1 (x) S"), None);
+    assert_eq!(process_start_time("no parentheses"), None);
+}
+
+/// The identity is the namespace's device and inode: the same for two
+/// containers whose processes share a namespace, different otherwise, with no
+/// reference to any network mode.
+#[test]
+fn the_namespace_identity_is_the_inode_of_the_process_namespace() {
+    let proc = FakeProc::default()
+        .process(100, CONTAINER_ID, 5_000, (4, 4026532001))
+        .process(200, CONTAINER_ID, 5_100, (4, 4026532001))
+        .process(300, CONTAINER_ID, 5_200, (4, 4026532077));
+    let source = ProcNamespaces::over(proc);
+    let first = source.identify(100, CONTAINER_ID).unwrap();
+    assert_eq!(first, source.identify(200, CONTAINER_ID).unwrap());
+    assert_ne!(first, source.identify(300, CONTAINER_ID).unwrap());
+    assert_eq!(
+        first,
+        NetnsIdentity {
+            dev: 4,
+            ino: 4026532001
+        }
+    );
+}
+
+/// Every way the namespace cannot be established is a reason, never an
+/// identity: no pid, `/proc` unreadable, a process that is not the container's
+/// (a reused pid), a start time that changes during the read.
+#[test]
+fn an_unreadable_or_mismatched_process_is_a_gap_never_an_identity() {
+    let source =
+        ProcNamespaces::over(FakeProc::default().process(100, CONTAINER_ID, 5_000, (4, 1)));
+    // Pid 0 and negative pids.
+    for pid in [0, -1] {
+        let reason = source.identify(pid, CONTAINER_ID).unwrap_err();
+        assert!(reason.contains("no process"), "{reason}");
+    }
+    // No /proc entry at all.
+    assert!(
+        source
+            .identify(999, CONTAINER_ID)
+            .unwrap_err()
+            .contains("unreadable")
+    );
+    // Permission denied on the namespace link.
+    let mut denied = FakeProc::default().process(100, CONTAINER_ID, 5_000, (4, 1));
+    denied
+        .namespaces
+        .insert(100, Err(io::Error::from(io::ErrorKind::PermissionDenied)));
+    let reason = ProcNamespaces::over(denied)
+        .identify(100, CONTAINER_ID)
+        .unwrap_err();
+    assert!(reason.contains("ns/net is unreadable"), "{reason}");
+    // PID reuse: the process now at the pid is not in the container's cgroup.
+    let reused = FakeProc::default().process(100, "ffff0000", 5_000, (4, 1));
+    let reason = ProcNamespaces::over(reused)
+        .identify(100, CONTAINER_ID)
+        .unwrap_err();
+    assert!(reason.contains("not in the container's cgroup"), "{reason}");
+    // PID reuse during the read: the start time changes between the two reads.
+    let mut racing = FakeProc::default().process(100, CONTAINER_ID, 5_000, (4, 1));
+    racing.set(
+        100,
+        "stat",
+        vec![Ok(stat(100, 5_000)), Ok(stat(100, 9_999))],
+    );
+    let reason = ProcNamespaces::over(racing)
+        .identify(100, CONTAINER_ID)
+        .unwrap_err();
+    assert!(
+        reason.contains("changed while its namespace was read"),
+        "{reason}"
+    );
+    // The cgroup changes during the read (the process left the container).
+    let mut leaving = FakeProc::default().process(100, CONTAINER_ID, 5_000, (4, 1));
+    leaving.set(
+        100,
+        "cgroup",
+        vec![
+            Ok(format!("0::/docker-{CONTAINER_ID}\n")),
+            Ok("0::/user.slice/other\n".into()),
+        ],
+    );
+    assert!(
+        ProcNamespaces::over(leaving)
+            .identify(100, CONTAINER_ID)
+            .is_err()
+    );
+    // A stat without a start time.
+    let mut broken = FakeProc::default().process(100, CONTAINER_ID, 5_000, (4, 1));
+    broken.set(100, "stat", vec![Ok("100 (x) S 1".into())]);
+    assert!(
+        ProcNamespaces::over(broken)
+            .identify(100, CONTAINER_ID)
+            .unwrap_err()
+            .contains("no start time")
+    );
+    // The ordinary case still identifies.
+    assert!(source.identify(100, CONTAINER_ID).is_ok());
+}
+
+/// A namespace source that answers from a table.
+struct TableNamespaces(
+    HashMap<String, Result<NetnsIdentity, String>>,
+    std::sync::Mutex<Vec<String>>,
+);
+
+impl NamespaceSource for TableNamespaces {
+    fn identify(&self, pid: i64, container_id: &str) -> Result<NetnsIdentity, String> {
+        self.1.lock().unwrap().push(format!("{container_id}:{pid}"));
+        self.0
+            .get(container_id)
+            .cloned()
+            .unwrap_or_else(|| Err("not in the table".into()))
+    }
+}
+
+fn with_pid(
+    mut inspection: ContainerInspectResponse,
+    status: &str,
+    pid: i64,
+) -> ContainerInspectResponse {
+    inspection.state = Some(serde_json::from_value(json!({"Status": status, "Pid": pid})).unwrap());
+    inspection
+}
+
+/// Both collection paths (the planner's and Apply's discovery, and
+/// docker-sync's) attach the namespace identity of every running or paused
+/// container, and a reason for one that could not be identified; a restarting,
+/// stopped, or host-networked container holds no namespace of its own and is
+/// not asked. The collection stays Complete (a namespace gap is the namespace
+/// analysis's, not a diagnostic).
+#[test]
+fn both_collection_paths_attach_the_namespace_identity() {
+    let identity = |ino| Ok(NetnsIdentity { dev: 4, ino });
+    let table = || {
+        TableNamespaces(
+            HashMap::from([
+                ("running".to_owned(), identity(11)),
+                ("paused".to_owned(), identity(12)),
+                (
+                    "unreadable".to_owned(),
+                    Err("/proc/9/ns/net is unreadable (Permission denied)".to_owned()),
+                ),
+            ]),
+            std::sync::Mutex::new(Vec::new()),
+        )
+    };
+    let build = || {
+        let mut api = FakeApi::default();
+        for (id, state, pid) in [
+            ("running", "running", 11),
+            ("paused", "paused", 12),
+            ("unreadable", "running", 9),
+            ("restarting", "restarting", 0),
+            ("exited", "exited", 0),
+            ("host", "running", 13),
+        ] {
+            api.summaries.push(summary_in(id, state));
+            let mut inspected = with_pid(inspection(id), state, pid);
+            if id == "host" {
+                inspected.host_config.as_mut().unwrap().network_mode = Some("host".into());
+            }
+            api.inspections.insert(id.into(), Ok(inspected));
+        }
+        std::sync::Arc::new(api)
+    };
+    for sync in [false, true] {
+        let api = build();
+        let source = std::sync::Arc::new(table());
+        struct Shared(std::sync::Arc<TableNamespaces>);
+        impl NamespaceSource for Shared {
+            fn identify(&self, pid: i64, id: &str) -> Result<NetnsIdentity, String> {
+                self.0.identify(pid, id)
+            }
+        }
+        let collection = if sync {
+            Collection::Sync(SYNC_LIMITS)
+        } else {
+            Collection::Discovery
+        };
+        let transport = DockerEngineTransport::with_namespaces(
+            SharedApi(api),
+            collection,
+            Box::new(Shared(source.clone())),
+        );
+        let result = DockerDiscovery::new(transport, SystemClock).collect();
+        assert_eq!(result.outcome, CollectionOutcome::Complete, "sync {sync}");
+        let by_id = |id: &str| result.containers.iter().find(|c| c.instance.id == id);
+        assert_eq!(
+            by_id("running").unwrap().netns,
+            Some(NetnsIdentity { dev: 4, ino: 11 }),
+            "sync {sync}"
+        );
+        assert_eq!(
+            by_id("paused").unwrap().netns,
+            Some(NetnsIdentity { dev: 4, ino: 12 })
+        );
+        let unreadable = by_id("unreadable").unwrap();
+        assert_eq!(unreadable.netns, None);
+        assert!(
+            unreadable
+                .netns_gap
+                .as_deref()
+                .unwrap()
+                .contains("Permission denied")
+        );
+        // Not asked for these: restarting, host-networked, and (in the
+        // planner's discovery, where they are inspected) stopped ones.
+        let asked = source.1.lock().unwrap().clone();
+        for id in ["restarting", "exited", "host"] {
+            assert!(
+                !asked.iter().any(|call| call.starts_with(&format!("{id}:"))),
+                "sync {sync}: asked about {id}: {asked:?}"
+            );
+            if let Some(container) = by_id(id) {
+                assert_eq!((container.netns, container.netns_gap.clone()), (None, None));
+            }
+        }
+        // The pid Docker reported is what is read.
+        assert!(asked.contains(&"running:11".to_owned()));
+        assert!(asked.contains(&"unreadable:9".to_owned()));
+    }
+}
+
+/// docker-sync's deadline covers the network listing too: it gets what is
+/// left of the container collection's budget (at most the per-call bound),
+/// and a collection that used it all lists no networks (a timeout, a gap).
+#[test]
+fn the_sync_budget_covers_the_network_listing() {
+    let sleeping = |ms: u64| FakeApi {
+        list_delay: std::time::Duration::from_millis(ms),
+        summaries: vec![summary_in("c-1", "running")],
+        inspections: HashMap::from([(
+            "c-1".to_owned(),
+            Ok(with_pid(inspection("c-1"), "running", 7)),
+        )]),
+        ..FakeApi::default()
+    };
+    // Plenty of budget: the network listing gets the per-call bound.
+    let (result, api) = collect_sync(sleeping(0), sync_limits(2, 300, 1_000));
+    assert_eq!(
+        result.networks.as_ref().unwrap().outcome,
+        CollectionOutcome::Complete
+    );
+    assert_eq!(
+        *api.networks_limit.lock().unwrap(),
+        Some(std::time::Duration::from_millis(300))
+    );
+    // A listing that took 150 ms of a 400 ms budget leaves under 250 ms.
+    let (_, api) = collect_sync(sleeping(150), sync_limits(2, 300, 400));
+    let given = api.networks_limit.lock().unwrap().unwrap();
+    assert!(
+        given <= std::time::Duration::from_millis(250) && !given.is_zero(),
+        "{given:?}"
+    );
+    // A budget the container collection used up: no network listing at all.
+    let (result, api) = collect_sync(sleeping(120), sync_limits(2, 300, 100));
+    assert_eq!(*api.networks_limit.lock().unwrap(), None);
+    assert_ne!(
+        result.networks.as_ref().unwrap().outcome,
+        CollectionOutcome::Complete
+    );
+}
+
+/// Each worker builds its own state and drops it when its work is done, with
+/// no thread-local left behind; no more workers than the bound.
+#[test]
+fn every_worker_owns_its_state_and_drops_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Worker<'a>(&'a AtomicUsize);
+    impl Drop for Worker<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let made = AtomicUsize::new(0);
+    let dropped = AtomicUsize::new(0);
+    let ids = (0..20).map(|n| n.to_string()).collect::<Vec<_>>();
+    let limits = sync_limits(4, 1_000, 5_000);
+    let results = run_bounded(
+        &ids,
+        &limits,
+        Instant::now() + std::time::Duration::from_secs(5),
+        || {
+            made.fetch_add(1, Ordering::SeqCst);
+            Worker(&dropped)
+        },
+        |_, id, _| Ok(id.to_owned()),
+    );
+    assert_eq!(results.len(), 20);
+    assert!(
+        results
+            .iter()
+            .zip(&ids)
+            .all(|(result, id)| result.as_ref().unwrap() == id)
+    );
+    let made = made.load(Ordering::SeqCst);
+    assert!((1..=4).contains(&made), "{made} workers for a bound of 4");
+    assert_eq!(dropped.load(Ordering::SeqCst), made, "every worker dropped");
 }

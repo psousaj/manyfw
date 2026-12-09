@@ -193,6 +193,8 @@ fn docker_native_nat_input() -> PlannerInput {
 
     let mut docker = input.observation.docker();
     docker.containers.push(docker::ContainerObservation {
+        netns: None,
+        netns_gap: None,
         names: Vec::new(),
         addresses: Vec::new(),
         logical_identity: Some(docker::LogicalIdentity {

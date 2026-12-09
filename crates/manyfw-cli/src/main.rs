@@ -151,10 +151,12 @@ guest and changes no rules. Exits non-zero for drift or unknown."
         after_help = "--watch follows Docker's container and network events and keeps ManyFW's owned docker: \
 source set pairs (docker_src_*_a and docker_src_*_b in inet manyfw) covering the addresses of \
 the identities' running containers on the planned networks, inside their subnets. It only ever \
-ADDS elements, each with a timeout of at most 30 seconds anchored to the Docker observation it \
-came from, alternating between the two sets of a pair to renew one: it never deletes or flushes \
-anything, on any path (a stop signal, Docker being unreachable, drift, repeated failures). What \
-it stops justifying, or what stays when it stops, expires on its own within 30 seconds. \
+CREATES elements (nft `create element`: an add that fails if the element exists, so an existing \
+element is never updated), each with a timeout of at most 30 seconds anchored to the Docker \
+observation it came from, alternating between the two sets of a pair to renew one: it never \
+deletes, updates, or flushes anything, on any path (a stop signal, Docker being unreachable, \
+drift, repeated failures). What it stops justifying, or what stays when it stops, expires on its \
+own within 30 seconds. \
 Normally run by the packaged manyfw-docker-sync systemd or OpenRC service; requires root in a \
 marked disposable KVM guest. There is no --flush: nothing deletes these elements."
     )]

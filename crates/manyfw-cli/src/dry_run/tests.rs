@@ -205,6 +205,8 @@ fn with_forward_drop(mut input: PlannerInput) -> PlannerInput {
     let mut observed = input.observation.docker();
     observed.firewall_mode = docker::DockerFirewallMode::NativeNftables;
     observed.containers.push(docker::ContainerObservation {
+        netns: None,
+        netns_gap: None,
         names: Vec::new(),
         addresses: Vec::new(),
         logical_identity: Some(docker::LogicalIdentity {
@@ -731,6 +733,8 @@ fn add_late_publication(docker: &mut manyfw_core::docker::DockerDiscoveryResult)
         OperationalStatus, PublicationMechanism, TransportProtocol,
     };
     docker.containers.push(ContainerObservation {
+        netns: None,
+        netns_gap: None,
         names: Vec::new(),
         addresses: Vec::new(),
         logical_identity: Some(LogicalIdentity {

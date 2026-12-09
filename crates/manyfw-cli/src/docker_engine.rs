@@ -15,7 +15,7 @@ use hyperlocal::{UnixClientExt, UnixConnector, Uri as UnixUri};
 use manyfw_core::docker::{
     self, BindingRecord, ConfiguredHostBindingRecord, ConfiguredPortRecord, ContainerAddressRecord,
     ContainerList, ContainerRecord, DockerFirewallMode, DockerTransport, IdentityLabels,
-    InspectionFailure, NetworkRecord, TransportError,
+    InspectionFailure, NetnsIdentity, NetworkRecord, TransportError,
 };
 use std::{
     io,
@@ -88,9 +88,13 @@ trait DockerEngineApi: Send + Sync {
         limits: &SyncLimits,
         deadline: Instant,
     ) -> Vec<Result<ContainerInspectResponse, DockerApiError>> {
-        run_bounded(ids, limits, deadline, |id, _remaining| {
-            self.inspect_container(id)
-        })
+        run_bounded(
+            ids,
+            limits,
+            deadline,
+            || (),
+            |(), id, _remaining| self.inspect_container(id),
+        )
     }
 }
 
@@ -117,14 +121,18 @@ pub(crate) const SYNC_LIMITS: SyncLimits = SyncLimits {
 };
 
 /// Runs `inspect` for every id on at most `limits.concurrency` scoped worker
-/// threads; results in the order of `ids`. `inspect` gets the time left for
-/// the call (the lesser of the per-call bound and what is left of the
-/// deadline) and a call that was not started in time is a `Timeout`.
-fn run_bounded<T: Send>(
+/// threads; results in the order of `ids`. Each worker builds its own state
+/// with `make_worker` (the live engine: its own connection and runtime), uses
+/// it for its calls, and drops it explicitly when its work is done. `inspect`
+/// gets the time left for the call (the lesser of the per-call bound and what
+/// is left of the deadline); a call that was not started in time, or did not
+/// finish in its time, is a `Timeout`.
+fn run_bounded<T: Send, W>(
     ids: &[String],
     limits: &SyncLimits,
     deadline: Instant,
-    inspect: impl Fn(&str, Duration) -> Result<T, DockerApiError> + Sync,
+    make_worker: impl Fn() -> W + Sync,
+    inspect: impl Fn(&W, &str, Duration) -> Result<T, DockerApiError> + Sync,
 ) -> Vec<Result<T, DockerApiError>> {
     let results: Mutex<Vec<Option<Result<T, DockerApiError>>>> =
         Mutex::new((0..ids.len()).map(|_| None).collect());
@@ -133,6 +141,7 @@ fn run_bounded<T: Send>(
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
+                let worker = make_worker();
                 loop {
                     let index = next.fetch_add(1, Ordering::SeqCst);
                     let Some(id) = ids.get(index) else { break };
@@ -142,7 +151,7 @@ fn run_bounded<T: Send>(
                     let result = if allowed.is_zero() {
                         Err(DockerApiError::Timeout)
                     } else {
-                        let result = inspect(id, allowed);
+                        let result = inspect(&worker, id, allowed);
                         if started.elapsed() > allowed {
                             Err(DockerApiError::Timeout)
                         } else {
@@ -151,6 +160,8 @@ fn run_bounded<T: Send>(
                     };
                     results.lock().expect("results lock")[index] = Some(result);
                 }
+                // The worker's connection and runtime end with its work.
+                drop(worker);
             });
         }
     });
@@ -174,20 +185,186 @@ enum Collection {
 struct DockerEngineTransport<A> {
     api: A,
     collection: Collection,
+    /// Where a container's network namespace is read from.
+    namespaces: Box<dyn NamespaceSource>,
+    /// docker-sync's deadline for the current collection: its budget covers
+    /// the container listing, the inspections and the network listing (the link
+    /// dumps, local netlink reads, are outside it).
+    deadline: Mutex<Option<Instant>>,
 }
 
 impl<A> DockerEngineTransport<A> {
     fn new(api: A) -> Self {
-        Self {
-            api,
-            collection: Collection::Discovery,
-        }
+        Self::with_namespaces(api, Collection::Discovery, Box::new(ProcNamespaces::live()))
     }
 
     fn for_sync(api: A, limits: SyncLimits) -> Self {
+        Self::with_namespaces(
+            api,
+            Collection::Sync(limits),
+            Box::new(ProcNamespaces::live()),
+        )
+    }
+
+    fn with_namespaces(
+        api: A,
+        collection: Collection,
+        namespaces: Box<dyn NamespaceSource>,
+    ) -> Self {
         Self {
             api,
-            collection: Collection::Sync(limits),
+            collection,
+            namespaces,
+            deadline: Mutex::new(None),
+        }
+    }
+}
+
+/// Identifies the network namespace of a container's init process (#65
+/// stage-5 round-6 audit). Docker joins a `container:` target through the
+/// target's process, so only the namespace itself (the device and inode of
+/// `/proc/<pid>/ns/net`) says exactly which containers share one.
+pub(crate) trait NamespaceSource: Send + Sync {
+    /// The namespace identity of container `container_id`'s process `pid`
+    /// (Docker's `State.Pid`), or why it cannot be established.
+    fn identify(&self, pid: i64, container_id: &str) -> Result<NetnsIdentity, String>;
+}
+
+/// A view of `/proc`: what the namespace reading needs of it, so a fake can
+/// drive the tests (including a process that changes between two reads).
+pub(crate) trait ProcFs: Send + Sync {
+    /// The contents of `/proc/<pid>/<name>` (`cgroup`, `stat`).
+    fn read(&self, pid: i64, name: &str) -> io::Result<String>;
+    /// The device and inode of `/proc/<pid>/ns/net`, following its link.
+    fn netns(&self, pid: i64) -> io::Result<(u64, u64)>;
+}
+
+/// The live `/proc` of this (initial) pid namespace.
+pub(crate) struct LiveProc {
+    root: PathBuf,
+}
+
+impl ProcFs for LiveProc {
+    fn read(&self, pid: i64, name: &str) -> io::Result<String> {
+        std::fs::read_to_string(self.root.join(pid.to_string()).join(name))
+    }
+    fn netns(&self, pid: i64) -> io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::metadata(self.root.join(pid.to_string()).join("ns").join("net"))?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+}
+
+/// [`NamespaceSource`] over `/proc`, read as root in the initial pid
+/// namespace. The pid Docker reports can be reused between its inspection
+/// and the read, so the process is checked to still be the container's: its
+/// cgroup names the container's full ID, and its start time (field 22 of
+/// `stat`) is the same before and after the namespace is read. Anything else
+/// (no pid, `/proc` unreadable, a process that is not the container's, a
+/// changed start time) is a reason, never an identity.
+pub(crate) struct ProcNamespaces<P> {
+    proc: P,
+}
+
+impl ProcNamespaces<LiveProc> {
+    fn live() -> Self {
+        Self {
+            proc: LiveProc {
+                root: PathBuf::from("/proc"),
+            },
+        }
+    }
+}
+
+impl<P> ProcNamespaces<P> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn over(proc: P) -> Self {
+        Self { proc }
+    }
+}
+
+/// Field 22 of `/proc/<pid>/stat` (clock ticks since boot at which the process
+/// started), read after the last `)` since the command name may hold any
+/// character.
+fn process_start_time(stat: &str) -> Option<u64> {
+    let tail = stat.get(stat.rfind(')')? + 1..)?;
+    tail.split_whitespace().nth(19)?.parse().ok()
+}
+
+impl<P: ProcFs> NamespaceSource for ProcNamespaces<P> {
+    fn identify(&self, pid: i64, container_id: &str) -> Result<NetnsIdentity, String> {
+        if pid <= 0 {
+            return Err(format!(
+                "Docker reports no process for the container (pid {pid})"
+            ));
+        }
+        let unreadable =
+            |what: &str, error: io::Error| format!("/proc/{pid}/{what} is unreadable ({error})");
+        let cgroup = |this: &Self| -> Result<(), String> {
+            let cgroup = this
+                .proc
+                .read(pid, "cgroup")
+                .map_err(|error| unreadable("cgroup", error))?;
+            if container_id.is_empty() || !cgroup.contains(container_id) {
+                return Err(format!(
+                    "process {pid} is not in the container's cgroup (the pid was reused, or the container's cgroup does not name its ID)"
+                ));
+            }
+            Ok(())
+        };
+        let start = |this: &Self| -> Result<u64, String> {
+            let stat = this
+                .proc
+                .read(pid, "stat")
+                .map_err(|error| unreadable("stat", error))?;
+            process_start_time(&stat).ok_or_else(|| format!("/proc/{pid}/stat has no start time"))
+        };
+        cgroup(self)?;
+        let started = start(self)?;
+        let (dev, ino) = self
+            .proc
+            .netns(pid)
+            .map_err(|error| unreadable("ns/net", error))?;
+        // The same process before and after: a pid reused during the read
+        // changes the start time (and leaves the container's cgroup).
+        if start(self)? != started {
+            return Err(format!(
+                "process {pid} changed while its namespace was read (the pid was reused)"
+            ));
+        }
+        cgroup(self)?;
+        Ok(NetnsIdentity { dev, ino })
+    }
+}
+
+impl<A> DockerEngineTransport<A> {
+    /// The namespace reading of an inspected container: its identity if it is
+    /// running or paused with a namespace of its own, nothing if it holds none
+    /// (restarting between runs, stopped, or host-networked: the host
+    /// namespace says nothing), otherwise why it could not be identified.
+    fn namespace_of(
+        &self,
+        id: &str,
+        inspection: &ContainerInspectResponse,
+    ) -> (Option<NetnsIdentity>, Option<String>) {
+        use bollard::models::ContainerStateStatusEnum as Status;
+        let Some(state) = inspection.state.as_ref() else {
+            return (None, None);
+        };
+        if !matches!(state.status, Some(Status::RUNNING | Status::PAUSED)) {
+            return (None, None);
+        }
+        let host_network = inspection
+            .host_config
+            .as_ref()
+            .and_then(|config| config.network_mode.as_deref())
+            == Some("host");
+        if host_network {
+            return (None, None);
+        }
+        match self.namespaces.identify(state.pid.unwrap_or(0), id) {
+            Ok(identity) => (Some(identity), None),
+            Err(reason) => (None, Some(reason)),
         }
     }
 }
@@ -228,10 +405,13 @@ impl<A: DockerEngineApi> DockerTransport for DockerEngineTransport<A> {
             };
 
             match self.api.inspect_container(&id) {
-                Ok(response) => match project_container(&id, &summary, response, now_millis()) {
-                    Ok(record) => containers.push(record),
-                    Err(error) => inspection_failures.push(inspection_failure(id, error)),
-                },
+                Ok(response) => {
+                    let namespace = self.namespace_of(&id, &response);
+                    match project_container(&id, &summary, response, now_millis(), namespace) {
+                        Ok(record) => containers.push(record),
+                        Err(error) => inspection_failures.push(inspection_failure(id, error)),
+                    }
+                }
                 Err(error) => inspection_failures.push(inspection_failure(id, error)),
             }
         }
@@ -258,7 +438,24 @@ impl<A: DockerEngineApi> DockerTransport for DockerEngineTransport<A> {
     fn list_networks(&self) -> Option<Result<Vec<NetworkRecord>, TransportError>> {
         let listed = match self.collection {
             Collection::Discovery => self.api.list_networks(),
-            Collection::Sync(limits) => self.api.list_networks_bounded(&limits),
+            Collection::Sync(limits) => {
+                // The same deadline as the container collection: what is left
+                // of it, at most the per-call bound.
+                let left = self
+                    .deadline
+                    .lock()
+                    .expect("deadline lock")
+                    .map_or(limits.per_call, |deadline| {
+                        deadline.saturating_duration_since(Instant::now())
+                    });
+                if left.is_zero() {
+                    return Some(Err(TransportError::Timeout));
+                }
+                self.api.list_networks_bounded(&SyncLimits {
+                    per_call: left.min(limits.per_call),
+                    ..limits
+                })
+            }
         };
         listed.map(|listed| {
             listed
@@ -288,6 +485,7 @@ impl<A: DockerEngineApi> DockerEngineTransport<A> {
     fn list_active_containers(&self, limits: SyncLimits) -> Result<ContainerList, TransportError> {
         let started_at = now_millis();
         let deadline = Instant::now() + limits.budget;
+        *self.deadline.lock().expect("deadline lock") = Some(deadline);
         let summaries = self
             .api
             .list_active_containers(&limits)
@@ -314,10 +512,13 @@ impl<A: DockerEngineApi> DockerEngineTransport<A> {
         let responses = self.api.inspect_containers(&ids, &limits, deadline);
         for ((id, summary), response) in inspected.into_iter().zip(responses) {
             match response {
-                Ok(response) => match project_container(&id, &summary, response, now_millis()) {
-                    Ok(record) => containers.push(record),
-                    Err(error) => inspection_failures.push(inspection_failure(id, error)),
-                },
+                Ok(response) => {
+                    let namespace = self.namespace_of(&id, &response);
+                    match project_container(&id, &summary, response, now_millis(), namespace) {
+                        Ok(record) => containers.push(record),
+                        Err(error) => inspection_failures.push(inspection_failure(id, error)),
+                    }
+                }
                 Err(error) => inspection_failures.push(inspection_failure(id, error)),
             }
         }
@@ -525,13 +726,12 @@ impl DockerEngineApi for LocalDockerEngine {
         limits: &SyncLimits,
         deadline: Instant,
     ) -> Vec<Result<ContainerInspectResponse, DockerApiError>> {
-        thread_local! {
-            static WORKER_ENGINE: std::cell::OnceCell<LocalDockerEngine> =
-                const { std::cell::OnceCell::new() };
-        }
-        run_bounded(ids, limits, deadline, |id, allowed| {
-            WORKER_ENGINE.with(|cell| {
-                let engine = cell.get_or_init(LocalDockerEngine::connect);
+        run_bounded(
+            ids,
+            limits,
+            deadline,
+            LocalDockerEngine::connect,
+            |engine, id, allowed| {
                 let (docker, runtime) = engine.client.as_ref().map_err(|error| *error)?;
                 runtime
                     .block_on(async {
@@ -539,20 +739,7 @@ impl DockerEngineApi for LocalDockerEngine {
                     })
                     .map_err(|_| DockerApiError::Timeout)?
                     .map_err(classify_bollard_error)
-            })
-        })
-    }
-
-    fn list_networks(&self) -> Option<Result<Vec<Network>, DockerApiError>> {
-        Some(
-            self.client
-                .as_ref()
-                .map_err(|error| *error)
-                .and_then(|(docker, runtime)| {
-                    runtime
-                        .block_on(docker.list_networks(None::<ListNetworksOptions<String>>))
-                        .map_err(classify_bollard_error)
-                }),
+            },
         )
     }
 }
@@ -706,6 +893,7 @@ fn project_container(
     summary: &ContainerSummary,
     inspection: ContainerInspectResponse,
     observed_at: u64,
+    namespace: (Option<NetnsIdentity>, Option<String>),
 ) -> Result<ContainerRecord, DockerApiError> {
     if inspection.id.as_deref() != Some(id)
         || inspection.config.is_none()
@@ -885,6 +1073,8 @@ fn project_container(
     });
 
     Ok(ContainerRecord {
+        netns: namespace.0,
+        netns_gap: namespace.1,
         id: id.into(),
         labels,
         state,

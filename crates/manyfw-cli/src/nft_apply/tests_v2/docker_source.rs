@@ -1148,6 +1148,68 @@ fn a_new_apply_refuses_a_new_bridge_a_changed_network_id_and_a_shared_namespace(
         shared.contains("shares its network namespace with container c-proxy (docker:proxy)"),
         "{shared}"
     );
+    // Exact grouping (round 6): the same namespace inode with no network mode
+    // hint at all is a sharer; an unreadable namespace and a sharer whose
+    // `container:` target is not a container that holds a namespace (the
+    // stopped, renamed, or removed middle of a chain) are evidence gaps, which
+    // Apply refuses too (and forward-check reports `unknown`).
+    let in_ns = |mut container: manyfw_core::docker::ContainerObservation, ino: u64| {
+        container.netns = Some(manyfw_core::docker::NetnsIdentity { dev: 4, ino });
+        container
+    };
+    let mut hintless =
+        crate::nft_apply::docker_sync::tests::container("docker:proxy", "c-proxy", "172.21.0.5");
+    hintless.addresses.clear();
+    let sharing = check_source_set_networks(
+        &plan,
+        &docker(
+            planned("web_net-id"),
+            vec![in_ns(web(), 77), in_ns(hintless.clone(), 77)],
+        ),
+        &links(101),
+    )
+    .unwrap();
+    assert!(
+        matches!(&sharing, SourceSetCheck::Drift(reason)
+            if reason.contains("shares its network namespace with container c-proxy")),
+        "{sharing:?}"
+    );
+    let apart = check_source_set_networks(
+        &plan,
+        &docker(
+            planned("web_net-id"),
+            vec![in_ns(web(), 77), in_ns(hintless.clone(), 78)],
+        ),
+        &links(101),
+    )
+    .unwrap();
+    assert_eq!(apart, SourceSetCheck::Holds);
+    let mut unreadable = hintless.clone();
+    unreadable.netns_gap = Some("/proc/9/ns/net is unreadable (Permission denied)".into());
+    let gap = check_source_set_networks(
+        &plan,
+        &docker(planned("web_net-id"), vec![web(), unreadable]),
+        &links(101),
+    )
+    .unwrap();
+    assert!(
+        matches!(&gap, SourceSetCheck::EvidenceGap(reason)
+            if reason.contains("could not be identified") && reason.contains("Permission denied")),
+        "{gap:?}"
+    );
+    let mut orphan = hintless;
+    orphan.network_mode = NetworkMode::Container("tools".into());
+    let orphaned = check_source_set_networks(
+        &plan,
+        &docker(planned("web_net-id"), vec![web(), orphan]),
+        &links(101),
+    )
+    .unwrap();
+    assert!(
+        matches!(&orphaned, SourceSetCheck::EvidenceGap(reason)
+            if reason.contains("currently holds a network namespace")),
+        "{orphaned:?}"
+    );
     // A bridge whose name Docker cannot resolve: the inventory cannot be
     // compared with the plan's, so it is an error, never "unchanged".
     let mut unresolved = planned("web_net-id");

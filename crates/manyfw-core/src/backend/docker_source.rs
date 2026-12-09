@@ -299,27 +299,34 @@ fn ambiguous_identity_instances(docker: &docker::DockerDiscoveryResult) -> (BTre
 /// Why the observation cannot exclude a container sharing an admitted
 /// container's network namespace: an inspection that failed (or a container
 /// Docker returned malformed, or any other collection error) leaves a
-/// container out of the namespace graph, and it may be the sharer. `None`
-/// when no container is unknown.
+/// container out of the namespace graph, and it may be the sharer; so does a
+/// running or paused container whose network namespace could not be
+/// identified (`netns_gap`: no pid, `/proc` unreadable, a process that is not
+/// the container's). `None` when no container is unknown.
 pub fn namespace_evidence_gap(docker: &docker::DockerDiscoveryResult) -> Option<String> {
-    docker
-        .diagnostics
-        .iter()
-        .find(|diagnostic| {
-            matches!(
-                diagnostic.code,
-                docker::DiagnosticCode::InspectionFailed
-                    | docker::DiagnosticCode::MalformedContainer
-                    | docker::DiagnosticCode::CollectionError
-                    | docker::DiagnosticCode::TemporalInconsistency
-            )
-        })
-        .map(|diagnostic| {
+    let diagnostic = docker.diagnostics.iter().find(|diagnostic| {
+        matches!(
+            diagnostic.code,
+            docker::DiagnosticCode::InspectionFailed
+                | docker::DiagnosticCode::MalformedContainer
+                | docker::DiagnosticCode::CollectionError
+                | docker::DiagnosticCode::TemporalInconsistency
+        )
+    });
+    if let Some(diagnostic) = diagnostic {
+        return Some(format!(
+            "Docker could not observe every container ({:?}: {}), so a container that shares an admitted container's network namespace cannot be excluded",
+            diagnostic.code, diagnostic.message
+        ));
+    }
+    docker.containers.iter().find_map(|container| {
+        container.netns_gap.as_ref().map(|reason| {
             format!(
-                "Docker could not observe every container ({:?}: {}), so a container that shares an admitted container's network namespace cannot be excluded",
-                diagnostic.code, diagnostic.message
+                "the network namespace of container {} could not be identified ({reason}), so a container that shares an admitted container's network namespace cannot be excluded",
+                container.instance.id
             )
         })
+    })
 }
 
 /// Whether a container has (or may keep) a live network namespace: running,
@@ -374,23 +381,6 @@ fn resolve_container_target(
     Vec::new()
 }
 
-/// Whether an unresolved `container:<target>` of a running sharer is provably
-/// not one of this observation's containers: a full-length container ID that
-/// no observed container has, or a name when every observed container
-/// reports its names (so a snapshot recorded before names were collected
-/// proves nothing). Anything else may be an observed container whose
-/// namespace the sharer shares.
-fn unresolved_target_is_excluded(
-    target: &str,
-    containers: &[&docker::ContainerObservation],
-) -> bool {
-    let full_id = target.len() == 64 && target.bytes().all(|byte| byte.is_ascii_hexdigit());
-    full_id
-        || containers
-            .iter()
-            .all(|container| !container.names.is_empty())
-}
-
 /// The running containers of `identity` whose network namespace another
 /// container with a different, unresolved, or not established identity
 /// shares (`--network container:<id or name>`, #65 stage-5 audit), by
@@ -405,11 +395,23 @@ fn unresolved_target_is_excluded(
 /// resolved as [`resolve_container_target`] says; an ambiguous target joins
 /// the sharer to every candidate. A container whose identity Docker reports as
 /// conflicting or duplicated counts as another identity everywhere in its
-/// connected namespace, whatever label selected it. A running sharer whose
-/// target names no observed container is missing evidence: unless the target
-/// is provably not one of the observation's containers, every container of
-/// the identity is withheld, since any of them may be what it shares. The
-/// observation's own gaps are [`namespace_evidence_gap`]'s.
+/// connected namespace, whatever label selected it.
+///
+/// Namespaces are grouped EXACTLY by the identity of the namespace itself
+/// when the adapter read it (`netns`: device and inode of
+/// `/proc/<pid>/ns/net`): Docker joins a `container:` target through the
+/// target's process, so a chain web <- M (container:web) <- S (container:M)
+/// leaves S in web's namespace after M stops, is renamed, or is removed, and
+/// only the inode shows it. Containers with the same identity are sharers
+/// whatever their `HostConfig` says (host-network containers excepted: the
+/// host namespace says nothing). The network modes still add their edges
+/// (they are all that an older snapshot has). Anything the two cannot settle
+/// is an evidence gap, withheld for every container of the identity: a
+/// running, paused, or restarting sharer whose `container:` target does not
+/// resolve to a container that currently holds a namespace (unlisted, stopped,
+/// renamed, removed), and a sharer whose namespace differs from its target's
+/// (Docker's claim and `/proc` disagree). The observation's own gaps are
+/// [`namespace_evidence_gap`]'s.
 pub fn shared_namespace_conflicts(
     identity: &str,
     docker: &docker::DockerDiscoveryResult,
@@ -432,9 +434,10 @@ pub fn shared_namespace_conflicts(
 }
 
 /// The evidence gap [`shared_namespace_conflicts`] folds into its result, on
-/// its own: a running sharer whose `container:` target names no observed
-/// container and is not provably not one of ours. Not a proven conflict:
-/// `forward-check` reports it `unknown`, Apply refuses it.
+/// its own: a sharer whose `container:` target is not a container that
+/// currently holds a namespace, or whose namespace contradicts its target's.
+/// Not a proven conflict: `forward-check` reports it `unknown`, Apply refuses
+/// it.
 pub fn shared_namespace_gap(
     identity: &str,
     docker: &docker::DockerDiscoveryResult,
@@ -493,31 +496,74 @@ fn namespace_analysis(
         }
         index
     }
-    // Sharers whose target names no observed container, and whether any of
-    // them may hold one of ours.
-    let mut unresolved_may_hold: Option<&docker::ContainerObservation> = None;
+    // The first thing the graph cannot settle (see the function's doc).
+    let mut gap: Option<String> = None;
+    let mut note_gap = |reason: String| {
+        gap.get_or_insert(reason);
+    };
     for (index, container) in bearing.iter().enumerate() {
         let docker::NetworkMode::Container(target) = &container.network_mode else {
             continue;
         };
         let candidates = resolve_container_target(target, &all);
-        if candidates.is_empty() {
-            if !unresolved_target_is_excluded(target, &all) {
-                unresolved_may_hold.get_or_insert(container);
-            }
+        // The candidates that currently hold a namespace; a target that
+        // names no such container (unlisted, stopped, renamed, removed) is
+        // missing evidence, never "joins nothing": the sharer may still sit
+        // in that target's namespace through its own process.
+        let holding = candidates
+            .iter()
+            .filter_map(|candidate| {
+                bearing
+                    .iter()
+                    .position(|bearer| bearer.instance.id == all[*candidate].instance.id)
+            })
+            .collect::<Vec<_>>();
+        if holding.is_empty() {
+            note_gap(format!(
+                "container {} is {} with network mode container:{target}, which is not a container that currently holds a network namespace (unlisted, stopped, renamed, or removed)",
+                container.instance.id,
+                match container.lifecycle {
+                    docker::LifecycleState::Paused => "paused",
+                    docker::LifecycleState::Restarting => "restarting",
+                    _ => "running",
+                }
+            ));
             continue;
         }
         // A unique target is the one container; an ambiguous one may be any
-        // of them, so the sharer is treated as sharing with all. A target
-        // that bears no namespace (stopped) joins nothing.
-        for candidate in candidates {
-            let Some(other) = bearing
-                .iter()
-                .position(|bearer| bearer.instance.id == all[candidate].instance.id)
-            else {
-                continue;
-            };
+        // of them, so the sharer is treated as sharing with all.
+        for other in holding {
+            // Docker's claim against the kernel's: a sharer that is not in
+            // its target's namespace is not what the network mode says.
+            if matches!(
+                (container.netns, bearing[other].netns),
+                (Some(own), Some(theirs)) if own != theirs
+            ) {
+                note_gap(format!(
+                    "container {} has network mode container:{target} but is not in the network namespace of container {} (Docker's claim and /proc disagree)",
+                    container.instance.id, bearing[other].instance.id
+                ));
+            }
             let (left, right) = (root(&mut parent, index), root(&mut parent, other));
+            parent[left] = right;
+        }
+    }
+    // Containers in one namespace are sharers, whatever their network mode
+    // says; a host-network container's namespace is the host's and says
+    // nothing about the others.
+    let mut by_namespace: std::collections::BTreeMap<docker::NetnsIdentity, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (index, container) in bearing.iter().enumerate() {
+        if container.network_mode == docker::NetworkMode::Host {
+            continue;
+        }
+        if let Some(identity) = container.netns {
+            by_namespace.entry(identity).or_default().push(index);
+        }
+    }
+    for members in by_namespace.values() {
+        for pair in members.windows(2) {
+            let (left, right) = (root(&mut parent, pair[0]), root(&mut parent, pair[1]));
             parent[left] = right;
         }
     }
@@ -558,16 +604,6 @@ fn namespace_analysis(
             );
         }
     }
-    let gap = unresolved_may_hold.map(|sharer| {
-        format!(
-            "container {} is running with a network namespace shared with a container that is not observed ({})",
-            sharer.instance.id,
-            match &sharer.network_mode {
-                docker::NetworkMode::Container(target) => format!("container:{target}"),
-                _ => String::new(),
-            }
-        )
-    });
     (conflicts, gap)
 }
 
