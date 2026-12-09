@@ -128,6 +128,8 @@ fn planner_input() -> PlannerInput {
         rules: Vec::new(),
         ruleset: None,
         limitations: Vec::new(),
+        owned_table: None,
+        hooks_without_foreign_chains: Vec::new(),
     };
     let capabilities = BackendCapabilities {
         backend: BackendKind::Nftables,

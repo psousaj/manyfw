@@ -925,19 +925,45 @@ fn live_hook(ruleset: &Value, hook_name: &str) -> TxResult<LiveOutputHook> {
     Ok(hook)
 }
 
+/// Whether the plan's hook evidence for `hook` is the adapter's proof that
+/// no foreign base chain sits on it (#65 stage 6): the planner records such
+/// hooks in its preconditions, which the transaction carries as the JSON
+/// first entry. Only these hooks accept an absent base chain at Apply.
+fn plan_relies_on_bare_hook(plan: &TransactionPlan, hook: manyfw_core::backend::Hook) -> bool {
+    plan.preconditions.iter().any(|entry| {
+        serde_json::from_str::<manyfw_core::backend::Preconditions>(entry)
+            .is_ok_and(|preconditions| preconditions.hooks_without_foreign_chains.contains(&hook))
+    })
+}
+
 /// The admission of a new Apply only, as for OUTPUT (#65 stage 4): the
 /// planner admits NAT entries only with their hook observed (prerouting
 /// for dstnat, postrouting for srcnat), and Apply rechecks it on the live
 /// listing it binds. Recovery never runs it.
+///
+/// A plan whose hook evidence is "no foreign base chain on it" (#65 stage 6)
+/// also meets it with no base chain live; a base chain whose priority
+/// cannot be read is still refused (it could run before or after ManyFW's).
 pub(super) fn require_live_nat_hooks(plan: &TransactionPlan, ruleset: &Value) -> TxResult<()> {
-    for (chain, hook) in [
-        (manyfw_core::NatChain::Dstnat, "prerouting"),
-        (manyfw_core::NatChain::Srcnat, "postrouting"),
+    for (chain, hook, planner_hook) in [
+        (
+            manyfw_core::NatChain::Dstnat,
+            "prerouting",
+            manyfw_core::backend::Hook::Prerouting,
+        ),
+        (
+            manyfw_core::NatChain::Srcnat,
+            "postrouting",
+            manyfw_core::backend::Hook::Postrouting,
+        ),
     ] {
         if !has_nat_chain(plan, chain) {
             continue;
         }
         let live = live_hook(ruleset, hook)?;
+        if !live.unplaced && !live.placed && plan_relies_on_bare_hook(plan, planner_hook) {
+            continue;
+        }
         if !live.placed {
             return Err(backend_error(&format!(
                 "{} base chain on the {hook} hook in the live ruleset, so the {hook} hook prerequisite of this plan's NAT entries is not established; rediscover and re-plan",
@@ -967,6 +993,11 @@ pub(super) fn require_live_output_hook(plan: &TransactionPlan, ruleset: &Value) 
     }
     let hook = live_output_hook(ruleset)?;
     if hook.placed {
+        return Ok(());
+    }
+    // The adapter's proof of no foreign base chain on the hook (#65 stage
+    // 6): an absent base chain meets it, an unreadable one does not.
+    if !hook.unplaced && plan_relies_on_bare_hook(plan, manyfw_core::backend::Hook::Output) {
         return Ok(());
     }
     Err(backend_error(if hook.unplaced {

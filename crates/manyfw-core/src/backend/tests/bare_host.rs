@@ -1,0 +1,715 @@
+//! The adapter's typed evidence for a host with no foreign firewall state
+//! (#65 stage 6, ADR-0007 3.2): `BackendObservation::owned_table` and
+//! `hooks_without_foreign_chains`. A bare host plans INPUT, OUTPUT, NAT and
+//! the FORWARD default; the evidence is inert unless set, and every way it
+//! can be wrong or contradicted keeps the old refusals.
+
+use super::*;
+use crate::host::{ForwardingObservation, NonlocalBind};
+
+const GAME: &str = "[[nat]]\nid = \"game\"\nchain = \"dstnat\"\naction = \"dnat\"\nsource = \"any\"\ndestination = \"host:local-address:203.0.113.10\"\nprotocol = \"udp\"\nports = [27015]\nto_address = \"10.8.0.2\"\npriority = 10\n";
+const EGRESS: &str = "[[nat]]\nid = \"vpn-egress\"\nchain = \"srcnat\"\naction = \"masquerade\"\nsource = \"cidr:10.8.0.0/24\"\ndestination = \"any\"\npriority = 10\n";
+
+const ALL_HOOKS: [Hook; 5] = [
+    Hook::Input,
+    Hook::Forward,
+    Hook::Output,
+    Hook::Prerouting,
+    Hook::Postrouting,
+];
+
+/// A host with nothing foreign on it: no hook observed, no resource, an
+/// empty and fully read ruleset, ManyFW's table absent, and the adapter's
+/// evidence that every hook is bare. ManyFW's capabilities are the ones the
+/// product's capability probe establishes.
+fn bare_host(default: &str, zones: &str, body: &str) -> PlannerInput {
+    let mut fixture = input(CapabilityState::Supported);
+    fixture.policy = v2_policy_with(default, zones, body);
+    let fixture = with_known_local_sources(
+        with_docker_networks(fixture, &[]),
+        &["203.0.113.10", "192.0.2.1"],
+    );
+    let mut host = fixture.observation.host();
+    host.forwarding = ForwardingObservation {
+        ipv4: NonlocalBind::Value("1".into()),
+        ipv6: NonlocalBind::Value("0".into()),
+    };
+    let mut fixture = output::with_statements_observed(PlannerInput {
+        observation: snapshot::ObservationSnapshot::compose(fixture.observation.docker(), host),
+        ..fixture
+    });
+    let observation = &mut fixture.backend.observation;
+    observation.hooks.clear();
+    observation.resources.clear();
+    observation.owned_table = Some(OwnedTableState::Absent);
+    observation.hooks_without_foreign_chains = ALL_HOOKS.to_vec();
+    fixture
+}
+
+/// Every hook a plan of this body needs: an INPUT allow, an OUTPUT deny, a
+/// dstnat, a srcnat, and (the deny default) the FORWARD default.
+fn full_body() -> String {
+    format!(
+        "{}\n{}\n{GAME}\n{EGRESS}",
+        v2_rule("zone:lan", "host:self", "allow"),
+        v2_rule("host:self", "cidr:198.51.100.0/24", "deny")
+            .replace("id = \"r1\"", "id = \"no-egress\"")
+            .replace("priority = 10", "priority = 20"),
+    )
+}
+
+fn emitted(plan: &DiagnosticPlan) -> serde_json::Value {
+    let mut value = serde_json::to_value(plan).unwrap();
+    value["preconditions"]
+        .as_object_mut()
+        .unwrap()
+        .remove("input_fingerprint");
+    value
+}
+
+#[track_caller]
+fn assert_applicable(plan: &DiagnosticPlan) {
+    assert_eq!(
+        plan.applicability,
+        PlanApplicability::Applicable,
+        "{:?} / {:?}",
+        plan.unknowns,
+        plan.operations
+            .iter()
+            .filter_map(|operation| match operation {
+                PlanOperation::Diagnostic { detail, .. } => Some(detail.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    );
+}
+
+fn missing_hooks(plan: &DiagnosticPlan) -> BTreeSet<Hook> {
+    blocked_reasons(plan)
+        .into_iter()
+        .filter_map(|reason| match reason {
+            BlockReason::MissingHook { hook } => Some(hook),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_bare_host_plans_input_output_nat_and_the_forward_default() {
+    let fixture = bare_host("deny", "", &full_body());
+    let plan = Planner::plan(&fixture);
+    assert_applicable(&plan);
+    // Every hook is ManyFW's own: its priority is the required one.
+    assert_eq!(
+        plan.preconditions.required_hooks,
+        ALL_HOOKS
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        plan.preconditions.required_priorities,
+        [-300, -180, -110, 90]
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
+    // The plan records which hooks rest on the adapter's evidence.
+    assert_eq!(
+        plan.preconditions.hooks_without_foreign_chains,
+        ALL_HOOKS
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
+    // INPUT is named by the planner, as forward and output are.
+    for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+        let expected = Some(format!(
+            "manyfw-input-{}",
+            if family == AddressFamily::Ipv4 {
+                "v4"
+            } else {
+                "v6"
+            }
+        ));
+        assert!(
+            plan.operations.iter().any(|operation| matches!(
+                operation,
+                PlanOperation::SetManagedDefault {
+                    path: PacketPath::Input,
+                    family: operation_family,
+                    managed_resource,
+                    ..
+                } if *operation_family == family && *managed_resource == expected
+            )),
+            "{family:?}"
+        );
+    }
+    assert!(plan.operations.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::EnsureRule {
+            path: PacketPath::Input,
+            family: AddressFamily::Ipv4,
+            managed_resource,
+            ..
+        } if managed_resource.as_deref() == Some("manyfw-input-v4")
+    )));
+    assert!(plan.operations.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::SetManagedDefault {
+            path: PacketPath::Forward,
+            action: Action::Deny,
+            ..
+        }
+    )));
+    assert!(plan.operations.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::EnsureRule {
+            path: PacketPath::Output,
+            ..
+        }
+    )));
+    assert!(plan.operations.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::EnsureTranslation {
+            chain: crate::NatChain::Dstnat,
+            ..
+        }
+    )));
+    assert!(plan.operations.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::EnsureTranslation {
+            chain: crate::NatChain::Srcnat,
+            ..
+        }
+    )));
+    // The ownership of ManyFW's table is no unresolved limitation, and the
+    // resources the plan names are ManyFW's.
+    assert!(
+        !plan
+            .unknowns
+            .iter()
+            .any(|unknown| unknown == NFTABLES_OWNERSHIP_LIMITATION)
+    );
+    assert!(
+        plan.ownership
+            .iter()
+            .any(|boundary| boundary.resource == "manyfw-input-v4"
+                && boundary.owner == Ownership::Manyfw)
+    );
+    // It reaches a transaction.
+    crate::transaction::TransactionPlan::from_planner_input(
+        &fixture,
+        "tx".into(),
+        "domain".into(),
+        "fingerprint".into(),
+        10,
+    )
+    .unwrap();
+}
+
+/// Without the evidence the old refusals hold: no hook is observed, so each
+/// one a plan needs is missing.
+#[test]
+fn without_the_evidence_every_hook_is_missing_as_before() {
+    let mut fixture = bare_host("deny", "", &full_body());
+    fixture
+        .backend
+        .observation
+        .hooks_without_foreign_chains
+        .clear();
+    let plan = Planner::plan(&fixture);
+    assert_eq!(missing_hooks(&plan), ALL_HOOKS.iter().copied().collect());
+    assert!(plan.preconditions.hooks_without_foreign_chains.is_empty());
+}
+
+/// The evidence is per hook: a hook not named stays missing.
+#[test]
+fn the_evidence_covers_only_the_hooks_it_names() {
+    for named in ALL_HOOKS {
+        let mut fixture = bare_host("deny", "", &full_body());
+        fixture.backend.observation.hooks_without_foreign_chains = vec![named];
+        let plan = Planner::plan(&fixture);
+        let expected = ALL_HOOKS
+            .iter()
+            .copied()
+            .filter(|hook| *hook != named)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(missing_hooks(&plan), expected, "{named:?}");
+    }
+    // A hook the model does not know is never evidence.
+    let mut fixture = bare_host("deny", "", &full_body());
+    fixture.backend.observation.hooks_without_foreign_chains = vec![Hook::Unknown];
+    assert_eq!(
+        missing_hooks(&Planner::plan(&fixture)),
+        ALL_HOOKS.iter().copied().collect()
+    );
+}
+
+/// The planner repeats what it can see of the evidence: a ruleset that is not
+/// fully read (nothing, a flat projection, an unanalysable table, an
+/// unreadable statement) cannot show a hook is bare.
+#[test]
+fn evidence_without_a_fully_read_ruleset_is_refused() {
+    let refused = |label: &str, change: &dyn Fn(&mut BackendObservation)| {
+        let mut fixture = bare_host("deny", "", &full_body());
+        change(&mut fixture.backend.observation);
+        let plan = Planner::plan(&fixture);
+        assert_eq!(
+            missing_hooks(&plan),
+            ALL_HOOKS.iter().copied().collect(),
+            "{label}"
+        );
+        assert!(
+            plan.preconditions.hooks_without_foreign_chains.is_empty(),
+            "{label}"
+        );
+    };
+    refused("no structured ruleset", &|observation| {
+        observation.ruleset = None;
+    });
+    refused("statements not observed", &|observation| {
+        observation.ruleset.as_mut().unwrap().statements_observed = false;
+    });
+    refused("an unanalysable table", &|observation| {
+        observation.ruleset.as_mut().unwrap().unanalysable =
+            vec!["table arp filter is in a family this analysis does not read".into()];
+    });
+    refused("an unreadable statement", &|observation| {
+        observation
+            .ruleset
+            .as_mut()
+            .unwrap()
+            .chains
+            .push(ForeignChain {
+                source: "nftables".into(),
+                family: "ip".into(),
+                table: "site".into(),
+                name: "regular".into(),
+                base: None,
+                rules: vec![ForeignRule {
+                    handle: Some(1),
+                    items: vec![RuleItem::Statement(Statement::Unknown {
+                        detail: "an opaque expression".into(),
+                    })],
+                }],
+            });
+    });
+}
+
+fn foreign_base_chain(family: &str, hook: Hook, priority: Option<i32>) -> ForeignChain {
+    ForeignChain {
+        source: "nftables".into(),
+        family: family.into(),
+        table: "site".into(),
+        name: "base".into(),
+        base: Some(BaseChainHook {
+            hook,
+            priority,
+            policy_drop: false,
+            kind: Some("filter".into()),
+        }),
+        rules: Vec::new(),
+    }
+}
+
+/// A foreign `ip`/`ip6`/`inet` base chain on a hook contradicts the claim
+/// that it is bare, even one with no readable priority; a chain of another
+/// family does not make an IP hook busy.
+#[test]
+fn a_foreign_base_chain_contradicts_the_evidence_of_its_hook() {
+    for family in ["ip", "ip6", "inet"] {
+        for priority in [Some(0), None] {
+            let mut fixture = bare_host("deny", "", &full_body());
+            fixture
+                .backend
+                .observation
+                .ruleset
+                .as_mut()
+                .unwrap()
+                .chains
+                .push(foreign_base_chain(family, Hook::Output, priority));
+            let plan = Planner::plan(&fixture);
+            assert_eq!(
+                missing_hooks(&plan),
+                BTreeSet::from([Hook::Output]),
+                "{family} {priority:?}"
+            );
+            assert!(
+                !plan
+                    .preconditions
+                    .hooks_without_foreign_chains
+                    .contains(&Hook::Output),
+                "{family} {priority:?}"
+            );
+        }
+    }
+    // A bridge chain is not an IP base chain (the output hook's evidence
+    // ignores it as well).
+    let mut fixture = bare_host("deny", "", &full_body());
+    fixture
+        .backend
+        .observation
+        .ruleset
+        .as_mut()
+        .unwrap()
+        .chains
+        .push(foreign_base_chain("bridge", Hook::Output, Some(0)));
+    assert_applicable(&Planner::plan(&fixture));
+}
+
+/// An observed hook is the evidence; a claim that the same hook is bare is
+/// ignored, and the plan does not rest on it.
+#[test]
+fn an_observed_hook_overrides_the_claim_that_it_is_bare() {
+    let mut fixture = bare_host("deny", "", &full_body());
+    fixture.backend.observation.hooks.push(HookObservation {
+        hook: Hook::Output,
+        priority: Some(-100),
+        present: CapabilityState::Supported,
+    });
+    let plan = Planner::plan(&fixture);
+    assert_applicable(&plan);
+    assert!(plan.preconditions.required_priorities.contains(&-100));
+    assert!(!plan.preconditions.required_priorities.contains(&-180));
+    assert!(
+        !plan
+            .preconditions
+            .hooks_without_foreign_chains
+            .contains(&Hook::Output)
+    );
+    // An observed hook with no readable priority is still refused.
+    let mut unreadable = bare_host("deny", "", &full_body());
+    unreadable.backend.observation.hooks.push(HookObservation {
+        hook: Hook::Output,
+        priority: None,
+        present: CapabilityState::Supported,
+    });
+    assert!(
+        blocked_reasons(&Planner::plan(&unreadable))
+            .contains(&BlockReason::MissingPriority { hook: Hook::Output })
+    );
+}
+
+/// An unreadable legacy table or a failed listing keep the plan blocked
+/// whatever the evidence says: the limitations are the observation's.
+#[test]
+fn unreadable_legacy_tables_and_incomplete_collection_keep_the_plan_blocked() {
+    let mut fixture = bare_host("deny", "", &full_body());
+    fixture.backend.observation.limitations =
+        vec!["legacy IPv4 table activity is unknown: permission denied".into()];
+    let plan = Planner::plan(&fixture);
+    assert!(
+        blocked_reasons(&plan).contains(&BlockReason::ObservationIncomplete {
+            detail: "backend observation has unresolved limitations".into()
+        })
+    );
+    // The capability a failed or partial collection leaves is unknown.
+    let observation = |complete| {
+        let mut observation = bare_host("deny", "", &full_body()).backend.observation;
+        observation.limitations.clear();
+        BackendObservationSet {
+            observations: vec![observation],
+            complete,
+            nft_runtime: Some(crate::fixtures::healthy_nft_runtime()),
+            family_completeness: BTreeMap::new(),
+            family_limitations: BTreeMap::new(),
+            limitations: Vec::new(),
+        }
+        .capability_observations()
+        .remove(0)
+    };
+    let complete = observation(CapabilityState::Supported);
+    assert_eq!(complete.capabilities.input_hook, CapabilityState::Supported);
+    assert_eq!(
+        complete.capabilities.forward_hook,
+        CapabilityState::Supported
+    );
+    assert_eq!(
+        complete.capabilities.hook_priorities,
+        CapabilityState::Supported
+    );
+    let partial = observation(CapabilityState::Unknown);
+    assert_eq!(partial.capabilities.input_hook, CapabilityState::Unknown);
+    assert_eq!(partial.capabilities.forward_hook, CapabilityState::Unknown);
+    // Without the evidence a bare host has no hook capability at all.
+    let mut set = BackendObservationSet {
+        observations: vec![bare_host("deny", "", &full_body()).backend.observation],
+        complete: CapabilityState::Supported,
+        nft_runtime: None,
+        family_completeness: BTreeMap::new(),
+        family_limitations: BTreeMap::new(),
+        limitations: Vec::new(),
+    };
+    set.observations[0].hooks_without_foreign_chains.clear();
+    let bare = set.capability_observations().remove(0);
+    assert_eq!(bare.capabilities.input_hook, CapabilityState::Unknown);
+    assert_eq!(bare.capabilities.hook_priorities, CapabilityState::Unknown);
+}
+
+/// The ownership limitation of an nft listing is lifted only with the typed
+/// state and the ownership boundary established; nothing else changes.
+#[test]
+fn the_ownership_limitation_is_lifted_only_for_the_typed_owned_table() {
+    let body = v2_rule("zone:lan", "host:self", "allow");
+    let with_limitation = |change: &dyn Fn(&mut PlannerInput)| {
+        let mut fixture = bare_host("allow", "", &body);
+        fixture
+            .backend
+            .observation
+            .limitations
+            .push(NFTABLES_OWNERSHIP_LIMITATION.into());
+        change(&mut fixture);
+        Planner::plan(&fixture)
+    };
+    assert_applicable(&with_limitation(&|_| {}));
+    // Verified, not only absent.
+    assert_applicable(&with_limitation(&|fixture| {
+        fixture.backend.observation.owned_table = Some(OwnedTableState::Verified {
+            chains: BTreeSet::from(["input".to_owned()]),
+        });
+    }));
+    // No typed state: the limitation blocks, as it always did.
+    for plan in [
+        with_limitation(&|fixture| fixture.backend.observation.owned_table = None),
+        // The boundary not established: the limitation stays, and so does
+        // the capability refusal.
+        with_limitation(&|fixture| {
+            fixture.backend.capabilities.ownership_boundary = CapabilityState::Unknown;
+        }),
+    ] {
+        assert!(matches!(
+            plan.applicability,
+            PlanApplicability::Blocked { .. }
+        ));
+        assert!(
+            plan.unknowns
+                .contains(&NFTABLES_OWNERSHIP_LIMITATION.to_owned())
+        );
+        assert!(
+            blocked_reasons(&plan).contains(&BlockReason::ObservationIncomplete {
+                detail: "backend observation has unresolved limitations".into()
+            })
+        );
+    }
+    // Only that limitation is lifted.
+    let mut other = bare_host("allow", "", &body);
+    other
+        .backend
+        .observation
+        .limitations
+        .push("nftables response was malformed".into());
+    assert!(matches!(
+        Planner::plan(&other).applicability,
+        PlanApplicability::Blocked { .. }
+    ));
+}
+
+/// A verified table's own chains are ManyFW's whatever the listing parser
+/// could say of their ownership; a resource that is not one of them is still
+/// foreign.
+#[test]
+fn a_verified_tables_chains_are_owned_and_other_resources_are_not() {
+    let resources = |name: &str| {
+        [AddressFamily::Ipv4, AddressFamily::Ipv6].map(|family| ResourceObservation {
+            name: name.into(),
+            ownership: Ownership::Unknown,
+            path: PacketPath::Input,
+            family,
+            hook: Some(Hook::Input),
+        })
+    };
+    let fixture = |chains: &[&str], resource: &str| {
+        let mut fixture = bare_host("allow", "", &v2_rule("zone:lan", "host:self", "allow"));
+        let observation = &mut fixture.backend.observation;
+        observation.owned_table = Some(OwnedTableState::Verified {
+            chains: chains.iter().map(|chain| (*chain).to_owned()).collect(),
+        });
+        // ManyFW's own chain, as an nft listing shows it, besides the
+        // evidence of the other hooks.
+        observation.hooks.push(HookObservation {
+            hook: Hook::Input,
+            priority: Some(-300),
+            present: CapabilityState::Supported,
+        });
+        observation.resources.extend(resources(resource));
+        fixture
+    };
+    let plan = Planner::plan(&fixture(&["input"], "manyfw/input"));
+    assert_applicable(&plan);
+    assert!(plan.ownership.iter().any(|boundary| {
+        boundary.resource == "manyfw/input"
+            && boundary.owner == Ownership::Manyfw
+            && boundary.reason == "a chain of the verified ManyFW-owned table"
+    }));
+    // The verified chains do not include this resource.
+    for (chains, resource) in [
+        (&["forward"][..], "manyfw/input"),
+        (&["input"][..], "site/input"),
+    ] {
+        let plan = Planner::plan(&fixture(chains, resource));
+        assert!(
+            blocked_reasons(&plan).iter().any(|reason| matches!(
+                reason,
+                BlockReason::Ownership {
+                    owner: Ownership::Unknown,
+                    ..
+                }
+            )),
+            "{chains:?} {resource}: {:?}",
+            plan.applicability
+        );
+    }
+}
+
+/// A deny default with no rule has no INPUT operation to name its chain: the
+/// default's scope is ManyFW's own INPUT chain under the typed state, and is
+/// still unknown without it.
+#[test]
+fn the_default_alone_is_planned_on_a_bare_host_only_with_the_typed_state() {
+    let fixture = bare_host("deny", "", "");
+    let plan = Planner::plan(&fixture);
+    assert_applicable(&plan);
+    assert_eq!(
+        plan.operations
+            .iter()
+            .filter(|operation| matches!(
+                operation,
+                PlanOperation::SetManagedDefault {
+                    path: PacketPath::Input,
+                    action: Action::Deny,
+                    managed_resource: Some(_),
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
+    let mut untyped = fixture;
+    untyped.backend.observation.owned_table = None;
+    let plan = Planner::plan(&untyped);
+    assert!(blocked_reasons(&plan).contains(&BlockReason::Unknown {
+        detail: "default action has no observed ManyFW-owned managed scope".into()
+    }));
+}
+
+/// The v1 forward drop's owner-bound INPUT scope may rest on the typed
+/// state; without it (and without an observed resource) it does not.
+#[test]
+fn a_v1_forward_drop_needs_its_input_scope_owner_bound_or_typed() {
+    // The verified forward-drop plan: an allow default, one Docker drop.
+    let mut fixture = planner_golden_input("docker-native-nftables");
+    fixture.policy.default_action = Action::Allow;
+    assert_applicable(&Planner::plan(&fixture));
+    fixture.backend.observation.resources.clear();
+    let plan = Planner::plan(&fixture);
+    assert!(matches!(
+        plan.applicability,
+        PlanApplicability::Blocked { .. }
+    ));
+    assert!(blocked_reasons(&plan).iter().any(|reason| matches!(
+        reason,
+        BlockReason::Unknown { detail } if detail.contains("owner-bound INPUT Allow scope")
+    )));
+    // The typed state without the ownership boundary is no owner binding.
+    let mut unproven = fixture.clone();
+    unproven.backend.observation.owned_table = Some(OwnedTableState::Absent);
+    unproven.backend.capabilities.ownership_boundary = CapabilityState::Unknown;
+    assert!(matches!(
+        Planner::plan(&unproven).applicability,
+        PlanApplicability::Blocked { .. }
+    ));
+    fixture.backend.observation.owned_table = Some(OwnedTableState::Absent);
+    let plan = Planner::plan(&fixture);
+    assert_applicable(&plan);
+    assert!(plan.operations.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::SetManagedDefault {
+            action: Action::Allow,
+            path: PacketPath::Input,
+            managed_resource: Some(resource),
+            ..
+        } if resource == "manyfw-input-v4"
+    )));
+    // It converts: a transaction names the owned input scope.
+    crate::transaction::TransactionPlan::from_planner_input(
+        &fixture,
+        "tx".into(),
+        "domain".into(),
+        "fingerprint".into(),
+        10,
+    )
+    .unwrap();
+}
+
+/// Inert unless set: every existing scenario serializes without either
+/// field, plans without the hook list, and an evidence claim for hooks that
+/// are already observed changes nothing a plan emits.
+#[test]
+fn the_evidence_is_inert_unless_set() {
+    let mut scenarios = Vec::new();
+    for name in [
+        "v2-forward-cidr-deny-default",
+        "v2-docker-allow-deny-default",
+        "v2-output-deny-allow-default",
+        "v2-output-zone-deny-default",
+        "v2-output-docker-refused",
+    ] {
+        scenarios.push((name.to_owned(), v2_golden_input(name)));
+    }
+    for name in [
+        "host-only",
+        "docker-iptables",
+        "docker-native-nftables",
+        "docker-userland-proxy",
+        "mixed-managers",
+        "conflicting-hook-priorities",
+        "foreign-drop-v4-before",
+        "foreign-drop-redundant",
+    ] {
+        scenarios.push((format!("v1 {name}"), planner_golden_input(name)));
+    }
+    for (name, scenario) in scenarios {
+        let serialized = serde_json::to_string(&scenario).unwrap();
+        assert!(
+            !serialized.contains("owned_table")
+                && !serialized.contains("hooks_without_foreign_chains"),
+            "{name}"
+        );
+        let plain = Planner::plan(&scenario);
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("hooks_without_foreign_chains"),
+            "{name}"
+        );
+        let mut claimed = scenario.clone();
+        claimed.backend.observation.hooks_without_foreign_chains = claimed
+            .backend
+            .observation
+            .hooks
+            .iter()
+            .map(|hook| hook.hook)
+            .collect();
+        let with_claim = Planner::plan(&claimed);
+        assert_eq!(emitted(&plain), emitted(&with_claim), "{name}");
+        // Only the fingerprint, which binds the whole input, differs.
+        if !claimed
+            .backend
+            .observation
+            .hooks_without_foreign_chains
+            .is_empty()
+        {
+            assert_ne!(
+                plain.preconditions.input_fingerprint, with_claim.preconditions.input_fingerprint,
+                "{name}"
+            );
+        }
+    }
+}

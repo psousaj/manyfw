@@ -304,6 +304,40 @@ pub struct BackendObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ruleset: Option<ForeignRuleset>,
     pub limitations: Vec<String>,
+    /// What the adapter proved about ManyFW's own `inet manyfw` table (#65
+    /// stage 6, ADR-0007 3.2). `None` (every older input, and every producer
+    /// that declares ownership resources itself) changes nothing; with it set
+    /// the planner names ManyFW's INPUT chain itself, as it does the
+    /// forward and output chains, and ManyFW's ownership of its table is no
+    /// longer an unresolved limitation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_table: Option<OwnedTableState>,
+    /// Hooks on which the adapter proved this host has no `ip`, `ip6` or
+    /// `inet` base chain besides ManyFW's own, and on which a capability
+    /// probe accepted ManyFW's chain (#65 stage 6). Such a hook needs no
+    /// foreign base chain as evidence: the planner places ManyFW's chain at
+    /// its own priority. Empty (and omitted) for every older input. The
+    /// planner honours an entry only while the structured ruleset is fully
+    /// read and holds no base chain on that hook.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks_without_foreign_chains: Vec<Hook>,
+}
+
+/// The state of ManyFW's own table as the adapter verified it.
+///
+/// The adapter guarantees that no table named `manyfw` exists in any other
+/// family (an `ip` table of that name would make the planner's per-family
+/// resource names ambiguous), so every `manyfw/<chain>` resource of the
+/// observation belongs to the `inet` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnedTableState {
+    /// No `manyfw` table exists: ManyFW creates it exclusively at Apply
+    /// (ADR-0007 3.2).
+    Absent,
+    /// The marked `inet manyfw` table exists and passed the ownership
+    /// verification; these are its chains.
+    Verified { chains: BTreeSet<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,7 +414,9 @@ impl BackendObservationSet {
                         CapabilityState::Unknown
                     } else if observation.hooks.iter().any(|value| {
                         value.hook == hook && value.present == CapabilityState::Supported
-                    }) {
+                    }) || managed_hook_without_foreign_chains(&observation, hook)
+                        .is_some()
+                    {
                         CapabilityState::Supported
                     } else {
                         // No observed chain is not proof the kernel cannot
@@ -388,7 +424,19 @@ impl BackendObservationSet {
                         CapabilityState::Unknown
                     }
                 };
-                let priorities_known = !observation.hooks.is_empty()
+                // A hook with no foreign chain has ManyFW's own priority.
+                let priorities_known = (!observation.hooks.is_empty()
+                    || [
+                        Hook::Input,
+                        Hook::Forward,
+                        Hook::Output,
+                        Hook::Prerouting,
+                        Hook::Postrouting,
+                    ]
+                    .iter()
+                    .any(|hook| {
+                        managed_hook_without_foreign_chains(&observation, *hook).is_some()
+                    }))
                     && observation
                         .hooks
                         .iter()
@@ -510,6 +558,13 @@ pub struct Preconditions {
     pub policy_priorities: Vec<u32>,
     pub backend: BackendKind,
     pub mode: BackendMode,
+    /// The required hooks whose evidence is "no foreign base chain on it"
+    /// (see [`BackendObservation::hooks_without_foreign_chains`]) instead of
+    /// an observed chain; their entry in `required_priorities` is ManyFW's
+    /// own. Apply's live recheck accepts an absent base chain for exactly
+    /// these hooks. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks_without_foreign_chains: Vec<Hook>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1841,14 +1896,23 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         .observation
         .resources
         .iter()
-        .map(|r| OwnershipBoundary {
-            resource: r.name.clone(),
-            owner: r.ownership,
-            reason: if r.ownership == Ownership::Manyfw {
-                "ownership is explicitly observed".into()
-            } else {
-                "foreign resources are never rewritten".into()
-            },
+        .map(|r| {
+            let own_chain = is_owned_table_resource(&backend.observation, r);
+            OwnershipBoundary {
+                resource: r.name.clone(),
+                owner: if own_chain {
+                    Ownership::Manyfw
+                } else {
+                    r.ownership
+                },
+                reason: if own_chain {
+                    "a chain of the verified ManyFW-owned table".into()
+                } else if r.ownership == Ownership::Manyfw {
+                    "ownership is explicitly observed".into()
+                } else {
+                    "foreign resources are never rewritten".into()
+                },
+            }
         })
         .collect::<Vec<_>>();
     ownership.sort_by(|a, b| a.resource.cmp(&b.resource).then(a.owner.cmp(&b.owner)));
@@ -2343,7 +2407,14 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             }
             let observed_hook = backend.observation.hooks.iter().find(|h| h.hook == hook);
             match observed_hook {
-                None => reasons.push(BlockReason::MissingHook { hook }),
+                // No foreign base chain on the hook, proved by the adapter:
+                // ManyFW's own chain is the one on it.
+                None => match managed_hook_without_foreign_chains(&backend.observation, hook) {
+                    Some(priority) => {
+                        required_priorities.insert(priority);
+                    }
+                    None => reasons.push(BlockReason::MissingHook { hook }),
+                },
                 Some(h) if h.present == CapabilityState::Unknown => {
                     reasons.push(BlockReason::Capability {
                         name: format!("{:?}", hook),
@@ -2370,9 +2441,17 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                     .iter()
                     .find(|h| h.hook == Hook::Prerouting)
                 {
-                    None => reasons.push(BlockReason::MissingHook {
-                        hook: Hook::Prerouting,
-                    }),
+                    None => match managed_hook_without_foreign_chains(
+                        &backend.observation,
+                        Hook::Prerouting,
+                    ) {
+                        Some(priority) => {
+                            required_priorities.insert(priority);
+                        }
+                        None => reasons.push(BlockReason::MissingHook {
+                            hook: Hook::Prerouting,
+                        }),
+                    },
                     Some(h) if h.present == CapabilityState::Unknown => {
                         reasons.push(BlockReason::Capability {
                             name: "prerouting_hook".into(),
@@ -2542,6 +2621,11 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             &mut unknowns,
         );
     }
+    // The adapter's typed owned-table state (#65 stage 6) with the ownership
+    // boundary established: ManyFW's own chains are created (or are the
+    // verified ones) and named by the plan, INPUT included.
+    let owned_table_scope = backend.observation.owned_table.is_some()
+        && backend.capabilities.ownership_boundary == CapabilityState::Supported;
     let mut managed_scopes = operations
         .iter()
         .filter_map(operation_scope)
@@ -2568,6 +2652,14 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 })
                 .map(|resource| (resource.path, resource.family)),
         );
+    }
+    // ManyFW's own INPUT chain (typed owned-table state) holds both
+    // families, as an observed `manyfw/input` resource would.
+    if managed_scopes.is_empty() && owned_table_scope {
+        managed_scopes.extend([
+            (PacketPath::Input, AddressFamily::Ipv4),
+            (PacketPath::Input, AddressFamily::Ipv6),
+        ]);
     }
     if input.policy.default_action == Action::Allow {
         managed_scopes.extend(operations.iter().filter_map(|operation| match operation {
@@ -2637,7 +2729,15 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                             && candidate.family == family
                     })
                     .collect::<Vec<_>>();
-                scoped_resources.len() == 1 && scoped_resources[0].ownership == Ownership::Manyfw
+                (scoped_resources.len() == 1 && scoped_resources[0].ownership == Ownership::Manyfw)
+                    || (owned_table_scope
+                        && managed_resource_for_scope(
+                            &backend.observation,
+                            PacketPath::Input,
+                            family,
+                        )
+                        .as_deref()
+                            == Some(resource.as_str()))
             } else {
                 false
             };
@@ -2686,7 +2786,11 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 is_forward_drop_operation(operation)
                     || (v2 && is_owned_forward_operation(operation))
             });
+        // A chain of the verified `inet manyfw` table is ManyFW's, whatever
+        // the listing parser could say of a chain comment (#65 stage 6).
+        let verified_own_chain = is_owned_table_resource(&backend.observation, resource);
         if resource.ownership != Ownership::Manyfw
+            && !verified_own_chain
             && !matching_operations.is_empty()
             && !drop_only_forward_scope
         {
@@ -2696,6 +2800,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             });
         }
         if resource.ownership == Ownership::Unknown
+            && !verified_own_chain
             && !drop_only_forward_scope
             && !matching_operations.is_empty()
         {
@@ -2722,6 +2827,9 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                         )
                 })
                 .count();
+            // ManyFW's INPUT chain under the typed owned-table state, as
+            // for the forward and output chains below.
+            let new_input_chain = path == PacketPath::Input && owned_table_scope;
             let new_forward_chain = path == PacketPath::Forward
                 && operations.iter().any(|operation| {
                     operation_scope(operation) == Some((path, family))
@@ -2736,7 +2844,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                         && is_owned_output_operation(operation)
                 })
                 && backend.capabilities.ownership_boundary == CapabilityState::Supported;
-            if matches == 0 && !new_forward_chain && !new_output_chain {
+            if matches == 0 && !new_input_chain && !new_forward_chain && !new_output_chain {
                 reasons.push(BlockReason::Unknown {
                     detail: format!(
                         "no ManyFW-owned resource was observed for {:?} {:?}",
@@ -2779,7 +2887,11 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                         | PlanOperation::EnsureTranslationAccept { .. }
                 ))
         });
-    if !(operations.is_empty() || owned_resource_observed || forward_drop_creates_owned_scope) {
+    if !(operations.is_empty()
+        || owned_resource_observed
+        || forward_drop_creates_owned_scope
+        || owned_table_scope)
+    {
         reasons.push(BlockReason::Unknown {
             detail: "no ManyFW-owned backend resource was observed".into(),
         });
@@ -2871,6 +2983,14 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         }
     }
     for limitation in &backend.observation.limitations {
+        // ManyFW's ownership of its own table was established by the adapter
+        // (a verified marked table, or none in any family): the generic
+        // "ownership is not attributable" limitation of an nft listing is
+        // resolved for ManyFW's resources (#65 stage 6). Foreign resources
+        // stay foreign; no other limitation is lifted.
+        if limitation == NFTABLES_OWNERSHIP_LIMITATION && owned_table_scope {
+            continue;
+        }
         // A verified, drop-only Docker FORWARD plan is not weakened by
         // uncertainty about foreign ownership/priority metadata: foreign
         // drops only make the requested deny redundant, and accepts cannot
@@ -3037,6 +3157,21 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             .collect::<Vec<_>>(),
     );
     let nat_warnings = srcnat_host_warnings(&operations, &host_snapshot);
+    // The required hooks that have no observed foreign chain and rest on the
+    // adapter's evidence of a bare hook (a hook the planner refused the
+    // evidence of was blocked above); Apply's live recheck needs them.
+    let hooks_without_foreign_chains = required_hooks
+        .iter()
+        .copied()
+        .filter(|hook| {
+            !backend
+                .observation
+                .hooks
+                .iter()
+                .any(|observed| observed.hook == *hook)
+                && managed_hook_without_foreign_chains(&backend.observation, *hook).is_some()
+        })
+        .collect::<Vec<_>>();
     DiagnosticPlan {
         local_source_advisories,
         forward_default_closures,
@@ -3055,6 +3190,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             policy_priorities: policy_priorities.into_iter().collect(),
             backend: backend.observation.backend,
             mode: backend.observation.mode,
+            hooks_without_foreign_chains,
         },
         ownership,
         unknowns,
@@ -3719,6 +3855,17 @@ fn plan_v2_chain_state(
                             hook: Hook::Forward,
                         }),
                     },
+                    None => match managed_hook_without_foreign_chains(
+                        &backend.observation,
+                        Hook::Forward,
+                    ) {
+                        Some(priority) => {
+                            required_priorities.insert(priority);
+                        }
+                        None => reasons.push(BlockReason::MissingHook {
+                            hook: Hook::Forward,
+                        }),
+                    },
                     _ => reasons.push(BlockReason::MissingHook {
                         hook: Hook::Forward,
                     }),
@@ -4080,6 +4227,63 @@ fn rule_port_matches(rule: &crate::Rule, port: u16) -> bool {
     }
 }
 
+/// The priority ManyFW's own base chain has on `hook`: input and forward
+/// -300, output -180, dstnat (prerouting) -110, srcnat (postrouting) 90.
+fn managed_hook_priority(hook: Hook) -> Option<i32> {
+    match hook {
+        Hook::Input => Some(MANAGED_INPUT_CHAIN_PRIORITY),
+        Hook::Forward => Some(MANAGED_FORWARD_CHAIN_PRIORITY),
+        Hook::Output => Some(MANAGED_OUTPUT_CHAIN_PRIORITY),
+        Hook::Prerouting => Some(MANAGED_DSTNAT_CHAIN_PRIORITY),
+        Hook::Postrouting => Some(MANAGED_SRCNAT_CHAIN_PRIORITY),
+        Hook::Unknown => None,
+    }
+}
+
+/// ManyFW's own priority on `hook` when the observation's evidence of a hook
+/// with no foreign base chain holds (#65 stage 6), else `None`.
+///
+/// The adapter proves the evidence from the whole listing, the legacy tables
+/// and a capability probe; the planner repeats what it can see and refuses
+/// the evidence it contradicts: the ruleset must be fully read (every
+/// statement read, nothing unanalysable, so a chain it could not read cannot
+/// hide), no `ip`, `ip6` or `inet` base chain of it may sit on the hook, and
+/// no hook observation of the same hook may exist (that chain is the
+/// evidence, with its own priority).
+fn managed_hook_without_foreign_chains(
+    observation: &BackendObservation,
+    hook: Hook,
+) -> Option<i32> {
+    if !observation.hooks_without_foreign_chains.contains(&hook)
+        || observation
+            .hooks
+            .iter()
+            .any(|observed| observed.hook == hook)
+    {
+        return None;
+    }
+    let ruleset = observation.ruleset.as_ref()?;
+    if !ruleset.fully_read()
+        || ruleset.chains.iter().any(|chain| {
+            matches!(chain.family.as_str(), "ip" | "ip6" | "inet")
+                && chain.base.as_ref().is_some_and(|base| base.hook == hook)
+        })
+    {
+        return None;
+    }
+    managed_hook_priority(hook)
+}
+
+/// Whether `resource` is one of the chains of the verified `inet manyfw`
+/// table (an observed `manyfw/<chain>` resource).
+fn is_owned_table_resource(
+    observation: &BackendObservation,
+    resource: &ResourceObservation,
+) -> bool {
+    matches!(&observation.owned_table, Some(OwnedTableState::Verified { chains })
+        if chains.iter().any(|chain| resource.name == format!("manyfw/{chain}")))
+}
+
 fn resource_supports_operation(
     resource: &ResourceObservation,
     path: PacketPath,
@@ -4169,7 +4373,8 @@ fn is_forward_drop_operation(operation: &PlanOperation) -> bool {
 
 /// The chain ManyFW creates for `path` when a plan needs it, named by its
 /// managed resource (`manyfw-<chain>-v4`/`-v6`); `None` for INPUT, whose
-/// resource is observed.
+/// resource is observed unless the observation carries the typed
+/// [`OwnedTableState`] (see `managed_resource_for_scope`).
 fn owned_chain_name(path: PacketPath) -> Option<&'static str> {
     match path {
         PacketPath::Input => None,
@@ -4198,8 +4403,11 @@ fn managed_resource_for_scope(
     family: AddressFamily,
 ) -> Option<String> {
     // ManyFW's own forward and output chains (`manyfw-forward-*`,
-    // `manyfw-output-*`), created by the plan that needs them.
-    if let Some(chain) = owned_chain_name(path) {
+    // `manyfw-output-*`), created by the plan that needs them; with the
+    // adapter's typed owned-table state (#65 stage 6) the input chain too.
+    if let Some(chain) = owned_chain_name(path).or_else(|| {
+        (path == PacketPath::Input && observation.owned_table.is_some()).then_some("input")
+    }) {
         return Some(format!(
             "manyfw-{chain}-{}",
             match family {
@@ -5889,7 +6097,12 @@ fn plan_v2_nat(
     for hook in hooks {
         required_hooks.insert(hook);
         match backend.observation.hooks.iter().find(|h| h.hook == hook) {
-            None => reasons.push(BlockReason::MissingHook { hook }),
+            None => match managed_hook_without_foreign_chains(&backend.observation, hook) {
+                Some(priority) => {
+                    required_priorities.insert(priority);
+                }
+                None => reasons.push(BlockReason::MissingHook { hook }),
+            },
             Some(h) if h.present == CapabilityState::Unknown => {
                 reasons.push(BlockReason::Capability {
                     name: format!("{hook:?}"),

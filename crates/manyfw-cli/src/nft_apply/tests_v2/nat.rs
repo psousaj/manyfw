@@ -528,6 +528,47 @@ fn a_new_apply_rechecks_the_nat_hooks_on_the_live_listing() {
     assert!(layout_v2::require_live_nat_hooks(&golden_plan(SRCNAT_GOLDEN), &with).is_err());
 }
 
+/// #65 stage 6: a NAT plan whose hook evidence is "no foreign base chain on
+/// it" meets the live recheck with no base chain, for that hook only; an
+/// unreadable base chain on it is still refused.
+#[test]
+fn a_bare_nat_hook_meets_the_live_recheck_without_a_base_chain() {
+    use manyfw_core::backend::Hook;
+    let empty = json!({"nftables":[]});
+    let unplaced = |hook: &str| {
+        json!({"nftables":[
+            {"table":{"family":"ip","name":"nat","handle":1}},
+            {"chain":{"family":"ip","table":"nat","name":"CHAIN","handle":2,"type":"nat","hook":hook,"prio":"srcnat","policy":"accept"}}
+        ]})
+    };
+    for (golden, hook, wrong) in [
+        (DNAT_GOLDEN, Hook::Prerouting, Hook::Postrouting),
+        (SRCNAT_GOLDEN, Hook::Postrouting, Hook::Prerouting),
+    ] {
+        let plan = golden_plan(golden);
+        let bare = with_bare_hooks(plan.clone(), &[hook]);
+        layout_v2::require_live_nat_hooks(&bare, &empty).unwrap();
+        // The old refusal without the evidence, or with another hook's.
+        assert!(layout_v2::require_live_nat_hooks(&plan, &empty).is_err());
+        assert!(
+            layout_v2::require_live_nat_hooks(&with_bare_hooks(plan.clone(), &[wrong]), &empty)
+                .is_err()
+        );
+        let name = if hook == Hook::Prerouting {
+            "prerouting"
+        } else {
+            "postrouting"
+        };
+        let refusal = layout_v2::require_live_nat_hooks(&bare, &unplaced(name));
+        assert!(
+            refusal
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("no readable priority")),
+            "{refusal:?}"
+        );
+    }
+}
+
 #[test]
 fn a_new_apply_refuses_a_stale_or_unforwardable_dnat_target() {
     use manyfw_core::host::{ForwardingObservation, NonlocalBind};

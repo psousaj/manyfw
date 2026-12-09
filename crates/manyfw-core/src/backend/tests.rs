@@ -61,6 +61,8 @@ fn input(capability: CapabilityState) -> PlannerInput {
         rules: Vec::new(),
         ruleset: None,
         limitations: Vec::new(),
+        owned_table: None,
+        hooks_without_foreign_chains: Vec::new(),
     };
     let capabilities = crate::fixtures::capabilities(capability);
     PlannerInput {
@@ -1082,6 +1084,8 @@ fn observation_set_conversion_carries_partial_coverage_and_conservative_states()
             rules: Vec::new(),
             ruleset: None,
             limitations: vec![],
+            owned_table: None,
+            hooks_without_foreign_chains: Vec::new(),
         }],
         complete: CapabilityState::Unknown,
         family_completeness: BTreeMap::from([
@@ -1176,6 +1180,8 @@ fn complete_observations_distinguish_supported_and_absent_hooks() {
             rules: Vec::new(),
             ruleset: None,
             limitations: Vec::new(),
+            owned_table: None,
+            hooks_without_foreign_chains: Vec::new(),
         }],
         complete: CapabilityState::Supported,
         family_completeness: BTreeMap::new(),
@@ -4822,6 +4828,7 @@ fn closures_use_one_attachment_at_a_time_and_the_emitted_rule_order() {
     );
 }
 
+mod bare_host;
 mod docker_source;
 mod nat;
 mod output;

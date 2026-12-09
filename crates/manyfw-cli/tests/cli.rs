@@ -326,6 +326,8 @@ fn plan_input_emits_a_bundle_without_privilege_and_keeps_the_legacy_alias() {
                 rules: Vec::new(),
                 ruleset: None,
                 limitations: Vec::new(),
+                owned_table: None,
+                hooks_without_foreign_chains: Vec::new(),
             },
             capabilities: manyfw_core::fixtures::capabilities(
                 manyfw_core::backend::CapabilityState::Supported,
@@ -769,6 +771,8 @@ fn plan_input_blocks_no_v2_shape_as_not_yet_supported() {
                 rules: Vec::new(),
                 ruleset: None,
                 limitations: Vec::new(),
+                owned_table: None,
+                hooks_without_foreign_chains: Vec::new(),
             },
             capabilities: manyfw_core::fixtures::capabilities(
                 manyfw_core::backend::CapabilityState::Supported,

@@ -993,6 +993,7 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         backend_version: None,
         required_hooks: Vec::new(),
         required_priorities: Vec::new(),
+        hooks_without_foreign_chains: Vec::new(),
         policy_priorities: Vec::new(),
         backend: crate::backend::BackendKind::Nftables,
         mode: crate::backend::BackendMode::NativeNftables,
@@ -1274,6 +1275,7 @@ fn forward_drop_plan(action: crate::Action) -> DiagnosticPlan {
             policy_priorities: vec![10],
             backend: crate::backend::BackendKind::Nftables,
             mode: crate::backend::BackendMode::NativeNftables,
+            hooks_without_foreign_chains: Vec::new(),
         },
         ownership: vec![
             crate::backend::OwnershipBoundary {

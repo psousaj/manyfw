@@ -30,6 +30,20 @@ fn golden_plan(golden: &str) -> TransactionPlan {
     .unwrap()
 }
 
+/// The transaction whose planner preconditions record `hooks` as resting on
+/// the adapter's evidence of no foreign base chain (#65 stage 6), the way
+/// the planner records them.
+fn with_bare_hooks(
+    mut plan: TransactionPlan,
+    hooks: &[manyfw_core::backend::Hook],
+) -> TransactionPlan {
+    let mut preconditions: manyfw_core::backend::Preconditions =
+        serde_json::from_str(&plan.preconditions[0]).unwrap();
+    preconditions.hooks_without_foreign_chains = hooks.to_vec();
+    plan.preconditions[0] = serde_json::to_string(&preconditions).unwrap();
+    plan
+}
+
 fn document(plan: &TransactionPlan) -> Value {
     serde_json::from_str(&build_apply_document(plan, None).unwrap()).unwrap()
 }

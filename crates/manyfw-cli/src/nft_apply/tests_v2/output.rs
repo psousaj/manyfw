@@ -592,6 +592,62 @@ fn new_apply_admission_rechecks_the_output_hook_live() {
     layout_v2::require_live_output_hook(&input_only, &json!({"nftables":[]})).unwrap();
 }
 
+/// #65 stage 6: a plan whose OUTPUT hook evidence is the adapter's "no
+/// foreign base chain on it" meets the live recheck with no base chain; a
+/// base chain whose priority cannot be read, still, is refused (it could run
+/// before or after ManyFW's), and a plan without that evidence keeps the old
+/// refusal whatever the listing.
+#[test]
+fn a_bare_output_hook_meets_the_live_recheck_without_a_base_chain() {
+    use manyfw_core::backend::Hook;
+    let plan = golden_plan(DENY_GOLDEN);
+    let bare = with_bare_hooks(plan.clone(), &[Hook::Output]);
+    let empty = json!({"nftables":[]});
+    let other_hooks = json!({"nftables":[
+        {"table":{"family":"ip","name":"filter","handle":1}},
+        {"chain":{"family":"ip","table":"filter","name":"INPUT","handle":2,"type":"filter","hook":"input","prio":0,"policy":"accept"}},
+        {"table":{"family":"arp","name":"filter","handle":3}},
+        {"chain":{"family":"arp","table":"filter","name":"output","handle":4,"type":"filter","hook":"output","prio":0,"policy":"accept"}}
+    ]});
+    for listing in [&empty, &other_hooks] {
+        layout_v2::require_live_output_hook(&bare, listing).unwrap();
+        // Without the evidence the plan keeps its refusal.
+        assert!(layout_v2::require_live_output_hook(&plan, listing).is_err());
+        // Evidence for another hook is no evidence for this one.
+        for hook in [
+            Hook::Input,
+            Hook::Forward,
+            Hook::Prerouting,
+            Hook::Postrouting,
+        ] {
+            assert!(
+                layout_v2::require_live_output_hook(
+                    &with_bare_hooks(plan.clone(), &[hook]),
+                    listing
+                )
+                .is_err(),
+                "{hook:?}"
+            );
+        }
+    }
+    // A foreign chain that appeared with an unreadable priority refuses.
+    for prio in [json!(null), json!("mangle"), json!(-150.5)] {
+        let mut unplaced = output_hook_listing();
+        unplaced["nftables"][1]["chain"]["prio"] = prio.clone();
+        let refusal = layout_v2::require_live_output_hook(&bare, &unplaced);
+        assert!(
+            refusal
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("no readable priority")),
+            "{prio}: {refusal:?}"
+        );
+    }
+    // A placed foreign chain, ManyFW's own, or a plan with no OUTPUT rules
+    // is unaffected.
+    layout_v2::require_live_output_hook(&bare, &output_hook_listing()).unwrap();
+    layout_v2::require_live_output_hook(&bare, &listed(&bare)).unwrap();
+}
+
 /// A confirmed v1 baseline table (the INPUT chain only), as listed.
 fn v1_baseline_table() -> Value {
     json!({"nftables":[

@@ -3760,6 +3760,8 @@ fn parse_nftables(bytes: &[u8]) -> Option<BackendObservation> {
         rules,
         ruleset: None,
         limitations,
+        owned_table: None,
+        hooks_without_foreign_chains: Vec::new(),
     })
 }
 
@@ -4626,6 +4628,8 @@ fn parse_iptables(bytes: &[u8], family: AddressFamily) -> Option<BackendObservat
             "iptables-save does not expose reliable hook priority or chain ownership metadata"
                 .into(),
         ],
+        owned_table: None,
+        hooks_without_foreign_chains: Vec::new(),
     })
 }
 

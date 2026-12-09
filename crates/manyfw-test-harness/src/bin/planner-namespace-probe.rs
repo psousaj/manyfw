@@ -145,6 +145,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rules: Vec::new(),
         ruleset: None,
         limitations: Vec::new(),
+        owned_table: None,
+        hooks_without_foreign_chains: Vec::new(),
     };
     let capabilities = manyfw_core::fixtures::capabilities(state);
     let input = PlannerInput {

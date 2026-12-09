@@ -366,6 +366,8 @@ impl Allow {
                     rules,
                     ruleset: Some(ruleset),
                     limitations: Vec::new(),
+                    owned_table: None,
+                    hooks_without_foreign_chains: Vec::new(),
                 },
                 capabilities: manyfw_core::fixtures::capabilities(CapabilityState::Supported),
                 family_limitations: BTreeMap::new(),
