@@ -190,10 +190,34 @@ pub fn verify_capabilities(scope: ProbeScope) -> Result<(), ProbeError> {
     verify_capabilities_with(&ProcessNftRunner, &probe_table_name(), scope)
 }
 
-/// Runs `nft --check` on the probe of `scope`, then lists the ruleset and
-/// proves the probe table was never created. A rejected check, an
-/// unreadable listing, or a probe table in the listing (whatever the check
-/// said) is an error.
+/// Whether `listing` holds the `inet` table `probe_table` (the family is
+/// compared too: a table of that name in another family is not ours).
+fn listing_has_probe_table(listing: &NftOutput, probe_table: &str) -> Result<bool, ProbeError> {
+    let unverifiable =
+        || ProbeError("nftables ruleset could not be verified around the check-only probe".into());
+    if !listing.success {
+        return Err(unverifiable());
+    }
+    let entries = serde_json::from_slice::<serde_json::Value>(&listing.stdout)
+        .ok()
+        .and_then(|ruleset| ruleset.get("nftables").cloned())
+        .and_then(|entries| entries.as_array().cloned())
+        .ok_or_else(unverifiable)?;
+    Ok(entries
+        .iter()
+        .filter_map(|entry| entry.get("table"))
+        .any(|table| table["family"] == "inet" && table["name"] == probe_table))
+}
+
+/// Runs `nft --check` on the probe of `scope`, bracketed by two listings of
+/// the ruleset. The probe creates its throwaway table exclusively, and:
+///
+/// - a table of that name and family already in the first listing is a
+///   NAME COLLISION: refused before the check, and never cleaned up (it is
+///   not ours, so it is never deleted or flushed);
+/// - the table in the second listing, absent from the first, is a MUTATION
+///   by a check that must never commit: an error whatever the check said;
+/// - an unreadable listing, or a rejected check, is an error.
 pub fn verify_capabilities_with(
     runner: &dyn NftRunner,
     probe_table: &str,
@@ -203,26 +227,26 @@ pub fn verify_capabilities_with(
     check_probe_batch(&probe, probe_table)?;
     let bytes = serde_json::to_vec(&probe)
         .map_err(|error| ProbeError(format!("cannot encode the capability probe: {error}")))?;
+    let unverifiable =
+        || ProbeError("nftables ruleset could not be verified around the check-only probe".into());
+    let before = runner
+        .run(&LIST_ARGV, None)
+        .map_err(|_| unverifiable())
+        .and_then(|listing| listing_has_probe_table(&listing, probe_table))?;
+    if before {
+        return Err(ProbeError(format!(
+            "an nftables table named {probe_table} already exists in the inet family: the capability probe will not reuse or remove a table it did not create"
+        )));
+    }
     let checked = runner.run(&CHECK_ARGV, Some(&bytes));
-    let listed = runner.run(&LIST_ARGV, None);
-    if let Ok(listing) = &listed {
-        if listing.success {
-            let remains = serde_json::from_slice::<serde_json::Value>(&listing.stdout)
-                .ok()
-                .and_then(|ruleset| ruleset.get("nftables").cloned())
-                .and_then(|entries| entries.as_array().cloned())
-                .is_some_and(|entries| {
-                    entries
-                        .iter()
-                        .filter_map(|entry| entry.get("table"))
-                        .any(|table| table["name"] == probe_table)
-                });
-            if remains {
-                return Err(ProbeError(
-                    "nft check-only capability probe unexpectedly changed the ruleset".into(),
-                ));
-            }
-        }
+    let after = runner
+        .run(&LIST_ARGV, None)
+        .map_err(|_| unverifiable())
+        .and_then(|listing| listing_has_probe_table(&listing, probe_table));
+    if after == Ok(true) {
+        return Err(ProbeError(
+            "nft check-only capability probe unexpectedly changed the ruleset".into(),
+        ));
     }
     let checked = checked.map_err(ProbeError)?;
     if !checked.success {
@@ -231,23 +255,9 @@ pub fn verify_capabilities_with(
             String::from_utf8_lossy(&checked.stderr).trim()
         )));
     }
-    match listed {
-        Ok(listing) if listing.success => {
-            let valid = serde_json::from_slice::<serde_json::Value>(&listing.stdout)
-                .ok()
-                .is_some_and(|ruleset| ruleset.get("nftables").is_some_and(|e| e.is_array()));
-            if valid {
-                Ok(())
-            } else {
-                Err(ProbeError(
-                    "nftables ruleset could not be verified after the check-only probe".into(),
-                ))
-            }
-        }
-        _ => Err(ProbeError(
-            "nftables ruleset could not be verified after the check-only probe".into(),
-        )),
-    }
+    after.map(|_| ()).map_err(|_| {
+        ProbeError("nftables ruleset could not be verified after the check-only probe".into())
+    })
 }
 
 /// ManyFW's input chain at -300 and the INPUT rules it writes: the
@@ -319,7 +329,9 @@ pub fn input_capability_rules(probe_table: &str) -> Vec<serde_json::Value> {
 pub fn forward_capability_probe(probe_table: &str) -> serde_json::Value {
     serde_json::json!({
         "nftables": [
-            {"add": {"table": {
+            // Exclusive: `create` fails when a table of that name exists, so
+            // a probe never silently reuses (or checks against) one.
+            {"create": {"table": {
                 "family": "inet", "name": probe_table
             }}},
             {"add": {"chain": {
@@ -700,7 +712,9 @@ mod tests {
     struct Recorder {
         calls: RefCell<Vec<Call>>,
         check: Result<NftOutput, String>,
-        list: Result<NftOutput, String>,
+        /// The answers to the listings, in order (the last repeats).
+        lists: Vec<Result<NftOutput, String>>,
+        listed: RefCell<usize>,
     }
 
     fn output(success: bool, stdout: &[u8], stderr: &[u8]) -> NftOutput {
@@ -712,10 +726,18 @@ mod tests {
     }
 
     fn recorder(check: Result<NftOutput, String>, list: Result<NftOutput, String>) -> Recorder {
+        sequenced(check, vec![list])
+    }
+
+    fn sequenced(
+        check: Result<NftOutput, String>,
+        lists: Vec<Result<NftOutput, String>>,
+    ) -> Recorder {
         Recorder {
             calls: RefCell::new(Vec::new()),
             check,
-            list,
+            lists,
+            listed: RefCell::new(0),
         }
     }
 
@@ -728,7 +750,10 @@ mod tests {
             if args == CHECK_ARGV {
                 self.check.clone()
             } else if args == LIST_ARGV {
-                self.list.clone()
+                let mut listed = self.listed.borrow_mut();
+                let answer = self.lists[(*listed).min(self.lists.len() - 1)].clone();
+                *listed += 1;
+                answer
             } else {
                 panic!("the probe ran nft with {args:?}")
             }
@@ -758,18 +783,20 @@ mod tests {
                 .map(|(args, _)| args.iter().map(String::as_str).collect::<Vec<_>>())
                 .collect::<Vec<_>>();
             // Exactly the check (a batch on stdin, never a file name or a
-            // bare commit) and the verifying listing.
+            // bare commit), bracketed by the two listings that prove the
+            // name was free before and the table never created after.
             assert_eq!(
                 argv,
                 vec![
+                    vec!["--json", "list", "ruleset"],
                     vec!["--check", "--json", "--file", "-"],
                     vec!["--json", "list", "ruleset"]
                 ]
             );
-            assert!(calls[0].1.is_some() && calls[1].1.is_none());
+            assert!(calls[0].1.is_none() && calls[1].1.is_some() && calls[2].1.is_none());
             // The batch on stdin is the probe, nothing else.
             let sent: serde_json::Value =
-                serde_json::from_slice(calls[0].1.as_ref().unwrap()).unwrap();
+                serde_json::from_slice(calls[1].1.as_ref().unwrap()).unwrap();
             assert_eq!(sent, probe_batch("manyfw_probe_4242", scope));
         }
     }
@@ -925,15 +952,19 @@ mod tests {
     }
 
     #[test]
-    fn a_probe_table_that_remains_is_an_error_whatever_the_check_said() {
+    fn a_probe_table_that_appears_is_a_mutation_whatever_the_check_said() {
         let listing =
             br#"{"nftables":[{"table":{"family":"inet","name":"manyfw_probe_1","handle":9}}]}"#;
         for check in [
             Ok(output(true, b"", b"")),
             Ok(output(false, b"", b"rejected")),
         ] {
+            // Absent before, present after: the check committed something.
             let error = verify_capabilities_with(
-                &recorder(check, Ok(output(true, listing, b""))),
+                &sequenced(
+                    check,
+                    vec![Ok(output(true, EMPTY, b"")), Ok(output(true, listing, b""))],
+                ),
                 "manyfw_probe_1",
                 everything(),
             )
@@ -952,6 +983,48 @@ mod tests {
             everything(),
         )
         .unwrap();
+        // Nor is a table of that name in another family: the family counts.
+        let other_family =
+            br#"{"nftables":[{"table":{"family":"ip","name":"manyfw_probe_1","handle":9}}]}"#;
+        verify_capabilities_with(
+            &recorder(
+                Ok(output(true, b"", b"")),
+                Ok(output(true, other_family, b"")),
+            ),
+            "manyfw_probe_1",
+            everything(),
+        )
+        .unwrap();
+    }
+
+    /// A table of the probe's name and family that is already there is a
+    /// name collision, not a mutation: refused before the check, and the
+    /// probe never deletes, flushes or otherwise cleans up what it did not
+    /// create (it only ever lists and checks).
+    #[test]
+    fn a_colliding_probe_table_is_refused_and_never_cleaned_up() {
+        let listing =
+            br#"{"nftables":[{"table":{"family":"inet","name":"manyfw_probe_1","handle":9}}]}"#;
+        let runner = recorder(Ok(output(true, b"", b"")), Ok(output(true, listing, b"")));
+        let error = verify_capabilities_with(&runner, "manyfw_probe_1", everything()).unwrap_err();
+        assert!(error.0.contains("already exists"), "{error}");
+        assert!(
+            !error.0.contains("unexpectedly changed"),
+            "a collision is not a mutation: {error}"
+        );
+        let calls = runner.calls.borrow();
+        // Only the first listing ran: no check, and nothing that mutates.
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].0,
+            ["--json", "list", "ruleset"].map(str::to_owned).to_vec()
+        );
+        // The probe's batch creates its table exclusively.
+        let batch = probe_batch("manyfw_probe_1", everything()).to_string();
+        assert!(batch.starts_with(
+            r#"{"nftables":[{"create":{"table":{"family":"inet","name":"manyfw_probe_1"}}}"#
+        ));
+        assert!(!batch.contains(r#""add":{"table""#));
     }
 
     #[test]

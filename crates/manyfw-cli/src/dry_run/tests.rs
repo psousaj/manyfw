@@ -543,7 +543,7 @@ fn dry_run_sources_reference_no_mutation_entry_points() {
 /// A schema v2 planner input: a deny default (FORWARD default with the
 /// container-bridge exemption), an INPUT allow, and a routed FORWARD allow,
 /// with Docker's networks observed.
-pub(super) fn schema_v2_input() -> PlannerInput {
+pub(crate) fn schema_v2_input() -> PlannerInput {
     let mut input = input_only();
     input.policy = manyfw_core::parse_and_normalize(
         r#"

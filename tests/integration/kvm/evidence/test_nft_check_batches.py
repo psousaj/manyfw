@@ -1,13 +1,17 @@
-"""The check-only capability probe in the KVM batch archive (#65 stage 6).
+"""The check-only batches in the KVM batch archive (#65 stage 6).
 
-The product observation probes capabilities with `nft --check`, which never
-commits. The test shim tags the archived copy of such a batch and the batch
-validator accepts a tagged batch only for the throwaway
-`inet manyfw_probe_<digits>` table. Synthetic input only: the shim is run
-against a fake `nft` in a temporary directory and no firewall command runs.
+An `nft --check` never commits. Two callers make one: the product observation's
+capability probe (it names only the throwaway `inet manyfw_probe_<digits>`
+table) and `apply --dry-run` (it validates the real change to `inet manyfw`).
+The test shim tags the archived copy of each by what it names (`CHECK-PROBE `
+or `CHECK-OWNED `); the batch validator judges each against its own grammar,
+counts neither as a ManyFW transaction, and refuses a batch that is not what
+its tag says. Synthetic input only: the shim is run against a fake `nft` in a
+temporary directory and no firewall command runs.
 """
 import importlib.util
 import json
+import os
 import pathlib
 import subprocess
 import tempfile
@@ -23,9 +27,10 @@ spec = importlib.util.spec_from_file_location(
 evidence = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(evidence)
 
-TAG = "CHECK-ONLY "
+PROBE_TAG = "CHECK-PROBE "
+OWNED_TAG = "CHECK-OWNED "
 PROBE = "manyfw_probe_4242"
-# One real ManyFW transaction: an archive of probes alone has none.
+# One real ManyFW transaction: an archive of checks alone has none.
 PRODUCTION = json.dumps({"nftables": [
     {"create": {"table": {"family": "inet", "name": "manyfw"}}},
     {"add": {"rule": {"family": "inet", "table": "manyfw", "chain": "input",
@@ -37,8 +42,12 @@ def line(commands):
     return json.dumps({"nftables": commands})
 
 
-def tagged(commands):
-    return TAG + line(commands)
+def probe_line(commands):
+    return PROBE_TAG + line(commands)
+
+
+def owned_line(commands):
+    return OWNED_TAG + line(commands)
 
 
 def table(name=PROBE, family="inet"):
@@ -58,35 +67,47 @@ def rule(**fields):
     return {"add": {"rule": details}}
 
 
+def owned_chain(**fields):
+    return chain(**{"table": "manyfw", "name": "input", "hook": "input", **fields})
+
+
+def owned_rule(**fields):
+    return rule(**{"table": "manyfw", "chain": "input", **fields})
+
+
 def validate(*lines):
     evidence.validate("\n".join(lines))
 
 
-class CheckOnlyBatchValidationTests(unittest.TestCase):
+class ProbeBatchValidationTests(unittest.TestCase):
     def test_the_real_probe_batch_is_accepted_when_tagged(self):
         probe = GOLDEN.read_text(encoding="utf-8").strip()
-        self.assertTrue(probe.startswith('{"nftables":[{"add":{"table":{"family":"inet","name":"manyfw_probe_'))
-        validate(TAG + probe, PRODUCTION)
+        self.assertTrue(probe.startswith('{"nftables":[{"'))
+        self.assertIn('"manyfw_probe_', probe)
+        validate(PROBE_TAG + probe, PRODUCTION)
         # The tag is what carries it: the same batch untagged mutates a
-        # table that is not ManyFW's.
+        # table that is not ManyFW's, and tagged as owned it is no ManyFW batch.
         with self.assertRaisesRegex(
                 ValueError, "mutates outside inet manyfw|invalid nftables operation"):
             validate(probe, PRODUCTION)
+        with self.assertRaisesRegex(ValueError, "invalid check-only operation"):
+            validate(OWNED_TAG + probe, PRODUCTION)
 
     def test_a_probe_alone_is_no_manyfw_transaction(self):
         with self.assertRaisesRegex(ValueError, "no ManyFW table operation"):
-            validate(tagged([table(), chain(), rule()]))
+            validate(probe_line([table(), chain(), rule()]))
 
     def test_creates_and_deletes_of_the_probe_table_are_accepted(self):
-        validate(tagged([table(), chain(), rule()]), PRODUCTION)
-        validate(tagged([table(), {"delete": {"table": {"family": "inet", "name": PROBE}}}]),
+        validate(probe_line([table(), chain(), rule()]), PRODUCTION)
+        validate(probe_line([table(), {"delete": {"table": {"family": "inet", "name": PROBE}}}]),
                  PRODUCTION)
-        validate(tagged([{"create": {"table": {"family": "inet", "name": PROBE}}}]), PRODUCTION)
+        validate(probe_line([{"create": {"table": {"family": "inet", "name": PROBE}}}]),
+                 PRODUCTION)
         for digits in ("0", "7", "4194304", "0123456789"):
             name = f"manyfw_probe_{digits}"
-            validate(tagged([table(name), chain(table=name)]), PRODUCTION)
+            validate(probe_line([table(name), chain(table=name)]), PRODUCTION)
 
-    def test_the_tag_carries_nothing_but_the_probe_table(self):
+    def test_a_probe_tag_carries_nothing_but_the_probe_table(self):
         for label, batch in {
             "ManyFW's own table": [table("manyfw")],
             "a rule of ManyFW's table": [rule(table="manyfw")],
@@ -105,9 +126,9 @@ class CheckOnlyBatchValidationTests(unittest.TestCase):
             "a probe table and a foreign one": [table(), chain(table="filter")],
         }.items():
             with self.subTest(label), self.assertRaises(ValueError):
-                validate(tagged(batch), PRODUCTION)
+                validate(probe_line(batch), PRODUCTION)
 
-    def test_the_tag_cannot_carry_a_flush_a_handle_delete_or_an_element_write(self):
+    def test_a_probe_cannot_flush_delete_by_handle_or_write_an_element(self):
         element = {"family": "inet", "table": PROBE, "name": "docker_src_0123456789abcdef_v4_a",
                    "elem": [{"elem": {"val": "172.30.65.2", "timeout": 30}}]}
         for label, batch, message in (
@@ -136,17 +157,93 @@ class CheckOnlyBatchValidationTests(unittest.TestCase):
             ("an empty rule", [rule(expr=[])], "invalid check-only operation"),
         ):
             with self.subTest(label), self.assertRaisesRegex(ValueError, message):
-                validate(tagged(batch), PRODUCTION)
+                validate(probe_line(batch), PRODUCTION)
+
+
+class OwnedCheckValidationTests(unittest.TestCase):
+    """The change `apply --dry-run` validates with `nft --check`."""
+
+    DRY_RUN = [table("manyfw"), owned_chain(prio=-300), owned_rule()]
+
+    def test_an_owned_check_is_accepted_and_is_no_transaction(self):
+        validate(owned_line(self.DRY_RUN), PRODUCTION)
+        replacing = [{"delete": {"table": {"family": "inet", "handle": 7}}}] + self.DRY_RUN
+        validate(owned_line(replacing), PRODUCTION)
+        with self.assertRaisesRegex(ValueError, "no ManyFW table operation"):
+            validate(owned_line(self.DRY_RUN))
+        with self.assertRaisesRegex(ValueError, "no ManyFW table operation"):
+            validate(owned_line(replacing), owned_line(self.DRY_RUN))
+
+    def test_a_probe_an_owned_check_and_a_transaction_together_pass(self):
+        probe = GOLDEN.read_text(encoding="utf-8").strip()
+        validate(PROBE_TAG + probe, owned_line(self.DRY_RUN), PRODUCTION)
+        validate(owned_line(self.DRY_RUN), PROBE_TAG + probe, PRODUCTION, PROBE_TAG + probe)
+
+    def test_checks_alone_never_pass_for_a_transaction(self):
+        probe = GOLDEN.read_text(encoding="utf-8").strip()
+        with self.assertRaisesRegex(ValueError, "no ManyFW table operation"):
+            validate(PROBE_TAG + probe, owned_line(self.DRY_RUN))
+
+    def test_an_owned_check_obeys_every_production_rule(self):
+        element = {"family": "inet", "table": "manyfw", "name": "docker_src_0123456789abcdef_v4_a",
+                   "elem": [{"elem": {"val": "172.30.65.2", "timeout": 30}}]}
+        for label, batch, message in (
+            ("a flush of ManyFW's table",
+             [{"flush": {"table": {"family": "inet", "name": "manyfw"}}}], "flush operation"),
+            ("a flush of a ManyFW chain", [table("manyfw"), {"flush": {"chain": {
+                "family": "inet", "table": "manyfw", "name": "input"}}}], "flush operation"),
+            ("a foreign table", [table("filter")], "invalid check-only operation"),
+            ("ManyFW's table and a foreign one", [table("manyfw"), table("filter")],
+             "invalid check-only operation"),
+            ("ManyFW's table and a foreign chain",
+             [table("manyfw"), chain(table="filter")], "invalid check-only operation"),
+            ("ManyFW's table in another family", [table("manyfw", family="ip")],
+             "invalid check-only operation"),
+            ("a probe table", [table()], "invalid check-only operation"),
+            ("ManyFW's table and a probe table", [table("manyfw"), table()],
+             "invalid check-only operation"),
+            ("a handle delete that is not first",
+             [table("manyfw"), {"delete": {"table": {"family": "inet", "handle": 7}}}],
+             "invalid check-only operation"),
+            ("a delete of a chain", [{"delete": {"chain": {
+                "family": "inet", "table": "manyfw", "name": "input"}}}],
+             "invalid check-only operation"),
+            ("an add of an element", [table("manyfw"), {"add": {"element": element}}],
+             "invalid check-only operation"),
+            ("an ingress chain", [table("manyfw"), owned_chain(hook="ingress")],
+             "invalid check-only operation"),
+            ("a chain that drops", [table("manyfw"), owned_chain(policy="drop")],
+             "invalid check-only operation"),
+            ("an empty rule", [table("manyfw"), owned_rule(expr=[])],
+             "invalid check-only operation"),
+            ("an insert", [{"insert": {"rule": {
+                "family": "inet", "table": "manyfw", "chain": "input", "expr": [{"drop": None}]}}}],
+             "invalid check-only operation"),
+        ):
+            with self.subTest(label), self.assertRaisesRegex(ValueError, message):
+                validate(owned_line(batch), PRODUCTION)
+
+
+class TagGrammarTests(unittest.TestCase):
+    def test_a_batch_is_never_accepted_under_the_other_tag(self):
+        probe = [table(), chain(), rule()]
+        owned = [table("manyfw"), owned_chain(prio=-300), owned_rule()]
+        with self.assertRaises(ValueError):
+            validate(owned_line(probe), PRODUCTION)
+        with self.assertRaises(ValueError):
+            validate(probe_line(owned), PRODUCTION)
 
     def test_a_malformed_tagged_line_is_refused(self):
         for label, text in {
-            "lowercase tag": "check-only " + line([table()]),
-            "no space after the tag": "CHECK-ONLY" + line([table()]),
-            "a doubled tag": TAG + TAG + line([table()]),
-            "a tag with no batch": TAG,
-            "another envelope": TAG + json.dumps({"nftables": [table()], "other": 1}),
-            "no commands": TAG + line([]),
-            "not a list": TAG + json.dumps({"nftables": {"add": 1}}),
+            "lowercase tag": "check-probe " + line([table()]),
+            "the old tag": "CHECK-ONLY " + line([table()]),
+            "no space after the tag": "CHECK-PROBE" + line([table()]),
+            "a doubled tag": PROBE_TAG + PROBE_TAG + line([table()]),
+            "two tags": OWNED_TAG + PROBE_TAG + line([table()]),
+            "a tag with no batch": PROBE_TAG,
+            "another envelope": PROBE_TAG + json.dumps({"nftables": [table()], "other": 1}),
+            "no commands": OWNED_TAG + line([]),
+            "not a list": PROBE_TAG + json.dumps({"nftables": {"add": 1}}),
         }.items():
             with self.subTest(label), self.assertRaises(ValueError):
                 validate(text, PRODUCTION)
@@ -193,6 +290,19 @@ class ShimTests(unittest.TestCase):
         self.shim = base / "nft-test-shim.sh"
         self.shim.write_text(text, encoding="utf-8")
         self.base = base
+        # A `flock` that records which file each lock is taken on (fd 9),
+        # then runs the real one.
+        bin_dir = base / "bin"
+        bin_dir.mkdir()
+        self.locks = base / "flock-targets"
+        wrapper = bin_dir / "flock"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f'readlink /proc/$$/fd/9 >>"{self.locks}"\n'
+            f'exec {subprocess.check_output(["which", "flock"], text=True).strip()} "$@"\n',
+            encoding="utf-8")
+        wrapper.chmod(0o755)
+        self.env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
 
     def _cleanup(self):
         self._directory.cleanup()
@@ -201,23 +311,27 @@ class ShimTests(unittest.TestCase):
         path = self.log_dir / "production-batches.log"
         return path.read_text(encoding="utf-8") if path.exists() else ""
 
-    def run_shim(self, args, batch=None):
+    def command(self, args):
         # The shim decides it was called by ManyFW from its parent's command
         # line: the parent here is a shell whose arguments name this path.
+        return ["bash", "-c", 'bash "$0" "$@"; exit $?', str(self.shim), *args]
+
+    def run_shim(self, args, batch=None):
         completed = subprocess.run(
-            ["bash", "-c", 'bash "$0" "$@"; exit $?', str(self.shim), *args],
-            input=batch, capture_output=True, text=True, check=False, timeout=30)
+            self.command(args), input=batch, capture_output=True, text=True, check=False,
+            timeout=30, env=self.env)
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
-    def test_a_check_only_batch_on_stdin_is_archived_tagged(self):
+    def records(self):
+        return [entry for entry in self.archive().splitlines() if entry.strip()]
+
+    def test_a_probe_on_stdin_is_archived_tagged_as_a_probe(self):
         probe = line([table(), chain(), rule()])
         for args in (["--check", "--json", "--file", "-"], ["-c", "--json", "--file", "-"],
                      ["--json", "--check", "-f", "-"]):
             with self.subTest(args):
                 self.run_shim(args, probe)
-        archive = self.archive().splitlines()
-        self.assertEqual([entry for entry in archive if entry.strip()],
-                         [TAG + probe] * 3)
+        self.assertEqual(self.records(), [PROBE_TAG + probe] * 3)
         # The real nft received --check and a batch file in place of stdin.
         calls = self.calls.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(calls), 3)
@@ -225,37 +339,89 @@ class ShimTests(unittest.TestCase):
             self.assertTrue("--check" in call or "-c " in call, call)
             self.assertNotIn(" - ", call + " ")
 
+    def test_a_dry_run_of_the_real_change_is_archived_tagged_as_owned(self):
+        change = line([table("manyfw"), owned_chain(prio=-300), owned_rule()])
+        self.run_shim(["--check", "--json", "--file", "-"], change)
+        self.assertEqual(self.records(), [OWNED_TAG + change])
+
     def test_a_check_only_batch_from_a_file_is_archived_tagged(self):
         probe = line([table()])
         batch = self.base / "probe.json"
         batch.write_text(probe, encoding="utf-8")
         self.run_shim(["--check", "--json", "--file", str(batch)])
-        self.assertEqual([entry for entry in self.archive().splitlines() if entry.strip()],
-                         [TAG + probe])
+        self.assertEqual(self.records(), [PROBE_TAG + probe])
 
     def test_every_other_batch_is_archived_untagged(self):
         self.run_shim(["--json", "--file", "-"], PRODUCTION)
         self.run_shim(["list", "ruleset"])
-        self.assertEqual([entry for entry in self.archive().splitlines() if entry.strip()],
-                         [PRODUCTION])
+        self.assertEqual(self.records(), [PRODUCTION])
 
     def test_the_archive_the_shim_writes_passes_the_validator(self):
         probe = GOLDEN.read_text(encoding="utf-8").strip()
+        change = line([table("manyfw"), owned_chain(prio=-300), owned_rule()])
         self.run_shim(["--check", "--json", "--file", "-"], probe)
+        self.run_shim(["--check", "--json", "--file", "-"], change)
         self.run_shim(["--json", "--file", "-"], PRODUCTION)
         evidence.validate(self.archive())
-        # Without the tag the same archive is refused.
+        # Without the tags the same archive is refused.
         with self.assertRaises(ValueError):
             evidence.validate(probe + "\n" + PRODUCTION)
+        # Checks alone are no transaction.
+        checks_only = [entry for entry in self.records() if entry != PRODUCTION]
+        with self.assertRaisesRegex(ValueError, "no ManyFW table operation"):
+            evidence.validate("\n".join(checks_only))
 
     def test_a_flush_is_still_refused_whatever_the_tag(self):
         completed = subprocess.run(
-            ["bash", "-c", 'bash "$0" "$@"; exit $?', str(self.shim), "--check", "--json",
-             "--file", "-"],
+            self.command(["--check", "--json", "--file", "-"]),
             input=line([{"flush": {"table": {"family": "inet", "name": PROBE}}}]),
-            capture_output=True, text=True, check=False, timeout=30)
+            capture_output=True, text=True, check=False, timeout=30, env=self.env)
         self.assertEqual(completed.returncode, 44, completed.stderr)
         self.assertFalse(self.calls.exists())
+
+    def test_every_record_is_appended_under_the_lock_of_each_log(self):
+        # The tag, the payload and the newline are one append, taken under
+        # the lock of the log it goes to: a ManyFW caller writes three logs.
+        self.run_shim(["--check", "--json", "--file", "-"], line([table()]))
+        self.run_shim(["--json", "--file", "-"], PRODUCTION)
+        targets = self.locks.read_text(encoding="utf-8").split()
+        names = sorted(pathlib.Path(target).name for target in targets)
+        self.assertEqual(names, sorted(["batches.log", "manyfw-batches.log",
+                                        "production-batches.log"] * 2), targets)
+        for entry in self.records():
+            self.assertEqual(entry, entry.strip())
+
+    def test_overlapping_writers_never_interleave_their_records(self):
+        # Large records, so that a write in several pieces would interleave.
+        writers = 12
+        padding = "x" * 150_000
+        batches = []
+        for number in range(writers):
+            commands = [table("manyfw"), owned_chain(prio=-300),
+                        owned_rule(comment=f"{number}:{padding}")]
+            batches.append(line(commands))
+        processes = [
+            subprocess.Popen(self.command(["--json", "--file", "-"]), stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             env=self.env)
+            for _ in batches
+        ]
+        for process, batch in zip(processes, batches):
+            process.stdin.write(batch)
+            process.stdin.close()
+        for process in processes:
+            self.assertEqual(process.wait(timeout=60), 0, process.stderr.read())
+            process.stdout.close()
+            process.stderr.close()
+        archived = self.records()
+        self.assertEqual(len(archived), writers)
+        self.assertEqual(sorted(archived), sorted(batches))
+        # Every record is one whole, valid batch.
+        evidence.validate("\n".join(archived))
+        # The same holds for every log the shim keeps.
+        for log in (self.run_dir / "batches.log", self.run_dir / "manyfw-batches.log"):
+            self.assertEqual(sorted(entry for entry in log.read_text().splitlines() if entry.strip()),
+                             sorted(batches), log.name)
 
 
 if __name__ == "__main__":

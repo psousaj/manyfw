@@ -229,6 +229,6 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 pub(crate) mod unidentified_tests;

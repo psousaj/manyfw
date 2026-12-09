@@ -1,0 +1,31 @@
+{
+  "composition": "INPUT and FORWARD: drops are terminal for packets reaching their hook; accepts do not override foreign drops or guarantee reachability",
+  "confirmation_token": "TOKEN-FOR-THE-GOLDEN",
+  "deadline_seconds": 60,
+  "environment": "disposable-kvm-guest",
+  "experimental": true,
+  "forward_default_closures": [],
+  "operations_by_chain": {
+    "forward": [
+      "connection state (Ipv4)",
+      "connection state (Ipv6)",
+      "rule lan-to-dmz-web: allow (Ipv4)",
+      "default deny (Ipv4)",
+      "ingress exemption (Ipv4)",
+      "default deny (Ipv6)",
+      "ingress exemption (Ipv6)"
+    ],
+    "input": [
+      "connection state (Ipv4)",
+      "rule lan-ssh: allow (Ipv4)",
+      "rule lan-to-dmz-web: allow (Ipv4)",
+      "default deny (Ipv4)"
+    ]
+  },
+  "plan_source": "bundle",
+  "status": "awaiting_confirmation",
+  "transaction_id": "mfw-golden",
+  "warnings": [
+    "a warning"
+  ]
+}

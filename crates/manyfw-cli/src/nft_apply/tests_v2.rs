@@ -44,6 +44,44 @@ fn with_bare_hooks(
     plan
 }
 
+/// The planner's bare-hook predicate on a capture whose nft listing is
+/// `listing` and whose iptables-legacy dump is `legacy_dump` (none: legacy is
+/// inactive), as the new-Apply admission builds it from the live capture;
+/// `legacy_readable` is false for a legacy read that reported a limitation.
+fn live_bare(
+    listing: &Value,
+    legacy_dump: Option<&str>,
+    legacy_readable: bool,
+) -> impl Fn(manyfw_core::backend::Hook) -> bool {
+    let mut structured =
+        manyfw_linux::nft_foreign_ruleset(listing, &manyfw_linux::IptablesNftDumps::default());
+    if let Some(dump) = legacy_dump {
+        let active = dump
+            .lines()
+            .filter_map(|line| line.strip_prefix('*'))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let legacy = manyfw_linux::legacy_observation_from_dump(
+            dump.as_bytes(),
+            AddressFamily::Ipv4,
+            &active,
+        )
+        .expect("the legacy dump parses");
+        structured.chains.extend(legacy.chains);
+    }
+    let listing = listing.clone();
+    move |hook| {
+        manyfw_linux::live_hook_without_foreign_chains(&listing, &structured, legacy_readable, hook)
+    }
+}
+
+/// An iptables-legacy `filter` table: base chains on input, forward, output.
+const LEGACY_FILTER: &str =
+    "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n";
+/// An iptables-legacy `nat` table: base chains on prerouting and postrouting
+/// (and output, input).
+const LEGACY_NAT: &str = "*nat\n:PREROUTING ACCEPT [0:0]\n:INPUT ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n:POSTROUTING ACCEPT [0:0]\nCOMMIT\n";
+
 fn document(plan: &TransactionPlan) -> Value {
     serde_json::from_str(&build_apply_document(plan, None).unwrap()).unwrap()
 }

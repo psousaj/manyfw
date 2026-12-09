@@ -3859,6 +3859,23 @@ fn plan_v2_chain_state(
     if policy.default_action == Action::Deny {
         match forward_exemption_interfaces(docker, host) {
             Ok(bridge_links) => {
+                // The default closes every observed publication and lists
+                // them (`publication_closures`), so it needs the
+                // publications observed completely, `docker:` selector or
+                // not: a failed inspection with healthy networks would hide
+                // a container's publication. A host where Docker is
+                // unavailable and no interface looks like a Docker bridge
+                // (the exception of `forward_exemption_interfaces`, which
+                // returns no bridge for it) has none.
+                let networks_observed = docker.networks.as_ref().is_some_and(|networks| {
+                    networks.outcome == docker::CollectionOutcome::Complete
+                });
+                if networks_observed && !docker_complete_except_identities(docker) {
+                    reasons.push(BlockReason::ObservationIncomplete {
+                        detail: "the FORWARD default closes Docker's published ports, but Docker's publications are not observed completely".into(),
+                    });
+                    unknowns.push("Docker publication coverage is incomplete".into());
+                }
                 required_hooks.insert(Hook::Forward);
                 require_capability(
                     reasons,
@@ -5717,22 +5734,32 @@ pub fn policy_consumes_docker_evidence(policy: &NormalizedPolicy) -> bool {
 /// networks must be observed completely. A `docker:` source keeps the strict
 /// rule: it is matched by identity.
 pub fn docker_complete_except_identities(docker: &docker::DockerDiscoveryResult) -> bool {
+    // Whatever the outcome says, a collection with a gap other than
+    // unidentified containers is not complete: a failed network listing
+    // (a `NetworkDiscovery` that is not Complete), a host-network container
+    // whose listeners need host discovery, an inspection failure, or any
+    // other limitation or diagnostic.
+    let only_identities = docker
+        .diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.code == docker::DiagnosticCode::IdentityUnresolved)
+        && docker
+            .limitations
+            .iter()
+            .all(|limitation| *limitation == docker::Limitation::IdentityUnresolved);
     if docker.outcome == docker::CollectionOutcome::Complete
         && docker.completeness == docker::Completeness::Complete
     {
-        return true;
+        return only_identities
+            && docker
+                .networks
+                .as_ref()
+                .is_none_or(|networks| networks.outcome == docker::CollectionOutcome::Complete);
     }
     docker.outcome == docker::CollectionOutcome::Partial
         && docker.completeness == docker::Completeness::Partial
         && !docker.diagnostics.is_empty()
-        && docker
-            .diagnostics
-            .iter()
-            .all(|diagnostic| diagnostic.code == docker::DiagnosticCode::IdentityUnresolved)
-        && docker
-            .limitations
-            .iter()
-            .all(|limitation| *limitation == docker::Limitation::IdentityUnresolved)
+        && only_identities
         && docker
             .networks
             .as_ref()

@@ -138,6 +138,20 @@ pub fn nft_foreign_ruleset(
                     ));
                     continue;
                 }
+                // A chain with a base chain's attributes (type, priority,
+                // policy) but no hook is neither a user chain nor a base
+                // chain we can place: it could be on any hook, so the
+                // listing is not fully read.
+                if hook.is_none_or(serde_json::Value::is_null)
+                    && ["type", "prio", "policy"]
+                        .iter()
+                        .any(|attribute| object.get(*attribute).is_some())
+                {
+                    unreadable.insert(format!(
+                        "chain {family} {table} {name} has base chain attributes but no hook"
+                    ));
+                    continue;
+                }
                 let base = hook
                     .and_then(serde_json::Value::as_str)
                     .map(|hook| BaseChainHook {

@@ -942,9 +942,16 @@ fn plan_relies_on_bare_hook(plan: &TransactionPlan, hook: manyfw_core::backend::
 /// listing it binds. Recovery never runs it.
 ///
 /// A plan whose hook evidence is "no foreign base chain on it" (#65 stage 6)
-/// also meets it with no base chain live; a base chain whose priority
-/// cannot be read is still refused (it could run before or after ManyFW's).
-pub(super) fn require_live_nat_hooks(plan: &TransactionPlan, ruleset: &Value) -> TxResult<()> {
+/// also meets it with no base chain live, but only while `bare` (the
+/// planner's own predicate on the live capture: the nft listing AND
+/// iptables-legacy, fully read) still holds for the hook; a base chain whose
+/// priority cannot be read is still refused (it could run before or after
+/// ManyFW's).
+pub(super) fn require_live_nat_hooks(
+    plan: &TransactionPlan,
+    ruleset: &Value,
+    bare: &dyn Fn(manyfw_core::backend::Hook) -> bool,
+) -> TxResult<()> {
     for (chain, hook, planner_hook) in [
         (
             manyfw_core::NatChain::Dstnat,
@@ -961,7 +968,11 @@ pub(super) fn require_live_nat_hooks(plan: &TransactionPlan, ruleset: &Value) ->
             continue;
         }
         let live = live_hook(ruleset, hook)?;
-        if !live.unplaced && !live.placed && plan_relies_on_bare_hook(plan, planner_hook) {
+        if !live.unplaced
+            && !live.placed
+            && plan_relies_on_bare_hook(plan, planner_hook)
+            && bare(planner_hook)
+        {
             continue;
         }
         if !live.placed {
@@ -987,7 +998,11 @@ pub(super) fn require_live_nat_hooks(plan: &TransactionPlan, ruleset: &Value) ->
 /// restored checkpoint never run it: after a reboot no foreign chain may
 /// have recreated the hook, and restoring a valid checkpoint must not
 /// depend on it.
-pub(super) fn require_live_output_hook(plan: &TransactionPlan, ruleset: &Value) -> TxResult<()> {
+pub(super) fn require_live_output_hook(
+    plan: &TransactionPlan,
+    ruleset: &Value,
+    bare: &dyn Fn(manyfw_core::backend::Hook) -> bool,
+) -> TxResult<()> {
     if !has_output_chain(plan) {
         return Ok(());
     }
@@ -996,8 +1011,12 @@ pub(super) fn require_live_output_hook(plan: &TransactionPlan, ruleset: &Value) 
         return Ok(());
     }
     // The adapter's proof of no foreign base chain on the hook (#65 stage
-    // 6): an absent base chain meets it, an unreadable one does not.
-    if !hook.unplaced && plan_relies_on_bare_hook(plan, manyfw_core::backend::Hook::Output) {
+    // 6): an absent base chain meets it while the proof still holds on the
+    // live capture (iptables-legacy included), an unreadable one does not.
+    if !hook.unplaced
+        && plan_relies_on_bare_hook(plan, manyfw_core::backend::Hook::Output)
+        && bare(manyfw_core::backend::Hook::Output)
+    {
         return Ok(());
     }
     Err(backend_error(if hook.unplaced {

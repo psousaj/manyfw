@@ -932,11 +932,21 @@ fn run_apply(
     // The operator sees the OUTPUT warnings before the batch is submitted,
     // even when Apply then fails or is interrupted (#65 stage-3 audit,
     // item 7); the success report repeats them.
-    let confirmation = start_after_output_warnings(
-        &mut std::io::stderr().lock(),
-        &output_lines,
-        &output_warnings,
-        || {
+    // A plan the product made from a policy is reviewed in full before it
+    // is started (M3 of the cross-family audit); a bundle file was reviewed
+    // when it was planned, so only the OUTPUT warnings precede its start.
+    let review = if plan_source == "policy" {
+        policy_review_lines(&bundle, &warnings)
+    } else {
+        output_lines
+            .iter()
+            .map(|line| format!("warning: {line}"))
+            .collect()
+    };
+    let structured = (!output_lines.is_empty() && !output_warnings.is_empty())
+        .then(|| serde_json::json!({ "output_warnings": &output_warnings }));
+    let confirmation =
+        start_after_review(&mut std::io::stderr().lock(), &review, structured, || {
             // A step of docker-sync (a short, exclusive hold of the
             // transaction lock) may be running: `start` fails `Busy` before
             // it changes anything, so wait for it briefly and start again
@@ -952,12 +962,39 @@ fn run_apply(
                 CONFIRM_BUSY_INTERVAL,
             )
             .map_err(Into::into)
-        },
+        })?;
+    let report = awaiting_confirmation_report(
+        &bundle,
+        &transaction_id,
+        confirmation.expose_secret(),
+        timeout,
+        &warnings,
+        &output_warnings,
+        plan_source,
     )?;
+    println!("{report}");
+    Ok(())
+}
+
+/// Apply's report once the transaction awaits its confirmation. A planner
+/// bundle's report gained exactly two additive fields in #65 stage 6,
+/// `plan_source` and `operations_by_chain`; every other field, and every
+/// planner artifact and emitted rule, is as before (the golden
+/// `tests/golden/apply-report-bundle.json` shows the difference).
+fn awaiting_confirmation_report(
+    bundle: &ApplyBundle,
+    transaction_id: &str,
+    confirmation_token: &str,
+    timeout: u64,
+    warnings: &[String],
+    output_warnings: &[manyfw_core::backend::OutputCutWarning],
+    plan_source: &str,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let has_forward_rules = bundle_has_forward_rules(bundle);
     let mut report = serde_json::json!({
         "status": "awaiting_confirmation",
         "transaction_id": transaction_id,
-        "confirmation_token": confirmation.expose_secret(),
+        "confirmation_token": confirmation_token,
         "deadline_seconds": timeout,
         "warnings": warnings,
         "forward_default_closures": bundle.plan.forward_default_closures,
@@ -965,27 +1002,26 @@ fn run_apply(
         "operations_by_chain": operations_by_chain(&bundle.plan),
         "experimental": true,
         "environment": "disposable-kvm-guest",
-        "composition": apply_composition(has_forward_rules, bundle_has_output_rules(&bundle)),
+        "composition": apply_composition(has_forward_rules, bundle_has_output_rules(bundle)),
     });
     // Only plans with an OUTPUT deny that may cut a service carry the list,
     // so every other Apply output is unchanged.
     if !output_warnings.is_empty() {
-        report["output_warnings"] = serde_json::to_value(&output_warnings)?;
+        report["output_warnings"] = serde_json::to_value(output_warnings)?;
     }
     // ADR-0007 4.7: the translations and the accepts they derive, listed
     // only for a plan with a `[[nat]]` entry.
-    let translations = bundle_translations(&bundle);
+    let translations = bundle_translations(bundle);
     if !translations.is_empty() {
         report["translations"] = serde_json::to_value(&translations)?;
     }
     // ADR-0007 4.6: the owned docker: source sets and their identities,
     // listed only for a plan with a docker: source.
-    let source_sets = bundle_docker_source_sets(&bundle);
+    let source_sets = bundle_docker_source_sets(bundle);
     if !source_sets.is_empty() {
         report["docker_source_sets"] = serde_json::to_value(&source_sets)?;
     }
-    println!("{report}");
-    Ok(())
+    Ok(report)
 }
 
 /// Apply's `composition` note: which owned chains the plan writes.
@@ -1086,26 +1122,67 @@ fn bundle_output_warnings(
 /// structured `warnings` (one JSON line) to `stderr` and flushes it, then
 /// runs `start` (which submits the batch). Nothing is written for a plan
 /// without OUTPUT warnings; a write failure refuses Apply before it starts.
+#[cfg(test)]
 fn start_after_output_warnings<T>(
     stderr: &mut dyn std::io::Write,
     lines: &[String],
     warnings: &[manyfw_core::backend::OutputCutWarning],
     start: impl FnOnce() -> Result<T, Box<dyn std::error::Error>>,
 ) -> Result<T, Box<dyn std::error::Error>> {
+    let prefixed = lines
+        .iter()
+        .map(|line| format!("warning: {line}"))
+        .collect::<Vec<_>>();
+    let structured = (!lines.is_empty() && !warnings.is_empty())
+        .then(|| serde_json::json!({ "output_warnings": warnings }));
+    start_after_review(stderr, &prefixed, structured, start)
+}
+
+/// Writes the review `lines` (and one structured JSON line, if any) to
+/// `stderr` and flushes it, then runs `start` (which submits the batch). A
+/// write failure refuses Apply before it starts. Nothing is written for no
+/// lines.
+fn start_after_review<T>(
+    stderr: &mut dyn std::io::Write,
+    lines: &[String],
+    structured: Option<serde_json::Value>,
+    start: impl FnOnce() -> Result<T, Box<dyn std::error::Error>>,
+) -> Result<T, Box<dyn std::error::Error>> {
     if !lines.is_empty() {
         for line in lines {
-            writeln!(stderr, "warning: {line}")?;
+            writeln!(stderr, "{line}")?;
         }
-        if !warnings.is_empty() {
-            writeln!(
-                stderr,
-                "{}",
-                serde_json::json!({ "output_warnings": warnings })
-            )?;
+        if let Some(structured) = structured {
+            writeln!(stderr, "{structured}")?;
         }
         stderr.flush()?;
     }
     start()
+}
+
+/// What an operator must see before Apply submits a plan the product made
+/// from a policy it observed itself (nobody reviewed a bundle file): every
+/// operation by owned chain, the publications the FORWARD default closes, and
+/// the warnings. Printed and flushed BEFORE the batch is submitted, so that an
+/// Apply that fails or is interrupted has still shown what it was about to do.
+/// The confirmation token is never part of it: it exists only after the start.
+fn policy_review_lines(bundle: &ApplyBundle, warnings: &[String]) -> Vec<String> {
+    let mut lines = vec![
+        "review: Apply observed this host and planned the policy; nothing has changed yet"
+            .to_owned(),
+    ];
+    for (chain, operations) in operations_by_chain(&bundle.plan) {
+        for operation in operations {
+            lines.push(format!("review: {chain}: {operation}"));
+        }
+    }
+    for closure in &bundle.plan.forward_default_closures {
+        lines.push(format!("review: closure: {}", closure.rendered()));
+    }
+    for warning in warnings {
+        lines.push(format!("warning: {warning}"));
+    }
+    lines
 }
 
 /// One warning line per OUTPUT cut, then, for a plan with an OUTPUT deny,

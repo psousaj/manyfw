@@ -513,7 +513,8 @@ impl NftRunner for Recorder {
     }
 }
 
-/// The product's probe is `nft --check` of a batch on stdin and one listing:
+/// The product's probe is `nft --check` of a batch on stdin, bracketed by two
+/// listings (the name was free before; the table was never created after):
 /// never a commit, whatever the scope.
 #[test]
 fn the_live_probe_never_commits() {
@@ -523,10 +524,11 @@ fn the_live_probe_never_commits() {
             .probe(scope)
             .unwrap();
         let calls = calls.borrow();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0], (CHECK_ARGV.map(str::to_owned).to_vec(), true));
-        assert_eq!(calls[1], (LIST_ARGV.map(str::to_owned).to_vec(), false));
-        assert!(calls[0].0.contains(&"--check".to_owned()));
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0], (LIST_ARGV.map(str::to_owned).to_vec(), false));
+        assert_eq!(calls[1], (CHECK_ARGV.map(str::to_owned).to_vec(), true));
+        assert_eq!(calls[2], (LIST_ARGV.map(str::to_owned).to_vec(), false));
+        assert!(calls[1].0.contains(&"--check".to_owned()));
     }
 }
 

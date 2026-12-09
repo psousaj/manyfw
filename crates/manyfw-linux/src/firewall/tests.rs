@@ -3319,6 +3319,64 @@ mod single_capture {
         }
     }
 
+    /// Cross-family audit (b): the normalized iptables-legacy evidence is
+    /// sampled again in the consistency pass, so a legacy chain that
+    /// appears (or an unreadable legacy read that appears) while the
+    /// capture runs is an inconsistent capture, never a bare-hook claim;
+    /// counters alone are no churn.
+    #[test]
+    fn iptables_legacy_state_that_changes_during_a_capture_is_inconsistent() {
+        let legacy_runner = |dumps: Vec<&str>| {
+            let sequence = |dumps: &[&str]| dumps.iter().map(|d| d.as_bytes().to_vec()).collect();
+            let mut runner = SequenceRunner::new(&[
+                ("nft -j list ruleset", vec![listing(1)]),
+                (
+                    "iptables-save --version",
+                    vec![b"iptables-save v1.8.10 (nf_tables)".to_vec()],
+                ),
+                ("iptables-save -c", vec![DUMP.as_bytes().to_vec()]),
+                ("iptables-legacy-save -c", sequence(&dumps)),
+                ("ip6tables-legacy-save -c", sequence(&dumps)),
+            ]);
+            runner.legacy = Ok(Some(vec!["filter".to_owned()]));
+            runner
+        };
+        let before = "*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n";
+        let with_output = "*filter\n:INPUT ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n";
+        let with_rule =
+            "*filter\n:INPUT ACCEPT [0:0]\n[1:60] -A INPUT -p tcp --dport 443 -j DROP\nCOMMIT\n";
+        let with_rule_counted =
+            "*filter\n:INPUT ACCEPT [0:0]\n[9:540] -A INPUT -p tcp --dport 443 -j DROP\nCOMMIT\n";
+        // A base chain appears between the reads: inconsistent.
+        for (label, second) in [("a new chain", with_output), ("a new rule", with_rule)] {
+            let churn = legacy_runner(vec![before, second]);
+            assert!(
+                matches!(
+                    capture_firewall_with(&churn, scope()),
+                    Err(FirewallObservationError::Inconsistent { .. })
+                ),
+                "{label}"
+            );
+        }
+        // A read that becomes unreadable between the reads: inconsistent.
+        let unreadable = legacy_runner(vec![
+            before,
+            "*filter\n:INPUT ACCEPT [0:0]\n-A INPUT -j DROP\n",
+        ]);
+        assert!(matches!(
+            capture_firewall_with(&unreadable, scope()),
+            Err(FirewallObservationError::Inconsistent { .. })
+        ));
+        // Controls: a steady legacy state, and counters alone, are consistent.
+        assert!(capture_firewall_with(&legacy_runner(vec![before, before]), scope()).is_ok());
+        assert!(
+            capture_firewall_with(&legacy_runner(vec![with_rule, with_rule_counted]), scope())
+                .is_ok()
+        );
+        // No legacy tables at all: nothing to sample, as before.
+        assert!(capture_firewall_with(&runner(vec![listing(1)], DUMP), scope()).is_ok());
+    }
+
     #[test]
     fn a_listing_that_changes_between_reads_is_an_inconsistent_capture() {
         // The DNAT rule removed while the dumps were read.

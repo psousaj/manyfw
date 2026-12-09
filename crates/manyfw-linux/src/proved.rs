@@ -91,6 +91,13 @@ pub struct ObservedFacts {
     /// The hooks proved to have no foreign base chain
     /// ([`hooks_without_foreign_chains`]).
     pub bare_hooks: Vec<Hook>,
+    /// The INPUT probe was accepted. It writes ManyFW's input chain with a
+    /// rule matching `iifname` exactly, the expression a schema v1 INPUT zone
+    /// source with exact interfaces emits, so the interface-match capability
+    /// of such a policy is proved by it (#65 stage 6, M5). A v1 policy can
+    /// emit no other interface match (no destination interfaces, no source
+    /// sets, no forward default, no NAT), so this broadens nothing of v1.
+    pub input_probe: bool,
 }
 
 /// [`project_proved_facts`], plus the typed owned-table state and the hook
@@ -102,6 +109,11 @@ pub fn project_observed_facts(backend: &mut BackendCapabilityObservation, facts:
     backend.observation.hooks_without_foreign_chains = facts.bare_hooks.clone();
     if facts.bare_hooks.contains(&Hook::Input) {
         backend.capabilities.input_hook = CapabilityState::Supported;
+    }
+    // The accepted INPUT probe contains an `iifname` match: the capability a
+    // v1 INPUT zone source needs, without the v2 probe.
+    if facts.input_probe && facts.proved.forward_probe {
+        backend.capabilities.interface_matching = CapabilityState::Supported;
     }
 }
 
@@ -132,15 +144,6 @@ pub fn hooks_without_foreign_chains(
     let Some(ruleset) = observation.ruleset.as_ref() else {
         return Vec::new();
     };
-    if !ruleset.fully_read() || !legacy_readable {
-        return Vec::new();
-    }
-    let Some(entries) = listing
-        .get("nftables")
-        .and_then(serde_json::Value::as_array)
-    else {
-        return Vec::new();
-    };
     [
         Hook::Input,
         Hook::Forward,
@@ -158,9 +161,34 @@ pub fn hooks_without_foreign_chains(
             Hook::Prerouting | Hook::Postrouting => accepted.nat,
             Hook::Unknown => false,
         };
-        probed && !has_ip_base_chain(entries, *hook) && !has_structured_base_chain(ruleset, *hook)
+        probed && live_hook_without_foreign_chains(listing, ruleset, legacy_readable, *hook)
     })
     .collect()
+}
+
+/// Conditions 1 to 3 of [`hooks_without_foreign_chains`] for one hook, on
+/// one capture: the planner's predicate, and the one Apply repeats on the
+/// live capture it binds (a plan that relies on a bare hook must meet the
+/// same test live, in the nft listing AND in iptables-legacy, not a weaker
+/// one). `ruleset` is the structured foreign ruleset of the capture
+/// (iptables-legacy chains included) and `legacy_readable` that the legacy
+/// read reported no limitation.
+pub fn live_hook_without_foreign_chains(
+    listing: &serde_json::Value,
+    ruleset: &ForeignRuleset,
+    legacy_readable: bool,
+    hook: Hook,
+) -> bool {
+    if !ruleset.fully_read() || !legacy_readable {
+        return false;
+    }
+    let Some(entries) = listing
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    !has_ip_base_chain(entries, hook) && !has_structured_base_chain(ruleset, hook)
 }
 
 /// The hook's name in an nft listing.
@@ -177,7 +205,8 @@ fn nft_hook_name(hook: Hook) -> &'static str {
 
 /// Whether the listing holds a base chain of an IP family on `hook` other
 /// than ManyFW's own `inet manyfw` chains. A chain whose hook is not a
-/// string cannot be placed, so it counts for every hook.
+/// string, or is missing or null while the chain has a base chain's type,
+/// priority or policy, cannot be placed, so it counts for every hook.
 fn has_ip_base_chain(entries: &[serde_json::Value], hook: Hook) -> bool {
     entries
         .iter()
@@ -189,7 +218,19 @@ fn has_ip_base_chain(entries: &[serde_json::Value], hook: Hook) -> bool {
             );
             let own = chain["family"] == "inet" && chain["table"] == "manyfw";
             let placed = match chain.get("hook") {
-                None | Some(serde_json::Value::Null) => return false,
+                // A user chain (no hook, none of a base chain's attributes)
+                // is no base chain; one that has them is a base chain whose
+                // hook cannot be read, so it counts for every hook.
+                None | Some(serde_json::Value::Null) => {
+                    if ["type", "prio", "policy"]
+                        .iter()
+                        .any(|attribute| chain.get(*attribute).is_some())
+                    {
+                        None
+                    } else {
+                        return false;
+                    }
+                }
                 Some(value) => value.as_str().map(|name| name == nft_hook_name(hook)),
             };
             ip_family && !own && placed.unwrap_or(true)
@@ -415,6 +456,76 @@ mod tests {
         assert_eq!(hooks, ALL.to_vec());
     }
 
+    /// H4: a foreign chain that has a base chain's type, priority or policy
+    /// but no readable hook may sit on any hook, so it is neither a user
+    /// chain nor a placed base chain; each layer refuses it on its own.
+    #[test]
+    fn a_chain_with_base_attributes_but_no_hook_is_unreadable_never_a_user_chain() {
+        let site = json!({"table": {"family": "ip", "name": "site", "handle": 1}});
+        let chain = |extra: serde_json::Value| {
+            let mut chain = json!({"family": "ip", "table": "site", "name": "c", "handle": 2});
+            chain
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({ "chain": chain })
+        };
+        for (label, attributes) in [
+            (
+                "a missing hook",
+                json!({"type": "filter", "prio": 0, "policy": "drop"}),
+            ),
+            (
+                "a null hook",
+                json!({"type": "filter", "hook": null, "prio": 0, "policy": "drop"}),
+            ),
+            ("a type alone", json!({"type": "filter"})),
+            ("a priority alone", json!({"prio": -100})),
+            ("a policy alone", json!({"policy": "accept"})),
+            (
+                "a null priority and policy",
+                json!({"hook": null, "prio": null, "policy": null}),
+            ),
+        ] {
+            let listing = with(json!([site, chain(attributes)]));
+            let backend = observe(&capture(&listing, None));
+            // The structured reader: the listing is not fully read.
+            assert!(
+                !backend.observation.ruleset.as_ref().unwrap().fully_read(),
+                "{label}: the chain must make the listing unreadable"
+            );
+            assert!(bare_hooks(&listing).is_empty(), "{label}");
+            // The predicate alone (a reader that missed it): the chain is on
+            // every hook.
+            let entries = listing["nftables"].as_array().unwrap();
+            for hook in ALL {
+                assert!(has_ip_base_chain(entries, hook), "{label}: {hook:?}");
+            }
+        }
+        // A genuine regular chain has none of them: the host stays bare.
+        let regular = with(json!([site, chain(json!({}))]));
+        let backend = observe(&capture(&regular, None));
+        assert!(backend.observation.ruleset.as_ref().unwrap().fully_read());
+        assert_eq!(bare_hooks(&regular), ALL.to_vec());
+        for hook in ALL {
+            assert!(!has_ip_base_chain(
+                regular["nftables"].as_array().unwrap(),
+                hook
+            ));
+        }
+        // ManyFW's own chains are not foreign, whatever they hold.
+        let own = with(json!([
+            {"table": {"family": "inet", "name": "manyfw", "handle": 1,
+                "comment": "manyfw-owner-v1"}},
+            {"chain": {"family": "inet", "table": "manyfw", "name": "c", "handle": 2,
+                "type": "filter", "prio": 0, "policy": "drop"}},
+        ]));
+        assert!(!has_ip_base_chain(
+            own["nftables"].as_array().unwrap(),
+            Hook::Input
+        ));
+    }
+
     #[test]
     fn a_listing_that_is_not_fully_read_proves_nothing() {
         // An unreadable statement in a foreign regular chain.
@@ -532,6 +643,7 @@ mod tests {
                 true,
                 everything(),
             ),
+            input_probe: true,
         };
         let (planned, input) = plan(&facts);
         assert_eq!(

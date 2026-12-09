@@ -558,7 +558,7 @@ fn new_apply_admission_rechecks_the_output_hook_live() {
             {"chain":{"family":"arp","table":"filter","name":"output","handle":2,"type":"filter","hook":"output","prio":0,"policy":"accept"}}
         ]}),
     ] {
-        let refusal = layout_v2::require_live_output_hook(&plan, &listing);
+        let refusal = layout_v2::require_live_output_hook(&plan, &listing, &|_| true);
         assert!(
             refusal.as_ref().is_err_and(|error| error
                 .to_string()
@@ -569,7 +569,7 @@ fn new_apply_admission_rechecks_the_output_hook_live() {
     for prio in [json!(null), json!("mangle"), json!(-150.5)] {
         let mut unplaced = output_hook_listing();
         unplaced["nftables"][1]["chain"]["prio"] = prio.clone();
-        let refusal = layout_v2::require_live_output_hook(&plan, &unplaced);
+        let refusal = layout_v2::require_live_output_hook(&plan, &unplaced, &|_| true);
         assert!(
             refusal
                 .as_ref()
@@ -577,8 +577,8 @@ fn new_apply_admission_rechecks_the_output_hook_live() {
             "{prio}: {refusal:?}"
         );
     }
-    layout_v2::require_live_output_hook(&plan, &output_hook_listing()).unwrap();
-    layout_v2::require_live_output_hook(&plan, &listed(&plan)).unwrap();
+    layout_v2::require_live_output_hook(&plan, &output_hook_listing(), &|_| true).unwrap();
+    layout_v2::require_live_output_hook(&plan, &listed(&plan), &|_| true).unwrap();
     // ManyFW's own output chain needs the owned table present.
     assert_eq!(
         validate_plan_structure_against(&plan, &listed(&plan), false),
@@ -589,7 +589,7 @@ fn new_apply_admission_rechecks_the_output_hook_live() {
         "../../../../manyfw-core/tests/golden/planner/v2-forward-cidr-deny-default.json"
     ));
     assert!(!layout_v2::has_output_chain(&input_only));
-    layout_v2::require_live_output_hook(&input_only, &json!({"nftables":[]})).unwrap();
+    layout_v2::require_live_output_hook(&input_only, &json!({"nftables":[]}), &|_| true).unwrap();
 }
 
 /// #65 stage 6: a plan whose OUTPUT hook evidence is the adapter's "no
@@ -610,9 +610,9 @@ fn a_bare_output_hook_meets_the_live_recheck_without_a_base_chain() {
         {"chain":{"family":"arp","table":"filter","name":"output","handle":4,"type":"filter","hook":"output","prio":0,"policy":"accept"}}
     ]});
     for listing in [&empty, &other_hooks] {
-        layout_v2::require_live_output_hook(&bare, listing).unwrap();
+        layout_v2::require_live_output_hook(&bare, listing, &|_| true).unwrap();
         // Without the evidence the plan keeps its refusal.
-        assert!(layout_v2::require_live_output_hook(&plan, listing).is_err());
+        assert!(layout_v2::require_live_output_hook(&plan, listing, &|_| true).is_err());
         // Evidence for another hook is no evidence for this one.
         for hook in [
             Hook::Input,
@@ -623,7 +623,8 @@ fn a_bare_output_hook_meets_the_live_recheck_without_a_base_chain() {
             assert!(
                 layout_v2::require_live_output_hook(
                     &with_bare_hooks(plan.clone(), &[hook]),
-                    listing
+                    listing,
+                    &|_| true,
                 )
                 .is_err(),
                 "{hook:?}"
@@ -634,7 +635,7 @@ fn a_bare_output_hook_meets_the_live_recheck_without_a_base_chain() {
     for prio in [json!(null), json!("mangle"), json!(-150.5)] {
         let mut unplaced = output_hook_listing();
         unplaced["nftables"][1]["chain"]["prio"] = prio.clone();
-        let refusal = layout_v2::require_live_output_hook(&bare, &unplaced);
+        let refusal = layout_v2::require_live_output_hook(&bare, &unplaced, &|_| true);
         assert!(
             refusal
                 .as_ref()
@@ -644,8 +645,8 @@ fn a_bare_output_hook_meets_the_live_recheck_without_a_base_chain() {
     }
     // A placed foreign chain, ManyFW's own, or a plan with no OUTPUT rules
     // is unaffected.
-    layout_v2::require_live_output_hook(&bare, &output_hook_listing()).unwrap();
-    layout_v2::require_live_output_hook(&bare, &listed(&bare)).unwrap();
+    layout_v2::require_live_output_hook(&bare, &output_hook_listing(), &|_| true).unwrap();
+    layout_v2::require_live_output_hook(&bare, &listed(&bare), &|_| true).unwrap();
 }
 
 /// A confirmed v1 baseline table (the INPUT chain only), as listed.
@@ -681,14 +682,14 @@ fn changed_boot_restore_does_not_need_a_live_output_hook() {
         .canonical;
     // Absent: nothing on the output hook, no owned table.
     let absent = json!({"nftables":[{"metainfo":{"version":"1.0.9"}}]});
-    assert!(layout_v2::require_live_output_hook(&pending, &absent).is_err());
+    assert!(layout_v2::require_live_output_hook(&pending, &absent, &|_| true).is_err());
     assert_eq!(
         reboot_checkpoint_already_restored(&pending, &absent, None, &saved),
         Ok(false)
     );
     validate_plan_structure_against(&pending, &absent, false).unwrap();
     // Already restored: the baseline table, still nothing on the output hook.
-    assert!(layout_v2::require_live_output_hook(&pending, &baseline).is_err());
+    assert!(layout_v2::require_live_output_hook(&pending, &baseline, &|_| true).is_err());
     assert_eq!(
         reboot_checkpoint_already_restored(&pending, &baseline, Some(&saved), &saved),
         Ok(true)
@@ -795,4 +796,58 @@ fn owned_rules_listed_without_their_family_dependency_verify_and_restore() {
             .remove(0);
         assert!(NftBackend::verify_interrupted_plan(&plan, &widened).is_err());
     }
+}
+
+/// H3 (cross-family audit of #65 stage 6): the live fallback for a bare hook
+/// is the planner's own predicate, over the nft listing AND iptables-legacy.
+/// A legacy-only base chain on the output hook, which the nft listing does
+/// not show, refuses a new Apply of a plan that relied on a bare output
+/// hook; the same plan meets the recheck when legacy is inactive; an
+/// unreadable legacy read refuses too. Recovery never takes the capture.
+#[test]
+fn a_bare_output_hook_is_refused_live_for_a_legacy_only_chain_on_it() {
+    use manyfw_core::backend::Hook;
+    let plan = golden_plan(DENY_GOLDEN);
+    let bare = with_bare_hooks(plan.clone(), &[Hook::Output]);
+    let empty = json!({"nftables":[]});
+    // Legacy inactive and fully read: the old fallback applies.
+    layout_v2::require_live_output_hook(&bare, &empty, &live_bare(&empty, None, true)).unwrap();
+    // A legacy base chain on the output hook, absent from the nft listing.
+    let refusal = layout_v2::require_live_output_hook(
+        &bare,
+        &empty,
+        &live_bare(&empty, Some(LEGACY_FILTER), true),
+    );
+    assert!(
+        refusal.as_ref().is_err_and(|error| error
+            .to_string()
+            .contains("no base chain on the output hook")),
+        "{refusal:?}"
+    );
+    // A legacy read with a limitation proves nothing, so the fallback is
+    // refused (as the planner would not have claimed the hook).
+    assert!(
+        layout_v2::require_live_output_hook(&bare, &empty, &live_bare(&empty, None, false))
+            .is_err()
+    );
+    // Another family's nat table in legacy holds an OUTPUT chain too.
+    assert!(
+        layout_v2::require_live_output_hook(
+            &bare,
+            &empty,
+            &live_bare(&empty, Some(LEGACY_NAT), true)
+        )
+        .is_err()
+    );
+    // A plan without the bare-hook evidence keeps its refusal either way,
+    // and a placed foreign nft output chain still meets the recheck.
+    assert!(
+        layout_v2::require_live_output_hook(&plan, &empty, &live_bare(&empty, None, true)).is_err()
+    );
+    let placed = output_hook_listing();
+    layout_v2::require_live_output_hook(&bare, &placed, &live_bare(&placed, None, true)).unwrap();
+    // Recovery validates the plan's structure alone: it never reads the
+    // legacy capture, so a legacy chain that appeared later (after a
+    // reboot, say) cannot keep ManyFW from restoring its checkpoint.
+    assert!(validate_plan_structure_against(&bare, &empty, false).is_ok());
 }

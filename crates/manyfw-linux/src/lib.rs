@@ -17,8 +17,8 @@ pub use firewall::{
     verify_docker_nat_evidence_captured, verify_docker_nat_mapping,
 };
 pub use proved::{
-    ObservedFacts, ProvedFacts, hooks_without_foreign_chains, project_observed_facts,
-    project_proved_facts,
+    ObservedFacts, ProvedFacts, hooks_without_foreign_chains, live_hook_without_foreign_chains,
+    project_observed_facts, project_proved_facts,
 };
 pub use trust::executable_trust_violation;
 

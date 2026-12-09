@@ -737,3 +737,179 @@ fn a_docker_nat_publication_never_rests_on_a_bare_prerouting_hook() {
         plan.applicability
     );
 }
+
+/// The details of every `Unknown` or `ObservationIncomplete` reason.
+fn blocked_details(plan: &DiagnosticPlan) -> Vec<String> {
+    blocked_reasons(plan)
+        .into_iter()
+        .filter_map(|reason| match reason {
+            BlockReason::Unknown { detail } | BlockReason::ObservationIncomplete { detail } => {
+                Some(detail)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// M1 (cross-family audit): a schema v2 deny default closes every observed
+/// Docker publication and lists the closures, so it needs the publications
+/// observed completely even with no `docker:` selector: a failed inspection
+/// beside healthy networks would hide a container's publication. The
+/// documented exception (Docker unavailable, no Docker bridge) and a gap of
+/// unidentified containers alone are unaffected.
+#[test]
+fn a_deny_default_needs_publication_completeness_without_any_docker_selector() {
+    let body = v2_rule("zone:lan", "host:self", "allow");
+    let fixture = bare_host("deny", "", &body);
+    assert_applicable(&Planner::plan(&fixture));
+    let with_docker = |change: &dyn Fn(&mut docker::DockerDiscoveryResult)| {
+        let mut docker = fixture.observation.docker();
+        change(&mut docker);
+        PlannerInput {
+            observation: snapshot::ObservationSnapshot::compose(docker, fixture.observation.host()),
+            ..fixture.clone()
+        }
+    };
+    let gap = |code: docker::DiagnosticCode, limitation: docker::Limitation| {
+        move |docker: &mut docker::DockerDiscoveryResult| {
+            docker.outcome = docker::CollectionOutcome::Partial;
+            docker.completeness = docker::Completeness::Partial;
+            docker.diagnostics.push(docker::DiscoveryDiagnostic {
+                code,
+                message: "gap".into(),
+                instance_id: None,
+            });
+            docker.limitations.push(limitation.clone());
+        }
+    };
+    // A failed inspection, networks healthy, no docker: selector: blocked.
+    let failed = with_docker(&gap(
+        docker::DiagnosticCode::InspectionFailed,
+        docker::Limitation::InspectionFailed,
+    ));
+    assert!(
+        blocked_details(&Planner::plan(&failed))
+            .iter()
+            .any(|detail| detail.contains("publications are not observed completely")),
+        "{:?}",
+        Planner::plan(&failed).applicability
+    );
+    // A Complete result whose network listing failed, or that carries a
+    // host-network limitation, is no better.
+    let network_failed = with_docker(&|docker| {
+        docker.networks = Some(docker::NetworkDiscovery {
+            outcome: docker::CollectionOutcome::Partial,
+            networks: Vec::new(),
+        });
+    });
+    assert!(!blocked_details(&Planner::plan(&network_failed)).is_empty());
+    let host_network = with_docker(&|docker| {
+        docker
+            .limitations
+            .push(docker::Limitation::HostNetworkRequiresHostDiscovery);
+    });
+    assert!(
+        blocked_details(&Planner::plan(&host_network))
+            .iter()
+            .any(|detail| detail.contains("publications are not observed completely")),
+    );
+    // Unidentified containers alone are not a publication gap.
+    let identities = with_docker(&gap(
+        docker::DiagnosticCode::IdentityUnresolved,
+        docker::Limitation::IdentityUnresolved,
+    ));
+    assert_applicable(&Planner::plan(&identities));
+    // The exception: Docker unavailable and no interface looks like a Docker
+    // bridge has no publications to hide.
+    let unavailable = with_docker(&|docker| {
+        docker.outcome = docker::CollectionOutcome::Unavailable;
+        docker.completeness = docker::Completeness::Partial;
+        docker.networks = None;
+        docker.containers.clear();
+    });
+    assert_applicable(&Planner::plan(&unavailable));
+    // A policy with no deny default (nothing closed) needs none of it.
+    let allow = bare_host("allow", "", &body);
+    let mut docker = allow.observation.docker();
+    gap(
+        docker::DiagnosticCode::InspectionFailed,
+        docker::Limitation::InspectionFailed,
+    )(&mut docker);
+    let allow = PlannerInput {
+        observation: snapshot::ObservationSnapshot::compose(docker, allow.observation.host()),
+        ..allow
+    };
+    assert!(
+        !blocked_details(&Planner::plan(&allow))
+            .iter()
+            .any(|detail| detail.contains("publications are not observed completely"))
+    );
+}
+
+/// M2: `docker_complete_except_identities` checks the required dimensions
+/// and limitations on its Complete fast path too, on a labelled, otherwise
+/// complete collection.
+#[test]
+fn a_complete_collection_with_a_gap_is_not_complete_except_identities() {
+    let labelled = planner_golden_input("docker-native-nftables")
+        .observation
+        .docker();
+    assert!(
+        labelled
+            .containers
+            .iter()
+            .any(|container| container.logical_identity.is_some())
+    );
+    assert!(docker_complete_except_identities(&labelled));
+    let mutate = |change: &dyn Fn(&mut docker::DockerDiscoveryResult)| {
+        let mut docker = labelled.clone();
+        change(&mut docker);
+        docker_complete_except_identities(&docker)
+    };
+    // Still Complete in outcome and completeness, but:
+    assert!(!mutate(&|docker| {
+        docker.networks = Some(docker::NetworkDiscovery {
+            outcome: docker::CollectionOutcome::Partial,
+            networks: Vec::new(),
+        });
+    }));
+    for outcome in [
+        docker::CollectionOutcome::Unavailable,
+        docker::CollectionOutcome::Malformed,
+        docker::CollectionOutcome::TemporalInconsistency,
+    ] {
+        assert!(
+            !mutate(&|docker| {
+                docker.networks = Some(docker::NetworkDiscovery {
+                    outcome,
+                    networks: Vec::new(),
+                });
+            }),
+            "{outcome:?}"
+        );
+    }
+    for limitation in [
+        docker::Limitation::HostNetworkRequiresHostDiscovery,
+        docker::Limitation::NetworksNotObserved,
+        docker::Limitation::InspectionFailed,
+        docker::Limitation::MalformedContainer,
+        docker::Limitation::TemporalInconsistency,
+        docker::Limitation::CollectionInterrupted,
+    ] {
+        assert!(
+            !mutate(&|docker| docker.limitations.push(limitation.clone())),
+            "{limitation:?}"
+        );
+    }
+    assert!(!mutate(&|docker| docker.diagnostics.push(
+        docker::DiscoveryDiagnostic {
+            code: docker::DiagnosticCode::InspectionFailed,
+            message: "gap".into(),
+            instance_id: None,
+        }
+    )));
+    // An identity gap alone is the one the function excuses.
+    assert!(mutate(&|docker| docker
+        .limitations
+        .push(docker::Limitation::IdentityUnresolved)));
+}

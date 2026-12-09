@@ -775,9 +775,24 @@ impl NftBackend {
             &ruleset,
             owned_table_in_ruleset(&ruleset)?.is_some(),
         )?;
-        // New Apply admission only, never recovery (see the function).
-        layout_v2::require_live_output_hook(plan, &ruleset)?;
-        layout_v2::require_live_nat_hooks(plan, &ruleset)?;
+        // New Apply admission only, never recovery (see the function). A hook
+        // the plan relies on as bare must still be bare by the planner's own
+        // predicate on this capture: the nft listing AND iptables-legacy.
+        let legacy = captured.legacy();
+        let dumps = captured.dumps();
+        let mut structured = manyfw_linux::nft_foreign_ruleset(&ruleset, &dumps);
+        structured.chains.extend(legacy.chains.iter().cloned());
+        let legacy_readable = legacy.limitations.is_empty();
+        let live_bare = |hook| {
+            manyfw_linux::live_hook_without_foreign_chains(
+                &ruleset,
+                &structured,
+                legacy_readable,
+                hook,
+            )
+        };
+        layout_v2::require_live_output_hook(plan, &ruleset, &live_bare)?;
+        layout_v2::require_live_nat_hooks(plan, &ruleset, &live_bare)?;
         // The translations' targets on live state (#65 stage 4): where each
         // dnat target is delivered, forwarding for forwarded ones, and no
         // Docker container address. Read only for plans with a dnat.
@@ -823,9 +838,7 @@ impl NftBackend {
             )?;
         }
         refuse_forward_bypass_chains(plan, &ruleset)?;
-        let legacy = captured.legacy();
         refuse_legacy_forward_diversion(plan, &legacy)?;
-        let dumps = captured.dumps();
         refuse_unordered_foreign_chains(plan, &ruleset, &dumps, &legacy)?;
         if layout_v2::is_v2_plan(plan) {
             refuse_stale_input_derivation(&planned_operations, &manyfw_linux::local_delivery())?;
@@ -2845,6 +2858,35 @@ fn check_forward_docker_targets_with(
                 own_bridge: own_bridge.clone(),
             }
         };
+        // Any other identity, an unidentified container (`container:<id>`)
+        // included, publishing an overlapping tuple (same family; a
+        // wildcard overlaps every address of it) is served through the
+        // rule too. It is checked before the drift mode is chosen, in every
+        // mode and for allows and drops alike: a final Apply must catch an
+        // anonymous publication that appeared after the early Docker
+        // comparison. An endpoint whose family Docker did not report is not
+        // ruled out.
+        let other_identity = observed.containers.iter().any(|container| {
+            container.operational_status == OperationalStatus::Running
+                && !is_selector(container)
+                && container.observed_endpoints.iter().any(|endpoint| {
+                    endpoint.protocol == expected_protocol
+                        && endpoint.host.port == *host_port
+                        && endpoint_family(endpoint).is_none_or(|endpoint_family| {
+                            publication_addresses_overlap(
+                                endpoint.host.address,
+                                endpoint_family,
+                                planned_address,
+                                *family,
+                            )
+                        })
+                })
+        });
+        if other_identity {
+            return Ok(Some(format!(
+                "host port {host_port} is now published by a different identity than {selector}; the rule would match that service too. Rediscover, re-plan, bind, and Apply"
+            )));
+        }
         // An allow matches the translated container address and port:
         // a recreated or readdressed container is drift for it, whatever
         // the caller checks for drops.
@@ -2880,31 +2922,6 @@ fn check_forward_docker_targets_with(
                 vec![mapping(**host_address, *container_port, planned_targets)]
             }
             ForwardDrift::Publication => {
-                // Any other identity publishing an overlapping tuple (same
-                // family; a wildcard overlaps every address of it) is
-                // served through the drop. An endpoint whose family Docker
-                // did not report is not ruled out.
-                let other_identity = observed.containers.iter().any(|container| {
-                    container.operational_status == OperationalStatus::Running
-                        && !is_selector(container)
-                        && container.observed_endpoints.iter().any(|endpoint| {
-                            endpoint.protocol == expected_protocol
-                                && endpoint.host.port == *host_port
-                                && endpoint_family(endpoint).is_none_or(|endpoint_family| {
-                                    publication_addresses_overlap(
-                                        endpoint.host.address,
-                                        endpoint_family,
-                                        planned_address,
-                                        *family,
-                                    )
-                                })
-                        })
-                });
-                if other_identity {
-                    return Ok(Some(format!(
-                        "host port {host_port} is now published by a different identity than {selector}; the drop blocks that service. Rediscover, re-plan, bind, and Apply"
-                    )));
-                }
                 if selector_endpoints.is_empty() {
                     return Ok(Some(format!(
                         "{selector} no longer publishes host port {host_port}; the drop now matches nothing of it. Rediscover, re-plan, bind, and Apply"

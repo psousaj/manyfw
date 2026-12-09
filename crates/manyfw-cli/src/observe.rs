@@ -163,6 +163,7 @@ pub(crate) fn observe(
             captured.legacy().limitations.is_empty(),
             probes,
         ),
+        input_probe: probes.input,
     };
     project_observed_facts(&mut backend, &facts);
     Ok(HostObservation {

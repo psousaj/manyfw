@@ -2832,7 +2832,7 @@ fn capture_firewall_with(
         legacy_read: std::cell::RefCell::new([false, false]),
     };
     let first = recorder.run("nft", &["-j", "list", "ruleset"])?;
-    let _ = collect_iptables_legacy(&recorder);
+    let legacy_first = collect_iptables_legacy(&recorder);
     let _ = iptables_nft_dumps(&recorder);
     if scope.observation {
         let _ = observe_with(&recorder);
@@ -2852,6 +2852,15 @@ fn capture_firewall_with(
     {
         return Err(FirewallObservationError::Inconsistent {
             detail: "the nftables ruleset changed while it was captured".into(),
+        });
+    }
+    // The normalized iptables-legacy evidence (its structured rules and
+    // chains, counters aside, and what could not be read) is sampled again
+    // too: a bare-hook claim rests on it, and a legacy chain created while
+    // the capture ran must not be missed (a cross-family audit item).
+    if collect_iptables_legacy(runner) != legacy_first {
+        return Err(FirewallObservationError::Inconsistent {
+            detail: "the iptables-legacy state changed while it was captured".into(),
         });
     }
     // Each frontend dump is read again too: an in-place `iptables -R` can
@@ -3161,20 +3170,40 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
                     }
                 }
                 None => {
+                    let limitation = format!("{program} response was malformed");
+                    // The same family of the nftables candidate: the
+                    // frontend's rules live in the nft listing, and a dump
+                    // that cannot be read leaves that family's rules
+                    // incompletely observed whichever candidate is chosen.
+                    family_limitations
+                        .entry((BackendKind::Nftables, family))
+                        .or_insert_with(Vec::new)
+                        .push(limitation.clone());
                     family_limitations
                         .entry((BackendKind::Iptables, family))
                         .or_insert_with(Vec::new)
-                        .push(format!("{program} response was malformed"));
+                        .push(limitation);
                 }
             },
             Err(error) => {
+                let limitation = format!(
+                    "{program} observation failed: {}",
+                    error_label(error.clone())
+                );
+                // A frontend that is not installed has no rules to show; one
+                // that failed to dump (permission, inconsistent capture, a
+                // failing command) leaves the family's rules unobserved for
+                // the nftables candidate too (H2 of the cross-family audit).
+                if !matches!(error, FirewallObservationError::Unavailable { .. }) {
+                    family_limitations
+                        .entry((BackendKind::Nftables, family))
+                        .or_insert_with(Vec::new)
+                        .push(limitation.clone());
+                }
                 family_limitations
                     .entry((BackendKind::Iptables, family))
                     .or_insert_with(Vec::new)
-                    .push(format!(
-                        "{program} observation failed: {}",
-                        error_label(error.clone())
-                    ));
+                    .push(limitation);
             }
         }
     }

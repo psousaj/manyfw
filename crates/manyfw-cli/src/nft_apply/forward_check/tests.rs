@@ -1287,3 +1287,66 @@ fn forward_check_counts_an_unidentified_container_as_a_different_identity() {
         );
     }
 }
+
+/// H1 (cross-family audit): the final Apply's Targets mode, and a FORWARD
+/// allow in `forward-check`, must also see an anonymous publication that
+/// overlaps the rule's tuple and appeared after the early Docker comparison:
+/// the overlap is judged before the drift mode is chosen.
+#[test]
+fn an_anonymous_overlapping_publication_is_drift_in_every_mode_and_for_allows() {
+    let drop_plan = forward_target_plan();
+    let mut allow_plan = forward_target_plan();
+    for operation in allow_plan
+        .operations
+        .iter_mut()
+        .filter_map(|operation| operation.planned_operation.as_mut())
+    {
+        if let PlanOperation::EnsureRule { action, .. } = operation {
+            *action = manyfw_core::Action::Allow;
+        }
+    }
+    let observed = forward_target_observation("172.18.0.20", explicit_forward_host());
+    let verified = |_: &manyfw_linux::DockerNatMapping| Ok(NatCheck::verified(true));
+    for (label, plan) in [("a drop", &drop_plan), ("an allow", &allow_plan)] {
+        // Final Apply (Targets mode, through the validator Apply calls).
+        let refusal = validate_forward_docker_targets_with(
+            plan,
+            &with_unidentified(observed.clone(), Some(18080)),
+            verified,
+        );
+        assert!(
+            refusal
+                .as_ref()
+                .is_err_and(|error| format!("{error:?}").contains("different identity")),
+            "{label}: {refusal:?}"
+        );
+        // forward-check (Publication mode), a drop or an allow.
+        let drift = check_forward_docker_targets_with(
+            plan,
+            &with_unidentified(observed.clone(), Some(18080)),
+            verified,
+            crate::nft_apply::ForwardDrift::Publication,
+        )
+        .unwrap();
+        assert!(
+            drift.is_some_and(|detail| detail.contains("different identity")),
+            "{label}"
+        );
+        // An anonymous container publishing another port overlaps nothing.
+        let other_port = with_unidentified(observed.clone(), Some(18081));
+        let targets = check_forward_docker_targets_with(
+            plan,
+            &other_port,
+            verified,
+            crate::nft_apply::ForwardDrift::Targets,
+        );
+        assert!(
+            targets.as_ref().map_or(true, |detail| detail
+                .as_ref()
+                .is_none_or(|detail| !detail.contains("different identity"))),
+            "{label}: {targets:?}"
+        );
+    }
+    // The control: with no anonymous container the drop still verifies.
+    validate_forward_docker_targets_with(&drop_plan, &observed, verified).unwrap();
+}

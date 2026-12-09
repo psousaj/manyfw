@@ -1205,3 +1205,153 @@ fn plan_observe_argument_matrix() {
     );
     assert!(parse(&["manyfw", "apply", "--experimental"]).is_err());
 }
+
+/// M3 (cross-family audit): for a plan the product made from a policy, the
+/// review (operations by chain, the publications the forward default closes,
+/// the warnings) is written and flushed BEFORE the batch is started, so an
+/// Apply that fails after the hand-over has already shown it; the
+/// confirmation token never appears in it (it exists only after the start).
+#[test]
+fn a_policy_review_is_flushed_before_apply_starts_and_never_holds_the_token() {
+    let input = crate::dry_run::tests::schema_v2_input();
+    let mut plan = manyfw_core::backend::Planner::plan(&input);
+    plan.forward_default_closures
+        .push(manyfw_core::backend::PublicationClosure {
+            identity: "container:0123456789ab".into(),
+            family: manyfw_core::backend::AddressFamily::Ipv4,
+            protocol: manyfw_core::docker::TransportProtocol::Tcp,
+            host_address: None,
+            host_port: 18083,
+            container_port: 8080,
+            allowed_by: Vec::new(),
+            coverage: manyfw_core::backend::ClosureCoverage::Closed,
+        });
+    let bundle = super::ApplyBundle {
+        input,
+        plan,
+        owned_state_binding: None,
+    };
+    let warnings = vec!["a warning of the plan".to_owned()];
+    let lines = super::policy_review_lines(&bundle, &warnings);
+    // Every operation by chain, every closure, and the warning.
+    for (chain, operations) in super::operations_by_chain(&bundle.plan) {
+        for operation in operations {
+            assert!(
+                lines.contains(&format!("review: {chain}: {operation}")),
+                "{chain}"
+            );
+        }
+    }
+    for closure in &bundle.plan.forward_default_closures {
+        assert!(lines.contains(&format!("review: closure: {}", closure.rendered())));
+    }
+    assert!(lines.contains(&"warning: a warning of the plan".to_owned()));
+    assert!(lines.iter().all(|line| !line.contains("token")));
+
+    let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let flushed = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut stderr = RecordingStderr {
+        written: written.clone(),
+        flushed: flushed.clone(),
+        fail: false,
+    };
+    let started = std::cell::Cell::new(false);
+    let result: Result<(), Box<dyn std::error::Error>> =
+        super::start_after_review(&mut stderr, &lines, None, || {
+            started.set(true);
+            // The whole review is already written and flushed.
+            let text = String::from_utf8(written.borrow().clone()).unwrap();
+            assert_eq!(flushed.get(), written.borrow().len());
+            for line in &lines {
+                assert!(text.contains(line.as_str()), "{line}");
+            }
+            Err("the transaction could not be started".into())
+        });
+    assert!(started.get());
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "the transaction could not be started"
+    );
+    // A review the operator cannot be shown refuses before the start.
+    let mut broken = RecordingStderr {
+        written: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+        flushed: std::rc::Rc::new(std::cell::Cell::new(0)),
+        fail: true,
+    };
+    let started = std::cell::Cell::new(false);
+    let result: Result<(), Box<dyn std::error::Error>> =
+        super::start_after_review(&mut broken, &lines, None, || {
+            started.set(true);
+            Ok(())
+        });
+    assert!(result.is_err() && !started.get());
+}
+
+/// Non-blocking audit item (a): byte-identity covers planner artifacts and
+/// emitted rules; the CLI's JSON reports gained exactly two additive fields
+/// in #65 stage 6. The golden is Apply's report for an old bundle (a planner
+/// bundle file, as before this stage), with a fixed token.
+#[test]
+fn apply_s_report_for_an_old_bundle_differs_from_before_by_two_additive_fields() {
+    const GOLDEN: &str = include_str!("../tests/golden/apply-report-bundle.json");
+    let input = crate::dry_run::tests::schema_v2_input();
+    let plan = manyfw_core::backend::Planner::plan(&input);
+    let bundle = super::ApplyBundle {
+        input,
+        plan,
+        owned_state_binding: None,
+    };
+    let report = super::awaiting_confirmation_report(
+        &bundle,
+        "mfw-golden",
+        "TOKEN-FOR-THE-GOLDEN",
+        60,
+        &["a warning".to_owned()],
+        &[],
+        "bundle",
+    )
+    .unwrap();
+    let rendered = serde_json::to_string_pretty(&report).unwrap() + "\n";
+    if std::env::var_os("MANYFW_UPDATE_GOLDEN").is_some() {
+        std::fs::write(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/golden/apply-report-bundle.json"
+            ),
+            &rendered,
+        )
+        .unwrap();
+        return;
+    }
+    assert_eq!(
+        rendered, GOLDEN,
+        "the report changed: review it, then regenerate the golden"
+    );
+    // What the report looked like before: every field but the two additions.
+    let mut before = report.as_object().unwrap().clone();
+    assert!(before.remove("plan_source").is_some());
+    assert!(before.remove("operations_by_chain").is_some());
+    let fields = before
+        .keys()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        fields,
+        [
+            "composition",
+            "confirmation_token",
+            "deadline_seconds",
+            "environment",
+            "experimental",
+            "forward_default_closures",
+            "status",
+            "transaction_id",
+            "warnings",
+        ]
+        .into_iter()
+        .collect()
+    );
+    // The two additions are what documents say they are.
+    assert_eq!(report["plan_source"], "bundle");
+    assert!(report["operations_by_chain"].is_object());
+}

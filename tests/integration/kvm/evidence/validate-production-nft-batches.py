@@ -25,10 +25,16 @@ ENTITY_OPERATIONS = {
 SOURCE_SET = re.compile(r"docker_src_[0-9a-f]{16}_(v4|v6)_(a|b)")
 # The kernel-enforced lifetime of every element (DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS).
 ELEMENT_TIMEOUT = 30
-# A check-only batch (#65 stage 6): the capability probe's `nft --check`, which
-# never commits. The test shim tags its archived copy with this prefix; the
-# batch names only the throwaway table `inet manyfw_probe_<digits>`.
-CHECK_TAG = "CHECK-ONLY "
+# Check-only batches (#65 stage 6): an `nft --check` never commits. The test
+# shim tags the archived copy of one by what it names. A `CHECK-PROBE ` batch is
+# the capability probe's, naming only the throwaway table
+# `inet manyfw_probe_<digits>`; a `CHECK-OWNED ` batch is the change
+# `apply --dry-run` validates, which must obey every rule of a production batch
+# (ManyFW's table only, no flush). Each is judged against its own grammar,
+# neither is a ManyFW transaction, and a batch that is not what its tag says
+# is refused.
+CHECK_PROBE_TAG = "CHECK-PROBE "
+CHECK_OWNED_TAG = "CHECK-OWNED "
 PROBE_TABLE = re.compile(r"manyfw_probe_[0-9]+")
 ENTITY_FIELDS = {
     "table": {"family", "name", "comment", "flags", "handle"},
@@ -181,12 +187,11 @@ def _is_probe_operation(operation, entity, details):
 
 
 def _validate_check_only(number, transaction):
-    """A tagged check-only batch: the capability probe, which `nft --check`
+    """A `CHECK-PROBE` batch: the capability probe, which `nft --check`
     parses and evaluates but never commits. It may create (`add`/`create`)
     objects of ONE `inet manyfw_probe_<digits>` table, the table itself first
     or among them, and delete only that table by name; nothing else is
-    accepted behind the tag, so the tag cannot carry a mutation of ManyFW's
-    table, of a foreign one, or a flush."""
+    accepted, so the tag cannot carry ManyFW's table, a foreign one, or a flush."""
     tables = set()
     for command in transaction["nftables"]:
         decoded = _decode_operation(command, owned=_is_probe_table, by_handle=False)
@@ -202,6 +207,37 @@ def _validate_check_only(number, transaction):
         )
 
 
+def _validate_production(number, transaction):
+    """One production batch: every operation is ManyFW's own, no flush. True
+    when it holds a ManyFW table operation (it always does if it is valid)."""
+    has_manyfw_transaction = False
+    for index, command in enumerate(transaction["nftables"]):
+        if isinstance(command, dict) and "flush" in command:
+            raise ValueError("production batch archive contains an nftables flush operation")
+        decoded = _decode_operation(command)
+        if decoded is None:
+            raise ValueError(
+                f"production batch archive line {number} has an invalid nftables operation"
+            )
+        operation, entity, details = decoded
+        if operation == "delete" and entity == "table" and "name" not in details:
+            # The handle was read from the verified marked inet manyfw
+            # table; a replaced table makes the atomic batch fail. Accept
+            # only ManyFW's shape: one handle delete leading the batch.
+            if index != 0:
+                raise ValueError(
+                    f"production batch archive line {number} has a misplaced handle delete"
+                )
+            has_manyfw_transaction = True
+            continue
+        if not _is_manyfw_operation(*decoded):
+            raise ValueError(
+                f"production batch archive line {number} mutates outside inet manyfw"
+            )
+        has_manyfw_transaction = True
+    return has_manyfw_transaction
+
+
 def validate(text):
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines:
@@ -209,9 +245,9 @@ def validate(text):
 
     has_manyfw_transaction = False
     for number, line in enumerate(lines, 1):
-        check_only = line.startswith(CHECK_TAG)
-        if check_only:
-            line = line[len(CHECK_TAG):]
+        tag = next((t for t in (CHECK_PROBE_TAG, CHECK_OWNED_TAG) if line.startswith(t)), None)
+        if tag is not None:
+            line = line[len(tag):]
         try:
             transaction = json.loads(line)
         except json.JSONDecodeError as error:
@@ -227,39 +263,23 @@ def validate(text):
             raise ValueError(
                 f"production batch archive line {number} has an invalid nftables batch envelope"
             )
-        if check_only:
-            for command in transaction["nftables"]:
-                if isinstance(command, dict) and "flush" in command:
-                    raise ValueError(
-                        "production batch archive contains an nftables flush operation"
-                    )
-            _validate_check_only(number, transaction)
-            # A probe is no ManyFW transaction: it does not count as one.
+        if tag is None:
+            has_manyfw_transaction |= _validate_production(number, transaction)
             continue
-        for index, command in enumerate(transaction["nftables"]):
+        for command in transaction["nftables"]:
             if isinstance(command, dict) and "flush" in command:
                 raise ValueError("production batch archive contains an nftables flush operation")
-            decoded = _decode_operation(command)
-            if decoded is None:
+        if tag == CHECK_PROBE_TAG:
+            _validate_check_only(number, transaction)
+        else:
+            try:
+                _validate_production(number, transaction)
+            except ValueError as error:
                 raise ValueError(
-                    f"production batch archive line {number} has an invalid nftables operation"
-                )
-            operation, entity, details = decoded
-            if operation == "delete" and entity == "table" and "name" not in details:
-                # The handle was read from the verified marked inet manyfw
-                # table; a replaced table makes the atomic batch fail. Accept
-                # only ManyFW's shape: one handle delete leading the batch.
-                if index != 0:
-                    raise ValueError(
-                        f"production batch archive line {number} has a misplaced handle delete"
-                    )
-                has_manyfw_transaction = True
-                continue
-            if not _is_manyfw_operation(*decoded):
-                raise ValueError(
-                    f"production batch archive line {number} mutates outside inet manyfw"
-                )
-            has_manyfw_transaction = True
+                    f"production batch archive line {number} has an invalid check-only "
+                    f"operation (a CHECK-OWNED batch must be a production batch): {error}"
+                ) from error
+        # No check-only batch commits anything: it is no transaction.
     if not has_manyfw_transaction:
         raise ValueError("production batch archive contains no ManyFW table operation")
 

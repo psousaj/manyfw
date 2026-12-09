@@ -513,7 +513,7 @@ fn a_new_apply_rechecks_the_nat_hooks_on_the_live_listing() {
         {"chain":{"family":"ip","table":"nat","name":"POSTROUTING","handle":2,"type":"nat","hook":"postrouting","prio":100,"policy":"accept"}}
     ]});
     assert!(
-        layout_v2::require_live_nat_hooks(&plan, &without)
+        layout_v2::require_live_nat_hooks(&plan, &without, &|_| true)
             .unwrap_err()
             .to_string()
             .contains("no base chain on the prerouting hook")
@@ -522,10 +522,12 @@ fn a_new_apply_rechecks_the_nat_hooks_on_the_live_listing() {
         {"table":{"family":"ip","name":"nat","handle":1}},
         {"chain":{"family":"ip","table":"nat","name":"PREROUTING","handle":2,"type":"nat","hook":"prerouting","prio":-100,"policy":"accept"}}
     ]});
-    layout_v2::require_live_nat_hooks(&plan, &with).unwrap();
+    layout_v2::require_live_nat_hooks(&plan, &with, &|_| true).unwrap();
     // A srcnat plan needs postrouting.
-    layout_v2::require_live_nat_hooks(&golden_plan(SRCNAT_GOLDEN), &without).unwrap();
-    assert!(layout_v2::require_live_nat_hooks(&golden_plan(SRCNAT_GOLDEN), &with).is_err());
+    layout_v2::require_live_nat_hooks(&golden_plan(SRCNAT_GOLDEN), &without, &|_| true).unwrap();
+    assert!(
+        layout_v2::require_live_nat_hooks(&golden_plan(SRCNAT_GOLDEN), &with, &|_| true).is_err()
+    );
 }
 
 /// #65 stage 6: a NAT plan whose hook evidence is "no foreign base chain on
@@ -547,19 +549,23 @@ fn a_bare_nat_hook_meets_the_live_recheck_without_a_base_chain() {
     ] {
         let plan = golden_plan(golden);
         let bare = with_bare_hooks(plan.clone(), &[hook]);
-        layout_v2::require_live_nat_hooks(&bare, &empty).unwrap();
+        layout_v2::require_live_nat_hooks(&bare, &empty, &|_| true).unwrap();
         // The old refusal without the evidence, or with another hook's.
-        assert!(layout_v2::require_live_nat_hooks(&plan, &empty).is_err());
+        assert!(layout_v2::require_live_nat_hooks(&plan, &empty, &|_| true).is_err());
         assert!(
-            layout_v2::require_live_nat_hooks(&with_bare_hooks(plan.clone(), &[wrong]), &empty)
-                .is_err()
+            layout_v2::require_live_nat_hooks(
+                &with_bare_hooks(plan.clone(), &[wrong]),
+                &empty,
+                &|_| true
+            )
+            .is_err()
         );
         let name = if hook == Hook::Prerouting {
             "prerouting"
         } else {
             "postrouting"
         };
-        let refusal = layout_v2::require_live_nat_hooks(&bare, &unplaced(name));
+        let refusal = layout_v2::require_live_nat_hooks(&bare, &unplaced(name), &|_| true);
         assert!(
             refusal
                 .as_ref()
@@ -984,5 +990,47 @@ fn the_ownership_check_reads_nat_rule_shapes() {
             "{label}"
         );
         refused(&edited, label);
+    }
+}
+
+/// H3: the same predicate for the NAT hooks: a legacy-only chain on
+/// prerouting or postrouting refuses a new Apply of a plan that relied on
+/// that hook being bare; the other hook's evidence, the legacy read's
+/// completeness and recovery are as for OUTPUT.
+#[test]
+fn a_bare_nat_hook_is_refused_live_for_a_legacy_only_chain_on_it() {
+    use manyfw_core::backend::Hook;
+    let empty = json!({"nftables":[]});
+    for (golden, hook, name) in [
+        (DNAT_GOLDEN, Hook::Prerouting, "prerouting"),
+        (SRCNAT_GOLDEN, Hook::Postrouting, "postrouting"),
+    ] {
+        let plan = golden_plan(golden);
+        let bare = with_bare_hooks(plan.clone(), &[hook]);
+        layout_v2::require_live_nat_hooks(&bare, &empty, &live_bare(&empty, None, true)).unwrap();
+        let refusal = layout_v2::require_live_nat_hooks(
+            &bare,
+            &empty,
+            &live_bare(&empty, Some(LEGACY_NAT), true),
+        );
+        assert!(
+            refusal.as_ref().is_err_and(|error| error
+                .to_string()
+                .contains(&format!("no base chain on the {name} hook"))),
+            "{name}: {refusal:?}"
+        );
+        assert!(
+            layout_v2::require_live_nat_hooks(&bare, &empty, &live_bare(&empty, None, false))
+                .is_err(),
+            "{name}"
+        );
+        // Legacy's filter table has no NAT hook: the evidence still holds.
+        layout_v2::require_live_nat_hooks(
+            &bare,
+            &empty,
+            &live_bare(&empty, Some(LEGACY_FILTER), true),
+        )
+        .unwrap();
+        assert!(validate_plan_structure_against(&bare, &empty, false).is_ok());
     }
 }

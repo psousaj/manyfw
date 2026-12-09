@@ -286,3 +286,171 @@ fn operations_are_listed_by_owned_chain() {
         "{chains:?}"
     );
 }
+
+/// H2 (cross-family audit): an iptables frontend that FAILED to dump one
+/// family leaves that family's rules unobserved, whichever backend candidate
+/// the product selects. The other family's dump being empty and versioned
+/// must not hide it, and the probe must not mark the family supported.
+#[test]
+fn a_failed_iptables_family_is_carried_into_the_product_candidate_both_pairings() {
+    use manyfw_linux::FirewallObservationError;
+    let bare = json!({"nftables": [{"metainfo": {"version": "1.1.3"}}]});
+    for (program, family) in [
+        ("ip6tables-save", manyfw_core::backend::AddressFamily::Ipv6),
+        ("iptables-save", manyfw_core::backend::AddressFamily::Ipv4),
+    ] {
+        let failed = |captured: &mut manyfw_linux::CapturedFirewall| {
+            captured.outputs.remove(program);
+            captured.failures.insert(
+                program.to_owned(),
+                FirewallObservationError::Failed {
+                    program: if program == "iptables-save" {
+                        "iptables-save"
+                    } else {
+                        "ip6tables-save"
+                    },
+                    code: Some(1),
+                },
+            );
+        };
+        let malformed = |captured: &mut manyfw_linux::CapturedFirewall| {
+            captured
+                .outputs
+                .insert(program.to_owned(), b"*filter\nnot a dump\n".to_vec());
+        };
+        let denied = |captured: &mut manyfw_linux::CapturedFirewall| {
+            captured.outputs.remove(program);
+            captured.failures.insert(
+                program.to_owned(),
+                FirewallObservationError::PermissionDenied,
+            );
+        };
+        for (label, spoil) in [
+            ("failed", &failed as &dyn Fn(&mut _)),
+            ("malformed", &malformed),
+            ("permission denied", &denied),
+        ] {
+            let mut captured = captured_listing(&bare);
+            spoil(&mut captured);
+            let observed = plan_policy(&Fake::new(captured), policy()).unwrap();
+            let carried = observed.input.backend.family_limitations.get(&family);
+            assert!(
+                carried.is_some_and(|limits| !limits.is_empty()),
+                "{program} {label}: {:?}",
+                observed.input.backend.family_limitations
+            );
+            // The other family is untouched.
+            let other = match family {
+                manyfw_core::backend::AddressFamily::Ipv4 => {
+                    manyfw_core::backend::AddressFamily::Ipv6
+                }
+                manyfw_core::backend::AddressFamily::Ipv6 => {
+                    manyfw_core::backend::AddressFamily::Ipv4
+                }
+            };
+            assert!(
+                !observed
+                    .input
+                    .backend
+                    .family_limitations
+                    .contains_key(&other),
+                "{program} {label}"
+            );
+            // The plan is blocked for it, never silently applicable.
+            assert!(
+                !observed.refusal_reasons().is_empty(),
+                "{program} {label}: the plan must be blocked"
+            );
+        }
+        // An iptables frontend that is not installed has no rules to show:
+        // nothing is carried and the host stays plannable.
+        let mut captured = captured_listing(&bare);
+        captured.outputs.remove(program);
+        captured.failures.insert(
+            program.to_owned(),
+            FirewallObservationError::Unavailable {
+                program: if program == "iptables-save" {
+                    "iptables-save"
+                } else {
+                    "ip6tables-save"
+                },
+            },
+        );
+        let observed = plan_policy(&Fake::new(captured), policy()).unwrap();
+        assert!(
+            !observed
+                .input
+                .backend
+                .family_limitations
+                .contains_key(&family),
+            "{program}: an absent frontend is no limitation"
+        );
+    }
+    // Control: both dumps empty and versioned.
+    let observed = plan_policy(&bare_fake(), policy()).unwrap();
+    assert!(observed.input.backend.family_limitations.is_empty());
+    assert!(observed.refusal_reasons().is_empty());
+}
+
+/// M5: a schema v1 policy whose INPUT zone source has exact interfaces needs
+/// the interface-match capability, which the accepted INPUT probe (an
+/// `iifname` match in ManyFW's input chain) proves; the v2 probe is not
+/// needed for it, and a v1 policy gets nothing else from it.
+#[test]
+fn a_v1_input_zone_source_with_exact_interfaces_is_planned_on_the_input_probe() {
+    let v1 = manyfw_core::parse_and_normalize(
+        "version = 1\ndefault_action = \"deny\"\n\n[zones.lan]\ninterfaces = [\"eth0\"]\n\n[[rules]]\nid = \"ssh\"\nsource = \"zone:lan\"\ndestination = \"host:self\"\nprotocol = \"tcp\"\nports = [22]\naction = \"allow\"\npriority = 10\n",
+    )
+    .unwrap()
+    .policy;
+    let fake = bare_fake();
+    // Only the INPUT probe (no v2 probe) is requested for a v1 policy.
+    assert!(!probe_scope(&v1).v2 && probe_scope(&v1).input);
+    let observed = plan_policy(&fake, v1.clone()).unwrap();
+    assert_eq!(
+        observed.input.backend.capabilities.interface_matching,
+        manyfw_core::backend::CapabilityState::Supported
+    );
+    assert!(
+        observed.refusal_reasons().is_empty(),
+        "{:?}",
+        observed.refusal_reasons()
+    );
+    assert!(matches!(
+        observed.plan.applicability,
+        manyfw_core::backend::PlanApplicability::Applicable
+    ));
+    // The capability is the probe's: without an accepted INPUT probe it
+    // stays unknown (checked at the projection).
+    let mut backend = observed.input.backend.clone();
+    backend.capabilities.interface_matching = manyfw_core::backend::CapabilityState::Unknown;
+    let mut facts = manyfw_linux::ObservedFacts {
+        proved: manyfw_linux::ProvedFacts {
+            forward_probe: true,
+            ..Default::default()
+        },
+        owned_table: manyfw_core::backend::OwnedTableState::Absent,
+        bare_hooks: Vec::new(),
+        input_probe: false,
+    };
+    manyfw_linux::project_observed_facts(&mut backend, &facts);
+    assert_eq!(
+        backend.capabilities.interface_matching,
+        manyfw_core::backend::CapabilityState::Unknown
+    );
+    facts.input_probe = true;
+    manyfw_linux::project_observed_facts(&mut backend, &facts);
+    assert_eq!(
+        backend.capabilities.interface_matching,
+        manyfw_core::backend::CapabilityState::Supported
+    );
+    // Without the forward probe (the base of every probe) nothing is proved.
+    let mut backend = observed.input.backend.clone();
+    backend.capabilities.interface_matching = manyfw_core::backend::CapabilityState::Unknown;
+    facts.proved.forward_probe = false;
+    manyfw_linux::project_observed_facts(&mut backend, &facts);
+    assert_eq!(
+        backend.capabilities.interface_matching,
+        manyfw_core::backend::CapabilityState::Unknown
+    );
+}
