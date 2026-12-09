@@ -504,6 +504,199 @@ fn a_forged_docker_source_set_never_becomes_a_transaction() {
     );
 }
 
+/// KVM run 47891106193: container egress is never routed onto a Docker
+/// bridge, so the FORWARD allow excludes every observed bridge as output
+/// interface (`oifname != {...}`) and is disjoint from Docker's isolation
+/// drops of traffic to a bridge. INPUT has no output interface.
+#[test]
+fn a_docker_source_forward_allow_excludes_every_docker_bridge_as_output_interface() {
+    let excluded_of = |plan: &DiagnosticPlan, path: PacketPath| {
+        rule_operations(plan, "web-out")
+            .into_iter()
+            .find_map(|operation| match operation {
+                PlanOperation::EnsureRule {
+                    path: operation_path,
+                    excluded_destination_interfaces,
+                    ..
+                } if *operation_path == path => Some((**excluded_destination_interfaces).clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no {path:?} operation"))
+    };
+    // The planned network's bridge and the default one, sorted.
+    let bridges = vec!["br-0123456789ab".to_owned(), "docker0".to_owned()];
+    let forward = Planner::plan(&source_fixture(
+        "deny",
+        &source_rule("cidr:198.51.100.0/24", 443),
+    ));
+    assert_applicable(&forward);
+    assert_eq!(excluded_of(&forward, PacketPath::Forward), bridges);
+    // A destination delivered locally is also planned on INPUT, with no
+    // exclusion there.
+    let local = Planner::plan(&source_fixture(
+        "deny",
+        &source_rule("cidr:192.0.2.0/24", 443),
+    ));
+    assert_applicable(&local);
+    assert_eq!(excluded_of(&local, PacketPath::Forward), bridges);
+    assert!(excluded_of(&local, PacketPath::Input).is_empty());
+    let input = Planner::plan(&source_fixture("allow", &source_rule("host:self", 5432)));
+    assert!(excluded_of(&input, PacketPath::Input).is_empty());
+    // It converts and passes the execution validation.
+    let (transaction, _) = crate::transaction::TransactionPlan::from_planner_input(
+        &source_fixture("deny", &source_rule("cidr:198.51.100.0/24", 443)),
+        "tx".into(),
+        "domain".into(),
+        "fingerprint".into(),
+        10,
+    )
+    .unwrap();
+    transaction.validate_for_execution().unwrap();
+    // A destination zone's own output interface needs no exclusion: it is
+    // not a Docker bridge.
+    let mut zone = source_fixture("deny", "");
+    zone.policy = v2_policy_with(
+        "deny",
+        "[zones.wan]\ninterfaces = [\"eth1\"]\nsubnets = [\"203.0.113.0/24\"]\n",
+        &source_rule("zone:wan", 443),
+    );
+    let zone = Planner::plan(&zone);
+    assert_applicable(&zone);
+    assert!(excluded_of(&zone, PacketPath::Forward).is_empty());
+}
+
+/// A destination naming a Docker bridge as output interface is
+/// container-to-container traffic (out of scope): refused, not planned.
+#[test]
+fn a_docker_source_to_an_output_interface_that_is_a_docker_bridge_is_refused() {
+    for bridge in ["docker0", WEB_NET_BRIDGE] {
+        let mut fixture = source_fixture("deny", "");
+        fixture.policy = v2_policy_with(
+            "deny",
+            &format!(
+                "[zones.wan]\ninterfaces = [\"eth1\", \"{bridge}\"]\nsubnets = [\"203.0.113.0/24\"]\n"
+            ),
+            &source_rule("zone:wan", 443),
+        );
+        let plan = Planner::plan(&fixture);
+        assert!(
+            rule_operations(&plan, "web-out")
+                .into_iter()
+                .all(|operation| !matches!(
+                    operation,
+                    PlanOperation::EnsureRule {
+                        path: PacketPath::Forward,
+                        ..
+                    }
+                )),
+            "{bridge}"
+        );
+        assert!(
+            details(&plan).iter().any(|detail| detail.contains(
+                "is container-to-container traffic (a Docker bridge, or a pattern that may match one)"
+            )),
+            "{bridge}: {:?}",
+            details(&plan)
+        );
+    }
+    // Docker's networks not observed: the exclusion cannot be planned.
+    let fixture = source_fixture("deny", &source_rule("cidr:198.51.100.0/24", 443));
+    let mut docker = fixture.observation.docker();
+    docker.networks = None;
+    let plan = Planner::plan(&PlannerInput {
+        observation: snapshot::ObservationSnapshot::compose(docker, fixture.observation.host()),
+        ..fixture
+    });
+    assert!(rule_operations(&plan, "web-out").is_empty());
+}
+
+/// The typed admission (`docker_source_shape_violation`, which layout,
+/// verification, and the checkpoint share) accepts the exclusion exactly:
+/// every observed bridge on FORWARD (the planned one included), none on
+/// INPUT, nothing on a source that is not a `docker:` one.
+#[test]
+fn a_forged_output_interface_exclusion_is_refused() {
+    use crate::transaction::TransactionPlan;
+    let fixture = source_fixture("deny", &source_rule("cidr:198.51.100.0/24", 443));
+    let mut plan = Planner::plan(&fixture);
+    assert_applicable(&plan);
+    plan.unknowns.clear();
+    plan.local_source_advisories.clear();
+    TransactionPlan::from_diagnostic_plan(&plan, "tx".into(), "d".into(), "f".into(), 10).unwrap();
+    let forge = |edit: &dyn Fn(&mut Vec<String>)| {
+        let mut forged = plan.clone();
+        for operation in &mut forged.operations {
+            if let PlanOperation::EnsureRule {
+                excluded_destination_interfaces,
+                ..
+            } = operation
+            {
+                edit(excluded_destination_interfaces);
+            }
+        }
+        forged
+    };
+    for (label, forged) in [
+        ("no exclusion", forge(&|names| names.clear())),
+        (
+            "the planned bridge missing",
+            forge(&|names| names.retain(|name| name != WEB_NET_BRIDGE)),
+        ),
+        (
+            "a repeated name",
+            forge(&|names| names.push("docker0".into())),
+        ),
+        (
+            "an invalid interface name",
+            forge(&|names| names.push("not a name".into())),
+        ),
+    ] {
+        let refusal =
+            TransactionPlan::from_diagnostic_plan(&forged, "tx".into(), "d".into(), "f".into(), 10);
+        assert!(refusal.is_err(), "{label}: {refusal:?}");
+        assert!(
+            TransactionPlan::refusal_reasons(&forged)
+                .iter()
+                .any(|reason| reason.contains("excludes every Docker bridge as output interface")),
+            "{label}: {:?}",
+            TransactionPlan::refusal_reasons(&forged)
+        );
+    }
+    // An exclusion on INPUT, or on a source that is not a docker: one.
+    let mut on_input = Planner::plan(&source_fixture("allow", &source_rule("host:self", 5432)));
+    on_input.unknowns.clear();
+    on_input.local_source_advisories.clear();
+    for operation in &mut on_input.operations {
+        if let PlanOperation::EnsureRule {
+            excluded_destination_interfaces,
+            ..
+        } = operation
+        {
+            **excluded_destination_interfaces = vec!["docker0".into()];
+        }
+    }
+    assert!(
+        TransactionPlan::refusal_reasons(&on_input)
+            .iter()
+            .any(|reason| reason.contains("excludes every Docker bridge as output interface"))
+    );
+    let mut other_source = plan.clone();
+    for operation in &mut other_source.operations {
+        if let PlanOperation::EnsureRule {
+            source, source_set, ..
+        } = operation
+        {
+            *source = Selector::Any;
+            *source_set = None;
+        }
+    }
+    assert!(
+        TransactionPlan::refusal_reasons(&other_source)
+            .iter()
+            .any(|reason| reason.contains("only a docker: source excludes output interfaces"))
+    );
+}
+
 /// Conflict analysis treats the source as the planned networks' subnets
 /// and bridges (ADR-0007 4.6, a sound superset of every element): a
 /// foreign drop of another address of the subnet refuses the allow, one of

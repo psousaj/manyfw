@@ -565,6 +565,14 @@ pub enum PlanOperation {
         /// and the set. Absent otherwise, and then omitted from JSON.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_set: Option<Box<DockerSourceSet>>,
+        /// Schema v2 `docker:` source on FORWARD (#65 stage 5, KVM run
+        /// 47891106193): every Docker bridge observed at planning, matched
+        /// `oifname != { ... }`, so the allow admits container egress only,
+        /// never traffic routed onto a Docker bridge (container-to-container
+        /// traffic, out of scope, which Docker isolates). Empty otherwise,
+        /// and then omitted from JSON.
+        #[serde(default, skip_serializing_if = "boxed_vec_is_empty")]
+        excluded_destination_interfaces: Box<Vec<String>>,
     },
     /// Schema v2 connection state for one owned filter chain (ADR-0007 4.5),
     /// in RouterOS order: `ct state established,related accept`, then
@@ -1324,6 +1332,7 @@ fn rule_covers_publication(
         ports,
         destination_subnets,
         destination_interfaces,
+        excluded_destination_interfaces,
         ..
     } = operation
     else {
@@ -1331,6 +1340,22 @@ fn rule_covers_publication(
     };
     if *rule_family != family || *rule_protocol != protocol {
         return Covers::No;
+    }
+    // A rule that excludes the container's bridge as output interface (a
+    // `docker:` source's, #65 stage 5) never reaches it; with the bridge
+    // unresolved it may not.
+    if !excluded_destination_interfaces.is_empty() {
+        match bridges {
+            Some(bridges)
+                if bridges
+                    .iter()
+                    .any(|bridge| excluded_destination_interfaces.contains(bridge)) =>
+            {
+                return Covers::No;
+            }
+            None => return Covers::Maybe,
+            Some(_) => {}
+        }
     }
     if matches!(destination, Selector::Docker(_)) && destination_subnets.is_empty() {
         let same = *rule_host_port == Some(host_port)
@@ -2173,6 +2198,51 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         ) in planned_paths
         {
             let source_set = source_sets.get(&family).cloned();
+            // A `docker:` source's FORWARD allow admits container egress
+            // only: it excludes every Docker bridge as output interface
+            // (traffic routed onto one is container-to-container, out of
+            // scope; Docker's isolation drops it). A destination zone that
+            // names output interfaces needs no exclusion, but naming a
+            // Docker bridge there is refused.
+            let excluded_destination_interfaces = if source_set.is_some()
+                && path == PacketPath::Forward
+            {
+                match docker_bridge_names(&docker_snapshot) {
+                    Ok(bridges) if destination_interfaces.is_empty() => bridges,
+                    Ok(bridges) => {
+                        if let Some(bridge) = destination_interfaces.iter().find(|interface| {
+                            !matches!(interface, InterfaceSelector::Exact(name) if !bridges.contains(name))
+                        }) {
+                            let detail = format!(
+                                "rule {}: a docker: source to output interface {} is container-to-container traffic (a Docker bridge, or a pattern that may match one), which is out of scope (ADR-0007)",
+                                rule.id,
+                                match bridge {
+                                    InterfaceSelector::Exact(name) | InterfaceSelector::Glob(name) => name,
+                                }
+                            );
+                            reasons.push(BlockReason::Unknown {
+                                detail: detail.clone(),
+                            });
+                            unknowns.push(detail);
+                            continue;
+                        }
+                        Vec::new()
+                    }
+                    Err(reason) => {
+                        let detail = format!(
+                            "rule {}: its docker: source cannot be planned: {reason}",
+                            rule.id
+                        );
+                        reasons.push(BlockReason::Unknown {
+                            detail: detail.clone(),
+                        });
+                        unknowns.push(detail);
+                        continue;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
             // v1 keeps refusing every FORWARD allow; schema v2 plans allows
             // and drops there (ADR-0007 4.4), but not rejects.
             if path == PacketPath::Forward && rule.action != Action::Deny {
@@ -2448,6 +2518,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                     excluded_source_interfaces.into_iter().collect(),
                 ),
                 source_set: source_set.map(Box::new),
+                excluded_destination_interfaces: Box::new(excluded_destination_interfaces),
             });
         }
     }
@@ -4561,15 +4632,54 @@ pub fn docker_source_shape_violation(operation: &PlanOperation) -> Option<String
         host_port,
         container_port,
         source_set,
+        destination_interfaces,
+        excluded_destination_interfaces,
         ..
     } = operation
     else {
         return None;
     };
     let Selector::Docker(selector) = source else {
-        return source_set
-            .is_some()
-            .then(|| format!("rule {rule_id}: only a docker: source carries an owned source set"));
+        return if source_set.is_some() {
+            Some(format!(
+                "rule {rule_id}: only a docker: source carries an owned source set"
+            ))
+        } else if !excluded_destination_interfaces.is_empty() {
+            Some(format!(
+                "rule {rule_id}: only a docker: source excludes output interfaces"
+            ))
+        } else {
+            None
+        };
+    };
+    // On FORWARD it excludes every Docker bridge as output interface, its
+    // own included (a destination zone's output interfaces instead); on
+    // INPUT there is no output interface.
+    let exclusion_ok = match path {
+        PacketPath::Forward => {
+            let names = excluded_destination_interfaces
+                .iter()
+                .collect::<BTreeSet<_>>();
+            if destination_interfaces.is_empty() {
+                !excluded_destination_interfaces.is_empty()
+                    && names.len() == excluded_destination_interfaces.len()
+                    && excluded_destination_interfaces
+                        .iter()
+                        .all(|name| docker::valid_bridge_name(name))
+                    && source_set.as_deref().is_some_and(|set| {
+                        set.bridges().iter().all(|bridge| names.contains(bridge))
+                    })
+            } else {
+                excluded_destination_interfaces.is_empty()
+                    && source_set.as_deref().is_some_and(|set| {
+                        destination_interfaces.iter().all(|interface| {
+                            matches!(interface, InterfaceSelector::Exact(name)
+                                if !set.bridges().contains(name))
+                        })
+                    })
+            }
+        }
+        _ => excluded_destination_interfaces.is_empty(),
     };
     let violation = if *action != Action::Allow {
         "a docker: source is allow-only (ADR-0007 4.6)"
@@ -4584,6 +4694,8 @@ pub fn docker_source_shape_violation(operation: &PlanOperation) -> Option<String
         || !excluded_source_interfaces.is_empty()
     {
         "a docker: source matches no publication"
+    } else if !exclusion_ok {
+        "a docker: source's FORWARD allow excludes every Docker bridge as output interface (container egress only)"
     } else {
         match source_set.as_deref() {
             None => "a docker: source carries its owned source set",
@@ -4651,6 +4763,17 @@ pub fn docker_source_summary(set: &DockerSourceSet) -> String {
             .collect::<Vec<_>>()
             .join(", "),
     )
+}
+
+/// Every Docker bridge name of the observation, sorted: the output
+/// interfaces a `docker:` source's FORWARD allow excludes. `Err` when
+/// Docker's networks are not observed completely or a bridge is unresolved.
+fn docker_bridge_names(docker: &docker::DockerDiscoveryResult) -> Result<Vec<String>, String> {
+    docker
+        .networks
+        .as_ref()
+        .ok_or_else(|| "Docker's networks were not observed".to_owned())?
+        .bridges()
 }
 
 /// What a plan with `docker:` sources says about them (ADR-0007 4.6).

@@ -3,6 +3,7 @@ use super::*;
 fn allow(protocol: Protocol, port: u16, source: &str, host: Option<&str>) -> PlanOperation {
     let source: ipnet::IpNet = source.parse().unwrap();
     PlanOperation::EnsureRule {
+        excluded_destination_interfaces: Box::new(Vec::new()),
         source_set: None,
         rule_id: "a1".into(),
         source: crate::Selector::Cidr(source),
@@ -1138,6 +1139,7 @@ fn unreadable_statements_are_not_opaque_predicates() {
 fn forward_deny() -> PlanOperation {
     let destination: ipnet::IpNet = "203.0.113.0/24".parse().unwrap();
     PlanOperation::EnsureRule {
+        excluded_destination_interfaces: Box::new(Vec::new()),
         source_set: None,
         rule_id: "d1".into(),
         source: crate::Selector::Zone("lan".into()),

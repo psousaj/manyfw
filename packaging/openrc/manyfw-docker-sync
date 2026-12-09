@@ -5,6 +5,17 @@ description="ManyFW experimental docker: source set synchronizer"
 # docker_src_* sets in inet manyfw; it flushes them (nobody admitted) when
 # it cannot follow Docker. Installed by the KVM harness until `manyfw
 # enable` installs it (#65 stage 8).
+#
+# A stale element would keep admitting a container that is gone (audit H1),
+# so the sets are emptied whenever this service ends: the watcher deletes
+# the elements on SIGTERM/SIGINT, and stop_post() below runs the same
+# element-only flush (`docker-sync --flush`) after the service stopped.
+# A crash or SIGKILL of the watcher is not a stop: supervise-daemon respawns
+# it after respawn_delay and its first synchronisation deletes every element
+# Docker does not justify. supervise-daemon never gives up here
+# (respawn_max=0): a give-up would leave a crashed service with no hook to
+# empty the sets. The window is bounded by the respawn delay, and is
+# unbounded only if the supervisor itself is gone while the sets are filled.
 command="/usr/bin/manyfw"
 command_args_foreground="docker-sync --watch"
 command_user="root:root"
@@ -15,11 +26,24 @@ supervisor="supervise-daemon"
 : "${manyfw_docker_sync_path:=/usr/sbin:/usr/bin:/sbin:/bin}"
 supervise_daemon_args="${supervise_daemon_args:+${supervise_daemon_args} }--env PATH=${manyfw_docker_sync_path}"
 respawn_delay=1
+# Never give up respawning (see above).
 respawn_max=0
 respawn_period=60
 umask=077
 output_log="/var/log/manyfw-docker-sync.log"
 error_log="/var/log/manyfw-docker-sync.log"
+
+# After the service stopped (the watcher has already emptied the sets on
+# SIGTERM): the same element-only flush, so a watcher that could not, or was
+# killed, leaves nothing admitted. Its failure is reported.
+stop_post() {
+	env PATH="${manyfw_docker_sync_path}" "${command}" docker-sync --flush \
+		>>"${error_log}" 2>&1 || {
+		eerror "${RC_SVCNAME}: could not empty the docker: source sets (see ${error_log})"
+		return 1
+	}
+	return 0
+}
 
 depend() {
 	need localmount

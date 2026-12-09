@@ -4,6 +4,16 @@ Description=ManyFW experimental docker: source set synchronizer
 # docker_src_* sets in inet manyfw; it flushes them (nobody admitted) when
 # it cannot follow Docker. Installed by the KVM harness until `manyfw
 # enable` installs it (#65 stage 8).
+#
+# A stale element would keep admitting a container that is gone (audit H1),
+# so the sets are emptied whenever this service ends: the watcher deletes
+# the elements on SIGTERM/SIGINT, and ExecStopPost= runs the same
+# element-only flush (`docker-sync --flush`) after every exit of the main
+# process, whether it stopped, crashed, or was killed (SIGKILL included),
+# before Restart= starts it again. The flush deletes plain-address elements
+# of the owned docker_src_* sets only, under the transaction lock, and never
+# runs nft's flush. It cannot run only if systemd itself is gone or this
+# unit file is removed while the sets are filled.
 After=local-fs.target docker.service manyfw-recovery.service
 Wants=docker.service
 ConditionPathExists=/etc/manyfw-disposable-vm
@@ -11,6 +21,7 @@ ConditionPathExists=/etc/manyfw-disposable-vm
 [Service]
 Type=simple
 ExecStart=/usr/bin/manyfw docker-sync --watch
+ExecStopPost=/usr/bin/manyfw docker-sync --flush
 # Helpers (nft) come only from distribution-managed directories; an
 # administrator's /usr/local copy never runs as the synchronizer.
 Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin

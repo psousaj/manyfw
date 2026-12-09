@@ -21,6 +21,18 @@
 //! transaction's checkpoint, apply, or rollback; when the lock is held it
 //! retries shortly instead. Rollback and verification exclude the
 //! elements, so a sync never makes the owned table look changed.
+//!
+//! Stale elements admit, so every way the service can end or fail empties
+//! the sets (audit H1: availability, never exposure): SIGTERM and SIGINT
+//! delete the elements before exit; `manyfw docker-sync --flush` is the
+//! one-shot the init systems run after the service stopped or crashed
+//! (systemd `ExecStopPost=`, OpenRC `stop_post`); a step that cannot even
+//! read its inputs (records, Docker) decides an empty state, and after
+//! [`FAILED_STEPS_BEFORE_EMERGENCY`] consecutive failed steps the readable
+//! plain-address elements of every `docker_src_*` set are deleted whatever
+//! the ownership check says. All of these write only `delete element`
+//! of plain addresses on sets named `docker_src_<16 hex>_v4`/`_v6` of
+//! `inet manyfw`, under the transaction lock, and never `flush`.
 
 use super::{
     LiveLinks, NftBackend, OWNERSHIP_DOMAIN, STORE, TABLE, TxResult, backend_error,
@@ -33,7 +45,8 @@ use manyfw_core::transaction::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// The transaction-lock owner docker-sync records.
 pub(crate) const SYNC_OWNER: &str = "manyfw-docker-sync";
@@ -43,6 +56,14 @@ pub(crate) const RESYNC_INTERVAL: Duration = Duration::from_secs(10);
 pub(crate) const BUSY_RETRY: Duration = Duration::from_secs(1);
 /// Wait before reconnecting to an unreachable Docker.
 pub(crate) const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
+/// Consecutive failed steps after which every readable plain-address element
+/// of the owned sets is deleted whatever the ownership check says.
+pub(crate) const FAILED_STEPS_BEFORE_EMERGENCY: usize = 3;
+/// A flush at exit or by `--flush` retries a held lock this many times,
+/// [`BUSY_RETRY`] apart (a transaction's own steps are short).
+pub(crate) const FLUSH_LOCK_ATTEMPTS: usize = 20;
+/// The longest the live event wait goes without looking for a stop signal.
+const STOP_POLL: Duration = Duration::from_secs(1);
 
 /// The elements of every owned `docker:` source set a verified owned-table
 /// listing declares, by set name. A set whose elements are not plain
@@ -79,6 +100,48 @@ pub(crate) fn source_set_elements(listing: &Value) -> TxResult<BTreeMap<String, 
         }
     }
     Ok(sets)
+}
+
+/// Every `docker_src_<16 hex>_v4`/`_v6` set of `inet manyfw` a listing
+/// shows, with the plain-address elements it holds, and a note for each
+/// element left alone (not a plain address of the set's family). It reads
+/// set names and elements only: no ownership verification, because the
+/// emergency flush runs precisely when that fails. Anything else in the
+/// listing is ignored.
+pub(crate) fn readable_source_set_elements(
+    listing: &Value,
+) -> (BTreeMap<String, BTreeSet<IpAddr>>, Vec<String>) {
+    let mut sets: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
+    let mut notes = Vec::new();
+    for set in listing["nftables"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|object| object.get("set"))
+    {
+        let name = set["name"].as_str().unwrap_or_default();
+        let Some(family) = manyfw_core::backend::docker_source_set_family(name)
+            .filter(|_| set["family"] == "inet" && set["table"] == TABLE)
+        else {
+            continue;
+        };
+        let elements = sets.entry(name.to_owned()).or_default();
+        for element in set["elem"].as_array().into_iter().flatten() {
+            match element
+                .as_str()
+                .and_then(|value| value.parse::<IpAddr>().ok())
+                .filter(|address| address.is_ipv4() == (family == AddressFamily::Ipv4))
+            {
+                Some(address) => {
+                    elements.insert(address);
+                }
+                None => notes.push(format!(
+                    "set {name} holds an element that is not a plain address of its family; left in place"
+                )),
+            }
+        }
+    }
+    (sets, notes)
 }
 
 fn set_reference(name: &str) -> Value {
@@ -273,6 +336,15 @@ pub(crate) trait SyncHost {
     /// The live, verified owned-table listing, elements included; `None`
     /// when the table does not exist.
     fn owned_listing(&mut self) -> TxResult<Option<Value>>;
+    /// The live `inet manyfw` listing as nft prints it, without the
+    /// ownership check (the emergency flush reads set names and elements
+    /// from it and acts on nothing else); `None` when the table does not
+    /// exist.
+    fn raw_listing(&mut self) -> TxResult<Option<Value>>;
+    /// Whether SIGTERM or SIGINT arrived.
+    fn stop_requested(&mut self) -> bool {
+        false
+    }
     fn records(&mut self) -> TxResult<Vec<TransactionRecord>>;
     /// Submits a validated batch, under the lock.
     fn submit(&mut self, document: &str) -> TxResult<()>;
@@ -321,7 +393,14 @@ fn sync_locked(host: &mut impl SyncHost, observation: &Observation) -> TxResult<
     if live.is_empty() {
         return Ok(false);
     }
-    let records = host.records()?;
+    // Records that cannot be read plan nothing: every set is emptied (the
+    // same as no plan of this build), never left as it was.
+    let records = host.records().unwrap_or_else(|error| {
+        host.log(&format!(
+            "cannot read the transaction records ({error}): nothing can be admitted"
+        ));
+        Vec::new()
+    });
     let plan = applied_plan(&records, &listing);
     let (desired, notes) = desired_elements(&live, plan.as_ref(), observation);
     for note in &notes {
@@ -348,6 +427,100 @@ fn sync_locked(host: &mut impl SyncHost, observation: &Observation) -> TxResult<
         }
     }
     Ok(true)
+}
+
+/// The emergency flush under the lock, held: deletes every readable
+/// plain-address element of every `docker_src_*` set of `inet manyfw`, from
+/// the listing as nft prints it (no ownership verification), with element
+/// deletes only. Returns how many elements it deleted.
+fn emergency_locked(host: &mut impl SyncHost) -> TxResult<usize> {
+    let Some(listing) = host.raw_listing()? else {
+        return Ok(0);
+    };
+    let (live, notes) = readable_source_set_elements(&listing);
+    for note in &notes {
+        host.log(note);
+    }
+    let deleted = live.values().map(BTreeSet::len).sum();
+    let Some(document) = sync_document(&live, &BTreeMap::new())? else {
+        return Ok(0);
+    };
+    host.submit(&document)?;
+    Ok(deleted)
+}
+
+/// What one emergency flush attempt came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Flushed {
+    /// Done: how many elements were deleted (none: nothing was admitted).
+    Done(usize),
+    /// The transaction lock was held; nothing was read or written.
+    Busy,
+    /// The lock cannot be taken at all (the recovery store is unusable):
+    /// waiting changes nothing.
+    NoLock(String),
+    /// Reading or deleting failed (nft refused the batch, the listing was
+    /// unreadable); a retry may succeed.
+    Failed(String),
+}
+
+/// One emergency flush attempt: the transaction lock without waiting, then
+/// [`emergency_locked`].
+pub(crate) fn emergency_flush_once(host: &mut impl SyncHost) -> Flushed {
+    match host.lock() {
+        Ok(()) => {}
+        Err(TransactionError::Busy) => return Flushed::Busy,
+        Err(error) => return Flushed::NoLock(format!("cannot take the transaction lock: {error}")),
+    }
+    let result = emergency_locked(host);
+    host.unlock();
+    match result {
+        Ok(deleted) => Flushed::Done(deleted),
+        Err(error) => Flushed::Failed(error.to_string()),
+    }
+}
+
+/// Empties every owned set (the emergency flush): what a stop signal,
+/// `--flush`, and a failed start run. A held lock is waited for
+/// ([`FLUSH_LOCK_ATTEMPTS`] tries, [`BUSY_RETRY`] apart); a lock that cannot
+/// be taken at all fails at once, and a failed read or batch is tried
+/// [`FAILED_STEPS_BEFORE_EMERGENCY`] times. `Err` says why the sets could not
+/// be emptied.
+pub(crate) fn flush_sets(
+    host: &mut impl SyncHost,
+    why: &str,
+    sleep: &mut impl FnMut(Duration),
+) -> Result<(), String> {
+    let mut last = "the transaction lock stayed held".to_owned();
+    let mut failures = 0;
+    for _ in 0..FLUSH_LOCK_ATTEMPTS {
+        match emergency_flush_once(host) {
+            Flushed::Done(deleted) => {
+                host.log(&if deleted > 0 {
+                    format!("emptied the docker: source sets ({why})")
+                } else {
+                    format!("the docker: source sets hold no element ({why})")
+                });
+                return Ok(());
+            }
+            Flushed::Busy => {}
+            Flushed::NoLock(reason) => {
+                last = reason;
+                break;
+            }
+            Flushed::Failed(reason) => {
+                last = reason;
+                failures += 1;
+                if failures >= FAILED_STEPS_BEFORE_EMERGENCY {
+                    break;
+                }
+            }
+        }
+        sleep(BUSY_RETRY);
+    }
+    Err(format!(
+        "could not empty the docker: source sets ({why}): {last}"
+    ))
 }
 
 /// One reading of Docker's event stream.
@@ -381,13 +554,20 @@ pub(crate) enum Subscription {
 /// between the two is missed), then on every event and at least every
 /// [`RESYNC_INTERVAL`]. When Docker cannot be reached or the stream breaks,
 /// every set is flushed before reconnecting. A step that found the lock
-/// held is retried after [`BUSY_RETRY`].
+/// held is retried after [`BUSY_RETRY`]. A step that failed is retried too,
+/// and after [`FAILED_STEPS_BEFORE_EMERGENCY`] in a row the emergency flush
+/// empties the sets whatever the ownership check says. A stop request
+/// (SIGTERM, SIGINT) empties the sets, then returns.
 pub(crate) fn watch(
     host: &mut impl SyncHost,
     mut subscribe: impl FnMut() -> Subscription,
     mut sleep: impl FnMut(Duration),
 ) {
+    let mut failed_steps = 0;
     loop {
+        if host.stop_requested() {
+            return stop(host, &mut sleep);
+        }
         let mut stream = match subscribe() {
             Subscription::Stop => return,
             Subscription::Unreachable(reason) => {
@@ -400,11 +580,18 @@ pub(crate) fn watch(
         };
         let mut pending = true;
         loop {
+            if host.stop_requested() {
+                return stop(host, &mut sleep);
+            }
             if pending {
                 let step = sync_once(host, None);
-                pending = report(host, step);
+                pending = report(host, step, &mut failed_steps);
             }
-            match stream.next(if pending { BUSY_RETRY } else { RESYNC_INTERVAL }) {
+            let event = stream.next(if pending { BUSY_RETRY } else { RESYNC_INTERVAL });
+            if host.stop_requested() {
+                return stop(host, &mut sleep);
+            }
+            match event {
                 Event::Stop => return,
                 Event::Activity | Event::Idle => pending = true,
                 Event::Broken(reason) => {
@@ -418,26 +605,70 @@ pub(crate) fn watch(
     }
 }
 
-/// Logs a step; whether it must be retried.
-fn report(host: &mut impl SyncHost, step: Step) -> bool {
+/// A stop signal: the sets are emptied before the process exits (the init
+/// systems' stop hooks run the same flush again after it is gone).
+fn stop(host: &mut impl SyncHost, sleep: &mut impl FnMut(Duration)) {
+    host.log("manyfw docker-sync: stop requested, emptying the docker: source sets before exiting");
+    if let Err(reason) = flush_sets(host, "stop requested", sleep) {
+        host.log(&format!("CRITICAL: {reason}"));
+    }
+}
+
+/// Logs a step; whether it must be retried. A run of failed steps
+/// ([`FAILED_STEPS_BEFORE_EMERGENCY`]) empties the sets through the
+/// emergency flush.
+fn report(host: &mut impl SyncHost, step: Step, failed_steps: &mut usize) -> bool {
     match step {
-        Step::Synced { .. } => false,
+        Step::Synced { .. } => {
+            *failed_steps = 0;
+            false
+        }
         Step::Busy => true,
         Step::Failed(reason) => {
             host.log(&format!("docker-sync step failed: {reason}"));
+            *failed_steps += 1;
+            if *failed_steps >= FAILED_STEPS_BEFORE_EMERGENCY {
+                emergency(host, *failed_steps, &reason);
+            }
             true
         }
     }
 }
 
+/// The emergency flush after a run of failed steps: one attempt, logged.
+fn emergency(host: &mut impl SyncHost, failed_steps: usize, reason: &str) {
+    match emergency_flush_once(host) {
+        Flushed::Done(deleted) if deleted > 0 => host.log(&format!(
+            "CRITICAL: {failed_steps} consecutive docker-sync steps failed ({reason}); emptied the docker: source sets without the ownership check"
+        )),
+        Flushed::Done(_) | Flushed::Busy => {}
+        Flushed::NoLock(error) | Flushed::Failed(error) => host.log(&format!(
+            "CRITICAL: {failed_steps} consecutive docker-sync steps failed ({reason}) and the emergency flush failed too: {error}"
+        )),
+    }
+}
+
 /// Flushes every set, retrying while the lock is held (a pending
-/// transaction's own steps are short), at most a bounded number of times.
+/// transaction's own steps are short), at most a bounded number of times;
+/// after [`FAILED_STEPS_BEFORE_EMERGENCY`] failed attempts through the
+/// emergency flush instead. A stop request ends it (the stop flush follows).
 fn flush_until_done(host: &mut impl SyncHost, reason: &str, sleep: &mut impl FnMut(Duration)) {
+    let mut failed_steps = 0;
     for _ in 0..30 {
+        if host.stop_requested() {
+            return;
+        }
         match sync_once(host, Some(reason)) {
             Step::Synced { .. } => return,
             step => {
-                report(host, step);
+                let failed = matches!(step, Step::Failed(_));
+                report(host, step, &mut failed_steps);
+                if failed
+                    && failed_steps >= FAILED_STEPS_BEFORE_EMERGENCY
+                    && matches!(emergency_flush_once(host), Flushed::Done(_))
+                {
+                    return;
+                }
                 sleep(BUSY_RETRY);
             }
         }
@@ -447,9 +678,52 @@ fn flush_until_done(host: &mut impl SyncHost, reason: &str, sleep: &mut impl FnM
     ));
 }
 
+/// Set by SIGTERM and SIGINT: the watcher empties the sets and exits.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn request_stop(_signal: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+/// Handles SIGTERM and SIGINT by recording them (nothing else happens in the
+/// handler); no `SA_RESTART`, so a blocking wait ends early.
+fn install_stop_handlers() {
+    // SAFETY: the handler only stores an atomic; the sigaction struct is
+    // zeroed and then fully initialised for the fields used.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = request_stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = 0;
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+/// A sleep that ends early when a stop is requested.
+fn interruptible_sleep(duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !STOP.load(Ordering::SeqCst) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+}
+
 /// The live host: Docker, links, the store's transaction lock, nft.
 struct LiveHost {
     store: FileStore,
+}
+
+impl LiveHost {
+    fn new() -> Self {
+        Self {
+            store: FileStore::new(std::path::Path::new(STORE).join("transactions")),
+        }
+    }
 }
 
 impl SyncHost for LiveHost {
@@ -469,6 +743,9 @@ impl SyncHost for LiveHost {
     fn owned_listing(&mut self) -> TxResult<Option<Value>> {
         NftBackend.owned_listing()
     }
+    fn raw_listing(&mut self) -> TxResult<Option<Value>> {
+        NftBackend.raw_table_listing()
+    }
     fn records(&mut self) -> TxResult<Vec<TransactionRecord>> {
         self.store.list()
     }
@@ -480,29 +757,68 @@ impl SyncHost for LiveHost {
     fn log(&mut self, message: &str) {
         eprintln!("{message}");
     }
+    fn stop_requested(&mut self) -> bool {
+        STOP.load(Ordering::SeqCst)
+    }
 }
 
 struct LiveEvents(crate::docker_engine::DockerEvents);
 
 impl EventStream for LiveEvents {
+    /// Waits in slices of at most [`STOP_POLL`], so a stop signal is seen
+    /// within a second whatever `timeout` is.
     fn next(&mut self, timeout: Duration) -> Event {
-        match self.0.next(timeout) {
-            crate::docker_engine::DockerActivity::Data => Event::Activity,
-            crate::docker_engine::DockerActivity::Idle => Event::Idle,
-            crate::docker_engine::DockerActivity::Ended(reason) => Event::Broken(reason),
+        let deadline = Instant::now() + timeout;
+        loop {
+            if STOP.load(Ordering::SeqCst) {
+                return Event::Idle;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.0.next(remaining.min(STOP_POLL)) {
+                crate::docker_engine::DockerActivity::Idle if remaining > STOP_POLL => {}
+                crate::docker_engine::DockerActivity::Data => return Event::Activity,
+                crate::docker_engine::DockerActivity::Idle => return Event::Idle,
+                crate::docker_engine::DockerActivity::Ended(reason) => {
+                    return Event::Broken(reason);
+                }
+            }
         }
     }
 }
 
+/// The start checks of `--watch`; when one fails the sets are emptied before
+/// the failure is returned (fail closed: a service that cannot run must not
+/// leave a stale element admitting).
+fn start_or_empty(
+    host: &mut impl SyncHost,
+    checks: impl FnOnce() -> TxResult<()>,
+    sleep: &mut impl FnMut(Duration),
+) -> TxResult<()> {
+    let Err(error) = checks() else {
+        return Ok(());
+    };
+    host.log(&format!(
+        "manyfw docker-sync cannot start: {error}; emptying the docker: source sets before exiting"
+    ));
+    if let Err(reason) = flush_sets(host, "start failed", sleep) {
+        host.log(&format!("CRITICAL: {reason}"));
+    }
+    Err(error)
+}
+
 /// `manyfw docker-sync --watch`: root in the enforcement environment (the
 /// marked KVM guest until #65 stage 8), with a working nft; then follows
-/// Docker until killed.
+/// Docker until stopped. SIGTERM and SIGINT empty the sets before exit, and
+/// so does a start that fails its checks (fail closed: nothing stays
+/// admitted by a service that cannot run).
 pub(crate) fn run_watch() -> TxResult<()> {
-    NftBackend::require_guest()?;
-    NftBackend::prepare_recovery_storage()?;
-    let mut host = LiveHost {
-        store: FileStore::new(std::path::Path::new(STORE).join("transactions")),
-    };
+    install_stop_handlers();
+    let mut host = LiveHost::new();
+    start_or_empty(
+        &mut host,
+        || NftBackend::require_guest().and_then(|()| NftBackend::prepare_recovery_storage()),
+        &mut interruptible_sleep,
+    )?;
     host.log("manyfw docker-sync: following Docker's events; the docker: source sets are flushed whenever Docker cannot be followed");
     watch(
         &mut host,
@@ -510,9 +826,27 @@ pub(crate) fn run_watch() -> TxResult<()> {
             Ok(events) => Subscription::Stream(Box::new(LiveEvents(events))),
             Err(reason) => Subscription::Unreachable(reason),
         },
-        std::thread::sleep,
+        interruptible_sleep,
     );
     Ok(())
+}
+
+/// `manyfw docker-sync --flush`: the one-shot the init systems run after
+/// the service stopped or crashed (systemd `ExecStopPost=`, OpenRC
+/// `stop_post`). Root only: it deletes the plain-address elements of the
+/// owned `docker_src_*` sets of `inet manyfw`, under the transaction lock,
+/// and nothing else (no ownership check, no marker: removing admissions is
+/// always safe), so it also works on a host whose marker or table changed.
+pub(crate) fn run_flush() -> TxResult<()> {
+    NftBackend::require_root()?;
+    let mut host = LiveHost::new();
+    // The lock lives in the recovery store; a store that cannot be prepared
+    // fails the lock below with its own error.
+    if let Err(error) = NftBackend::prepare_recovery_storage() {
+        host.log(&format!("recovery storage: {error}"));
+    }
+    flush_sets(&mut host, "docker-sync --flush", &mut std::thread::sleep)
+        .map_err(|reason| backend_error(&reason))
 }
 
 #[cfg(test)]

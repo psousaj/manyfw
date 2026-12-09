@@ -27,6 +27,13 @@
 # network for each, so another container on the same network is denied.
 # The probes run in the containers' network namespaces from the guest
 # (nsenter), so they also work while dockerd is stopped.
+#
+# Stale elements admit, so the service's own end is a scenario too (audit
+# H1): `systemctl stop` (SIGTERM: the watcher deletes the elements, then
+# ExecStopPost runs `docker-sync --flush`) and SIGKILL of the main process
+# (the watcher cannot run anything: only ExecStopPost empties the set; the
+# scenario holds Restart= off with a runtime drop-in so the empty set can be
+# observed before systemd would start it again).
 
 v2_src_network=issue65-src
 v2_src_bridge=mfw-src0
@@ -234,6 +241,16 @@ for rule in sources:
             source_set.get("identity"), source_set.get("family")) != \
             ("Allow", [{"Exact": bridge}], [subnet], "docker:issue65-src-allowed", "ipv4"):
         raise SystemExit(f"unexpected docker: source match: {rule!r}")
+# KVM run 47891106193: the FORWARD allow admits container egress only, so it
+# excludes every Docker bridge (the scenario network's and docker0 among
+# them) as output interface; INPUT has no output interface.
+for rule in sources:
+    excluded = rule.get("excluded_destination_interfaces", [])
+    if rule["path"] == "forward":
+        if bridge not in excluded or "docker0" not in excluded or sorted(set(excluded)) != sorted(excluded):
+            raise SystemExit(f"the FORWARD allow does not exclude the Docker bridges: {excluded!r}")
+    elif excluded:
+        raise SystemExit(f"the INPUT allow excludes output interfaces: {excluded!r}")
 if len(names) != 1 or not next(iter(names)).startswith("docker_src_") \
         or not next(iter(names)).endswith("_v4"):
     raise SystemExit(f"expected one IPv4 owned set: {names!r}")
@@ -272,6 +289,24 @@ chains = sorted(e["rule"]["chain"] for e in entries if isinstance(e, dict) and "
                         for item in e["rule"]["expr"]))
 if chains != ["forward", "input"]:
     raise SystemExit(f"the set is not matched by one input and one forward rule: {chains!r}")
+# The forward rule excludes the Docker bridges as output interface (and the
+# input rule matches no output interface).
+for entry in entries:
+    if not (isinstance(entry, dict) and "rule" in entry):
+        continue
+    rule = entry["rule"]
+    if not any(item.get("match", {}).get("right") == reference for item in rule["expr"]):
+        continue
+    exclusions = [item["match"]["right"] for item in rule["expr"]
+                  if item.get("match", {}).get("op") == "!="
+                  and item["match"].get("left") == {"meta": {"key": "oifname"}}]
+    if rule["chain"] == "forward":
+        names = exclusions[0] if len(exclusions) == 1 else None
+        names = names["set"] if isinstance(names, dict) else [names]
+        if "docker0" not in names:
+            raise SystemExit(f"the forward rule does not exclude the Docker bridges: {exclusions!r}")
+    elif exclusions:
+        raise SystemExit(f"the input rule excludes output interfaces: {exclusions!r}")
 PY
 }
 
@@ -325,6 +360,32 @@ v2_src_probe_active() {
 v2_src_address() {
     vm_ssh sudo docker inspect --format \
         "{{(index .NetworkSettings.Networks \"$v2_src_network\").IPAddress}}" "$1"
+}
+
+# Whether the recent journal of the docker-sync service holds `text`
+# (waited for briefly: the journal lags the process), kept as evidence.
+v2_src_journal_has() {
+    local name=$1 text=$2
+    for _ in $(seq 1 "$(scaled 10)"); do
+        vm_ssh sudo journalctl -u manyfw-docker-sync.service --no-pager \
+            --output=cat --lines=200 >"$evidence/$name-docker-sync.log" 2>&1 || true
+        grep -qF -- "$text" "$evidence/$name-docker-sync.log" && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# Holds systemd from restarting the service (a runtime drop-in), so the set
+# a killed watcher leaves can be observed; the suite's cleanup removes it.
+v2_src_disable_restart() {
+    vm_ssh sudo install -d -m 0755 /run/systemd/system/manyfw-docker-sync.service.d || return
+    vm_ssh sudo bash -c "printf '[Service]\nRestart=no\n' >/run/systemd/system/manyfw-docker-sync.service.d/issue65-no-restart.conf" || return
+    vm_ssh sudo systemctl daemon-reload
+}
+
+v2_src_allow_restart() {
+    vm_ssh sudo rm -f /run/systemd/system/manyfw-docker-sync.service.d/issue65-no-restart.conf || return
+    vm_ssh sudo systemctl daemon-reload
 }
 
 v2_docker_source_scenario() {
@@ -412,6 +473,52 @@ v2_docker_source_scenario() {
     v2_src_wait_elements "$name-daemon-restarted" "$v2_src_readdressed"
     v2_src_probe_active "$name-daemon-restarted"
     mark v2_docker_source_daemon_stop_flushes Passed
+
+    # The synchroniser service stops (audit H1: a stale element keeps
+    # admitting): SIGTERM makes the watcher delete the elements before it
+    # exits and ExecStopPost runs the element-only flush, so nothing stays
+    # admitted and the allowed container is denied both destinations;
+    # started again, the set is refilled.
+    current_stage=v2_docker_source_service_stop_flushes
+    vm_ssh sudo systemctl stop manyfw-docker-sync.service
+    v2_src_wait_elements "$name-service-stopped" ""
+    if vm_ssh sudo systemctl is-active --quiet manyfw-docker-sync.service; then
+        die "the docker-sync service is active after systemctl stop"
+    fi
+    allowed=$(v2_src_pid "$v2_src_allowed")
+    v2_src_expect closed "$name-service-stopped-host" "$allowed" "$v2_src_gateway" "$v2_src_host_port"
+    v2_src_expect closed "$name-service-stopped-backend" "$allowed" "$v2_src_backend" "$v2_src_backend_port"
+    v2_src_journal_has "$name-service-stopped" "emptied the docker: source sets (stop requested)" \
+        || die "the stopped watcher did not report emptying the sets on SIGTERM: $name"
+    vm_ssh sudo systemctl start manyfw-docker-sync.service
+    v2_src_wait_elements "$name-service-restarted" "$v2_src_readdressed"
+    v2_src_probe_active "$name-service-restarted"
+    mark v2_docker_source_service_stop_flushes Passed
+
+    # The watcher is killed (SIGKILL: it can run nothing): the unit's
+    # ExecStopPost flush empties the set. Restart= is held off so the empty
+    # set is observable; the service result must be `signal`, and the
+    # journal must show the flush (not the watcher's SIGTERM path).
+    current_stage=v2_docker_source_service_kill_flushes
+    v2_src_disable_restart || die "cannot hold the docker-sync service from restarting"
+    vm_ssh sudo systemctl kill --signal=SIGKILL --kill-whom=main manyfw-docker-sync.service
+    v2_src_wait_elements "$name-service-killed" ""
+    result=$(vm_ssh systemctl show --property=Result --value manyfw-docker-sync.service) \
+        || die "cannot read the docker-sync service result"
+    printf '%s\n' "$result" >"$evidence/$name-service-killed-result.txt"
+    [[ "$result" == signal ]] \
+        || die "the docker-sync service was not killed by a signal (result: $result): $name"
+    v2_src_journal_has "$name-service-killed" "emptied the docker: source sets (docker-sync --flush)" \
+        || die "ExecStopPost did not report emptying the sets after SIGKILL: $name"
+    allowed=$(v2_src_pid "$v2_src_allowed")
+    v2_src_expect closed "$name-service-killed-host" "$allowed" "$v2_src_gateway" "$v2_src_host_port"
+    v2_src_expect closed "$name-service-killed-backend" "$allowed" "$v2_src_backend" "$v2_src_backend_port"
+    v2_src_allow_restart || die "cannot restore the docker-sync service restart policy"
+    vm_ssh sudo systemctl reset-failed manyfw-docker-sync.service || true
+    vm_ssh sudo systemctl start manyfw-docker-sync.service
+    v2_src_wait_elements "$name-service-killed-restarted" "$v2_src_readdressed"
+    v2_src_probe_active "$name-service-killed-restarted"
+    mark v2_docker_source_service_kill_flushes Passed
 
     # The confirmed plan is now the checkpoint: the suite's v1 baseline left
     # unconfirmed removes the set while pending; at its deadline the

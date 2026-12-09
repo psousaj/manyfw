@@ -146,20 +146,28 @@ recreated or readdressed container is not drift. Requires root in a marked dispo
 guest and changes no rules. Exits non-zero for drift or unknown."
     )]
     ForwardCheck,
-    /// Keep the owned docker: source sets in sync with Docker (--watch; a service).
+    /// Keep the owned docker: source sets in sync with Docker (--watch; a service) or empty them (--flush).
     #[command(
-        after_help = "Follows Docker's container and network events and keeps the elements of ManyFW's \
+        after_help = "--watch follows Docker's container and network events and keeps the elements of ManyFW's \
 owned docker: source sets (docker_src_* in inet manyfw) equal to the addresses of the \
 identities' running containers on the planned networks, inside their subnets. It writes \
-nothing else, and flushes the sets (nobody admitted) when Docker is unreachable, its event \
-stream breaks, a planned bridge disappears, or a planned network is recreated. Normally run \
-by the packaged manyfw-docker-sync systemd or OpenRC service; requires root in a marked \
-disposable KVM guest."
+nothing else, and empties the sets (nobody admitted) when Docker is unreachable, its event \
+stream breaks, a planned bridge disappears, a planned network is recreated, its steps keep \
+failing, or it receives SIGTERM or SIGINT. Normally run by the packaged manyfw-docker-sync \
+systemd or OpenRC service; requires root in a marked disposable KVM guest. --flush is the \
+one-shot those services run after the watcher stopped or crashed (systemd ExecStopPost=, \
+OpenRC stop_post): it deletes every plain-address element of the owned docker_src_* sets of \
+inet manyfw under the transaction lock (element deletes only, never a flush, nothing else) \
+and exits non-zero if it could not. Exactly one is required.",
+        group(ArgGroup::new("mode").required(true).args(["watch", "flush"]))
     )]
     DockerSync {
-        /// Run continuously, following Docker's events (the only mode).
-        #[arg(long, required = true)]
+        /// Run continuously, following Docker's events (a service).
+        #[arg(long)]
         watch: bool,
+        /// Delete the elements of the owned docker: source sets once, then exit.
+        #[arg(long)]
+        flush: bool,
     },
     /// Run the recovery supervisor (--watch) or retry one rollback (--rollback).
     #[command(
@@ -262,12 +270,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Recover { watch, rollback } => {
             return run_recovery_worker(*watch, rollback.as_deref());
         }
-        Command::DockerSync { watch } => {
+        Command::DockerSync { watch, flush } => {
             nft_apply::warn_if_untrusted_executable();
-            if !*watch {
-                return Err("docker-sync runs only with --watch".into());
+            match (*watch, *flush) {
+                (true, false) => nft_apply::run_docker_sync_watch()?,
+                (false, true) => nft_apply::run_docker_sync_flush()?,
+                _ => return Err("docker-sync takes exactly one of --watch and --flush".into()),
             }
-            nft_apply::run_docker_sync_watch()?;
             return Ok(());
         }
         Command::Plan {
@@ -1293,9 +1302,40 @@ fn docker_observations_match_for_forward(
     observed == current
 }
 
+/// How long `manyfw confirm` waits for a transaction lock another process
+/// (docker-sync's step) holds, at most, and how often it looks again.
+const CONFIRM_BUSY_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+const CONFIRM_BUSY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Runs `attempt`, repeating it while it fails `Busy`, `interval` apart, for
+/// at most `limit` in all and never once `deadline_passed` says the
+/// confirmation deadline is over (or cannot be read); any other outcome, and
+/// the last `Busy`, is returned as it is.
+fn retry_while_busy(
+    mut attempt: impl FnMut() -> Result<(), manyfw_core::transaction::TransactionError>,
+    mut deadline_passed: impl FnMut() -> bool,
+    mut sleep: impl FnMut(std::time::Duration),
+    limit: std::time::Duration,
+    interval: std::time::Duration,
+) -> Result<(), manyfw_core::transaction::TransactionError> {
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        match attempt() {
+            Err(manyfw_core::transaction::TransactionError::Busy)
+                if waited < limit && !deadline_passed() =>
+            {
+                sleep(interval);
+                waited += interval;
+            }
+            other => return other,
+        }
+    }
+}
+
 fn run_confirm(transaction_id: &str) -> Result<(), Box<dyn std::error::Error>> {
     use manyfw_core::transaction::{
         ConfirmationToken, FileStore, LinuxClock, OsTokenSource, TransactionRunner,
+        TransactionStore,
     };
     // Privilege and environment refusals come first, before any input is read.
     nft_apply::NftBackend::require_isolated_guest()?;
@@ -1307,10 +1347,34 @@ fn run_confirm(transaction_id: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
     nft_apply::NftBackend::prepare_recovery_storage()?;
     let store = FileStore::new("/var/lib/manyfw/transactions");
-    let runner = TransactionRunner::new(nft_apply::NftBackend, store, LinuxClock, OsTokenSource);
-    runner.confirm(
-        transaction_id,
-        &ConfirmationToken::from_secret(token.to_owned()),
+    let runner = TransactionRunner::new(
+        nft_apply::NftBackend,
+        store.clone(),
+        LinuxClock,
+        OsTokenSource,
+    );
+    let token = ConfirmationToken::from_secret(token.to_owned());
+    // A step of docker-sync (a short, exclusive hold of the transaction
+    // lock) may be running: wait for it briefly instead of failing a
+    // confirmation the operator has little time for.
+    retry_while_busy(
+        || runner.confirm(transaction_id, &token),
+        || {
+            // Never past the confirmation deadline (nor with one that
+            // cannot be read): the recovery worker owns an expired record.
+            store
+                .load(transaction_id)
+                .ok()
+                .flatten()
+                .and_then(|record| record.confirmed_deadline)
+                .is_none_or(|deadline| {
+                    manyfw_core::transaction::Clock::now(&LinuxClock)
+                        .is_ok_and(|reading| deadline.is_expired_at(&reading))
+                })
+        },
+        std::thread::sleep,
+        CONFIRM_BUSY_LIMIT,
+        CONFIRM_BUSY_INTERVAL,
     )?;
     println!(
         "{}",

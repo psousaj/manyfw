@@ -126,7 +126,8 @@ pub(super) enum SetHealth {
     /// Every set holds what docker-sync would write now.
     Synced,
     /// A planned network was removed or recreated, or its bridge replaced:
-    /// the confirmed plan is stale.
+    /// the confirmed plan is stale. Also a set that holds an address Docker
+    /// does not justify (a stale admission).
     Drift(String),
     /// A set is flushed or not in sync: docker-sync is not running, has not
     /// caught up, or cannot admit anybody. Never reported as in sync;
@@ -153,6 +154,22 @@ pub(super) fn check_source_sets(
         Some(plan),
         &Ok((docker.clone(), links.clone())),
     );
+    // An address a set holds that Docker does not justify (a container that
+    // died or was readdressed, a flushed decision) is a stale admission, not
+    // an availability gap: drift, whatever else is wrong (audit H1).
+    for (name, elements) in &live {
+        let wanted = desired.get(name).cloned().unwrap_or_default();
+        let unjustified = elements
+            .difference(&wanted)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        if !unjustified.is_empty() {
+            return Ok(SetHealth::Drift(format!(
+                "docker: source set {name} holds {} that Docker does not justify for the identity: a stale admission manyfw docker-sync has not removed",
+                unjustified.join(", ")
+            )));
+        }
+    }
     if let Some(flushed) = notes.iter().find(|note| note.starts_with("flushing")) {
         return Ok(SetHealth::Unsynced(format!(
             "the docker: source sets admit nobody ({flushed}); docker-sync health is reported by `manyfw status` (#65 stage 8)"

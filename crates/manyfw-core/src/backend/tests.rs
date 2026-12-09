@@ -4706,6 +4706,7 @@ fn closures_use_one_attachment_at_a_time_and_the_emitted_rule_order() {
     });
     let rule = |id: &str, action: Action, priority: u32, subnet: &str, bridge: Option<&str>| {
         PlanOperation::EnsureRule {
+            excluded_destination_interfaces: Box::new(Vec::new()),
             source_set: None,
             rule_id: id.into(),
             source: Selector::Cidr("198.51.100.0/24".parse().unwrap()),

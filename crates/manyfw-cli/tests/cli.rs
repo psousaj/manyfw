@@ -371,29 +371,43 @@ fn recover_requires_exactly_one_mode() {
     }
 }
 
-/// `docker-sync` (#65 stage 5) runs only as the watching service, and only
-/// where Apply may run (root in a marked disposable KVM guest): elsewhere it
-/// refuses before reading Docker or nftables.
+/// `docker-sync` (#65 stage 5) takes exactly one of `--watch` (the service)
+/// and `--flush` (the one-shot its init stop hooks run), and only where
+/// Apply may run (root in a marked disposable KVM guest): elsewhere it
+/// refuses before reading Docker or nftables. As root a refused start still
+/// empties the owned sets (fail closed, audit H1), which this test never
+/// triggers: it runs the refusals only as an ordinary user.
 #[test]
-fn docker_sync_requires_watch_and_the_enforcement_environment() {
-    let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
-        .args(["docker-sync"])
-        .output()
-        .expect("run manyfw docker-sync");
-    assert_eq!(output.status.code(), Some(2));
+fn docker_sync_requires_one_mode_and_the_enforcement_environment() {
+    for args in [
+        vec!["docker-sync"],
+        vec!["docker-sync", "--watch", "--flush"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+            .args(&args)
+            .output()
+            .expect("run manyfw docker-sync");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
     // SAFETY: geteuid reads the calling process' effective UID.
-    if unsafe { libc::geteuid() } == 0 && std::path::Path::new("/etc/manyfw-disposable-vm").exists()
-    {
+    if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
-        .args(["docker-sync", "--watch"])
-        .output()
-        .expect("run manyfw docker-sync --watch");
-    assert_eq!(output.status.code(), Some(1));
-    let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(diagnostic["status"], "error");
-    assert_eq!(diagnostic["stage"], "docker_sync");
+    for mode in ["--watch", "--flush"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+            .args(["docker-sync", mode])
+            .output()
+            .expect("run manyfw docker-sync");
+        assert_eq!(output.status.code(), Some(1), "{mode}");
+        // The structured diagnostic is the last line; a refused start may
+        // log a line or two before it.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let last = stderr.lines().last().unwrap_or_default();
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(last).unwrap_or_else(|error| panic!("{mode}: {error}: {stderr}"));
+        assert_eq!(diagnostic["status"], "error", "{mode}");
+        assert_eq!(diagnostic["stage"], "docker_sync", "{mode}");
+    }
 }
 
 #[test]

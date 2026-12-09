@@ -199,10 +199,12 @@ critical = [
     # rollback, the right container allowed to a host service and a cidr:
     # destination while another on the same network is denied, a recreated
     # and readdressed container synced (and an address reuse denied), the
-    # set emptied when the Docker daemon stops, and the set declaration
-    # restored from a checkpoint.
+    # set emptied when the Docker daemon stops, the set emptied when the
+    # service stops (SIGTERM) and when it is killed (ExecStopPost), and the
+    # set declaration restored from a checkpoint.
     "v2_docker_source_timeout_rollback", "v2_docker_source_allow_and_deny",
     "v2_docker_source_recreate_readdress_reuse", "v2_docker_source_daemon_stop_flushes",
+    "v2_docker_source_service_stop_flushes", "v2_docker_source_service_kill_flushes",
     "v2_docker_source_checkpoint_rollback",
 ]
 reported = {scenario: statuses.get(scenario, "NotRun") for scenario in critical}
@@ -323,6 +325,8 @@ cleanup() {
                 || record_cleanup_failure 'remove the issue #55 foreign drop table'
         fi
         if vm_ssh sudo test -f /etc/systemd/system/manyfw-docker-sync.service; then
+            v2_src_allow_restart >/dev/null 2>&1 \
+                || record_cleanup_failure 'remove the docker-sync no-restart drop-in'
             vm_ssh sudo systemctl stop manyfw-docker-sync.service >/dev/null 2>&1 \
                 || record_cleanup_failure 'stop the ManyFW docker-sync service'
         fi

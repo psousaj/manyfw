@@ -965,6 +965,19 @@ destination, below) and UFW's INPUT policy; one to the guest's
 remote network passes the iptables captures and meets the native capture's
 iptables-nft FORWARD drop policy.
 
+KVM run 47891106193 (a second Docker bridge `mfw-src0` next to `docker0`)
+refused container egress: Docker's `-A DOCKER ! -i docker0 -o docker0 -j DROP`
+matches traffic in from `mfw-src0` out through `docker0`, and an allow that
+left the output interface open could match it. The FORWARD allow of a
+`docker:` source now excludes every Docker bridge as output interface
+(`oifname != { ... }`), which the analysis reads as the allow's output
+interfaces (`v2_docker_source_egress_from_a_second_bridge_on_the_real_captures`,
+with Docker's rules for the second bridge added to the real iptables
+captures): container egress passes, the unexcluded shape is refused with
+that drop, and a foreign drop on the uplink, on the bridge as input
+interface, or on the destination still refuses
+(`v2_docker_source_egress_still_meets_genuinely_matching_foreign_drops`).
+
 ### What remains
 
 - Decision 4: re-injection and local delivery outside the local routing

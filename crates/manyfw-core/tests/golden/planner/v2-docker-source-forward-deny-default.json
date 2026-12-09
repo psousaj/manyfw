@@ -87,7 +87,11 @@
               ]
             }
           ]
-        }
+        },
+        "excluded_destination_interfaces": [
+          "br-0123456789ab",
+          "docker0"
+        ]
       }
     },
     {

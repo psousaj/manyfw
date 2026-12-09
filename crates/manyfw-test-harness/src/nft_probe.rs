@@ -572,6 +572,8 @@ pub fn docker_source_capability_rules(probe_table: &str) -> Vec<serde_json::Valu
                 {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": {"prefix": {"addr": "172.30.65.0", "len": 24}}}},
                 {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": format!("@{v4}")}},
                 {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "mfw-src0"}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": "198.18.54.2"}},
+                {"match": {"op": "!=", "left": {"meta": {"key": "oifname"}}, "right": {"set": ["docker0", "mfw-src0"]}}},
                 {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 18102}},
                 {"accept": null}
             ]
@@ -750,6 +752,7 @@ mod tests {
             r#""right":"@docker_src_0123456789abcdef_v4""#,
             r#""right":"@docker_src_0123456789abcdef_v6""#,
             r#""right":"mfw-src0""#,
+            r#""op":"!=","right":{"set":["docker0","mfw-src0"]}"#,
             r#"{"add":{"element""#,
             r#"{"delete":{"element""#,
         ] {

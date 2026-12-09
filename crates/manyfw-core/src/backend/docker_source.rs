@@ -386,6 +386,33 @@ pub fn desired_set_elements(
     if let Err(reason) = check_docker_source_networks(set, docker, interfaces, addresses) {
         return SetElements::Flush { reason };
     }
+    // An instance whose identity Docker's labels contradict (ManyFW and
+    // Compose labels naming different identities, or one instance resolved
+    // to conflicting ones, or returned twice) is not admitted: its identity
+    // is not established. A diagnostic that names no instance cannot be
+    // attributed, so nothing is admitted.
+    let mut ambiguous = BTreeSet::new();
+    for diagnostic in docker.diagnostics.iter().filter(|diagnostic| {
+        matches!(
+            diagnostic.code,
+            docker::DiagnosticCode::IdentityConflict
+                | docker::DiagnosticCode::DuplicateLogicalIdentity
+        )
+    }) {
+        match diagnostic.instance_id.as_deref() {
+            Some(instance) => {
+                ambiguous.insert(instance);
+            }
+            None => {
+                return SetElements::Flush {
+                    reason: format!(
+                        "Docker reported an identity diagnostic ({:?}) for no instance",
+                        diagnostic.code
+                    ),
+                };
+            }
+        }
+    }
     let mut elements = BTreeSet::new();
     let mut refused = Vec::new();
     for container in docker
@@ -394,6 +421,13 @@ pub fn desired_set_elements(
         .filter(|container| runs_identity(container, &set.identity))
         .filter(|container| container.network_mode != docker::NetworkMode::Host)
     {
+        if ambiguous.contains(container.instance.id.as_str()) {
+            refused.push(format!(
+                "container {} has an ambiguous identity (Docker reported conflicting or duplicate identity diagnostics for it)",
+                container.instance.id
+            ));
+            continue;
+        }
         for attachment in &container.addresses {
             if family_of(&attachment.address) != set.family {
                 continue;

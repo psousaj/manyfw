@@ -261,3 +261,62 @@ fn a_malformed_set_admits_nobody() {
         SetElements::Flush { .. }
     ));
 }
+
+/// An instance whose identity is contradicted (ManyFW and Compose labels
+/// naming different identities, one instance resolved to conflicting ones, or
+/// returned twice) is not admitted (audit H1 follow-up); the others are.
+#[test]
+fn an_instance_with_an_identity_conflict_or_duplicate_diagnostic_is_not_admitted() {
+    let set = planned();
+    let diagnostic =
+        |code: docker::DiagnosticCode, instance: Option<&str>| docker::DiscoveryDiagnostic {
+            code,
+            message: "test".into(),
+            instance_id: instance.map(str::to_owned),
+        };
+    let base = || {
+        observed(vec![
+            container(Some("docker:web"), "c-1", &[("web_net", "172.21.0.5")]),
+            container(Some("docker:web"), "c-2", &[("web_net", "172.21.0.7")]),
+        ])
+    };
+    assert_eq!(
+        desired(&set, &base(), 101),
+        admitted(&["172.21.0.5", "172.21.0.7"])
+    );
+    for code in [
+        docker::DiagnosticCode::IdentityConflict,
+        docker::DiagnosticCode::DuplicateLogicalIdentity,
+    ] {
+        let mut docker = base();
+        docker.diagnostics.push(diagnostic(code, Some("c-1")));
+        let SetElements::Admit { elements, refused } = desired(&set, &docker, 101) else {
+            panic!("{code:?}: admits the others");
+        };
+        assert_eq!(
+            elements,
+            BTreeSet::from(["172.21.0.7".parse::<IpAddr>().unwrap()]),
+            "{code:?}"
+        );
+        assert_eq!(refused.len(), 1, "{code:?}");
+        assert!(refused[0].contains("c-1"), "{code:?}: {refused:?}");
+        // A diagnostic that names no instance cannot be attributed.
+        let mut anonymous = base();
+        anonymous.diagnostics.push(diagnostic(code, None));
+        assert!(
+            matches!(desired(&set, &anonymous, 101), SetElements::Flush { .. }),
+            "{code:?}"
+        );
+    }
+    // Other diagnostics (an unresolved identity of another instance) do not
+    // change what is admitted.
+    let mut unrelated = base();
+    unrelated.diagnostics.push(diagnostic(
+        docker::DiagnosticCode::IdentityUnresolved,
+        Some("c-1"),
+    ));
+    assert_eq!(
+        desired(&set, &unrelated, 101),
+        admitted(&["172.21.0.5", "172.21.0.7"])
+    );
+}

@@ -115,6 +115,9 @@ fn the_apply_document_declares_each_set_empty_before_the_rules_that_match_it() {
         ];
         if chain == "forward" {
             expected.push(json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":{"prefix":{"addr":"198.51.100.0","len":24}}}}));
+            // Container egress only: never out of a Docker bridge (KVM run
+            // 47891106193).
+            expected.push(json!({"match":{"op":"!=","left":{"meta":{"key":"oifname"}},"right":{"set":["br-0123456789ab","docker0"]}}}));
         }
         expected.push(json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":port}}));
         expected.push(json!({"accept":null}));
@@ -556,4 +559,296 @@ fn a_new_apply_refuses_a_stale_docker_source_network() {
         || Ok(()),
     );
     assert!(ran);
+}
+
+/// The index of the FORWARD accept that matches the owned set.
+fn forward_set_rule(listing: &Value) -> usize {
+    listing["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|object| {
+            object["rule"]["chain"] == "forward"
+                && object["rule"]["expr"].as_array().is_some_and(|expr| {
+                    expr.iter().any(|item| {
+                        item["match"]["right"]
+                            .as_str()
+                            .is_some_and(|right| right.starts_with('@'))
+                    })
+                })
+        })
+        .unwrap()
+}
+
+fn oifname_exclusion(rule: &Value) -> usize {
+    rule["rule"]["expr"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|item| {
+            item["match"]["op"] == "!=" && item["match"]["left"]["meta"]["key"] == "oifname"
+        })
+        .unwrap()
+}
+
+/// KVM run 47891106193: the FORWARD allow of a `docker:` source excludes
+/// every Docker bridge as output interface. The emitted rule, the typed
+/// admission, the verification of the live listing, and the checkpoint
+/// grammar all read the same shape, and refuse every other.
+#[test]
+fn a_docker_source_forward_allow_excludes_the_docker_bridges_everywhere_it_is_read() {
+    let plan = golden_plan(FORWARD_GOLDEN);
+    let listing = listed(&plan);
+    let rule = forward_set_rule(&listing);
+    let position = oifname_exclusion(&listing["nftables"][rule]);
+    assert_eq!(
+        listing["nftables"][rule]["rule"]["expr"][position]["match"]["right"],
+        json!({"set":["br-0123456789ab","docker0"]})
+    );
+    // The set's members are listed in nft's order, not necessarily ours.
+    let reordered = {
+        let mut edited = listing.clone();
+        edited["nftables"][rule]["rule"]["expr"][position]["match"]["right"] =
+            json!({"set":["docker0","br-0123456789ab"]});
+        edited
+    };
+    NftBackend::verify_interrupted_plan(&plan, &reordered).unwrap();
+    validate_reboot_checkpoint_json(&reordered.to_string()).unwrap();
+    let edit = |change: &dyn Fn(&mut Vec<Value>)| {
+        let mut edited = listing.clone();
+        let expr = edited["nftables"][rule]["rule"]["expr"]
+            .as_array_mut()
+            .unwrap();
+        change(expr);
+        edited
+    };
+    // Verification: the planned names exactly, `!=`, and the planned place.
+    for (label, edited) in [
+        (
+            "a bridge missing",
+            edit(&|expr| expr[position]["match"]["right"] = json!("docker0")),
+        ),
+        (
+            "another bridge",
+            edit(&|expr| {
+                expr[position]["match"]["right"] = json!({"set":["br-0123456789ab","docker1"]});
+            }),
+        ),
+        (
+            "an extra bridge",
+            edit(&|expr| {
+                expr[position]["match"]["right"] =
+                    json!({"set":["br-0123456789ab","docker0","br-extra"]});
+            }),
+        ),
+        (
+            "== instead of !=",
+            edit(&|expr| expr[position]["match"]["op"] = json!("==")),
+        ),
+        (
+            "removed",
+            edit(&|expr| {
+                expr.remove(position);
+            }),
+        ),
+    ] {
+        assert!(
+            NftBackend::verify_interrupted_plan(&plan, &edited).is_err(),
+            "{label}"
+        );
+    }
+    // Checkpoint grammar: only a FORWARD accept narrowed by an owned set,
+    // in rank order, naming valid interfaces.
+    for (label, edited) in [
+        (
+            "in a drop",
+            edit(&|expr| {
+                let last = expr.len() - 1;
+                expr[last] = json!({"drop":null});
+            }),
+        ),
+        (
+            "before the destination",
+            edit(&|expr| {
+                let moved = expr.remove(position);
+                let daddr = expr
+                    .iter()
+                    .position(|item| item["match"]["left"]["payload"]["field"] == "daddr")
+                    .unwrap();
+                expr.insert(daddr, moved);
+            }),
+        ),
+        (
+            "without the set",
+            edit(&|expr| {
+                expr.retain(|item| {
+                    !item["match"]["right"]
+                        .as_str()
+                        .is_some_and(|right| right.starts_with('@'))
+                });
+            }),
+        ),
+        (
+            "an invalid name",
+            edit(&|expr| {
+                expr[position]["match"]["right"] = json!({"set":["docker0","not a name!"]});
+            }),
+        ),
+        (
+            "twice",
+            edit(&|expr| {
+                let copy = expr[position].clone();
+                expr.insert(position + 1, copy);
+            }),
+        ),
+    ] {
+        assert!(
+            validate_reboot_checkpoint_json(&edited.to_string()).is_err(),
+            "{label}"
+        );
+    }
+    // The exclusion on an INPUT rule (no output interface there) is not
+    // checkpoint grammar either.
+    let input_plan = golden_plan(INPUT_GOLDEN);
+    let mut input = listed(&input_plan);
+    let input_rule = rule_with_set(&input);
+    let input_expr = input["nftables"][input_rule]["rule"]["expr"]
+        .as_array_mut()
+        .unwrap();
+    input_expr.insert(
+        3,
+        json!({"match":{"op":"!=","left":{"meta":{"key":"oifname"}},"right":"docker0"}}),
+    );
+    assert!(validate_reboot_checkpoint_json(&input.to_string()).is_err());
+    assert!(NftBackend::verify_interrupted_plan(&input_plan, &input).is_err());
+    // A plain FORWARD accept (a published service's, no set) never carries
+    // it.
+    let published_plan = golden_plan(DOCKER_GOLDEN);
+    let mut published = listed(&published_plan);
+    validate_reboot_checkpoint_json(&published.to_string()).unwrap();
+    let accept = published["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|object| {
+            object["rule"]["chain"] == "forward"
+                && object["rule"]["expr"]
+                    .as_array()
+                    .is_some_and(|expr| expr.last() == Some(&json!({"accept":null})))
+                && object["rule"]["comment"]
+                    .as_str()
+                    .is_some_and(|comment| comment.starts_with("manyfw-rule-v1-"))
+        })
+        .expect("the published service's FORWARD accept");
+    let expr = published["nftables"][accept]["rule"]["expr"]
+        .as_array_mut()
+        .unwrap();
+    let at = expr.len() - 2;
+    expr.insert(
+        at,
+        json!({"match":{"op":"!=","left":{"meta":{"key":"oifname"}},"right":"docker0"}}),
+    );
+    assert!(validate_reboot_checkpoint_json(&published.to_string()).is_err());
+}
+
+/// Typed admission: an exclusion that is not exactly every observed bridge
+/// (the planned one included) of a FORWARD allow, or that rides on another
+/// rule, refuses before any document is built.
+#[test]
+fn typed_admission_refuses_a_forged_output_interface_exclusion() {
+    let plan = golden_plan(FORWARD_GOLDEN);
+    validate_plan_structure_against(&plan, &json!({"nftables":[]}), false).unwrap();
+    let forge = |edit: &dyn Fn(&mut PlanOperation)| {
+        let mut forged = plan.clone();
+        for operation in &mut forged.operations {
+            if let Some(
+                typed @ PlanOperation::EnsureRule {
+                    source_set: Some(_),
+                    ..
+                },
+            ) = operation.planned_operation.as_mut()
+            {
+                edit(typed);
+            }
+        }
+        forged
+    };
+    for (label, forged) in [
+        (
+            "no exclusion",
+            forge(&|operation| {
+                if let PlanOperation::EnsureRule {
+                    excluded_destination_interfaces,
+                    ..
+                } = operation
+                {
+                    excluded_destination_interfaces.clear();
+                }
+            }),
+        ),
+        (
+            "the planned bridge missing",
+            forge(&|operation| {
+                if let PlanOperation::EnsureRule {
+                    excluded_destination_interfaces,
+                    ..
+                } = operation
+                {
+                    excluded_destination_interfaces.retain(|name| name == "docker0");
+                }
+            }),
+        ),
+        (
+            "an invalid name",
+            forge(&|operation| {
+                if let PlanOperation::EnsureRule {
+                    excluded_destination_interfaces,
+                    ..
+                } = operation
+                {
+                    excluded_destination_interfaces.push("not a name!".into());
+                }
+            }),
+        ),
+        (
+            "another source carrying it",
+            forge(&|operation| {
+                if let PlanOperation::EnsureRule {
+                    source, source_set, ..
+                } = operation
+                {
+                    *source = manyfw_core::Selector::Any;
+                    *source_set = None;
+                }
+            }),
+        ),
+    ] {
+        assert!(
+            validate_plan_structure_against(&forged, &json!({"nftables":[]}), false).is_err(),
+            "{label}"
+        );
+        assert!(forged.validate_for_execution().is_err(), "{label}");
+        assert!(build_apply_document(&forged, None).is_err(), "{label}");
+    }
+    // The expression builder itself never emits an exclusion for a rule that
+    // is not a docker: source's FORWARD allow.
+    let typed = plan
+        .operations
+        .iter()
+        .find_map(|operation| match operation.planned_operation.as_ref() {
+            Some(
+                typed @ PlanOperation::EnsureRule {
+                    source_set: Some(_),
+                    ..
+                },
+            ) => Some(typed.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(expected_rule_expression(&typed).is_ok());
+    let mut without_set = typed.clone();
+    if let PlanOperation::EnsureRule { source_set, .. } = &mut without_set {
+        *source_set = None;
+    }
+    assert!(expected_rule_expression(&without_set).is_err());
 }

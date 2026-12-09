@@ -942,7 +942,13 @@ set-narrowed accept, an element add and delete;
 harness installs the packaged `manyfw-docker-sync.service` (with a test
 drop-in routing its nft through the shim, so its element batches are
 recorded and validated with the rest); the scenario starts it and stops it.
-No candidate has evidence for them yet.
+No candidate has evidence for them yet. Run 47891106193 (09db78d) ran the
+first scenario in Docker iptables mode and was Blocked by Docker's isolation
+drop of the other bridge, which the `docker:` source's FORWARD allow now
+avoids by excluding every Docker bridge as output interface (`chains-v9`;
+`v2_docker_source_egress_from_a_second_bridge_on_the_real_captures`,
+`v2_docker_source_egress_still_meets_genuinely_matching_foreign_drops`); the
+plan and layout assertions of the scenario check the exclusion.
 
 Topology: the Docker network `issue65-src` (`172.30.65.0/24` on the bridge
 `mfw-src0`, gateway `172.30.65.1`), the containers `docker:issue65-src-allowed`
@@ -964,7 +970,18 @@ the suite's cleanup) so the containers survive the daemon stop.
 | `v2_docker_source_allow_and_deny` | production-recovery | The same verdicts after a confirmation over a new SSH connection, the emitted layout kept, foreign nftables state unchanged | Pending |
 | `v2_docker_source_recreate_readdress_reuse` | production-recovery | The allowed container removed: docker-sync deletes its address; a container of another identity reusing `172.30.65.10` stays out of the set and is denied both destinations; the identity recreated at `172.30.65.77`: the set holds only the new address and the verdicts hold again | Pending |
 | `v2_docker_source_daemon_stop_flushes` | production-recovery | Docker stopped (`docker.socket` and `docker.service`; its containers kept by live-restore): docker-sync empties the set and stays active, and the allowed container is denied both destinations; Docker started again: the set is refilled and the verdicts hold | Pending |
+| `v2_docker_source_service_stop_flushes` | production-recovery | `systemctl stop manyfw-docker-sync` (SIGTERM): the set is emptied (the watcher's flush, in the journal) and the allowed container is denied both destinations; the service started again: the set is refilled and the verdicts hold | Pending |
+| `v2_docker_source_service_kill_flushes` | production-recovery | SIGKILL of the service's main process with `Restart=` held off by a runtime drop-in: the unit's result is `signal`, the set is emptied by `ExecStopPost`'s `docker-sync --flush` (in the journal; the watcher ran nothing) and the allowed container is denied both destinations; restart policy restored, service started: the set is refilled | Pending |
 | `v2_docker_source_checkpoint_rollback` | production-recovery | With the plan confirmed (the checkpoint now declares the set), the v1 baseline left unconfirmed removes the set while pending; at its deadline the confirmed table is restored with the set declared and its rules, equal to the confirmed listing with the set's elements excluded (the checkpoint never holds them), and docker-sync refills it; the suite then returns to its v1 baseline | Pending |
+
+The two service marks cover audit H1 (a stale element admits): the stop and
+the kill both empty the set, the latter only through the unit's
+`ExecStopPost=` (the OpenRC `stop_post` and respawn are not run by the KVM
+suite, whose OpenRC guest has no Docker). The production batch validator
+also accepts the flush path's batches (element deletes only, one command per
+set; `test_accepts_only_the_owned_docker_source_sets_and_their_elements`),
+and the contract test pins the packaged units' stop hooks
+(`test_the_packaged_docker_sync_units_empty_the_sets_when_the_service_ends`).
 
 The production batch validator accepts the owned sets' declarations
 (`docker_src_<16 hex>_v4`/`_v6`, exactly `ipv4_addr`/`ipv6_addr`) and
@@ -1001,17 +1018,33 @@ outside the planned subnets refused; a vanished bridge, a recreated or
 removed network, unavailable Docker, and a broken stream emptying the set
 before reconnecting; no plan of this build for the live table emptying it;
 no read or write without the transaction lock and a short retry while it is
-held; the batch guard admitting only element writes to live owned sets),
+held; the batch guard admitting only element writes to live owned sets; audit H1:
+a stop signal emptying the sets before the watcher returns, a stop that
+cannot take the lock logging a critical after a bounded wait, `--flush`
+deleting only plain elements of the owned sets (a prefix, a same-named set
+in another table or family, and another set left alone) under the lock with
+its bounded retry and its error, a failed start emptying the sets, unreadable
+records emptying them, and three failed steps in a row, fewer, or with a
+healthy step between, or only a held lock, with the emergency flush ignoring
+the ownership check),
+`manyfw confirm`'s bounded Busy retry
+(`confirm_retries_a_busy_lock_for_a_bounded_time_and_never_past_the_deadline`),
+instances with identity diagnostics not admitted
+(`an_instance_with_an_identity_conflict_or_duplicate_diagnostic_is_not_admitted`),
+`forward-check` reporting `drifted` for an address Docker does not justify,
+and the stage-5 FORWARD exclusion (planner, typed admission, listing
+verification, checkpoint grammar, the real captures),
 `forward-check` never reporting `in_sync` for an unsynced or emptied set
 (`forward_check_never_reports_in_sync_while_a_docker_source_set_is_flushed_or_unsynced`),
 the real captures (`v2_docker_sources_on_the_real_captures`), Docker
 discovery's attachments (`every_network_attachment_is_projected_published_or_not`),
-the command's gate (`docker_sync_requires_watch_and_the_enforcement_environment`),
+the command's gate (`docker_sync_requires_one_mode_and_the_enforcement_environment`),
 and the harness probe and owned-table check (`nft_probes_cover_the_constructs_each_stage_writes`,
 `an_unexpected_owned_object_is_refused`: only ManyFW's own `docker_src_*`
 sets are accepted in `inet manyfw`).
 
 Owned tables with `docker:` source sets are recovery semantics
-`publication-v1+fence-v1+chains-v8`; `chains-v7` records (1664ae5, the
-stage-4 head) are not recovered automatically by this build, and the stage
-2 to 4 scenarios above must run again on this candidate.
+`publication-v1+fence-v1+chains-v9`; `chains-v8` records (1573ec9 and
+09db78d, before the output-interface exclusion) and `chains-v7` records
+(1664ae5, the stage-4 head) are not recovered automatically by this build,
+and the stage 2 to 4 scenarios above must run again on this candidate.

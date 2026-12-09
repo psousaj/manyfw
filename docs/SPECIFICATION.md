@@ -681,7 +681,7 @@ links, allow bridges and targets, the INPUT derivation on live routes, the
 publications; not yet a NAT entry's live target delivery and forwarding,
 which Apply checks and `status`, #65 stage 8, will) and reports `drifted`, or `unknown` when one cannot be read;
 it never reports `in_sync` for one it did not check. Owned tables in this
-layout are a new recovery semantics (`publication-v1+fence-v1+chains-v8`;
+layout are a new recovery semantics (`publication-v1+fence-v1+chains-v9`;
 `chains-v2` was the stage-2 build before its audit, `chains-v3` the build
 before a v2 allow could exclude its DNAT's ingress bridge, `chains-v4` the
 build before the output chain (#65 stage 3), `chains-v5` the build
@@ -847,7 +847,7 @@ operation in another resource, an OUTPUT scope without its connection state
 (or connection state without an OUTPUT rule), and an OUTPUT default. The live chain-ordering
 check counts ManyFW's own output chain on the OUTPUT hook. Owned tables
 with an output chain are recovery semantics `chains-v5` (`chains-v7` since
-#65 stage 4 and its audit, `chains-v8` since stage 5).
+#65 stage 4 and its audit, `chains-v8` since stage 5, `chains-v9` since its KVM fix).
 
 ### NAT (ADR-0007 4.7; #65 stage 4)
 
@@ -990,7 +990,7 @@ ipv4` where a later match or statement implies it (an `ip` header match,
 each translation to its chain's resource and refuses NAT operations out of
 the planner's order. Owned tables with nat chains are recovery semantics
 `publication-v1+fence-v1+chains-v7` (`chains-v6` was the stage-4 build
-before its audit, fc21b42; `chains-v8` since #65 stage 5); `chains-v7`,
+before its audit, fc21b42; `chains-v9` since #65 stage 5 and its KVM fix); `chains-v7`,
 `chains-v6`, and `chains-v5` (eeacc74) records are not this build's to
 recover automatically.
 
@@ -1041,11 +1041,20 @@ an `any` one. It is planned from the Docker observation:
   which Apply rechecks on live routes). Only the families the planned
   networks have are planned.
 - **Match.** `ip`/`ip6 saddr` the planned subnets, then `saddr
-  @docker_src_…`, then `iifname` the planned bridges, then the destination,
+  @docker_src_…`, then `iifname` the planned bridges, then the destination
+  (on FORWARD, `oifname != { every Docker bridge the planner observed }`
+  next: container egress only; the operation carries the names as
+  `excluded_destination_interfaces`, omitted from every other operation),
   protocol, and ports, accept. The subnets and bridges bound whatever the
   set holds; the conflict analysis reads them as the source, a sound
   superset of every element (`docs/specs/nftables-by-default.md`, decision
-  23 for its local-origin path).
+  23 for its local-origin path), and the output-interface exclusion as the
+  allow's output interfaces, so Docker's isolation drops of traffic to a
+  bridge (KVM run 47891106193) are not conflicts while a drop on the uplink,
+  the container's bridge as input, or the destination still is. A
+  destination zone that names a Docker bridge as output interface (or a
+  pattern that may match one) refuses the rule: container-to-container
+  traffic is out of scope.
 
 Apply declares each set empty after the chains and before the rules (`add
 set`), and lists the sets with their identities and networks
@@ -1094,15 +1103,35 @@ recreated, its bridge replaced or gone, or its subnets changed, when the
 links cannot be read, and when no plan of this build matches the live
 table. Elements are added only after an observation; a container that takes
 an address freed by another before docker-sync processes the event may be
-admitted briefly (ADR-0007 residual risk).
+admitted briefly (ADR-0007 residual risk). An instance Docker reports with
+an `IdentityConflict` or `DuplicateLogicalIdentity` diagnostic is not
+admitted (one that names no instance admits nobody).
+
+**The sets are emptied whenever the service ends or fails** (audit H1: a
+stale element keeps admitting). SIGTERM and SIGINT delete the elements
+before exit; systemd's `ExecStopPost=` runs `manyfw docker-sync --flush`
+after every exit of the main process, SIGKILL included, before it restarts;
+OpenRC's `stop_post` does after a stop, and the supervisor respawns a
+crashed watcher (never giving up), whose first step deletes whatever Docker
+does not justify; a start whose checks fail flushes before exiting.
+Unreadable transaction records, an unobservable Docker, and a plan-less live
+table decide an empty state, and after three consecutive failed steps the
+readable plain-address elements of every `docker_src_*` set are deleted
+even when the ownership verification fails (a held lock is no failure).
+All of it writes only `delete element` of plain addresses on those sets,
+under the transaction lock, never a flush. The stale window is bounded by
+the init system's stop/crash handling, and unbounded only if the unit is
+lost entirely (ADR-0007, 4.6 and residual risks).
 
 `forward-check` on a confirmed plan with `docker:` sources reports
-`drifted` when a planned network changed, and `unknown` (never `in_sync`)
-while a set is emptied or does not hold what docker-sync would write now;
+`drifted` when a planned network changed or a set holds an address Docker
+does not justify (a stale admission), and `unknown` (never `in_sync`) while
+a set is emptied or lacks an address docker-sync would write now;
 docker-sync's own health is `manyfw status`'s (#65 stage 8). Owned tables
-with these sets are recovery semantics `publication-v1+fence-v1+chains-v8`;
-`chains-v7` records (1664ae5) are not this build's to recover
-automatically.
+with these sets are recovery semantics `publication-v1+fence-v1+chains-v9`;
+`chains-v8` records (1573ec9, 09db78d: the FORWARD accept without its
+output-interface exclusion) and `chains-v7` records (1664ae5) are not this
+build's to recover automatically.
 
 ### Migrating from v1
 
@@ -1234,8 +1263,16 @@ there is no repository-relative default policy path.
 - `manyfw docker-sync --watch` (#65 stage 5) runs as the docker-sync
   service and keeps the elements of the owned `docker:` source sets in sync
   with Docker; see [`docker:` sources](#docker-sources-adr-0007-46-65-stage-5).
-  Without `--watch` it is a usage error; outside the enforcement
-  environment it refuses with `stage: docker_sync`.
+  `manyfw docker-sync --flush` is the one-shot the init systems run after
+  the service stopped or crashed: it deletes every plain-address element of
+  the owned `docker_src_<16 hex>_v4`/`_v6` sets of `inet manyfw`, under the
+  transaction lock (waiting up to 20 seconds for it), with element deletes
+  only, and needs only root; it exits non-zero when it could not.
+  Exactly one of the two is required, otherwise it is a usage error;
+  outside the enforcement environment `--watch` refuses with `stage:
+  docker_sync` (after trying the flush when it is root).
+- `manyfw confirm` waits up to five seconds for a transaction lock another
+  process (docker-sync's step) holds, never past the confirmation deadline.
 - `manyfw forward-check` is read-only (root in the marked guest). For each
   FORWARD drop of the latest confirmed transaction it checks that the Docker
   identity still publishes the host address, port, and protocol the drop
@@ -1452,7 +1489,7 @@ there is no repository-relative default policy path.
   Upgrades must be quiescent: no pending transaction, and the recovery
   supervisor restarted on the installed binary before the next Apply. Every
   transaction records the recovery semantics it was created under
-  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v8`; `chains-v2`
+  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v9`; `chains-v2`
   since #65 stage 2, when owned tables may carry the schema v2 layout,
   `chains-v3` since its audit changed that layout: a v2 allow's translated
   target, the exemption's bound bridge links, the whole-order checkpoint
@@ -1460,9 +1497,11 @@ there is no repository-relative default policy path.
   bridge, `meta iifname != B`, `chains-v5` since #65 stage 3, when an
   owned table may carry the output chain at priority -180, `chains-v6`
   since #65 stage 4, when it may carry the nat chains and their derived
-  accepts, `chains-v7` since its audit changed those accepts, and `chains-v8`
+  accepts, `chains-v7` since its audit changed those accepts, `chains-v8`
   since #65 stage 5, when it may declare `docker:` source sets whose
-  elements every canonical form excludes), and the
+  elements every canonical form excludes, and `chains-v9` since the KVM
+  fix that makes a `docker:` source's FORWARD accept exclude every Docker
+  bridge as output interface), and the
   worker's
   arm acknowledgement carries the same semantics with its package version
   and the SHA-256 of its running executable; Apply refuses, before changing

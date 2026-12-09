@@ -667,6 +667,38 @@ fn forward_check_never_reports_in_sync_while_a_docker_source_set_is_flushed_or_u
         "{:?}",
         drift.details
     );
+    // A set that holds an address Docker does not justify (the container
+    // died or was readdressed and docker-sync has not removed it, or Docker
+    // is unreachable while the set is still filled): drift, not unknown.
+    let died = docker(Vec::new());
+    let stale = report(&filled, &died, 101);
+    assert_eq!(stale.status, Status::Drifted, "{:?}", stale.details);
+    assert!(
+        stale.details[0].contains("172.21.0.5 that Docker does not justify"),
+        "{:?}",
+        stale.details
+    );
+    let readdressed = docker(vec![container("docker:web", "c-web-2", "172.21.0.9")]);
+    assert_eq!(report(&filled, &readdressed, 101).status, Status::Drifted);
+    let stale_unreachable = report(&filled, &unreachable, 101);
+    assert_eq!(stale_unreachable.status, Status::Drifted);
+    assert!(!stale_unreachable.is_success());
+    // One justified and one stale address: still drift; a set that merely
+    // lacks an address stays unknown (the earlier case above).
+    let mut partly = filled.clone();
+    for object in partly["nftables"].as_array_mut().unwrap() {
+        if let Some(set) = object.get_mut("set") {
+            set["elem"] = json!(["172.21.0.5", "172.21.0.77"]);
+        }
+    }
+    let partly = report(&partly, &running, 101);
+    assert_eq!(partly.status, Status::Drifted);
+    assert!(
+        partly.details[0].contains("172.21.0.77 that Docker does not justify")
+            && !partly.details[0].contains("172.21.0.5 that"),
+        "{:?}",
+        partly.details
+    );
     // An unreadable live table: unknown.
     let unreadable = check_confirmed_plan_and_sets(
         Ok(Some(confirmed(plan.clone()))),

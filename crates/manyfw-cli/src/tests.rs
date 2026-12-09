@@ -931,3 +931,72 @@ fn apply_without_output_warnings_writes_nothing_and_a_write_failure_refuses_it()
     assert!(result.is_err());
     assert!(!started.get());
 }
+
+/// `manyfw confirm` waits for a transaction lock another process holds
+/// (docker-sync's step), but at most five seconds, never past the
+/// confirmation deadline, and every other outcome is returned at once.
+#[test]
+fn confirm_retries_a_busy_lock_for_a_bounded_time_and_never_past_the_deadline() {
+    use super::{CONFIRM_BUSY_INTERVAL, CONFIRM_BUSY_LIMIT, retry_while_busy};
+    use manyfw_core::transaction::TransactionError;
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
+    assert!(CONFIRM_BUSY_LIMIT <= Duration::from_secs(5));
+    let sleeps = RefCell::new(Vec::new());
+    let run = |outcomes: Vec<Result<(), TransactionError>>, deadline_after: Option<usize>| {
+        let attempts = Cell::new(0usize);
+        let mut outcomes = outcomes.into_iter();
+        sleeps.borrow_mut().clear();
+        let result = retry_while_busy(
+            || {
+                attempts.set(attempts.get() + 1);
+                outcomes.next().unwrap_or(Err(TransactionError::Busy))
+            },
+            || deadline_after.is_some_and(|after| attempts.get() >= after),
+            |duration| sleeps.borrow_mut().push(duration),
+            CONFIRM_BUSY_LIMIT,
+            CONFIRM_BUSY_INTERVAL,
+        );
+        (result, attempts.get())
+    };
+    // Busy twice, then confirmed.
+    let (result, attempts) = run(
+        vec![
+            Err(TransactionError::Busy),
+            Err(TransactionError::Busy),
+            Ok(()),
+        ],
+        None,
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(attempts, 3);
+    assert_eq!(sleeps.borrow().as_slice(), [CONFIRM_BUSY_INTERVAL; 2]);
+    // Busy forever: bounded by the limit (every attempt, then the last
+    // Busy is returned), the sleeps summing to the limit and no more.
+    let (result, attempts) = run(Vec::new(), None);
+    assert_eq!(result, Err(TransactionError::Busy));
+    let slept: Duration = sleeps.borrow().iter().sum();
+    assert_eq!(slept, CONFIRM_BUSY_LIMIT);
+    assert_eq!(attempts, sleeps.borrow().len() + 1);
+    // The deadline passes while waiting: no further wait or attempt.
+    let (result, attempts) = run(Vec::new(), Some(2));
+    assert_eq!(result, Err(TransactionError::Busy));
+    assert_eq!(attempts, 2);
+    assert_eq!(sleeps.borrow().len(), 1);
+    // A deadline already over (or unreadable): the first Busy is final.
+    let (result, attempts) = run(Vec::new(), Some(0));
+    assert_eq!(result, Err(TransactionError::Busy));
+    assert_eq!(attempts, 1);
+    assert!(sleeps.borrow().is_empty());
+    // Anything but Busy is returned at once, not retried.
+    for outcome in [
+        Err(TransactionError::InvalidToken),
+        Err(TransactionError::Expired),
+        Err(TransactionError::OwnershipChanged),
+    ] {
+        let (result, attempts) = run(vec![outcome.clone()], None);
+        assert_eq!(result, outcome);
+        assert_eq!(attempts, 1);
+        assert!(sleeps.borrow().is_empty());
+    }
+}

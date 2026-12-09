@@ -17,6 +17,7 @@ mod admission;
 mod docker_sync;
 mod forward_check;
 mod layout_v2;
+pub(crate) use docker_sync::run_flush as run_docker_sync_flush;
 pub(crate) use docker_sync::run_watch as run_docker_sync_watch;
 pub(crate) use forward_check::forward_check;
 
@@ -225,7 +226,15 @@ fn rollback_document(
 /// forward rules may match `saddr @docker_src_…`. `chains-v7` builds refuse
 /// any set in an owned table, so a `chains-v7` record (build 1664ae5) is
 /// not this build's to recover automatically.
-pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v8";
+///
+/// `chains-v9` (#65 stage 5, KVM run 47891106193): a `docker:` source's
+/// FORWARD accept excludes every Docker bridge as output interface
+/// (`oifname != { ... }`, after the destination), which the layout, the
+/// verification, and the checkpoint grammar now require and admit. A
+/// `chains-v8` record (builds 1573ec9 and 09db78d) holds that accept without
+/// the exclusion, which this build neither verifies nor restores, so it is
+/// not this build's to recover automatically.
+pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v9";
 /// Transaction-plan precondition binding the reviewed list of publications
 /// a schema v2 FORWARD deny default closes (canonical JSON of
 /// `forward_default_closures`), which the backend compares with its own
@@ -637,6 +646,35 @@ impl NftBackend {
         let value: serde_json::Value = serde_json::from_slice(&output.stdout)
             .map_err(|_| backend_error("invalid ManyFW table JSON"))?;
         inspect_owned_table_json(value).map(Some)
+    }
+
+    /// The live `inet manyfw` listing exactly as nft prints it, with no
+    /// ownership check: docker-sync's emergency flush reads the owned sets'
+    /// names and elements from it when that check fails, and acts on nothing
+    /// else. `None` when the table does not exist.
+    pub(crate) fn raw_table_listing(&self) -> TxResult<Option<serde_json::Value>> {
+        let output = Command::new("nft")
+            .args(["--json", "list", "table", "inet", TABLE])
+            .output()
+            .map_err(|error| backend_error(&format!("cannot inspect ManyFW table: {error}")))?;
+        if !output.status.success() {
+            let ruleset = self.ruleset()?;
+            let table_exists = ruleset["nftables"].as_array().is_some_and(|objects| {
+                objects.iter().any(|entry| {
+                    entry
+                        .get("table")
+                        .is_some_and(|table| table["family"] == "inet" && table["name"] == TABLE)
+                })
+            });
+            return if table_exists {
+                Err(backend_error("ManyFW table inspection failed"))
+            } else {
+                Ok(None)
+            };
+        }
+        serde_json::from_slice(&output.stdout)
+            .map(Some)
+            .map_err(|_| backend_error("invalid ManyFW table JSON"))
     }
 
     /// The live ManyFW table listing as nft prints it, elements of the owned
@@ -3423,6 +3461,16 @@ pub(super) fn listed_expression_matches(
     if actual == expected {
         return true;
     }
+    // nft may list an anonymous set of interface names in another order
+    // (the `oifname != { ... }` of a `docker:` source, #65 stage 5): such
+    // sets compare as sorted lists, nothing else changes.
+    let (actual, expected) = (
+        &sorted_interface_sets(actual),
+        &sorted_interface_sets(expected),
+    );
+    if actual == expected {
+        return true;
+    }
     let (Some(actual), Some(expected)) = (actual.as_array(), expected.as_array()) else {
         return false;
     };
@@ -3450,6 +3498,33 @@ pub(super) fn listed_expression_matches(
             || item["dnat"]["family"] == header
             || item["snat"]["family"] == header
     }) && actual.as_slice() == rest
+}
+
+/// `expressions` with every `meta iifname`/`oifname` match against a set of
+/// names holding that set sorted.
+fn sorted_interface_sets(expressions: &serde_json::Value) -> serde_json::Value {
+    let mut expressions = expressions.clone();
+    for item in expressions.as_array_mut().into_iter().flatten() {
+        let Some(matcher) = item.get_mut("match") else {
+            continue;
+        };
+        if !matches!(
+            matcher["left"]["meta"]["key"].as_str(),
+            Some("iifname" | "oifname")
+        ) {
+            continue;
+        }
+        if let Some(names) = matcher
+            .get_mut("right")
+            .and_then(|right| right.get_mut("set"))
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            if names.iter().all(serde_json::Value::is_string) {
+                names.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+            }
+        }
+    }
+    expressions
 }
 
 fn verified_icmpv6_control_expression(expression: &serde_json::Value) -> bool {
@@ -3530,6 +3605,7 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
         destination_subnets,
         destination_interfaces,
         source_set,
+        excluded_destination_interfaces,
         ..
     } = operation
     else {
@@ -3682,6 +3758,13 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
         _ => return Err(TransactionError::PostApplyFingerprintUnavailable),
     }
     let network_destination = !destination_subnets.is_empty();
+    // Only a FORWARD rule to a `cidr:`/`zone:` destination excludes output
+    // interfaces (a `docker:` source's, #65 stage 5).
+    let forward_to_network =
+        *path == manyfw_core::backend::PacketPath::Forward && network_destination;
+    if !excluded_destination_interfaces.is_empty() && !forward_to_network {
+        return Err(TransactionError::PostApplyFingerprintUnavailable);
+    }
     if output {
         // The destination the process addressed (the rule's networks), then
         // the output interfaces it names (a zone's). An OUTPUT rule to a
@@ -3717,6 +3800,28 @@ fn expected_rule_expression(operation: &PlanOperation) -> TxResult<serde_json::V
                 json!({"meta":{"key":"oifname"}}),
                 interface_names(destination_interfaces)?,
             ));
+        }
+        // A `docker:` source's FORWARD allow: never out of a Docker bridge
+        // (#65 stage 5, KVM run 47891106193).
+        if !excluded_destination_interfaces.is_empty() {
+            if !destination_interfaces.is_empty()
+                || source_set.is_none()
+                || !excluded_destination_interfaces
+                    .iter()
+                    .all(|name| valid_interface_name(name))
+            {
+                return Err(TransactionError::PostApplyFingerprintUnavailable);
+            }
+            expressions.push(json!({"match":{
+                "op":"!=",
+                "left":{"meta":{"key":"oifname"}},
+                "right":collection(
+                    excluded_destination_interfaces
+                        .iter()
+                        .map(|name| json!(name))
+                        .collect()
+                )
+            }}));
         }
     } else if *path == manyfw_core::backend::PacketPath::Forward {
         // A v2 allow is planned only from a v2 policy; the v1 layout keeps
@@ -4802,6 +4907,20 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
                 ) {
                     return Err(invalid());
                 }
+                // Only a `docker:` source's FORWARD accept excludes output
+                // interfaces (#65 stage 5).
+                if matched == CheckpointMatch::ExcludedOutputInterface {
+                    let narrowed_by_set = expressions.iter().any(|expression| {
+                        matches!(
+                            validate_checkpoint_match(expression),
+                            Ok(CheckpointMatch::SourceSet4 | CheckpointMatch::SourceSet6)
+                        )
+                    });
+                    if !(in_forward_chain && action == CheckpointAction::Accept && narrowed_by_set)
+                    {
+                        return Err(invalid());
+                    }
+                }
                 // Only a v2 FORWARD accept (an allow to a published service)
                 // excludes an input interface.
                 if matched == CheckpointMatch::ExcludedInterface
@@ -5178,6 +5297,9 @@ enum CheckpointMatch {
     Destination4,
     Destination6,
     OutputInterface,
+    /// `meta oifname != { ... }`: a `docker:` source's FORWARD allow
+    /// excluding every Docker bridge (#65 stage 5).
+    ExcludedOutputInterface,
     DnatStatus,
     OriginalPort,
     Transport4,
@@ -5201,7 +5323,7 @@ impl CheckpointMatch {
             Self::FibLocal => (5, None, false),
             Self::Destination4 => (6, Some(4), false),
             Self::Destination6 => (6, Some(6), false),
-            Self::OutputInterface => (7, None, false),
+            Self::OutputInterface | Self::ExcludedOutputInterface => (7, None, false),
             Self::DnatStatus => (8, None, false),
             Self::OriginalPort => (9, None, true),
             Self::Transport4 => (10, Some(4), true),
@@ -5284,6 +5406,12 @@ fn validate_checkpoint_match(expression: &serde_json::Value) -> TxResult<Checkpo
         && right.as_str().is_some_and(valid_interface_name)
     {
         return Ok(CheckpointMatch::ExcludedInterface);
+    }
+    if matcher.get("op").and_then(serde_json::Value::as_str) == Some("!=")
+        && left.get("meta") == Some(&serde_json::json!({"key":"oifname"}))
+    {
+        validate_checkpoint_interfaces(right)?;
+        return Ok(CheckpointMatch::ExcludedOutputInterface);
     }
     if matcher.get("op").and_then(serde_json::Value::as_str) != Some("==") {
         return Err(invalid());

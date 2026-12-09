@@ -1155,6 +1155,7 @@ impl<'a> Allow<'a> {
             destination_subnets,
             destination_interfaces,
             excluded_source_interfaces,
+            excluded_destination_interfaces,
             ..
         } = operation
         else {
@@ -1280,6 +1281,11 @@ impl<'a> Allow<'a> {
                     })
                     .collect(),
             )
+        } else if forward && !excluded_destination_interfaces.is_empty() {
+            // A `docker:` source's FORWARD allow excludes every Docker
+            // bridge as output interface (#65 stage 5): its traffic never
+            // leaves through one, exactly as emitted (`oifname != {...}`).
+            NameSet::AllExcept(excluded_destination_interfaces.iter().cloned().collect())
         } else {
             NameSet::AllExcept(BTreeSet::new())
         };

@@ -56,11 +56,15 @@ V2_NAT_RECOVERY = {'v2_nat_refuses_docker_publish_collision',
 # rollback; the right container allowed to a host service and a cidr:
 # destination, another on the same network denied; recreation, readdressing,
 # and address reuse followed by docker-sync; the set emptied when the Docker
-# daemon stops; the set declaration restored from a checkpoint).
+# daemon stops, when the docker-sync service stops (SIGTERM), and when it is
+# killed (the unit's ExecStopPost flush); the set declaration restored from
+# a checkpoint).
 V2_DOCKER_SOURCE_RECOVERY = {'v2_docker_source_timeout_rollback',
                              'v2_docker_source_allow_and_deny',
                              'v2_docker_source_recreate_readdress_reuse',
                              'v2_docker_source_daemon_stop_flushes',
+                             'v2_docker_source_service_stop_flushes',
+                             'v2_docker_source_service_kill_flushes',
                              'v2_docker_source_checkpoint_rollback'}
 RECOVERY = (SEAM3_RECOVERY | ISSUE55_RECOVERY | V2_FORWARD_RECOVERY
             | V2_OUTPUT_RECOVERY | V2_NAT_RECOVERY | V2_DOCKER_SOURCE_RECOVERY) | set('''partial_apply ambiguous_apply_commit_recovered cli_kill_after_batch

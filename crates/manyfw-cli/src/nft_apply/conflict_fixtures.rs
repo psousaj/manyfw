@@ -222,6 +222,7 @@ impl Allow {
     fn operations(&self) -> Vec<PlanOperation> {
         let source: ipnet::IpNet = self.source.parse().unwrap();
         vec![PlanOperation::EnsureRule {
+            excluded_destination_interfaces: Box::new(Vec::new()),
             source_set: None,
             rule_id: "issue55-allow".into(),
             source: Selector::Cidr(source),
@@ -1507,6 +1508,7 @@ fn publication_allow(
     use manyfw_core::docker::{ContainerAddress, FieldProvenance, PublicationMechanism};
     let source: ipnet::IpNet = source.parse().unwrap();
     PlanOperation::EnsureRule {
+        excluded_destination_interfaces: Box::new(Vec::new()),
         source_set: None,
         rule_id: "v2-publication".into(),
         source: Selector::Cidr(source),
@@ -1549,6 +1551,7 @@ fn routed_allow(source: &str, destination: &str, port: u16) -> PlanOperation {
     let source: ipnet::IpNet = source.parse().unwrap();
     let destination: ipnet::IpNet = destination.parse().unwrap();
     PlanOperation::EnsureRule {
+        excluded_destination_interfaces: Box::new(Vec::new()),
         source_set: None,
         rule_id: "v2-routed".into(),
         source: Selector::Cidr(source),
@@ -2196,6 +2199,7 @@ fn v2_an_unaccounted_transfer_to_the_wildcard_dnat_chain_is_not_verified() {
 fn v2_a_transparent_proxy_before_forward_refuses_a_cidr_deny() {
     let destination: ipnet::IpNet = "203.0.113.0/24".parse().unwrap();
     let deny = PlanOperation::EnsureRule {
+        excluded_destination_interfaces: Box::new(Vec::new()),
         source_set: None,
         rule_id: "lan-web-deny".into(),
         source: Selector::Zone("lan".into()),
@@ -2525,6 +2529,7 @@ fn output_rule_to(
 fn output_rule_v4(action: Action, destination: &str, port: u16) -> PlanOperation {
     let destination: ipnet::IpNet = destination.parse().unwrap();
     PlanOperation::EnsureRule {
+        excluded_destination_interfaces: Box::new(Vec::new()),
         source_set: None,
         rule_id: "v2-output".into(),
         source: Selector::Host("self".into()),
@@ -3004,14 +3009,41 @@ fn docker_source_operations_to(
     local: Option<&str>,
     port: u16,
 ) -> Vec<PlanOperation> {
+    // On FORWARD, every Docker bridge of the capture as the planner emits it
+    // (docker0 is the only one there).
+    let excluded: &[&str] = if path == PacketPath::Forward {
+        &["docker0"]
+    } else {
+        &[]
+    };
+    docker_source_operations_on(
+        ("docker0", "172.17.0.0/16"),
+        excluded,
+        path,
+        destination,
+        local,
+        port,
+    )
+}
+
+/// A `docker:` source allow from the network `(bridge, subnet)`, excluding
+/// `excluded` as output interfaces (FORWARD only: what the planner emits).
+fn docker_source_operations_on(
+    (bridge, subnet): (&str, &str),
+    excluded: &[&str],
+    path: PacketPath,
+    destination: Option<&str>,
+    local: Option<&str>,
+    port: u16,
+) -> Vec<PlanOperation> {
     use manyfw_core::backend::{BridgeLink, DockerSourceNetwork, DockerSourceSet};
     let networks = vec![DockerSourceNetwork {
         name: "bridge".into(),
         bridge: BridgeLink {
-            name: "docker0".into(),
+            name: bridge.into(),
             ifindex: 3,
         },
-        subnets: vec!["172.17.0.0/16".parse().unwrap()],
+        subnets: vec![subnet.parse().unwrap()],
     }];
     let set = DockerSourceSet {
         name: manyfw_core::backend::docker_source_set_name(
@@ -3027,9 +3059,12 @@ fn docker_source_operations_to(
         .map(|network| vec![network.parse::<ipnet::IpNet>().unwrap()])
         .unwrap_or_default();
     vec![PlanOperation::EnsureRule {
+        excluded_destination_interfaces: Box::new(
+            excluded.iter().map(|name| (*name).to_owned()).collect(),
+        ),
         rule_id: "web-out".into(),
         source: Selector::Docker("web".into()),
-        source_interfaces: vec![manyfw_core::InterfaceSelector::Exact("docker0".into())],
+        source_interfaces: vec![manyfw_core::InterfaceSelector::Exact(bridge.into())],
         source_subnets: Box::new(set.subnets()),
         destination: match (destination, local) {
             (Some(network), _) => Selector::Cidr(network.parse().unwrap()),
@@ -3159,4 +3194,220 @@ fn v2_docker_sources_on_the_real_captures() {
             assert_eq!(egress, Ok(()), "{name}");
         }
     }
+}
+
+/// The capture `fixture` with the rules Docker's iptables mode adds for a
+/// second bridge `bridge` (the KVM ruleset of run 47891106193): its accept
+/// in DOCKER-FORWARD, its isolation drop in DOCKER, and the jump to it in
+/// DOCKER-BRIDGE, in the nft listing and in the iptables-save dump the
+/// listing is correlated with. A capture with no iptables-nft DOCKER chains
+/// is returned as it is.
+fn with_second_docker_bridge(
+    fixture: &Fixture,
+    bridge: &str,
+) -> (serde_json::Value, manyfw_linux::IptablesNftDumps) {
+    let mut document = fixture.document();
+    let mut dumps = fixture.dumps();
+    let entries = document["nftables"].as_array_mut().unwrap();
+    let has_docker_chains = entries.iter().any(|entry| {
+        entry["chain"]["table"] == "filter" && entry["chain"]["name"] == "DOCKER-FORWARD"
+    });
+    let Some(dump) = dumps.ipv4.as_mut().filter(|_| has_docker_chains) else {
+        return (document, dumps);
+    };
+    let interface = |op: &str, key: &str| serde_json::json!({"match":{"op":op,"left":{"meta":{"key":key}},"right":bridge}});
+    let additions = [
+        (
+            "DOCKER-FORWARD",
+            serde_json::json!([interface("==", "iifname"), {"accept":null}]),
+            format!("-A DOCKER-FORWARD -i {bridge} -j ACCEPT"),
+        ),
+        (
+            "DOCKER",
+            serde_json::json!([interface("!=", "iifname"), interface("==", "oifname"), {"drop":null}]),
+            format!("-A DOCKER ! -i {bridge} -o {bridge} -j DROP"),
+        ),
+        (
+            "DOCKER-BRIDGE",
+            serde_json::json!([interface("==", "oifname"), {"jump":{"target":"DOCKER"}}]),
+            format!("-A DOCKER-BRIDGE -o {bridge} -j DOCKER"),
+        ),
+    ];
+    for (handle, (chain, expr, line)) in (901..).zip(additions) {
+        entries.push(rule_json("filter", chain, handle, expr));
+        // After the chain's last rule in the dump's filter section.
+        let mut lines = dump.lines().map(str::to_owned).collect::<Vec<_>>();
+        let start = lines.iter().position(|line| line == "*filter").unwrap();
+        let end = start
+            + lines[start..]
+                .iter()
+                .position(|line| line == "COMMIT")
+                .unwrap();
+        let last = (start..end)
+            .rev()
+            .find(|&index| {
+                lines[index]
+                    .split_once("] ")
+                    .is_some_and(|(_, rule)| rule.starts_with(&format!("-A {chain} ")))
+            })
+            .unwrap();
+        lines.insert(last + 1, format!("[0:0] {line}"));
+        *dump = lines.join("\n") + "\n";
+    }
+    (document, dumps)
+}
+
+/// KVM run 47891106193 (`v2-docker-source`, Docker iptables mode): the
+/// container's network was `mfw-src0` next to `docker0`. Docker's isolation
+/// drop `-A DOCKER ! -i docker0 -o docker0 -j DROP` (a rule of the FORWARD
+/// path) matches a packet in from `mfw-src0` out through `docker0`, which an
+/// allow that leaves the output interface open could match too: Apply
+/// refused it. The planner now emits `oifname != { every Docker bridge }`:
+/// container egress is never routed onto a Docker bridge, so that drop (and
+/// every other drop of traffic to a bridge) is disjoint from the allow.
+#[test]
+fn v2_docker_source_egress_from_a_second_bridge_on_the_real_captures() {
+    let network = ("mfw-src0", "172.30.65.0/24");
+    let egress = |excluded: &[&str]| {
+        docker_source_operations_on(
+            network,
+            excluded,
+            PacketPath::Forward,
+            Some("198.51.100.0/24"),
+            None,
+            443,
+        )
+    };
+    let mut isolation_refusals = 0;
+    for &(name, fixture) in captured::CAPTURED.iter() {
+        let (document, dumps) = with_second_docker_bridge(fixture, "mfw-src0");
+        let validate = |operations: Vec<PlanOperation>, document: &serde_json::Value| {
+            validate_foreign_rules_with(
+                document,
+                &operations,
+                &fixture.legacy(),
+                &dumps,
+                Some(
+                    fixture
+                        .addresses()
+                        .into_iter()
+                        .map(ipnet::IpNet::from)
+                        .collect(),
+                ),
+                &[],
+            )
+            .map_err(|error| backend_message(&error).to_owned())
+        };
+        // Docker's iptables captures are the KVM host's shape. UFW's and
+        // firewalld's own zone rules know nothing of a bridge they were
+        // not captured with (firewalld's policies for an unknown input
+        // interface are undecided, as they are for any such source), and
+        // the legacy capture has no Docker: they are not this test's.
+        if !matches!(
+            name,
+            "captured docker-ipt" | "captured foreign-drop" | "captured docker-nft"
+        ) {
+            continue;
+        }
+        // As emitted: the same verdict as the docker0 source gets.
+        let emitted = validate(egress(&["docker0", "mfw-src0"]), &document);
+        if name == "captured docker-nft" {
+            assert!(
+                emitted
+                    .as_ref()
+                    .unwrap_err()
+                    .starts_with("allow rule web-out conflicts with foreign drop policy table filter chain FORWARD hook Forward priority 0"),
+                "{name}: {emitted:?}"
+            );
+        } else {
+            assert_eq!(emitted, Ok(()), "{name}");
+        }
+        // The shape that failed on KVM: the output interface left open
+        // meets Docker's isolation drop of traffic to docker0.
+        let open = validate(egress(&[]), &document);
+        if matches!(name, "captured docker-ipt" | "captured foreign-drop") {
+            assert!(
+                open.as_ref().unwrap_err().contains(
+                    "conflicts with foreign rule table filter chain DOCKER hook Forward priority 0 handle 18"
+                ),
+                "{name}: {open:?}"
+            );
+            isolation_refusals += 1;
+        }
+    }
+    assert!(isolation_refusals > 0);
+}
+
+/// The exclusion removes only traffic routed onto a Docker bridge: a foreign
+/// drop a container's egress really meets still refuses, whatever the
+/// excluded interfaces (injected into the real iptables Docker capture).
+#[test]
+fn v2_docker_source_egress_still_meets_genuinely_matching_foreign_drops() {
+    let (_, fixture) = captured::CAPTURED
+        .iter()
+        .find(|(name, _)| *name == "captured docker-ipt")
+        .unwrap();
+    let network = ("mfw-src0", "172.30.65.0/24");
+    let judge = |extra: serde_json::Value, excluded: &[&str]| {
+        let (mut document, dumps) = with_second_docker_bridge(fixture, "mfw-src0");
+        let entries = document["nftables"].as_array_mut().unwrap();
+        entries.push(serde_json::json!({"table":{"family":"ip","name":"site","handle":90}}));
+        entries.push(
+            serde_json::json!({"chain":{"family":"ip","table":"site","name":"fwd","handle":1,
+            "type":"filter","hook":"forward","prio":-10,"policy":"accept"}}),
+        );
+        entries.push(rule_json("site", "fwd", 2, extra));
+        validate_foreign_rules_with(
+            &document,
+            &docker_source_operations_on(
+                network,
+                excluded,
+                PacketPath::Forward,
+                Some("198.51.100.0/24"),
+                None,
+                443,
+            ),
+            &fixture.legacy(),
+            &dumps,
+            Some(
+                fixture
+                    .addresses()
+                    .into_iter()
+                    .map(ipnet::IpNet::from)
+                    .collect(),
+            ),
+            &[],
+        )
+        .map_err(|error| backend_message(&error).to_owned())
+    };
+    let interface = |key: &str, name: &str| serde_json::json!({"match":{"op":"==","left":{"meta":{"key":key}},"right":name}});
+    let excluded = ["docker0", "mfw-src0"];
+    // The uplink the traffic leaves through, and the bridge it comes in on.
+    for drop in [
+        serde_json::json!([interface("oifname", "enp0s2"), port_match(443), {"drop":null}]),
+        serde_json::json!([interface("iifname", "mfw-src0"), port_match(443), {"drop":null}]),
+        serde_json::json!([ip_match("daddr", "198.51.100.7"), port_match(443), {"drop":null}]),
+    ] {
+        let refusal = judge(drop.clone(), &excluded).unwrap_err();
+        assert!(
+            refusal.contains("table site chain fwd"),
+            "{drop}: {refusal}"
+        );
+    }
+    // A drop of traffic to a Docker bridge is the exclusion's whole point.
+    let to_bridge =
+        serde_json::json!([interface("oifname", "docker0"), port_match(443), {"drop":null}]);
+    assert_eq!(judge(to_bridge.clone(), &excluded), Ok(()));
+    // A bridge the exclusion does not list is not excluded: a drop of
+    // traffic to it still refuses.
+    let to_unlisted =
+        serde_json::json!([interface("oifname", "br-unlisted"), port_match(443), {"drop":null}]);
+    assert!(
+        judge(to_unlisted, &excluded)
+            .unwrap_err()
+            .contains("table site chain fwd")
+    );
+    // And without the exclusion that drop (and Docker's own isolation drop
+    // of traffic to docker0) refuses.
+    assert!(judge(to_bridge, &[]).is_err());
 }

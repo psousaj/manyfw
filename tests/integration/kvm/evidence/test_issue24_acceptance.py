@@ -171,6 +171,13 @@ class NftBatchEvidenceTests(unittest.TestCase):
         nft_batch_evidence.validate(batch(
             {'create': {'table': {'family': 'inet', 'name': 'manyfw'}}}, declaration))
         nft_batch_evidence.validate(batch(element('delete'), element()))
+        # The flush path (`docker-sync --flush`, the watcher's stop, the
+        # emergency flush): a batch of element deletes only, one command per
+        # set, any number of sets and families.
+        nft_batch_evidence.validate(batch(element('delete')))
+        nft_batch_evidence.validate(batch(
+            element('delete', elem=['172.30.65.10', '172.30.65.77']),
+            element('delete', name='docker_src_fedcba9876543210_v6', elem=['fd65::10'])))
         nft_batch_evidence.validate(batch(
             {'add': {'set': {'family': 'inet', 'table': 'manyfw',
                              'name': 'docker_src_0123456789abcdef_v6', 'type': 'ipv6_addr'}}},
@@ -1011,7 +1018,9 @@ class RecoverySuiteContractTests(unittest.TestCase):
         self.assertIn('"$v2_nat_probe_helper" classify', library)
         # Each step waits for docker-sync's set, never a fixed sleep alone.
         for step in ('pending', 'after-removal', 'reused', 'readdressed',
-                     'daemon-stopped', 'daemon-restarted', 'replacement-refilled'):
+                     'daemon-stopped', 'daemon-restarted', 'service-stopped',
+                     'service-restarted', 'service-killed', 'service-killed-restarted',
+                     'replacement-refilled'):
             self.assertIn(f'v2_src_wait_elements "$name-{step}"', library)
         # The other container on the same network is probed denied, and a
         # timeout rollback restores the checkpoint exactly.
@@ -1021,9 +1030,46 @@ class RecoverySuiteContractTests(unittest.TestCase):
         # The checkpoint rollback compares declarations, elements excluded.
         self.assertIn('v2_src_assert_same_declarations', library)
         self.assertIn('cleaned.pop("elem", None)', library)
+        # The service's own end (audit H1): stopped (SIGTERM, then the unit's
+        # ExecStopPost flush) and killed (only ExecStopPost can empty the set;
+        # Restart= is held off so it is observable, the result must be a
+        # signal, and the journal must show the flush). The denied probes
+        # follow each, and the drop-in is removed by the suite's cleanup.
+        self.assertIn('systemctl stop manyfw-docker-sync.service', library)
+        self.assertIn('systemctl kill --signal=SIGKILL --kill-whom=main manyfw-docker-sync.service', library)
+        self.assertIn('Restart=no', library)
+        self.assertIn('[[ "$result" == signal ]]', library)
+        self.assertIn('emptied the docker: source sets (stop requested)', library)
+        self.assertIn('emptied the docker: source sets (docker-sync --flush)', library)
+        for step in ('service-stopped', 'service-killed'):
+            for target in ('host', 'backend'):
+                self.assertIn(f'v2_src_expect closed "$name-{step}-{target}"', library)
+        self.assertIn('v2_src_allow_restart', text)
+        # The scenario network's bridge and docker0 are excluded as output
+        # interface by the FORWARD allow (KVM run 47891106193).
+        self.assertIn('excluded_destination_interfaces', library)
+        self.assertIn('"oifname"', library)
         # The Docker daemon stop keeps the containers (live-restore).
         self.assertIn('config["live-restore"] = True', library)
         self.assertIn('systemctl stop docker.socket docker.service', library)
+
+    def test_the_packaged_docker_sync_units_empty_the_sets_when_the_service_ends(self):
+        root = pathlib.Path(__file__).resolve().parents[4] / 'packaging'
+        unit = (root / 'systemd' / 'manyfw-docker-sync.service').read_text(encoding='utf-8')
+        # ExecStopPost= runs after every exit of the main process (stop,
+        # crash, SIGKILL), before Restart= starts it again.
+        self.assertIn('ExecStopPost=/usr/bin/manyfw docker-sync --flush', unit)
+        self.assertIn('ExecStart=/usr/bin/manyfw docker-sync --watch', unit)
+        self.assertIn('Restart=always', unit)
+        # The flush never ignores its own failure.
+        self.assertNotIn('ExecStopPost=-', unit)
+        openrc = (root / 'openrc' / 'manyfw-docker-sync').read_text(encoding='utf-8')
+        self.assertRegex(openrc, r'(?m)^stop_post\(\) \{')
+        self.assertIn('docker-sync --flush', openrc)
+        # supervise-daemon never gives up respawning: a give-up has no hook.
+        self.assertRegex(openrc, r'(?m)^respawn_max=0$')
+        # The unit documentation names the bounded window plainly.
+        self.assertIn('audit H1', unit)
 
     def test_submitter_death_scenario_is_required_and_marked(self):
         name = 'cli_kill_before_commit_kills_submitter'
