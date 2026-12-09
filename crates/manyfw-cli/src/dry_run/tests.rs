@@ -1138,6 +1138,36 @@ fn apply_warns_about_srcnat_of_host_traffic_and_live_nat_mappings() {
     );
 }
 
+/// Owner decision, 2026-12-09: Apply's and the dry run's warnings repeat the
+/// plan's warning that a deny default closes IPv6 INPUT, verbatim.
+#[test]
+fn apply_repeats_the_plans_ipv6_input_closed_warning() {
+    let input = schema_v2_input();
+    let mut plan = Planner::plan(&input);
+    plan.input_warnings = vec![manyfw_core::backend::INPUT_IPV6_CLOSED_WARNING.to_owned()];
+    let bundle = crate::ApplyBundle {
+        input: input.clone(),
+        plan,
+        owned_state_binding: None,
+    };
+    let warning = "IPv6 INPUT is closed by the deny default; add an IPv6 rule for SSH if you reach this host over IPv6";
+    assert!(
+        crate::apply_warnings(&bundle, Ok(Vec::new()), false)
+            .iter()
+            .any(|line| line == warning)
+    );
+    let without = crate::ApplyBundle {
+        plan: Planner::plan(&input),
+        input,
+        owned_state_binding: None,
+    };
+    assert!(
+        !crate::apply_warnings(&without, Ok(Vec::new()), false)
+            .iter()
+            .any(|line| line.contains("IPv6 INPUT is closed"))
+    );
+}
+
 const POLICY_FILE: &str = "# an INPUT-only policy\nversion = 1\ndefault_action = \"allow\"\n";
 
 /// A policy file is observed and planned first (read-only), then every

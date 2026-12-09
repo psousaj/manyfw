@@ -54,6 +54,14 @@
       }
     },
     {
+      "SetManagedDefault": {
+        "action": "Deny",
+        "path": "input",
+        "family": "ipv6",
+        "managed_resource": "manyfw-input-v6"
+      }
+    },
+    {
       "Diagnostic": {
         "code": "foreign_drop_conflict",
         "detail": "allow rule r1 conflicts with foreign rule table filter chain INPUT hook Input priority -400 handle 42 owner unknown; resolve the foreign rule in its owning tool before applying [locally generated traffic was analysed for every allowed source: this host's IPv4 local sources are unknown: the host routes show no local table; /proc/sys/net/ipv4/ip_nonlocal_bind was not observed (a host snapshot without it, such as one taken before issue #63)]"

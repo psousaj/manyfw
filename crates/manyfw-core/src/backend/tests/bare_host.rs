@@ -1002,3 +1002,213 @@ fn a_host_self_allow_is_planned_beside_dockers_per_container_raw_drops() {
     let plan = Planner::plan(&with_raw(raw_drop("172.31.70.10/32", false), false));
     assert!(conflicts(&plan), "{:?}", plan.applicability);
 }
+
+// --- Owner decision, 2026-12-09: a deny default closes INPUT for both
+// families, whatever the families of the policy's INPUT rules. ---
+
+const V4_ONLY_ALLOW: &str = "[[rules]]\nid = \"ssh-v4\"\nsource = \"cidr:192.0.2.0/24\"\ndestination = \"host:self\"\nprotocol = \"tcp\"\nports = [22]\naction = \"allow\"\npriority = 10\n";
+const V6_ALLOW: &str = "[[rules]]\nid = \"ssh-v6\"\nsource = \"cidr:2001:db8:1::/64\"\ndestination = \"host:self\"\nprotocol = \"tcp\"\nports = [22]\naction = \"allow\"\npriority = 11\n";
+
+fn input_operations(plan: &DiagnosticPlan, family: AddressFamily) -> (usize, usize, usize) {
+    let defaults = plan
+        .operations
+        .iter()
+        .filter(|operation| {
+            matches!(
+                operation,
+                PlanOperation::SetManagedDefault {
+                    path: PacketPath::Input,
+                    action: Action::Deny,
+                    family: f,
+                    managed_resource: Some(_),
+                } if *f == family
+            )
+        })
+        .count();
+    let states = plan
+        .operations
+        .iter()
+        .filter(|operation| {
+            matches!(
+                operation,
+                PlanOperation::ConnectionState {
+                    path: PacketPath::Input,
+                    family: f,
+                    ..
+                } if *f == family
+            )
+        })
+        .count();
+    let rules = plan
+        .operations
+        .iter()
+        .filter(|operation| {
+            matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    path: PacketPath::Input,
+                    family: f,
+                    ..
+                } if *f == family
+            )
+        })
+        .count();
+    (defaults, states, rules)
+}
+
+/// The host's observed addresses are exactly `addresses`.
+fn with_addresses(
+    mut fixture: PlannerInput,
+    addresses: &[(&str, crate::host::AddressScope)],
+) -> PlannerInput {
+    let mut host = fixture.observation.host();
+    host.addresses.records = addresses
+        .iter()
+        .map(|(address, scope)| {
+            let address: IpAddr = address.parse().unwrap();
+            crate::host::InterfaceAddress {
+                interface_index: Some(2),
+                interface_name: Some("eth0".into()),
+                address,
+                prefix_length: Some(if address.is_ipv4() { 24 } else { 64 }),
+                scope: *scope,
+            }
+        })
+        .collect();
+    fixture.observation =
+        snapshot::ObservationSnapshot::compose(fixture.observation.docker(), host);
+    fixture
+}
+
+#[test]
+fn an_ipv4_only_deny_policy_closes_ipv6_input_with_the_whole_baseline() {
+    let plan = Planner::plan(&bare_host("deny", "", V4_ONLY_ALLOW));
+    assert_applicable(&plan);
+    // The IPv4 INPUT default, with its established/related, invalid and
+    // loopback baseline (the connection state operation), and the same for
+    // IPv6; the only rule is the IPv4 one.
+    assert_eq!(input_operations(&plan, AddressFamily::Ipv4), (1, 1, 1));
+    assert_eq!(input_operations(&plan, AddressFamily::Ipv6), (1, 1, 0));
+    // Both defaults are ManyFW's own INPUT chains, named by the plan.
+    let resources = plan
+        .operations
+        .iter()
+        .filter_map(|operation| match operation {
+            PlanOperation::SetManagedDefault {
+                path: PacketPath::Input,
+                managed_resource,
+                ..
+            } => managed_resource.clone(),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        resources,
+        ["manyfw-input-v4".to_owned(), "manyfw-input-v6".to_owned()].into()
+    );
+}
+
+#[test]
+fn an_ipv6_rule_does_not_change_the_both_families_default() {
+    let body = format!("{V4_ONLY_ALLOW}\n{V6_ALLOW}");
+    let plan = Planner::plan(&bare_host("deny", "", &body));
+    assert_applicable(&plan);
+    assert_eq!(input_operations(&plan, AddressFamily::Ipv4), (1, 1, 1));
+    assert_eq!(input_operations(&plan, AddressFamily::Ipv6), (1, 1, 1));
+}
+
+#[test]
+fn an_allow_default_plans_no_input_default_for_either_family() {
+    let plan = Planner::plan(&bare_host("allow", "", V4_ONLY_ALLOW));
+    assert_applicable(&plan);
+    assert_eq!(input_operations(&plan, AddressFamily::Ipv6), (0, 0, 0));
+    assert_eq!(input_operations(&plan, AddressFamily::Ipv4).0, 0);
+    assert!(plan.input_warnings.is_empty());
+}
+
+#[test]
+fn a_family_the_host_cannot_enforce_is_refused_not_skipped() {
+    for state in [CapabilityState::Unsupported, CapabilityState::Unknown] {
+        let mut fixture = bare_host("deny", "", V4_ONLY_ALLOW);
+        fixture.backend.capabilities.ipv6 = state;
+        let plan = Planner::plan(&fixture);
+        assert!(
+            blocked_reasons(&plan).contains(&BlockReason::Capability {
+                name: "ipv6".into(),
+                state
+            }),
+            "{state:?}: {:?}",
+            plan.applicability
+        );
+        // The IPv4 policy itself is still planned.
+        assert_eq!(input_operations(&plan, AddressFamily::Ipv4).2, 1);
+    }
+    // An IPv4 limitation does not touch an allow-default policy of IPv4 rules.
+    let mut fixture = bare_host("allow", "", V4_ONLY_ALLOW);
+    fixture.backend.capabilities.ipv6 = CapabilityState::Unsupported;
+    assert_applicable(&Planner::plan(&fixture));
+}
+
+#[test]
+fn the_ipv6_closed_warning_is_given_only_when_it_can_matter() {
+    use crate::host::AddressScope::{Global, Host, Link};
+    let warning = vec![crate::backend::INPUT_IPV6_CLOSED_WARNING.to_owned()];
+    assert_eq!(
+        warning[0],
+        "IPv6 INPUT is closed by the deny default; add an IPv6 rule for SSH if you reach this host over IPv6"
+    );
+    let v4 = ("192.0.2.1", Global);
+    let global_v6 = ("2001:db8:1::5", Global);
+    let link_v6 = ("fe80::1", Link);
+    let loopback_v6 = ("::1", Host);
+    let plan = |default: &str, body: &str, addresses: &[(&str, crate::host::AddressScope)]| {
+        Planner::plan(&with_addresses(bare_host(default, "", body), addresses))
+    };
+    // Deny, no IPv6 INPUT allow, a global IPv6 address: warned.
+    assert_eq!(
+        plan("deny", V4_ONLY_ALLOW, &[v4, global_v6]).input_warnings,
+        warning
+    );
+    // The warning is the plan's, so a deny default without rules gets it too.
+    assert_eq!(plan("deny", "", &[v4, global_v6]).input_warnings, warning);
+    // An IPv6 INPUT allow, only link-local and loopback IPv6, an allow default:
+    // nothing to warn about.
+    let both = format!("{V4_ONLY_ALLOW}\n{V6_ALLOW}");
+    assert!(
+        plan("deny", &both, &[v4, global_v6])
+            .input_warnings
+            .is_empty()
+    );
+    assert!(
+        plan("deny", V4_ONLY_ALLOW, &[v4, link_v6, loopback_v6])
+            .input_warnings
+            .is_empty()
+    );
+    assert!(
+        plan("allow", V4_ONLY_ALLOW, &[v4, global_v6])
+            .input_warnings
+            .is_empty()
+    );
+    // Addresses that were not observed completely cannot rule IPv6 out.
+    let mut partial = with_addresses(bare_host("deny", "", V4_ONLY_ALLOW), &[v4, link_v6]);
+    let mut host = partial.observation.host();
+    host.addresses.completeness = crate::host::Completeness::Partial;
+    partial.observation =
+        snapshot::ObservationSnapshot::compose(partial.observation.docker(), host);
+    assert_eq!(Planner::plan(&partial).input_warnings, warning);
+}
+
+/// Schema v1 had the same hole (its INPUT default followed the families of
+/// the rules' sources): a v1 policy whose rules name IPv4 subnets only now
+/// also gets the IPv6 INPUT default (owner decision, 2026-12-09).
+#[test]
+fn a_schema_v1_ipv4_only_deny_policy_closes_ipv6_input_too() {
+    let mut fixture = input(CapabilityState::Supported);
+    fixture.policy.zones.get_mut("lan").unwrap().subnets = vec!["192.0.2.0/24".parse().unwrap()];
+    assert_eq!(fixture.policy.default_action, Action::Deny);
+    let plan = Planner::plan(&fixture);
+    assert_applicable(&plan);
+    assert_eq!(input_operations(&plan, AddressFamily::Ipv4).0, 1);
+    assert_eq!(input_operations(&plan, AddressFamily::Ipv6).0, 1);
+    assert_eq!(input_operations(&plan, AddressFamily::Ipv6).2, 0);
+}

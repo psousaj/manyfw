@@ -17,9 +17,11 @@
     ],
     "input": [
       "connection state (Ipv4)",
+      "connection state (Ipv6)",
       "rule lan-ssh: allow (Ipv4)",
       "rule lan-to-dmz-web: allow (Ipv4)",
-      "default deny (Ipv4)"
+      "default deny (Ipv4)",
+      "default deny (Ipv6)"
     ]
   },
   "plan_source": "bundle",

@@ -15,6 +15,13 @@ evidence proves EXPECTATION:
   they were reached on, or the peer they saw).
 - `closed`: nothing answered: the connect stage was refused (no listener
   where the untranslated connection arrives) or timed out (no route back).
+- `refused`: the connect stage was refused, which proves the SYN reached the
+  host's stack and nothing listens (a packet filter that drops times out).
+- `dropped`: the connect stage timed out, which proves nothing answered at
+  all (a filter dropped the SYN), and is distinct from a refusal.
+
+An ADDRESS containing a colon is an IPv6 address (the probe then uses an
+AF_INET6 socket); otherwise the probe is IPv4 as before.
 
 A failed SSH or helper command, an empty, malformed, or repeated output, or
 an output for another address or port proves nothing and fails.
@@ -26,7 +33,7 @@ GUEST_PROGRAM = r'''import errno, json, socket, sys
 address, port, timeout = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 source = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else None
 result = {"address": address, "port": port, "connect": None, "response": None}
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock = socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_STREAM)
 sock.settimeout(timeout)
 try:
     try:
@@ -77,6 +84,14 @@ def classify(expectation, output, returncode, address, port):
         if connect in ("refused", "timeout"):
             return True, f"nothing answered ({connect})"
         return False, f"expected no answer, got connect={connect!r}"
+    if expectation == "refused":
+        if connect == "refused":
+            return True, "the connection was refused"
+        return False, f"expected a refusal, got connect={connect!r}"
+    if expectation == "dropped":
+        if connect == "timeout":
+            return True, "the connection timed out (dropped)"
+        return False, f"expected a timeout, got connect={connect!r}"
     if expectation.startswith("answered:"):
         expected = expectation[len("answered:"):]
         if connect != "established":

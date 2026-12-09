@@ -33,6 +33,9 @@
 
 oa_plan_helper="$KVM_DIR/lib/observed-plan.py"
 oa_host_address=198.18.51.1
+# The IPv6 side of the same veth pair (issue51_setup_client_namespace).
+oa_host_address_v6=2001:db8:51::1
+seam3_planned_source_v6=2001:db8:51::2
 oa_client_ns=issue51-client
 oa_allowed_port=18200
 oa_denied_port=18201
@@ -59,13 +62,10 @@ oa_bare_policy() {
         "$ssh_source"
     printf '[[rules]]\nid = "obs-allowed-port"\nsource = "cidr:%s/32"\ndestination = "host:self"\nprotocol = "tcp"\nports = [%s]\naction = "allow"\npriority = 10\n\n' \
         "$seam3_planned_source" "$oa_allowed_port"
-    # An IPv6 rule too: the INPUT default is planned for the families the
-    # policy's INPUT rules name, so it is what makes the bare host plan (and
-    # the owned INPUT chain) cover IPv6 as well.
-    printf '[[rules]]\nid = "obs-allowed-port-v6"\nsource = "cidr:2001:db8:51::2/128"\ndestination = "host:self"\nprotocol = "tcp"\nports = [%s]\naction = "allow"\npriority = 11\n\n' \
-        "$oa_allowed_port"
+    # No IPv6 rule on purpose: the deny default closes INPUT for IPv6 too
+    # (owner decision, 2026-12-09), which the probes below prove.
     if [[ "$variant" == b ]]; then
-        printf '[[rules]]\nid = "obs-second-port"\nsource = "cidr:%s/32"\ndestination = "host:self"\nprotocol = "tcp"\nports = [%s]\naction = "allow"\npriority = 12\n\n' \
+        printf '[[rules]]\nid = "obs-second-port"\nsource = "cidr:%s/32"\ndestination = "host:self"\nprotocol = "tcp"\nports = [%s]\naction = "allow"\npriority = 11\n\n' \
             "$seam3_planned_source" "$oa_denied_port"
     fi
     printf '[[rules]]\nid = "obs-no-smtp"\nsource = "host:self"\ndestination = "cidr:198.51.100.0/24"\nprotocol = "tcp"\nports = [25]\naction = "deny"\npriority = 20\n\n'
@@ -214,8 +214,8 @@ oa_stop_listeners() {
 
 # One connection to the host from the client namespace, from `source`.
 oa_connect_expect() {
-    local expectation=$1 name=$2 port=$3 source=$4
-    v2_nat_expect "$expectation" "$name" "$oa_client_ns" "$oa_host_address" "$port" "$source"
+    local expectation=$1 name=$2 port=$3 source=$4 address=${5:-$oa_host_address}
+    v2_nat_expect "$expectation" "$name" "$oa_client_ns" "$address" "$port" "$source"
 }
 
 # A new SSH connection, not the harness's: management is kept.
@@ -229,6 +229,9 @@ oa_assert_ssh() {
 # closed verdicts below mean something.
 oa_assert_open() {
     local name=$1
+    # IPv6: the same host answers (an RST, nothing listens) before any policy,
+    # so the drops below mean something.
+    oa_connect_expect refused "$name-v6-denied-port" "$oa_denied_port" "$seam3_planned_source_v6" "$oa_host_address_v6"
     oa_connect_expect "answered:allowed $oa_host_address" "$name-allowed-port" "$oa_allowed_port" "$seam3_planned_source"
     oa_connect_expect "answered:denied $oa_host_address" "$name-denied-port" "$oa_denied_port" "$seam3_planned_source"
     oa_connect_expect "answered:allowed $oa_host_address" "$name-allowed-port-other-source" "$oa_allowed_port" "$seam3_outside_source"
@@ -240,6 +243,11 @@ oa_assert_policy_a() {
     oa_connect_expect "answered:allowed $oa_host_address" "$name-allowed" "$oa_allowed_port" "$seam3_planned_source"
     oa_connect_expect closed "$name-allowed-port-other-source" "$oa_allowed_port" "$seam3_outside_source"
     oa_connect_expect closed "$name-denied-port" "$oa_denied_port" "$seam3_planned_source"
+    # IPv6: the policy has no IPv6 rule, and the deny default closes INPUT for
+    # IPv6 as well (owner decision, 2026-12-09): the SYN is dropped (a timeout,
+    # not the refusal an open host gives), for the allowed and the other port.
+    oa_connect_expect dropped "$name-v6-allowed-port" "$oa_allowed_port" "$seam3_planned_source_v6" "$oa_host_address_v6"
+    oa_connect_expect dropped "$name-v6-denied-port" "$oa_denied_port" "$seam3_planned_source_v6" "$oa_host_address_v6"
     oa_assert_ssh "$name"
 }
 

@@ -145,9 +145,16 @@ def bare_plan(path):
     require(forward == {"ipv4": "Deny", "ipv6": "Deny"},
             f"the FORWARD default is not planned: {forward!r}")
     rules = of_kind(plan, "EnsureRule")
+    # The policy has IPv4 INPUT rules only; the deny default still closes
+    # INPUT for both families (owner decision, 2026-12-09), with the whole
+    # baseline (established/related, loopback) of each.
     input_families = {r.get("family") for r in rules if r.get("path") == "input"}
-    require(input_families == {"ipv4", "ipv6"},
-            f"INPUT rules are not planned for both families: {sorted(map(str, input_families))}")
+    require(input_families == {"ipv4"},
+            f"the INPUT rules are not the policy's IPv4 ones: {sorted(map(str, input_families))}")
+    input_states = {s.get("family") for s in of_kind(plan, "ConnectionState")
+                    if s.get("path") == "input"}
+    require(input_states == {"ipv4", "ipv6"},
+            f"the INPUT baseline is not planned for both families: {sorted(map(str, input_states))}")
     require(any(r.get("path") == "output" for r in rules), "no OUTPUT rule is planned")
     translations = {t.get("managed_resource") for t in of_kind(plan, "EnsureTranslation")}
     require({"manyfw-dstnat-v4", "manyfw-srcnat-v4"} <= translations,
@@ -257,6 +264,11 @@ def apply_review(path, token, kind="bare"):
     if kind == "bare":
         require(any(line.startswith("review: output: ") for line in lines),
                 "the review lists no OUTPUT operation")
+        # The policy has no IPv6 INPUT allow and the guest has a global IPv6
+        # address (the client namespace's veth): Apply warns before it starts.
+        require("warning: IPv6 INPUT is closed by the deny default; add an IPv6 rule "
+                "for SSH if you reach this host over IPv6" in text.splitlines(),
+                "Apply did not warn that the deny default closes IPv6 INPUT")
     if kind == "docker":
         require(any(line.startswith("review: closure: ") and "container:" in line
                     for line in lines),

@@ -311,6 +311,14 @@ after a crash, lost SSH or reboot), the owned-state binding, the live
 conflict analysis and admission checks, and the recovery semantics. The
 confirmation deadline with automatic rollback is the lockout protection.
 
+A deny default closes INPUT for **both** IPv4 and IPv6 whatever the families
+of the policy's rules (owner decision, 2026-12-09): an IPv4-only policy cuts
+IPv6, including an SSH session over IPv6. ManyFW warns when the plan has no
+IPv6 INPUT allow and the host has IPv6 addresses ("IPv6 INPUT is closed by the
+deny default; add an IPv6 rule for SSH if you reach this host over IPv6"); add
+an IPv6 rule for the management path before applying, or rely on the
+confirmation deadline's rollback.
+
 Residual risks, stated plainly. It is experimental software on a machine you
 may care about:
 - ManyFW can lock you out until the deadline expires (or the supervisor rolls

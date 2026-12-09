@@ -46,10 +46,18 @@
         "family": "ipv4",
         "managed_resource": "manyfw-input-v4"
       }
+    },
+    {
+      "SetManagedDefault": {
+        "action": "Deny",
+        "path": "input",
+        "family": "ipv6",
+        "managed_resource": "manyfw-input-v6"
+      }
     }
   ],
   "preconditions": {
-    "input_fingerprint": "fnv1a64:9f7d4cbc7d91a89f",
+    "input_fingerprint": "fnv1a64:dae3dab034d4e37a",
     "observation_generation": 7,
     "backend_identity": "nftables",
     "backend_version": "1",
@@ -68,6 +76,11 @@
   "ownership": [
     {
       "resource": "manyfw-input-v4",
+      "owner": "manyfw",
+      "reason": "ownership is explicitly observed"
+    },
+    {
+      "resource": "manyfw-input-v6",
       "owner": "manyfw",
       "reason": "ownership is explicitly observed"
     }

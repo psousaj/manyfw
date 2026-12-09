@@ -337,6 +337,28 @@ fn bind_adds_a_versioned_binding_that_apply_accepts() {
     }
 }
 
+/// Owner decision, 2026-12-09: a deny default closes INPUT for both families.
+/// A bundle an earlier build planned for an IPv4-only deny policy holds no
+/// IPv6 INPUT default, so it is no longer the plan of its input: it is
+/// refused as stale (re-plan it), never applied with IPv6 INPUT left open;
+/// an allow-default bundle is unchanged.
+#[test]
+fn a_bundle_planned_before_the_ipv6_input_default_is_refused_as_stale() {
+    let deny: serde_json::Value = serde_json::from_str(include_str!(
+        "../../manyfw-test-harness/tests/fixtures/base-v1-subnet-only-zone-deny.json"
+    ))
+    .unwrap();
+    let error = super::parse_bundle(&serde_json::to_vec(&deny).unwrap())
+        .err()
+        .expect("the earlier build's deny bundle is stale");
+    assert!(error.contains("stale"), "{error}");
+    let allow: serde_json::Value = serde_json::from_str(include_str!(
+        "../../manyfw-test-harness/tests/fixtures/base-v1-subnet-only-zone-allow.json"
+    ))
+    .unwrap();
+    super::parse_bundle(&serde_json::to_vec(&allow).unwrap()).expect("an allow bundle is current");
+}
+
 #[test]
 fn bind_refuses_rebinding_and_stale_bundles() {
     let unbound = serde_json::to_vec(&planner_bundle()).unwrap();

@@ -50,6 +50,20 @@ class ClassificationTests(unittest.TestCase):
             with self.subTest(output=output):
                 self.assertFalse(self.proved('closed', output))
 
+    def test_refused_and_dropped_are_told_apart(self):
+        # A filter that drops times out; an open host with no listener
+        # refuses. `closed` accepts either, so it cannot prove a drop.
+        self.assertTrue(self.proved('refused', line('refused')))
+        self.assertTrue(self.proved('dropped', line('timeout')))
+        for expectation, wrong in (('refused', 'timeout'), ('dropped', 'refused')):
+            with self.subTest(expectation):
+                self.assertFalse(self.proved(expectation, line(wrong)))
+        for expectation in ('refused', 'dropped'):
+            for output in (line('established', 'x'), line('error', error='OSError', errno=101)):
+                with self.subTest((expectation, output)):
+                    self.assertFalse(self.proved(expectation, output))
+            self.assertFalse(self.proved(expectation, line('refused'), returncode=1))
+
     def test_unusable_evidence_proves_nothing(self):
         for output, returncode in [
             (line('refused'), 255),
@@ -67,9 +81,9 @@ class ClassificationTests(unittest.TestCase):
 class GuestProgramTests(unittest.TestCase):
     """The guest program, run locally against real sockets."""
 
-    def run_program(self, port, *extra):
+    def run_program(self, port, *extra, address='127.0.0.1'):
         result = subprocess.run(
-            [sys.executable, '-I', '-c', probe.GUEST_PROGRAM, '127.0.0.1', str(port), '2', *extra],
+            [sys.executable, '-I', '-c', probe.GUEST_PROGRAM, address, str(port), '2', *extra],
             capture_output=True, text=True, check=False, timeout=20)
         return result.returncode, result.stdout
 
@@ -94,6 +108,32 @@ class GuestProgramTests(unittest.TestCase):
                                        '127.0.0.1', port)[0], output)
         code, output = self.run_program(port)
         self.assertTrue(probe.classify('closed', output, code, '127.0.0.1', port)[0], output)
+
+    def test_an_ipv6_address_is_probed_over_ipv6(self):
+        try:
+            server = socket.socket(socket.AF_INET6)
+            server.bind(('::1', 0))
+        except OSError:
+            self.skipTest('no IPv6 loopback')
+        server.listen()
+        port = server.getsockname()[1]
+
+        def answer():
+            connection, _ = server.accept()
+            connection.sendall(b'backend ::1\n')
+            connection.close()
+
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        code, output = self.run_program(port, '::1', address='::1')
+        thread.join(5)
+        server.close()
+        self.assertEqual(code, 0, output)
+        self.assertTrue(probe.classify('answered:backend ::1', output, 0, '::1', port)[0], output)
+        # Nothing listens now: the kernel refuses, which is not a drop.
+        code, output = self.run_program(port, '::1', address='::1')
+        self.assertTrue(probe.classify('refused', output, code, '::1', port)[0], output)
+        self.assertFalse(probe.classify('dropped', output, code, '::1', port)[0], output)
 
     def test_the_command_line_classifies_a_result_file(self):
         with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as handle:

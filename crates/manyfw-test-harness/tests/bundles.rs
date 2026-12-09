@@ -226,13 +226,31 @@ fn base_generated_v1_subnet_only_zone_bundles_still_convert() {
             value["input"],
             "{label}"
         );
-        // This build computes the base build's plan, byte for byte.
+        // This build computes the base build's plan, byte for byte, with one
+        // intended exception (owner decision, 2026-12-09): a deny default
+        // closes INPUT for both families, so the plan of a v1 policy whose
+        // rules name IPv4 subnets only gains the IPv6 INPUT default and
+        // nothing else (the allow default has none, and is unchanged).
         let plan = Planner::plan(&input);
-        assert_eq!(
-            serde_json::to_value(&plan).unwrap(),
-            value["plan"],
-            "{label}"
-        );
+        let base_plan = if label == "deny default" {
+            let mut expected = base_plan;
+            expected
+                .operations
+                .push(manyfw_core::backend::PlanOperation::SetManagedDefault {
+                    path: manyfw_core::backend::PacketPath::Input,
+                    action: manyfw_core::Action::Deny,
+                    family: manyfw_core::backend::AddressFamily::Ipv6,
+                    managed_resource: Some("manyfw-input-v6".into()),
+                });
+            expected
+        } else {
+            assert_eq!(
+                serde_json::to_value(&plan).unwrap(),
+                value["plan"],
+                "{label}"
+            );
+            base_plan
+        };
         assert_eq!(plan, base_plan, "{label}");
         assert!(base_plan.matches_input(&input), "{label}");
         // ...and it still converts into a transaction whose rule matches by

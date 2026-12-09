@@ -45,8 +45,8 @@ def bare_bundle():
             "operations": defaults + [
                 {"EnsureRule": {"path": "input", "family": "ipv4",
                                 "rule_id": "obs-allowed-port"}},
-                {"EnsureRule": {"path": "input", "family": "ipv6",
-                                "rule_id": "obs-allowed-port-v6"}},
+                {"ConnectionState": {"path": "input", "family": "ipv4"}},
+                {"ConnectionState": {"path": "input", "family": "ipv6"}},
                 {"EnsureRule": {"path": "output", "rule_id": "obs-no-smtp"}},
                 {"EnsureTranslation": {"nat_id": "obs-redirect",
                                        "managed_resource": "manyfw-dstnat-v4"}},
@@ -139,10 +139,14 @@ class BarePlanTests(HelperCase):
             ("no FORWARD default", lambda b: b["plan"].update(operations=[
                 op for op in b["plan"]["operations"]
                 if op.get("SetManagedDefault", {}).get("path") != "forward"]), "FORWARD"),
-            ("no IPv6 INPUT rule", lambda b: b["plan"].update(operations=[
+            ("an IPv6 INPUT rule the policy does not have", lambda b: b["plan"]["operations"].append(
+                {"EnsureRule": {"path": "input", "family": "ipv6",
+                                "rule_id": "obs-allowed-port-v6"}}), "IPv4 ones"),
+            ("no IPv6 INPUT baseline", lambda b: b["plan"].update(operations=[
                 op for op in b["plan"]["operations"]
-                if op.get("EnsureRule", {}).get("family") != "ipv6"
-                or op["EnsureRule"].get("path") != "input"]), "both families"),
+                if not (op.get("ConnectionState", {}).get("path") == "input"
+                        and op["ConnectionState"].get("family") == "ipv6")]),
+             "both families"),
             ("only the IPv4 INPUT default", lambda b: b["plan"].update(operations=[
                 op for op in b["plan"]["operations"]
                 if not (op.get("SetManagedDefault", {}).get("path") == "input"
@@ -417,7 +421,9 @@ class ReviewAndTableNameTests(HelperCase):
             "review: input: rule obs-allowed-port: allow (Ipv4)\n"
             "review: output: rule obs-no-smtp: deny (Ipv4)\n"
             "review: closure: container:0123456789ab tcp 0.0.0.0:18083 closed\n"
-            "warning: a warning\n")
+            "warning: a warning\n"
+            "warning: IPv6 INPUT is closed by the deny default; add an IPv6 rule for SSH if you "
+            "reach this host over IPv6\n")
 
     def test_the_review_precedes_the_token_and_holds_none(self):
         self.assertEqual(self.review(self.GOOD)[0], 0, self.review(self.GOOD)[1])
@@ -438,6 +444,8 @@ class ReviewAndTableNameTests(HelperCase):
              self.GOOD.replace("container:", "docker:"), "docker", "closure"),
             ("interrupted", self.GOOD.replace("review: output:", "oops\nreview: output:"),
              "bare", "interrupted"),
+            ("no IPv6 warning", self.GOOD.replace("IPv6 INPUT is closed", "something else"),
+             "bare", "IPv6 INPUT"),
         ):
             with self.subTest(label):
                 status, stderr = self.review(text, kind=kind)
@@ -510,20 +518,25 @@ class SuiteContractTests(unittest.TestCase):
         self.assertLessEqual(used, documented, used - documented)
         self.assertEqual(documented - used, set(), "a command nothing runs")
 
-    def test_the_bare_host_policy_names_both_families_the_plan_is_judged_on(self):
-        # KVM run 48417239192: a policy of IPv4 rules only gets INPUT rules and
-        # an INPUT default for IPv4 alone (the planner derives them from the
-        # families of the policy's INPUT rules), which the strict judgement
-        # `bare-plan` rightly refuses as not covering IPv6. The policy therefore
-        # carries an IPv6 INPUT rule, and the judgement stays strict.
+    def test_the_bare_host_policy_is_ipv4_only_and_ipv6_is_probed_closed(self):
+        # Owner decision, 2026-12-09: a deny default closes INPUT for both
+        # families, so the policy deliberately names IPv4 sources only and the
+        # plan is judged on the IPv6 INPUT default and baseline it still
+        # gets; the packet checks prove the IPv6 SYNs are dropped.
         library = (self.KVM / "lib" / "observed-apply.sh").read_text(encoding="utf-8")
         bare = library[library.index("oa_bare_policy() {"):]
         bare = bare[:bare.index("\n}\n")]
-        self.assertIn('source = "cidr:2001:db8:51::2/128"', bare)
-        self.assertIn('destination = "host:self"', bare)
-        # Rule priorities are unique (NAT entries have their own).
+        self.assertNotIn("2001:db8", bare)
         priorities = re.findall(r"\[\[rules\]\].*?priority = (\d+)", bare)
         self.assertEqual(len(priorities), len(set(priorities)), priorities)
+        self.assertIn("oa_host_address_v6=2001:db8:51::1", library)
+        policy_a = library[library.index("oa_assert_policy_a() {"):]
+        policy_a = policy_a[:policy_a.index("\n}\n")]
+        self.assertEqual(policy_a.count("oa_connect_expect dropped"), 2)
+        self.assertIn('"$oa_host_address_v6"', policy_a)
+        opened = library[library.index("oa_assert_open() {"):]
+        opened = opened[:opened.index("\n}\n")]
+        self.assertIn("oa_connect_expect refused", opened)
         helper = HELPER.read_text(encoding="utf-8")
         self.assertIn('{"ipv4", "ipv6"}', helper)
 

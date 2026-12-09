@@ -546,6 +546,26 @@ family); its presence selects the v2 layout of `inet manyfw`, both chains
   exemption (`meta nfproto <family> iifname { lo, <container bridges> }
   accept`) and the family-scoped default drop.
 
+**Both families, always (owner decision, 2026-12-09; schema v1 and v2).** With
+`default_action = "deny"` the INPUT default is planned for IPv4 **and** IPv6
+whatever the families of the policy's INPUT rules, as the FORWARD default of a
+v2 deny always was: an IPv4-only policy closes IPv6 INPUT. Each family gets
+what its default needs (v2: the connection state with established/related,
+invalid and loopback, and the ICMPv6 neighbour-discovery accept for IPv6; v1:
+the default's own exceptions); the emitted rules change only by the added
+IPv6 default operations. A family the host cannot enforce (`ipv6` capability
+unsupported or unknown, or a limitation of the IPv6 observation) is refused
+like a rule of that family would be, never silently skipped. An allow default
+plans none of this. The same plan carries the warning
+`IPv6 INPUT is closed by the deny default; add an IPv6 rule for SSH if you reach this host over IPv6`
+(`plan.input_warnings`, absent without one; `plan --observe` prints it to
+stderr, Apply and `apply --dry-run` repeat it in their `warnings`) when it
+holds the IPv6 INPUT deny default and no IPv6 INPUT allow while the host has an
+IPv6 address that is not loopback or link-local (or its addresses are not
+observed completely). A bundle planned by an earlier build for an IPv4-only
+deny policy holds no IPv6 default, so it is no longer the plan of its input
+and Apply refuses it as stale: re-plan it.
+
 These generated operations need the capabilities their matches use, as
 explicit rules do: connection state requires `conntrack`, and the input
 loopback exception and the forward exemption require `interface_matching`.

@@ -829,6 +829,14 @@ fn run_plan_observe(file: &std::path::Path, bind: bool) -> Result<(), Box<dyn st
     let report = manyfw_core::parse_and_normalize(&std::fs::read_to_string(file)?)?;
     let (bundle, reasons) = plan_observe_output(&observe::LiveSources::new(), report.policy, bind)?;
     println!("{}", serde_json::to_string_pretty(&bundle)?);
+    for warning in bundle["plan"]["input_warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|warning| warning.as_str())
+    {
+        eprintln!("warning: {}", escape_terminal_text(warning));
+    }
     for reason in reasons {
         eprintln!("plan is blocked: {}", escape_terminal_text(&reason));
     }
@@ -1394,6 +1402,8 @@ fn apply_warnings(
     // A srcnat entry covering this host's own connections (#65 stage-4
     // audit, L4); and what a rollback leaves of NAT.
     warnings.extend(bundle.plan.nat_warnings.iter().cloned());
+    // An IPv6 INPUT default no IPv6 allow opens (owner decision, 2026-12-09).
+    warnings.extend(bundle.plan.input_warnings.iter().cloned());
     if !bundle_translations(bundle).is_empty() {
         warnings.push(
             "NAT: a rollback (or a later Apply) removes ManyFW's translations for new connections only; connections already translated keep their conntrack mapping until they end, and ManyFW never flushes conntrack"

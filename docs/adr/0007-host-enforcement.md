@@ -1586,3 +1586,45 @@ marker for its own bookkeeping, and the test-only ignored tests keep their own
 guest checks; only product code lost the gate. The residual risks are stated in
 the [security model](../SECURITY.md#host-enforcement-on-real-hosts). Agents
 still never run any of it on a development or WSL host (AGENTS.md).
+
+## Owner decision, 2026-12-09: a deny default closes INPUT for both families
+
+Explicit owner decision: with `default_action = "deny"` the INPUT default is
+planned for IPv4 **and** IPv6 always, whatever the families of the policy's
+INPUT rules (as the FORWARD default of a v2 deny already was). An IPv4-only
+policy therefore closes IPv6 INPUT. Before, the INPUT default followed the
+families of the INPUT rules (an IPv4-only policy left IPv6 INPUT unrestricted,
+found when the KVM bare-host scenario planned IPv4 only). This supersedes the
+4.5 wording that the INPUT default follows the rules' families for a deny
+default (the allow-default wording, where the families of OUTPUT rules get
+their INPUT default, is unchanged).
+
+- **Both schemas.** Schema v1 had the same hole (a v1 policy whose rules name
+  IPv4 subnets only planned an IPv4 default), so the rule applies to v1 and
+  v2 alike. A v1 plan of such a policy gains exactly one operation, the IPv6
+  `SetManagedDefault`; the emitted v1 rules change only by that default (its
+  ICMPv6 neighbour-discovery exceptions included). The "base build" v1 fixture
+  of the deny default is updated to that one addition (its allow-default twin
+  is unchanged).
+- **The baseline follows.** The v2 layout's connection state (established/
+  related accept, invalid drop, loopback accept, ICMPv6 neighbour discovery) is
+  planned for each family that has a default, so IPv6 loopback and established
+  IPv6 traffic keep working. The layout grammar (and RECOVERY_SEMANTICS) is
+  unchanged: it already requires one default and one connection state per
+  family that has one.
+- **Capabilities.** A family only the default adds meets the refusals a rule of
+  that family meets (`ipv6` capability unsupported or unknown, a limitation of
+  the IPv6 observation): the plan is blocked, never silently narrowed.
+- **Warning.** `plan.input_warnings` (absent without one): "IPv6 INPUT is
+  closed by the deny default; add an IPv6 rule for SSH if you reach this host
+  over IPv6", when the plan holds the IPv6 INPUT deny default and no IPv6
+  INPUT allow and the host has an IPv6 address other than loopback or link-local
+  (or its addresses are not observed completely). `plan --observe` prints it,
+  Apply and the dry run repeat it in `warnings`.
+- **Existing bundles.** A bundle an earlier build planned for an IPv4-only deny
+  policy no longer equals the plan of its input, so Apply refuses it as stale
+  (re-plan; the confirmation protocol is unchanged).
+- **Evidence.** The KVM bare-host scenario's policy is IPv4-only on purpose; its
+  packet checks prove an IPv6 SYN to the allowed and to the other port is
+  dropped (a timeout, against the refusal an open host gives before the
+  policy). These scenarios have not been run.

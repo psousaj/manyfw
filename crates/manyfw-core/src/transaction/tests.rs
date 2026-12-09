@@ -1003,6 +1003,7 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         forward_default_closures: Vec::new(),
         output_warnings: Vec::new(),
         nat_warnings: Vec::new(),
+        input_warnings: Vec::new(),
         version: 1,
         applicability: PlanApplicability::Blocked {
             reasons: Vec::new(),
@@ -1110,6 +1111,7 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         forward_default_closures: Vec::new(),
         output_warnings: Vec::new(),
         nat_warnings: Vec::new(),
+        input_warnings: Vec::new(),
         local_source_advisories: advisories
             .iter()
             .map(|advisory| (*advisory).clone())
@@ -1213,6 +1215,7 @@ fn forward_drop_plan(action: crate::Action) -> DiagnosticPlan {
         forward_default_closures: Vec::new(),
         output_warnings: Vec::new(),
         nat_warnings: Vec::new(),
+        input_warnings: Vec::new(),
         version: 1,
         applicability: PlanApplicability::Applicable,
         operations: vec![

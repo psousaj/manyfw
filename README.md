@@ -138,6 +138,12 @@ sudo manyfw apply -f manyfw.toml --experimental                 # shows the revi
 sudo manyfw confirm <transaction-id>                            # token on stdin, within the deadline
 ```
 
+A deny default closes INPUT for IPv4 **and** IPv6, whatever the families of your
+rules: an IPv4-only policy cuts IPv6 too. If you reach the host over IPv6, add
+an IPv6 rule for SSH first (for example `source = "cidr:2001:db8::/32"`,
+`destination = "host:self"`, `ports = [22]`); `plan --observe` and Apply warn
+when the policy has no IPv6 INPUT allow and the host has IPv6 addresses.
+
 Install the recovery supervisor first (the systemd or OpenRC unit in
 [`packaging/`](packaging/); Apply refuses without it), keep a second way in
 (console access) when you change a remote host, and confirm within the

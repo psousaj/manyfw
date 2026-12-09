@@ -1002,6 +1002,12 @@ pub struct DiagnosticPlan {
     /// unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nat_warnings: Vec<String>,
+    /// Warnings of the INPUT default (owner decision, 2026-12-09): a deny
+    /// default closes IPv6 INPUT even for a policy with no IPv6 INPUT allow,
+    /// on a host that has IPv6 addresses (see [`input_default_warnings`]).
+    /// Absent without one, so other plans' JSON is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_warnings: Vec<String>,
 }
 
 /// A service an explicit OUTPUT deny may cut (ADR-0007 4.8).
@@ -2697,6 +2703,38 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         });
         unknowns.push("default action scope is unknown".into());
     }
+    // Owner decision, 2026-12-09: a deny default closes INPUT for BOTH
+    // address families, whatever the families of the policy's INPUT rules
+    // (as the FORWARD default of a v2 deny always did): an IPv4-only policy
+    // closes IPv6 INPUT too, in schema v1 and v2 alike. A family that is
+    // added only by this rule must be one the host can enforce: the same
+    // capability and family-limitation refusals a rule of that family meets
+    // apply, so it is never silently skipped.
+    // (Only once the INPUT scope itself is known: an unknown scope keeps its
+    // own refusal above and plans no default.)
+    if input.policy.default_action == Action::Deny && !managed_scopes.is_empty() {
+        for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+            if !managed_scopes.insert((PacketPath::Input, family)) {
+                continue;
+            }
+            let (name, capability) = match family {
+                AddressFamily::Ipv4 => ("ipv4", backend.capabilities.ipv4),
+                AddressFamily::Ipv6 => ("ipv6", backend.capabilities.ipv6),
+            };
+            require_capability(&mut reasons, &mut unknowns, name, capability);
+            for limitation in backend
+                .family_limitations
+                .get(&family)
+                .into_iter()
+                .flatten()
+            {
+                reasons.push(BlockReason::ObservationIncomplete {
+                    detail: limitation.clone(),
+                });
+                unknowns.push(limitation.clone());
+            }
+        }
+    }
     // A default whose meaning this build does not plan (a hand-built v2
     // reject, or any default under an unsupported version) has no
     // operation; the plan is blocked (see `block_v2_only_policy_constructs`).
@@ -3185,6 +3223,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             .collect::<Vec<_>>(),
     );
     let nat_warnings = srcnat_host_warnings(&operations, &host_snapshot);
+    let input_warnings = input_default_warnings(&operations, &host_snapshot);
     // The required hooks that have no observed foreign chain and rest on the
     // adapter's evidence of a bare hook (a hook the planner refused the
     // evidence of was blocked above); Apply's live recheck needs them.
@@ -3205,6 +3244,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         forward_default_closures,
         output_warnings,
         nat_warnings,
+        input_warnings,
         version: PLAN_VERSION,
         applicability,
         operations,
@@ -5605,6 +5645,67 @@ pub fn srcnat_host_warnings(
         })
         .collect()
 }
+
+/// The warning of an IPv6 INPUT default that no IPv6 allow opens (owner
+/// decision, 2026-12-09): a deny default is planned for both families, so
+/// an IPv4-only policy closes IPv6 INPUT, and an operator who reaches the
+/// host over IPv6 would lose that path. Given when the plan holds the IPv6
+/// INPUT deny default, no IPv6 INPUT allow, and the host has an IPv6 address
+/// other than loopback and link-local (or its addresses are not observed
+/// completely, so that is unknown).
+pub fn input_default_warnings(
+    operations: &[PlanOperation],
+    host: &crate::host::HostNetworkObservation,
+) -> Vec<String> {
+    let default_v6 = operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PlanOperation::SetManagedDefault {
+                path: PacketPath::Input,
+                family: AddressFamily::Ipv6,
+                action: Action::Deny,
+                ..
+            }
+        )
+    });
+    let allow_v6 = operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PlanOperation::EnsureRule {
+                path: PacketPath::Input,
+                family: AddressFamily::Ipv6,
+                action: Action::Allow,
+                ..
+            }
+        )
+    });
+    if !default_v6 || allow_v6 {
+        return Vec::new();
+    }
+    let complete = host.addresses.completeness == crate::host::Completeness::Complete
+        && host.addresses.outcome == crate::host::CollectionOutcome::Complete;
+    let has_ipv6 = host
+        .addresses
+        .records
+        .iter()
+        .any(|record| match record.address {
+            IpAddr::V6(address) => {
+                !address.is_loopback()
+                    && !address.is_unspecified()
+                    && !address.is_multicast()
+                    && (address.segments()[0] & 0xffc0) != 0xfe80
+            }
+            IpAddr::V4(_) => false,
+        });
+    if has_ipv6 || !complete {
+        vec![INPUT_IPV6_CLOSED_WARNING.to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The warning text of [`input_default_warnings`].
+pub const INPUT_IPV6_CLOSED_WARNING: &str = "IPv6 INPUT is closed by the deny default; add an IPv6 rule for SSH if you reach this host over IPv6";
 
 /// This host's IPv4 addresses a NAT entry's derived accept names (#65
 /// stage-4 audit, H2): every observed IPv4 interface address except

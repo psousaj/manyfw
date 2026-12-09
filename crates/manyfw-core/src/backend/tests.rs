@@ -804,13 +804,25 @@ fn planner_golden_input(name: &str) -> PlannerInput {
                     priority: Some(0),
                     present: CapabilityState::Supported,
                 }];
-                observation.resources = vec![ResourceObservation {
-                    name: "manyfw-input-v4".into(),
-                    ownership: Ownership::Manyfw,
-                    path: PacketPath::Input,
-                    family: AddressFamily::Ipv4,
-                    hook: Some(Hook::Input),
-                }];
+                // ManyFW's INPUT chain holds both families: a deny default
+                // closes INPUT for both (owner decision, 2026-12-09), so the
+                // observation names both, as every other golden does.
+                observation.resources = vec![
+                    ResourceObservation {
+                        name: "manyfw-input-v4".into(),
+                        ownership: Ownership::Manyfw,
+                        path: PacketPath::Input,
+                        family: AddressFamily::Ipv4,
+                        hook: Some(Hook::Input),
+                    },
+                    ResourceObservation {
+                        name: "manyfw-input-v6".into(),
+                        ownership: Ownership::Manyfw,
+                        path: PacketPath::Input,
+                        family: AddressFamily::Ipv6,
+                        hook: Some(Hook::Input),
+                    },
+                ];
             } else {
                 observation.hooks = vec![
                     HookObservation {
@@ -1258,10 +1270,31 @@ fn unavailable_ipv6_observation_does_not_taint_ipv4_capability() {
     candidate.capabilities.actions = CapabilityState::Supported;
     candidate.capabilities.interface_matching = CapabilityState::Supported;
     fixture.backend = candidate;
+    // An IPv4-only policy with an allow default is planned: the unavailable
+    // IPv6 observation does not taint IPv4.
+    let mut allow = fixture.clone();
+    allow.policy.default_action = Action::Allow;
     assert_eq!(
-        Planner::plan(&fixture).applicability,
+        Planner::plan(&allow).applicability,
         PlanApplicability::Applicable
     );
+    // A deny default closes INPUT for both families (owner decision,
+    // 2026-12-09), so the family the host cannot enforce is refused with the
+    // same capability and limitation a rule of that family meets, never
+    // silently skipped.
+    let denied = Planner::plan(&fixture);
+    let reasons = blocked_reasons(&denied);
+    assert!(
+        reasons.contains(&BlockReason::Capability {
+            name: "ipv6".into(),
+            state: CapabilityState::Unknown
+        }),
+        "{reasons:?}"
+    );
+    assert!(reasons.iter().any(|reason| matches!(
+        reason,
+        BlockReason::ObservationIncomplete { detail } if detail.contains("permission denied")
+    )));
 }
 
 #[test]

@@ -49,6 +49,14 @@
       "SetManagedDefault": {
         "action": "Deny",
         "path": "input",
+        "family": "ipv4",
+        "managed_resource": "manyfw-input-v4"
+      }
+    },
+    {
+      "SetManagedDefault": {
+        "action": "Deny",
+        "path": "input",
         "family": "ipv6",
         "managed_resource": "manyfw-input-v6"
       }
