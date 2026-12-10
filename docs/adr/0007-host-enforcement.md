@@ -1,6 +1,14 @@
 # Host enforcement: Apply on authorized real hosts with a RouterOS-style policy
 
-**Status: Proposed (2026-12-04).** Tracks [#65](https://github.com/psousaj/manyfw/issues/65).
+**Status: Accepted (owner decision, 2026-12-10).** Proposed 2026-12-04. Tracks [#65](https://github.com/psousaj/manyfw/issues/65).
+Accepted with the KVM evidence of run 48446287139 on `1d0ee88` (every suite,
+all six production-recovery shards and the union gate green) and a clean final
+Architecture/Security audit by a same-family reviewer under the owner-approved
+exception (the cross-family reviewer was unavailable). Deferred by owner
+decision and tracked as follow-up issues: automatic lockout protection (§2 /
+stage 7), boot restore with `enable`/`disable`/`status`, the VPS-like KVM
+suite, and the deadline check after the bundle review. Release through the
+version-bump trigger (#59) follows the merge.
 Once accepted, this ADR replaces the guest-only *scope* of
 [ADR-0005](0005-scoped-experimental-nftables-apply.md). It keeps every
 transaction, recovery, ownership and conflict mechanism of ADR-0004, ADR-0005
