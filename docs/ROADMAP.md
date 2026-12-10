@@ -1,8 +1,9 @@
 # Roadmap and release gates
 
-The latest published release is **v0.4.0**, Experimental Guarded Enforcement:
-its Apply ran only in marked disposable KVM guests (lifted by owner decision
-on 2026-12-09, unreleased). The
+The latest published release is **v0.5.0**, Experimental Host Enforcement
+([#65](https://github.com/psousaj/manyfw/issues/65), ADR-0007): Apply runs on
+real hosts behind `--experimental`. v0.4.0 (Experimental Guarded Enforcement)
+ran Apply only in marked disposable KVM guests. The
 [v0.2.0 GitHub Release](https://github.com/psousaj/manyfw/releases/tag/v0.2.0)
 was published on 2026-11-05 from commit `07cbf3e`, and the
 [v0.3.0 release](https://github.com/psousaj/manyfw/releases/tag/v0.3.0) was
@@ -49,6 +50,24 @@ Release publication passed artifact build, checksum, and packaged smoke-test
 gates. v0.3.0 remains read-only and does not include or authorize
 `apply`; the bounded loopback UDP verdict fixture is not evidence of external
 reachability or complete behavior for every firewall manager and packet path.
+
+## v0.5.0 — Experimental Host Enforcement (published)
+
+Delivered by [#65](https://github.com/psousaj/manyfw/issues/65) in
+[PR #71](https://github.com/psousaj/manyfw/pull/71) (ADR-0007, accepted by the
+owner on 2026-12-10). Released from `main` with candidate KVM evidence on the
+merge commit (every suite, all six production-recovery shards and the union
+gate green) and a clean final Architecture/Security audit (same-family, under
+an owner-approved exception).
+
+- [x] Policy schema v2: RouterOS-style selectors, INPUT/FORWARD/OUTPUT, IPv4 NAT in ManyFW's own chains
+- [x] `docker:` sources through owned timed set pairs kept add-only by `manyfw docker-sync`
+- [x] One-step `plan -f POLICY --observe` and `apply -f POLICY` with `--dry-run`
+- [x] Apply on real hosts behind `--experimental` (owner decision, 2026-12-09)
+- [x] Deny default closes INPUT for IPv4 and IPv6 (DHCPv6 client accepted)
+- [ ] Automatic lockout protection ([#67](https://github.com/psousaj/manyfw/issues/67)); until then confirm from a new connection
+- [ ] Boot restore, `enable`/`disable`/`status` ([#68](https://github.com/psousaj/manyfw/issues/68))
+- [ ] VPS-like KVM evidence suite ([#69](https://github.com/psousaj/manyfw/issues/69))
 
 ## v0.4.0 — Experimental Guarded Enforcement (published)
 
