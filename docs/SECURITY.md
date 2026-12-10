@@ -325,7 +325,9 @@ and router advertisements, and **DHCPv6 server replies** (`ip6 saddr fe80::/10
 udp sport 547 udp dport 546`, owner decision 2026-12-09, as firewalld's
 `dhcpv6-client`): a host that takes its IPv6 address by DHCPv6 keeps it. That
 accept admits packets from any link-local source to the client port, nothing
-else (no other port, no global source).
+else (no other port, no global source), including on-link containers on a Docker
+bridge; it runs before the policy's own rules, so like the ICMPv6 exceptions it
+overrides an explicit deny of UDP 546 from link-local sources.
 
 Residual risks, stated plainly. It is experimental software on a machine you
 may care about:

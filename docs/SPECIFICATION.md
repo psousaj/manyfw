@@ -553,8 +553,8 @@ whatever the families of the policy's INPUT rules, as the FORWARD default of a
 v2 deny always was: an IPv4-only policy closes IPv6 INPUT. Each family gets
 what its default needs (v2: the connection state with established/related,
 invalid and loopback, and the ICMPv6 neighbour-discovery and DHCPv6 client accepts for IPv6; v1:
-the default's own exceptions); the emitted rules change only by the added
-IPv6 default operations. A family the host cannot enforce (`ipv6` capability
+the default's own exceptions, now including the same DHCPv6 client accept); the emitted rules change only by the added
+IPv6 default operations and that DHCPv6 accept, which is new ingress for v1 too. A family the host cannot enforce (`ipv6` capability
 unsupported or unknown, or a limitation of the IPv6 observation) is refused
 like a rule of that family would be, never silently skipped. An allow default
 plans none of this. The same plan carries the warning

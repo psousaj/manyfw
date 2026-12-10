@@ -214,7 +214,10 @@ Current limits:
   --input` and the integration harness work);
 - upgrade only with no pending transaction: Apply refuses a recovery worker
   of another build, and a pending transaction from another build is not
-  rolled back automatically (`manyfw recover --rollback <id>` still works).
+  rolled back automatically (`manyfw recover --rollback <id>` still works);
+- after upgrading, re-apply the policy: a table confirmed by an earlier build
+  lacks the DHCPv6 client accept, so `forward-check` reports `unknown` and
+  `docker-sync` renews nothing until it is re-applied (both fail closed).
 
 The reasoning and evidence are in
 [ADR-0005](docs/adr/0005-scoped-experimental-nftables-apply.md),
