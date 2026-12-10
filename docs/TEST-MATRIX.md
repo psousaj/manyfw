@@ -1069,6 +1069,16 @@ validator); confirm from a new connection (H1): `the_operator_is_told_where_to_c
 (`confirm --help`, both reviews, the report's `confirm_instructions`, the bundle's IPv6 warning before the start, L1),
 the apply-report golden, and in `test_observed_plan.py` the review and report checks; `watch_refuses_an_executable_other_users_could_replace` (L2).
 
+KVM run 48438977300 (907be98) follow-up (needs a KVM re-run, not yet run): a bundle Apply's review is
+printed at the runner's last guard, never ahead of a refusal
+(`the_before_submit_notice_runs_once_at_the_last_guard_and_never_for_a_refusal`,
+`a_bundle_review_is_written_only_at_the_last_guard_and_a_policy_review_before_the_start`,
+`a_refused_command_ends_stderr_with_one_json_diagnostic_and_prints_no_review`); the harness reads the
+diagnostic from the last non-empty stderr line and the report from stdout
+(`test_harness_contracts.py::ApplyStreamContractTests`), and the OpenRC firewall-loss probe has a hard
+ceiling (`vm_ssh_bounded`; root cause: an attempt that began just before the rule landed stalled until the
+rollback and read as reachable).
+
 Stage-6 re-audit follow-ups (local coverage): `plan_observe_needs_the_experimental_opt_in_before_it_observes_anything` and `plan_observe_argument_matrix` (the gate of `plan --observe`), `the_probe_table_is_created_exclusively_first_and_once` and, in `test_nft_check_batches.py`, `test_the_probe_creates_its_table_exclusively_and_first` / `test_the_probe_never_adds_or_deletes_its_table_or_creates_it_twice` (probe grammar), `test_no_fault_is_ever_injected_into_a_check_only_call` with its control `test_the_same_faults_still_fire_on_a_real_submission` and `test_a_flush_on_the_command_line_is_logged_as_one_locked_record_per_log` (shim), `ContainerIdTests`, `ReviewAndTableNameTests` and `DryRunOrderTests` in `test_observed_plan.py` (helper), and `only_a_missing_program_is_unavailable_and_other_spawn_errors_limit_the_family`.
 
 The `observed-apply` judgements are `lib/observed-plan.py`, tested offline by

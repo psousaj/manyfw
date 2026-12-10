@@ -1747,3 +1747,81 @@ fn linux_clock_reads_boot_scoped_monotonic_time() {
     assert!(reading.wall_clock_seconds > 0);
     assert!(reading.monotonic_seconds > 0);
 }
+
+/// The notice of `with_before_submit` runs at the backend's last guard: once,
+/// after every pre-mutation check, immediately before the change is
+/// submitted; never for a transaction refused before that, and its own
+/// failure refuses the transaction before any mutation.
+#[test]
+fn the_before_submit_notice_runs_once_at_the_last_guard_and_never_for_a_refusal() {
+    use std::sync::atomic::AtomicUsize;
+    let notices = Arc::new(AtomicUsize::new(0));
+    let notice = |count: &Arc<AtomicUsize>| -> BeforeSubmit {
+        let count = count.clone();
+        Box::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+    };
+    // An Apply that goes through: the notice ran once, before the change.
+    let backend = Backend::new();
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        Arc::new(MemoryStore::default()),
+        TestClock::at(100),
+        TestTokens,
+    )
+    .with_before_submit(notice(&notices));
+    runner.start(plan("notified")).unwrap();
+    assert_eq!(notices.load(Ordering::Relaxed), 1);
+    assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 1);
+
+    // A backend refusal before the guard: no notice, no change.
+    notices.store(0, Ordering::Relaxed);
+    let backend = Backend::new();
+    backend
+        .refuse_before_mutation
+        .store(true, Ordering::Relaxed);
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        Arc::new(MemoryStore::default()),
+        TestClock::at(100),
+        TestTokens,
+    )
+    .with_before_submit(notice(&notices));
+    assert!(runner.start(plan("refused")).is_err());
+    assert_eq!(notices.load(Ordering::Relaxed), 0);
+
+    // An invalid plan, refused before the backend is asked anything.
+    let runner = TransactionRunner::new(
+        Backend::new(),
+        Arc::new(MemoryStore::default()),
+        TestClock::at(100),
+        TestTokens,
+    )
+    .with_before_submit(notice(&notices));
+    let mut invalid = plan("invalid");
+    invalid.ownership_fingerprint.clear();
+    assert!(runner.start(invalid).is_err());
+    assert_eq!(notices.load(Ordering::Relaxed), 0);
+
+    // The notice failing (a review that cannot be written) refuses before any
+    // mutation: nothing applied, the transaction failed.
+    let backend = Backend::new();
+    let store = Arc::new(MemoryStore::default());
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        store.clone(),
+        TestClock::at(100),
+        TestTokens,
+    )
+    .with_before_submit(Box::new(|| {
+        Err(TransactionError::Backend("cannot write the review".into()))
+    }));
+    assert!(runner.start(plan("unwritable")).is_err());
+    assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        store.load("unwritable").unwrap().unwrap().state,
+        TransactionState::Failure
+    );
+}

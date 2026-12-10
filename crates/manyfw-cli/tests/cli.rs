@@ -866,6 +866,83 @@ fn no_guest_marker_is_needed_only_the_opt_in_and_root() {
     assert!(stderr.contains("--experimental"), "{stderr}");
 }
 
+/// The stderr contract of Apply, confirm, recovery and docker-sync (KVM run
+/// 48438977300: review lines before a refusal broke consumers that parsed the
+/// whole of stderr as the diagnostic): human lines may precede, but a refused
+/// command ends its stderr with exactly ONE structured JSON diagnostic as the
+/// last non-empty line, its stdout stays empty (a report is pure JSON only on
+/// success), and no review is printed for a refusal.
+#[test]
+fn a_refused_command_ends_stderr_with_one_json_diagnostic_and_prints_no_review() {
+    // SAFETY: geteuid reads the calling process' effective UID.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for (args, stage) in [
+        (
+            vec!["apply", "-f", "/nonexistent.json", "--experimental"],
+            "apply_or_recovery",
+        ),
+        (
+            vec![
+                "apply",
+                "-f",
+                "../../examples/manyfw-v2.toml",
+                "--experimental",
+            ],
+            "apply_or_recovery",
+        ),
+        (
+            vec![
+                "apply",
+                "-f",
+                "/nonexistent.json",
+                "--experimental",
+                "--dry-run",
+            ],
+            "apply_dry_run",
+        ),
+        (vec!["confirm", "mfw-none"], "apply_or_recovery"),
+        (
+            vec!["recover", "--rollback", "mfw-none"],
+            "apply_or_recovery",
+        ),
+        (vec!["docker-sync", "--watch"], "docker_sync"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+            .args(&args)
+            .output()
+            .expect("run manyfw");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{args:?}: stdout is not empty");
+        assert!(!stderr.contains("review:"), "{args:?}: {stderr}");
+        let last = stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default();
+        let diagnostic: serde_json::Value = serde_json::from_str(last).unwrap_or_else(|error| {
+            panic!("{args:?}: the last line is not JSON ({error}): {stderr}")
+        });
+        assert_eq!(diagnostic["status"], "error", "{args:?}");
+        assert_eq!(diagnostic["stage"], stage, "{args:?}");
+        assert!(diagnostic["diagnostic"].is_string(), "{args:?}");
+        // Exactly one: no other line of stderr is a diagnostic.
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .is_ok_and(|value| value.get("diagnostic").is_some())
+                })
+                .count(),
+            1,
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
 /// The product and its packaging carry no trace of the guest marker or the
 /// KVM check (the KVM harness keeps its own marker for its own bookkeeping).
 #[test]

@@ -144,6 +144,14 @@ nft-flowtable-offload-refusal iptables-legacy-active-refusal'''.split())
     return names
 
 
+def diagnostic_of(stderr):
+    """The structured diagnostic of a refused Apply: the LAST non-empty line of
+    its stderr, one JSON object (human review lines may precede it; KVM run
+    48438977300 broke on reading the whole of stderr as JSON)."""
+    lines = [line for line in stderr.splitlines() if line.strip()]
+    return json.loads(lines[-1])['diagnostic'] if lines else ''
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -432,7 +440,7 @@ def archive_evidence(data, results):
     for name in foreign_drop_refusals:
         value = cases[name]
         try:
-            error = json.loads(value.get('error', ''))['diagnostic']
+            error = diagnostic_of(value.get('error', ''))
         except (json.JSONDecodeError, KeyError, TypeError):
             error = ''
         if error.startswith('backend: '):
@@ -465,7 +473,7 @@ def archive_evidence(data, results):
         )
     legacy = cases['iptables-legacy-active-refusal']
     try:
-        legacy_diagnostic = json.loads(legacy.get('error', ''))['diagnostic']
+        legacy_diagnostic = diagnostic_of(legacy.get('error', ''))
     except (json.JSONDecodeError, KeyError, TypeError):
         legacy_diagnostic = ''
     if legacy_diagnostic.startswith('backend: '):
@@ -506,7 +514,7 @@ def archive_evidence(data, results):
         name = f'iptables-nft-{family}-DROP'
         refusal = cases.get(name + '-refusal', {})
         try:
-            diagnostic = json.loads(refusal.get('error', ''))['diagnostic']
+            diagnostic = diagnostic_of(refusal.get('error', ''))
         except (json.JSONDecodeError, KeyError, TypeError):
             diagnostic = ''
         require(

@@ -1651,7 +1651,24 @@ there is no repository-relative default policy path.
   additions to those JSON reports: byte-identity covers the planner's artifacts
   and the emitted rules, not the reports, and the golden
   `crates/manyfw-cli/tests/golden/apply-report-bundle.json` shows an old
-  bundle's report with just those two fields added.
+  bundle's report with just those two fields added (and `confirm_instructions`,
+  added by the stage-6 final audit).
+
+  **Streams (a contract the KVM harness tests).** `apply`, `apply --dry-run`,
+  `confirm`, `recover` and `docker-sync` write **stdout: one pure JSON object on
+  success and nothing on a refusal**; **stderr: human lines (the review, the
+  warnings, one structured `{"output_warnings": ...}` line) and, on a failure,
+  the structured diagnostic `{"status": "error", "stage": ..., "diagnostic":
+  ...}` as the last non-empty line, exactly one**. A consumer reads stdout as
+  the report and the last non-empty stderr line as the diagnostic; it never
+  parses all of stderr. For a **policy** Apply the review is printed and flushed
+  before the transaction starts (so a refusal after it ends stderr with the
+  review and then the one diagnostic). For a **bundle** Apply (reviewed when it
+  was planned) the review (the OUTPUT warnings, the plan's IPv6 INPUT warning
+  and `review: confirm: ...`, where to confirm from) is printed only after
+  every pre-mutation check has passed, at the transaction runner's last guard,
+  immediately before the batch is submitted: a refused bundle Apply prints no
+  review, only the diagnostic.
 - `manyfw bind --file <planner-bundle.json> [--output <path>]` is read-only. It
   checks that the bundle is current with its input, reads the ManyFW-owned
   `inet manyfw` table (verifying its marker), and records its canonical

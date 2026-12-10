@@ -409,7 +409,9 @@ vm_ssh sudo sh -c 'nohup sh -c '\''for i in $(seq 1 55); do printf "probe=%s tim
 ssh_lost=no
 consecutive_failures=0
 for attempt in $(seq 1 35); do
-    if vm_ssh true >/dev/null 2>&1; then
+    # Bounded: an attempt that began just before the rule landed would stall
+    # until the rollback and read as "reachable" (see vm_ssh_bounded).
+    if vm_ssh_bounded 4 true >/dev/null 2>&1; then
         consecutive_failures=0
         printf 'attempt=%s status=reachable\n' "$attempt" >>"$evidence/ssh-loss-probes.log"
     else
@@ -424,7 +426,7 @@ done
 printf 'peer=%s\nsource=QEMU user-mode networking\n' "$ssh_source" >"$evidence/ssh-loss-observed.txt"
 ssh_restored=no
 for attempt in $(seq 1 45); do
-    if vm_ssh true >/dev/null 2>&1; then ssh_restored=yes; break; fi
+    if vm_ssh_bounded 5 true >/dev/null 2>&1; then ssh_restored=yes; break; fi
     sleep 1
 done
 [[ "$ssh_restored" == yes ]] || die 'OpenRC recovery did not restore SSH management connectivity'

@@ -417,6 +417,48 @@ fn the_operator_is_told_where_to_confirm_from_and_a_bundle_shows_the_ipv6_warnin
     );
 }
 
+/// KVM run 48438977300: a bundle Apply's review is written only at the
+/// runner's last guard (after every pre-mutation check, immediately before the
+/// batch is submitted), never ahead of a refusal; a policy Apply's review
+/// precedes the start (M3 of the cross-family audit). A write failure refuses
+/// before any change.
+#[test]
+fn a_bundle_review_is_written_only_at_the_last_guard_and_a_policy_review_before_the_start() {
+    let source = include_str!("main.rs");
+    assert!(
+        source.contains("runner.with_before_submit(Box::new(move ||"),
+        "the bundle review is not the runner's before-submit notice"
+    );
+    assert!(source.contains("(runner, policy_review_lines(&bundle, &warnings))"));
+    assert!(source.contains("let lines = bundle_review_lines(&bundle, &output_lines);"));
+    // The notice writes the lines, one structured line, and flushes; for no
+    // lines it writes nothing.
+    let mut out = Vec::new();
+    super::write_review(
+        &mut out,
+        &["warning: a".to_owned(), "review: confirm: b".to_owned()],
+        Some(serde_json::json!({"output_warnings": []})),
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "warning: a\nreview: confirm: b\n{\"output_warnings\":[]}\n"
+    );
+    let mut out = Vec::new();
+    super::write_review(&mut out, &[], Some(serde_json::json!({}))).unwrap();
+    assert!(out.is_empty());
+    struct Broken;
+    impl std::io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("closed"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    assert!(super::write_review(&mut Broken, &["x".to_owned()], None).is_err());
+}
+
 #[test]
 fn bind_refuses_rebinding_and_stale_bundles() {
     let unbound = serde_json::to_vec(&planner_bundle()).unwrap();

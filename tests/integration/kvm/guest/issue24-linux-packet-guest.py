@@ -13,6 +13,14 @@ import threading
 import time
 
 
+def diagnostic_of(stderr):
+    """The structured diagnostic of a refused Apply: stderr is human review or
+    warning lines, then ONE JSON object as the last non-empty line (KVM run
+    48438977300: reading the whole of stderr as JSON broke on a review)."""
+    lines = [line for line in stderr.splitlines() if line.strip()]
+    return json.loads(lines[-1])['diagnostic'] if lines else None
+
+
 # The planner's note on a finding of the local-origin path whose family's
 # local sources are unknown, appended to the finding's detail. Kept in sync
 # with `local_sources_note` in crates/manyfw-core/src/backend/paths.rs (the
@@ -501,7 +509,7 @@ class Suite:
         assert plan_diagnostic['code'] == 'foreign_drop_conflict', plan_diagnostic
 
         evidence = self.apply(data, name, refusal=True)
-        error = json.loads(evidence['error'])['diagnostic']
+        error = diagnostic_of(evidence['error'])
         for expected_detail in (
             'allow rule issue24-packet',
             'table m24foreign',
@@ -1101,7 +1109,7 @@ class Suite:
                     name = f'iptables-nft-{family}-{verdict}'
                     if verdict == 'DROP':
                         refusal = self.apply(data, name+'-refusal', refusal=True)
-                        diagnostic = json.loads(refusal['error'])['diagnostic']
+                        diagnostic = diagnostic_of(refusal['error'])
                         assert 'table filter chain INPUT hook Input' in diagnostic, diagnostic
                         assert 'resolve the foreign rule in its owning tool' in diagnostic, diagnostic
                         after = self.ns('m24target', tool, '-S').stdout

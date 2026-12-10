@@ -1487,12 +1487,18 @@ impl DomainLocks {
     }
 }
 
+/// Runs once the transaction has passed every pre-mutation check, as the
+/// last thing before the backend submits its change (see
+/// [`TransactionRunner::with_before_submit`]).
+pub type BeforeSubmit = Box<dyn Fn() -> Result<()> + Send + Sync>;
+
 pub struct TransactionRunner<B, S, C, T> {
     backend: B,
     store: S,
     clock: C,
     tokens: T,
     locks: Arc<DomainLocks>,
+    before_submit: Option<BeforeSubmit>,
 }
 
 /// A recovery-only process boundary. It owns the durable store and backend
@@ -1542,7 +1548,20 @@ where
             clock,
             tokens,
             locks: Arc::new(DomainLocks::default()),
+            before_submit: None,
         }
+    }
+
+    /// A notice that runs at the backend's last guard: after the persisted
+    /// record, the checkpoint, the arming, the ownership recheck, the
+    /// backend's own admission and revalidation and the confirmation
+    /// deadline check have all passed, immediately before the first change is
+    /// submitted (never for an Apply refused earlier). An error refuses the
+    /// transaction before any mutation, like the deadline guard.
+    #[must_use]
+    pub fn with_before_submit(mut self, notice: BeforeSubmit) -> Self {
+        self.before_submit = Some(notice);
+        self
     }
 
     pub fn start(&self, plan: TransactionPlan) -> Result<ConfirmationToken> {
@@ -1739,7 +1758,10 @@ where
         let report = match self
             .backend
             .apply_record(&record, persisted_artifact.as_ref(), &|| {
-                self.require_unexpired_deadline(&record)
+                self.require_unexpired_deadline(&record)?;
+                self.before_submit
+                    .as_ref()
+                    .map_or(Ok(()), |notice| notice())
             }) {
             Ok(report) => report,
             // Nothing was changed: fail like any other pre-mutation refusal

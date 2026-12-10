@@ -958,18 +958,32 @@ fn run_apply(
     // even when Apply then fails or is interrupted (#65 stage-3 audit,
     // item 7); the success report repeats them.
     // A plan the product made from a policy is reviewed in full before it
-    // is started (M3 of the cross-family audit); a bundle file was reviewed
-    // when it was planned, so only the OUTPUT warnings precede its start.
-    // The bundle's own warnings that matter before the commit are shown for
-    // a bundle too: the IPv6 INPUT default no IPv6 allow opens (owner
-    // decision, 2026-12-09), and where to confirm from.
-    let review = if plan_source == "policy" {
-        policy_review_lines(&bundle, &warnings)
-    } else {
-        bundle_review_lines(&bundle, &output_lines)
-    };
+    // is started (M3 of the cross-family audit): nobody reviewed a bundle
+    // file made from it. A bundle was reviewed when it was planned, so its
+    // review (the OUTPUT warnings, the plan's IPv6 INPUT warning, where to
+    // confirm from) is printed only once every pre-mutation admission check
+    // has passed, immediately before the batch is submitted: a refused bundle
+    // Apply prints no review, only the one JSON diagnostic as the last line of
+    // stderr (the contract `docs/SPECIFICATION.md` states: human review lines,
+    // then the structured diagnostic last; consumers read the last line).
     let structured = (!output_lines.is_empty() && !output_warnings.is_empty())
         .then(|| serde_json::json!({ "output_warnings": &output_warnings }));
+    let (runner, review) = if plan_source == "policy" {
+        (runner, policy_review_lines(&bundle, &warnings))
+    } else {
+        let lines = bundle_review_lines(&bundle, &output_lines);
+        let structured = structured.clone();
+        let runner = runner.with_before_submit(Box::new(move || {
+            write_review(&mut std::io::stderr().lock(), &lines, structured.clone()).map_err(
+                |error| {
+                    manyfw_core::transaction::TransactionError::Backend(format!(
+                        "cannot write Apply's review: {error}"
+                    ))
+                },
+            )
+        }));
+        (runner, Vec::new())
+    };
     let confirmation =
         start_after_review(&mut std::io::stderr().lock(), &review, structured, || {
             // A step of docker-sync (a short, exclusive hold of the
@@ -1174,16 +1188,27 @@ fn start_after_review<T>(
     structured: Option<serde_json::Value>,
     start: impl FnOnce() -> Result<T, Box<dyn std::error::Error>>,
 ) -> Result<T, Box<dyn std::error::Error>> {
-    if !lines.is_empty() {
-        for line in lines {
-            writeln!(stderr, "{line}")?;
-        }
-        if let Some(structured) = structured {
-            writeln!(stderr, "{structured}")?;
-        }
-        stderr.flush()?;
-    }
+    write_review(stderr, lines, structured)?;
     start()
+}
+
+/// Writes the review `lines` (and one structured JSON line, if any) and
+/// flushes. Nothing is written for no lines.
+fn write_review(
+    stderr: &mut dyn std::io::Write,
+    lines: &[String],
+    structured: Option<serde_json::Value>,
+) -> std::io::Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    for line in lines {
+        writeln!(stderr, "{line}")?;
+    }
+    if let Some(structured) = structured {
+        writeln!(stderr, "{structured}")?;
+    }
+    stderr.flush()
 }
 
 /// What an operator must see before Apply submits a plan the product made

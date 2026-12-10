@@ -135,6 +135,23 @@ vm_ssh() {
     ssh "${SSH_OPTIONS[@]}" "$GUEST_USER@127.0.0.1" "$remote"
 }
 
+# One SSH command with a HARD ceiling (`vm_ssh_bounded SECONDS COMMAND...`): a
+# hang is a failure (status 124). OpenSSH's ConnectTimeout bounds the TCP
+# connect and the banner, not a handshake that began just before a firewall
+# change landed: such an attempt stalls until the rule goes away (KVM run
+# 48438977300, OpenRC: the first probe inside the 24-second window hung to its
+# end, returned success after the rollback, and the loss was "not observed").
+# Probes that must DETECT a loss use this, never the unbounded `vm_ssh`.
+vm_ssh_bounded() {
+    local hard_timeout=$1 remote
+    shift
+    [[ "$hard_timeout" =~ ^[1-9][0-9]*$ ]] || return 2
+    ssh_options
+    printf -v remote '%q ' "$@"
+    LC_ALL=C timeout --kill-after=1s "${hard_timeout}s" \
+        ssh "${SSH_OPTIONS[@]}" "$GUEST_USER@127.0.0.1" "$remote"
+}
+
 # Runs `apt-get <args>` in the guest, retried: the Ubuntu mirrors sync
 # underneath a run ("File has unexpected size ... Mirror sync in progress?"),
 # which a later attempt does not hit. apt retries its own downloads
