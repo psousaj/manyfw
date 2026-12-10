@@ -7,13 +7,14 @@ exposes and why (`audit`, `explain`), and is designed to coexist with Docker,
 UFW and firewalld instead of overwriting their rules.
 
 > **Status.** The latest release,
-> [v0.4.0](https://github.com/psousaj/manyfw/releases/tag/v0.4.0), adds an
-> opt-in **experimental** Apply (`--experimental`) that changes the host
-> firewall, behind a confirmation deadline with automatic rollback; the rest
-> of ManyFW is read-only (v0.3.0 and earlier never change firewall rules).
-> v0.4.0 restricted Apply to marked disposable QEMU/KVM guests; that
-> restriction was lifted by the owner on 2026-12-09 and is not in a release
-> yet. It is experimental software: read [Experimental Apply](#experimental-apply)
+> [v0.5.0](https://github.com/psousaj/manyfw/releases/tag/v0.5.0), runs the
+> opt-in **experimental** Apply (`--experimental`) on real hosts such as a VPS:
+> a RouterOS-style policy (schema v2: INPUT, FORWARD, OUTPUT, IPv4 NAT,
+> `docker:` sources) planned from the live host in one step
+> (`plan -f manyfw.toml --observe`, `apply -f manyfw.toml`), behind a
+> confirmation deadline with automatic rollback; the rest of ManyFW is
+> read-only (v0.3.0 and earlier never change firewall rules; v0.4.0 restricted
+> Apply to marked disposable QEMU/KVM guests). It is experimental software: read [Experimental Apply](#experimental-apply)
 > and the [security model](docs/SECURITY.md) before using it on a host you care
 > about.
 
@@ -61,7 +62,7 @@ resolves (it warns if an older copy shadows the new one). It only replaces a
 previous ManyFW binary. Review the script before piping it to a shell.
 
 ```sh
-bash scripts/install.sh 0.4.0                  # a specific release
+bash scripts/install.sh 0.5.0                  # a specific release
 bash scripts/install.sh --uninstall            # remove only the binary
 bash scripts/install.sh --user                 # ~/.local/bin, no sudo
 bash scripts/install.sh --dir "$HOME/bin"      # another directory, no sudo
@@ -97,8 +98,8 @@ paths, upstream security groups and other firewall managers.
 
 ## Experimental Apply
 
-Available since v0.4.0. This section describes `main`; the conflict analysis
-below (#55) is newer than v0.4.0 and ships in the next release. It is opt-in
+Available since v0.4.0; on real hosts since v0.5.0. This section describes
+`main`. It is opt-in
 (`--experimental`) and refuses to run unless all of these hold:
 
 - root. ManyFW never elevates itself: run `sudo manyfw …` using the root-owned copy from the
