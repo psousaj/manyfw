@@ -1,5 +1,6 @@
 {
   "composition": "INPUT and FORWARD: drops are terminal for packets reaching their hook; accepts do not override foreign drops or guarantee reachability",
+  "confirm_instructions": "confirm only from a NEW connection opened after Apply (for example `ssh -o ControlPath=none -o ControlMaster=no <host>`), never from the session that ran Apply, a tmux or screen inside it, or an SSH ControlMaster; ManyFW does not check where a confirmation comes from, and confirming from a session the new rules cut makes a lockout permanent; if the new connection fails, do not confirm: the change rolls back at the deadline",
   "confirmation_token": "TOKEN-FOR-THE-GOLDEN",
   "deadline_seconds": 60,
   "environment": "host",

@@ -43,6 +43,10 @@ pub(super) const INPUT_ESTABLISHED: &str = "manyfw-exception-v1-established-rela
 pub(super) const INPUT_INVALID: &str = "manyfw-exception-v2-invalid";
 pub(super) const INPUT_LOOPBACK: &str = "manyfw-exception-v1-loopback";
 pub(super) const INPUT_ICMPV6: &str = "manyfw-exception-v1-icmpv6-control";
+/// The DHCPv6 client accept of the IPv6 INPUT baseline (owner decision,
+/// 2026-12-09; `chains-v12`): server replies from a link-local address, as
+/// firewalld's `dhcpv6-client` does.
+pub(super) const INPUT_DHCPV6: &str = "manyfw-exception-v1-dhcpv6-client";
 pub(super) const FORWARD_ESTABLISHED: &str = "manyfw-forward-exception-v1-established-related";
 pub(super) const FORWARD_INVALID: &str = "manyfw-forward-exception-v2-invalid";
 pub(super) const EXEMPTION_PREFIX: &str = "manyfw-exemption-v2-";
@@ -721,6 +725,7 @@ pub(super) fn owned_rules(plan: &TransactionPlan) -> TxResult<Vec<OwnedRule>> {
     ];
     if ipv6_input {
         rules.push(exception(INPUT_ICMPV6)?);
+        rules.push(exception(INPUT_DHCPV6)?);
     }
     let chain_rules = |chain: &'static str, list: Vec<(String, Value)>| {
         list.into_iter()
@@ -789,6 +794,7 @@ pub(super) fn listed_rule_matches(actual: &Value, expected: &OwnedRule) -> bool 
         }
         INPUT_INVALID | FORWARD_INVALID => verified_invalid_expression(actual),
         INPUT_ICMPV6 => verified_icmpv6_control_expression(actual),
+        INPUT_DHCPV6 => super::verified_dhcpv6_client_expression(actual),
         comment if comment.starts_with(EXEMPTION_PREFIX) => {
             verified_exemption_expression(actual, &expected.expr)
         }

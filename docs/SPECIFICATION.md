@@ -537,9 +537,10 @@ family); its presence selects the v2 layout of `inet manyfw`, both chains
 `policy accept` base chains at priority -300, in RouterOS order:
 
 - input: `ct state established,related accept`, `ct state invalid drop`,
-  `iifname "lo" accept`, the ICMPv6 neighbour-discovery accept (with an IPv6
-  input scope), the rules in priority order (first match wins), then the
-  family-scoped default;
+  `iifname "lo" accept`, the ICMPv6 neighbour-discovery accept and the DHCPv6
+  client accept (`ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept`,
+  owner decision 2026-12-09, `chains-v12`; both with an IPv6 input scope), the
+  rules in priority order (first match wins), then the family-scoped default;
 - forward (when the plan has a FORWARD rule or default):
   `ct state established,related accept`, `ct state invalid drop`, the rules
   in priority order, then, with a deny default, per family the ingress
@@ -551,7 +552,7 @@ family); its presence selects the v2 layout of `inet manyfw`, both chains
 whatever the families of the policy's INPUT rules, as the FORWARD default of a
 v2 deny always was: an IPv4-only policy closes IPv6 INPUT. Each family gets
 what its default needs (v2: the connection state with established/related,
-invalid and loopback, and the ICMPv6 neighbour-discovery accept for IPv6; v1:
+invalid and loopback, and the ICMPv6 neighbour-discovery and DHCPv6 client accepts for IPv6; v1:
 the default's own exceptions); the emitted rules change only by the added
 IPv6 default operations. A family the host cannot enforce (`ipv6` capability
 unsupported or unknown, or a limitation of the IPv6 observation) is refused
@@ -652,7 +653,8 @@ the owned-table ownership check accept the v2 layout (and only with its
 forward invalid drop present may a forward chain hold accepts, exemptions,
 or defaults). A checkpoint carrying any v2 rule must hold the emitted order
 whole: input established/related, invalid, loopback, at most one ICMPv6
-accept, the rules, then one default per family; forward established/related,
+accept (then, with it, at most one DHCPv6 client accept; a table of an earlier
+build has none and is restored as it was), the rules, then one default per family; forward established/related,
 invalid, the rules, the exemptions, then the defaults, with exactly one
 exemption and one default for each family with a FORWARD default. A deny
 default is one layout: while any input default survives, the forward chain
@@ -703,7 +705,7 @@ links, allow bridges and targets, the INPUT derivation on live routes, the
 publications; not yet a NAT entry's live target delivery and forwarding,
 which Apply checks and `status`, #65 stage 8, will) and reports `drifted`, or `unknown` when one cannot be read;
 it never reports `in_sync` for one it did not check. Owned tables in this
-layout are a new recovery semantics (`publication-v1+fence-v1+chains-v11`;
+layout are a new recovery semantics (`publication-v1+fence-v1+chains-v12`;
 `chains-v2` was the stage-2 build before its audit, `chains-v3` the build
 before a v2 allow could exclude its DNAT's ingress bridge, `chains-v4` the
 build before the output chain (#65 stage 3), `chains-v5` the build
@@ -869,7 +871,7 @@ operation in another resource, an OUTPUT scope without its connection state
 (or connection state without an OUTPUT rule), and an OUTPUT default. The live chain-ordering
 check counts ManyFW's own output chain on the OUTPUT hook. Owned tables
 with an output chain are recovery semantics `chains-v5` (`chains-v7` since
-#65 stage 4 and its audit, `chains-v8` since stage 5, `chains-v9` since its KVM fix, `chains-v10` since the audit's element timeout, `chains-v11` since the owner decision that makes every source a pair of sets).
+#65 stage 4 and its audit, `chains-v8` since stage 5, `chains-v9` since its KVM fix, `chains-v10` since the audit's element timeout, `chains-v11` since the owner decision that makes every source a pair of sets, `chains-v12` since the DHCPv6 client accept of the IPv6 INPUT baseline).
 
 ### NAT (ADR-0007 4.7; #65 stage 4)
 
@@ -1014,7 +1016,7 @@ ipv4` where a later match or statement implies it (an `ip` header match,
 each translation to its chain's resource and refuses NAT operations out of
 the planner's order. Owned tables with nat chains are recovery semantics
 `publication-v1+fence-v1+chains-v7` (`chains-v6` was the stage-4 build
-before its audit, fc21b42; `chains-v11` since #65 stage 5, its KVM fix, its audits, and the pair decision); `chains-v7`,
+before its audit, fc21b42; `chains-v11` since #65 stage 5, its KVM fix, its audits, and the pair decision, `chains-v12` since the DHCPv6 accept); `chains-v7`,
 `chains-v6`, and `chains-v5` (eeacc74) records are not this build's to
 recover automatically.
 
@@ -1490,7 +1492,7 @@ reads the elements from is verified against the confirmed plan itself
 (declarations included), and a Docker observation that cannot tell a
 container that is gone from one it failed to inspect (partial, unavailable)
 is `unknown`, never `drifted`. Owned tables with these sets are recovery
-semantics `publication-v1+fence-v1+chains-v11`; `chains-v10` (one set per
+semantics `publication-v1+fence-v1+chains-v12` (`chains-v11` before the DHCPv6 accept); `chains-v10` (one set per
 source, deleting refreshes), `chains-v9` (the sets
 without `flags timeout`), `chains-v8` (1573ec9, 09db78d: the FORWARD accept
 without its output-interface exclusion), and `chains-v7` records (1664ae5)
@@ -1897,7 +1899,7 @@ there is no repository-relative default policy path.
   Upgrades must be quiescent: no pending transaction, and the recovery
   supervisor restarted on the installed binary before the next Apply. Every
   transaction records the recovery semantics it was created under
-  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v11`; `chains-v2`
+  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v12`; `chains-v2`
   since #65 stage 2, when owned tables may carry the schema v2 layout,
   `chains-v3` since its audit changed that layout: a v2 allow's translated
   target, the exemption's bound bridge links, the whole-order checkpoint
@@ -1912,7 +1914,8 @@ there is no repository-relative default policy path.
   as output interface, `chains-v10` since the audit that declares the
   sets `flags timeout` and adds their elements with the fixed timeout, and
   `chains-v11` since the owner decision that makes every source a pair of
-  sets, the accept emitted once per set, and docker-sync add-only), and
+  sets, the accept emitted once per set, and docker-sync add-only, and
+  `chains-v12` since the DHCPv6 client accept of the IPv6 INPUT baseline), and
   the
   worker's
   arm acknowledgement carries the same semantics with its package version
@@ -1982,8 +1985,9 @@ manyfw plan --input planner-input.json > plan.json            # unprivileged
 sudo manyfw plan --input planner-input.json --bind > bound.json  # review this
 ```
 
-Experimental Apply is documented separately from ordinary read-only CLI use;
-do not run its integration command against a development or production host.
+Experimental Apply is documented separately from ordinary read-only CLI use
+(`--experimental`, an operator on a real host, by owner decision of 2026-12-09;
+agents and this repository's tests never run it on a development or WSL host).
 
 ## Testing contract
 
@@ -2013,17 +2017,20 @@ stable.
   adapter supports only the bounded operation allowlist documented above. Per
   ADR-0006, nftables is the only enforcement backend; iptables is observed
   only and will not gain an execution adapter.
-- General-purpose or host-enabled enforcement. The experimental nftables
-  `apply`, `confirm`, rollback, and recovery path is limited to the reviewed
-  disposable-KVM scope described in the security and architecture documents;
-  it is not supported on development or production hosts.
+- General-purpose enforcement. The experimental nftables `apply`, `confirm`,
+  rollback, and recovery path is opt-in (`--experimental`) and, by owner
+  decision of 2026-12-09, may run on a real host (ADR-0007); it is not claimed
+  production-ready, a confirmed policy is not restored at boot, and the lockout
+  protection is the confirmation deadline (confirm from a new connection;
+  the refusal of plans and confirmations that cut the management connection is
+  deferred).
 - Reachability proofs or claims that a policy protects a host.
-- Host enforcement and the remaining #65 stages (live observation and the
-  one-step command, lockout protection, host authorization, boot restore,
-  `status`). Stage 2 (INPUT and FORWARD derivation, FORWARD allows and
-  default, connection state), stage 3 (OUTPUT), stage 4 (NAT), and stage 5
-  (`docker:` sources and docker-sync) are implemented (experimental; their KVM
-  evidence is pending).
+- The remaining #65 stages: lockout protection (stage 7, deferred by the owner
+  on 2026-12-09), host authorization and boot restore and `status` (stage 8).
+  Stage 2 (INPUT and FORWARD derivation, FORWARD allows and default,
+  connection state), stage 3 (OUTPUT), stage 4 (NAT), stage 5 (`docker:`
+  sources and docker-sync) and stage 6 (live observation and the one-step
+  command) are implemented (experimental; KVM evidence in `docs/TEST-MATRIX.md`).
 
 Future planners must verify target resolution, backend capabilities, effective
 managed scope, unresolved overlaps, and ownership boundaries before producing

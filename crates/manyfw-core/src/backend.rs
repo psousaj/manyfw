@@ -34,7 +34,7 @@ pub use paths::{
 pub const PLAN_VERSION: u32 = 1;
 pub const MINIMUM_NFT_VERSION: (u32, u32, u32) = (1, 0, 9);
 pub const MINIMUM_KERNEL_VERSION: (u32, u32, u32) = (5, 10, 0);
-pub const MANAGED_DEFAULT_DENY_EXPLANATION: &str = "managed INPUT default-deny exceptions: established/related return traffic, loopback ingress, and ICMPv6 neighbor discovery/router advertisements";
+pub const MANAGED_DEFAULT_DENY_EXPLANATION: &str = "managed INPUT default-deny exceptions: established/related return traffic, loopback ingress, ICMPv6 neighbor discovery/router advertisements, and (IPv6) DHCPv6 server replies from link-local addresses";
 pub const MANAGED_FORWARD_CHAIN_PRIORITY: i32 = -300;
 /// Priority of ManyFW's owned `output` filter chain (ADR-0007 4.4): after
 /// conntrack (-200), so `ct state` works, and before mangle (-150) and

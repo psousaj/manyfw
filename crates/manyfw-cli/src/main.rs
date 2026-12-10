@@ -153,6 +153,14 @@ Needs root to list the owned table."
         output: Option<PathBuf>,
     },
     /// Confirm a pending Apply; the one-time token is read from stdin.
+    #[command(
+        after_help = "Confirm only from a NEW connection opened after Apply (for example `ssh -o \
+ControlPath=none -o ControlMaster=no <host>`), never from the session that ran Apply, a tmux or \
+screen inside it, or an SSH ControlMaster. ManyFW does not check where a confirmation comes \
+from: a session the new rules would cut survives on its established connection, so confirming \
+from it makes a lockout permanent, while a new connection proves the new rules let you in. If \
+that new connection fails, do not confirm: the change rolls back at the deadline."
+    )]
     Confirm {
         /// Transaction ID printed by `apply` (`transaction_id`, for example mfw-…).
         transaction_id: String,
@@ -952,13 +960,13 @@ fn run_apply(
     // A plan the product made from a policy is reviewed in full before it
     // is started (M3 of the cross-family audit); a bundle file was reviewed
     // when it was planned, so only the OUTPUT warnings precede its start.
+    // The bundle's own warnings that matter before the commit are shown for
+    // a bundle too: the IPv6 INPUT default no IPv6 allow opens (owner
+    // decision, 2026-12-09), and where to confirm from.
     let review = if plan_source == "policy" {
         policy_review_lines(&bundle, &warnings)
     } else {
-        output_lines
-            .iter()
-            .map(|line| format!("warning: {line}"))
-            .collect()
+        bundle_review_lines(&bundle, &output_lines)
     };
     let structured = (!output_lines.is_empty() && !output_warnings.is_empty())
         .then(|| serde_json::json!({ "output_warnings": &output_warnings }));
@@ -1012,6 +1020,7 @@ fn awaiting_confirmation_report(
         "status": "awaiting_confirmation",
         "transaction_id": transaction_id,
         "confirmation_token": confirmation_token,
+        "confirm_instructions": CONFIRM_FROM_NEW_CONNECTION,
         "deadline_seconds": timeout,
         "warnings": warnings,
         "forward_default_closures": bundle.plan.forward_default_closures,
@@ -1196,11 +1205,32 @@ fn policy_review_lines(bundle: &ApplyBundle, warnings: &[String]) -> Vec<String>
     for closure in &bundle.plan.forward_default_closures {
         lines.push(format!("review: closure: {}", closure.rendered()));
     }
+    lines.push(format!("review: confirm: {CONFIRM_FROM_NEW_CONNECTION}"));
     for warning in warnings {
         lines.push(format!("warning: {warning}"));
     }
     lines
 }
+
+/// What a bundle Apply shows before it starts: the OUTPUT warnings, the
+/// plan's IPv6 INPUT warning (L1 of the stage-6 final audit: the bundle was
+/// reviewed when it was planned, but this one is the last line of defence
+/// before the batch commits), and where to confirm from.
+fn bundle_review_lines(bundle: &ApplyBundle, output_lines: &[String]) -> Vec<String> {
+    let mut lines = output_lines
+        .iter()
+        .chain(&bundle.plan.input_warnings)
+        .map(|line| format!("warning: {line}"))
+        .collect::<Vec<_>>();
+    lines.push(format!("review: confirm: {CONFIRM_FROM_NEW_CONNECTION}"));
+    lines
+}
+
+/// Where to confirm from (H1 of the stage-6 final audit; owner decision,
+/// 2026-12-09: the automatic refusal is deferred, so the operator is told).
+/// A session the new rules would cut survives through its established
+/// connection, so a confirmation from it makes a lockout permanent.
+const CONFIRM_FROM_NEW_CONNECTION: &str = "confirm only from a NEW connection opened after Apply (for example `ssh -o ControlPath=none -o ControlMaster=no <host>`), never from the session that ran Apply, a tmux or screen inside it, or an SSH ControlMaster; ManyFW does not check where a confirmation comes from, and confirming from a session the new rules cut makes a lockout permanent; if the new connection fails, do not confirm: the change rolls back at the deadline";
 
 /// One warning line per OUTPUT cut, then, for a plan with an OUTPUT deny,
 /// what a deny does to existing connections and to recovery.

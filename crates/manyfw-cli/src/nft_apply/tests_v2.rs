@@ -234,22 +234,23 @@ fn v2_document_writes_routeros_order_in_both_chains() {
     let input = rules_of(&value, "input");
     let input_comments = comments(&input);
     assert_eq!(
-        input_comments[..4],
+        input_comments[..5],
         [
             INPUT_ESTABLISHED,
             INPUT_INVALID,
             INPUT_LOOPBACK,
-            INPUT_ICMPV6
+            INPUT_ICMPV6,
+            layout_v2::INPUT_DHCPV6
         ]
     );
     // Then the rules, then the family-scoped defaults.
     assert!(
-        input_comments[4..6]
+        input_comments[5..7]
             .iter()
             .all(|comment| comment.starts_with("manyfw-rule-v1-"))
     );
     assert!(
-        input_comments[6..]
+        input_comments[7..]
             .iter()
             .all(|comment| comment.starts_with("manyfw-default-v1-"))
     );
@@ -1264,6 +1265,86 @@ fn apply_refuses_unordered_foreign_chains_on_an_unreadable_live_ruleset() {
         )
     });
     refuse_unordered_foreign_chains(&v1, &unreadable, &dumps, &legacy).unwrap();
+}
+
+/// Owner decision, 2026-12-09 (`chains-v12`): the DHCPv6 client accept of
+/// the IPv6 INPUT baseline. A checkpoint of an earlier build's table lacks it
+/// and is restored as it was (a rollback must never be refused for that);
+/// the accept itself is exactly a link-local server's reply, in its place.
+#[test]
+fn v2_checkpoint_grammar_admits_the_dhcpv6_accept_only_as_emitted() {
+    let plan = golden_plan(CIDR_GOLDEN);
+    let listing = listed(&plan);
+    ensure_restorable_owned_table(Some(&listing.to_string())).unwrap();
+    validate_reboot_checkpoint_json(&listing.to_string()).unwrap();
+    // An earlier build's table: no DHCPv6 accept.
+    let mut earlier = listing.clone();
+    earlier["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|object| object["rule"]["comment"] != layout_v2::INPUT_DHCPV6);
+    ensure_restorable_owned_table(Some(&earlier.to_string())).unwrap();
+    validate_reboot_checkpoint_json(&earlier.to_string()).unwrap();
+    let refused = |listing: &Value, label: &str| {
+        assert_eq!(
+            validate_reboot_checkpoint_json(&listing.to_string()),
+            Err(TransactionError::CorruptCheckpoint),
+            "{label}"
+        );
+        assert!(
+            ensure_restorable_owned_table(Some(&listing.to_string())).is_err(),
+            "{label}"
+        );
+    };
+    let at = position(&listing, layout_v2::INPUT_DHCPV6);
+    for (label, edit) in [
+        (
+            "a wider source prefix",
+            json!({"prefix":{"addr":"fe00::","len":7}}),
+        ),
+        ("another source", json!("2001:db8::1")),
+    ] {
+        let mut widened = listing.clone();
+        widened["nftables"][at]["rule"]["expr"][0]["match"]["right"] = edit;
+        refused(&widened, label);
+    }
+    let mut port = listing.clone();
+    port["nftables"][at]["rule"]["expr"][2]["match"]["right"] = json!(22);
+    refused(&port, "another destination port");
+    let mut dropped = listing.clone();
+    dropped["nftables"][at]["rule"]["expr"][3] = json!({"drop":null});
+    refused(&dropped, "another verdict");
+    // Applying THIS build's plan verifies the whole layout: an earlier build's
+    // table (no DHCPv6 accept) is not the applied state, and a widened accept
+    // is not either.
+    assert!(layout_v2::verify_listing(&plan, &listing).is_ok());
+    assert!(layout_v2::verify_listing(&plan, &earlier).is_err());
+    let mut widened = listing.clone();
+    widened["nftables"][at]["rule"]["expr"][0]["match"]["right"] =
+        json!({"prefix":{"addr":"fe00::","len":7}});
+    assert!(layout_v2::verify_listing(&plan, &widened).is_err());
+    // Out of place: after the rules, or without the ICMPv6 control it follows.
+    let first_default = listing["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|object| {
+            object["rule"]["chain"] == "input"
+                && object["rule"]["comment"]
+                    .as_str()
+                    .is_some_and(|comment| comment.starts_with("manyfw-default-v1-"))
+        })
+        .unwrap();
+    refused(
+        &move_rule(&listing, at, first_default),
+        "after the rules, in the defaults",
+    );
+    let mut without_control = listing.clone();
+    without_control["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|object| object["rule"]["comment"] != INPUT_ICMPV6);
+    refused(&without_control, "an accept without the ICMPv6 control");
 }
 
 /// #65 stage-2 re-audit: a deny layout's checkpoint holds every family's

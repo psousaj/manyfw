@@ -54,7 +54,8 @@ reachability or complete behavior for every firewall manager and packet path.
 
 The owner approved publishing v0.4.0 with the experimental scope on
 2026-12-03. The unchecked items below were not release gates for that scope:
-host enforcement outside disposable guests, including owned-chain
+host enforcement outside disposable guests (later allowed by owner decision,
+2026-12-09), including owned-chain
 reconciliation with Docker and confirmation for real remote changes, and
 interface-specific (Tailscale) validation. Both follow-ups were closed as not
 planned by owner decision (2026-12-03): a firewall must close the gaps between
@@ -133,8 +134,12 @@ follow-ups: conflict-analysis limits
 with ufw-like quick rules ([#54](https://github.com/psousaj/manyfw/issues/54)).
 
 Implementation contract: [nftables-by-default spec](specs/nftables-by-default.md).
-Keep Apply experimental and opt-in; no global host-firewall mutation is
-authorized.
+Keep Apply experimental and opt-in (`--experimental`). By owner decision of
+2026-12-09 it may run on a real host (ADR-0007); that is not a production claim.
+Still open (ADR-0007): stage 7, the automatic refusal of plans and
+confirmations that cut the management connection (deferred by the owner; until
+then operators confirm from a NEW connection), and stage 8, host authorization,
+boot restore (a confirmed policy does not survive a reboot) and `status`.
 
 ## Later
 - [ ] Daemon watching Docker events; reconciliation after container changes

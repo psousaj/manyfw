@@ -1809,6 +1809,64 @@ fn a_failed_ownership_check_or_lock_fails_the_step_and_writes_nothing() {
     assert!(!fake.0.borrow().locked);
 }
 
+/// L2 of the stage-6 final audit: `--watch` renews the leases that admit
+/// sources into the owned sets, so it refuses to run as root from an
+/// executable other users could replace, as Apply and confirm do; the gates
+/// run in order (root and nft, the executable, the storage) and a failed one
+/// stops the rest.
+#[test]
+fn watch_refuses_an_executable_other_users_could_replace() {
+    use std::cell::RefCell;
+    let ran = RefCell::new(Vec::new());
+    let gate = |name: &'static str, result: TxResult<()>| {
+        let ran = &ran;
+        move || {
+            ran.borrow_mut().push(name);
+            result
+        }
+    };
+    let untrusted = || {
+        Err(super::super::backend_error(
+            "refusing to run as root from an executable other users could replace: /home/u/.local/bin/manyfw",
+        ))
+    };
+    let result = watch_checks_in(
+        gate("ready", Ok(())),
+        gate("trusted", untrusted()),
+        gate("storage", Ok(())),
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("executable other users could replace")
+    );
+    assert_eq!(*ran.borrow(), ["ready", "trusted"]);
+    ran.borrow_mut().clear();
+    // Not root: reported first, nothing else looked at.
+    let result = watch_checks_in(
+        gate(
+            "ready",
+            Err(super::super::backend_error("this command requires root")),
+        ),
+        gate("trusted", Ok(())),
+        gate("storage", Ok(())),
+    );
+    assert!(result.is_err());
+    assert_eq!(*ran.borrow(), ["ready"]);
+    ran.borrow_mut().clear();
+    watch_checks_in(
+        gate("ready", Ok(())),
+        gate("trusted", Ok(())),
+        gate("storage", Ok(())),
+    )
+    .unwrap();
+    assert_eq!(*ran.borrow(), ["ready", "trusted", "storage"]);
+    // The real gate is wired to the shared check (the static guard).
+    let source = include_str!("../docker_sync.rs");
+    assert!(source.contains("super::require_trusted_executable,"));
+}
+
 /// A failed gate (not root, no working nft, an untrusted recovery store)
 /// runs no writer, takes no lock, and submits nothing.
 #[test]

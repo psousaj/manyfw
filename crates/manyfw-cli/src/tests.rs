@@ -359,6 +359,64 @@ fn a_bundle_planned_before_the_ipv6_input_default_is_refused_as_stale() {
     super::parse_bundle(&serde_json::to_vec(&allow).unwrap()).expect("an allow bundle is current");
 }
 
+/// H1 of the stage-6 final audit (owner decision, 2026-12-09): the operator
+/// is told to confirm from a NEW connection, in `confirm --help`, in Apply's
+/// stderr review (policy and bundle) and in the report; and L1: a bundle
+/// Apply shows the plan's IPv6 INPUT warning before the batch commits.
+#[test]
+fn the_operator_is_told_where_to_confirm_from_and_a_bundle_shows_the_ipv6_warning() {
+    use clap::CommandFactory;
+    let mut command = super::Cli::command();
+    let help = command
+        .find_subcommand_mut("confirm")
+        .unwrap()
+        .render_long_help()
+        .to_string();
+    assert!(help.contains("NEW connection"), "{help}");
+    assert!(
+        help.contains("ControlPath=none -o ControlMaster=no"),
+        "{help}"
+    );
+    assert!(help.contains("tmux or"), "{help}");
+    assert!(
+        help.contains("does not check where a confirmation comes"),
+        "{help}"
+    );
+    let input = crate::dry_run::tests::schema_v2_input();
+    let mut plan = manyfw_core::backend::Planner::plan(&input);
+    plan.input_warnings = vec![manyfw_core::backend::INPUT_IPV6_CLOSED_WARNING.to_owned()];
+    let bundle = super::ApplyBundle {
+        input,
+        plan,
+        owned_state_binding: None,
+    };
+    let bundle_lines = super::bundle_review_lines(&bundle, &[]);
+    assert!(bundle_lines.contains(&format!(
+        "warning: {}",
+        manyfw_core::backend::INPUT_IPV6_CLOSED_WARNING
+    )));
+    let policy_lines = super::policy_review_lines(&bundle, &[]);
+    for lines in [&bundle_lines, &policy_lines] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("review: confirm: confirm only from a NEW connection")),
+            "{lines:?}"
+        );
+    }
+    // Printed (and flushed) before the batch is submitted.
+    let mut stderr = Vec::new();
+    let result = super::start_after_review(&mut stderr, &bundle_lines, None, || {
+        Err::<(), _>("start failed".into())
+    });
+    assert!(result.is_err());
+    assert!(
+        String::from_utf8(stderr)
+            .unwrap()
+            .contains("IPv6 INPUT is closed")
+    );
+}
+
 #[test]
 fn bind_refuses_rebinding_and_stale_bundles() {
     let unbound = serde_json::to_vec(&planner_bundle()).unwrap();
@@ -1384,8 +1442,10 @@ fn apply_s_report_for_an_old_bundle_differs_from_before_by_two_additive_fields()
         rendered, GOLDEN,
         "the report changed: review it, then regenerate the golden"
     );
-    // What the report looked like before: every field but the two additions.
+    // What the report looked like before: every field but the additions
+    // (`confirm_instructions` joined them in the stage-6 final audit, H1).
     let mut before = report.as_object().unwrap().clone();
+    assert!(before.remove("confirm_instructions").is_some());
     assert!(before.remove("plan_source").is_some());
     assert!(before.remove("operations_by_chain").is_some());
     let fields = before

@@ -359,6 +359,7 @@ class AcceptanceTests(unittest.TestCase):
                 name, ['manyfw-exception-v1-established-related',
                        'manyfw-exception-v1-loopback',
                        'manyfw-exception-v1-icmpv6-control',
+                       'manyfw-exception-v1-dhcpv6-client',
                        'manyfw-default-v1-v4'],
             )
         name = 'icmpv6-neighbor-discovery-default-deny'
@@ -376,7 +377,8 @@ class AcceptanceTests(unittest.TestCase):
         self.add_ruleset_evidence(
             name, ['manyfw-exception-v1-established-related',
                    'manyfw-exception-v1-loopback',
-                   'manyfw-exception-v1-icmpv6-control', 'manyfw-default-v1-v6'],
+                   'manyfw-exception-v1-icmpv6-control',
+                   'manyfw-exception-v1-dhcpv6-client', 'manyfw-default-v1-v6'],
         )
         # Schema v2 routed FORWARD allow (#65 stage 2): one probe per path.
         self.results['cases'][acceptance.ROUTED_V2_CASE] = {
@@ -488,6 +490,19 @@ class AcceptanceTests(unittest.TestCase):
                     {'match': {'op': 'in',
                                'left': {'payload': {'protocol': 'icmpv6', 'field': 'type'}},
                                'right': {'set': names}}},
+                    {'accept': None},
+                ]
+            if comment == 'manyfw-exception-v1-dhcpv6-client':
+                return [
+                    {'match': {'op': '==',
+                               'left': {'payload': {'protocol': 'ip6', 'field': 'saddr'}},
+                               'right': {'prefix': {'addr': 'fe80::', 'len': 10}}}},
+                    {'match': {'op': '==',
+                               'left': {'payload': {'protocol': 'udp', 'field': 'sport'}},
+                               'right': 547}},
+                    {'match': {'op': '==',
+                               'left': {'payload': {'protocol': 'udp', 'field': 'dport'}},
+                               'right': 546}},
                     {'accept': None},
                 ]
             return [{'match': {'op': '==', 'left': {'meta': {'key': 'nfproto'}},
@@ -655,6 +670,46 @@ class AcceptanceTests(unittest.TestCase):
         self.assertFalse(result['evidence_gates_passed'])
         self.assertTrue(any('invalid default-deny exception expression' in blocker
                             for blocker in result['blockers']))
+
+    def test_the_dhcpv6_exception_is_verified_exactly_and_required(self):
+        name = 'outbound-return-default-deny'
+        submitted_path = self.results['cases'][name + '-submitted-json']
+        original = self.ruleset_files[submitted_path]
+
+        def rule_of(document):
+            return next(command['add']['rule'] for command in document['nftables']
+                        if command.get('add', {}).get('rule', {}).get('comment') ==
+                        'manyfw-exception-v1-dhcpv6-client')
+
+        for label, edit in (
+            ('a wider prefix', lambda rule: rule['expr'][0]['match'].update(
+                right={'prefix': {'addr': 'fe00::', 'len': 7}})),
+            ('another source port', lambda rule: rule['expr'][1]['match'].update(right=53)),
+            ('another destination port', lambda rule: rule['expr'][2]['match'].update(right=22)),
+            ('another verdict', lambda rule: rule['expr'].__setitem__(3, {'drop': None})),
+        ):
+            with self.subTest(label):
+                submitted = json.loads(original)
+                edit(rule_of(submitted))
+                self.ruleset_files[submitted_path] = json.dumps(submitted).encode()
+                self.sync_packet()
+                result = self.result()
+                self.assertFalse(result['evidence_gates_passed'])
+                self.assertTrue(any('invalid default-deny exception expression' in blocker
+                                    for blocker in result['blockers']), result['blockers'])
+        with self.subTest('missing'):
+            submitted = json.loads(original)
+            submitted['nftables'] = [
+                command for command in submitted['nftables']
+                if command.get('add', {}).get('rule', {}).get('comment') !=
+                'manyfw-exception-v1-dhcpv6-client']
+            self.ruleset_files[submitted_path] = json.dumps(submitted).encode()
+            self.sync_packet()
+            result = self.result()
+            self.assertFalse(result['evidence_gates_passed'])
+            self.assertTrue(any('missing or duplicate default-deny exception rules' in blocker
+                                for blocker in result['blockers']), result['blockers'])
+        self.ruleset_files[submitted_path] = original
 
     def test_exception_expression_rejects_unexpected_object_fields(self):
         name = 'outbound-return-default-deny'

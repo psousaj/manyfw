@@ -232,6 +232,11 @@ def apply_report(path, kind, container=None):
             f"the plan was not made from the policy: {report.get('plan_source')!r}")
     require(isinstance(report.get("transaction_id"), str) and report["transaction_id"],
             "Apply reports no transaction")
+    # Where to confirm from: a NEW connection (owner decision, 2026-12-09).
+    instructions = report.get("confirm_instructions")
+    require(isinstance(instructions, str) and "NEW connection" in instructions
+            and "ControlMaster" in instructions,
+            "Apply's report does not say to confirm from a new connection")
     by_chain = as_dict(report.get("operations_by_chain"), "operations_by_chain")
     require(set(by_chain) == CHAINS_BY_KIND[kind],
             f"operations_by_chain names {sorted(by_chain)}, expected "
@@ -261,6 +266,9 @@ def apply_review(path, token, kind="bare"):
             f"the review does not start with its header: {lines[0]!r}")
     require(any(line.startswith("review: input: ") for line in lines),
             "the review lists no INPUT operation")
+    require(any(line.startswith("review: confirm: confirm only from a NEW connection")
+                for line in lines),
+            "the review does not say to confirm from a new connection")
     if kind == "bare":
         require(any(line.startswith("review: output: ") for line in lines),
                 "the review lists no OUTPUT operation")

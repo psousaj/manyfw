@@ -218,6 +218,7 @@ class ApplyReportTests(HelperCase):
                   "docker": ["input", "forward"]}[kind]
         report = {"status": "awaiting_confirmation", "transaction_id": "mfw-1",
                   "plan_source": "policy",
+                  "confirm_instructions": "confirm only from a NEW connection (ControlMaster=no)",
                   "operations_by_chain": {chain: ["rule x"] for chain in chains}}
         if kind == "docker":
             report["forward_default_closures"] = docker_bundle()["plan"]["forward_default_closures"]
@@ -233,6 +234,8 @@ class ApplyReportTests(HelperCase):
             ("no plan source", lambda r: r.pop("plan_source"), "policy"),
             ("not awaiting confirmation", lambda r: r.update(status="applied"), "status"),
             ("no transaction", lambda r: r.pop("transaction_id"), "transaction"),
+            ("no confirm instructions", lambda r: r.pop("confirm_instructions"),
+             "new connection"),
             ("a chain missing", lambda r: r["operations_by_chain"].pop("output"), "operations_by_chain"),
             ("another chain", lambda r: r["operations_by_chain"].update(extra=["x"]),
              "operations_by_chain"),
@@ -420,6 +423,7 @@ class ReviewAndTableNameTests(HelperCase):
     GOOD = ("review: Apply observed this host and planned the policy; nothing has changed yet\n"
             "review: input: rule obs-allowed-port: allow (Ipv4)\n"
             "review: output: rule obs-no-smtp: deny (Ipv4)\n"
+            "review: confirm: confirm only from a NEW connection opened after Apply\n"
             "review: closure: container:0123456789ab tcp 0.0.0.0:18083 closed\n"
             "warning: a warning\n"
             "warning: IPv6 INPUT is closed by the deny default; add an IPv6 rule for SSH if you "
@@ -444,6 +448,8 @@ class ReviewAndTableNameTests(HelperCase):
              self.GOOD.replace("container:", "docker:"), "docker", "closure"),
             ("interrupted", self.GOOD.replace("review: output:", "oops\nreview: output:"),
              "bare", "interrupted"),
+            ("no confirm-from-a-new-connection line",
+             self.GOOD.replace("review: confirm:", "review: x:"), "bare", "new connection"),
             ("no IPv6 warning", self.GOOD.replace("IPv6 INPUT is closed", "something else"),
              "bare", "IPv6 INPUT"),
         ):

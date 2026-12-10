@@ -1332,11 +1332,29 @@ fn gated<T>(checks: impl FnOnce() -> TxResult<()>, writer: impl FnOnce() -> T) -
     Ok(writer())
 }
 
-/// The gates of `--watch`: root with a working nft,
-/// then the recovery storage created and secured.
+/// The gates of `--watch`: root with a working nft, an executable other
+/// users cannot replace (the check Apply and confirm make: the watcher renews
+/// the leases that admit sources into the owned sets, so a replaceable binary
+/// run as root must not do it, L2 of the stage-6 final audit), then the
+/// recovery storage created and secured.
 fn watch_checks() -> TxResult<()> {
-    NftBackend::require_ready()?;
-    NftBackend::prepare_recovery_storage()
+    watch_checks_in(
+        NftBackend::require_ready,
+        super::require_trusted_executable,
+        NftBackend::prepare_recovery_storage,
+    )
+}
+
+/// [`watch_checks`] with its three gates given, in the order they run: each
+/// is final, and none after a failed one runs.
+fn watch_checks_in(
+    ready: impl FnOnce() -> TxResult<()>,
+    trusted: impl FnOnce() -> TxResult<()>,
+    storage: impl FnOnce() -> TxResult<()>,
+) -> TxResult<()> {
+    ready()?;
+    trusted()?;
+    storage()
 }
 
 /// `manyfw docker-sync --watch`: root (on any host, by the owner decision of

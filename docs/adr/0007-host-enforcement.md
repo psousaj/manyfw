@@ -132,6 +132,8 @@ On a marked guest, nothing changes.
 
 ### 2. Remote-management lockout protection
 
+**Deferred (owner decision, 2026-12-09; see the final-audit decisions at the end of this ADR): not implemented in the stage-6 branch; the operator is told to confirm from a new connection instead.**
+
 2.1 **The management connection.** The caller's management connection is the
 inbound TCP connection held by its nearest process ancestor. ManyFW walks
 `/proc/<pid>/stat` parent links from the CLI, reads each ancestor's
@@ -1627,4 +1629,57 @@ their INPUT default, is unchanged).
 - **Evidence.** The KVM bare-host scenario's policy is IPv4-only on purpose; its
   packet checks prove an IPv6 SYN to the allowed and to the other port is
   dropped (a timeout, against the refusal an open host gives before the
-  policy). These scenarios have not been run.
+  policy). These scenarios passed in KVM run 48424360921 (b06c1a2), and stages
+  2 to 6 in run 48420781855 (12856be); the changes of the final-audit round
+  below (DHCPv6 baseline, confirm guidance) need a re-run.
+
+## Owner decisions, 2026-12-09: the stage-6 final audit
+
+The final audit of the stage-6 branch (a same-family review the owner approved
+as the final gate) was not clean; the owner decided:
+
+- **H1: the lockout protection (§2, stage 7) is deferred, and the residual is
+  documented strongly now.** §2.1-2.4 (the management connection, confirmation
+  only over a new connection, and the refusal of plans that drop the management
+  connection) are **not implemented**; a follow-up issue tracks the automatic
+  refusal. Confirming from the SSH session that ran Apply survives through
+  `ct state established` and ends the deadline's rollback, so the lockout is
+  permanent until the console. ManyFW does not check where a confirmation comes
+  from. Instead, the operator is told: `confirm --help`, Apply's stderr review
+  (`review: confirm: ...`, bundle and policy), the report's
+  `confirm_instructions`, the README and the security model say to confirm only
+  from a NEW connection opened after Apply (`ssh -o ControlPath=none -o
+  ControlMaster=no <host>`), never from the session that ran Apply, a tmux or
+  screen inside it, or a ControlMaster. The report gained that one additive
+  field (the golden is updated).
+- **H2: there is no boot restore.** A confirmed policy lives in the kernel only
+  and disappears at reboot; until stage 8 (boot restore, `enable`/`status`)
+  exists the operator re-applies after every boot. A reboot while a transaction
+  is pending still restores the checkpoint. The documents no longer imply that a
+  confirmed policy persists.
+- **M1: the IPv6 INPUT baseline of a deny default accepts DHCPv6.** In both
+  layouts, right after the ICMPv6 neighbour-discovery accept:
+  `manyfw-exception-v1-dhcpv6-client` = `ip6 saddr fe80::/10 udp sport 547
+  udp dport 546 accept` (a server's reply from a link-local source to the
+  client port; firewalld's `dhcpv6-client` has the same intent), emitted
+  exactly when the IPv6 default is. The layout, the live verification, the
+  checkpoint grammar (the v2 order: at most one, only after the ICMPv6 accept;
+  the v1 grammar: its exact expression), the restore and the plan explanation
+  know it; a checkpoint of a table that lacks it (an earlier build's) is still
+  restored as it was, so a rollback is never refused for that. This changes the
+  owned layout: **`RECOVERY_SEMANTICS` is `chains-v12`** (a `chains-v11`
+  record's applied state is not this build's to verify, and its upgrade is
+  quiescent as before). Goldens updated: the 22 planner goldens of the
+  `managed INPUT default-deny exceptions` explanation line and the "base build"
+  v1 deny fixture's expectation (nothing else; the emitted plan operations are
+  unchanged, the rule is emitted from the existing IPv6 default).
+- **L1/L2.** A bundle Apply prints the plan's IPv6-closed warning (and the
+  confirm guidance) to stderr before the batch commits, as the policy review
+  does. `docker-sync --watch` refuses to run as root from an executable other
+  users could replace, the check Apply and confirm make (its other gates are
+  root with a working nft and the trusted recovery storage).
+- **L3: residual.** Section 1.1's refusals (`enable` refuses a container or a
+  non-initial network namespace, a missing machine-id) went away with host
+  authorization. Nothing now checks that ManyFW runs in the host's initial
+  network namespace: run inside a container or another namespace, it would
+  observe and write that namespace's tables only.

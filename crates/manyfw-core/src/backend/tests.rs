@@ -1372,6 +1372,7 @@ fn default_action_without_rules_is_scoped_or_blocks_when_scope_is_unknown() {
     assert!(explanation.contains("established/related"));
     assert!(explanation.contains("loopback ingress"));
     assert!(explanation.contains("ICMPv6 neighbor discovery/router advertisements"));
+    assert!(explanation.contains("DHCPv6 server replies from link-local addresses"));
 
     input.backend.observation.resources.clear();
     let plan = Planner::plan(&input);

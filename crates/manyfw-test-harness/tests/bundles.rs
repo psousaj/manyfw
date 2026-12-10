@@ -234,6 +234,13 @@ fn base_generated_v1_subnet_only_zone_bundles_still_convert() {
         let plan = Planner::plan(&input);
         let base_plan = if label == "deny default" {
             let mut expected = base_plan;
+            // ...and the explanation of the default's exceptions names the
+            // DHCPv6 server replies the IPv6 baseline now accepts (chains-v12).
+            for explanation in &mut expected.explanations {
+                if explanation.starts_with("managed INPUT default-deny exceptions:") {
+                    *explanation = manyfw_core::backend::MANAGED_DEFAULT_DENY_EXPLANATION.into();
+                }
+            }
             expected
                 .operations
                 .push(manyfw_core::backend::PlanOperation::SetManagedDefault {

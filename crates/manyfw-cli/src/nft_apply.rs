@@ -226,6 +226,16 @@ fn rollback_document(
 /// any set in an owned table, so a `chains-v7` record (build 1664ae5) is
 /// not this build's to recover automatically.
 ///
+/// `chains-v12` (owner decision 2026-12-09, M1 of the stage-6 final audit):
+/// the IPv6 INPUT baseline of a deny default (v1 and v2 layouts) also holds a
+/// DHCPv6 client accept, `manyfw-exception-v1-dhcpv6-client` (`ip6 saddr
+/// fe80::/10 udp sport 547 udp dport 546 accept`), right after the ICMPv6
+/// control: the layout, the plan verification, the checkpoint grammar and the
+/// restore require its exact expression. A checkpoint of a table that lacks
+/// it (an earlier build's) is still restored as it was, but a `chains-v11`
+/// record's applied state is not this build's to verify, so it is not this
+/// build's to recover automatically.
+///
 /// `chains-v11` (#65 stage 5, owner decision 2026-12-09): an owned `docker:`
 /// source is a PAIR of sets (`docker_src_<digest>_v4_a`/`_b`, `_v6_a`/`_b`),
 /// each declared as `chains-v10` declares its one, and each of its accepts is
@@ -253,7 +263,7 @@ fn rollback_document(
 /// `chains-v8` record (builds 1573ec9 and 09db78d) holds that accept without
 /// the exclusion, which this build neither verifies nor restores, so it is
 /// not this build's to recover automatically.
-pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v11";
+pub(crate) const RECOVERY_SEMANTICS: &str = "publication-v1+fence-v1+chains-v12";
 /// Transaction-plan precondition binding the reviewed list of publications
 /// a schema v2 FORWARD deny default closes (canonical JSON of
 /// `forward_default_closures`), which the backend compares with its own
@@ -1886,8 +1896,43 @@ fn default_deny_exception_rules(
                 {"accept":null}
             ]),
         ));
+        // The DHCPv6 client accept (owner decision, 2026-12-09; chains-v12):
+        // a server's reply (`udp sport 547 dport 546`) from a link-local
+        // address only, so a host that takes its IPv6 address by DHCPv6 keeps
+        // it under the deny default.
+        rules.push((layout_v2::INPUT_DHCPV6, dhcpv6_client_expression()));
     }
     rules
+}
+
+/// The expressions of the DHCPv6 client accept (the listed form, which is
+/// the emitted one: nft hides the family and transport dependencies).
+fn dhcpv6_client_expression() -> serde_json::Value {
+    serde_json::json!([
+        {"match":{
+            "op":"==",
+            "left":{"payload":{"protocol":"ip6","field":"saddr"}},
+            "right":{"prefix":{"addr":"fe80::","len":10}}
+        }},
+        {"match":{
+            "op":"==",
+            "left":{"payload":{"protocol":"udp","field":"sport"}},
+            "right":547
+        }},
+        {"match":{
+            "op":"==",
+            "left":{"payload":{"protocol":"udp","field":"dport"}},
+            "right":546
+        }},
+        {"accept":null}
+    ])
+}
+
+/// Whether a listed rule is exactly the DHCPv6 client accept: link-local
+/// sources only, UDP source port 547 to destination port 546. Any other
+/// source prefix, port or verdict is not the rule.
+pub(super) fn verified_dhcpv6_client_expression(expression: &serde_json::Value) -> bool {
+    *expression == dhcpv6_client_expression()
 }
 
 /// Whether the plan writes ManyFW's forward chain: a FORWARD rule (v1 or
@@ -3628,6 +3673,8 @@ impl NftBackend {
                     actual_comment != expected_comment
                         || if actual_comment == "manyfw-exception-v1-icmpv6-control" {
                             !verified_icmpv6_control_expression(actual_expr)
+                        } else if actual_comment == layout_v2::INPUT_DHCPV6 {
+                            !verified_dhcpv6_client_expression(actual_expr)
                         } else if matches!(
                             actual_comment.as_str(),
                             "manyfw-exception-v1-established-related"
@@ -5092,6 +5139,7 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
                 "manyfw-exception-v1-icmpv6-control" => {
                     verified_icmpv6_control_expression(&rule["expr"])
                 }
+                layout_v2::INPUT_DHCPV6 => verified_dhcpv6_client_expression(&rule["expr"]),
                 "manyfw-exception-v1-established-related" => {
                     verified_established_related_expression(&rule["expr"])
                 }
@@ -5328,8 +5376,8 @@ fn validate_reboot_checkpoint_json(saved: &str) -> TxResult<serde_json::Value> {
 /// chain is read in listing order:
 ///
 /// - input: established/related, invalid, loopback, at most one ICMPv6
-///   neighbour-discovery accept, the rules, then at most one default per
-///   family;
+///   neighbour-discovery accept (then, with it, at most one DHCPv6 client
+///   accept), the rules, then at most one default per family;
 /// - forward (when present): established/related, invalid, the rules, the
 ///   exemptions, then the defaults, with exactly one exemption and one
 ///   default for each family with a FORWARD default, and nothing else.
@@ -5427,6 +5475,12 @@ fn validate_v2_checkpoint_order(objects: &[serde_json::Value]) -> TxResult<()> {
         input.get(position).map(|rule| comment(rule)).as_deref() == Some(layout_v2::INPUT_ICMPV6);
     if ipv6_control {
         position += 1;
+        // The DHCPv6 client accept follows it (chains-v12). A table of an
+        // earlier build has none, and its checkpoint is restored as it was.
+        if input.get(position).map(|rule| comment(rule)).as_deref() == Some(layout_v2::INPUT_DHCPV6)
+        {
+            position += 1;
+        }
     }
     // The families the input rules match (a rule names its family through
     // its family, address, or transport matches).

@@ -160,6 +160,7 @@ def validate_default_deny_exceptions(document, submitted):
         'manyfw-exception-v1-established-related',
         'manyfw-exception-v1-loopback',
         'manyfw-exception-v1-icmpv6-control',
+        'manyfw-exception-v1-dhcpv6-client',
     )
     require(all(comments.count(name) == 1 for name in exception_names),
             'missing or duplicate default-deny exception rules')
@@ -203,6 +204,21 @@ def validate_default_deny_exceptions(document, submitted):
                 return False
             return (predicate.get('left') == {'meta': {'key': 'iifname'}} and
                     predicate.get('op') == '==' and predicate.get('right') == 'lo')
+        if comment == 'manyfw-exception-v1-dhcpv6-client':
+            # A DHCPv6 server's reply (udp 547 -> 546) from a link-local
+            # address only (owner decision, 2026-12-09).
+            if len(predicates) != 3:
+                return False
+            source, sport, dport = (exact_match(predicate) for predicate in predicates)
+            if source is None or sport is None or dport is None:
+                return False
+            return (source.get('left') == {'payload': {'protocol': 'ip6', 'field': 'saddr'}} and
+                    source.get('op') == '==' and
+                    source.get('right') == {'prefix': {'addr': 'fe80::', 'len': 10}} and
+                    sport.get('left') == {'payload': {'protocol': 'udp', 'field': 'sport'}} and
+                    sport.get('op') == '==' and sport.get('right') == 547 and
+                    dport.get('left') == {'payload': {'protocol': 'udp', 'field': 'dport'}} and
+                    dport.get('op') == '==' and dport.get('right') == 546)
         if comment != 'manyfw-exception-v1-icmpv6-control':
             return False
         payload_type = {'payload': {'protocol': 'icmpv6', 'field': 'type'}}
@@ -230,6 +246,8 @@ def validate_default_deny_exceptions(document, submitted):
         elif comment.startswith('manyfw-exception-v1-'):
             require(False, 'unexpected default-deny exception rule: ' + comment)
     positions = [comments.index(name) for name in exception_names]
+    require(positions == sorted(positions),
+            'default-deny exceptions are not in the emitted order')
     defaults = [(index, comment, expression)
                 for index, (comment, expression) in enumerate(entries)
                 if comment.startswith('manyfw-default-v1-')]

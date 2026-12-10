@@ -1047,7 +1047,7 @@ fn pending_record(plan: TransactionPlan, checkpoint: Checkpoint) -> TransactionR
 /// not this build's recovery semantics.
 #[test]
 fn recovery_semantics_mark_the_stage_two_audit_boundary() {
-    assert_eq!(RECOVERY_SEMANTICS, "publication-v1+fence-v1+chains-v11");
+    assert_eq!(RECOVERY_SEMANTICS, "publication-v1+fence-v1+chains-v12");
     let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
     let plan = forward_target_plan();
     assert!(record_has_current_recovery_semantics(&pending_record(
@@ -1055,6 +1055,7 @@ fn recovery_semantics_mark_the_stage_two_audit_boundary() {
         checkpoint.clone()
     )));
     for older in [
+        "publication-v1+fence-v1+chains-v11",
         "publication-v1+fence-v1+chains-v7",
         "publication-v1+fence-v1+chains-v6",
         "publication-v1+fence-v1+chains-v5",
@@ -1676,7 +1677,7 @@ fn managed_default_deny_exceptions_precede_family_drops() {
     let plan = managed_default_deny_plan();
     let value = managed_default_deny_document(&plan);
     let rules = managed_default_deny_rules(&value);
-    assert_eq!(rules.len(), 6);
+    assert_eq!(rules.len(), 7);
     assert!(
         rules[0]["comment"]
             .as_str()
@@ -1706,14 +1707,27 @@ fn managed_default_deny_exceptions_precede_family_drops() {
         4
     );
     assert!(rules[3]["expr"][2]["accept"].is_null());
+    // The DHCPv6 client accept follows the ICMPv6 control: a server's reply
+    // from a link-local address, nothing else.
+    assert_eq!(rules[4]["comment"], "manyfw-exception-v1-dhcpv6-client");
+    assert_eq!(
+        rules[4]["expr"],
+        serde_json::json!([
+            {"match":{"op":"==","left":{"payload":{"protocol":"ip6","field":"saddr"}},
+                "right":{"prefix":{"addr":"fe80::","len":10}}}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"sport"}},"right":547}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":546}},
+            {"accept":null}
+        ])
+    );
     assert!(
-        rules[4]["comment"]
+        rules[5]["comment"]
             .as_str()
             .unwrap()
             .starts_with("manyfw-default-v1-")
     );
     assert!(
-        rules[5]["comment"]
+        rules[6]["comment"]
             .as_str()
             .unwrap()
             .starts_with("manyfw-default-v1-")
@@ -1727,7 +1741,8 @@ fn managed_default_deny_exception_comments_are_expected_owned_comments() {
     assert!(expected.contains("manyfw-exception-v1-established-related"));
     assert!(expected.contains("manyfw-exception-v1-loopback"));
     assert!(expected.contains("manyfw-exception-v1-icmpv6-control"));
-    assert_eq!(expected.len(), 6);
+    assert!(expected.contains("manyfw-exception-v1-dhcpv6-client"));
+    assert_eq!(expected.len(), 7);
 }
 
 #[test]
@@ -1756,6 +1771,55 @@ fn icmpv6_control_expression_verification_rejects_weakened_set() {
         .unwrap()
         .pop();
     assert!(!verified_icmpv6_control_expression(&weakened));
+}
+
+/// The DHCPv6 client accept is exactly a link-local server's reply: another
+/// source prefix, another port, another verdict or an extra match is not it.
+#[test]
+fn dhcpv6_client_expression_verification_rejects_every_widening() {
+    let emitted = super::default_deny_exception_rules(true)
+        .into_iter()
+        .find(|(comment, _)| *comment == "manyfw-exception-v1-dhcpv6-client")
+        .unwrap()
+        .1;
+    assert!(super::verified_dhcpv6_client_expression(&emitted));
+    let mut cases = Vec::new();
+    for (label, edit) in [
+        ("any source", (0, serde_json::json!(null))),
+        (
+            "a wider prefix",
+            (0, serde_json::json!({"prefix":{"addr":"fe00::","len":7}})),
+        ),
+        (
+            "the global prefix",
+            (0, serde_json::json!({"prefix":{"addr":"2000::","len":3}})),
+        ),
+        ("another source port", (1, serde_json::json!(53))),
+        ("another destination port", (2, serde_json::json!(22))),
+    ] {
+        let mut changed = emitted.clone();
+        if label == "any source" {
+            changed.as_array_mut().unwrap().remove(0);
+        } else {
+            changed[edit.0]["match"]["right"] = edit.1;
+        }
+        cases.push((label, changed));
+    }
+    let mut dropped = emitted.clone();
+    dropped[3] = serde_json::json!({"drop":null});
+    cases.push(("a drop", dropped));
+    let mut extra = emitted.clone();
+    extra.as_array_mut().unwrap().insert(
+        3,
+        serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"eth0"}}),
+    );
+    cases.push(("an extra match", extra));
+    let mut tcp = emitted.clone();
+    tcp[1]["match"]["left"]["payload"]["protocol"] = serde_json::json!("tcp");
+    cases.push(("tcp", tcp));
+    for (label, case) in cases {
+        assert!(!super::verified_dhcpv6_client_expression(&case), "{label}");
+    }
 }
 
 #[test]
@@ -1979,6 +2043,36 @@ fn reboot_checkpoint_accepts_nft_normalized_icmpv6_exception_and_rejects_broaden
         validate_reboot_checkpoint_json(&saved.to_string()),
         Err(TransactionError::CorruptCheckpoint)
     );
+}
+
+#[test]
+fn reboot_checkpoint_accepts_the_dhcpv6_exception_only_as_emitted() {
+    let emitted = super::default_deny_exception_rules(true)
+        .into_iter()
+        .find(|(comment, _)| *comment == "manyfw-exception-v1-dhcpv6-client")
+        .unwrap()
+        .1;
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&saved_table(emitted.as_array().unwrap().clone())).unwrap();
+    saved["nftables"][3]["rule"]["comment"] = "manyfw-exception-v1-dhcpv6-client".into();
+    assert!(validate_reboot_checkpoint_json(&saved.to_string()).is_ok());
+    // Any source, a wider prefix, or another port is not the exception.
+    for (label, edit) in [
+        ("another source port", (1, serde_json::json!(53))),
+        ("another destination port", (2, serde_json::json!(22))),
+        (
+            "a wider prefix",
+            (0, serde_json::json!({"prefix":{"addr":"fe00::","len":7}})),
+        ),
+    ] {
+        let mut widened = saved.clone();
+        widened["nftables"][3]["rule"]["expr"][edit.0]["match"]["right"] = edit.1;
+        assert_eq!(
+            validate_reboot_checkpoint_json(&widened.to_string()),
+            Err(TransactionError::CorruptCheckpoint),
+            "{label}"
+        );
+    }
 }
 
 #[test]
