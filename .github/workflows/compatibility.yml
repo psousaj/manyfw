@@ -12,7 +12,8 @@ on:
         description: >-
           Disposable-KVM suites to run on GitHub-hosted runners: "all" or a
           comma-separated subset of docker-discovery, apply-confirmation,
-          planner, packet-verdicts, production-recovery, openrc-recovery
+          planner, packet-verdicts, production-recovery, openrc-recovery.
+          production-recovery always runs as all of its parallel shards.
         required: false
         type: string
   schedule:
@@ -31,7 +32,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       kvm_matrix: ${{ steps.kvm.outputs.matrix }}
+      production_recovery: ${{ steps.kvm.outputs.production_recovery }}
     steps:
+      # The shard plan of the production recovery suite lives in the repository
+      # (tests/integration/kvm/lib/production_recovery_shards.py): the suite, this
+      # matrix and the acceptance gate all read the same one.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
       - name: Resolve requested KVM suites
         id: kvm
         env:
@@ -50,7 +56,14 @@ jobs:
               requested+=("$item")
             done
           fi
-          printf 'matrix=%s\n' "$(printf '%s\n' "${requested[@]}" | python3 -c 'import json,sys; print(json.dumps(sorted({l.strip() for l in sys.stdin if l.strip()})))')" >>"$GITHUB_OUTPUT"
+          # One matrix entry per suite, and one per shard for production-recovery.
+          matrix=$(python3 -B tests/integration/kvm/lib/production_recovery_shards.py matrix "${requested[@]}")
+          printf 'matrix=%s\n' "$matrix" >>"$GITHUB_OUTPUT"
+          if [[ " ${requested[*]:-} " == *" production-recovery "* ]]; then
+            echo 'production_recovery=true' >>"$GITHUB_OUTPUT"
+          else
+            echo 'production_recovery=false' >>"$GITHUB_OUTPUT"
+          fi
 
   build:
     name: build ${{ matrix.target }}
@@ -247,7 +260,7 @@ jobs:
     name: KVM guest images
     needs: validate-inputs
     if: github.event_name == 'workflow_dispatch' && inputs.kvm_suites != ''
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -270,17 +283,23 @@ jobs:
     # Owner-authorized (ADR-0005, 2026-12-02): GitHub-hosted runners are
     # ephemeral VMs; every firewall mutation happens inside the nested
     # disposable QEMU/KVM guest each suite creates. Manual dispatch only.
-    name: KVM ${{ matrix.suite }}
+    #
+    # production-recovery is one job per shard (see docs/CI-CD.md): each shard
+    # runs a fixed part of the suite on its own fresh guest, so none repeats
+    # another's scenarios or shares its state, and the gate job below accepts
+    # the suite only when every shard's evidence is present and passed.
+    name: KVM ${{ matrix.job }}
     needs: [validate-inputs, kvm-images]
     if: github.event_name == 'workflow_dispatch' && inputs.kvm_suites != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(needs.validate-inputs.outputs.kvm_matrix) }}
+        # Entries are {job, suite, shard}; shard is empty for an unsharded suite.
+        include: ${{ fromJSON(needs.validate-inputs.outputs.kvm_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
@@ -288,8 +307,11 @@ jobs:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
         with:
-          # One cache per suite: parallel matrix jobs must not race for one key.
+          # One cache per suite: parallel suites must not race for one key. The
+          # shards of one suite build the same thing, so they share it and
+          # only the first of them saves it.
           key: ${{ matrix.suite }}
+          save-if: ${{ matrix.shard == '' || matrix.shard == 'core' }}
       - name: Restore cached guest images
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -307,17 +329,57 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           test -r /dev/kvm && test -w /dev/kvm
           grep -cE 'vmx|svm' /proc/cpuinfo
-      - name: Run ${{ matrix.suite }} in a disposable KVM guest
+      - name: Run ${{ matrix.job }} in a disposable KVM guest
         env:
           SUITE: ${{ matrix.suite }}
+          SHARD: ${{ matrix.shard }}
           MANYFW_VM_ROOT: ${{ runner.temp }}/manyfw-vm
           # Nested KVM is slower: triple observer patience (never deadlines).
           MANYFW_KVM_TIME_SCALE: "3"
-        run: tests/integration/kvm/run-suite.sh "$SUITE"
+        run: tests/integration/kvm/run-suite.sh "$SUITE" ${SHARD:+"$SHARD"}
       - name: Upload candidate-bound evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
         with:
-          name: kvm-evidence-${{ matrix.suite }}-${{ github.sha }}
+          name: kvm-evidence-${{ matrix.job }}-${{ github.sha }}
           path: ${{ runner.temp }}/manyfw-vm/evidence
           if-no-files-found: warn
+
+  kvm-production-recovery-evidence:
+    # The production recovery suite is accepted only as the union of its
+    # shards: every shard's evidence present, from this commit, each guest
+    # destroyed and each owned scenario passed, and the shards together owning
+    # every required scenario. A missing, failed or foreign-commit shard fails
+    # this job even when the matrix job that should have produced it is skipped.
+    name: KVM production-recovery evidence (all shards)
+    needs: [validate-inputs, kvm-suites]
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.kvm_suites != '' && needs.validate-inputs.outputs.production_recovery == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4
+        with:
+          pattern: kvm-evidence-production-recovery-*-${{ github.sha }}
+          path: shard-evidence
+      - name: Require the evidence of every shard from this commit
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          shards=(shard-evidence/*/)
+          if (( ${#shards[@]} == 0 )); then
+            echo '::error::no production recovery shard evidence was uploaded'
+            exit 1
+          fi
+          python3 -B tests/integration/kvm/evidence/issue24-acceptance.py \
+            --recovery-only --expected-commit "$GITHUB_SHA" "${shards[@]}" \
+            | tee production-recovery-receipt.json
+      - name: Keep the receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+        with:
+          name: kvm-receipt-production-recovery-${{ github.sha }}
+          path: production-recovery-receipt.json
+          if-no-files-found: ignore

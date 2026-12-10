@@ -11,6 +11,10 @@ fn docker_result(endpoint: docker::ObservedPublishedEndpoint) -> docker::DockerD
         completeness: docker::Completeness::Complete,
         firewall_mode: docker::DockerFirewallMode::Unknown,
         containers: vec![docker::ContainerObservation {
+            netns: None,
+            netns_gap: None,
+            names: Vec::new(),
+            addresses: Vec::new(),
             logical_identity: Some(docker::LogicalIdentity {
                 value: "docker:demo/api".into(),
                 source: docker::IdentitySource::ComposeLabels,
@@ -31,6 +35,7 @@ fn docker_result(endpoint: docker::ObservedPublishedEndpoint) -> docker::DockerD
             operation: "read".into(),
         },
         limitations: Vec::new(),
+        networks: None,
     }
 }
 
@@ -73,6 +78,8 @@ fn host_result(
         tailscale: dimension(Vec::new()),
         diagnostics: Vec::new(),
         nonlocal_bind: Default::default(),
+        resolvers: Default::default(),
+        forwarding: Default::default(),
     }
 }
 

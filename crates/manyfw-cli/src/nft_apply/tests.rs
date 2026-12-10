@@ -292,7 +292,7 @@ fn forward_ipv6_udp_rule_renders_original_destination_and_transport_port() {
         unreachable!()
     };
     *destination = Selector::Docker("web".into());
-    *source_subnets = vec!["2001:db8:51::1/128".parse().unwrap()];
+    **source_subnets = vec!["2001:db8:51::1/128".parse().unwrap()];
     *path = manyfw_core::backend::PacketPath::Forward;
     *family = manyfw_core::backend::AddressFamily::Ipv6;
     *action = Action::Deny;
@@ -423,6 +423,10 @@ pub(super) fn forward_target_observation(
         },
         firewall_mode: DockerFirewallMode::Iptables,
         containers: vec![ContainerObservation {
+            netns: None,
+            netns_gap: None,
+            names: Vec::new(),
+            addresses: Vec::new(),
             logical_identity: Some(LogicalIdentity {
                 value: "docker:web".into(),
                 source: manyfw_core::docker::IdentitySource::ManyfwLabel,
@@ -1035,6 +1039,40 @@ fn pending_record(plan: TransactionPlan, checkpoint: Checkpoint) -> TransactionR
     record
 }
 
+/// The #65 stage-2 audits changed the schema v2 owned-table layout, stage 3
+/// added its output chain, stage 4 its nat chains, and stage 5 its
+/// `docker:` source sets: records of the earlier builds (cd30296
+/// `chains-v2`, 53200fe `chains-v3`, 869b873 `chains-v4`, eeacc74
+/// `chains-v5`, fc21b42 `chains-v6`, 1664ae5 `chains-v7`) and of v0.4.0 are
+/// not this build's recovery semantics.
+#[test]
+fn recovery_semantics_mark_the_stage_two_audit_boundary() {
+    assert_eq!(RECOVERY_SEMANTICS, "publication-v1+fence-v1+chains-v12");
+    let checkpoint = Checkpoint::new(BTreeMap::new(), BTreeSet::new(), "before".into());
+    let plan = forward_target_plan();
+    assert!(record_has_current_recovery_semantics(&pending_record(
+        plan.clone(),
+        checkpoint.clone()
+    )));
+    for older in [
+        "publication-v1+fence-v1+chains-v11",
+        "publication-v1+fence-v1+chains-v7",
+        "publication-v1+fence-v1+chains-v6",
+        "publication-v1+fence-v1+chains-v5",
+        "publication-v1+fence-v1+chains-v4",
+        "publication-v1+fence-v1+chains-v3",
+        "publication-v1+fence-v1+chains-v2",
+        "publication-v1+fence-v1",
+    ] {
+        let mut record = historical_record(plan.clone(), checkpoint.clone());
+        record
+            .plan
+            .preconditions
+            .push(format!("{RECOVERY_SEMANTICS_PRECONDITION_PREFIX}{older}"));
+        assert!(!record_has_current_recovery_semantics(&record), "{older}");
+    }
+}
+
 #[test]
 fn owned_rollback_deletes_only_the_table_that_proved_as_applied() {
     use manyfw_core::transaction::OwnedRollbackState;
@@ -1639,7 +1677,7 @@ fn managed_default_deny_exceptions_precede_family_drops() {
     let plan = managed_default_deny_plan();
     let value = managed_default_deny_document(&plan);
     let rules = managed_default_deny_rules(&value);
-    assert_eq!(rules.len(), 6);
+    assert_eq!(rules.len(), 7);
     assert!(
         rules[0]["comment"]
             .as_str()
@@ -1669,14 +1707,27 @@ fn managed_default_deny_exceptions_precede_family_drops() {
         4
     );
     assert!(rules[3]["expr"][2]["accept"].is_null());
+    // The DHCPv6 client accept follows the ICMPv6 control: a server's reply
+    // from a link-local address, nothing else.
+    assert_eq!(rules[4]["comment"], "manyfw-exception-v1-dhcpv6-client");
+    assert_eq!(
+        rules[4]["expr"],
+        serde_json::json!([
+            {"match":{"op":"==","left":{"payload":{"protocol":"ip6","field":"saddr"}},
+                "right":{"prefix":{"addr":"fe80::","len":10}}}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"sport"}},"right":547}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":546}},
+            {"accept":null}
+        ])
+    );
     assert!(
-        rules[4]["comment"]
+        rules[5]["comment"]
             .as_str()
             .unwrap()
             .starts_with("manyfw-default-v1-")
     );
     assert!(
-        rules[5]["comment"]
+        rules[6]["comment"]
             .as_str()
             .unwrap()
             .starts_with("manyfw-default-v1-")
@@ -1690,7 +1741,8 @@ fn managed_default_deny_exception_comments_are_expected_owned_comments() {
     assert!(expected.contains("manyfw-exception-v1-established-related"));
     assert!(expected.contains("manyfw-exception-v1-loopback"));
     assert!(expected.contains("manyfw-exception-v1-icmpv6-control"));
-    assert_eq!(expected.len(), 6);
+    assert!(expected.contains("manyfw-exception-v1-dhcpv6-client"));
+    assert_eq!(expected.len(), 7);
 }
 
 #[test]
@@ -1719,6 +1771,55 @@ fn icmpv6_control_expression_verification_rejects_weakened_set() {
         .unwrap()
         .pop();
     assert!(!verified_icmpv6_control_expression(&weakened));
+}
+
+/// The DHCPv6 client accept is exactly a link-local server's reply: another
+/// source prefix, another port, another verdict or an extra match is not it.
+#[test]
+fn dhcpv6_client_expression_verification_rejects_every_widening() {
+    let emitted = super::default_deny_exception_rules(true)
+        .into_iter()
+        .find(|(comment, _)| *comment == "manyfw-exception-v1-dhcpv6-client")
+        .unwrap()
+        .1;
+    assert!(super::verified_dhcpv6_client_expression(&emitted));
+    let mut cases = Vec::new();
+    for (label, edit) in [
+        ("any source", (0, serde_json::json!(null))),
+        (
+            "a wider prefix",
+            (0, serde_json::json!({"prefix":{"addr":"fe00::","len":7}})),
+        ),
+        (
+            "the global prefix",
+            (0, serde_json::json!({"prefix":{"addr":"2000::","len":3}})),
+        ),
+        ("another source port", (1, serde_json::json!(53))),
+        ("another destination port", (2, serde_json::json!(22))),
+    ] {
+        let mut changed = emitted.clone();
+        if label == "any source" {
+            changed.as_array_mut().unwrap().remove(0);
+        } else {
+            changed[edit.0]["match"]["right"] = edit.1;
+        }
+        cases.push((label, changed));
+    }
+    let mut dropped = emitted.clone();
+    dropped[3] = serde_json::json!({"drop":null});
+    cases.push(("a drop", dropped));
+    let mut extra = emitted.clone();
+    extra.as_array_mut().unwrap().insert(
+        3,
+        serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"eth0"}}),
+    );
+    cases.push(("an extra match", extra));
+    let mut tcp = emitted.clone();
+    tcp[1]["match"]["left"]["payload"]["protocol"] = serde_json::json!("tcp");
+    cases.push(("tcp", tcp));
+    for (label, case) in cases {
+        assert!(!super::verified_dhcpv6_client_expression(&case), "{label}");
+    }
 }
 
 #[test]
@@ -1942,6 +2043,36 @@ fn reboot_checkpoint_accepts_nft_normalized_icmpv6_exception_and_rejects_broaden
         validate_reboot_checkpoint_json(&saved.to_string()),
         Err(TransactionError::CorruptCheckpoint)
     );
+}
+
+#[test]
+fn reboot_checkpoint_accepts_the_dhcpv6_exception_only_as_emitted() {
+    let emitted = super::default_deny_exception_rules(true)
+        .into_iter()
+        .find(|(comment, _)| *comment == "manyfw-exception-v1-dhcpv6-client")
+        .unwrap()
+        .1;
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&saved_table(emitted.as_array().unwrap().clone())).unwrap();
+    saved["nftables"][3]["rule"]["comment"] = "manyfw-exception-v1-dhcpv6-client".into();
+    assert!(validate_reboot_checkpoint_json(&saved.to_string()).is_ok());
+    // Any source, a wider prefix, or another port is not the exception.
+    for (label, edit) in [
+        ("another source port", (1, serde_json::json!(53))),
+        ("another destination port", (2, serde_json::json!(22))),
+        (
+            "a wider prefix",
+            (0, serde_json::json!({"prefix":{"addr":"fe00::","len":7}})),
+        ),
+    ] {
+        let mut widened = saved.clone();
+        widened["nftables"][3]["rule"]["expr"][edit.0]["match"]["right"] = edit.1;
+        assert_eq!(
+            validate_reboot_checkpoint_json(&widened.to_string()),
+            Err(TransactionError::CorruptCheckpoint),
+            "{label}"
+        );
+    }
 }
 
 #[test]
@@ -2315,7 +2446,7 @@ fn exact_interface_verification_refuses_changed_expression() {
                 }
                 if protocol == Protocol::Icmpv6 {
                     *family = AddressFamily::Ipv6;
-                    *source_subnets = vec!["::1/128".parse().unwrap()];
+                    **source_subnets = vec!["::1/128".parse().unwrap()];
                 }
             }
             state["nftables"][2]["rule"]["expr"] = expected_rule_expression(typed).unwrap();
@@ -2407,7 +2538,7 @@ fn any_transport_ports_keep_protocol_and_refuse_broadening() {
                 *ports = PortScope::Any;
                 *actual_family = family;
                 if family == AddressFamily::Ipv6 {
-                    *source_subnets = vec!["::1/128".parse().unwrap()];
+                    **source_subnets = vec!["::1/128".parse().unwrap()];
                 }
             }
             state["nftables"][2]["rule"]["expr"] = expected_rule_expression(typed).unwrap();
@@ -2511,7 +2642,7 @@ fn reject_json_matches_actual_nft_1_0_9_kvm_listings() {
             *p = protocol;
             *f = family;
             *action = Action::Reject;
-            *source_subnets = vec![
+            **source_subnets = vec![
                 if family == AddressFamily::Ipv4 {
                     "192.0.2.2/32"
                 } else {
@@ -2770,10 +2901,12 @@ pub(super) fn interrupted_fixture() -> (TransactionPlan, Checkpoint, serde_json:
         }],
     };
     let deny = PlanOperation::EnsureRule {
+        excluded_destination_interfaces: Box::new(Vec::new()),
+        source_set: None,
         rule_id: "deny-loopback".into(),
         source: Selector::Cidr("127.0.0.1/32".parse().unwrap()),
         source_interfaces: vec![],
-        source_subnets: vec!["127.0.0.1/32".parse().unwrap()],
+        source_subnets: Box::new(vec!["127.0.0.1/32".parse().unwrap()]),
         destination: Selector::Host("host".into()),
         priority: 1,
         requires_dnat_original_destination: false,
@@ -2792,6 +2925,9 @@ pub(super) fn interrupted_fixture() -> (TransactionPlan, Checkpoint, serde_json:
         container_targets: Box::default(),
         host_address: Box::default(),
         managed_resource: Some("owned".into()),
+        destination_subnets: Box::default(),
+        destination_interfaces: Box::default(),
+        excluded_source_interfaces: Box::default(),
     };
     let marker = format!(
         "manyfw-rule-v1-{}",
@@ -3042,11 +3178,12 @@ fn missing_root_is_reported_first_with_how_to_obtain_it() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    // The root refusal precedes every environment refusal (marker, KVM,
+    // The root refusal precedes every other refusal (nft, executable,
     // supervisor), so forgetting sudo yields actionable guidance.
     for result in [
-        NftBackend::require_guest(),
-        NftBackend::require_isolated_guest(),
+        NftBackend::require_privileged(),
+        NftBackend::require_ready(),
+        NftBackend::require_apply_ready(),
     ] {
         let Err(TransactionError::Backend(message)) = result else {
             panic!("unprivileged invocation must be refused");
@@ -3678,4 +3815,285 @@ fn goto_to_an_empty_chain_still_refuses_an_allow() {
     }
     validate_foreign_rules(&jumped, &input_allow, &no_legacy())
         .expect("the accept after the jump shadows the drop");
+}
+
+/// #65 stage-2 re-audit, owner decision: a translation to the publication's
+/// own target by another manager is the same service. A drop (v1 and v2
+/// alike) is not refused for it, as before stage 2; a v2 allow is, since it
+/// admits only Docker's verified translation. The same observations go
+/// through both admission paths.
+#[test]
+fn same_target_translations_refuse_allows_but_not_drops() {
+    let observation = forward_target_observation("172.18.0.20", explicit_forward_host());
+    let same_target = "nft ip other-nat pre: dnat".to_owned();
+    let check = |same: bool| {
+        let translation = same_target.clone();
+        move |_: &manyfw_linux::DockerNatMapping| {
+            Ok(NatCheck {
+                verified: true,
+                conflicting: vec![translation.clone()],
+                identities: Vec::new(),
+                same_target: if same {
+                    vec![translation.clone()]
+                } else {
+                    Vec::new()
+                },
+            })
+        }
+    };
+    let drop = forward_target_plan();
+    let mut allow = drop.clone();
+    for operation in &mut allow.operations {
+        if let Some(PlanOperation::EnsureRule { action, .. }) = operation.planned_operation.as_mut()
+        {
+            *action = Action::Allow;
+        }
+    }
+    // The same-target translation: the drop passes, the allow is refused.
+    validate_forward_docker_targets_with(&drop, &observation, check(true)).unwrap();
+    let error =
+        validate_forward_docker_targets_with(&allow, &observation, check(true)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("another destination translation"),
+        "{error}"
+    );
+    // A translation to another target refuses both.
+    for plan in [&drop, &allow] {
+        assert!(validate_forward_docker_targets_with(plan, &observation, check(false)).is_err());
+    }
+}
+
+/// #65 stage-2 Opus audit, N3: why an allow's DNAT is unverified is carried
+/// into the refusal; a verifier that cannot read its evidence refuses with
+/// its own error.
+#[test]
+fn the_verifier_reason_is_carried_into_the_refusal() {
+    let mapping = manyfw_linux::DockerNatMapping {
+        host_address: None,
+        host_port: 18082,
+        protocol: manyfw_core::docker::TransportProtocol::Tcp,
+        container_port: 8080,
+        source_subnets: Vec::new(),
+        targets: vec!["172.17.0.2".parse().unwrap()],
+        own_bridge: None,
+    };
+    let mappings = [mapping];
+    let error = super::verified_allow_dnat(&mappings, |_| {
+        Err(manyfw_linux::FirewallObservationError::PermissionDenied)
+    })
+    .unwrap_err();
+    assert!(
+        format!("{error:?}")
+            .contains("tcp port 18082 to 172.17.0.2 port 8080 failed: PermissionDenied"),
+        "{error:?}"
+    );
+    let (verified, unverified) = super::verified_allow_dnat(&mappings, |_| Ok(None)).unwrap();
+    assert!(verified.is_empty());
+    let refusal = super::with_unverified_reasons(
+        backend_error("allow rule r1 conflicts with a translation"),
+        &unverified,
+    );
+    let TransactionError::Backend(message) = refusal else {
+        panic!("{refusal:?}");
+    };
+    assert!(
+        message
+            .starts_with("allow rule r1 conflicts with a translation (the DNAT of tcp port 18082")
+            && message.contains("is not verified in the live listing"),
+        "{message}"
+    );
+    // Nothing unverified, or another kind of error: unchanged.
+    assert_eq!(
+        super::with_unverified_reasons(backend_error("x"), &[]),
+        backend_error("x")
+    );
+    assert_eq!(
+        super::with_unverified_reasons(TransactionError::OwnershipChanged, &unverified),
+        TransactionError::OwnershipChanged
+    );
+}
+
+/// #65 stage-3 re-audit, item 8: the v1 verification path accepts a rule
+/// nft lists without its redundant family dependency. A v1 INPUT rule from
+/// a zone of interfaces only to a host address is emitted as `meta nfproto
+/// ipv4 iifname "eth0" ip daddr 192.0.2.10 ...`: both listings verify, and
+/// a dependency of the other family, or a removed address match, refuses.
+#[test]
+fn v1_rules_listed_without_their_family_dependency_verify() {
+    let (mut plan, _, _) = interrupted_fixture();
+    let operation = plan
+        .operations
+        .iter_mut()
+        .filter_map(|operation| operation.planned_operation.as_mut())
+        .find(|operation| matches!(operation, PlanOperation::EnsureRule { .. }))
+        .unwrap();
+    if let PlanOperation::EnsureRule {
+        source_subnets,
+        source_interfaces,
+        host_address,
+        family,
+        ..
+    } = operation
+    {
+        assert_eq!(*family, AddressFamily::Ipv4);
+        source_subnets.clear();
+        *source_interfaces = vec![manyfw_core::InterfaceSelector::Exact("eth0".into())];
+        **host_address = Some("192.0.2.10".parse().unwrap());
+    }
+    assert!(!layout_v2::is_v2_plan(&plan));
+    let emitted = applied_listing(&plan, 7);
+    let index = emitted["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|object| {
+            object["rule"]["comment"]
+                .as_str()
+                .is_some_and(|comment| comment.starts_with("manyfw-rule-v1-"))
+        })
+        .unwrap();
+    let expr = emitted["nftables"][index]["rule"]["expr"].clone();
+    assert_eq!(
+        expr[0],
+        serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv4"}}),
+        "{expr}"
+    );
+    assert!(
+        expr.as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["match"]["left"]["payload"]["field"] == "daddr"),
+        "{expr}"
+    );
+    NftBackend::verify_interrupted_plan(&plan, &emitted).unwrap();
+    let mut listed = emitted.clone();
+    listed["nftables"][index]["rule"]["expr"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    NftBackend::verify_interrupted_plan(&plan, &listed).unwrap();
+    let mut other_family = listed.clone();
+    other_family["nftables"][index]["rule"]["expr"]
+        .as_array_mut()
+        .unwrap()
+        .insert(
+            0,
+            serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}}),
+        );
+    assert!(NftBackend::verify_interrupted_plan(&plan, &other_family).is_err());
+    let mut widened = listed.clone();
+    widened["nftables"][index]["rule"]["expr"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|item| item["match"]["left"]["payload"]["field"] != "daddr");
+    assert!(NftBackend::verify_interrupted_plan(&plan, &widened).is_err());
+}
+
+/// #65 stage-3 re-audit, item 8: the omitted dependency must be implied by
+/// a header of its own family. An `ip6` header never implies `meta nfproto
+/// ipv4` (nor `ip` ipv6), and nothing else differs.
+#[test]
+fn the_family_dependency_is_omitted_only_before_its_own_header() {
+    let nfproto = |family: &str| serde_json::json!({"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":family}});
+    let daddr = |protocol: &str, address: &str| serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":protocol,"field":"daddr"}},"right":address}});
+    let drop = serde_json::json!({"drop":null});
+    let v6 = daddr("ip6", "2001:db8::1");
+    let v4 = daddr("ip", "192.0.2.1");
+    // Its own family: the listed form is accepted.
+    assert!(listed_expression_matches(
+        &serde_json::json!([v6.clone(), drop.clone()]),
+        &serde_json::json!([nfproto("ipv6"), v6.clone(), drop.clone()]),
+    ));
+    assert!(listed_expression_matches(
+        &serde_json::json!([v4.clone(), drop.clone()]),
+        &serde_json::json!([nfproto("ipv4"), v4.clone(), drop.clone()]),
+    ));
+    // Another family's header: refused.
+    assert!(!listed_expression_matches(
+        &serde_json::json!([v6.clone(), drop.clone()]),
+        &serde_json::json!([nfproto("ipv4"), v6.clone(), drop.clone()]),
+    ));
+    assert!(!listed_expression_matches(
+        &serde_json::json!([v4.clone(), drop.clone()]),
+        &serde_json::json!([nfproto("ipv6"), v4.clone(), drop.clone()]),
+    ));
+    // No header to imply it, or another difference: refused.
+    let port = serde_json::json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":22}});
+    assert!(!listed_expression_matches(
+        &serde_json::json!([port.clone(), drop.clone()]),
+        &serde_json::json!([nfproto("ipv4"), port.clone(), drop.clone()]),
+    ));
+    assert!(!listed_expression_matches(
+        &serde_json::json!([v4.clone(), {"accept":null}]),
+        &serde_json::json!([nfproto("ipv4"), v4.clone(), drop.clone()]),
+    ));
+    // A dependency not first is not the omitted one.
+    assert!(!listed_expression_matches(
+        &serde_json::json!([v4.clone(), drop.clone()]),
+        &serde_json::json!([v4.clone(), nfproto("ipv4"), drop.clone()]),
+    ));
+}
+
+/// A capture the ruleset changed under is read again, a bounded number of
+/// times, and an inconsistent attempt is never used; one that keeps changing
+/// is refused (#65 stage-5 KVM run 48328154151).
+#[test]
+fn a_capture_is_retried_a_bounded_number_of_times_and_never_used_inconsistent() {
+    use manyfw_linux::{CaptureScope, FirewallObservationError};
+    let scope = CaptureScope::default();
+    let inconsistent = || FirewallObservationError::Inconsistent {
+        detail: "the nftables ruleset changed while it was captured".into(),
+    };
+    // Changes once, then holds: the second attempt is the capture.
+    let mut calls = 0;
+    let result = capture_with(scope, |_| {
+        calls += 1;
+        if calls == 1 {
+            Err(inconsistent())
+        } else {
+            Ok(calls)
+        }
+    });
+    assert_eq!(result.unwrap(), 2);
+    // Keeps changing: refused after exactly CAPTURE_ATTEMPTS, with the reason.
+    let mut calls = 0;
+    let result = capture_with::<()>(scope, |_| {
+        calls += 1;
+        Err(inconsistent())
+    });
+    assert_eq!(calls, CAPTURE_ATTEMPTS);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be captured consistently")
+    );
+    // Any other failure is not retried.
+    let mut calls = 0;
+    let result = capture_with::<()>(scope, |_| {
+        calls += 1;
+        Err(FirewallObservationError::Unavailable { program: "nft" })
+    });
+    assert_eq!(calls, 1);
+    assert!(result.is_err());
+}
+
+/// nft's error text for the log: the first non-blank line, at most 300
+/// characters, control characters replaced by spaces; nothing for an empty
+/// stderr.
+#[test]
+fn nft_s_error_detail_is_one_bounded_clean_line() {
+    assert_eq!(nft_error_detail(b""), "");
+    assert_eq!(nft_error_detail(b"\n  \n"), "");
+    assert_eq!(
+        nft_error_detail(
+            b"\n/dev/stdin:1:12-14: Error: Could not process rule: File exists\n{\"create\":{}}\n"
+        ),
+        "/dev/stdin:1:12-14: Error: Could not process rule: File exists"
+    );
+    assert_eq!(nft_error_detail(b"a\x1b[31mb\tc"), "a [31mb c");
+    assert_eq!(nft_error_detail("x".repeat(1000).as_bytes()).len(), 300);
+    assert_eq!(nft_error_detail(&[0xff, b'o', b'k']), "\u{fffd}ok");
 }

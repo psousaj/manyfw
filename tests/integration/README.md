@@ -13,7 +13,12 @@ Everything that exercises ManyFW beyond `cargo test` lives under this directory:
 
 Run any suite end to end (build, guest creation, suite, teardown) with
 `tests/integration/kvm/run-suite.sh <suite>`; CI uses the same entry point
-(see `docs/CI-CD.md`). Set `MANYFW_KEEP_VM=1` to keep a failed guest, and
+(see `docs/CI-CD.md`). The long `production-recovery` suite also takes a shard,
+`run-suite.sh production-recovery <shard>`: CI runs its shards in parallel, each
+on its own guest, and accepts the suite only as the union of all of them (plan:
+`kvm/lib/production_recovery_shards.py`; names with
+`python3 -B tests/integration/kvm/lib/production_recovery_shards.py names`).
+Without a shard it runs every stage in one guest. Set `MANYFW_KEEP_VM=1` to keep a failed guest, and
 `MANYFW_KVM_TIME_SCALE=<n>` to give a slow host n times more patience when
 waiting for expected states (deadlines are never scaled).
 `tests/integration/kvm/fetch-images.sh` pre-downloads the pinned base images

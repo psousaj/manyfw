@@ -67,6 +67,21 @@ die() {
 check_host_prerequisites
 require_command timeout
 require_command flock
+# The suite is one ordered sequence of stages (the `stage_selected` guards
+# below). CI runs it as parallel shards, each on its own fresh guest: a shard
+# runs a subset of the stages in this order and owns the marks they emit. The
+# plan (lib/production_recovery_shards.py) is shared with the workflow matrix
+# and the acceptance gate. Unset, the shard is `all`: every stage in one guest.
+recovery_shard=${MANYFW_RECOVERY_SHARD:-all}
+recovery_shard_plan="$KVM_DIR/lib/production_recovery_shards.py"
+recovery_shard_stages=$(python3 -B "$recovery_shard_plan" stages "$recovery_shard") \
+    || die "unknown production recovery shard: $recovery_shard"
+recovery_shard_scenarios=$(python3 -B "$recovery_shard_plan" scenarios "$recovery_shard") \
+    || die "unknown production recovery shard: $recovery_shard"
+stage_selected() { grep -Fxq -- "$1" <<<"$recovery_shard_stages"; }
+shard_owns() { grep -Fxq -- "$1" <<<"$recovery_shard_scenarios"; }
+printf 'production recovery shard: %s (stages: %s)\n' \
+    "$recovery_shard" "$(tr '\n' ' ' <<<"$recovery_shard_stages")"
 mkdir -p -- "$VM_ROOT/tmp"
 export MANYFW_VM_SSH_CONNECT_TIMEOUT=${MANYFW_VM_SSH_CONNECT_TIMEOUT:-$(scaled 1)}
 [[ -f "$CURRENT_DIR/.manyfw-owned" && -f "$CURRENT_DIR/run-id" ]] \
@@ -132,10 +147,12 @@ if current != {entry["path"] for entry in manifest["sources"]}:
 PY
 }
 write_release_gate() {
-    python3 - "$evidence/status.tsv" "$evidence/issue24-release-gate.json" "${1:-incomplete}" "${guest_teardown:-pending}" <<'PY'
+    python3 - "$evidence/status.tsv" "$evidence/issue24-release-gate.json" "${1:-incomplete}" "${guest_teardown:-pending}" \
+        "$recovery_shard" "$recovery_shard_scenarios" <<'PY'
 import json, pathlib, sys
 CONTRACT = "issue24-linux-packets-v4"
 source, target = map(pathlib.Path, sys.argv[1:3])
+shard, owned = sys.argv[5], set(sys.argv[6].split())
 statuses = {}
 for row in source.read_text(encoding="utf-8").splitlines():
     if row:
@@ -176,12 +193,62 @@ critical = [
     "issue55_foreign_drop_refuses_allow", "issue55_ufw_permitted_allow_applies",
     "issue55_ufw_dropped_allow_refused", "issue55_firewalld_permitted_allow_applies",
     "issue55_firewalld_dropped_allow_refused",
+    # Schema v2 FORWARD scenarios (#65 stage 2), in both Docker modes.
+    "v2_forward_default_docker_allow_nftables", "v2_forward_default_docker_allow_iptables",
+    "v2_forward_default_rollback_nftables", "v2_forward_default_rollback_iptables",
+    "v2_forward_default_reboot_restore_nftables", "v2_forward_default_reboot_restore_iptables",
+    # A wildcard publication's v2 allow excludes its DNAT's ingress bridge.
+    "v2_wildcard_docker_allow_nftables", "v2_wildcard_docker_allow_iptables",
+    # Schema v2 OUTPUT (#65 stage 3): the deny with its warning, the timeout
+    # rollback of the output chain, and the exact restoration of a confirmed
+    # checkpoint that holds it.
+    "v2_output_deny_with_warning", "v2_output_timeout_rollback",
+    "v2_output_checkpoint_rollback",
+    # Schema v2 NAT (#65 stage 4): refusal on collision with a Docker
+    # publish and with a foreign nft dnat (before any change), the timeout
+    # rollback of the nat chains, dnat/redirect/masquerade in force, the
+    # first NAT mapping at -110 winning over a later -100 one, and the exact
+    # restoration of a confirmed checkpoint that holds the nat chains.
+    "v2_nat_refuses_docker_publish_collision", "v2_nat_refuses_foreign_dnat_collision",
+    "v2_nat_timeout_rollback", "v2_nat_dnat_redirect_masquerade",
+    "v2_nat_first_mapping_wins", "v2_nat_checkpoint_rollback",
+    # Schema v2 docker: sources (#65 stage 5, chains-v11): the owned set
+    # pair's timeout rollback, the right container allowed to a host service
+    # and a cidr: destination while another on the same network is denied, a
+    # recreated and readdressed container synced (and an address reuse
+    # denied), the pair expiring on its own when the Docker daemon stops,
+    # when the service stops (SIGTERM) and when it is killed (measured
+    # against the lease sampled once the writer is gone), a healthy watcher
+    # keeping the allowed container admitted without a gap for more than a
+    # minute, nothing ever deleting an element, and the pair declarations
+    # restored from a checkpoint.
+    "v2_docker_source_timeout_rollback", "v2_docker_source_allow_and_deny",
+    "v2_docker_source_recreate_readdress_reuse", "v2_docker_source_daemon_stop_expires",
+    "v2_docker_source_service_stop_expires", "v2_docker_source_service_kill_expires",
+    "v2_docker_source_healthy_watcher_continuous", "v2_docker_source_never_deletes",
+    "v2_docker_source_namespace_chain_withheld",
+    "v2_docker_source_checkpoint_rollback",
+    # Observed Apply (#65 stage 6): the product observes the host itself.
+    # `plan -f POLICY --observe` on a bare host plans INPUT, OUTPUT, NAT and
+    # the forward default with the hooks proved free of foreign base chains
+    # and changes nothing; `apply -f POLICY` on that host is in force, is
+    # confirmed, and a second Apply left unconfirmed rolls back; `--dry-run`
+    # is read-only; a `docker run -p` published service is allowed under the
+    # forward default next to an UNLABELLED publishing container the default
+    # closes (`container:<id>`), in both Docker modes.
+    "observed_plan_bare_host_hooks_absent", "observed_apply_bare_host_confirm_and_rollback",
+    "observed_apply_docker_published_allow_iptables",
+    "observed_apply_docker_published_allow_nftables", "observed_plan_dry_run_is_read_only",
 ]
-reported = {scenario: statuses.get(scenario, "NotRun") for scenario in critical}
+# A shard reports exactly the marks it owns (the whole list when unsharded);
+# the plan and this list must agree, or the gate could not be complete.
+if owned - set(critical):
+    raise SystemExit(f"shard {shard!r} owns marks that are not critical: {sorted(owned - set(critical))}")
+reported = {scenario: statuses.get(scenario, "NotRun") for scenario in critical if scenario in owned}
 completed = len(sys.argv) > 3 and sys.argv[3] == "complete"
 reported["harness_completion"] = "Passed" if completed else "NotRun"
 blocked = [scenario for scenario, status in reported.items() if status != "Passed"]
-target.write_text(json.dumps({"contract_version": CONTRACT,
+target.write_text(json.dumps({"contract_version": CONTRACT, "shard": shard,
                               "teardown": sys.argv[4], "suite_type": "production_recovery",
                               "critical_scenarios": reported, "recovery_eligible": not blocked,
                               "release_eligible": False,
@@ -207,6 +274,8 @@ issue55_container_started=no
 issue55_foreign_table_added=no
 issue55_listener_started=no
 issue55_hostfwd_added=no
+observed_docker_disabled=no
+observed_containers_started=no
 issue55_forward_port=""
 ssh_loss_observed=0
 issue51_diagnostic_name=""
@@ -294,6 +363,28 @@ cleanup() {
             vm_ssh sudo /usr/sbin/nft delete table inet issue55_foreign >/dev/null 2>&1 \
                 || record_cleanup_failure 'remove the issue #55 foreign drop table'
         fi
+        if [[ "$observed_containers_started" == yes ]]; then
+            vm_ssh sudo docker rm --force issue51-forward observed-unlabelled >/dev/null 2>&1 \
+                || record_cleanup_failure 'remove the observed-apply containers'
+        fi
+        v2_nat_stop_listener issue65-obs-allowed >/dev/null 2>&1 \
+            || record_cleanup_failure 'stop the observed-apply allowed-port listener'
+        v2_nat_stop_listener issue65-obs-denied >/dev/null 2>&1 \
+            || record_cleanup_failure 'stop the observed-apply denied-port listener'
+        if [[ "$observed_docker_disabled" == yes ]]; then
+            vm_ssh sudo systemctl enable --now docker.socket docker.service >/dev/null 2>&1 \
+                || record_cleanup_failure 'enable Docker again after the observed-apply bare-host scenarios'
+        fi
+        if vm_ssh sudo test -f /etc/systemd/system/manyfw-docker-sync.service; then
+            v2_src_allow_restart >/dev/null 2>&1 \
+                || record_cleanup_failure 'remove the docker-sync no-restart drop-in'
+            vm_ssh sudo systemctl stop manyfw-docker-sync.service >/dev/null 2>&1 \
+                || record_cleanup_failure 'stop the ManyFW docker-sync service'
+        fi
+        if [[ "${v2_src_daemon_touched:-no}" == yes ]]; then
+            v2_src_restore_daemon >/dev/null 2>&1 \
+                || record_cleanup_failure 'restore the Docker daemon configuration of the docker: source scenario'
+        fi
         if [[ "$legacy_rule_inserted" == yes ]]; then
             vm_ssh sudo iptables-legacy -w -D INPUT -p tcp --dport 65499 -j DROP >/dev/null 2>&1 \
                 || record_cleanup_failure 'remove test-owned iptables-legacy rule'
@@ -368,8 +459,14 @@ grep -qx ENABLED=no /etc/ufw/ufw.conf
 # The default build is the candidate: FORWARD drops need no opt-in feature.
 TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw
 TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw-test-harness --bin docker-forward-bundle
+TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw-test-harness --bin output-deny-bundle
+TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw-test-harness --bin nat-bundle
+TMPDIR="$VM_ROOT/tmp" cargo build --locked --quiet --release -p manyfw-test-harness --bin docker-source-bundle
 built_binary="$REPO_ROOT/target/release/manyfw"
 docker_forward_bundle_binary="$REPO_ROOT/target/release/docker-forward-bundle"
+output_deny_bundle_binary="$REPO_ROOT/target/release/output-deny-bundle"
+nat_bundle_binary="$REPO_ROOT/target/release/nat-bundle"
+docker_source_bundle_binary="$REPO_ROOT/target/release/docker-source-bundle"
 binary=${1:-$built_binary}
 [[ -x "$binary" ]] || die "ManyFW executable missing: $binary"
 binary_sha256=$(sha256sum "$binary" | awk '{print $1}')
@@ -379,24 +476,36 @@ verify_candidate_sources || die 'candidate sources changed while building the re
 guest_os=$(vm_ssh sudo bash -c '. /etc/os-release; printf "%s" "$PRETTY_NAME"')
 {
     printf 'run_id=%s\n' "$run_id"
+    printf 'recovery_shard=%s\n' "$recovery_shard"
     printf 'candidate_commit=%s\n' "$candidate_commit"
     printf 'candidate_worktree_sha256=%s\n' "$candidate_worktree_digest"
     printf 'binary_sha256=%s\n' "$binary_sha256"
     printf 'docker_forward_bundle_sha256=%s\n' "$(sha256sum "$docker_forward_bundle_binary" | awk '{print $1}')"
+    printf 'output_deny_bundle_sha256=%s\n' "$(sha256sum "$output_deny_bundle_binary" | awk '{print $1}')"
+    printf 'nat_bundle_sha256=%s\n' "$(sha256sum "$nat_bundle_binary" | awk '{print $1}')"
+    printf 'docker_source_bundle_sha256=%s\n' "$(sha256sum "$docker_source_bundle_binary" | awk '{print $1}')"
     printf 'guest=%s\n' "$guest_os"
 } >"$evidence/metadata.txt"
 vm_scp_to "$binary" /tmp/manyfw-issue24
 vm_scp_to "$docker_forward_bundle_binary" /tmp/docker-forward-bundle
+vm_scp_to "$output_deny_bundle_binary" /tmp/output-deny-bundle
+vm_scp_to "$nat_bundle_binary" /tmp/nat-bundle
+vm_scp_to "$docker_source_bundle_binary" /tmp/docker-source-bundle
 vm_scp_to "$KVM_DIR/guest/docker-forward-packet.py" /tmp/issue51-forward-packet.py
 vm_scp_to "$KVM_DIR/guest/docker-forward-probe.py" /tmp/issue51-forward-probe.py
 vm_scp_to "$KVM_DIR/lib/rollback-timeliness.py" /tmp/issue24-rollback-timeliness.py
 vm_scp_to "$REPO_ROOT/packaging/systemd/manyfw-recovery.service" /tmp/manyfw-recovery.service
 vm_scp_to "$KVM_DIR/lib/recovery-test-nft-path.conf" /tmp/manyfw-recovery-test-nft-path.conf
+vm_scp_to "$REPO_ROOT/packaging/systemd/manyfw-docker-sync.service" /tmp/manyfw-docker-sync.service
+vm_scp_to "$KVM_DIR/lib/docker-sync-test-nft-path.conf" /tmp/manyfw-docker-sync-test-nft-path.conf
 vm_scp_to "$KVM_DIR/lib/nft-test-shim.sh" /tmp/issue24-nft-test-shim
 vm_scp_to "$KVM_DIR/lib/wait-transaction.py" /tmp/issue24-wait-transaction.py
 vm_scp_to "$KVM_DIR/lib/redacted-apply.py" /tmp/issue24-redacted-apply.py
 vm_ssh sudo install -m 0755 /tmp/manyfw-issue24 /usr/bin/manyfw
 vm_ssh sudo install -m 0755 /tmp/docker-forward-bundle /usr/local/bin/docker-forward-bundle
+vm_ssh sudo install -m 0755 /tmp/output-deny-bundle /usr/local/bin/output-deny-bundle
+vm_ssh sudo install -m 0755 /tmp/nat-bundle /usr/local/bin/nat-bundle
+vm_ssh sudo install -m 0755 /tmp/docker-source-bundle /usr/local/bin/docker-source-bundle
 vm_ssh sudo install -m 0755 /tmp/issue51-forward-packet.py /usr/local/bin/issue51-forward-packet
 vm_ssh sudo install -m 0755 /tmp/issue51-forward-probe.py /usr/local/bin/issue51-forward-probe
 vm_ssh sudo install -m 0755 /tmp/issue24-rollback-timeliness.py /usr/local/sbin/issue24-rollback-timeliness
@@ -409,6 +518,14 @@ vm_ssh sudo install -d -m 0755 /etc/systemd/system/manyfw-recovery.service.d
 vm_ssh sudo install -m 0644 /tmp/manyfw-recovery-test-nft-path.conf \
     /etc/systemd/system/manyfw-recovery.service.d/test-nft-path.conf
 vm_ssh sudo install -m 0755 /tmp/issue24-nft-test-shim /usr/local/sbin/nft
+# The docker-sync service (#65 stage 5) is installed by the harness until
+# `manyfw enable` installs it (#65 stage 8); its scenario starts and stops
+# it. Its batches go through the same shim, so they are recorded and
+# validated with the rest.
+vm_ssh sudo install -m 0644 /tmp/manyfw-docker-sync.service /etc/systemd/system/manyfw-docker-sync.service
+vm_ssh sudo install -d -m 0755 /etc/systemd/system/manyfw-docker-sync.service.d
+vm_ssh sudo install -m 0644 /tmp/manyfw-docker-sync-test-nft-path.conf \
+    /etc/systemd/system/manyfw-docker-sync.service.d/test-nft-path.conf
 vm_ssh sudo install -m 0755 /tmp/issue24-wait-transaction.py /usr/local/sbin/issue24-wait-transaction
 vm_ssh sudo install -m 0755 /tmp/issue24-redacted-apply.py /usr/local/sbin/issue24-redacted-apply
 vm_ssh sudo install -d -m 0700 /run/manyfw-issue24
@@ -650,6 +767,16 @@ issue55_capture() {
 source "$KVM_DIR/lib/docker-forward.sh"
 # shellcheck source=../lib/docker-forward-recovery.sh
 source "$KVM_DIR/lib/docker-forward-recovery.sh"
+# shellcheck source=../lib/v2-forward.sh
+source "$KVM_DIR/lib/v2-forward.sh"
+# shellcheck source=../lib/v2-output.sh
+source "$KVM_DIR/lib/v2-output.sh"
+# shellcheck source=../lib/v2-nat.sh
+source "$KVM_DIR/lib/v2-nat.sh"
+# shellcheck source=../lib/v2-docker-source.sh
+source "$KVM_DIR/lib/v2-docker-source.sh"
+# shellcheck source=../lib/observed-apply.sh
+source "$KVM_DIR/lib/observed-apply.sh"
 confirm_apply() {
     local transaction_id=$1 token=$2
     printf '%s\n' "$token" | vm_ssh sudo manyfw confirm "$transaction_id"
@@ -783,7 +910,31 @@ mark() {
     last_completed_stage=$1
     printf '%s\t%s\n' "$1" "$2" >>"$evidence/status.tsv"
 }
+# Defined here, not in its stage: later stages of other shards use it too.
+compare_iptables_policy() {
+    python3 - "$1" "$2" <<'PY'
+import pathlib, re, sys
+def policy(path):
+    return [re.sub(r'^(:\S+\s+\S+\s+)\[\d+:\d+\]$', r'\1[COUNTERS]', line)
+            for line in pathlib.Path(path).read_text().splitlines()
+            if not line.startswith('# Generated by ') and not line.startswith('# Completed on ')]
+if policy(sys.argv[1]) != policy(sys.argv[2]):
+    raise SystemExit(1)
+PY
+}
 
+# Every shard that does not start with the `baseline` stage first applies and
+# confirms the suite's v1 baseline plan: the earlier scenarios of the
+# monolithic run leave that confirmed table in place, and the later ones
+# plan against it (the FORWARD planner needs an observed owned table) or
+# restore it ("the confirmed v1 baseline"). It is the same Apply, confirmation
+# and foreign-state check the coexistence scenarios use.
+if stage_selected shard-baseline; then
+    current_stage=shard_baseline
+    manager_coexistence shard-baseline
+fi
+
+if stage_selected baseline; then
 # Restart the guest with no pending transaction. The independent service must
 # come up cleanly and must not invent an owned table or transaction state.
 before_apply_boot=$(vm_ssh sudo cat /proc/sys/kernel/random/boot_id)
@@ -1154,7 +1305,12 @@ mark corrupt_transaction_store_blocks_apply Passed
 
 # A transaction-bound token mismatch must not confirm or disarm the request;
 # the independently supervised deadline must still roll it back.
+# Apply's wall time (bind and SSH included, so an upper bound of the
+# deadline window it needs) sizes the expired-token deadline below.
+wrong_token_started_ns=$(date +%s%N)
 wrong_token_output=$(apply_plan /tmp/issue24-plan-v4.json 8)
+wrong_token_apply_ms=$(( ($(date +%s%N) - wrong_token_started_ns) / 1000000 ))
+printf 'wrong_token_apply_ms=%s\n' "$wrong_token_apply_ms" >"$evidence/apply-duration.txt"
 save_apply wrong-token-apply "$wrong_token_output"
 wrong_token_id=$(APPLY_OUTPUT="$wrong_token_output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["transaction_id"])')
 set +e
@@ -1170,12 +1326,21 @@ wait_table_absent "$wrong_token_id" 5 || die 'wrong-token refusal path failed to
 mark wrong_token_refused Passed
 
 # An expired confirmation token must be rejected after the independent worker
-# has restored the scoped checkpoint.
-expired_output=$(apply_plan /tmp/issue24-plan-v4.json 2)
+# has restored the scoped checkpoint. The deadline is the smallest that
+# reliably covers Apply on this runner: Apply's measured wall time, rounded
+# up, plus a scaled margin, and never under the scaled floor (KVM run
+# 47407740598: a fixed 2 s expired inside Apply itself on the hosted runner).
+expired_deadline=$(( (wrong_token_apply_ms + 999) / 1000 + $(scaled 2) ))
+(( expired_deadline >= $(scaled 3) )) || expired_deadline=$(scaled 3)
+printf 'expired_token_deadline_s=%s\n' "$expired_deadline" >>"$evidence/apply-duration.txt"
+expired_started_ns=$(date +%s%N)
+expired_output=$(apply_plan /tmp/issue24-plan-v4.json "$expired_deadline")
+printf 'expired_token_apply_ms=%s\n' "$(( ($(date +%s%N) - expired_started_ns) / 1000000 ))" \
+    >>"$evidence/apply-duration.txt"
 save_apply expired-token-apply "$expired_output"
 expired_id=$(APPLY_OUTPUT="$expired_output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["transaction_id"])')
 expired_token=$(APPLY_OUTPUT="$expired_output" python3 -c 'import json,os; print(json.loads(os.environ["APPLY_OUTPUT"])["confirmation_token"])')
-wait_state rolled_back 12 "$expired_id" >/dev/null
+wait_state rolled_back $(( expired_deadline + 10 )) "$expired_id" >/dev/null
 wait_table_absent "$expired_id" 5 || die 'expired confirmation did not restore the checkpoint'
 set +e
 expired_response=$(printf '%s\n' "$expired_token" | vm_ssh sudo manyfw confirm "$expired_id" 2>&1)
@@ -1342,7 +1507,9 @@ ipv4_token=$(APPLY_OUTPUT="$ipv4_output" python3 -c 'import json,os; print(json.
 confirm_apply "$ipv4_id" "$ipv4_token" >"$evidence/ipv4-confirm.json"
 vm_ssh sudo systemctl stop mfw-issue24-v4-listener.service || true
 mark ipv4_real_loopback Passed
+fi
 
+if stage_selected docker-iptables; then
 vm_ssh sudo docker info --format 'Server={{.ServerVersion}} Driver={{.Driver}}' \
     >"$evidence/docker-iptables-info.txt"
 vm_ssh sudo iptables-save >"$evidence/docker-iptables-before-v4.rules"
@@ -1354,17 +1521,6 @@ docker_iptables_token=$(APPLY_OUTPUT="$docker_iptables_output" python3 -c 'impor
 confirm_apply "$docker_iptables_id" "$docker_iptables_token" >"$evidence/docker-iptables-confirm.json"
 vm_ssh sudo iptables-save >"$evidence/docker-iptables-after-v4.rules"
 vm_ssh sudo ip6tables-save >"$evidence/docker-iptables-after-v6.rules"
-compare_iptables_policy() {
-    python3 - "$1" "$2" <<'PY'
-import pathlib, re, sys
-def policy(path):
-    return [re.sub(r'^(:\S+\s+\S+\s+)\[\d+:\d+\]$', r'\1[COUNTERS]', line)
-            for line in pathlib.Path(path).read_text().splitlines()
-            if not line.startswith('# Generated by ') and not line.startswith('# Completed on ')]
-if policy(sys.argv[1]) != policy(sys.argv[2]):
-    raise SystemExit(1)
-PY
-}
 compare_iptables_policy "$evidence/docker-iptables-before-v4.rules" "$evidence/docker-iptables-after-v4.rules" \
     || die 'ManyFW transaction changed Docker/foreign IPv4 iptables state'
 compare_iptables_policy "$evidence/docker-iptables-before-v6.rules" "$evidence/docker-iptables-after-v6.rules" \
@@ -1375,7 +1531,9 @@ issue51_run_docker_packet_scenario iptables docker-forward-drop-iptables issue51
 issue51_run_docker_packet_scenario iptables docker-forward-drop-iptables-v6 issue51-forward-iptables-v6 ipv6
 mark docker_forward_drop_iptables Passed
 mark docker_iptables Passed
+fi
 
+if stage_selected nonempty-reboot; then
 # Roll a live non-empty ManyFW policy across a reboot. Exact normalized
 # ManyFW-owned state must return to the saved pre-apply checkpoint.
 vm_ssh sudo nft --json list table inet manyfw \
@@ -1401,12 +1559,19 @@ mark reboot_restores_nonempty_checkpoint Passed
 vm_ssh sudo install -d -m 0700 /run/manyfw-issue24
 vm_ssh sudo install -m 0600 /dev/null /run/manyfw-issue24/batches.log
 vm_ssh sudo install -m 0600 /dev/null /run/manyfw-issue24/manyfw-batches.log
+fi
 
 # Attempt Docker's native nftables daemon mode. An unsupported daemon mode is
 # recorded explicitly; when it starts, supported ManyFW operations must apply
 # and confirm while preserving foreign state (not a packet compatibility claim).
-current_stage=docker_forward_drop_native_nftables
 docker_native_status=Passed
+# `native-mode` brackets the native stages: it switches the guest's Docker to
+# the native nftables backend (and persists its prerequisites) before them and
+# restores the iptables backend after them. A shard that runs any `native-*`
+# stage runs this bracket; each shard has its own guest, so each switches and
+# restores its own Docker.
+if stage_selected native-mode; then
+current_stage=docker_forward_drop_native_nftables
 if vm_ssh sudo test -e /etc/docker/daemon.json; then
     docker_config_existed=yes
     vm_ssh sudo cp -p /etc/docker/daemon.json /tmp/issue24-daemon.json.saved
@@ -1450,21 +1615,49 @@ else
     # not manage iptables; temporarily use an accepting baseline so the test
     # proves ManyFW's FORWARD behavior rather than that stale policy.
     issue51_prepare_native_docker_forward_baseline
-    issue51_run_docker_packet_scenario nftables docker-forward-drop-native-nftables issue51-forward-native
-    issue51_run_docker_packet_scenario nftables docker-forward-drop-native-nftables-v6 \
-        issue51-forward-native-v6 ipv6
-    issue51_run_ip_change_scenario nftables docker-forward-ip-change-nftables
-    mark docker_forward_drop_native_nftables Passed
+    if stage_selected native-packets; then
+        issue51_run_docker_packet_scenario nftables docker-forward-drop-native-nftables issue51-forward-native
+        issue51_run_docker_packet_scenario nftables docker-forward-drop-native-nftables-v6 \
+            issue51-forward-native-v6 ipv6
+        issue51_run_ip_change_scenario nftables docker-forward-ip-change-nftables
+        mark docker_forward_drop_native_nftables Passed
+    fi
     # Seam 3 FORWARD recovery in native nftables mode. The reboot scenario
-    # runs last because it resets runtime fixtures in the guest.
-    seam3_forward_timeout_rollback nftables
-    seam3_forward_cli_kill_rollback nftables
-    mark docker_forward_cli_kill_rollback Passed
-    seam3_forward_container_churn nftables
-    mark docker_forward_container_churn Passed
-    seam3_forward_check_drift nftables
-    seam3_forward_reboot_restore nftables
-    mark docker_forward_reboot_restore Passed
+    # runs last because it resets runtime fixtures in the guest. A shard runs
+    # a subset of the stages below and keeps their order.
+    if stage_selected native-timeout; then
+        seam3_forward_timeout_rollback nftables
+    fi
+    if stage_selected native-cli-kill; then
+        seam3_forward_cli_kill_rollback nftables
+        mark docker_forward_cli_kill_rollback Passed
+    fi
+    if stage_selected native-churn; then
+        seam3_forward_container_churn nftables
+        mark docker_forward_container_churn Passed
+    fi
+    if stage_selected native-drift; then
+        seam3_forward_check_drift nftables
+    fi
+    if stage_selected native-reboot-restore; then
+        seam3_forward_reboot_restore nftables
+        mark docker_forward_reboot_restore Passed
+    fi
+    # Schema v2 (#65 stage 2): a Docker-published allow under the v2 forward
+    # default deny; it also reboots the guest, so it runs after the Seam 3
+    # reboot scenario.
+    if stage_selected native-v2-forward; then
+        v2_forward_default_scenario nftables
+        v2_wildcard_allow_scenario nftables
+    fi
+    # Observed Apply (#65 stage 6) in native nftables mode: a policy file, the
+    # published service allowed, an unlabelled container closed. It sits in
+    # this bracket, which switches the guest's Docker to the native backend
+    # and restores it, so its guard is here and not with `observed-apply`.
+    if stage_selected native-observed-apply; then
+        observed_apply_docker_scenario nftables
+        mark observed_apply_docker_published_allow_nftables Passed
+    fi
     current_stage=docker_native_nftables
     vm_ssh sudo systemctl is-active --quiet docker
 fi
@@ -1481,24 +1674,63 @@ issue51_restore_native_docker_forward_baseline \
     || die 'native Docker test baseline FORWARD policies were not restored exactly'
 docker_native_config_touched=no
 docker_restart_required=no
-mark docker_native_nftables "$docker_native_status"
+# Every native shard brackets its own stages, but the mark has one owner.
+if shard_owns docker_native_nftables; then
+    mark docker_native_nftables "$docker_native_status"
+fi
+fi
 
 # Repeat stable-identity IP-change reconciliation after Docker has been
 # restored to iptables mode; both firewall backends now have lifecycle evidence.
+if stage_selected iptables-ip-change; then
 issue51_run_ip_change_scenario iptables docker-forward-ip-change-iptables
 mark docker_container_ip_change Passed
 mark docker_forward_ip_change Passed
+fi
+if stage_selected iptables-timeout; then
 seam3_forward_timeout_rollback iptables
 mark docker_forward_timeout_rollback Passed
-# Both timeout rollbacks passed the unscaled guest-clock bound.
+# Both timeout rollbacks passed the unscaled guest-clock bound. The nftables
+# one runs in the same guest (the `native-timeout` stage): the plan keeps
+# the two stages in one shard, so the mark never claims a run it lacks.
 mark rollback_timeliness Passed
+fi
+if stage_selected iptables-drift; then
 seam3_forward_check_drift iptables
 mark forward_check_detects_drift Passed
+fi
+if stage_selected iptables-v2-forward; then
+v2_forward_default_scenario iptables
+v2_wildcard_allow_scenario iptables
+fi
+# Schema v2 OUTPUT (#65 stage 3): a deny of this host's own egress to one
+# address and port set, with its DNS-cut warning, a timeout rollback that
+# restores egress, and the confirmed deny; management SSH keeps working.
+if stage_selected v2-output; then
+v2_output_deny_scenario
+fi
+# Schema v2 NAT (#65 stage 4): dnat to a backend namespace, redirect to a
+# local port, masquerade of a namespace subnet; refusals on collision with a
+# Docker publish and a foreign nft dnat; rollback of the nat chains.
+if stage_selected v2-nat; then
+v2_nat_scenario
+fi
+# Schema v2 docker: sources (#65 stage 5): the right container allowed to a
+# host service and a cidr: destination through its owned set, another on
+# the same network denied; docker-sync following recreation, readdressing,
+# address reuse, and a Docker daemon stop; rollback of the set declaration.
+if stage_selected v2-docker-source; then
+v2_docker_source_scenario
+fi
 
 # Issue #55: Apply analyses each planned allow along its packet path through
 # the live foreign rules. The allows below come from SSH's own peer under a
 # ManyFW default deny, so a fresh SSH connection after Apply proves the allow
 # is effective; a refusal must leave the ManyFW table exactly as it was.
+# The guest's own SSH address: the issue #55 Docker scenarios and the UFW and
+# firewalld ones (the `managers` stage) allow exactly it.
+issue55_guest_address=""
+if stage_selected issue55-docker || stage_selected managers; then
 issue55_guest_address=$(vm_ssh bash -c 'printf "%s\n" "$SSH_CONNECTION"' | awk 'NR == 1 {print $3}')
 python3 - "$issue55_guest_address" <<'PY'
 import ipaddress, sys
@@ -1506,6 +1738,7 @@ address = ipaddress.ip_address(sys.argv[1])
 if address.version != 4 or address.is_unspecified or address.is_loopback:
     raise SystemExit("issue #55 scenarios require the guest's own IPv4 SSH address")
 PY
+fi
 # The default action is deny only when the allowed ports (comma-separated)
 # include SSH's own, whose allow keeps the harness connected; every other
 # bundle keeps the default allow.
@@ -1787,8 +2020,11 @@ NFT
     vm_ssh sudo docker rm --force issue55-published >/dev/null
     issue55_container_started=no
 }
+if stage_selected issue55-docker; then
 issue55_docker_scenarios
+fi
 
+if stage_selected concurrent-external; then
 # External manager mutation during the confirmation window must be preserved,
 # and must not stop the rollback: ManyFW restores only its own table. Only a
 # change to the ManyFW table itself refuses; after it is undone, the operator
@@ -1866,6 +2102,7 @@ assert_same_json_ignoring_counters \
     "$evidence/owned-tamper-checkpoint-after.json" \
     || die 'operator retry after undoing the owned change did not restore the checkpoint'
 mark concurrent_external_manager_divergence Passed
+fi
 
 # Readable iptables-legacy rules are foreign state that ManyFW analyses. A
 # legacy drop on a disjoint port cannot conflict with an allow for 65434, so
@@ -1964,7 +2201,9 @@ PY
         || die 'iptables-legacy state was not restored after removing the test rule'
     mark legacy_readable_nonconflicting_apply Passed
 }
+if stage_selected legacy-readable; then
 legacy_readable_nonconflicting_apply
+fi
 
 # After a manager reload the ManyFW-owned table must be unchanged and its
 # source-scoped deny must still decide: 127.0.0.1 is silently dropped while
@@ -2013,13 +2252,14 @@ manager_reload_preserves() {
     mark "${name}_reload_preserves_manyfw" Passed
 }
 
+if stage_selected managers; then
 # Real manager installations add foreign input-hook ownership. Supported rules
 # must apply and confirm without changing foreign state. This checks ownership
 # coexistence only, not vendor packet-path compatibility or reachability.
-vm_ssh sudo apt-get update
+vm_apt update
 # Set before installation: even a partial install may start a test-owned manager.
 firewall_manager_test_started=yes
-vm_ssh sudo DEBIAN_FRONTEND=noninteractive apt-get install --no-upgrade -y ufw firewalld
+vm_apt install --no-upgrade -y ufw firewalld
 # Installing firewalld starts it; stop it so the UFW phase (and its captured
 # ruleset) has UFW alone. The firewalld phase below enables it again.
 vm_ssh sudo systemctl disable --now firewalld
@@ -2109,6 +2349,24 @@ vm_ssh sudo systemctl disable --now firewalld
 vm_ssh sudo systemctl stop mfw-issue24-reload-listener.service
 mark ufw_coexistence Passed
 mark firewalld_coexistence Passed
+fi
+
+# Observed Apply (#65 stage 6): `plan -f POLICY --observe` and `apply -f POLICY`
+# take a policy file and observe the host themselves. A bare host first (Docker
+# disabled and the guest rebooted, so the ruleset is empty: each scenario
+# establishes and asserts that), then the dry run on the policy that was
+# confirmed there, then Docker in iptables mode (the native mode is the
+# `native-observed-apply` stage of Docker's native bracket).
+if stage_selected observed-apply; then
+observed_plan_bare_host_scenario
+mark observed_plan_bare_host_hooks_absent Passed
+observed_apply_bare_host_scenario
+mark observed_apply_bare_host_confirm_and_rollback Passed
+observed_plan_dry_run_scenario
+mark observed_plan_dry_run_is_read_only Passed
+observed_apply_docker_scenario iptables
+mark observed_apply_docker_published_allow_iptables Passed
+fi
 
 # Tailscale requires authorized tailnet credentials and peer access not present
 # in this isolated guest. Never infer absence from observation; record the
@@ -2125,11 +2383,25 @@ vm_ssh sudo cat /var/log/manyfw-issue24/production-batches.log >"$evidence/produ
 python3 "$KVM_DIR/evidence/validate-production-nft-batches.py" \
     "$evidence/production-nft-batches.txt" \
     || die 'production nft batch evidence is malformed, contains a flush, or has no ManyFW transaction'
+# A shard that observes the host archived the `nft --check` batches of the
+# capability probe (CHECK-PROBE) and of the dry run's change (CHECK-OWNED), as
+# the shim tagged them, and the validator accepted each against its grammar.
+if shard_owns observed_plan_bare_host_hooks_absent; then
+    for check_kind in probe owned; do
+        check_batches=$(python3 -I "$KVM_DIR/lib/observed-plan.py" check-count "$check_kind" \
+            "$evidence/production-nft-batches.txt") \
+            || die "the nft batch archive could not be searched for $check_kind check-only batches"
+        printf '%s\n' "$check_batches" >"$evidence/check-$check_kind-batches.count"
+        [[ "$check_batches" =~ ^[1-9][0-9]*$ ]] \
+            || die "the observed-apply evidence holds no CHECK-${check_kind^^} nft batch"
+    done
+fi
 mark no_global_or_table_flush Passed
 
 printf 'Issue #24 production recovery evidence: %s\n' "$evidence"
 {
     printf 'run_id=%s\n' "$run_id"
+    printf 'recovery_shard=%s\n' "$recovery_shard"
     printf 'candidate_commit=%s\n' "$candidate_commit"
     printf 'candidate_worktree_sha256=%s\n' "$candidate_worktree_digest"
     printf 'binary_sha256=%s\n' "$binary_sha256"

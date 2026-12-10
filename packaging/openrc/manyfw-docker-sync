@@ -1,0 +1,42 @@
+#!/sbin/openrc-run
+
+description="ManyFW experimental docker: source set synchronizer"
+# Follows Docker's events and keeps ManyFW's owned docker_src_* set pairs
+# (docker_src_*_a / docker_src_*_b in inet manyfw) covering the running
+# containers of the planned identities. It only ever CREATES timed elements (an add with NLM_F_EXCL)
+# (renewing one by creating it in the other set of its pair) and never deletes
+# or flushes anything, on any path: there is no stop_post hook and no
+# `docker-sync --flush` (owner decision, 2026-12-09). Every element is added
+# with a timeout of at most 30 s anchored to the Docker observation it came
+# from and the kernel removes it when it runs out, so a stopped, killed, or
+# failed service leaves nothing admitted for longer than that, and nothing
+# docker-sync does can remove or shorten an element of a table that is not
+# ManyFW's after all. supervise-daemon respawns a crashed watcher after
+# respawn_delay and never gives up (respawn_max=0). Installed by the KVM
+# harness until `manyfw enable` installs it (#65 stage 8).
+#
+# Upgrade handoff: stop this service (rc-service stop; the elements expire on
+# their own), install the new binary, start it. A watcher whose executable
+# was replaced exits non-zero, and supervise-daemon starts the installed
+# build.
+command="/usr/bin/manyfw"
+command_args_foreground="docker-sync --watch"
+command_user="root:root"
+pidfile="/run/${RC_SVCNAME}.pid"
+supervisor="supervise-daemon"
+# Helpers (nft) come only from distribution-managed directories; an
+# administrator's /usr/local copy never runs as the synchronizer.
+: "${manyfw_docker_sync_path:=/usr/sbin:/usr/bin:/sbin:/bin}"
+supervise_daemon_args="${supervise_daemon_args:+${supervise_daemon_args} }--env PATH=${manyfw_docker_sync_path}"
+respawn_delay=1
+# Never give up respawning (see above).
+respawn_max=0
+respawn_period=60
+umask=077
+output_log="/var/log/manyfw-docker-sync.log"
+error_log="/var/log/manyfw-docker-sync.log"
+
+depend() {
+	need localmount
+	after nftables docker manyfw-recovery
+}

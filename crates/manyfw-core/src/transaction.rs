@@ -122,7 +122,12 @@ fn unknowns_are_limited_to_verified_forward_drop_exceptions(
             input_default_count += 1;
             input_default_families.insert(*family)
         }
-        PlanOperation::SetManagedDefault { .. } | PlanOperation::Diagnostic { .. } => false,
+        PlanOperation::SetManagedDefault { .. }
+        | PlanOperation::ConnectionState { .. }
+        | PlanOperation::ForwardIngressExemption { .. }
+        | PlanOperation::EnsureTranslation { .. }
+        | PlanOperation::EnsureTranslationAccept { .. }
+        | PlanOperation::Diagnostic { .. } => false,
     });
 
     !forward_families.is_empty()
@@ -164,7 +169,8 @@ impl TransactionPlan {
         let mut reasons = Vec::new();
         if let PlanApplicability::Blocked { reasons: blocked } = &plan.applicability {
             reasons.extend(blocked.iter().map(|reason| match reason {
-                crate::backend::BlockReason::Unknown { detail } => {
+                crate::backend::BlockReason::Unknown { detail }
+                | crate::backend::BlockReason::NotYetSupported { detail, .. } => {
                     format!("the plan is blocked: {detail}")
                 }
                 other => format!("the plan is blocked: {other:?}"),
@@ -180,6 +186,11 @@ impl TransactionPlan {
         if plan.ownership.is_empty() {
             reasons.push("the plan has no ownership boundary".into());
         }
+        reasons.extend(
+            unsupported_shapes(&plan.operations)
+                .into_iter()
+                .map(|detail| format!("the plan is blocked: {detail}")),
+        );
         reasons
     }
 
@@ -245,6 +256,9 @@ impl TransactionPlan {
         {
             return Err(TransactionError::InvalidState);
         }
+        // Independent of the plan's applicability: a plan is taken as given
+        // here, and one carrying a not-yet-supported shape never converts.
+        refuse_unsupported_shapes(plan.operations.iter())?;
         for operation in &plan.operations {
             let resource = match operation {
                 PlanOperation::EnsureRule {
@@ -253,6 +267,18 @@ impl TransactionPlan {
                     .clone()
                     .ok_or(TransactionError::OwnershipChanged)?,
                 PlanOperation::SetManagedDefault {
+                    managed_resource, ..
+                }
+                | PlanOperation::ConnectionState {
+                    managed_resource, ..
+                }
+                | PlanOperation::ForwardIngressExemption {
+                    managed_resource, ..
+                }
+                | PlanOperation::EnsureTranslation {
+                    managed_resource, ..
+                }
+                | PlanOperation::EnsureTranslationAccept {
                     managed_resource, ..
                 } => managed_resource
                     .clone()
@@ -294,6 +320,48 @@ impl TransactionPlan {
                     description: format!("set ManyFW-managed default action to {action:?}"),
                     planned_operation: Some(operation.clone()),
                 }),
+                PlanOperation::ConnectionState {
+                    path,
+                    managed_resource,
+                    ..
+                } => Ok(Operation {
+                    resource: managed_resource
+                        .clone()
+                        .ok_or(TransactionError::OwnershipChanged)?,
+                    description: format!(
+                        "ensure ManyFW-owned {path:?} connection state (established/related accept, invalid drop)"
+                    ),
+                    planned_operation: Some(operation.clone()),
+                }),
+                PlanOperation::ForwardIngressExemption {
+                    interfaces,
+                    managed_resource,
+                    ..
+                } => Ok(Operation {
+                    resource: managed_resource
+                        .clone()
+                        .ok_or(TransactionError::OwnershipChanged)?,
+                    description: format!(
+                        "accept forwarded traffic arriving from {} before the FORWARD default",
+                        interfaces.join(", ")
+                    ),
+                    planned_operation: Some(operation.clone()),
+                }),
+                PlanOperation::EnsureTranslation {
+                    managed_resource,
+                    ..
+                }
+                | PlanOperation::EnsureTranslationAccept {
+                    managed_resource,
+                    ..
+                } => Ok(Operation {
+                    resource: managed_resource
+                        .clone()
+                        .ok_or(TransactionError::OwnershipChanged)?,
+                    description: crate::backend::translation_summary(operation)
+                        .unwrap_or_default(),
+                    planned_operation: Some(operation.clone()),
+                }),
                 PlanOperation::Diagnostic { detail, .. } => {
                     Err(TransactionError::Backend(detail.clone()))
                 }
@@ -321,6 +389,11 @@ impl TransactionPlan {
         if self.operations.is_empty() {
             return Err(TransactionError::InvalidState);
         }
+        refuse_unsupported_shapes(
+            self.operations
+                .iter()
+                .filter_map(|operation| operation.planned_operation.as_ref()),
+        )?;
         for operation in &self.operations {
             let resource = match operation.planned_operation.as_ref() {
                 Some(PlanOperation::EnsureRule {
@@ -328,6 +401,22 @@ impl TransactionPlan {
                     ..
                 })
                 | Some(PlanOperation::SetManagedDefault {
+                    managed_resource: Some(resource),
+                    ..
+                })
+                | Some(PlanOperation::ConnectionState {
+                    managed_resource: Some(resource),
+                    ..
+                })
+                | Some(PlanOperation::ForwardIngressExemption {
+                    managed_resource: Some(resource),
+                    ..
+                })
+                | Some(PlanOperation::EnsureTranslation {
+                    managed_resource: Some(resource),
+                    ..
+                })
+                | Some(PlanOperation::EnsureTranslationAccept {
                     managed_resource: Some(resource),
                     ..
                 }) => resource,
@@ -338,6 +427,54 @@ impl TransactionPlan {
             }
         }
         Ok(())
+    }
+}
+
+/// The refusals of every operation whose shape a later #65 stage implements
+/// (see `backend::unsupported_operation_shape`), of a schema v2 shape in a
+/// plan without the v2 chain layout, and of a `cidr:`/`zone:` destination
+/// without its networks. Every path to a transaction runs it.
+fn unsupported_shapes(operations: &[PlanOperation]) -> Vec<String> {
+    let v2_layout = operations
+        .iter()
+        .any(|operation| matches!(operation, PlanOperation::ConnectionState { .. }));
+    let mut refusals = Vec::new();
+    for operation in operations {
+        if let Some((_, detail)) = crate::backend::unsupported_operation_shape(operation) {
+            refusals.push(detail);
+        }
+        if let Some(detail) = crate::backend::missing_destination_match(operation) {
+            refusals.push(detail);
+        }
+        if let Some(detail) = crate::backend::output_shape_violation(operation) {
+            refusals.push(detail);
+        }
+        if let Some(detail) = crate::backend::translation_shape_violation(operation) {
+            refusals.push(detail);
+        }
+        if let Some(detail) = crate::backend::docker_source_shape_violation(operation) {
+            refusals.push(detail);
+        }
+        if !v2_layout {
+            if let Some(shape) = crate::backend::v2_layout_operation(operation) {
+                refusals.push(format!(
+                    "{shape} requires the schema v2 chain layout, which this plan does not have"
+                ));
+            }
+        }
+    }
+    refusals
+}
+
+fn refuse_unsupported_shapes<'a>(
+    operations: impl IntoIterator<Item = &'a PlanOperation>,
+) -> Result<()> {
+    let operations = operations.into_iter().cloned().collect::<Vec<_>>();
+    match unsupported_shapes(&operations).into_iter().next() {
+        Some(detail) => Err(TransactionError::Backend(format!(
+            "the plan is blocked: {detail}"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -1350,12 +1487,18 @@ impl DomainLocks {
     }
 }
 
+/// Runs once the transaction has passed every pre-mutation check, as the
+/// last thing before the backend submits its change (see
+/// [`TransactionRunner::with_before_submit`]).
+pub type BeforeSubmit = Box<dyn Fn() -> Result<()> + Send + Sync>;
+
 pub struct TransactionRunner<B, S, C, T> {
     backend: B,
     store: S,
     clock: C,
     tokens: T,
     locks: Arc<DomainLocks>,
+    before_submit: Option<BeforeSubmit>,
 }
 
 /// A recovery-only process boundary. It owns the durable store and backend
@@ -1405,7 +1548,20 @@ where
             clock,
             tokens,
             locks: Arc::new(DomainLocks::default()),
+            before_submit: None,
         }
+    }
+
+    /// A notice that runs at the backend's last guard: after the persisted
+    /// record, the checkpoint, the arming, the ownership recheck, the
+    /// backend's own admission and revalidation and the confirmation
+    /// deadline check have all passed, immediately before the first change is
+    /// submitted (never for an Apply refused earlier). An error refuses the
+    /// transaction before any mutation, like the deadline guard.
+    #[must_use]
+    pub fn with_before_submit(mut self, notice: BeforeSubmit) -> Self {
+        self.before_submit = Some(notice);
+        self
     }
 
     pub fn start(&self, plan: TransactionPlan) -> Result<ConfirmationToken> {
@@ -1602,7 +1758,10 @@ where
         let report = match self
             .backend
             .apply_record(&record, persisted_artifact.as_ref(), &|| {
-                self.require_unexpired_deadline(&record)
+                self.require_unexpired_deadline(&record)?;
+                self.before_submit
+                    .as_ref()
+                    .map_or(Ok(()), |notice| notice())
             }) {
             Ok(report) => report,
             // Nothing was changed: fail like any other pre-mutation refusal

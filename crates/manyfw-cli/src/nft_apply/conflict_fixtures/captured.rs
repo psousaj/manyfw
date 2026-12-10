@@ -204,19 +204,17 @@ fn derived_docker_nftables_published_port() {
 }
 
 #[test]
-fn derived_docker_raw_drop_meets_allows_without_a_destination() {
-    // A loopback allow that names no destination may be traffic to the
-    // container address, which Docker's raw PREROUTING drop discards unless
-    // it comes from docker0 (undecided on this path): a possible conflict.
-    // Naming this host's address removes it.
-    refused(
-        &DOCKER_IPTABLES,
-        &allow(65434, "127.0.0.1/32", None),
-        "foreign_drop_possible_conflict",
-        &["table raw chain PREROUTING hook Prerouting priority -300"],
-    );
+fn derived_docker_raw_drop_is_disjoint_from_allows_without_a_destination() {
+    // A loopback allow that names no destination is delivered to this host,
+    // not to the container address Docker's raw PREROUTING drop discards
+    // unless it comes from docker0 (KVM run 48409859852: on Docker's native
+    // nftables backend that drop refused every `host:self` allow, SSH
+    // included). With the host's deliverable destinations known it passes,
+    // as does one that names this host's address.
+    passes(&DOCKER_IPTABLES, &allow(65434, "127.0.0.1/32", None));
     passes(
         &DOCKER_IPTABLES,
         &allow(65434, "127.0.0.1/32", Some("127.0.0.1")),
     );
+    passes(&DOCKER_NFTABLES_CAPTURED, &allow(22, PEER, None));
 }

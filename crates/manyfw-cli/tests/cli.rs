@@ -326,6 +326,8 @@ fn plan_input_emits_a_bundle_without_privilege_and_keeps_the_legacy_alias() {
                 rules: Vec::new(),
                 ruleset: None,
                 limitations: Vec::new(),
+                owned_table: None,
+                hooks_without_foreign_chains: Vec::new(),
             },
             capabilities: manyfw_core::fixtures::capabilities(
                 manyfw_core::backend::CapabilityState::Supported,
@@ -369,6 +371,56 @@ fn recover_requires_exactly_one_mode() {
             .expect("run manyfw recover");
         assert_eq!(output.status.code(), Some(2), "{args:?}");
     }
+}
+
+/// `docker-sync` (#65 stage 5) takes `--watch` (the service) and nothing
+/// else (there is no `--flush`: nothing deletes its elements), and only as
+/// root (any host: the owner decision of 2026-12-09 removed the guest
+/// requirement): as an ordinary user it refuses before reading Docker or
+/// nftables. This test runs the refusals only as an ordinary user.
+#[test]
+fn docker_sync_requires_watch_and_the_enforcement_environment_and_has_no_flush() {
+    // `--watch` is required, and `--flush` (the deletion mode of earlier
+    // builds) does not exist: nothing deletes these elements.
+    for args in [
+        vec!["docker-sync"],
+        vec!["docker-sync", "--flush"],
+        vec!["docker-sync", "--watch", "--flush"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+            .args(&args)
+            .output()
+            .expect("run manyfw docker-sync");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+    // The help states the contract: only creates, no flush.
+    let help = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+        .args(["docker-sync", "--help"])
+        .output()
+        .expect("run manyfw docker-sync --help");
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("only ever"), "{help}");
+    assert!(help.contains("CREATES"), "{help}");
+    assert!(!help.contains("ADDS"), "{help}");
+    assert!(help.contains("deletes, updates, or flushes"), "{help}");
+    assert!(!help.contains("--flush  "), "{help}");
+    // SAFETY: geteuid reads the calling process' effective UID.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+        .args(["docker-sync", "--watch"])
+        .output()
+        .expect("run manyfw docker-sync");
+    assert_eq!(output.status.code(), Some(1));
+    // The structured diagnostic is the last line; a refused start may log a
+    // line or two before it.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let last = stderr.lines().last().unwrap_or_default();
+    let diagnostic: serde_json::Value =
+        serde_json::from_str(last).unwrap_or_else(|error| panic!("{error}: {stderr}"));
+    assert_eq!(diagnostic["status"], "error");
+    assert_eq!(diagnostic["stage"], "docker_sync");
 }
 
 #[test]
@@ -592,4 +644,339 @@ fn global_color_option_styles_audit_and_explain_human_output() {
     assert!(explain_stdout.contains("\u{1b}["));
     assert!(explain_stdout.contains("Summary:"));
     assert!(explain_stdout.contains("runtime unknown"));
+}
+
+fn run_manyfw(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_manyfw"))
+        .args(args)
+        .output()
+        .expect("run manyfw")
+}
+
+#[test]
+fn check_accepts_the_v2_example_without_a_migration_notice() {
+    let output = run_manyfw(&["check", "--file", "../../examples/manyfw-v2.toml"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Valid schema v2 — 3 zones, 5 rules, 2 NAT entries"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Migration"), "{stdout}");
+}
+
+#[test]
+fn check_points_v1_policies_to_v2_with_an_info_diagnostic() {
+    let output = run_manyfw(&["check", "--file", "../../examples/manyfw.toml"]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first_line = stdout.lines().next().unwrap();
+    assert_eq!(first_line, "Valid schema v1 — 2 zones, 3 rules");
+    let migration = stdout
+        .lines()
+        .find(|line| line.starts_with("Info Migration: "))
+        .expect("migration diagnostic");
+    assert!(migration.contains("version 2"), "{migration}");
+    assert!(migration.ends_with("(version)"), "{migration}");
+}
+
+#[test]
+fn check_rejects_the_invalid_v2_examples() {
+    for (file, code) in [
+        (
+            "../../examples/invalid/v2-docker-source-deny.toml",
+            "InvalidAction",
+        ),
+        (
+            "../../examples/invalid/v2-any-destination.toml",
+            "InvalidSelectorPosition",
+        ),
+        ("../../examples/invalid/v2-nat-ipv6.toml", "InvalidNat"),
+        (
+            "../../examples/invalid/v2-services.toml",
+            "UnsupportedSchema",
+        ),
+    ] {
+        let output = run_manyfw(&["check", "--file", file]);
+        assert_eq!(output.status.code(), Some(1), "{file}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(code), "{file}: {stderr}");
+    }
+}
+
+#[test]
+fn plan_summary_shows_v2_rules_and_nat() {
+    let output = run_manyfw(&["plan", "-f", "../../examples/manyfw-v2.toml", "-F", "human"]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("PREVIEW ONLY"));
+    assert!(stdout.contains("plan --file <POLICY> --observe` (root) plans it against this host"));
+    assert!(!stdout.contains("validated only"));
+    assert!(stdout.contains("any -> host:local-address:203.0.113.10 TCP ports=443"));
+    assert!(stdout.contains("host:self -> any TCP ports=25 action=deny"));
+    assert!(stdout.contains(
+        "nat  game                         priority=10    dstnat dnat any -> host:local-address:203.0.113.10 UDP ports=27015 to=10.8.0.2 to_port=27015"
+    ), "{stdout}");
+    assert!(stdout.contains("srcnat masquerade cidr:10.8.0.0/24 -> zone:wan any protocol"));
+
+    let output = run_manyfw(&["plan", "-f", "../../examples/manyfw-v2.toml", "-F", "json"]);
+    assert!(output.status.success());
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["executable"], false);
+    assert_eq!(summary["policy"]["version"], 2);
+    assert_eq!(summary["policy"]["nat"].as_array().unwrap().len(), 2);
+    assert_eq!(summary["policy"]["nat"][0]["to_address"], "10.8.0.2");
+}
+
+#[test]
+fn plan_summary_json_is_unchanged_for_v1() {
+    let output = run_manyfw(&["plan", "-f", "../../examples/manyfw.toml", "-F", "json"]);
+    assert!(output.status.success());
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let policy = summary["policy"].as_object().unwrap();
+    assert_eq!(
+        policy.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["default_action", "rules", "version", "zones"]
+    );
+    // The migration notice belongs to `check` only.
+    assert!(
+        summary["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|diagnostic| diagnostic["code"] != "Migration")
+    );
+}
+
+#[test]
+fn plan_input_blocks_no_v2_shape_as_not_yet_supported() {
+    let policy = manyfw_core::parse_and_normalize(include_str!("../../../examples/manyfw-v2.toml"))
+        .unwrap()
+        .policy;
+    let input = manyfw_core::backend::PlannerInput {
+        policy,
+        observation: manyfw_core::fixtures::empty_snapshot(),
+        backend: manyfw_core::backend::BackendCapabilityObservation {
+            observation: manyfw_core::backend::BackendObservation {
+                backend: manyfw_core::backend::BackendKind::Nftables,
+                mode: manyfw_core::backend::BackendMode::NativeNftables,
+                identity: "nft".into(),
+                version: None,
+                generation: 1,
+                hooks: Vec::new(),
+                resources: Vec::new(),
+                rules: Vec::new(),
+                ruleset: None,
+                limitations: Vec::new(),
+                owned_table: None,
+                hooks_without_foreign_chains: Vec::new(),
+            },
+            capabilities: manyfw_core::fixtures::capabilities(
+                manyfw_core::backend::CapabilityState::Supported,
+            ),
+            family_limitations: Default::default(),
+            nft_runtime: Some(manyfw_core::fixtures::healthy_nft_runtime()),
+        },
+    };
+    let path =
+        std::env::temp_dir().join(format!("manyfw-plan-input-v2-{}.json", std::process::id()));
+    std::fs::write(&path, serde_json::to_vec(&input).unwrap()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+        .args(["plan", "--input"])
+        .arg(&path)
+        .output()
+        .expect("run manyfw plan");
+    let _ = std::fs::remove_file(&path);
+    assert!(output.status.success());
+    let bundle: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    // The empty snapshot blocks the plan (nothing observed), but since #65
+    // stage 5 (`docker:` sources) no v2 shape is blocked as not yet
+    // supported.
+    let reasons = bundle["plan"]["applicability"]["Blocked"]["reasons"]
+        .as_array()
+        .expect("the plan of an empty snapshot is blocked");
+    let stages = reasons
+        .iter()
+        .filter_map(|reason| reason["NotYetSupported"]["stage"].as_u64())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(stages.is_empty(), "{stages:?}");
+}
+
+/// Owner decision of 2026-12-09: nothing in the product requires a marked
+/// disposable KVM guest. What remains is the opt-in (`--experimental` where a
+/// command has it) and root: run as an ordinary user, every privileged
+/// command is refused for want of root (never for want of a guest or a
+/// marker), and the opt-in is still required without it. (As root these
+/// refusals cannot be observed, and the test returns.)
+#[test]
+fn no_guest_marker_is_needed_only_the_opt_in_and_root() {
+    // SAFETY: geteuid reads the calling process' effective UID.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+            .args(args)
+            .output()
+            .expect("run manyfw");
+        // `forward-check` reports on stdout (its details name the refusal).
+        (
+            output.status.code(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    };
+    let policy = "../../examples/manyfw-v2.toml";
+    // Root is refused first, with how to obtain it, and no guest is named.
+    for args in [
+        vec!["apply", "-f", "/nonexistent.json", "--experimental"],
+        vec![
+            "apply",
+            "-f",
+            "/nonexistent.json",
+            "--experimental",
+            "--dry-run",
+        ],
+        vec!["plan", "-f", policy, "--observe", "--experimental"],
+        vec!["confirm", "mfw-none"],
+        vec!["recover", "--rollback", "mfw-none"],
+        vec!["forward-check"],
+        vec!["docker-sync", "--watch"],
+    ] {
+        let (code, stderr) = run(&args);
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("requires root"), "{args:?}: {stderr}");
+        for forbidden in ["guest", "KVM", "marked", "disposable"] {
+            assert!(!stderr.contains(forbidden), "{args:?}: {stderr}");
+        }
+    }
+    // The opt-in is still required, ahead of anything else.
+    let (code, stderr) = run(&["apply", "-f", "/nonexistent.json"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("--experimental"), "{stderr}");
+    let (code, stderr) = run(&["plan", "-f", policy, "--observe"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("--experimental"), "{stderr}");
+}
+
+/// The stderr contract of Apply, confirm, recovery and docker-sync (KVM run
+/// 48438977300: review lines before a refusal broke consumers that parsed the
+/// whole of stderr as the diagnostic): human lines may precede, but a refused
+/// command ends its stderr with exactly ONE structured JSON diagnostic as the
+/// last non-empty line, its stdout stays empty (a report is pure JSON only on
+/// success), and no review is printed for a refusal.
+#[test]
+fn a_refused_command_ends_stderr_with_one_json_diagnostic_and_prints_no_review() {
+    // SAFETY: geteuid reads the calling process' effective UID.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for (args, stage) in [
+        (
+            vec!["apply", "-f", "/nonexistent.json", "--experimental"],
+            "apply_or_recovery",
+        ),
+        (
+            vec![
+                "apply",
+                "-f",
+                "../../examples/manyfw-v2.toml",
+                "--experimental",
+            ],
+            "apply_or_recovery",
+        ),
+        (
+            vec![
+                "apply",
+                "-f",
+                "/nonexistent.json",
+                "--experimental",
+                "--dry-run",
+            ],
+            "apply_dry_run",
+        ),
+        (vec!["confirm", "mfw-none"], "apply_or_recovery"),
+        (
+            vec!["recover", "--rollback", "mfw-none"],
+            "apply_or_recovery",
+        ),
+        (vec!["docker-sync", "--watch"], "docker_sync"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
+            .args(&args)
+            .output()
+            .expect("run manyfw");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{args:?}: stdout is not empty");
+        assert!(!stderr.contains("review:"), "{args:?}: {stderr}");
+        let last = stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default();
+        let diagnostic: serde_json::Value = serde_json::from_str(last).unwrap_or_else(|error| {
+            panic!("{args:?}: the last line is not JSON ({error}): {stderr}")
+        });
+        assert_eq!(diagnostic["status"], "error", "{args:?}");
+        assert_eq!(diagnostic["stage"], stage, "{args:?}");
+        assert!(diagnostic["diagnostic"].is_string(), "{args:?}");
+        // Exactly one: no other line of stderr is a diagnostic.
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .is_ok_and(|value| value.get("diagnostic").is_some())
+                })
+                .count(),
+            1,
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+/// The product and its packaging carry no trace of the guest marker or the
+/// KVM check (the KVM harness keeps its own marker for its own bookkeeping).
+#[test]
+fn the_product_and_its_packaging_have_no_guest_gate() {
+    let needles = [
+        ["manyfw", "-disposable-", "vm"].concat(),
+        ["kvm_guest", "_detected"].concat(),
+        ["not a marked ManyFW ", "disposable guest"].concat(),
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    for directory in [
+        "crates/manyfw-cli/src",
+        "crates/manyfw-core/src",
+        "crates/manyfw-linux/src",
+        "packaging",
+    ] {
+        let mut pending = vec![root.join(directory)];
+        while let Some(path) = pending.pop() {
+            for entry in std::fs::read_dir(&path).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if std::fs::read_to_string(&path).is_ok() {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    assert!(files.len() > 50, "{}", files.len());
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        for needle in &needles {
+            assert!(!text.contains(needle), "{} names {needle}", file.display());
+        }
+    }
 }

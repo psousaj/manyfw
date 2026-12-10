@@ -5,12 +5,13 @@ use std::path::PathBuf;
 mod docker_engine;
 mod dry_run;
 mod nft_apply;
+mod observe;
 
 #[derive(Parser)]
 #[command(
     name = "manyfw",
     version,
-    about = "Policy-first firewall manager. Read-only except an opt-in experimental Apply restricted to marked disposable KVM guests; production use is unauthorized."
+    about = "Policy-first firewall manager. Read-only except the opt-in, experimental Apply (--experimental), which changes the host firewall under a confirmation deadline with automatic rollback."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -28,17 +29,24 @@ enum Command {
         #[arg(short, long, value_name = "POLICY")]
         file: PathBuf,
     },
-    /// Summarize a TOML policy, or emit a planner bundle from --input (read-only).
+    /// Summarize a TOML policy, or emit a planner bundle from --input or --observe (read-only).
     #[command(
         after_help = "With --file, print a deterministic policy summary; it is not an executable kernel ruleset.\n\
 With --input, emit the versioned JSON planner bundle for a normalized PlannerInput artifact. \
 Neither mode reads live firewall state.\n\n\
---bind (with --input) binds the bundle to the live ManyFW-owned table at review time, \
-exactly like `manyfw bind`. It only reads firewall state and needs root to list `inet manyfw`. \
-Apply refuses the bundle if that owned state later changes; re-plan and review again."
+With --file and --observe (read-only, needs root; experimental: it needs --experimental, like Apply, because its capability probe runs `nft --check`), observe this host (Docker, the network, \
+and the firewall: the nftables listing, an `nft --check` capability probe that never commits, \
+and the verified DNAT of published Docker services), plan the policy against it, and emit the \
+same JSON planner bundle as --input, so `apply -f <bundle>` accepts it. A blocked plan still \
+emits its bundle (exit 0) and says why on stderr.\n\n\
+--bind (with --input or --observe) binds the bundle to the live ManyFW-owned table at review time, \
+exactly like `manyfw bind`: with --observe the owned state is read before the observation, so \
+the binding dates it. It only reads firewall state and needs root to list `inet manyfw`. \
+Apply refuses the bundle if that owned state later changes; re-plan and review again.",
+        group(ArgGroup::new("bind_target").args(["input", "observe"]).multiple(true))
     )]
     Plan {
-        /// TOML policy to summarize.
+        /// TOML policy to summarize (or to plan with --observe).
         #[arg(
             short,
             long,
@@ -50,11 +58,17 @@ Apply refuses the bundle if that owned state later changes; re-plan and review a
         /// Normalized PlannerInput JSON; emits a versioned planner bundle.
         #[arg(long, value_name = "PLANNER_INPUT", visible_alias = "diagnostic-input")]
         input: Option<PathBuf>,
+        /// Observe this host (root, read-only) and plan --file against it; emits the planner bundle.
+        #[arg(long, requires = "file", conflicts_with = "input")]
+        observe: bool,
+        /// Explicitly opt in to --observe, which runs `nft --check` on this host (experimental).
+        #[arg(long, requires = "observe", conflicts_with = "input")]
+        experimental: bool,
         /// Bind the emitted bundle to the live ManyFW-owned state now, at review time.
-        #[arg(long, requires = "input", conflicts_with = "file")]
+        #[arg(long, requires = "bind_target")]
         bind: bool,
         /// Policy-summary format; auto is human in a terminal and JSON otherwise.
-        #[arg(short = 'F', long, value_enum, default_value_t = OutputFormat::Human, conflicts_with = "input")]
+        #[arg(short = 'F', long, value_enum, default_value_t = OutputFormat::Human, conflicts_with_all = ["input", "observe"])]
         format: OutputFormat,
     },
     /// Evaluate a normalized policy against a read-only observation snapshot.
@@ -95,18 +109,23 @@ Apply refuses the bundle if that owned state later changes; re-plan and review a
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Apply a reviewed, bound planner bundle (experimental; disposable KVM guests only).
+    /// Apply a reviewed, bound planner bundle or a TOML policy (experimental; opt-in with --experimental).
     #[command(
-        after_help = "Requires --experimental, root in a marked disposable KVM guest, and an active recovery \
-supervisor (systemd or OpenRC). Production and development hosts are unauthorized. \
-Prints a transaction ID and a one-time confirmation token; unconfirmed changes roll back \
+        after_help = "Experimental. Requires --experimental, root, and an active recovery supervisor \
+(systemd or OpenRC). It changes this host's firewall: review the plan first (`plan --observe --bind`, \
+`--dry-run`). Prints a transaction ID and a one-time confirmation token; unconfirmed changes roll back \
 at the deadline.\n\n\
+FILE is a bound planner bundle (JSON, from `plan --input <PLANNER_INPUT> --bind` or \
+`plan -f <POLICY> --observe --bind`) when its first non-blank character is `{`, and a TOML \
+policy otherwise. With a policy, one process reads the owned state, observes Docker, the host \
+and the firewall, probes capabilities with `nft --check`, plans, binds, and runs the same \
+transaction as for a bundle; the report says which source the plan came from.\n\n\
 --dry-run runs every admission check read-only (the change is validated with `nft --check`) \
 and records no transaction."
     )]
     Apply {
-        /// Bound planner bundle from `plan --input <PLANNER_INPUT> --bind`.
-        #[arg(short, long, value_name = "BUNDLE")]
+        /// Bound planner bundle (JSON) or TOML policy.
+        #[arg(short, long, value_name = "FILE")]
         file: PathBuf,
         /// Explicitly opt in to the isolated experimental Apply path.
         #[arg(long)]
@@ -134,6 +153,14 @@ Needs root to list the owned table."
         output: Option<PathBuf>,
     },
     /// Confirm a pending Apply; the one-time token is read from stdin.
+    #[command(
+        after_help = "Confirm only from a NEW connection opened after Apply (for example `ssh -o \
+ControlPath=none -o ControlMaster=no <host>`), never from the session that ran Apply, a tmux or \
+screen inside it, or an SSH ControlMaster. ManyFW does not check where a confirmation comes \
+from: a session the new rules would cut survives on its established connection, so confirming \
+from it makes a lockout permanent, while a new connection proves the new rules let you in. If \
+that new connection fails, do not confirm: the change rolls back at the deadline."
+    )]
     Confirm {
         /// Transaction ID printed by `apply` (`transaction_id`, for example mfw-…).
         transaction_id: String,
@@ -142,10 +169,29 @@ Needs root to list the owned table."
     #[command(
         after_help = "Checks that each FORWARD drop of the latest confirmed transaction still covers its \
 Docker identity: the identity still publishes the host port, and no other identity does. A \
-recreated or readdressed container is not drift. Requires root in a marked disposable KVM \
-guest and changes no rules. Exits non-zero for drift or unknown."
+recreated or readdressed container is not drift. Requires root and changes no \
+rules. Exits non-zero for drift or unknown."
     )]
     ForwardCheck,
+    /// Keep the owned docker: source sets covering the identities' running containers (--watch; a service).
+    #[command(
+        after_help = "--watch follows Docker's container and network events and keeps ManyFW's owned docker: \
+source set pairs (docker_src_*_a and docker_src_*_b in inet manyfw) covering the addresses of \
+the identities' running containers on the planned networks, inside their subnets. It only ever \
+CREATES elements (nft `create element`: an add that fails if the element exists, so an existing \
+element is never updated), each with a timeout of at most 30 seconds anchored to the Docker \
+observation it came from, alternating between the two sets of a pair to renew one: it never \
+deletes, updates, or flushes anything, on any path (a stop signal, Docker being unreachable, \
+drift, repeated failures). What it stops justifying, or what stays when it stops, expires on its \
+own within 30 seconds. \
+Normally run by the packaged manyfw-docker-sync systemd or OpenRC service; requires root. \
+There is no --flush: nothing deletes these elements."
+    )]
+    DockerSync {
+        /// Run continuously, following Docker's events (a service).
+        #[arg(long, required = true)]
+        watch: bool,
+    },
     /// Run the recovery supervisor (--watch) or retry one rollback (--rollback).
     #[command(
         after_help = "--watch runs continuously as the independent recovery worker, normally started by the \
@@ -195,6 +241,7 @@ fn main() {
         Command::Apply { .. } | Command::Confirm { .. } | Command::Recover { .. } => {
             Some("apply_or_recovery")
         }
+        Command::DockerSync { .. } => Some("docker_sync"),
         _ => None,
     };
     if let Err(e) = run(cli) {
@@ -246,6 +293,26 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Recover { watch, rollback } => {
             return run_recovery_worker(*watch, rollback.as_deref());
         }
+        Command::DockerSync { .. } => {
+            nft_apply::warn_if_untrusted_executable();
+            nft_apply::run_docker_sync_watch()?;
+            return Ok(());
+        }
+        Command::Plan {
+            file: Some(file),
+            observe: true,
+            bind,
+            experimental,
+            ..
+        } => {
+            // The observation runs `nft --check` (which can load kernel
+            // modules), so it has Apply's opt-in, --experimental, and needs
+            // root; it is read-only and needs no recovery supervisor.
+            check_observe_opt_in(*experimental)?;
+            nft_apply::NftBackend::require_privileged()?;
+            nft_apply::warn_if_untrusted_executable();
+            return run_plan_observe(file, *bind);
+        }
         Command::Plan {
             input: Some(input),
             bind,
@@ -285,6 +352,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::Bind { .. }
         | Command::Confirm { .. }
         | Command::ForwardCheck
+        | Command::DockerSync { .. }
         | Command::Recover { .. } => unreachable!(),
         Command::Discover { .. } => unreachable!("discovery is handled before policy loading"),
     };
@@ -306,11 +374,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::Check { .. } => {
+            let nat_summary = if policy.nat.is_empty() {
+                String::new()
+            } else {
+                format!(", {} NAT entries", policy.nat.len())
+            };
             println!(
                 "{}",
                 paint(
                     &format!(
-                        "Valid schema v{} — {} zones, {} rules",
+                        "Valid schema v{} — {} zones, {} rules{nat_summary}",
                         policy.version,
                         policy.zones.len(),
                         policy.rules.len()
@@ -320,6 +393,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 )
             );
             print_diagnostics(&diagnostics, use_color);
+            // Only `check` points v1 policies to v2: the normalized report
+            // and `plan` output stay unchanged for v1.
+            if let Some(migration) = manyfw_core::migration_diagnostic(&policy) {
+                print_diagnostics(&[migration], use_color);
+            }
         }
         Command::Plan { .. } => {
             println!(
@@ -335,6 +413,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "  {}",
                     manyfw_core::backend::MANAGED_DEFAULT_DENY_EXPLANATION
+                );
+            }
+            if policy.version >= 2 {
+                println!(
+                    "  schema v2 policy: this summary lists its entries only; `plan --file <POLICY> --observe` (root) plans it against this host"
                 );
             }
             for rule in policy.rules {
@@ -357,6 +440,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         },
                         use_color
                     )
+                );
+            }
+            for entry in &policy.nat {
+                println!(
+                    "  nat  {:<28} priority={:<5} {}",
+                    paint(&escape_terminal_text(&entry.id), "1", use_color),
+                    entry.priority,
+                    nat_label(entry)
                 );
             }
         }
@@ -413,6 +504,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::Bind { .. }
         | Command::Confirm { .. }
         | Command::ForwardCheck
+        | Command::DockerSync { .. }
         | Command::Recover { .. } => unreachable!(),
     }
     Ok(())
@@ -595,6 +687,170 @@ fn parse_apply_bundle(bytes: &[u8]) -> Result<(ApplyBundle, String), String> {
     Ok((bundle, state))
 }
 
+/// What the FILE of `apply -f` is: a bound planner bundle (JSON), or a TOML
+/// policy to observe the host for and plan (#65 stage 6, ADR-0007 3.1).
+enum ApplyInput {
+    Bundle(Vec<u8>),
+    Policy(Box<manyfw_core::NormalizedPolicy>),
+}
+
+/// Tells a bundle from a policy: a leading UTF-8 byte-order mark is
+/// ignored, and the file is a bundle when its first non-whitespace byte is
+/// `{`, otherwise a TOML policy (`parse_and_normalize`). Anything else (an
+/// empty file, a JSON array, text that is no valid policy) is refused with
+/// both parse errors, so neither reading is hidden.
+fn classify_apply_input(bytes: &[u8]) -> Result<ApplyInput, String> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') {
+        return Ok(ApplyInput::Bundle(bytes.to_vec()));
+    }
+    let bundle_error = match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(_) => "it is JSON, but a planner bundle is a JSON object".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    let policy_error = match std::str::from_utf8(bytes) {
+        Ok(text) => match manyfw_core::parse_and_normalize(text) {
+            Ok(report) => return Ok(ApplyInput::Policy(Box::new(report.policy))),
+            Err(error) => error.to_string(),
+        },
+        Err(error) => format!("the file is not UTF-8: {error}"),
+    };
+    Err(format!(
+        "the file is neither a planner bundle nor a TOML policy; as a bundle: {bundle_error}; as a policy: {policy_error}"
+    ))
+}
+
+/// A policy planned against this host, as one in-memory bound bundle: the
+/// owned-state binding is read before the observation, a plan the planner
+/// refuses is never bound, and the bytes are what `plan --observe --bind`
+/// would print, so the existing `parse_apply_bundle` and Apply path run on
+/// them unchanged.
+fn policy_bundle_bytes(
+    sources: &dyn observe::ObserveSources,
+    policy: manyfw_core::NormalizedPolicy,
+) -> Result<Vec<u8>, String> {
+    let observed = observe::plan_policy(sources, policy).map_err(|error| error.diagnostic())?;
+    let reasons = observed.refusal_reasons();
+    if !reasons.is_empty() {
+        return Err(format!("planner refused: {}", reasons.join("; ")));
+    }
+    let bytes = serde_json::to_vec(&observed.bundle()).map_err(|error| error.to_string())?;
+    let bound = bind_bundle(&bytes, observed.binding)?;
+    serde_json::to_vec(&bound).map_err(|error| error.to_string())
+}
+
+/// The bundle Apply works from and where it came from: `bytes` is a bundle,
+/// or a policy planned against `sources`.
+fn read_apply_input(
+    bytes: &[u8],
+    sources: &dyn observe::ObserveSources,
+) -> Result<(ApplyBundle, String, &'static str), String> {
+    let (bundle_bytes, source) = match classify_apply_input(bytes)? {
+        ApplyInput::Bundle(bundle) => (bundle, "bundle"),
+        ApplyInput::Policy(policy) => (policy_bundle_bytes(sources, *policy)?, "policy"),
+    };
+    let (bundle, binding) = parse_apply_bundle(&bundle_bytes)?;
+    Ok((bundle, binding, source))
+}
+
+/// ADR-0007 3.4: every operation of the plan, by the owned chain it is
+/// written to (`input`, `forward`, `output`, `dstnat`, `srcnat`).
+fn operations_by_chain(
+    plan: &manyfw_core::backend::DiagnosticPlan,
+) -> std::collections::BTreeMap<&'static str, Vec<String>> {
+    use manyfw_core::backend::{PacketPath, PlanOperation};
+    let chain = |path: &PacketPath| match path {
+        PacketPath::Input => "input",
+        PacketPath::Forward => "forward",
+        PacketPath::Output => "output",
+    };
+    let mut chains = std::collections::BTreeMap::<&'static str, Vec<String>>::new();
+    for operation in &plan.operations {
+        let (name, text) = match operation {
+            PlanOperation::EnsureRule {
+                rule_id,
+                path,
+                family,
+                action,
+                ..
+            } => (
+                chain(path),
+                format!("rule {rule_id}: {} ({family:?})", action_label(*action)),
+            ),
+            PlanOperation::SetManagedDefault {
+                action,
+                path,
+                family,
+                ..
+            } => (
+                chain(path),
+                format!("default {} ({family:?})", action_label(*action)),
+            ),
+            PlanOperation::ConnectionState { path, family, .. } => {
+                (chain(path), format!("connection state ({family:?})"))
+            }
+            PlanOperation::ForwardIngressExemption { family, .. } => {
+                ("forward", format!("ingress exemption ({family:?})"))
+            }
+            PlanOperation::EnsureTranslation {
+                nat_id,
+                chain: nat_chain,
+                ..
+            } => (
+                match nat_chain {
+                    manyfw_core::NatChain::Dstnat => "dstnat",
+                    manyfw_core::NatChain::Srcnat => "srcnat",
+                },
+                format!("translation {nat_id}"),
+            ),
+            PlanOperation::EnsureTranslationAccept { nat_id, path, .. } => {
+                (chain(path), format!("derived accept {nat_id}"))
+            }
+            PlanOperation::Diagnostic { .. } => continue,
+        };
+        chains.entry(name).or_default().push(text);
+    }
+    chains
+}
+
+/// `plan --file <POLICY> --observe [--bind]`: the planner bundle of the
+/// policy against this host, and the reasons it is blocked, if it is.
+fn plan_observe_output(
+    sources: &dyn observe::ObserveSources,
+    policy: manyfw_core::NormalizedPolicy,
+    bind: bool,
+) -> Result<(serde_json::Value, Vec<String>), String> {
+    let observed = observe::plan_policy(sources, policy).map_err(|error| error.diagnostic())?;
+    let mut bundle = observed.bundle();
+    if bind {
+        // The binding was read before the observation (the owned state,
+        // not a second read), so it dates what the plan observed.
+        bundle = bind_bundle(
+            &serde_json::to_vec(&bundle).map_err(|error| error.to_string())?,
+            observed.binding.clone(),
+        )?;
+    }
+    Ok((bundle, observed.refusal_reasons()))
+}
+
+fn run_plan_observe(file: &std::path::Path, bind: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let report = manyfw_core::parse_and_normalize(&std::fs::read_to_string(file)?)?;
+    let (bundle, reasons) = plan_observe_output(&observe::LiveSources::new(), report.policy, bind)?;
+    println!("{}", serde_json::to_string_pretty(&bundle)?);
+    for warning in bundle["plan"]["input_warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|warning| warning.as_str())
+    {
+        eprintln!("warning: {}", escape_terminal_text(warning));
+    }
+    for reason in reasons {
+        eprintln!("plan is blocked: {}", escape_terminal_text(&reason));
+    }
+    Ok(())
+}
+
 /// Adds the owned-state binding to an unbound bundle, preserving every other
 /// field. Already-bound bundles are refused so a reviewed binding is never
 /// silently replaced; bind the original unbound plan again instead.
@@ -659,8 +915,9 @@ fn run_apply(
         FileStore, LinuxClock, OsTokenSource, TokenSource, TransactionRunner,
     };
     check_apply_opt_in(experimental, timeout)?;
-    nft_apply::NftBackend::require_isolated_guest()?;
-    let (bundle, owned_state_binding) = parse_apply_bundle(&std::fs::read(path)?)?;
+    nft_apply::NftBackend::require_apply_ready()?;
+    let (bundle, owned_state_binding, plan_source) =
+        read_apply_input(&std::fs::read(path)?, &observe::LiveSources::new())?;
     let has_forward_rules = bundle_has_forward_rules(&bundle);
     if has_forward_rules {
         #[cfg(target_os = "linux")]
@@ -676,7 +933,12 @@ fn run_apply(
         return Err("FORWARD Apply requires live Linux Docker revalidation".into());
     }
     let backend = nft_apply::NftBackend;
-    let warnings = apply_warnings(&bundle, backend.live_foreign_rules(), has_forward_rules);
+    let mut warnings = apply_warnings(&bundle, backend.live_foreign_rules(), has_forward_rules);
+    // ADR-0007 4.8: judged against the live /etc/resolv.conf (read-only),
+    // read only for a plan with an OUTPUT deny or reject, like the dry run.
+    let output_warnings = bundle_output_warnings(&bundle, manyfw_linux::resolvers);
+    let output_lines = output_warning_lines(&bundle, &output_warnings);
+    warnings.extend(output_lines.iter().cloned());
     nft_apply::NftBackend::prepare_recovery_storage()?;
     let token_source = OsTokenSource;
     let transaction_id = token_source.token()?;
@@ -692,29 +954,342 @@ fn run_apply(
     .map_err(|error| explain_transaction_refusal(&bundle, error))?;
     let store = FileStore::new("/var/lib/manyfw/transactions");
     let runner = TransactionRunner::new(backend, store, LinuxClock, token_source);
-    let confirmation = runner.start(plan)?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "status": "awaiting_confirmation",
-            "transaction_id": transaction_id,
-            "confirmation_token": confirmation.expose_secret(),
-            "deadline_seconds": timeout,
-            "warnings": warnings,
-            "experimental": true,
-            "environment": "disposable-kvm-guest",
-            "composition": if has_forward_rules {
-                "INPUT and FORWARD: drops are terminal for packets reaching their hook; accepts do not override foreign drops or guarantee reachability"
-            } else {
-                "INPUT only: drop is terminal for packets reaching this hook; accept does not override foreign drops or guarantee reachability"
-            }
-        })
-    );
+    // The operator sees the OUTPUT warnings before the batch is submitted,
+    // even when Apply then fails or is interrupted (#65 stage-3 audit,
+    // item 7); the success report repeats them.
+    // A plan the product made from a policy is reviewed in full before it
+    // is started (M3 of the cross-family audit): nobody reviewed a bundle
+    // file made from it. A bundle was reviewed when it was planned, so its
+    // review (the OUTPUT warnings, the plan's IPv6 INPUT warning, where to
+    // confirm from) is printed only once every pre-mutation admission check
+    // has passed, immediately before the batch is submitted: a refused bundle
+    // Apply prints no review, only the one JSON diagnostic as the last line of
+    // stderr (the contract `docs/SPECIFICATION.md` states: human review lines,
+    // then the structured diagnostic last; consumers read the last line).
+    let structured = (!output_lines.is_empty() && !output_warnings.is_empty())
+        .then(|| serde_json::json!({ "output_warnings": &output_warnings }));
+    let (runner, review) = if plan_source == "policy" {
+        (runner, policy_review_lines(&bundle, &warnings))
+    } else {
+        let lines = bundle_review_lines(&bundle, &output_lines);
+        let structured = structured.clone();
+        let runner = runner.with_before_submit(Box::new(move || {
+            write_review(&mut std::io::stderr().lock(), &lines, structured.clone()).map_err(
+                |error| {
+                    manyfw_core::transaction::TransactionError::Backend(format!(
+                        "cannot write Apply's review: {error}"
+                    ))
+                },
+            )
+        }));
+        (runner, Vec::new())
+    };
+    let confirmation =
+        start_after_review(&mut std::io::stderr().lock(), &review, structured, || {
+            // A step of docker-sync (a short, exclusive hold of the
+            // transaction lock) may be running: `start` fails `Busy` before
+            // it changes anything, so wait for it briefly and start again
+            // rather than failing an Apply on a collision with the watcher's
+            // periodic write (#65 stage-5 KVM run 48328154151). The lock is
+            // never waited for beyond the bound, and never held by Apply
+            // while it waits.
+            retry_while_busy(
+                || runner.start(plan.clone()),
+                || false,
+                std::thread::sleep,
+                CONFIRM_BUSY_LIMIT,
+                CONFIRM_BUSY_INTERVAL,
+            )
+            .map_err(Into::into)
+        })?;
+    let report = awaiting_confirmation_report(
+        &bundle,
+        &transaction_id,
+        confirmation.expose_secret(),
+        timeout,
+        &warnings,
+        &output_warnings,
+        plan_source,
+    )?;
+    println!("{report}");
     Ok(())
+}
+
+/// Apply's report once the transaction awaits its confirmation. A planner
+/// bundle's report gained exactly two additive fields in #65 stage 6,
+/// `plan_source` and `operations_by_chain`; every other field, and every
+/// planner artifact and emitted rule, is as before (the golden
+/// `tests/golden/apply-report-bundle.json` shows the difference).
+fn awaiting_confirmation_report(
+    bundle: &ApplyBundle,
+    transaction_id: &str,
+    confirmation_token: &str,
+    timeout: u64,
+    warnings: &[String],
+    output_warnings: &[manyfw_core::backend::OutputCutWarning],
+    plan_source: &str,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let has_forward_rules = bundle_has_forward_rules(bundle);
+    let mut report = serde_json::json!({
+        "status": "awaiting_confirmation",
+        "transaction_id": transaction_id,
+        "confirmation_token": confirmation_token,
+        "confirm_instructions": CONFIRM_FROM_NEW_CONNECTION,
+        "deadline_seconds": timeout,
+        "warnings": warnings,
+        "forward_default_closures": bundle.plan.forward_default_closures,
+        "plan_source": plan_source,
+        "operations_by_chain": operations_by_chain(&bundle.plan),
+        "experimental": true,
+        "environment": "host",
+        "composition": apply_composition(has_forward_rules, bundle_has_output_rules(bundle)),
+    });
+    // Only plans with an OUTPUT deny that may cut a service carry the list,
+    // so every other Apply output is unchanged.
+    if !output_warnings.is_empty() {
+        report["output_warnings"] = serde_json::to_value(output_warnings)?;
+    }
+    // ADR-0007 4.7: the translations and the accepts they derive, listed
+    // only for a plan with a `[[nat]]` entry.
+    let translations = bundle_translations(bundle);
+    if !translations.is_empty() {
+        report["translations"] = serde_json::to_value(&translations)?;
+    }
+    // ADR-0007 4.6: the owned docker: source sets and their identities,
+    // listed only for a plan with a docker: source.
+    let source_sets = bundle_docker_source_sets(bundle);
+    if !source_sets.is_empty() {
+        report["docker_source_sets"] = serde_json::to_value(&source_sets)?;
+    }
+    Ok(report)
+}
+
+/// Apply's `composition` note: which owned chains the plan writes.
+fn apply_composition(forward: bool, output: bool) -> &'static str {
+    match (forward, output) {
+        (true, false) => {
+            "INPUT and FORWARD: drops are terminal for packets reaching their hook; accepts do not override foreign drops or guarantee reachability"
+        }
+        (false, false) => {
+            "INPUT only: drop is terminal for packets reaching this hook; accept does not override foreign drops or guarantee reachability"
+        }
+        (true, true) => {
+            "INPUT, FORWARD and OUTPUT: drops are terminal for packets reaching their hook; accepts do not override foreign drops or guarantee reachability; output is accepted unless a rule says otherwise"
+        }
+        (false, true) => {
+            "INPUT and OUTPUT: drops are terminal for packets reaching their hook; accepts do not override foreign drops or guarantee reachability; output is accepted unless a rule says otherwise"
+        }
+    }
+}
+
+/// The bundle's NAT translations and derived accepts, one line each, in
+/// plan order (#65 stage 4); empty without a `[[nat]]` entry.
+fn bundle_translations(bundle: &ApplyBundle) -> Vec<String> {
+    bundle
+        .plan
+        .operations
+        .iter()
+        .filter_map(manyfw_core::backend::translation_summary)
+        .collect()
+}
+
+/// The bundle's owned `docker:` source sets, with their identities and
+/// planned networks (#65 stage 5); empty without a `docker:` source.
+fn bundle_docker_source_sets(bundle: &ApplyBundle) -> Vec<manyfw_core::backend::DockerSourceSet> {
+    manyfw_core::backend::docker_source_sets(&bundle.plan.operations)
+}
+
+/// Whether the bundle writes ManyFW's output chain (#65 stage 3).
+fn bundle_has_output_rules(bundle: &ApplyBundle) -> bool {
+    bundle.plan.operations.iter().any(|operation| {
+        matches!(
+            operation,
+            manyfw_core::backend::PlanOperation::EnsureRule {
+                path: manyfw_core::backend::PacketPath::Output,
+                ..
+            }
+        )
+    })
+}
+
+/// Whether the bundle has an OUTPUT deny or reject (ADR-0007 4.8 warnings).
+fn bundle_has_output_denies(bundle: &ApplyBundle) -> bool {
+    bundle.plan.operations.iter().any(|operation| {
+        matches!(
+            operation,
+            manyfw_core::backend::PlanOperation::EnsureRule {
+                path: manyfw_core::backend::PacketPath::Output,
+                action: manyfw_core::Action::Deny | manyfw_core::Action::Reject,
+                ..
+            }
+        )
+    })
+}
+
+/// The ADR-0007 4.8 warnings of the bundle's OUTPUT denies, judged against
+/// `resolvers` (Apply and the dry run read `/etc/resolv.conf` live) and the
+/// planned host's addresses. Empty for a plan without an OUTPUT deny.
+fn live_output_warnings(
+    bundle: &ApplyBundle,
+    resolvers: &manyfw_core::host::ResolverObservation,
+) -> Vec<manyfw_core::backend::OutputCutWarning> {
+    let local = bundle
+        .input
+        .observation
+        .host()
+        .addresses
+        .records
+        .iter()
+        .map(|record| record.address)
+        .collect::<Vec<_>>();
+    manyfw_core::backend::output_cut_warnings(&bundle.plan.operations, resolvers, &local)
+}
+
+/// [`live_output_warnings`] for a bundle with an OUTPUT deny or reject;
+/// `read` (the live `/etc/resolv.conf`) is never called for any other plan.
+fn bundle_output_warnings(
+    bundle: &ApplyBundle,
+    read: impl FnOnce() -> manyfw_core::host::ResolverObservation,
+) -> Vec<manyfw_core::backend::OutputCutWarning> {
+    if bundle_has_output_denies(bundle) {
+        live_output_warnings(bundle, &read())
+    } else {
+        Vec::new()
+    }
+}
+
+/// Writes the OUTPUT warning `lines` and, when there are any, the
+/// structured `warnings` (one JSON line) to `stderr` and flushes it, then
+/// runs `start` (which submits the batch). Nothing is written for a plan
+/// without OUTPUT warnings; a write failure refuses Apply before it starts.
+#[cfg(test)]
+fn start_after_output_warnings<T>(
+    stderr: &mut dyn std::io::Write,
+    lines: &[String],
+    warnings: &[manyfw_core::backend::OutputCutWarning],
+    start: impl FnOnce() -> Result<T, Box<dyn std::error::Error>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let prefixed = lines
+        .iter()
+        .map(|line| format!("warning: {line}"))
+        .collect::<Vec<_>>();
+    let structured = (!lines.is_empty() && !warnings.is_empty())
+        .then(|| serde_json::json!({ "output_warnings": warnings }));
+    start_after_review(stderr, &prefixed, structured, start)
+}
+
+/// Writes the review `lines` (and one structured JSON line, if any) to
+/// `stderr` and flushes it, then runs `start` (which submits the batch). A
+/// write failure refuses Apply before it starts. Nothing is written for no
+/// lines.
+fn start_after_review<T>(
+    stderr: &mut dyn std::io::Write,
+    lines: &[String],
+    structured: Option<serde_json::Value>,
+    start: impl FnOnce() -> Result<T, Box<dyn std::error::Error>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    write_review(stderr, lines, structured)?;
+    start()
+}
+
+/// Writes the review `lines` (and one structured JSON line, if any) and
+/// flushes. Nothing is written for no lines.
+fn write_review(
+    stderr: &mut dyn std::io::Write,
+    lines: &[String],
+    structured: Option<serde_json::Value>,
+) -> std::io::Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    for line in lines {
+        writeln!(stderr, "{line}")?;
+    }
+    if let Some(structured) = structured {
+        writeln!(stderr, "{structured}")?;
+    }
+    stderr.flush()
+}
+
+/// What an operator must see before Apply submits a plan the product made
+/// from a policy it observed itself (nobody reviewed a bundle file): every
+/// operation by owned chain, the publications the FORWARD default closes, and
+/// the warnings. Printed and flushed BEFORE the batch is submitted, so that an
+/// Apply that fails or is interrupted has still shown what it was about to do.
+/// The confirmation token is never part of it: it exists only after the start.
+fn policy_review_lines(bundle: &ApplyBundle, warnings: &[String]) -> Vec<String> {
+    let mut lines = vec![
+        "review: Apply observed this host and planned the policy; nothing has changed yet"
+            .to_owned(),
+    ];
+    for (chain, operations) in operations_by_chain(&bundle.plan) {
+        for operation in operations {
+            lines.push(format!("review: {chain}: {operation}"));
+        }
+    }
+    for closure in &bundle.plan.forward_default_closures {
+        lines.push(format!("review: closure: {}", closure.rendered()));
+    }
+    lines.push(format!("review: confirm: {CONFIRM_FROM_NEW_CONNECTION}"));
+    for warning in warnings {
+        lines.push(format!("warning: {warning}"));
+    }
+    lines
+}
+
+/// What a bundle Apply shows before it starts: the OUTPUT warnings, the
+/// plan's IPv6 INPUT warning (L1 of the stage-6 final audit: the bundle was
+/// reviewed when it was planned, but this one is the last line of defence
+/// before the batch commits), and where to confirm from.
+fn bundle_review_lines(bundle: &ApplyBundle, output_lines: &[String]) -> Vec<String> {
+    let mut lines = output_lines
+        .iter()
+        .chain(&bundle.plan.input_warnings)
+        .map(|line| format!("warning: {line}"))
+        .collect::<Vec<_>>();
+    lines.push(format!("review: confirm: {CONFIRM_FROM_NEW_CONNECTION}"));
+    lines
+}
+
+/// Where to confirm from (H1 of the stage-6 final audit; owner decision,
+/// 2026-12-09: the automatic refusal is deferred, so the operator is told).
+/// A session the new rules would cut survives through its established
+/// connection, so a confirmation from it makes a lockout permanent.
+const CONFIRM_FROM_NEW_CONNECTION: &str = "confirm only from a NEW connection opened after Apply (for example `ssh -o ControlPath=none -o ControlMaster=no <host>`), never from the session that ran Apply, a tmux or screen inside it, or an SSH ControlMaster; ManyFW does not check where a confirmation comes from, and confirming from a session the new rules cut makes a lockout permanent; if the new connection fails, do not confirm: the change rolls back at the deadline";
+
+/// One warning line per OUTPUT cut, then, for a plan with an OUTPUT deny,
+/// what a deny does to existing connections and to recovery.
+fn output_warning_lines(
+    bundle: &ApplyBundle,
+    warnings: &[manyfw_core::backend::OutputCutWarning],
+) -> Vec<String> {
+    let mut lines = warnings
+        .iter()
+        .map(manyfw_core::backend::OutputCutWarning::rendered)
+        .collect::<Vec<_>>();
+    if bundle_has_output_denies(bundle) {
+        lines.push(
+            "OUTPUT denies apply to new connections from this host: established connections survive until they close, and ManyFW never flushes conntrack. They match the destination the process addressed; traffic this host delivers to itself (through lo) is never denied. The recovery path needs no network: the confirmation deadline rolls back locally."
+                .to_owned(),
+        );
+    }
+    lines
 }
 
 /// Lock key for the owned inet table (see `nft_apply::OWNERSHIP_DOMAIN`).
 const APPLY_OWNERSHIP_DOMAIN: &str = nft_apply::OWNERSHIP_DOMAIN;
+
+/// `plan --file --observe` runs `nft --check`, which can load kernel
+/// modules: it needs the explicit opt-in Apply needs.
+fn check_observe_opt_in(experimental: bool) -> Result<(), String> {
+    if !experimental {
+        return Err(
+            "plan --observe is disabled unless --experimental is explicitly supplied (it runs `nft --check` on this host, which can load kernel modules)"
+                .into(),
+        );
+    }
+    Ok(())
+}
 
 fn check_apply_opt_in(experimental: bool, timeout: u64) -> Result<(), String> {
     if !experimental {
@@ -726,11 +1301,52 @@ fn check_apply_opt_in(experimental: bool, timeout: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the bundle writes ManyFW's forward chain: a FORWARD rule, or a
+/// schema v2 FORWARD default, exemption, or connection state.
 fn bundle_has_forward_rules(bundle: &ApplyBundle) -> bool {
+    use manyfw_core::backend::{PacketPath, PlanOperation};
+    bundle.plan.operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PlanOperation::EnsureRule {
+                path: PacketPath::Forward,
+                ..
+            } | PlanOperation::SetManagedDefault {
+                path: PacketPath::Forward,
+                ..
+            } | PlanOperation::ConnectionState {
+                path: PacketPath::Forward,
+                ..
+            } | PlanOperation::ForwardIngressExemption { .. }
+        )
+    })
+}
+
+/// FORWARD rules bound to a Docker publication with `action` (drops or
+/// schema v2 allows).
+fn bundle_has_docker_forward_rules(
+    bundle: &ApplyBundle,
+    action: Option<manyfw_core::Action>,
+) -> bool {
     bundle.plan.operations.iter().any(|operation| {
         matches!(
             operation,
             manyfw_core::backend::PlanOperation::EnsureRule {
+                path: manyfw_core::backend::PacketPath::Forward,
+                destination: manyfw_core::Selector::Docker(_),
+                action: planned,
+                ..
+            } if action.is_none_or(|action| action == *planned)
+        )
+    })
+}
+
+/// Whether the bundle has a schema v2 FORWARD default.
+fn bundle_has_forward_default(bundle: &ApplyBundle) -> bool {
+    bundle.plan.operations.iter().any(|operation| {
+        matches!(
+            operation,
+            manyfw_core::backend::PlanOperation::SetManagedDefault {
                 path: manyfw_core::backend::PacketPath::Forward,
                 ..
             }
@@ -744,13 +1360,59 @@ fn revalidate_forward_docker(
     bundle: &ApplyBundle,
     current: &manyfw_core::docker::DockerDiscoveryResult,
 ) -> Result<(), String> {
+    // The publications a v2 deny default closes are part of the reviewed
+    // plan (#65 stage-2 re-audit): one published after planning, even on an
+    // unchanged bridge, would be closed without being listed. Recompute
+    // the list on live Docker; any difference is a stale plan.
+    if bundle_has_forward_default(bundle) {
+        if current.outcome != manyfw_core::docker::CollectionOutcome::Unavailable
+            && !nft_apply::docker_observed_completely(
+                current,
+                plan_consumes_docker_sources(&bundle.plan),
+            )
+        {
+            return Err(
+                "live Docker cannot be observed completely, so the publications the FORWARD default closes cannot be revalidated; rediscover and re-plan"
+                    .into(),
+            );
+        }
+        let live = manyfw_core::backend::publication_closures(&bundle.plan.operations, current);
+        if live != bundle.plan.forward_default_closures {
+            let render = |closures: &[manyfw_core::backend::PublicationClosure]| {
+                if closures.is_empty() {
+                    "none".to_owned()
+                } else {
+                    closures
+                        .iter()
+                        .map(manyfw_core::backend::PublicationClosure::rendered)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                }
+            };
+            return Err(format!(
+                "the Docker publications the FORWARD default closes changed since planning (planned: {}; live: {}); rediscover and re-plan",
+                render(&bundle.plan.forward_default_closures),
+                render(&live)
+            ));
+        }
+    }
+    // A FORWARD default and its exemption alone are revalidated by the
+    // backend (`validate_live_forward_targets`), which also covers a host
+    // without Docker; the publication revalidation below needs Docker.
+    if !bundle_has_docker_forward_rules(bundle, None) {
+        return Ok(());
+    }
     let observed = bundle.input.observation.docker();
-    if observed.completeness != manyfw_core::docker::Completeness::Complete
-        || current.completeness != manyfw_core::docker::Completeness::Complete
-        || observed.outcome != manyfw_core::docker::CollectionOutcome::Complete
-        || current.outcome != manyfw_core::docker::CollectionOutcome::Complete
+    let strict = plan_consumes_docker_sources(&bundle.plan);
+    if !nft_apply::docker_observed_completely(&observed, strict)
+        || !nft_apply::docker_observed_completely(current, strict)
         || observed.firewall_mode != current.firewall_mode
-        || !docker_observations_match_for_forward(&observed, current)
+        || !docker_observations_match_for_forward(
+            &observed,
+            current,
+            plan_consumes_docker_networks(&bundle.plan),
+            plan_consumes_docker_sources(&bundle.plan),
+        )
     {
         return Err(
             "Docker identity, publication, or target addresses changed since planning; rediscover and re-plan"
@@ -771,10 +1433,16 @@ fn apply_warnings(
     has_forward_rules: bool,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
+    // Only a plan that observed this host's foreign rules can say they
+    // changed: a planner input built without a firewall observation (no
+    // structured ruleset and no rule, as the synthetic test bundles) never
+    // saw them, and "changed since planning" would be false on an unchanged
+    // host. Apply analyses the live rules either way.
+    let observation = &bundle.input.backend.observation;
+    let observed_foreign_rules = observation.ruleset.is_some() || !observation.rules.is_empty();
     match live_foreign_rules {
-        Ok(live)
-            if nft_apply::foreign_rules_drift(&bundle.input.backend.observation.rules, &live) =>
-        {
+        _ if !observed_foreign_rules => {}
+        Ok(live) if nft_apply::foreign_rules_drift(&observation.rules, &live) => {
             warnings.push(
                 "foreign firewall rules changed since planning; Apply re-checked conflicts against the live state, but the reviewed plan diagnostics may be outdated: rediscover and re-plan to review them"
                     .to_owned(),
@@ -786,7 +1454,50 @@ fn apply_warnings(
                 .to_owned(),
         ),
     }
-    if has_forward_rules {
+    // A srcnat entry covering this host's own connections (#65 stage-4
+    // audit, L4); and what a rollback leaves of NAT.
+    warnings.extend(bundle.plan.nat_warnings.iter().cloned());
+    // An IPv6 INPUT default no IPv6 allow opens (owner decision, 2026-12-09).
+    warnings.extend(bundle.plan.input_warnings.iter().cloned());
+    if !bundle_translations(bundle).is_empty() {
+        warnings.push(
+            "NAT: a rollback (or a later Apply) removes ManyFW's translations for new connections only; connections already translated keep their conntrack mapping until they end, and ManyFW never flushes conntrack"
+                .to_owned(),
+        );
+    }
+    // ADR-0007 4.6: the docker: source sets start empty.
+    let source_sets = bundle_docker_source_sets(bundle);
+    if !source_sets.is_empty() {
+        warnings.push(format!(
+            "docker: sources: Apply declares their owned set pairs empty, so the allowed containers are admitted only once `manyfw docker-sync --watch` (the manyfw-docker-sync service) has filled them, and no new admission is made while it is not running or cannot follow Docker. docker-sync never deletes or flushes an element: each is created with a timeout of at most 30 seconds counted from the Docker observation that justified it, renewed by creating it in the other set of the pair, and removed by the kernel when it runs out. An admission therefore lasts up to 30 seconds after the last observation that justified it, including after the container died, Docker became unreachable, or docker-sync stopped or failed; a container started with an address freed within that window is admitted. Sets: {}",
+            source_sets
+                .iter()
+                .map(manyfw_core::backend::docker_source_summary)
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    if has_forward_rules && bundle_has_forward_default(bundle) {
+        // Each publication it closes, by name (ADR-0007 4.5).
+        let closures = &bundle.plan.forward_default_closures;
+        let listed = if closures.is_empty() {
+            "it closes no observed Docker publication".to_owned()
+        } else {
+            format!(
+                "it closes these Docker publications: {}",
+                closures
+                    .iter()
+                    .map(manyfw_core::backend::PublicationClosure::rendered)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
+        warnings.push(format!(
+            "the schema v2 deny default also drops inbound forwarded traffic no allow names; {listed}. Every routed destination no allow names is closed too, while established connections and traffic arriving from the exempted container bridges and lo are kept: a closed publication stays reachable from containers on those bridges (other Docker networks, and hairpin connections) and from this host itself, whose traffic never crosses FORWARD. Established connections survive until they close; ManyFW never flushes conntrack."
+        ));
+    }
+    if has_forward_rules && bundle_has_docker_forward_rules(bundle, Some(manyfw_core::Action::Deny))
+    {
         warnings.push(
             "FORWARD drops match forwarded connections whose original destination was translated (DNAT) to the published host port and protocol (and host address, when the publication names one), whichever manager translated them, not container addresses, so they keep covering a recreated or readdressed container. Apply refused the other translations for that port and protocol it could read, except those to the publication's own container address and port (Docker's mapping, or the same translation made by another manager), which the drops match too. A translation added later is matched as well, and the drops stop covering the service if it moves to another host port or address: run `manyfw forward-check` to report either, then re-plan, bind, and Apply."
                 .to_owned(),
@@ -830,6 +1541,16 @@ fn bound_transaction_plan(
         nft_apply::RECOVERY_SEMANTICS_PRECONDITION_PREFIX,
         nft_apply::RECOVERY_SEMANTICS
     ));
+    // The reviewed publications a FORWARD default closes, which the backend
+    // compares with its final Docker observation inside the transaction.
+    if bundle_has_forward_default(bundle) {
+        plan.preconditions.push(format!(
+            "{}{}",
+            nft_apply::FORWARD_CLOSURES_PRECONDITION_PREFIX,
+            serde_json::to_string(&bundle.plan.forward_default_closures)
+                .map_err(|_| manyfw_core::transaction::TransactionError::InvalidState)?
+        ));
+    }
     Ok(plan)
 }
 
@@ -864,12 +1585,78 @@ fn run_apply_dry_run(
     Ok(())
 }
 
+/// Whether the plan's operations depend on Docker's networks: a schema v2
+/// FORWARD exemption (its container bridges) or a v2 allow naming a
+/// container bridge. A v1 publication drop matches the publication only.
+fn plan_consumes_docker_networks(plan: &manyfw_core::backend::DiagnosticPlan) -> bool {
+    use manyfw_core::backend::PlanOperation;
+    plan.operations.iter().any(|operation| match operation {
+        PlanOperation::ForwardIngressExemption { .. } => true,
+        PlanOperation::EnsureRule {
+            destination: manyfw_core::Selector::Docker(_),
+            destination_interfaces,
+            ..
+        } => !destination_interfaces.is_empty(),
+        _ => false,
+    })
+}
+
+/// Whether the plan matches a `docker:` source through an owned set (#65
+/// stage 5): only then do the containers' network attachments and the
+/// networks' IDs matter.
+fn plan_consumes_docker_sources(plan: &manyfw_core::backend::DiagnosticPlan) -> bool {
+    use manyfw_core::backend::PlanOperation;
+    plan.operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PlanOperation::EnsureRule {
+                source_set: Some(_),
+                ..
+            }
+        )
+    })
+}
+
 fn docker_observations_match_for_forward(
     observed: &manyfw_core::docker::DockerDiscoveryResult,
     current: &manyfw_core::docker::DockerDiscoveryResult,
+    compare_networks: bool,
+    compare_source_fields: bool,
 ) -> bool {
     let mut observed = observed.clone();
     let mut current = current.clone();
+    // The stage-5 fields (every container's network attachments, each
+    // network's ID) are compared only when the plan consumes them (a `docker:`
+    // source): a snapshot recorded before they existed lacks them, and a v1
+    // operation consumes neither, so live discovery populating them must not
+    // make that plan stale.
+    if !compare_source_fields {
+        for container in observed
+            .containers
+            .iter_mut()
+            .chain(&mut current.containers)
+        {
+            container.addresses.clear();
+        }
+        for network in observed
+            .networks
+            .iter_mut()
+            .chain(&mut current.networks)
+            .flat_map(|discovery| discovery.networks.iter_mut())
+        {
+            network.id = None;
+        }
+    }
+    // Networks are compared only when the plan's operations consume them
+    // (a schema v2 exemption or allow): an unrelated network created between
+    // planning and Apply never refuses a plan that does not depend on it,
+    // whether or not the snapshot happened to record networks.
+    if !compare_networks {
+        observed.networks = None;
+        current.networks = None;
+    } else if observed.networks.is_none() || current.networks.is_none() {
+        return false;
+    }
     if observed.containers.len() != current.containers.len() {
         return false;
     }
@@ -910,12 +1697,43 @@ fn docker_observations_match_for_forward(
     observed == current
 }
 
+/// How long `manyfw confirm` waits for a transaction lock another process
+/// (docker-sync's step) holds, at most, and how often it looks again.
+const CONFIRM_BUSY_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+const CONFIRM_BUSY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Runs `attempt`, repeating it while it fails `Busy`, `interval` apart, for
+/// at most `limit` in all and never once `deadline_passed` says the
+/// confirmation deadline is over (or cannot be read); any other outcome, and
+/// the last `Busy`, is returned as it is.
+fn retry_while_busy<T>(
+    mut attempt: impl FnMut() -> Result<T, manyfw_core::transaction::TransactionError>,
+    mut deadline_passed: impl FnMut() -> bool,
+    mut sleep: impl FnMut(std::time::Duration),
+    limit: std::time::Duration,
+    interval: std::time::Duration,
+) -> Result<T, manyfw_core::transaction::TransactionError> {
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        match attempt() {
+            Err(manyfw_core::transaction::TransactionError::Busy)
+                if waited < limit && !deadline_passed() =>
+            {
+                sleep(interval);
+                waited += interval;
+            }
+            other => return other,
+        }
+    }
+}
+
 fn run_confirm(transaction_id: &str) -> Result<(), Box<dyn std::error::Error>> {
     use manyfw_core::transaction::{
         ConfirmationToken, FileStore, LinuxClock, OsTokenSource, TransactionRunner,
+        TransactionStore,
     };
     // Privilege and environment refusals come first, before any input is read.
-    nft_apply::NftBackend::require_isolated_guest()?;
+    nft_apply::NftBackend::require_apply_ready()?;
     let mut token = String::new();
     std::io::stdin().read_line(&mut token)?;
     let token = token.trim_end_matches(['\r', '\n']);
@@ -924,10 +1742,34 @@ fn run_confirm(transaction_id: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
     nft_apply::NftBackend::prepare_recovery_storage()?;
     let store = FileStore::new("/var/lib/manyfw/transactions");
-    let runner = TransactionRunner::new(nft_apply::NftBackend, store, LinuxClock, OsTokenSource);
-    runner.confirm(
-        transaction_id,
-        &ConfirmationToken::from_secret(token.to_owned()),
+    let runner = TransactionRunner::new(
+        nft_apply::NftBackend,
+        store.clone(),
+        LinuxClock,
+        OsTokenSource,
+    );
+    let token = ConfirmationToken::from_secret(token.to_owned());
+    // A step of docker-sync (a short, exclusive hold of the transaction
+    // lock) may be running: wait for it briefly instead of failing a
+    // confirmation the operator has little time for.
+    retry_while_busy(
+        || runner.confirm(transaction_id, &token),
+        || {
+            // Never past the confirmation deadline (nor with one that
+            // cannot be read): the recovery worker owns an expired record.
+            store
+                .load(transaction_id)
+                .ok()
+                .flatten()
+                .and_then(|record| record.confirmed_deadline)
+                .is_none_or(|deadline| {
+                    manyfw_core::transaction::Clock::now(&LinuxClock)
+                        .is_ok_and(|reading| deadline.is_expired_at(&reading))
+                })
+        },
+        std::thread::sleep,
+        CONFIRM_BUSY_LIMIT,
+        CONFIRM_BUSY_INTERVAL,
     )?;
     println!(
         "{}",
@@ -946,7 +1788,7 @@ fn run_recovery_worker(
     };
     nft_apply::warn_if_untrusted_executable();
     if let Some(transaction_id) = rollback {
-        nft_apply::NftBackend::require_guest()?;
+        nft_apply::NftBackend::require_ready()?;
         nft_apply::NftBackend::prepare_recovery_storage()?;
         let runner = TransactionRunner::new(
             nft_apply::NftBackend,
@@ -966,10 +1808,10 @@ fn run_recovery_worker(
     if !watch {
         return Err("the independent recovery service must run with --watch".into());
     }
-    // Only the guest and privilege gate at startup: a worker whose nft does
+    // Only the privilege gate at startup: a worker whose nft does
     // not run yet must still expire (abort) waiters that never mutated.
     // Acknowledging a new transaction is what requires a working nft.
-    nft_apply::NftBackend::require_guest_environment()?;
+    nft_apply::NftBackend::require_privileged()?;
     let identity = nft_apply::RecoveryIdentity::this_build();
     let root = std::path::Path::new("/var/lib/manyfw");
     nft_apply::NftBackend::prepare_recovery_storage()?;
@@ -1794,7 +2636,38 @@ fn selector_label(selector: &manyfw_core::Selector) -> String {
         Selector::Identity(identity) => format!("identity:{}", escape_terminal_text(identity)),
         Selector::Docker(service) => format!("docker:{}", escape_terminal_text(service)),
         Selector::Host(resource) => format!("host:{}", escape_terminal_text(resource)),
+        Selector::Any => "any".into(),
     }
+}
+
+fn nat_label(entry: &manyfw_core::NatRule) -> String {
+    let chain = match entry.chain {
+        manyfw_core::NatChain::Dstnat => "dstnat",
+        manyfw_core::NatChain::Srcnat => "srcnat",
+    };
+    let action = match entry.action {
+        manyfw_core::NatAction::Dnat => "dnat",
+        manyfw_core::NatAction::Redirect => "redirect",
+        manyfw_core::NatAction::Snat => "snat",
+        manyfw_core::NatAction::Masquerade => "masquerade",
+    };
+    let protocol = entry.protocol.map_or("any protocol", protocol_label);
+    let mut target = String::new();
+    if let Some(address) = entry.to_address {
+        target.push_str(&format!(" to={address}"));
+    }
+    if let Some(port) = entry.to_port {
+        target.push_str(&format!(
+            " to_port={}",
+            port_scope_label(&manyfw_core::PortScope::Specific(vec![port]))
+        ));
+    }
+    format!(
+        "{chain} {action} {} -> {} {protocol} ports={}{target}",
+        selector_label(&entry.source),
+        selector_label(&entry.destination),
+        port_scope_label(&entry.ports),
+    )
 }
 
 fn protocol_label(protocol: manyfw_core::Protocol) -> &'static str {
@@ -2029,6 +2902,7 @@ fn docker_limitation_label(value: &manyfw_core::docker::Limitation) -> &'static 
         Limitation::UnknownPublicationMechanism => "publication mechanism unknown",
         Limitation::HostNetworkRequiresHostDiscovery => "host networking requires host observation",
         Limitation::IdentityUnresolved => "service identity unresolved",
+        Limitation::NetworksNotObserved => "Docker networks not observed",
     }
 }
 

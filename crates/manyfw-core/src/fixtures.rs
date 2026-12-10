@@ -32,6 +32,7 @@ pub fn docker_result() -> docker::DockerDiscoveryResult {
             operation: "fixture".into(),
         },
         limitations: Vec::new(),
+        networks: None,
     }
 }
 
@@ -64,6 +65,8 @@ pub fn host_observation() -> host::HostNetworkObservation {
         tailscale: host_dimension(Vec::new()),
         diagnostics: Vec::new(),
         nonlocal_bind: Default::default(),
+        resolvers: Default::default(),
+        forwarding: Default::default(),
     }
 }
 
@@ -105,5 +108,50 @@ fn host_interval() -> host::CollectionInterval {
     host::CollectionInterval {
         started_at: STARTED_AT,
         finished_at: FINISHED_AT,
+    }
+}
+
+/// A running container (identity `name`) publishing tcp `host_port` on
+/// every IPv4 address to its port 8080 at 172.31.0.2, by `mechanism`.
+pub fn container_with_endpoint(
+    name: &str,
+    host_port: u16,
+    mechanism: docker::PublicationMechanism,
+) -> docker::ContainerObservation {
+    docker::ContainerObservation {
+        netns: None,
+        netns_gap: None,
+        names: Vec::new(),
+        addresses: Vec::new(),
+        logical_identity: Some(docker::LogicalIdentity {
+            value: name.into(),
+            source: docker::IdentitySource::ManyfwLabel,
+        }),
+        instance: docker::ContainerInstance {
+            id: format!("{name}-1"),
+            replica_key: name.into(),
+        },
+        lifecycle: docker::LifecycleState::Running,
+        operational_status: docker::OperationalStatus::Running,
+        network_mode: docker::NetworkMode::Bridge,
+        configured_publications: Vec::new(),
+        observed_endpoints: vec![docker::ObservedPublishedEndpoint {
+            instance_id: format!("{name}-1"),
+            host: docker::HostBinding {
+                address: None,
+                port: host_port,
+            },
+            container_port: 8080,
+            container_addresses: vec![docker::ContainerAddress {
+                network: "bridge".into(),
+                address: "172.31.0.2".parse().expect("valid address"),
+                provenance: docker::FieldProvenance::DockerInspection,
+            }],
+            protocol: docker::TransportProtocol::Tcp,
+            family: docker::IpFamily::Ipv4,
+            network_mode: docker::NetworkMode::Bridge,
+            mechanism,
+            provenance: docker::FieldProvenance::PortBinding,
+        }],
     }
 }

@@ -3,10 +3,12 @@ use super::*;
 fn allow(protocol: Protocol, port: u16, source: &str, host: Option<&str>) -> PlanOperation {
     let source: ipnet::IpNet = source.parse().unwrap();
     PlanOperation::EnsureRule {
+        excluded_destination_interfaces: Box::new(Vec::new()),
+        source_set: None,
         rule_id: "a1".into(),
         source: crate::Selector::Cidr(source),
         source_interfaces: Vec::new(),
-        source_subnets: vec![source],
+        source_subnets: Box::new(vec![source]),
         destination: crate::Selector::Host("local-host".into()),
         priority: 1,
         requires_dnat_original_destination: false,
@@ -29,6 +31,9 @@ fn allow(protocol: Protocol, port: u16, source: &str, host: Option<&str>) -> Pla
         container_targets: Box::default(),
         host_address: Box::new(host.map(|value| value.parse().unwrap())),
         managed_resource: Some("manyfw-input-v4".into()),
+        destination_subnets: Box::default(),
+        destination_interfaces: Box::default(),
+        excluded_source_interfaces: Box::default(),
     }
 }
 
@@ -46,6 +51,7 @@ fn base(name: &str, hook: Hook, priority: i32, rules: Vec<ForeignRule>) -> Forei
             hook,
             priority: Some(priority),
             policy_drop: false,
+            kind: None,
         }),
         rules,
     }
@@ -112,6 +118,8 @@ fn ruleset(chains: Vec<ForeignChain>) -> ForeignRuleset {
         chains,
         unanalysable: Vec::new(),
         local_sources: None,
+        local_delivery: None,
+        verified_dnat: Vec::new(),
     }
 }
 
@@ -1081,4 +1089,666 @@ fn rewrite_relevance_search_fails_closed_when_its_budget_runs_out() {
     // A chain of rewrites through the next one is followed within budget.
     let events = vec![event(1, 8000, 9000), event(2, 9000, 443)];
     assert_eq!(relevant_rewrites(&allow, &events), vec![true, true]);
+}
+
+/// #65 stage-2 re-audit: unreadable statements are told apart from read
+/// predicates the analysis takes both ways.
+#[test]
+fn unreadable_statements_are_not_opaque_predicates() {
+    let chain = |items: Vec<RuleItem>| ForeignChain {
+        source: "nftables".into(),
+        family: "inet".into(),
+        table: "site".into(),
+        name: "in".into(),
+        base: None,
+        rules: vec![ForeignRule {
+            handle: Some(7),
+            items,
+        }],
+    };
+    let modelled = ruleset(vec![chain(vec![
+        RuleItem::Match(Condition::Opaque {
+            detail: "a named set".into(),
+        }),
+        RuleItem::Statement(Statement::Accept),
+    ])]);
+    assert!(modelled.fully_read());
+    for items in [
+        vec![RuleItem::Statement(Statement::Unknown {
+            detail: "an unreadable rule expression list".into(),
+        })],
+        vec![RuleItem::Statement(Statement::Unknown {
+            detail: "xt target MARK".into(),
+        })],
+        vec![
+            RuleItem::Match(Condition::Opaque {
+                detail: "an unreadable match".into(),
+            }),
+            RuleItem::Statement(Statement::Accept),
+        ],
+    ] {
+        let unreadable = ruleset(vec![chain(items)]);
+        assert!(!unreadable.fully_read());
+        assert_eq!(
+            unreadable.unreadable_statements(),
+            vec!["nftables inet site in rule 7".to_owned()]
+        );
+    }
+}
+
+/// A schema v2 FORWARD deny of tcp/80 to 203.0.113.0/24, from `lan0`.
+fn forward_deny() -> PlanOperation {
+    let destination: ipnet::IpNet = "203.0.113.0/24".parse().unwrap();
+    PlanOperation::EnsureRule {
+        excluded_destination_interfaces: Box::new(Vec::new()),
+        source_set: None,
+        rule_id: "d1".into(),
+        source: crate::Selector::Zone("lan".into()),
+        source_interfaces: vec![crate::InterfaceSelector::Exact("lan0".into())],
+        source_subnets: Box::default(),
+        destination: crate::Selector::Cidr(destination),
+        priority: 1,
+        requires_dnat_original_destination: false,
+        requires_conntrack: true,
+        path: PacketPath::Forward,
+        family: AddressFamily::Ipv4,
+        action: Action::Deny,
+        protocol: Protocol::Tcp,
+        ports: PortScope::Specific(vec![PortRange { start: 80, end: 80 }]),
+        host_port: None,
+        container_port: None,
+        publication: None,
+        container_targets: Box::default(),
+        host_address: Box::new(None),
+        managed_resource: Some("manyfw-forward-ipv4".into()),
+        destination_subnets: Box::new(vec![destination]),
+        destination_interfaces: Box::default(),
+        excluded_source_interfaces: Box::default(),
+    }
+}
+
+fn iif(name: &str) -> RuleItem {
+    m(Condition::InputInterface {
+        negated: false,
+        names: vec![name.into()],
+    })
+}
+
+fn redirect(port: u16) -> RuleItem {
+    s(Statement::Translate {
+        kind: TranslationKind::Redirect,
+        family: None,
+        address: None,
+        port: Some(port),
+        literal: true,
+    })
+}
+
+fn dnat_to(address: &str) -> RuleItem {
+    s(Statement::Translate {
+        kind: TranslationKind::Dnat,
+        family: None,
+        address: Some(address.parse().unwrap()),
+        port: Some(3128),
+        literal: true,
+    })
+}
+
+/// This host: 192.0.2.10, and an AnyIP local route for 198.18.0.0/24.
+fn host_local() -> Option<LocalSources> {
+    Some(
+        ["192.0.2.10/32", "198.18.0.0/24"]
+            .into_iter()
+            .map(|network| network.parse().unwrap())
+            .collect(),
+    )
+}
+
+fn bypasses(items: Vec<RuleItem>, local_sources: Option<LocalSources>) -> Vec<ConflictDiagnostic> {
+    let mut ruleset = ruleset(vec![base(
+        "PREROUTING",
+        Hook::Prerouting,
+        -100,
+        vec![rule(7, items)],
+    )]);
+    ruleset.local_sources = local_sources;
+    analyze_deny_bypasses(&[forward_deny()], &ruleset)
+}
+
+/// #65 stage-2 Opus audit, H1: a transparent proxy
+/// (`iptables -t nat -A PREROUTING -i lan0 -p tcp --dport 80 -j REDIRECT
+/// --to-ports 3128`) delivers the denied traffic to a local socket before
+/// FORWARD, past a v2 FORWARD deny to `cidr:`/`zone:` destinations.
+#[test]
+fn a_local_destination_translation_before_forward_bypasses_a_cidr_deny() {
+    let proxy = bypasses(
+        with(with(vec![iif("lan0")], dport(80)), vec![redirect(3128)]),
+        host_local(),
+    );
+    assert_eq!(
+        codes(&proxy),
+        BTreeSet::from(["foreign_translation_bypass"]),
+        "{proxy:?}"
+    );
+    assert!(proxy[0].detail.contains("deny rule d1") && proxy[0].detail.contains("a redirect"));
+    // Provably disjoint: another port, another destination network.
+    assert!(
+        bypasses(
+            with(with(vec![iif("lan0")], dport(8080)), vec![redirect(3128)]),
+            host_local()
+        )
+        .is_empty()
+    );
+    let elsewhere = m(Condition::DestinationAddress {
+        negated: false,
+        networks: vec!["198.51.100.0/24".parse().unwrap()],
+    });
+    assert!(
+        bypasses(
+            with(with(vec![elsewhere], dport(80)), vec![redirect(3128)]),
+            host_local()
+        )
+        .is_empty()
+    );
+    // Another input interface is not disjoint before routing: a VRF or
+    // similar device can still change the ingress interface the deny names
+    // (the model's rule for allows too), so it is refused.
+    assert!(
+        !bypasses(
+            with(with(vec![iif("lan1")], dport(80)), vec![redirect(3128)]),
+            host_local()
+        )
+        .is_empty()
+    );
+    // A redirect only for locally destined traffic (Docker's guard) never
+    // sees forwarded traffic.
+    let local_only = m(Condition::DestinationType {
+        negated: false,
+        types: vec![AddressType::Local],
+    });
+    assert!(bypasses(with(vec![local_only], vec![redirect(3128)]), host_local()).is_empty());
+    // A DNAT to one of this host's addresses, or into a local (AnyIP) route.
+    for local in ["192.0.2.10", "198.18.0.5", "127.0.0.1"] {
+        let found = bypasses(with(dport(80), vec![dnat_to(local)]), host_local());
+        assert_eq!(
+            codes(&found),
+            BTreeSet::from(["foreign_translation_bypass"]),
+            "{local}"
+        );
+    }
+    // A DNAT to another host forwards the traffic: not this finding.
+    assert!(bypasses(with(dport(80), vec![dnat_to("10.0.0.9")]), host_local()).is_empty());
+    // Unknown local addresses: any DNAT target may be local.
+    assert!(!bypasses(with(dport(80), vec![dnat_to("10.0.0.9")]), None).is_empty());
+    // An unknown target (NETMAP, an uncorrelated xtables target) counts as
+    // local.
+    let netmap = s(Statement::Unknown {
+        detail: "xt target NETMAP".into(),
+    });
+    assert!(!bypasses(with(dport(80), vec![netmap]), host_local()).is_empty());
+    // The same redirect in an iptables-legacy chain.
+    let mut legacy = base(
+        "PREROUTING",
+        Hook::Prerouting,
+        -100,
+        vec![rule(9, with(dport(80), vec![redirect(3128)]))],
+    );
+    legacy.source = "iptables-legacy".into();
+    legacy.table = "iptables-legacy/nat".into();
+    let mut rules = ruleset(vec![legacy]);
+    rules.local_sources = host_local();
+    assert!(!analyze_deny_bypasses(&[forward_deny()], &rules).is_empty());
+    // Through a jump into a regular chain.
+    let mut jumped = ruleset(vec![
+        base(
+            "PREROUTING",
+            Hook::Prerouting,
+            -100,
+            vec![rule(1, vec![iif("lan0"), jump("proxy")])],
+        ),
+        regular(
+            "proxy",
+            vec![rule(2, with(dport(80), vec![redirect(3128)]))],
+        ),
+    ]);
+    jumped.local_sources = host_local();
+    assert!(!analyze_deny_bypasses(&[forward_deny()], &jumped).is_empty());
+    // An allow is never analysed for this, and the allow analysis itself is
+    // unchanged.
+    assert!(analyze_deny_bypasses(&[tcp(80)], &jumped).is_empty());
+}
+
+/// #65 stage-2 re-audit, H-a: a rewrite before FORWARD widens the deny's
+/// traffic for every later chain of the bypass analysis, so a later local
+/// translation of the rewritten traffic is still found.
+#[test]
+fn a_rewrite_then_a_local_translation_bypasses_a_cidr_deny() {
+    let chains = |filter: Vec<RuleItem>, nat: Option<Vec<RuleItem>>| {
+        let mut chains = vec![base(
+            "filter-pre",
+            Hook::Prerouting,
+            -300,
+            vec![rule(1, filter)],
+        )];
+        if let Some(nat) = nat {
+            chains.push(base("nat-pre", Hook::Prerouting, -100, vec![rule(2, nat)]));
+        }
+        let mut rules = ruleset(chains);
+        rules.local_sources = host_local();
+        analyze_deny_bypasses(&[forward_deny()], &rules)
+    };
+    let to = |network: &str| {
+        m(Condition::DestinationAddress {
+            negated: false,
+            networks: vec![network.parse().unwrap()],
+        })
+    };
+    let set_daddr = s(Statement::Rewrite {
+        field: RewriteField::DestinationAddress,
+        address: Some("198.51.100.5".parse().unwrap()),
+        port: None,
+        detail: "ip daddr set 198.51.100.5".into(),
+    });
+    let set_dport = s(Statement::Rewrite {
+        field: RewriteField::DestinationPort,
+        address: None,
+        port: Some(3128),
+        detail: "tcp dport set 3128".into(),
+    });
+    // (a) `ip daddr 203.0.113.0/24 ip daddr set 198.51.100.5` at -300, then
+    // `ip daddr 198.51.100.5 tcp dport 80 redirect to :3128` at -100.
+    let found = chains(
+        vec![to("203.0.113.0/24"), set_daddr.clone()],
+        Some(with(
+            with(vec![to("198.51.100.5/32")], dport(80)),
+            vec![redirect(3128)],
+        )),
+    );
+    assert_eq!(
+        codes(&found),
+        BTreeSet::from(["foreign_translation_bypass"]),
+        "{found:?}"
+    );
+    // (b) `tcp dport set 3128`, then a redirect of port 3128.
+    let found = chains(
+        with(dport(80), vec![set_dport.clone()]),
+        Some(with(dport(3128), vec![redirect(3128)])),
+    );
+    assert_eq!(
+        codes(&found),
+        BTreeSet::from(["foreign_translation_bypass"]),
+        "{found:?}"
+    );
+    // (c) The same rewrites with no later redirect: admitted (198.51.100.5 is
+    // not this host's).
+    assert!(chains(vec![to("203.0.113.0/24"), set_daddr], None).is_empty());
+    assert!(chains(with(dport(80), vec![set_dport]), None).is_empty());
+    // A non-local DNAT, then a redirect of its result.
+    let dnat = s(Statement::Translate {
+        kind: TranslationKind::Dnat,
+        family: None,
+        address: Some("198.51.100.5".parse().unwrap()),
+        port: Some(3128),
+        literal: true,
+    });
+    let found = chains(
+        with(dport(80), vec![dnat.clone()]),
+        Some(with(
+            with(vec![to("198.51.100.5/32")], dport(3128)),
+            vec![redirect(3128)],
+        )),
+    );
+    assert_eq!(
+        codes(&found),
+        BTreeSet::from(["foreign_translation_bypass"]),
+        "{found:?}"
+    );
+    assert!(chains(with(dport(80), vec![dnat]), None).is_empty());
+}
+
+mod output;
+
+/// KVM run 48409859852: Docker's native nftables backend drops direct access
+/// to each container address in a raw PREROUTING chain
+/// (`ip daddr <container> iifname != <bridge> drop`). An INPUT allow that
+/// names no destination (`host:self`) is delivered to this host, so a rule
+/// that requires a destination outside the host's observed deliverable set
+/// cannot concern it. Before, "this host's destination addresses are not
+/// modelled" made every such rule a possible conflict.
+fn host_self_tcp(port: u16) -> PlanOperation {
+    allow(Protocol::Tcp, port, "10.0.2.2/32", None)
+}
+
+fn container_drop(address: &str, negated_destination: bool) -> ForeignChain {
+    base(
+        "raw-PREROUTING",
+        Hook::Prerouting,
+        -300,
+        vec![rule(
+            102,
+            vec![
+                m(Condition::DestinationAddress {
+                    negated: negated_destination,
+                    networks: vec![address.parse().unwrap()],
+                }),
+                m(Condition::InputInterface {
+                    negated: true,
+                    names: vec!["br-bd29ea4244de".into()],
+                }),
+                s(Statement::Drop),
+            ],
+        )],
+    )
+}
+
+fn delivery(networks: &[&str]) -> LocalSources {
+    networks
+        .iter()
+        .map(|network| network.parse::<ipnet::IpNet>().unwrap())
+        .collect()
+}
+
+fn with_delivery(chains: Vec<ForeignChain>, delivery: Option<LocalSources>) -> ForeignRuleset {
+    ForeignRuleset {
+        local_delivery: delivery,
+        ..ruleset(chains)
+    }
+}
+
+/// The host's deliverable IPv4 destinations as the planner derives them: its
+/// addresses, the local table's loopback, multicast, and the limited
+/// broadcast.
+const HOST_DELIVERY: [&str; 5] = [
+    "10.0.2.15/32",
+    "127.0.0.0/8",
+    "224.0.0.0/4",
+    "255.255.255.255/32",
+    "172.17.0.1/32",
+];
+
+#[test]
+fn a_host_self_allow_is_disjoint_from_a_drop_of_addresses_this_host_does_not_deliver() {
+    let chains = || vec![container_drop("172.31.70.10/32", false)];
+    // Known delivery that excludes the container address: no finding.
+    let known = with_delivery(chains(), Some(delivery(&HOST_DELIVERY)));
+    assert!(analyze_allows(&[host_self_tcp(22)], &known).is_empty());
+    // Several container addresses, as Docker lists one per container.
+    let two = with_delivery(
+        vec![ForeignChain {
+            rules: vec![
+                container_drop("172.31.70.10/32", false).rules.remove(0),
+                ForeignRule {
+                    handle: Some(103),
+                    ..container_drop("172.31.70.11/32", false).rules.remove(0)
+                },
+            ],
+            ..container_drop("172.31.70.10/32", false)
+        }],
+        Some(delivery(&HOST_DELIVERY)),
+    );
+    assert!(analyze_allows(&[host_self_tcp(22)], &two).is_empty());
+    // Without the delivery (or with a family unknown) it stays "not modelled".
+    for unknown in [
+        None,
+        Some(LocalSources {
+            networks: Vec::new(),
+            unknown: vec![(
+                AddressFamily::Ipv4,
+                "the host address observation is incomplete".into(),
+            )],
+        }),
+    ] {
+        let refused = analyze_allows(
+            &[host_self_tcp(22)],
+            &with_delivery(chains(), unknown.clone()),
+        );
+        assert_eq!(
+            codes(&refused),
+            BTreeSet::from(["foreign_drop_possible_conflict"]),
+            "{unknown:?}"
+        );
+    }
+    // Another family's unknown reason does not concern an IPv4 allow.
+    let v6_unknown = with_delivery(
+        chains(),
+        Some(LocalSources {
+            networks: delivery(&HOST_DELIVERY).networks,
+            unknown: vec![(AddressFamily::Ipv6, "unknown".into())],
+        }),
+    );
+    assert!(analyze_allows(&[host_self_tcp(22)], &v6_unknown).is_empty());
+}
+
+#[test]
+fn a_host_self_allow_still_meets_a_drop_that_can_reach_this_host() {
+    let known = |address: &str, extra: &[&str]| {
+        let mut networks = HOST_DELIVERY.to_vec();
+        networks.extend_from_slice(extra);
+        with_delivery(
+            vec![container_drop(address, false)],
+            Some(delivery(&networks)),
+        )
+    };
+    let possible = BTreeSet::from(["foreign_drop_possible_conflict"]);
+    // A container address that equals a host address.
+    assert_eq!(
+        codes(&analyze_allows(
+            &[host_self_tcp(22)],
+            &known("10.0.2.15/32", &[])
+        )),
+        possible
+    );
+    // An AnyIP / local route covering the container address.
+    assert_eq!(
+        codes(&analyze_allows(
+            &[host_self_tcp(22)],
+            &known("172.31.70.10/32", &["172.31.0.0/16"])
+        )),
+        possible
+    );
+    // A destination that is loopback, multicast or the limited broadcast.
+    for address in ["127.0.0.1/32", "224.0.0.1/32", "255.255.255.255/32"] {
+        assert_eq!(
+            codes(&analyze_allows(&[host_self_tcp(22)], &known(address, &[]))),
+            possible,
+            "{address}"
+        );
+    }
+    // A negated destination match (`ip daddr != X`) covers every host address.
+    let negated = with_delivery(
+        vec![container_drop("172.31.70.10/32", true)],
+        Some(delivery(&HOST_DELIVERY)),
+    );
+    assert!(!analyze_allows(&[host_self_tcp(22)], &negated).is_empty());
+    // A foreign drop with no destination restriction is a real conflict.
+    let unrestricted = with_delivery(
+        vec![base(
+            "raw-PREROUTING",
+            Hook::Prerouting,
+            -300,
+            vec![rule(
+                1,
+                vec![
+                    m(Condition::InputInterface {
+                        negated: true,
+                        names: vec!["br-bd29ea4244de".into()],
+                    }),
+                    s(Statement::Drop),
+                ],
+            )],
+        )],
+        Some(delivery(&HOST_DELIVERY)),
+    );
+    assert_eq!(
+        codes(&analyze_allows(&[host_self_tcp(22)], &unrestricted)),
+        BTreeSet::from(["foreign_drop_conflict"])
+    );
+    // An allow that names a destination is analysed as before: a drop of
+    // that address is a conflict, one of another address is disjoint.
+    let named = allow(Protocol::Tcp, 22, "10.0.2.2/32", Some("10.0.2.15"));
+    let by_address = |address: &str| {
+        with_delivery(
+            vec![container_drop(address, false)],
+            Some(delivery(&HOST_DELIVERY)),
+        )
+    };
+    assert!(!analyze_allows(std::slice::from_ref(&named), &by_address("10.0.2.15/32")).is_empty());
+    assert!(analyze_allows(&[named], &by_address("172.31.70.10/32")).is_empty());
+}
+
+/// The narrowing applies to an INPUT allow only: a FORWARD allow that names
+/// no destination is not delivered to this host, so its set is not the
+/// host's.
+#[test]
+fn the_host_delivery_set_never_narrows_a_forward_allow() {
+    let mut forward = host_self_tcp(22);
+    if let PlanOperation::EnsureRule { path, .. } = &mut forward {
+        *path = PacketPath::Forward;
+    }
+    let chains = vec![base(
+        "fwd",
+        Hook::Forward,
+        0,
+        vec![rule(
+            1,
+            vec![
+                m(Condition::DestinationAddress {
+                    negated: false,
+                    networks: vec!["172.31.70.10/32".parse().unwrap()],
+                }),
+                s(Statement::Drop),
+            ],
+        )],
+    )];
+    let with = analyze_allows(
+        &[forward.clone()],
+        &with_delivery(chains.clone(), Some(delivery(&HOST_DELIVERY))),
+    );
+    let without = analyze_allows(&[forward], &with_delivery(chains, None));
+    assert_eq!(codes(&with), codes(&without));
+}
+
+/// Audit of 32ccb4d: the host's local delivery narrows an INPUT allow that
+/// has no destination match of its own (`host:self`), never a NAT derived
+/// accept. Its `initial` tuple is the PRE-translation destination, which
+/// foreign prerouting rules before ManyFW's dstnat see whatever the host
+/// delivers locally, so a raw drop, a notrack or an unknown statement on a
+/// non-local address must still be reported for a redirect or a dnat to a
+/// local address, whose destination is `any`.
+fn derived_accept(redirect: bool) -> PlanOperation {
+    PlanOperation::EnsureTranslationAccept {
+        nat_id: "n1".into(),
+        path: PacketPath::Input,
+        family: AddressFamily::Ipv4,
+        source_interfaces: Vec::new(),
+        source_subnets: vec!["198.51.100.0/24".parse().unwrap()],
+        // `destination = "any"`: no original destination.
+        original_destinations: Vec::new(),
+        original_local: false,
+        protocol: Protocol::Tcp,
+        original_ports: vec![PortRange {
+            start: 8080,
+            end: 8080,
+        }],
+        to_address: (!redirect).then(|| "10.0.2.15".parse().unwrap()),
+        redirect_targets: if redirect {
+            vec!["10.0.2.15/32".parse().unwrap()]
+        } else {
+            Vec::new()
+        },
+        translated_ports: vec![PortRange { start: 80, end: 80 }],
+        priority: 10,
+        managed_resource: Some("manyfw-dstnat-v4".into()),
+    }
+}
+
+/// A prerouting chain at -300 (before ManyFW's dstnat at -110) whose one rule
+/// requires `ip daddr 172.31.70.10` and then `statement`.
+fn prerouting_rule(statement: Statement) -> ForeignChain {
+    base(
+        "raw-PREROUTING",
+        Hook::Prerouting,
+        -300,
+        vec![rule(
+            102,
+            vec![
+                m(Condition::DestinationAddress {
+                    negated: false,
+                    networks: vec!["172.31.70.10/32".parse().unwrap()],
+                }),
+                s(statement),
+            ],
+        )],
+    )
+}
+
+#[test]
+fn a_nat_derived_accept_is_never_narrowed_by_the_hosts_local_delivery() {
+    let notrack = Statement::Rewrite {
+        field: RewriteField::Other,
+        address: None,
+        port: None,
+        detail: "notrack".into(),
+    };
+    let unknown = Statement::Unknown {
+        detail: "a statement the model cannot read".into(),
+    };
+    for (shape, redirect) in [("redirect", true), ("dnat to a local address", false)] {
+        for (label, statement) in [
+            ("a raw drop", Statement::Drop),
+            ("a notrack", notrack.clone()),
+            ("an unknown statement", unknown.clone()),
+        ] {
+            let chains = || vec![prerouting_rule(statement.clone())];
+            let with = analyze_allows(
+                &[derived_accept(redirect)],
+                &with_delivery(chains(), Some(delivery(&HOST_DELIVERY))),
+            );
+            let without =
+                analyze_allows(&[derived_accept(redirect)], &with_delivery(chains(), None));
+            // The host's delivery changes nothing about a derived accept.
+            assert_eq!(with, without, "{shape} beside {label}");
+            if label != "a notrack" {
+                assert!(!with.is_empty(), "{shape} beside {label} is still reported");
+            }
+        }
+    }
+    // The control: the same drop is disjoint from a `host:self` allow once
+    // the delivery is known, and the delivery is what makes it so.
+    let chains = vec![prerouting_rule(Statement::Drop)];
+    assert!(
+        analyze_allows(
+            &[host_self_tcp(22)],
+            &with_delivery(chains.clone(), Some(delivery(&HOST_DELIVERY)))
+        )
+        .is_empty()
+    );
+    assert!(!analyze_allows(&[host_self_tcp(22)], &with_delivery(chains, None)).is_empty());
+}
+
+#[test]
+fn the_unspecified_ipv4_address_is_always_delivered_locally() {
+    use super::always_local_delivery;
+    assert!(
+        always_local_delivery(AddressFamily::Ipv4)
+            .contains(&"0.0.0.0/32".parse::<ipnet::IpNet>().unwrap())
+    );
+    assert!(
+        !always_local_delivery(AddressFamily::Ipv6)
+            .iter()
+            .any(|network| network.addr().is_unspecified())
+    );
+    // A drop of 0.0.0.0 can reach a `host:self` allow whatever else is known.
+    let mut networks = HOST_DELIVERY.to_vec();
+    networks.retain(|network| *network != "0.0.0.0/32");
+    networks.extend(
+        always_local_delivery(AddressFamily::Ipv4)
+            .iter()
+            .map(|network| Box::leak(network.to_string().into_boxed_str()) as &str),
+    );
+    let drop_unspecified = with_delivery(
+        vec![container_drop("0.0.0.0/32", false)],
+        Some(delivery(&networks)),
+    );
+    assert!(!analyze_allows(&[host_self_tcp(22)], &drop_unspecified).is_empty());
 }

@@ -1,7 +1,8 @@
 # Roadmap and release gates
 
 The latest published release is **v0.4.0**, Experimental Guarded Enforcement:
-its Apply runs only in marked disposable KVM guests. The
+its Apply ran only in marked disposable KVM guests (lifted by owner decision
+on 2026-12-09, unreleased). The
 [v0.2.0 GitHub Release](https://github.com/psousaj/manyfw/releases/tag/v0.2.0)
 was published on 2026-11-05 from commit `07cbf3e`, and the
 [v0.3.0 release](https://github.com/psousaj/manyfw/releases/tag/v0.3.0) was
@@ -53,7 +54,8 @@ reachability or complete behavior for every firewall manager and packet path.
 
 The owner approved publishing v0.4.0 with the experimental scope on
 2026-12-03. The unchecked items below were not release gates for that scope:
-host enforcement outside disposable guests, including owned-chain
+host enforcement outside disposable guests (later allowed by owner decision,
+2026-12-09), including owned-chain
 reconciliation with Docker and confirmation for real remote changes, and
 interface-specific (Tailscale) validation. Both follow-ups were closed as not
 planned by owner decision (2026-12-03): a firewall must close the gaps between
@@ -124,15 +126,20 @@ contract is planned (#42 closed), and production authorization remains false.
 - [x] Disposable-KVM coexistence evidence for UFW, firewalld, legacy-active hosts, and both Docker modes ([evidence](TEST-MATRIX.md#nftables-only-backend-final-candidate-evidence-2026-12-03))
 - [x] Re-run the full packet suite on the final candidate and complete the Goal Architecture/Security review ([record](adr/0005-scoped-experimental-nftables-apply.md#amendment-acceptance-2026-12-03))
 
-Accepted for disposable KVM guests only, as technical self-review. Open
+Accepted for disposable KVM guests as technical self-review (the guest
+restriction was lifted by owner decision on 2026-12-09; ADR-0007). Open
 follow-ups: conflict-analysis limits
 ([#55](https://github.com/psousaj/manyfw/issues/55)), Apply hardening
 ([#56](https://github.com/psousaj/manyfw/issues/56)), and host enforcement
 with ufw-like quick rules ([#54](https://github.com/psousaj/manyfw/issues/54)).
 
 Implementation contract: [nftables-by-default spec](specs/nftables-by-default.md).
-Keep Apply experimental and opt-in; no global host-firewall mutation is
-authorized.
+Keep Apply experimental and opt-in (`--experimental`). By owner decision of
+2026-12-09 it may run on a real host (ADR-0007); that is not a production claim.
+Still open (ADR-0007): stage 7, the automatic refusal of plans and
+confirmations that cut the management connection (deferred by the owner; until
+then operators confirm from a NEW connection), and stage 8, host authorization,
+boot restore (a confirmed policy does not survive a reboot) and `status`.
 
 ## Later
 - [ ] Daemon watching Docker events; reconciliation after container changes

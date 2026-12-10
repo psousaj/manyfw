@@ -50,6 +50,56 @@ pub struct ForeignRuleset {
     /// [`LOCAL_ORIGIN_SOURCES_ONLY_LOCAL`]); `None` keeps every source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_sources: Option<LocalSources>,
+    /// The destinations this host delivers to its own sockets, when observed
+    /// completely (see [`plan_local_delivery`]): what an INPUT allow that
+    /// names no destination (`host:self`) can be addressed to. A foreign
+    /// rule that requires a destination address outside this set cannot
+    /// concern such an allow. `None`, or a family that is unknown, keeps
+    /// every destination possible. Omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_delivery: Option<LocalSources>,
+    /// The Docker DNAT rules the NAT verifier proved for published services
+    /// in this same listing (#65 stage-2 audit): only these occurrences are
+    /// the expected rewrite of a FORWARD allow to that publication, and their
+    /// base chain's priority places the translation. Empty: no translation is
+    /// expected, every one stays a rewrite.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_dnat: Vec<VerifiedDnat>,
+}
+
+/// One verified Docker DNAT rule: where it is in the listing, the base chain
+/// that runs it, and the publication it translates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedDnat {
+    /// Table family of the rule (`ip` or `ip6`).
+    pub table_family: String,
+    pub table: String,
+    /// The chain holding the rule (a base chain, or a chain it jumps to).
+    pub chain: String,
+    /// The rule's kernel handle in the listing.
+    pub handle: u64,
+    /// The prerouting base chain that runs it, and that chain's priority.
+    pub base_chain: String,
+    pub priority: i32,
+    pub family: AddressFamily,
+    pub protocol: Protocol,
+    /// The publication's host address (`None`: every local address).
+    pub host_address: Option<IpAddr>,
+    pub host_port: u16,
+    pub targets: Vec<IpAddr>,
+    pub container_port: u16,
+    /// Proof that the rule translates locally destined traffic only (a
+    /// `fib daddr type local` / `--dst-type LOCAL` guard on every path to it,
+    /// as Docker emits). A publication that names no host address is
+    /// expected only with it.
+    #[serde(default)]
+    pub local_only: bool,
+    /// The exact input interfaces the rule excludes (Docker's `! -i B` /
+    /// `iifname != "B"`, B the target network's bridge): traffic arriving on
+    /// them is not translated. A v2 allow to the publication excludes the
+    /// same interfaces, so its domain is the DNAT's (#65 stage-2 Opus audit).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_ingress: Vec<String>,
 }
 
 /// This host's local sources: its addresses and the prefixes of routes that
@@ -85,7 +135,7 @@ impl FromIterator<ipnet::IpNet> for LocalSources {
 
 impl LocalSources {
     /// One family's local sources, or why they are unknown.
-    fn of(&self, family: AddressFamily) -> Result<Vec<ipnet::IpNet>, String> {
+    pub fn of(&self, family: AddressFamily) -> Result<Vec<ipnet::IpNet>, String> {
         let reasons = self
             .unknown
             .iter()
@@ -209,6 +259,121 @@ pub fn plan_local_sources(
     sources
 }
 
+/// Destinations that are always delivered locally whatever the routes say:
+/// multicast (delivered to joined groups without a local-table route in
+/// IPv4), the IPv4 limited broadcast, and the IPv4 unspecified address
+/// (`0.0.0.0`, which the kernel delivers to this host).
+pub fn always_local_delivery(family: AddressFamily) -> Vec<ipnet::IpNet> {
+    match family {
+        AddressFamily::Ipv4 => vec![
+            "0.0.0.0/32".parse().expect("valid network"),
+            "224.0.0.0/4".parse().expect("valid network"),
+            "255.255.255.255/32".parse().expect("valid network"),
+        ],
+        AddressFamily::Ipv6 => vec!["ff00::/8".parse().expect("valid network")],
+    }
+}
+
+/// Plan-time local delivery, per family (#65 stage-2 audit): the
+/// destinations this host may deliver to its own sockets, which INPUT
+/// sees. A family is known only when the snapshot's addresses and routes are
+/// complete, every route record of that family is well formed, and its
+/// routes include the local table. Its destinations are then its addresses,
+/// the prefixes of `local`, `broadcast`, `anycast`, `multicast`, and
+/// unclassified routes in any table (AnyIP), multicast, and (IPv4) the
+/// limited broadcast. Unknown otherwise: every destination may be local.
+pub fn plan_local_delivery(host: &crate::host::HostNetworkObservation) -> LocalSources {
+    use crate::host::{CollectionOutcome, Completeness, IpFamily, RouteType};
+    let complete = |completeness, outcome| {
+        completeness == Completeness::Complete && outcome == CollectionOutcome::Complete
+    };
+    let addresses_complete = complete(host.addresses.completeness, host.addresses.outcome);
+    let routes_complete = complete(host.routes.completeness, host.routes.outcome);
+    let mut delivery = LocalSources::default();
+    for (family, host_family, name) in [
+        (AddressFamily::Ipv4, IpFamily::Ipv4, "IPv4"),
+        (AddressFamily::Ipv6, IpFamily::Ipv6, "IPv6"),
+    ] {
+        let ipv4 = family == AddressFamily::Ipv4;
+        let mut reasons = Vec::new();
+        if !addresses_complete {
+            reasons.push("the host address observation is incomplete".to_owned());
+        }
+        if !routes_complete {
+            reasons.push("the host route observation is incomplete".to_owned());
+        }
+        let mut networks = always_local_delivery(family);
+        let mut local_table = false;
+        for route in host
+            .routes
+            .records
+            .iter()
+            .filter(|route| route.family == host_family)
+        {
+            match ipnet::IpNet::new(route.destination, route.prefix_length) {
+                Ok(network) if route.destination.is_ipv4() == ipv4 => {
+                    local_table |= route.table == Some(RT_TABLE_LOCAL);
+                    if matches!(
+                        route.route_type,
+                        RouteType::Local
+                            | RouteType::Broadcast
+                            | RouteType::Anycast
+                            | RouteType::Multicast
+                            | RouteType::Other
+                    ) {
+                        networks.push(network.trunc());
+                    }
+                }
+                _ => reasons.push(format!(
+                    "a malformed {name} route record ({}/{})",
+                    route.destination, route.prefix_length
+                )),
+            }
+        }
+        if routes_complete && !local_table {
+            reasons.push("the host routes show no local table".to_owned());
+        }
+        networks.extend(
+            host.addresses
+                .records
+                .iter()
+                .filter(|record| record.address.is_ipv4() == ipv4)
+                .map(|record| ipnet::IpNet::from(record.address)),
+        );
+        if reasons.is_empty() {
+            delivery.networks.extend(networks);
+        } else {
+            delivery.unknown.push((family, reasons.join("; ")));
+        }
+    }
+    delivery.networks = normalize_networks(delivery.networks);
+    delivery
+}
+
+/// Whether a schema v2 `cidr:`/`zone:` destination of `family` may be
+/// delivered to this host, so the rule is also planned on INPUT: when any
+/// destination network overlaps a local delivery prefix, or local delivery
+/// of the family is unknown. The planner and Apply (on live routes) decide
+/// it with this one rule.
+pub fn destination_needs_input(
+    destination_subnets: &[ipnet::IpNet],
+    family: AddressFamily,
+    delivery: &LocalSources,
+) -> bool {
+    match delivery.of(family) {
+        Ok(local) => local.iter().any(|delivered| {
+            destination_subnets
+                .iter()
+                .filter(|destination| network_family(destination) == family)
+                .any(|destination| {
+                    destination.contains(&delivered.network())
+                        || delivered.contains(&destination.network())
+                })
+        }),
+        Err(_) => true,
+    }
+}
+
 /// SCOPE DECISION CONFIRMED BY THE OWNER 2026-12-03 (issue #55, packet-verdicts
 /// run 47208229015): locally generated traffic carries a source address this
 /// host holds. A process can send from another address only through a
@@ -239,6 +404,10 @@ pub struct BaseChainHook {
     pub hook: Hook,
     pub priority: Option<i32>,
     pub policy_drop: bool,
+    /// The chain type (`filter`, `nat`, `route`), when observed; `None`
+    /// (a flat projection, an older input) is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +447,13 @@ pub enum Condition {
     },
     /// Exact input interface names.
     InputInterface {
+        negated: bool,
+        names: Vec<String>,
+    },
+    /// Exact output interface names. Decided only where a FORWARD allow's
+    /// output interface is known (its FORWARD and POSTROUTING chains); it is
+    /// opaque everywhere else, as before it was modelled.
+    OutputInterface {
         negated: bool,
         names: Vec<String>,
     },
@@ -420,6 +596,53 @@ impl ForeignChain {
 type ChainKey = (String, String, String, String);
 
 impl ForeignRuleset {
+    /// Where the listing holds something the parser could not read (#65
+    /// stage-2 re-audit): a statement of unknown effect (an unreadable
+    /// expression list or expression, an unknown statement kind, an
+    /// uncorrelated xtables target, an unreadable verdict map), or a match
+    /// the parser could not read at all (its detail starts with "an
+    /// unreadable"). A predicate that was read but is not modelled
+    /// (`Condition::Opaque` otherwise) is taken both ways by the analysis
+    /// and is not listed.
+    pub fn unreadable_statements(&self) -> Vec<String> {
+        let unreadable_item = |item: &RuleItem| {
+            match item {
+            RuleItem::Statement(Statement::Unknown { .. }) => true,
+            RuleItem::Statement(Statement::VerdictMap { entries }) => entries.iter().any(|entry| {
+                matches!(entry.verdict, Statement::Unknown { .. })
+                    || matches!(&entry.key, Condition::Opaque { detail } if detail.starts_with("an unreadable"))
+            }),
+            RuleItem::Match(Condition::Opaque { detail }) => detail.starts_with("an unreadable"),
+            _ => false,
+        }
+        };
+        let mut found = Vec::new();
+        for chain in &self.chains {
+            for (position, rule) in chain.rules.iter().enumerate() {
+                if rule.items.iter().any(unreadable_item) {
+                    found.push(format!(
+                        "{} {} {} {} rule {}",
+                        chain.source,
+                        chain.family,
+                        chain.table,
+                        chain.name,
+                        rule.handle
+                            .map_or_else(|| format!("#{position}"), |handle| handle.to_string())
+                    ));
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether every statement of every listed rule was read: observed
+    /// statements, nothing unanalysable, nothing unreadable.
+    pub fn fully_read(&self) -> bool {
+        self.statements_observed
+            && self.unanalysable.is_empty()
+            && self.unreadable_statements().is_empty()
+    }
+
     /// Lifts flat rule observations (planner inputs that carry no structured
     /// ruleset) into one base chain per rule. Rewrites are not represented in
     /// such inputs, so the result keeps `statements_observed` false.
@@ -520,6 +743,7 @@ impl ForeignRuleset {
                     hook: rule.hook,
                     priority: rule.priority,
                     policy_drop,
+                    kind: None,
                 }),
                 rules: rules_in_chain,
             });
@@ -529,6 +753,8 @@ impl ForeignRuleset {
             chains,
             unanalysable: Vec::new(),
             local_sources: None,
+            local_delivery: None,
+            verified_dnat: Vec::new(),
         }
     }
 }
@@ -658,6 +884,8 @@ struct Class {
     daddr: Vec<ipnet::IpNet>,
     ports: Vec<(u16, u16)>,
     iif: NameSet,
+    /// Output interfaces; every interface unless a FORWARD allow names them.
+    oif: NameSet,
     ct: u8,
     dtype: u8,
     /// Set once an unknown predicate or a widening narrowed this class: a
@@ -679,6 +907,7 @@ impl Class {
         let daddr = intersect_networks(&self.daddr, &other.daddr);
         let ports = intersect_ports(&self.ports, &other.ports);
         let iif = self.iif.intersection(&other.iif)?;
+        let oif = self.oif.intersection(&other.oif)?;
         let (ct, dtype) = (self.ct & other.ct, self.dtype & other.dtype);
         if saddr.is_empty() || daddr.is_empty() || ports.is_empty() || ct == 0 || dtype == 0 {
             return None;
@@ -688,6 +917,7 @@ impl Class {
             daddr,
             ports,
             iif,
+            oif,
             ct,
             dtype,
             uncertain: self.uncertain || other.uncertain,
@@ -700,6 +930,7 @@ impl Class {
             && !intersect_networks(&self.daddr, &other.daddr).is_empty()
             && !intersect_ports(&self.ports, &other.ports).is_empty()
             && self.iif.intersects(&other.iif)
+            && self.oif.intersects(&other.oif)
             && self.ct & other.ct != 0
             && self.dtype & other.dtype != 0
     }
@@ -874,11 +1105,51 @@ struct Allow<'a> {
     protocol: Protocol,
     source_any: bool,
     destination_known: bool,
+    /// The allowed traffic as the packet enters the stack: for a FORWARD
+    /// allow to a published Docker service, the publication tuple before
+    /// Docker's DNAT (the conntrack original the allow matches).
     initial: Class,
+    /// For a FORWARD allow to a published Docker service: the same traffic
+    /// after the publication's DNAT (container address and port, routed out
+    /// of the container's bridge), what FORWARD and POSTROUTING see.
+    translated: Option<Class>,
+    /// That publication's DNAT (container addresses and port).
+    expected_dnat: Option<(Vec<IpAddr>, u16)>,
+    /// The traffic is a schema v2 FORWARD deny's, analysed only for what can
+    /// carry it past the deny before FORWARD (see
+    /// [`analyze_deny_bypasses`]): every ordinary allow finding is
+    /// suppressed.
+    bypass: bool,
+    /// With `bypass`: the deny is an OUTPUT deny, analysed for what can
+    /// change the destination the process addressed before ManyFW's output
+    /// chain decides it (see [`analyze_deny_bypasses`]).
+    output_bypass: bool,
+    /// With `output_bypass`: the deny names output interfaces (a `zone:`
+    /// destination with interfaces). Its walks start from every output
+    /// interface (`initial.oif` is widened), so this records that it did.
+    names_output_interfaces: bool,
+    /// The occurrences of that DNAT the NAT verifier proved in this listing
+    /// (see [`VerifiedDnat`]): the only rewrites such an allow expects, at
+    /// their base chain's actual priority. Every other translation keeps its
+    /// meaning, a translation to the same target included.
+    verified_dnat: Vec<VerifiedDnat>,
+    /// The accept a ManyFW `dnat` or `redirect` entry derives (#65 stage
+    /// 4): that entry's id. Its own rules in ManyFW's dstnat chain (at
+    /// -110) are the one expected rewrite: chains before them see the
+    /// original tuple (`initial`), later ones the translated tuple.
+    own_translation: Option<&'a str>,
+    /// A `docker:` source INPUT allow (#65 stage 5): it matches only its
+    /// planned bridges, never `lo`, and locally generated traffic delivered
+    /// to this host always arrives on `lo`, so the local-origin path cannot
+    /// reach it (see `docs/specs/nftables-by-default.md`, decision 23).
+    loopback_excluded: bool,
 }
 
 impl<'a> Allow<'a> {
     fn from_operation(operation: &'a PlanOperation) -> Option<Self> {
+        if let PlanOperation::EnsureTranslationAccept { .. } = operation {
+            return Self::from_translation_accept(operation);
+        }
         let PlanOperation::EnsureRule {
             rule_id,
             source_subnets,
@@ -887,10 +1158,33 @@ impl<'a> Allow<'a> {
             family,
             protocol,
             ports,
+            path,
+            host_port,
+            container_port,
+            publication,
+            container_targets,
+            destination_subnets,
+            destination_interfaces,
+            excluded_source_interfaces,
+            excluded_destination_interfaces,
             ..
         } = operation
         else {
             return None;
+        };
+        let forward = *path == PacketPath::Forward;
+        // Locally generated traffic (#65 stage 3): its sources are this
+        // host's (the local-origin scope decision), its destination is
+        // never local (the output chain accepts traffic leaving through lo
+        // before its rules), and its output interface is routed.
+        let output = *path == PacketPath::Output;
+        // A FORWARD allow to a published Docker service matches the
+        // conntrack original of a translated connection.
+        let publication = match (forward, publication, host_port, container_port) {
+            (true, Some(crate::docker::PublicationMechanism::Nat), Some(host), Some(container)) => {
+                Some((*host, *container))
+            }
+            _ => None,
         };
         let saddr = {
             let filtered = source_subnets
@@ -905,13 +1199,21 @@ impl<'a> Allow<'a> {
             }
         };
         let source_any = saddr == vec![any_network(*family)];
+        // An OUTPUT rule to a `docker:` destination is refused (#65 stage-3
+        // audit, item 5): an OUTPUT rule carries no container target.
+        let destinations = destination_subnets
+            .iter()
+            .filter(|network| network_family(network) == *family)
+            .copied()
+            .collect::<Vec<_>>();
         let daddr = match host_address.as_ref() {
+            _ if !destinations.is_empty() => normalize_networks(destinations),
             Some(address) if (address.is_ipv4()) == (*family == AddressFamily::Ipv4) => {
                 vec![ipnet::IpNet::from(*address)]
             }
             _ => vec![any_network(*family)],
         };
-        let destination_known = host_address.is_some();
+        let destination_known = host_address.is_some() || !destination_subnets.is_empty();
         let port_ranges = match ports {
             PortScope::Specific(ranges) if !ranges.is_empty() => normalize_ports(
                 ranges
@@ -937,14 +1239,105 @@ impl<'a> Allow<'a> {
         } else {
             NameSet::AllExcept(BTreeSet::new())
         };
+        // A v2 allow to a published service excludes the input interfaces
+        // its DNAT excludes (#65 stage-2 Opus audit): its traffic never
+        // arrives on them. An allow naming only excluded interfaces has none.
+        let excluded = excluded_source_interfaces
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let iif = if excluded.is_empty() {
+            iif
+        } else {
+            match iif {
+                NameSet::Only(names) => {
+                    NameSet::Only(names.difference(&excluded).cloned().collect())
+                }
+                NameSet::AllExcept(names) => {
+                    NameSet::AllExcept(names.union(&excluded).cloned().collect())
+                }
+            }
+        };
         // A packet delivered to INPUT has a destination the local routing
         // table classifies as local, broadcast, or multicast. TCP accepts
         // only packets addressed to this host.
         let dtype = match host_address.as_ref() {
+            // A published service's original destination is local.
+            _ if publication.is_some() => TYPE_LOCAL,
+            // Forwarded traffic is not addressed to this host (that traffic
+            // takes INPUT, planned separately); neither is the locally
+            // generated traffic an OUTPUT rule decides (local destinations
+            // leave through lo, accepted before the rules).
+            _ if forward || output => TYPE_ALL & !TYPE_LOCAL,
             Some(address) if address.is_multicast() => TYPE_MULTICAST,
             Some(_) => TYPE_LOCAL,
             None if *protocol == Protocol::Tcp => TYPE_LOCAL,
             None => TYPE_LOCAL | TYPE_BROADCAST | TYPE_MULTICAST,
+        };
+        // The output interfaces a FORWARD or OUTPUT allow names (a
+        // destination zone's, or the container's bridge); every interface
+        // else.
+        let oif = if (forward || output)
+            && !destination_interfaces.is_empty()
+            && destination_interfaces
+                .iter()
+                .all(|selector| matches!(selector, InterfaceSelector::Exact(_)))
+        {
+            NameSet::Only(
+                destination_interfaces
+                    .iter()
+                    .filter_map(|selector| match selector {
+                        InterfaceSelector::Exact(name) => Some(name.clone()),
+                        InterfaceSelector::Glob(_) => None,
+                    })
+                    .collect(),
+            )
+        } else if forward && !excluded_destination_interfaces.is_empty() {
+            // A `docker:` source's FORWARD allow excludes every Docker
+            // bridge as output interface (#65 stage 5): its traffic never
+            // leaves through one, exactly as emitted (`oifname != {...}`).
+            NameSet::AllExcept(excluded_destination_interfaces.iter().cloned().collect())
+        } else {
+            NameSet::AllExcept(BTreeSet::new())
+        };
+        let initial = Class {
+            saddr,
+            daddr,
+            // A publication is matched by its host port.
+            ports: match publication {
+                Some((host, _)) => vec![(host, host)],
+                None => port_ranges,
+            },
+            iif,
+            oif,
+            // Connection-tracked traffic of the connections the allow
+            // admits; see the conntrack decision in the spec.
+            ct: analysed_conntrack_states(*protocol),
+            dtype,
+            uncertain: false,
+            converted: false,
+        };
+        let targets = container_targets
+            .iter()
+            .map(|target| target.address)
+            .filter(|address| address.is_ipv4() == (*family == AddressFamily::Ipv4))
+            .collect::<Vec<_>>();
+        let (translated, expected_dnat) = match publication {
+            Some((_, container)) if !targets.is_empty() => (
+                Some(Class {
+                    daddr: normalize_networks(
+                        targets
+                            .iter()
+                            .map(|address| ipnet::IpNet::from(*address))
+                            .collect(),
+                    ),
+                    ports: vec![(container, container)],
+                    dtype: TYPE_ALL & !TYPE_LOCAL,
+                    ..initial.clone()
+                }),
+                Some((targets, container)),
+            ),
+            _ => (None, None),
         };
         Some(Self {
             rule_id,
@@ -953,18 +1346,141 @@ impl<'a> Allow<'a> {
             protocol: *protocol,
             source_any,
             destination_known,
-            initial: Class {
-                saddr,
-                daddr,
-                ports: port_ranges,
-                iif,
-                // Connection-tracked traffic of the connections the allow
-                // admits; see the conntrack decision in the spec.
-                ct: analysed_conntrack_states(*protocol),
-                dtype,
-                uncertain: false,
-                converted: false,
+            initial,
+            translated,
+            expected_dnat,
+            bypass: false,
+            output_bypass: false,
+            names_output_interfaces: false,
+            verified_dnat: Vec::new(),
+            own_translation: None,
+            loopback_excluded: matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    source: crate::Selector::Docker(_),
+                    source_set: Some(_),
+                    path: PacketPath::Input,
+                    ..
+                }
+            ) && interfaces_exact
+                && !source_interfaces.is_empty()
+                && source_interfaces.iter().all(
+                    |selector| matches!(selector, InterfaceSelector::Exact(name) if name != "lo"),
+                ),
+        })
+    }
+
+    /// The traffic of a NAT entry's derived accept (#65 stage 4): the
+    /// connections the entry translated. Before ManyFW's dstnat chain they
+    /// are the entry's original tuple (its sources and input interfaces,
+    /// its original destination, its ports), after it the translated one
+    /// (the target, or this host for a redirect, and the translated ports).
+    fn from_translation_accept(operation: &'a PlanOperation) -> Option<Self> {
+        let PlanOperation::EnsureTranslationAccept {
+            nat_id,
+            path,
+            family,
+            source_interfaces,
+            source_subnets,
+            original_destinations,
+            original_local,
+            protocol,
+            original_ports,
+            to_address,
+            redirect_targets,
+            translated_ports,
+            ..
+        } = operation
+        else {
+            return None;
+        };
+        let saddr = if source_subnets.is_empty() {
+            vec![any_network(*family)]
+        } else {
+            normalize_networks(source_subnets.clone())
+        };
+        let source_any = saddr == vec![any_network(*family)];
+        let interfaces_exact = source_interfaces
+            .iter()
+            .all(|selector| matches!(selector, InterfaceSelector::Exact(_)));
+        let iif = if source_interfaces.is_empty() || !interfaces_exact {
+            NameSet::AllExcept(BTreeSet::new())
+        } else {
+            NameSet::Only(
+                source_interfaces
+                    .iter()
+                    .filter_map(|selector| match selector {
+                        InterfaceSelector::Exact(name) => Some(name.clone()),
+                        InterfaceSelector::Glob(_) => None,
+                    })
+                    .collect(),
+            )
+        };
+        let ranges = |ports: &[PortRange]| {
+            normalize_ports(
+                ports
+                    .iter()
+                    .map(|range| (range.start.min(range.end), range.start.max(range.end)))
+                    .collect(),
+            )
+        };
+        let initial = Class {
+            saddr,
+            daddr: if original_destinations.is_empty() {
+                vec![any_network(*family)]
+            } else {
+                normalize_networks(original_destinations.clone())
             },
+            ports: ranges(original_ports),
+            iif,
+            oif: NameSet::AllExcept(BTreeSet::new()),
+            ct: analysed_conntrack_states(*protocol),
+            // `host:self` matches local destinations; a `cidr:` or a
+            // `host:local-address:` destination is matched by address.
+            dtype: if *original_local {
+                TYPE_LOCAL
+            } else {
+                TYPE_ALL
+            },
+            uncertain: false,
+            converted: false,
+        };
+        let input = *path == PacketPath::Input;
+        let translated = Class {
+            // A dnat's target; a redirect delivers to an address of the
+            // input interface, one of the planned local addresses the
+            // accept names (#65 stage-4 audit, H2).
+            daddr: match to_address {
+                Some(address) => vec![ipnet::IpNet::from(IpAddr::V4(*address))],
+                None if !redirect_targets.is_empty() => {
+                    normalize_networks(redirect_targets.clone())
+                }
+                None => vec![any_network(*family)],
+            },
+            ports: ranges(translated_ports),
+            dtype: if input {
+                TYPE_LOCAL
+            } else {
+                TYPE_ALL & !TYPE_LOCAL
+            },
+            ..initial.clone()
+        };
+        Some(Self {
+            rule_id: nat_id,
+            interfaces_exact,
+            family: *family,
+            protocol: *protocol,
+            source_any,
+            destination_known: !original_destinations.is_empty(),
+            initial,
+            translated: Some(translated),
+            expected_dnat: None,
+            bypass: false,
+            output_bypass: false,
+            names_output_interfaces: false,
+            verified_dnat: Vec::new(),
+            own_translation: Some(nat_id),
+            loopback_excluded: false,
         })
     }
 
@@ -1014,11 +1530,15 @@ enum Mode {
     PreImage,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Taint {
     saddr: bool,
     daddr: bool,
     ports: bool,
+    /// The output interface: on the OUTPUT path a destination or mark
+    /// change after ManyFW's chain may reroute the packet (`ip_route_me_harder`),
+    /// so later chains may see another output interface.
+    oif: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1165,6 +1685,8 @@ struct Exec<'a> {
     relevant: &'a BTreeSet<usize>,
     /// This host's local sources, when known: what `masquerade` picks from.
     host_sources: Option<&'a Vec<ipnet::IpNet>>,
+    /// The NAT entry of each rule of ManyFW's own nat chains.
+    own_labels: &'a OwnLabels,
 }
 
 struct Outcome {
@@ -1192,6 +1714,9 @@ fn dedup(classes: Vec<Class>) -> Vec<Class> {
 
 impl<'a> Exec<'a> {
     fn location(&self, chain: &ForeignChain, handle: Option<u64>) -> String {
+        if chain.source == OWN_SOURCE {
+            return own_location(chain, handle, self.own_labels);
+        }
         let hook = self
             .base
             .base
@@ -1233,7 +1758,7 @@ impl<'a> Exec<'a> {
     }
 
     fn finding(&mut self, definite: bool, detail: String) {
-        if self.mode != Mode::Main {
+        if self.mode != Mode::Main || self.allow.bypass {
             return;
         }
         self.findings.push(ConflictDiagnostic {
@@ -1245,6 +1770,119 @@ impl<'a> Exec<'a> {
             },
             detail,
         });
+    }
+
+    /// A deny's traffic may reach `what` at `location` before FORWARD, which
+    /// may deliver it to a local socket instead of forwarding it past the
+    /// deny (#65 stage-2 Opus audit, H1).
+    fn report_bypass(&mut self, location: &str, what: &str) {
+        if self.mode != Mode::Main
+            || !self.allow.bypass
+            || !matches!(
+                self.stage,
+                Stage::Prerouting | Stage::Output | Stage::Unknown
+            )
+        {
+            return;
+        }
+        let id = self.allow.rule_id;
+        let detail = if self.allow.output_bypass {
+            format!(
+                "deny rule {id} may be bypassed by {location}: {what} may change the destination the process addressed before ManyFW's OUTPUT chain decides it; resolve the foreign rule in its owning tool, or make it provably disjoint from the denied traffic, before applying"
+            )
+        } else {
+            format!(
+                "deny rule {id} may be bypassed by {location}: {what} may deliver the denied traffic to a local socket before FORWARD; resolve the foreign rule in its owning tool, or make it provably disjoint from the denied traffic, before applying"
+            )
+        };
+        self.findings.push(ConflictDiagnostic {
+            notes: Vec::new(),
+            code: "foreign_translation_bypass".into(),
+            detail,
+        });
+    }
+
+    /// An OUTPUT deny that names output interfaces matches the route chosen
+    /// when ManyFW's chain runs; a destination or mark change after it may
+    /// reroute the packet onto one of them (decision 16).
+    fn output_deny_names_interfaces(&self) -> bool {
+        self.allow.output_bypass && self.allow.names_output_interfaces
+    }
+
+    /// An OUTPUT deny restricted to a source (`host:local-address:`) matches
+    /// the source the process chose: a source change before ManyFW's chain
+    /// may make the denied traffic miss it (#65 stage-3 audit, item 1).
+    fn report_source_bypass(&mut self, location: &str, what: &str) {
+        if self.mode != Mode::Main
+            || !self.allow.output_bypass
+            || self.allow.source_any
+            || !matches!(self.stage, Stage::Output | Stage::Unknown)
+        {
+            return;
+        }
+        let id = self.allow.rule_id;
+        self.findings.push(ConflictDiagnostic {
+            notes: Vec::new(),
+            code: "foreign_translation_bypass".into(),
+            detail: format!(
+                "deny rule {id} may be bypassed by {location}: {what} may change the source the process chose before ManyFW's OUTPUT chain decides it; resolve the foreign rule in its owning tool, or make it provably disjoint from the denied traffic, before applying"
+            ),
+        });
+    }
+
+    /// After ManyFW's output chain the late pass walks every connection; a
+    /// reroute there bypasses the deny only for traffic that, after the
+    /// statement, may be the deny's: its destination and port (`daddr` and
+    /// `ports` as the statement leaves them).
+    fn may_become_denied(&self, daddr: &[ipnet::IpNet], ports: &[(u16, u16)]) -> bool {
+        !intersect_networks(daddr, &self.allow.initial.daddr).is_empty()
+            && (!self.allow.has_ports()
+                || !intersect_ports(ports, &self.allow.initial.ports).is_empty())
+    }
+
+    fn report_reroute(&mut self, location: &str, what: &str) {
+        if self.mode != Mode::Main || !self.output_deny_names_interfaces() {
+            return;
+        }
+        let id = self.allow.rule_id;
+        let detail = if self.before_managed {
+            // #65 stage-3 re-audit, item 7: that ManyFW's chain at -180
+            // matches the output interface of a reroute an earlier chain
+            // triggered is not established; refused until proven.
+            format!(
+                "deny rule {id} may be bypassed by {location}: {what} may reroute the traffic before ManyFW's OUTPUT chain decides it, and that the chain then matches the rerouted output interface is not established; resolve the foreign rule in its owning tool, or make it provably disjoint from the denied traffic, before applying"
+            )
+        } else {
+            format!(
+                "deny rule {id} may be bypassed by {location}: {what} may reroute the traffic after ManyFW's OUTPUT chain decided it, onto an output interface the deny names; resolve the foreign rule in its owning tool, or make it provably disjoint from the denied traffic, before applying"
+            )
+        };
+        self.findings.push(ConflictDiagnostic {
+            notes: Vec::new(),
+            code: "foreign_translation_bypass".into(),
+            detail,
+        });
+    }
+
+    /// Whether a destination translated or rewritten to `address` (`None`:
+    /// not known) may be one of this host's: a local address, a local route
+    /// (AnyIP), loopback, or anything when the host's addresses are unknown.
+    fn may_be_local(&self, address: Option<IpAddr>) -> bool {
+        let Some(address) = address else {
+            return true;
+        };
+        if address.is_loopback() || address.is_unspecified() {
+            return true;
+        }
+        match self
+            .ruleset
+            .local_sources
+            .as_ref()
+            .map(|sources| sources.of(self.allow.family))
+        {
+            Some(Ok(local)) => local.iter().any(|network| network.contains(&address)),
+            _ => true,
+        }
     }
 
     /// Pre-image traffic a relevant rewrite turned into the allowed traffic
@@ -1328,6 +1966,17 @@ impl<'a> Exec<'a> {
             });
             return;
         }
+        if self.allow.output_bypass && !self.before_managed {
+            self.report_reroute(&location, &format!("{detail}, which cannot be analyzed,"));
+        } else {
+            if self.allow.output_bypass {
+                self.report_reroute(&location, &format!("{detail}, which cannot be analyzed,"));
+            }
+            self.report_bypass(
+                &location,
+                &format!("{detail}, which cannot be analyzed (it may translate its destination),"),
+            );
+        }
         let id = self.allow.rule_id;
         self.finding(
             false,
@@ -1405,6 +2054,13 @@ impl<'a> Exec<'a> {
                 let priority = self.position.priority;
                 let after_hidden_snat = match (self.stage, self.decision) {
                     (Stage::Unknown, _) => true,
+                    // An OUTPUT rule sees the source the process chose,
+                    // like every OUTPUT chain; POSTROUTING from srcnat on
+                    // may see a translated one.
+                    (Stage::Output, Stage::Output) => false,
+                    (Stage::Postrouting, Stage::Output) => {
+                        priority.is_none_or(|priority| priority >= SRCNAT_PRIORITY)
+                    }
                     (Stage::Output, _) => true,
                     (Stage::Postrouting, Stage::Forward) => {
                         priority.is_none_or(|priority| priority >= SRCNAT_PRIORITY)
@@ -1425,7 +2081,7 @@ impl<'a> Exec<'a> {
             }
             Condition::DestinationAddress { negated, networks } => {
                 let (matching, other) = self.split_addresses(class, networks, *negated, false);
-                if !observed && !self.stage.decides() && self.allow.destination_known {
+                if !observed && self.stage != self.decision && self.allow.destination_known {
                     return one_sided(matching.is_some(), other.is_some());
                 }
                 (matching, other)
@@ -1447,7 +2103,9 @@ impl<'a> Exec<'a> {
                 } else {
                     (inside, outside)
                 };
-                if !observed && !self.stage.decides() && self.allow.initial.ports != [(0, u16::MAX)]
+                if !observed
+                    && self.stage != self.decision
+                    && self.allow.initial.ports != [(0, u16::MAX)]
                 {
                     return one_sided(!matching.is_empty(), !other.is_empty());
                 }
@@ -1487,6 +2145,33 @@ impl<'a> Exec<'a> {
                     iif.map(|iif| Class {
                         iif,
                         uncertain: class.uncertain || !exact,
+                        ..class.clone()
+                    })
+                };
+                (with(matching), with(other))
+            }
+            Condition::OutputInterface { negated, names } => {
+                // Only a FORWARD allow's FORWARD and POSTROUTING chains, and
+                // an OUTPUT allow's OUTPUT and POSTROUTING chains, see the
+                // output interface the allow is routed to; everywhere else
+                // it stays opaque, as before it was modelled.
+                let comparable = (self.decision == Stage::Forward
+                    && matches!(self.stage, Stage::Forward | Stage::Postrouting))
+                    || (self.decision == Stage::Output
+                        && matches!(self.stage, Stage::Output | Stage::Postrouting));
+                if names.is_empty() || !comparable {
+                    return opaque();
+                }
+                let listed = names.iter().cloned().collect::<BTreeSet<_>>();
+                let (inside, outside) = class.oif.split(&listed);
+                let (matching, other) = if *negated {
+                    (outside, inside)
+                } else {
+                    (inside, outside)
+                };
+                let with = |oif: Option<NameSet>| {
+                    oif.map(|oif| Class {
+                        oif,
                         ..class.clone()
                     })
                 };
@@ -1803,6 +2488,47 @@ impl<'a> Exec<'a> {
         class: Class,
     ) -> Option<Class> {
         let location = self.location(chain, rule.handle);
+        // The published service's own DNAT, to one of its container
+        // addresses and its container port (the translation forward-check and
+        // Apply verify live): the traffic leaves this base chain translated,
+        // which is what the allow expects. In the pre-image pass it is not a
+        // rewrite to follow: what it turns into the allowed traffic is the
+        // publication traffic itself, which the main pass follows before it.
+        // Only the occurrence the verifier proved, run from its own base
+        // chain at its own priority, is that DNAT: another rule translating
+        // to the same target (from another original destination, in another
+        // chain, or at another priority) is not.
+        let verified = self.stage == Stage::Prerouting
+            && kind == TranslationKind::Dnat
+            && literal
+            && chain.source == "nftables"
+            && self.allow.verified_dnat.iter().any(|expected| {
+                (expected.local_only || expected.host_address.is_some())
+                    && expected.table_family == chain.family
+                    && expected.table == chain.table
+                    && expected.chain == chain.name
+                    && rule.handle == Some(expected.handle)
+                    && self.base.family == expected.table_family
+                    && self.base.table == expected.table
+                    && self.base.name == expected.base_chain
+                    && self.position.priority == Some(expected.priority)
+                    && address.is_some_and(|address| expected.targets.contains(&address))
+                    && port == Some(expected.container_port)
+            });
+        // The derived accept's own entry, run from ManyFW's dstnat chain:
+        // the translation it expects (its pre-image is its original tuple,
+        // which the main pass follows before it).
+        let own = self.stage == Stage::Prerouting
+            && chain.source == OWN_SOURCE
+            && self.allow.own_translation.is_some()
+            && rule
+                .handle
+                .and_then(|handle| self.own_labels.get(&(chain.name.clone(), handle)))
+                .map(String::as_str)
+                == self.allow.own_translation;
+        if verified || own {
+            return None;
+        }
         if self.mode == Mode::PreImage {
             let mut output = class.clone();
             match kind {
@@ -1848,6 +2574,70 @@ impl<'a> Exec<'a> {
             });
             return None;
         }
+        if self.allow.bypass {
+            // An OUTPUT deny matches the destination the process addressed:
+            // any destination translation before ManyFW's output chain
+            // changes what it sees. A FORWARD deny is bypassed only by one
+            // whose result may be local.
+            let reported = match kind {
+                TranslationKind::Redirect => true,
+                TranslationKind::Dnat => {
+                    self.allow.output_bypass || !literal || self.may_be_local(address)
+                }
+                TranslationKind::Snat | TranslationKind::Masquerade => false,
+            };
+            // After ManyFW's output chain a translation does not change what
+            // the deny matched, but may reroute the packet (a source change
+            // included: source-based routing). Before it, a source
+            // translation changes the source a `host:local-address:` deny
+            // matches.
+            let source = matches!(kind, TranslationKind::Snat | TranslationKind::Masquerade);
+            if self.allow.output_bypass && !self.before_managed {
+                let daddr = match (kind, address) {
+                    (TranslationKind::Dnat, Some(address)) if literal => {
+                        vec![ipnet::IpNet::from(address)]
+                    }
+                    (TranslationKind::Snat | TranslationKind::Masquerade, _) => class.daddr.clone(),
+                    _ => vec![any_network(self.allow.family)],
+                };
+                let ports = match (kind, port) {
+                    (TranslationKind::Snat | TranslationKind::Masquerade, _) => class.ports.clone(),
+                    (_, Some(port)) if literal => vec![(port, port)],
+                    (_, None) if literal => class.ports.clone(),
+                    _ => vec![(0, u16::MAX)],
+                };
+                if (reported || source) && self.may_become_denied(&daddr, &ports) {
+                    self.report_reroute(&location, "an address translation");
+                }
+            } else if self.allow.output_bypass && source {
+                self.report_source_bypass(&location, "a source address translation");
+                self.report_reroute(&location, "a source address translation");
+            } else if reported {
+                let what = match (kind, address) {
+                    (TranslationKind::Redirect, _) => "a redirect".to_owned(),
+                    (_, Some(address)) if literal && self.allow.output_bypass => {
+                        format!("a destination translation to {address}")
+                    }
+                    (_, Some(address)) if literal => {
+                        format!("a destination translation to {address}, which may be local,")
+                    }
+                    _ => "a destination translation to an unobserved target".to_owned(),
+                };
+                self.report_bypass(&location, &what);
+            }
+            // NAT ends this base chain for the translated traffic, but every
+            // later chain sees it with the translated field (a non-local
+            // DNAT may still meet a later redirect): widen it for the
+            // bypass loop's next round (#65 stage-2 re-audit, H-a).
+            match kind {
+                TranslationKind::Dnat | TranslationKind::Redirect => {
+                    self.taint.daddr = true;
+                    self.taint.ports = true;
+                }
+                TranslationKind::Snat | TranslationKind::Masquerade => self.taint.saddr = true,
+            }
+            return None;
+        }
         let id = self.allow.rule_id;
         match kind {
             TranslationKind::Dnat | TranslationKind::Redirect => {
@@ -1881,6 +2671,18 @@ impl<'a> Exec<'a> {
                     // The translated source stays inside an allow that does
                     // not restrict the source; later rules see an unknown one.
                     self.taint.saddr = true;
+                }
+                // Before POSTROUTING a source change on the OUTPUT path may
+                // reroute the packet (source-based routing), possibly onto a
+                // local route: fail closed, as for a source rewrite.
+                if self.decision == Stage::Output && self.stage != Stage::Postrouting {
+                    self.taint.oif = true;
+                    self.finding(
+                        false,
+                        format!(
+                            "allow rule {id} may conflict with {location}: a source address translation may reroute the allowed traffic, possibly onto a local route; resolve it in its owning tool before applying"
+                        ),
+                    );
                 }
                 None
             }
@@ -1946,13 +2748,80 @@ impl<'a> Exec<'a> {
             next.converted |= self.relevant.contains(&id);
             return Some(next);
         }
+        if self.allow.output_bypass {
+            if self.before_managed {
+                match field {
+                    RewriteField::DestinationAddress | RewriteField::DestinationPort => {
+                        self.report_bypass(&location, &format!("{detail}, a destination rewrite,"));
+                    }
+                    RewriteField::SourceAddress => {
+                        self.report_source_bypass(
+                            &location,
+                            &format!("{detail}, a source rewrite,"),
+                        );
+                    }
+                    RewriteField::Other => {}
+                }
+            }
+            // The kernel reroutes a locally generated packet whose source,
+            // destination, or mark changed (`ip_route_me_harder`); before
+            // ManyFW's chain too (#65 stage-3 re-audit, item 7).
+            let daddr = match (field, address) {
+                (RewriteField::DestinationAddress, Some(address)) => {
+                    vec![ipnet::IpNet::from(address)]
+                }
+                (RewriteField::DestinationAddress, None) => vec![any_network(family)],
+                _ => class.daddr.clone(),
+            };
+            if route_changing(field)
+                && (self.before_managed || self.may_become_denied(&daddr, &class.ports))
+            {
+                self.report_reroute(&location, &format!("{detail}, an address or mark change,"));
+            }
+        } else if field == RewriteField::DestinationAddress && self.may_be_local(address) {
+            self.report_bypass(
+                &location,
+                &format!("{detail}, a destination rewrite that may make it local,"),
+            );
+        }
         let constrained = match field {
             RewriteField::SourceAddress => !self.allow.source_any,
             RewriteField::DestinationAddress => true,
             RewriteField::DestinationPort => true,
             RewriteField::Other => true,
         };
-        if self.before_managed && constrained {
+        // An OUTPUT allow's traffic is not local (the chain accepts what
+        // leaves through lo before its rules). A source, destination, or
+        // mark change on OUTPUT makes the kernel look the route up again,
+        // and a policy rule may then select a local route for it (a
+        // destination this host delivers to itself, or a mark-selected
+        // `local` route as TPROXY uses): the packet would leave through lo,
+        // then cross PREROUTING and INPUT, a path the allow does not decide.
+        // No route evidence (policy rules, every table's local routes) is
+        // observed to rule that out, so it fails closed (#65 stage-3 audits,
+        // item 3). Before ManyFW's chain a constrained field is reported
+        // below.
+        if !self.allow.bypass
+            && self.decision == Stage::Output
+            && matches!(self.stage, Stage::Output | Stage::Unknown)
+            && route_changing(field)
+            && !(self.before_managed && constrained)
+        {
+            let id = self.allow.rule_id;
+            self.finding(
+                false,
+                format!(
+                    "allow rule {id} may conflict with {location}: {detail} may reroute the allowed traffic, possibly onto a local route (local delivery through lo, PREROUTING and INPUT, a path this allow does not decide); resolve it in its owning tool before applying"
+                ),
+            );
+            return None;
+        }
+        // A deny's bypass analysis follows every rewrite instead of
+        // reporting it: the rewritten field is widened for the rest of this
+        // chain and, through the taint, for every chain of the loop's next
+        // round, so a later translation of the rewritten traffic is still
+        // found (#65 stage-2 re-audit, H-a).
+        if self.before_managed && constrained && !self.allow.bypass {
             self.report_rewrite(&location, detail);
             return None;
         }
@@ -1972,6 +2841,20 @@ impl<'a> Exec<'a> {
             }
             RewriteField::Other => {}
         }
+        // On the OUTPUT path a source, destination, or mark change reroutes
+        // the packet (source-based routing and policy routing included):
+        // later chains may see another output interface.
+        if self.decision == Stage::Output
+            && matches!(
+                field,
+                RewriteField::SourceAddress
+                    | RewriteField::DestinationAddress
+                    | RewriteField::Other
+            )
+        {
+            self.taint.oif = true;
+            next.oif = NameSet::AllExcept(BTreeSet::new());
+        }
         Some(next)
     }
 
@@ -1986,6 +2869,15 @@ impl<'a> Exec<'a> {
     }
 }
 
+/// Whether a rewrite of `field` makes the kernel look a locally generated
+/// packet's route up again (`ip_route_me_harder`: its source, destination,
+/// mark, or TOS changed). `Other` is a positively identified non-address
+/// field (a mark, a conntrack field, a TOS or DSCP target, ...), counted as
+/// route-changing without telling them apart.
+fn route_changing(field: RewriteField) -> bool {
+    field != RewriteField::DestinationPort
+}
+
 fn stage_of(hook: Hook) -> Stage {
     match hook {
         Hook::Unknown => Stage::Unknown,
@@ -1997,13 +2889,23 @@ fn stage_of(hook: Hook) -> Stage {
     }
 }
 
+/// The priority of ManyFW's own chain on the deciding hook: -300 for INPUT
+/// and FORWARD, -180 for OUTPUT (ADR-0007 4.4).
+fn managed_priority(decision: Stage) -> i32 {
+    if decision == Stage::Output {
+        super::MANAGED_OUTPUT_CHAIN_PRIORITY
+    } else {
+        MANAGED_INPUT_CHAIN_PRIORITY
+    }
+}
+
 /// Whether a base chain runs before ManyFW's own chain decides the allow.
 fn before_managed(stage: Stage, decision: Stage, priority: Option<i32>) -> bool {
     if stage == decision {
-        priority.is_none_or(|value| value <= MANAGED_INPUT_CHAIN_PRIORITY)
+        priority.is_none_or(|value| value <= managed_priority(decision))
     } else {
         // Later hooks on a path are listed after the deciding hook.
-        !matches!(stage, Stage::Postrouting if decision == Stage::Forward)
+        !matches!(stage, Stage::Postrouting if matches!(decision, Stage::Forward | Stage::Output))
     }
 }
 
@@ -2011,6 +2913,9 @@ fn before_managed(stage: Stage, decision: Stage, priority: Option<i32>) -> bool 
 /// another host crosses PREROUTING then INPUT; locally generated traffic first
 /// crosses OUTPUT and POSTROUTING, then is looped back through PREROUTING and
 /// INPUT. Forwarded traffic crosses PREROUTING, FORWARD, and POSTROUTING.
+/// Locally generated traffic an OUTPUT rule decides is not local (local
+/// destinations leave through lo, accepted before the rules), so it crosses
+/// OUTPUT then POSTROUTING only.
 /// Chains on a hook this model does not place are put first on every path.
 fn paths_for(path: PacketPath) -> Vec<Vec<Stage>> {
     match path {
@@ -2030,6 +2935,16 @@ fn paths_for(path: PacketPath) -> Vec<Vec<Stage>> {
             Stage::Forward,
             Stage::Postrouting,
         ]],
+        PacketPath::Output => vec![vec![Stage::Unknown, Stage::Output, Stage::Postrouting]],
+    }
+}
+
+/// The hook whose base chains decide an operation on `path`.
+fn decision_stage(path: PacketPath) -> Stage {
+    match path {
+        PacketPath::Input => Stage::Input,
+        PacketPath::Forward => Stage::Forward,
+        PacketPath::Output => Stage::Output,
     }
 }
 
@@ -2038,14 +2953,102 @@ fn analyze_allow(
     operation: &PlanOperation,
     path: PacketPath,
     ruleset: &ForeignRuleset,
+    own_labels: &OwnLabels,
 ) -> Vec<ConflictDiagnostic> {
-    let Some(allow) = Allow::from_operation(operation) else {
+    let Some(mut allow) = Allow::from_operation(operation) else {
         return Vec::new();
     };
-    let decision = match path {
-        PacketPath::Input => Stage::Input,
-        PacketPath::Forward => Stage::Forward,
-    };
+    // A publication that names no host address is translated only for a
+    // local destination (Docker's DNAT matches the local address type), and
+    // Apply refuses any other destination translation for its port and
+    // protocol: when this host's addresses are known, the original
+    // destination is one of them.
+    // The verified occurrences of this publication's DNAT in this listing.
+    if let (
+        Some((targets, container_port)),
+        PlanOperation::EnsureRule {
+            protocol,
+            host_port: Some(host_port),
+            host_address,
+            ..
+        },
+    ) = (allow.expected_dnat.as_ref(), operation)
+    {
+        let planned_address = (**host_address).filter(|address| !address.is_unspecified());
+        allow.verified_dnat = ruleset
+            .verified_dnat
+            .iter()
+            .filter(|expected| {
+                expected.family == allow.family
+                    && expected.protocol == *protocol
+                    && expected.host_port == *host_port
+                    && expected.container_port == *container_port
+                    && expected.host_address == planned_address
+                    && !expected.targets.is_empty()
+                    && expected
+                        .targets
+                        .iter()
+                        .all(|target| targets.contains(target))
+            })
+            .cloned()
+            .collect();
+    }
+    // Only when every located DNAT proves it translates local destinations
+    // only (otherwise the original destination may be any address).
+    if allow.expected_dnat.is_some()
+        && !allow.destination_known
+        && !allow.verified_dnat.is_empty()
+        && allow
+            .verified_dnat
+            .iter()
+            .all(|expected| expected.local_only)
+    {
+        if let Some(Ok(local)) = ruleset
+            .local_sources
+            .as_ref()
+            .map(|sources| sources.of(allow.family))
+        {
+            if !local.is_empty() {
+                allow.initial.daddr = normalize_networks(local);
+            }
+        }
+    }
+    // An INPUT allow that names no destination (`host:self`) has no
+    // destination match of its own: it accepts what reaches INPUT, that is,
+    // what the local routing decision delivered to this host (local,
+    // broadcast and multicast results; the emitted rule matches `fib daddr
+    // type local` for TCP). When the host's deliverable destinations are
+    // observed completely for this family (the host's addresses, local,
+    // broadcast, anycast and AnyIP routes, multicast, the limited broadcast
+    // and 0.0.0.0), the allow's traffic is addressed to one of them, so a
+    // foreign rule that requires a destination address outside that set
+    // (Docker's per-container `ip daddr <container>` raw drop) is disjoint
+    // from it instead of "not modelled". It never applies to a NAT derived
+    // accept (`own_translation`): its `initial` tuple is the PRE-translation
+    // destination, which foreign prerouting rules before ManyFW's dstnat see
+    // whatever the host delivers locally (a raw drop or a notrack on a
+    // non-local address, an unanalysable statement), and a published
+    // service's allow keeps its own proof (`expected_dnat`).
+    // Residual: an address of such a rule that is added to this host later
+    // would make the drop apply to host traffic; that only ever drops
+    // (availability), and Apply analyses the live state again.
+    if allow.expected_dnat.is_none()
+        && allow.own_translation.is_none()
+        && !allow.destination_known
+        && path == PacketPath::Input
+    {
+        if let Some(Ok(delivery)) = ruleset
+            .local_delivery
+            .as_ref()
+            .map(|delivery| delivery.of(allow.family))
+        {
+            if !delivery.is_empty() {
+                allow.initial.daddr = normalize_networks(delivery);
+            }
+        }
+    }
+    let allow = allow;
+    let decision = decision_stage(path);
     let mut findings = Vec::new();
     // A listing that cannot be read as a whole gives no path to follow.
     if !ruleset.unanalysable.is_empty() {
@@ -2068,6 +3071,18 @@ fn analyze_allow(
         .collect::<BTreeMap<_, _>>();
     for stages in paths_for(path) {
         let local_origin = stages.contains(&Stage::Output);
+        // A derived accept matches only connections ManyFW's dstnat chain
+        // translated on PREROUTING: locally generated traffic never takes
+        // that chain (NAT of locally generated traffic is out of scope).
+        if local_origin && allow.own_translation.is_some() {
+            continue;
+        }
+        // A `docker:` source INPUT allow names only its bridges: locally
+        // generated traffic, looped back on `lo`, never matches it (#65
+        // stage 5, decision 23).
+        if local_origin && decision == Stage::Input && allow.loopback_excluded {
+            continue;
+        }
         let path_findings = findings.len();
         // This host's local sources, which bound locally generated traffic
         // and what a `masquerade` can pick.
@@ -2091,6 +3106,19 @@ fn analyze_allow(
                 ))
             }
             _ => None,
+        };
+        // An OUTPUT allow that names no source (`host:self`) is emitted
+        // without a source predicate: it accepts any source a local process
+        // or the kernel may use (`::` during DAD, a raw socket's choice),
+        // not only this host's addresses, so it is analysed for every source
+        // (#65 stage-3 audit, item 9; owner decision).
+        let unrestricted_sources = decision == Stage::Output && allow.source_any;
+        let preimage_sources = if unrestricted_sources {
+            vec![any_network(allow.family)]
+        } else {
+            host_sources
+                .clone()
+                .unwrap_or_else(|| vec![any_network(allow.family)])
         };
         let mut ordered = ruleset
             .chains
@@ -2124,6 +3152,11 @@ fn analyze_allow(
                 mode,
                 stage,
                 decision,
+                // A chain at ManyFW's priority, or of unknown priority or
+                // hook, may run before or after it; for an allow "before" is
+                // the stricter order (every rewrite it reaches is a finding
+                // there, a widening after it), so it is evaluated that way.
+                // A deny evaluates both (see `analyze_deny_bypass`).
                 before_managed: before_managed(stage, decision, priority),
                 base: chain,
                 position: Position {
@@ -2140,41 +3173,99 @@ fn analyze_allow(
                 rewrites: Vec::new(),
                 relevant,
                 host_sources: host_sources.as_ref(),
+                own_labels,
             };
             let start = match mode {
                 Mode::Main => {
-                    let mut class = allow.initial.clone();
-                    if let Some(sources) = sources {
-                        class.saddr = sources.clone();
+                    // A FORWARD allow to a published service: chains before
+                    // the publication's DNAT see the publication tuple,
+                    // chains after it the translated one, and a chain whose
+                    // order relative to it is unknown (the same priority, an
+                    // unknown priority or hook) sees both.
+                    // The translation's place is the verified DNAT's base
+                    // chain priority, never an assumed one; without a
+                    // verified DNAT every PREROUTING chain sees both.
+                    let mut verified_priorities = allow
+                        .verified_dnat
+                        .iter()
+                        .map(|expected| expected.priority)
+                        .collect::<BTreeSet<_>>();
+                    // A derived accept's translation is ManyFW's own dstnat
+                    // chain, at its fixed priority.
+                    if allow.own_translation.is_some() {
+                        verified_priorities.insert(super::MANAGED_DSTNAT_CHAIN_PRIORITY);
                     }
-                    class.uncertain |= stage == Stage::Unknown;
-                    if exec.taint.saddr {
-                        class.saddr = vec![any_network(allow.family)];
-                        class.uncertain = true;
-                    }
-                    if exec.taint.daddr {
-                        class.daddr = vec![any_network(allow.family)];
-                        class.uncertain = true;
-                    }
-                    if exec.taint.ports {
-                        class.ports = vec![(0, u16::MAX)];
-                        class.uncertain = true;
-                    }
-                    class
+                    let is_verified_base = allow.verified_dnat.iter().any(|expected| {
+                        chain.source == "nftables"
+                            && chain.family == expected.table_family
+                            && chain.table == expected.table
+                            && chain.name == expected.base_chain
+                            && priority == Some(expected.priority)
+                    }) || (allow.own_translation.is_some()
+                        && chain.source == OWN_SOURCE
+                        && chain.name == OWN_DSTNAT);
+                    let phases = match &allow.translated {
+                        None => vec![allow.initial.clone()],
+                        Some(translated) => match (stage, priority) {
+                            (Stage::Forward | Stage::Postrouting | Stage::Input, _) => {
+                                vec![translated.clone()]
+                            }
+                            (Stage::Prerouting, _) if is_verified_base => {
+                                vec![allow.initial.clone()]
+                            }
+                            (Stage::Prerouting, Some(value))
+                                if verified_priorities
+                                    .first()
+                                    .is_some_and(|first| value < *first) =>
+                            {
+                                vec![allow.initial.clone()]
+                            }
+                            (Stage::Prerouting, Some(value))
+                                if verified_priorities.last().is_some_and(|last| value > *last) =>
+                            {
+                                vec![translated.clone()]
+                            }
+                            _ => vec![allow.initial.clone(), translated.clone()],
+                        },
+                    };
+                    phases
+                        .into_iter()
+                        .map(|mut class| {
+                            if let Some(sources) = sources {
+                                class.saddr = sources.clone();
+                            }
+                            class.uncertain |= stage == Stage::Unknown;
+                            if exec.taint.saddr {
+                                class.saddr = vec![any_network(allow.family)];
+                                class.uncertain = true;
+                            }
+                            if exec.taint.daddr {
+                                class.daddr = vec![any_network(allow.family)];
+                                class.uncertain = true;
+                            }
+                            if exec.taint.ports {
+                                class.ports = vec![(0, u16::MAX)];
+                                class.uncertain = true;
+                            }
+                            if exec.taint.oif {
+                                class.oif = NameSet::AllExcept(BTreeSet::new());
+                                class.uncertain = true;
+                            }
+                            class
+                        })
+                        .collect::<Vec<_>>()
                 }
                 Mode::PreImage => {
                     let mut class = allow.initial.clone();
-                    class.saddr = host_sources
-                        .clone()
-                        .unwrap_or_else(|| vec![any_network(allow.family)]);
+                    class.saddr = preimage_sources.clone();
                     class.daddr = vec![any_network(allow.family)];
                     class.ports = vec![(0, u16::MAX)];
                     class.dtype = TYPE_ALL;
                     class.uncertain |= stage == Stage::Unknown;
-                    class
+                    vec![class]
                 }
             };
-            let fallthrough = exec.run_chain(chain, vec![start], 0);
+            let fallthrough = exec.run_chain(chain, start, 0);
             if chain.base.as_ref().is_some_and(|base| base.policy_drop) {
                 for class in &fallthrough {
                     let location = exec.policy_location();
@@ -2221,7 +3312,8 @@ fn analyze_allow(
         // those among them, unless a source rewrite there (snat, masquerade,
         // a field set, or an unknown statement) can produce an allowed
         // source this host does not hold: then every allowed source.
-        let main_sources = host_sources.as_ref().and_then(|held| {
+        let held_sources = host_sources.as_ref().filter(|_| !unrestricted_sources);
+        let main_sources = held_sources.and_then(|held| {
             let produces_allowed_source = first.iter().any(|event| {
                 event.fields.0
                     && !subtract_networks(
@@ -2269,6 +3361,7 @@ fn analyze_allow(
                             taint.saddr |= produced.saddr;
                             taint.daddr |= produced.daddr;
                             taint.ports |= produced.ports;
+                            taint.oif |= produced.oif;
                         }
                     }
                     let done = exec(
@@ -2285,10 +3378,12 @@ fn analyze_allow(
                         saddr: produced[index].saddr || done.taint.saddr,
                         daddr: produced[index].daddr || done.taint.daddr,
                         ports: produced[index].ports || done.taint.ports,
+                        oif: produced[index].oif || done.taint.oif,
                     };
                     changed |= grown.saddr != produced[index].saddr
                         || grown.daddr != produced[index].daddr
-                        || grown.ports != produced[index].ports;
+                        || grown.ports != produced[index].ports
+                        || grown.oif != produced[index].oif;
                     produced[index] = grown;
                     round.extend(done.findings);
                 }
@@ -2396,22 +3491,1038 @@ pub(crate) fn local_sources_note(family: &str, reason: &str) -> String {
     )
 }
 
+/// Findings for every schema v2 FORWARD deny to `cidr:`/`zone:`
+/// destinations (#65 stage-2 Opus audit, H1): a foreign destination
+/// translation before FORWARD whose result may be local (a `redirect`, a
+/// `dnat` to one of this host's addresses or local routes, an unobserved
+/// target, an unknown statement) delivers the denied traffic to a local
+/// socket, past the deny. Each one the deny's traffic may reach, by the same
+/// path model as an allow's, is blocking; one the traffic provably cannot
+/// reach (another port, interface, or destination) is not. A FORWARD deny
+/// sees forwarded traffic only, which crosses PREROUTING (and hooks this
+/// model does not place) before FORWARD; OUTPUT carries locally generated
+/// traffic, which never reaches FORWARD.
+pub(super) fn analyze_deny_bypasses(
+    operations: &[PlanOperation],
+    ruleset: &ForeignRuleset,
+) -> Vec<ConflictDiagnostic> {
+    // ManyFW's own translations are on the deny's path too: a plan whose
+    // own redirect (or dnat to a local target) bypasses its own FORWARD
+    // deny is refused like a foreign one (#65 stage 4).
+    let (ruleset, own_labels) = with_own_translations(ruleset, operations);
+    let ruleset = &ruleset;
+    let own_labels = &own_labels;
+    let mut findings: Vec<ConflictDiagnostic> = operations
+        .iter()
+        .filter(|operation| {
+            matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    action: Action::Deny | Action::Reject,
+                    path: PacketPath::Forward,
+                    destination: crate::Selector::Cidr(_) | crate::Selector::Zone(_),
+                    ..
+                } | PlanOperation::EnsureRule {
+                    action: Action::Deny | Action::Reject,
+                    path: PacketPath::Output,
+                    ..
+                }
+            )
+        })
+        .flat_map(|operation| analyze_deny_bypass(operation, ruleset, own_labels))
+        .collect();
+    for finding in &mut findings {
+        own_wording(finding);
+    }
+    findings
+}
+
+/// One deny's bypass analysis. A FORWARD deny walks PREROUTING (and
+/// unplaced hooks); an OUTPUT deny (#65 stage 3) walks the OUTPUT chains
+/// that may run before ManyFW's at -180 (and unplaced hooks), where any
+/// destination translation or rewrite, unknown statement, or unresolvable
+/// transfer changes the destination the process addressed before the deny
+/// decides it. Chains after ManyFW's output chain do not change what it
+/// matched (ADR-0007 4.4: it sees the destination the process addressed).
+fn analyze_deny_bypass(
+    operation: &PlanOperation,
+    ruleset: &ForeignRuleset,
+    own_labels: &OwnLabels,
+) -> Vec<ConflictDiagnostic> {
+    let Some(mut deny) = Allow::from_operation(operation) else {
+        return Vec::new();
+    };
+    let output = matches!(
+        operation,
+        PlanOperation::EnsureRule {
+            path: PacketPath::Output,
+            ..
+        }
+    );
+    deny.bypass = true;
+    deny.output_bypass = output;
+    // The owner-confirmed conntrack scope restricts what an *allow* is
+    // analysed for; a deny decides packets in every state (ManyFW's chains
+    // accept only established and related packets before their rules), so
+    // its walks start from all five (#65 stage-3 audit, item 4).
+    deny.initial.ct = ALL_CONNTRACK_STATES;
+    // A deny naming output interfaces is walked from every output
+    // interface: before a reroute the traffic may leave through another one
+    // (#65 stage-3 re-audit, item 7).
+    deny.names_output_interfaces =
+        output && deny.initial.oif != NameSet::AllExcept(BTreeSet::new());
+    if deny.names_output_interfaces {
+        deny.initial.oif = NameSet::AllExcept(BTreeSet::new());
+    }
+    let deny = deny;
+    let (decision, place) = if output {
+        (Stage::Output, "before ManyFW's OUTPUT chain")
+    } else {
+        (Stage::Forward, "before FORWARD")
+    };
+    let names_interfaces = deny.names_output_interfaces;
+    if !ruleset.unanalysable.is_empty() {
+        return ruleset
+            .unanalysable
+            .iter()
+            .map(|reason| ConflictDiagnostic {
+                notes: Vec::new(),
+                code: "foreign_translation_bypass".into(),
+                detail: if output {
+                    format!(
+                        "deny rule {} may be bypassed: the foreign firewall state cannot be analysed ({reason}), so a change of the addressed destination {place} cannot be ruled out; resolve it in its owning tool before applying",
+                        deny.rule_id
+                    )
+                } else {
+                    format!(
+                        "deny rule {} may be bypassed: the foreign firewall state cannot be analysed ({reason}), so a translation to a local socket {place} cannot be ruled out; resolve it in its owning tool before applying",
+                        deny.rule_id
+                    )
+                },
+            })
+            .collect();
+    }
+    // A flat projection carries the foreign drops and rejects but none of
+    // the statements (translations, rewrites) that could carry the denied
+    // traffic past the deny: it is no evidence of their absence (#65
+    // stage-3 re-audit, item 5).
+    if !ruleset.statements_observed {
+        return vec![ConflictDiagnostic {
+            notes: Vec::new(),
+            code: "foreign_translation_bypass".into(),
+            detail: format!(
+                "deny rule {} may be bypassed: the foreign rules were observed without their statements (a flat projection), so a {} {place} cannot be ruled out; discover with the structured ruleset before planning",
+                deny.rule_id,
+                if output {
+                    "change of the addressed destination or source"
+                } else {
+                    "translation to a local socket"
+                }
+            ),
+        }];
+    }
+    let chains = ruleset
+        .chains
+        .iter()
+        .map(|chain| (chain.key(), chain))
+        .collect::<BTreeMap<_, _>>();
+    let stages = if output {
+        [Stage::Unknown, Stage::Output]
+    } else {
+        [Stage::Unknown, Stage::Prerouting]
+    };
+    let mut ordered = ruleset
+        .chains
+        .iter()
+        .filter(|chain| chain.families().contains(&deny.family))
+        .filter_map(|chain| {
+            let base = chain.base.as_ref()?;
+            let stage = stage_of(base.hook);
+            let rank = stages.iter().position(|candidate| *candidate == stage)?;
+            // An OUTPUT chain after ManyFW's (a higher priority) runs once
+            // the deny has decided: it matters only to a deny that names
+            // output interfaces, which a reroute there may bypass.
+            (!output || names_interfaces || before_managed(stage, decision, base.priority))
+                .then_some((rank, stage, base.priority, chain))
+        })
+        .collect::<Vec<_>>();
+    ordered.sort_by(|left, right| {
+        (left.0, left.2.unwrap_or(i32::MIN), left.3.key()).cmp(&(
+            right.0,
+            right.2.unwrap_or(i32::MIN),
+            right.3.key(),
+        ))
+    });
+    let none = BTreeSet::new();
+    let mut findings = Vec::new();
+    let mut exhausted = false;
+    // A rewrite in any chain widens its field for every chain (an
+    // over-approximation of their order); repeated until it no longer grows.
+    let mut taint = Taint::default();
+    let mut steps = 0;
+    for _ in 0..=(3 * ordered.len() + 1) {
+        let mut round = Vec::new();
+        let mut produced = taint;
+        // An OUTPUT chain whose order relative to ManyFW's is unspecified
+        // (priority -180, an unknown priority or hook) is evaluated in both
+        // orders: before it (a destination or source change bypasses the
+        // deny), and after it (a reroute may move traffic the chain decided
+        // on another interface onto a denied one). An earlier mark is never
+        // proof of the final output interface (#65 stage-3 audit, item 2).
+        let runs = ordered.iter().flat_map(|&(rank, stage, priority, chain)| {
+            let orders: &[bool] = if !output {
+                &[true]
+            } else {
+                match (stage, priority) {
+                    (Stage::Output, Some(value)) if value < managed_priority(decision) => &[true],
+                    (Stage::Output, Some(value)) if value > managed_priority(decision) => &[false],
+                    _ if names_interfaces => &[true, false],
+                    _ => &[true],
+                }
+            };
+            orders
+                .iter()
+                .map(move |&early| (rank, stage, priority, chain, early))
+        });
+        for (rank, stage, priority, chain, early) in runs.collect::<Vec<_>>() {
+            let mut exec = Exec {
+                ruleset,
+                chains: &chains,
+                allow: &deny,
+                mode: Mode::Main,
+                stage,
+                decision,
+                before_managed: early,
+                base: chain,
+                position: Position {
+                    rank,
+                    priority,
+                    base: chain.key(),
+                    step: 0,
+                },
+                steps,
+                exhausted: false,
+                taint,
+                findings: Vec::new(),
+                drops: Vec::new(),
+                rewrites: Vec::new(),
+                relevant: &none,
+                host_sources: None,
+                own_labels,
+            };
+            let mut class = deny.initial.clone();
+            class.uncertain |= stage == Stage::Unknown;
+            if taint.saddr {
+                class.saddr = vec![any_network(deny.family)];
+                class.uncertain = true;
+            }
+            if taint.daddr {
+                class.daddr = vec![any_network(deny.family)];
+                class.uncertain = true;
+            }
+            if taint.ports {
+                class.ports = vec![(0, u16::MAX)];
+                class.uncertain = true;
+            }
+            if taint.oif {
+                class.oif = NameSet::AllExcept(BTreeSet::new());
+                class.uncertain = true;
+            }
+            // After ManyFW's chain, the traffic a reroute could move onto a
+            // denied interface is any connection of the deny's protocol and
+            // source: it may have left through any interface (lo included,
+            // to a local destination, which the chain accepts before its
+            // rules), to any destination and port, which a translation there
+            // may then change into the denied ones (#65 stage-3 re-audit,
+            // item 4: a local-type-guarded DNAT).
+            if !early {
+                class.oif = NameSet::AllExcept(BTreeSet::new());
+                class.daddr = vec![any_network(deny.family)];
+                class.ports = vec![(0, u16::MAX)];
+                class.dtype = TYPE_ALL;
+                class.uncertain = true;
+            }
+            exec.run_chain(chain, vec![class], 0);
+            steps = exec.steps;
+            exhausted |= exec.exhausted;
+            produced.saddr |= exec.taint.saddr;
+            produced.daddr |= exec.taint.daddr;
+            produced.ports |= exec.taint.ports;
+            produced.oif |= exec.taint.oif;
+            round.extend(exec.findings);
+        }
+        findings = round;
+        let grown = produced.saddr != taint.saddr
+            || produced.daddr != taint.daddr
+            || produced.ports != taint.ports
+            || produced.oif != taint.oif;
+        taint = produced;
+        if !grown || exhausted {
+            break;
+        }
+    }
+    if exhausted {
+        findings.push(ConflictDiagnostic {
+            notes: Vec::new(),
+            code: "foreign_translation_bypass".into(),
+            detail: format!(
+                "deny rule {} may be bypassed: the path analysis exceeded its bound of {MAX_STEPS} evaluations {place}; resolve the foreign rules in their owning tools before applying",
+                deny.rule_id
+            ),
+        });
+    }
+    findings.sort_by(|left, right| left.detail.cmp(&right.detail));
+    findings.dedup();
+    findings
+}
+
 pub(super) fn analyze_allows(
     operations: &[PlanOperation],
     ruleset: &ForeignRuleset,
 ) -> Vec<ConflictDiagnostic> {
-    operations
+    // ManyFW's own translations (#65 stage 4) are exact, known rewrite
+    // events: its nat chains join the analysed ruleset as they will be
+    // written.
+    let (ruleset, own_labels) = with_own_translations(ruleset, operations);
+    let mut findings = operations
         .iter()
         .filter_map(|operation| match operation {
             PlanOperation::EnsureRule {
                 action: Action::Allow,
                 path,
                 ..
-            } => Some(analyze_allow(operation, *path, ruleset)),
+            } => Some(analyze_allow(operation, *path, &ruleset, &own_labels)),
+            PlanOperation::EnsureTranslationAccept { nat_id, path, .. } => Some(
+                analyze_allow(operation, *path, &ruleset, &own_labels)
+                    .into_iter()
+                    .map(|mut finding| {
+                        finding.detail = finding.detail.replacen(
+                            &format!("allow rule {nat_id} "),
+                            &format!("the accept derived from NAT entry {nat_id} "),
+                            1,
+                        );
+                        finding
+                    })
+                    .collect(),
+            ),
             _ => None,
         })
         .flatten()
-        .collect()
+        .collect::<Vec<_>>();
+    for finding in &mut findings {
+        own_wording(finding);
+    }
+    findings
+}
+
+// ---------------------------------------------------------------------------
+// ManyFW's own translations (#65 stage 4)
+
+/// The source of ManyFW's own nat chains in an analysed ruleset.
+const OWN_SOURCE: &str = "manyfw";
+const OWN_DSTNAT: &str = "dstnat";
+const OWN_SRCNAT: &str = "srcnat";
+
+/// The NAT entry of each rule of ManyFW's own nat chains, by chain name and
+/// synthesized handle.
+type OwnLabels = BTreeMap<(String, u64), String>;
+
+/// ManyFW's own nat chains exactly as the layout writes them: `dstnat` on
+/// prerouting at -110, `srcnat` on postrouting at 90, each entry's rules in
+/// operation order (one per port of a shifted range), every rule its
+/// matches then its translation.
+fn own_nat_chains(operations: &[PlanOperation]) -> (Vec<ForeignChain>, OwnLabels) {
+    let mut labels = OwnLabels::new();
+    let mut chains = Vec::new();
+    for (name, wanted, hook, priority) in [
+        (
+            OWN_DSTNAT,
+            crate::NatChain::Dstnat,
+            Hook::Prerouting,
+            super::MANAGED_DSTNAT_CHAIN_PRIORITY,
+        ),
+        (
+            OWN_SRCNAT,
+            crate::NatChain::Srcnat,
+            Hook::Postrouting,
+            super::MANAGED_SRCNAT_CHAIN_PRIORITY,
+        ),
+    ] {
+        let mut rules = Vec::new();
+        for operation in operations {
+            let PlanOperation::EnsureTranslation {
+                nat_id,
+                chain,
+                action,
+                source_interfaces,
+                source_subnets,
+                destination_local,
+                destination_subnets,
+                destination_interfaces,
+                protocol,
+                ports,
+                to_address,
+                to_port,
+                ..
+            } = operation
+            else {
+                continue;
+            };
+            if *chain != wanted {
+                continue;
+            }
+            let names = |selectors: &[InterfaceSelector]| {
+                selectors
+                    .iter()
+                    .map(|selector| match selector {
+                        InterfaceSelector::Exact(name) | InterfaceSelector::Glob(name) => {
+                            name.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            // An emittable mapping only (the shape guard refuses others);
+            // one that is not stays a possible translation of every port.
+            let emitted = super::translation_rules(ports, *to_port).unwrap_or_else(|| {
+                vec![super::TranslationRule {
+                    ports: PortScope::Any,
+                    to_port: None,
+                }]
+            });
+            for emitted in emitted {
+                let mut items = vec![RuleItem::Match(Condition::Family(AddressFamily::Ipv4))];
+                if let Some(protocol) = protocol {
+                    items.push(RuleItem::Match(Condition::Protocol {
+                        negated: false,
+                        protocols: vec![protocol_name(*protocol).into()],
+                    }));
+                }
+                if !source_subnets.is_empty() {
+                    items.push(RuleItem::Match(Condition::SourceAddress {
+                        negated: false,
+                        networks: source_subnets.clone(),
+                    }));
+                }
+                if !source_interfaces.is_empty() {
+                    items.push(RuleItem::Match(Condition::InputInterface {
+                        negated: false,
+                        names: names(source_interfaces),
+                    }));
+                }
+                if *destination_local {
+                    items.push(RuleItem::Match(Condition::DestinationType {
+                        negated: false,
+                        types: vec![AddressType::Local],
+                    }));
+                }
+                if !destination_subnets.is_empty() {
+                    items.push(RuleItem::Match(Condition::DestinationAddress {
+                        negated: false,
+                        networks: destination_subnets.clone(),
+                    }));
+                }
+                if !destination_interfaces.is_empty() {
+                    items.push(RuleItem::Match(Condition::OutputInterface {
+                        negated: false,
+                        names: names(destination_interfaces),
+                    }));
+                }
+                if let PortScope::Specific(ranges) = &emitted.ports {
+                    items.push(RuleItem::Match(Condition::DestinationPort {
+                        negated: false,
+                        ranges: ranges.clone(),
+                    }));
+                }
+                items.push(RuleItem::Statement(Statement::Translate {
+                    kind: match action {
+                        crate::NatAction::Dnat => TranslationKind::Dnat,
+                        crate::NatAction::Redirect => TranslationKind::Redirect,
+                        crate::NatAction::Snat => TranslationKind::Snat,
+                        crate::NatAction::Masquerade => TranslationKind::Masquerade,
+                    },
+                    family: Some(AddressFamily::Ipv4),
+                    address: to_address.map(IpAddr::V4),
+                    port: emitted.to_port,
+                    literal: true,
+                }));
+                let handle = rules.len() as u64 + 1;
+                labels.insert((name.to_owned(), handle), nat_id.clone());
+                rules.push(ForeignRule {
+                    handle: Some(handle),
+                    items,
+                });
+            }
+        }
+        if !rules.is_empty() {
+            chains.push(ForeignChain {
+                source: OWN_SOURCE.into(),
+                family: "inet".into(),
+                table: "manyfw".into(),
+                name: name.into(),
+                base: Some(BaseChainHook {
+                    hook,
+                    priority: Some(priority),
+                    policy_drop: false,
+                    kind: Some("nat".into()),
+                }),
+                rules,
+            });
+        }
+    }
+    (chains, labels)
+}
+
+/// `ruleset` with ManyFW's own nat chains of `operations` added.
+fn with_own_translations(
+    ruleset: &ForeignRuleset,
+    operations: &[PlanOperation],
+) -> (ForeignRuleset, OwnLabels) {
+    let mut augmented = ruleset.clone();
+    // A foreign listing never holds ManyFW's table; a planner input could
+    // carry a chain under the same name, which would be ambiguous.
+    augmented.chains.retain(|chain| chain.source != OWN_SOURCE);
+    let (chains, labels) = own_nat_chains(operations);
+    augmented.chains.extend(chains);
+    (augmented, labels)
+}
+
+fn own_location(chain: &ForeignChain, handle: Option<u64>, labels: &OwnLabels) -> String {
+    let entry = handle
+        .and_then(|handle| labels.get(&(chain.name.clone(), handle)))
+        .map_or("unknown", String::as_str);
+    let (hook, priority) = chain
+        .base
+        .as_ref()
+        .map_or((Hook::Unknown, None), |base| (base.hook, base.priority));
+    format!(
+        "ManyFW NAT entry {entry} (inet manyfw chain {} hook {hook:?} priority {})",
+        chain.name,
+        priority.map_or_else(|| "unknown".into(), |value: i32| value.to_string())
+    )
+}
+
+/// A finding about ManyFW's own translation names the remedy in the policy,
+/// not in another manager.
+fn own_wording(finding: &mut ConflictDiagnostic) {
+    if !finding.detail.contains("ManyFW NAT entry ") {
+        return;
+    }
+    for (foreign, own) in [
+        (
+            "resolve the foreign rule in its owning tool, or make it provably disjoint from the denied traffic, before applying",
+            "change the policy so that NAT entry is provably disjoint from the denied traffic",
+        ),
+        (
+            "resolve the foreign rule in its owning tool before applying",
+            "change the policy: its own NAT entry and this rule overlap",
+        ),
+        (
+            "resolve it in its owning tool before applying",
+            "change the policy: its own NAT entry and this rule overlap",
+        ),
+    ] {
+        finding.detail = finding.detail.replace(foreign, own);
+    }
+}
+
+/// Collisions of ManyFW's own translations with foreign ones (ADR-0007
+/// 4.7, #65 stage 4), wherever the foreign ruleset can be read: a ManyFW
+/// dstnat entry collides with any destination translation (`dnat`,
+/// `redirect`, xtables `DNAT`/`REDIRECT`/`NETMAP`, in any chain, of any
+/// manager) that may match the same protocol and port; a ManyFW srcnat
+/// entry with any source translation (`snat`, `masquerade`) whose match may
+/// overlap its own. Only predicates that provably exclude (family, a
+/// protocol, a port, an address, an interface) rule a foreign rule out;
+/// anything undecidable (an unknown statement, a transfer to an unobserved
+/// chain, an unreadable listing, a flat projection) counts as a collision.
+/// Docker's own DNAT of a published port is such a collision.
+pub(super) fn own_translation_collisions(
+    operations: &[PlanOperation],
+    ruleset: &ForeignRuleset,
+) -> Vec<ConflictDiagnostic> {
+    let mut findings = Vec::new();
+    let chains = ruleset
+        .chains
+        .iter()
+        .map(|chain| (chain.key(), chain))
+        .collect::<BTreeMap<_, _>>();
+    for operation in operations {
+        let PlanOperation::EnsureTranslation {
+            nat_id,
+            chain: nat_chain,
+            source_interfaces,
+            source_subnets,
+            destination_subnets,
+            destination_interfaces,
+            protocol,
+            ports,
+            ..
+        } = operation
+        else {
+            continue;
+        };
+        let dstnat = *nat_chain == crate::NatChain::Dstnat;
+        let what = if dstnat {
+            "a destination translation that may match the same protocol and port"
+        } else {
+            "a source translation whose match may overlap this entry's"
+        };
+        let finding = |location: String, detail: &str| ConflictDiagnostic {
+            notes: Vec::new(),
+            code: "own_translation_collision".into(),
+            detail: format!(
+                "NAT entry {nat_id} collides with {location}: {detail}; ManyFW's translation runs first and would shadow it, so resolve it in its owning tool, or remove the entry, before applying"
+            ),
+        };
+        for reason in &ruleset.unanalysable {
+            findings.push(finding(
+                "foreign firewall state".into(),
+                &format!("it cannot be analysed ({reason}), so a translation of the same traffic cannot be ruled out"),
+            ));
+        }
+        if !ruleset.statements_observed {
+            findings.push(finding(
+                "foreign firewall state".into(),
+                "the foreign rules were observed without their statements (a flat projection), so a translation of the same traffic cannot be ruled out",
+            ));
+            continue;
+        }
+        let own = OwnMatch {
+            protocol: *protocol,
+            ports: match ports {
+                PortScope::Specific(ranges) => Some(normalize_ports(
+                    ranges
+                        .iter()
+                        .map(|range| (range.start.min(range.end), range.start.max(range.end)))
+                        .collect(),
+                )),
+                _ => None,
+            },
+            saddr: if source_subnets.is_empty() {
+                vec![any_network(AddressFamily::Ipv4)]
+            } else {
+                normalize_networks(source_subnets.clone())
+            },
+            daddr: if destination_subnets.is_empty() {
+                vec![any_network(AddressFamily::Ipv4)]
+            } else {
+                normalize_networks(destination_subnets.clone())
+            },
+            iif: interface_set(source_interfaces),
+            oif: interface_set(destination_interfaces),
+            dstnat,
+        };
+        // A foreign nat base chain that runs at or before ManyFW's own on its
+        // hook takes a connection's first NAT mapping (a lower priority), or
+        // races ManyFW's (the same priority, an unspecified order), whatever
+        // rules it holds now: refused even without a colliding rule (#65
+        // stage-4 audit, M1). A chain whose type or priority is unknown
+        // counts.
+        let (own_hook, own_priority) = if dstnat {
+            (Hook::Prerouting, super::MANAGED_DSTNAT_CHAIN_PRIORITY)
+        } else {
+            (Hook::Postrouting, super::MANAGED_SRCNAT_CHAIN_PRIORITY)
+        };
+        for chain in &ruleset.chains {
+            if chain.source == OWN_SOURCE || !chain.families().contains(&AddressFamily::Ipv4) {
+                continue;
+            }
+            let Some(base) = chain.base.as_ref() else {
+                continue;
+            };
+            if base.hook != own_hook
+                || base.kind.as_deref().is_some_and(|kind| kind != "nat")
+                || base
+                    .priority
+                    .is_some_and(|priority| priority > own_priority)
+            {
+                continue;
+            }
+            findings.push(finding(
+                format!(
+                    "{} base chain table {} chain {} hook {:?} priority {}",
+                    chain.source,
+                    chain.table,
+                    chain.display_name(),
+                    base.hook,
+                    base.priority
+                        .map_or_else(|| "unknown".to_owned(), |priority| priority.to_string())
+                ),
+                &format!(
+                    "a nat base chain (or one of unknown type or priority) at or before ManyFW's {} chain ({own_priority}): a translation it makes, now or later, would take the connection's first NAT mapping or race ManyFW's",
+                    if dstnat { OWN_DSTNAT } else { OWN_SRCNAT }
+                ),
+            ));
+        }
+        for chain in &ruleset.chains {
+            if chain.source == OWN_SOURCE || !chain.families().contains(&AddressFamily::Ipv4) {
+                continue;
+            }
+            for (position, rule) in chain.rules.iter().enumerate() {
+                let location = format!(
+                    "{} rule table {} chain {} handle {}",
+                    chain.source,
+                    chain.table,
+                    chain.display_name(),
+                    rule.handle
+                        .map_or_else(|| format!("#{position}"), |handle| handle.to_string())
+                );
+                let mut conditions = Vec::new();
+                let mut rewritten = false;
+                for item in &rule.items {
+                    let statement = match item {
+                        RuleItem::Match(condition) => {
+                            if !rewritten {
+                                conditions.push(condition);
+                            }
+                            continue;
+                        }
+                        RuleItem::Statement(statement) => statement,
+                    };
+                    let suspect = match statement {
+                        Statement::Translate {
+                            family: Some(family),
+                            ..
+                        } if *family != AddressFamily::Ipv4 => continue,
+                        Statement::Translate { kind, .. } => {
+                            let destination =
+                                matches!(kind, TranslationKind::Dnat | TranslationKind::Redirect);
+                            if destination != dstnat {
+                                // NAT is terminal for its base chain.
+                                break;
+                            }
+                            Some(what.to_owned())
+                        }
+                        Statement::Unknown { detail } => Some(format!(
+                            "{detail}, which cannot be analysed (it may be a translation)"
+                        )),
+                        Statement::Jump { target } | Statement::Goto { target } => {
+                            let key = (
+                                chain.source.clone(),
+                                chain.family.clone(),
+                                chain.table.clone(),
+                                target.clone(),
+                            );
+                            (!chains.contains_key(&key)).then(|| {
+                                "a transfer to an unobserved chain (it may translate)".to_owned()
+                            })
+                        }
+                        Statement::VerdictMap { entries } => entries
+                            .iter()
+                            .any(|entry| match &entry.verdict {
+                                Statement::Unknown { .. } => true,
+                                Statement::Translate { kind, .. } => {
+                                    matches!(
+                                        kind,
+                                        TranslationKind::Dnat | TranslationKind::Redirect
+                                    ) == dstnat
+                                }
+                                Statement::Jump { target } | Statement::Goto { target } => !chains
+                                    .contains_key(&(
+                                        chain.source.clone(),
+                                        chain.family.clone(),
+                                        chain.table.clone(),
+                                        target.clone(),
+                                    )),
+                                _ => false,
+                            })
+                            .then(|| "a verdict map that may translate".to_owned()),
+                        Statement::Rewrite { .. } => {
+                            // Later matches see rewritten fields: they never
+                            // rule the rule out.
+                            rewritten = true;
+                            None
+                        }
+                        Statement::Continue => None,
+                        Statement::Accept
+                        | Statement::Drop
+                        | Statement::Reject
+                        | Statement::Return => break,
+                    };
+                    let Some(detail) = suspect else {
+                        continue;
+                    };
+                    if conditions
+                        .iter()
+                        .all(|condition| !own.excluded_by(condition))
+                    {
+                        findings.push(finding(location.clone(), &detail));
+                    }
+                    if matches!(
+                        statement,
+                        Statement::Translate { .. } | Statement::Unknown { .. }
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    findings.sort_by(|left, right| left.detail.cmp(&right.detail));
+    findings.dedup();
+    findings
+}
+
+/// ManyFW's own dstnat against its own denies (#65 stage-4 audit, H1): an
+/// own `dnat` or `redirect` translates its traffic on PREROUTING, before
+/// ManyFW's INPUT and FORWARD chains decide it, so a deny of the original
+/// destination or port would no longer match. Refused whenever an entry's
+/// original match (sources, input interfaces, destination, protocol, ports)
+/// may overlap an own INPUT deny or reject, or an own FORWARD deny of a
+/// destination network the entry diverts. A deny of the translated traffic
+/// is not this finding: the derived accept follows the explicit rules, so
+/// that deny wins. A FORWARD drop of a Docker publication matches the
+/// conntrack original, which an own translation keeps, and is not diverted.
+pub(super) fn own_nat_deny_bypasses(
+    operations: &[PlanOperation],
+    ruleset: &ForeignRuleset,
+) -> Vec<ConflictDiagnostic> {
+    let family = AddressFamily::Ipv4;
+    // This host's local addresses (unknown: every address).
+    let local = ruleset
+        .local_sources
+        .as_ref()
+        .and_then(|sources| sources.of(family).ok())
+        .filter(|local| !local.is_empty())
+        .map_or_else(|| vec![any_network(family)], normalize_networks);
+    let ports_of = |scope: &PortScope| match scope {
+        PortScope::Specific(ranges) if !ranges.is_empty() => normalize_ports(
+            ranges
+                .iter()
+                .map(|range| (range.start.min(range.end), range.start.max(range.end)))
+                .collect(),
+        ),
+        _ => vec![(0, u16::MAX)],
+    };
+    let sources = |subnets: &[ipnet::IpNet]| {
+        let filtered = subnets
+            .iter()
+            .filter(|network| network_family(network) == family)
+            .copied()
+            .collect::<Vec<_>>();
+        if filtered.is_empty() {
+            vec![any_network(family)]
+        } else {
+            normalize_networks(filtered)
+        }
+    };
+    let mut findings = Vec::new();
+    for nat in operations {
+        let PlanOperation::EnsureTranslation {
+            nat_id,
+            chain: crate::NatChain::Dstnat,
+            source_interfaces: nat_interfaces,
+            source_subnets: nat_sources,
+            destination_local,
+            destination_subnets: nat_destinations,
+            protocol: Some(nat_protocol),
+            ports: nat_ports,
+            ..
+        } = nat
+        else {
+            continue;
+        };
+        let nat_daddr = if *destination_local {
+            local.clone()
+        } else if nat_destinations.is_empty() {
+            vec![any_network(family)]
+        } else {
+            normalize_networks(nat_destinations.clone())
+        };
+        for deny in operations {
+            let PlanOperation::EnsureRule {
+                rule_id,
+                action: Action::Deny | Action::Reject,
+                path: path @ (PacketPath::Input | PacketPath::Forward),
+                family: AddressFamily::Ipv4,
+                protocol,
+                ports,
+                source_subnets,
+                source_interfaces,
+                destination_subnets,
+                host_address,
+                ..
+            } = deny
+            else {
+                continue;
+            };
+            if protocol != nat_protocol {
+                continue;
+            }
+            let deny_daddr = match path {
+                PacketPath::Input if !destination_subnets.is_empty() => {
+                    normalize_networks(destination_subnets.to_vec())
+                }
+                PacketPath::Input => match host_address.as_ref() {
+                    Some(address) if address.is_ipv4() => vec![ipnet::IpNet::from(*address)],
+                    _ => local.clone(),
+                },
+                _ if !destination_subnets.is_empty() => {
+                    normalize_networks(destination_subnets.to_vec())
+                }
+                // A publication drop matches the conntrack original.
+                _ => continue,
+            };
+            let overlap = !intersect_networks(&nat_daddr, &deny_daddr).is_empty()
+                && !intersect_ports(&ports_of(nat_ports), &ports_of(ports)).is_empty()
+                && !intersect_networks(&sources(nat_sources), &sources(source_subnets)).is_empty()
+                && interface_set(nat_interfaces).intersects(&interface_set(source_interfaces));
+            if overlap {
+                findings.push(ConflictDiagnostic {
+                    notes: Vec::new(),
+                    code: "own_translation_bypass".into(),
+                    detail: format!(
+                        "deny rule {rule_id} ({path:?}) may be bypassed by ManyFW NAT entry {nat_id}: the entry translates traffic the deny names on PREROUTING, before ManyFW's {path:?} chain decides it, so the deny would see the translated destination instead; change the policy so that NAT entry is provably disjoint from the denied traffic"
+                    ),
+                });
+            }
+        }
+    }
+    findings
+}
+
+fn interface_set(selectors: &[InterfaceSelector]) -> NameSet {
+    if selectors.is_empty()
+        || selectors
+            .iter()
+            .any(|selector| !matches!(selector, InterfaceSelector::Exact(_)))
+    {
+        return NameSet::AllExcept(BTreeSet::new());
+    }
+    NameSet::Only(
+        selectors
+            .iter()
+            .filter_map(|selector| match selector {
+                InterfaceSelector::Exact(name) => Some(name.clone()),
+                InterfaceSelector::Glob(_) => None,
+            })
+            .collect(),
+    )
+}
+
+/// What one ManyFW NAT entry matches, for the collision search.
+struct OwnMatch {
+    protocol: Option<crate::Protocol>,
+    /// `None`: every port.
+    ports: Option<Vec<(u16, u16)>>,
+    saddr: Vec<ipnet::IpNet>,
+    daddr: Vec<ipnet::IpNet>,
+    iif: NameSet,
+    oif: NameSet,
+    /// A dstnat entry collides by protocol and port only.
+    dstnat: bool,
+}
+
+impl OwnMatch {
+    /// Whether `condition` provably excludes every packet this entry
+    /// matches. Anything it cannot decide excludes nothing.
+    fn excluded_by(&self, condition: &Condition) -> bool {
+        let addresses = |own: &[ipnet::IpNet], negated: bool, networks: &[ipnet::IpNet]| {
+            if networks.is_empty() {
+                return false;
+            }
+            let families = networks.iter().map(network_family).collect::<BTreeSet<_>>();
+            if families.len() > 1 {
+                return false;
+            }
+            if !families.contains(&AddressFamily::Ipv4) {
+                // The implied IPv6 dependency fails whatever the operator.
+                return true;
+            }
+            let listed = normalize_networks(networks.to_vec());
+            if negated {
+                subtract_networks(own, &listed).is_empty()
+            } else {
+                intersect_networks(own, &listed).is_empty()
+            }
+        };
+        let names = |own: &NameSet, negated: bool, listed: &[String]| {
+            if listed.is_empty() {
+                return false;
+            }
+            let listed = listed.iter().cloned().collect::<BTreeSet<_>>();
+            let (inside, outside) = own.split(&listed);
+            if negated {
+                outside.is_none()
+            } else {
+                inside.is_none()
+            }
+        };
+        match condition {
+            Condition::Family(family) => *family != AddressFamily::Ipv4,
+            Condition::Protocol { negated, protocols } => {
+                let Some(protocol) = self.protocol else {
+                    return false;
+                };
+                if protocols.is_empty()
+                    || protocols.iter().any(|value| value.starts_with(['@', '$']))
+                {
+                    return false;
+                }
+                let own = protocol_name(protocol);
+                let member = protocols
+                    .iter()
+                    .any(|value| normalize_protocol(value) == Some(own));
+                // Only known transports exclude: an unknown name or an
+                // extension header may still be this protocol.
+                let all_known = protocols
+                    .iter()
+                    .all(|value| normalize_protocol(value).is_some());
+                if *negated {
+                    member
+                } else {
+                    !member && all_known
+                }
+            }
+            Condition::DestinationPort { negated, ranges } => {
+                let Some(own) = &self.ports else {
+                    return false;
+                };
+                if ranges.is_empty() {
+                    return false;
+                }
+                let listed = normalize_ports(
+                    ranges
+                        .iter()
+                        .map(|range| (range.start.min(range.end), range.start.max(range.end)))
+                        .collect(),
+                );
+                if *negated {
+                    subtract_ports(own, &listed).is_empty()
+                } else {
+                    intersect_ports(own, &listed).is_empty()
+                }
+            }
+            // A dstnat entry collides with any translation of its protocol
+            // and port, whatever addresses and interfaces either names; only
+            // an address of the other family rules a rule out.
+            Condition::SourceAddress { negated, networks } => {
+                if self.dstnat {
+                    return !networks.is_empty()
+                        && networks.iter().all(|network| !network.addr().is_ipv4());
+                }
+                addresses(&self.saddr, *negated, networks)
+            }
+            Condition::DestinationAddress { negated, networks } => {
+                if self.dstnat {
+                    return !networks.is_empty()
+                        && networks.iter().all(|network| !network.addr().is_ipv4());
+                }
+                addresses(&self.daddr, *negated, networks)
+            }
+            Condition::InputInterface {
+                negated,
+                names: listed,
+            } => !self.dstnat && names(&self.iif, *negated, listed),
+            Condition::OutputInterface {
+                negated,
+                names: listed,
+            } => !self.dstnat && names(&self.oif, *negated, listed),
+            Condition::ConntrackState { .. }
+            | Condition::DestinationType { .. }
+            | Condition::Opaque { .. } => false,
+        }
+    }
 }
 
 #[cfg(test)]

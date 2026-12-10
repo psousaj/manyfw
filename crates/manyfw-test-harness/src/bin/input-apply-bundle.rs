@@ -130,6 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 action: Action::Deny,
                 priority: 10,
             }],
+            nat: Vec::new(),
         },
         observation: snapshot,
         backend: BackendCapabilityObservation {
@@ -164,6 +165,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rules: Vec::new(),
                 ruleset: None,
                 limitations: Vec::new(),
+                owned_table: None,
+                hooks_without_foreign_chains: Vec::new(),
             },
             family_limitations: Default::default(),
             capabilities: BackendCapabilities {

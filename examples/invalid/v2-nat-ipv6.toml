@@ -1,0 +1,14 @@
+# NAT is IPv4-only in this release.
+version = 2
+default_action = "allow"
+
+[[nat]]
+id = "v6-forward"
+chain = "dstnat"
+action = "dnat"
+source = "any"
+destination = "host:self"
+protocol = "tcp"
+ports = [80]
+to_address = "2001:db8::2"
+priority = 10

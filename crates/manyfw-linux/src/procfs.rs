@@ -144,6 +144,9 @@ pub(crate) fn interfaces(sys_root: &Path) -> Result<Vec<NetworkInterface>, HostS
                 }
             }),
             operational_state: state(&read(&dir.join("operstate")).unwrap_or_default()),
+            // sysfs does not name the link kind; a bridge correlation needs
+            // the netlink reader.
+            kind: None,
         });
     }
     Ok(records)

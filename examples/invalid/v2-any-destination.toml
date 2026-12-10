@@ -1,0 +1,15 @@
+# The bare selector any is a destination only for a host: source.
+version = 2
+default_action = "deny"
+
+[zones.lan]
+interfaces = ["eth0"]
+
+[[rules]]
+id = "lan-anywhere"
+source = "zone:lan"
+destination = "any"
+protocol = "tcp"
+ports = [443]
+action = "allow"
+priority = 10

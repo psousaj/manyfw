@@ -29,6 +29,7 @@ fn input(capability: CapabilityState) -> PlannerInput {
             action: Action::Allow,
             priority: 10,
         }],
+        nat: Vec::new(),
     };
     let observation = BackendObservation {
         backend: BackendKind::Nftables,
@@ -60,6 +61,8 @@ fn input(capability: CapabilityState) -> PlannerInput {
         rules: Vec::new(),
         ruleset: None,
         limitations: Vec::new(),
+        owned_table: None,
+        hooks_without_foreign_chains: Vec::new(),
     };
     let capabilities = crate::fixtures::capabilities(capability);
     PlannerInput {
@@ -662,6 +665,10 @@ fn attach_docker_endpoint(input: &mut PlannerInput, mechanism: docker::Publicati
     docker_observation
         .containers
         .push(docker::ContainerObservation {
+            netns: None,
+            netns_gap: None,
+            names: Vec::new(),
+            addresses: Vec::new(),
             logical_identity: Some(docker::LogicalIdentity {
                 value: "docker:web".into(),
                 source: docker::IdentitySource::ManyfwLabel,
@@ -728,6 +735,10 @@ fn planner_golden_input(name: &str) -> PlannerInput {
             docker_observation
                 .containers
                 .push(docker::ContainerObservation {
+                    netns: None,
+                    netns_gap: None,
+                    names: Vec::new(),
+                    addresses: Vec::new(),
                     logical_identity: Some(docker::LogicalIdentity {
                         value: "docker:web".into(),
                         source: docker::IdentitySource::ManyfwLabel,
@@ -793,13 +804,25 @@ fn planner_golden_input(name: &str) -> PlannerInput {
                     priority: Some(0),
                     present: CapabilityState::Supported,
                 }];
-                observation.resources = vec![ResourceObservation {
-                    name: "manyfw-input-v4".into(),
-                    ownership: Ownership::Manyfw,
-                    path: PacketPath::Input,
-                    family: AddressFamily::Ipv4,
-                    hook: Some(Hook::Input),
-                }];
+                // ManyFW's INPUT chain holds both families: a deny default
+                // closes INPUT for both (owner decision, 2026-12-09), so the
+                // observation names both, as every other golden does.
+                observation.resources = vec![
+                    ResourceObservation {
+                        name: "manyfw-input-v4".into(),
+                        ownership: Ownership::Manyfw,
+                        path: PacketPath::Input,
+                        family: AddressFamily::Ipv4,
+                        hook: Some(Hook::Input),
+                    },
+                    ResourceObservation {
+                        name: "manyfw-input-v6".into(),
+                        ownership: Ownership::Manyfw,
+                        path: PacketPath::Input,
+                        family: AddressFamily::Ipv6,
+                        hook: Some(Hook::Input),
+                    },
+                ];
             } else {
                 observation.hooks = vec![
                     HookObservation {
@@ -1073,6 +1096,8 @@ fn observation_set_conversion_carries_partial_coverage_and_conservative_states()
             rules: Vec::new(),
             ruleset: None,
             limitations: vec![],
+            owned_table: None,
+            hooks_without_foreign_chains: Vec::new(),
         }],
         complete: CapabilityState::Unknown,
         family_completeness: BTreeMap::from([
@@ -1167,6 +1192,8 @@ fn complete_observations_distinguish_supported_and_absent_hooks() {
             rules: Vec::new(),
             ruleset: None,
             limitations: Vec::new(),
+            owned_table: None,
+            hooks_without_foreign_chains: Vec::new(),
         }],
         complete: CapabilityState::Supported,
         family_completeness: BTreeMap::new(),
@@ -1243,10 +1270,31 @@ fn unavailable_ipv6_observation_does_not_taint_ipv4_capability() {
     candidate.capabilities.actions = CapabilityState::Supported;
     candidate.capabilities.interface_matching = CapabilityState::Supported;
     fixture.backend = candidate;
+    // An IPv4-only policy with an allow default is planned: the unavailable
+    // IPv6 observation does not taint IPv4.
+    let mut allow = fixture.clone();
+    allow.policy.default_action = Action::Allow;
     assert_eq!(
-        Planner::plan(&fixture).applicability,
+        Planner::plan(&allow).applicability,
         PlanApplicability::Applicable
     );
+    // A deny default closes INPUT for both families (owner decision,
+    // 2026-12-09), so the family the host cannot enforce is refused with the
+    // same capability and limitation a rule of that family meets, never
+    // silently skipped.
+    let denied = Planner::plan(&fixture);
+    let reasons = blocked_reasons(&denied);
+    assert!(
+        reasons.contains(&BlockReason::Capability {
+            name: "ipv6".into(),
+            state: CapabilityState::Unknown
+        }),
+        "{reasons:?}"
+    );
+    assert!(reasons.iter().any(|reason| matches!(
+        reason,
+        BlockReason::ObservationIncomplete { detail } if detail.contains("permission denied")
+    )));
 }
 
 #[test]
@@ -1324,6 +1372,7 @@ fn default_action_without_rules_is_scoped_or_blocks_when_scope_is_unknown() {
     assert!(explanation.contains("established/related"));
     assert!(explanation.contains("loopback ingress"));
     assert!(explanation.contains("ICMPv6 neighbor discovery/router advertisements"));
+    assert!(explanation.contains("DHCPv6 server replies from link-local addresses"));
 
     input.backend.observation.resources.clear();
     let plan = Planner::plan(&input);
@@ -2916,4 +2965,2073 @@ fn packet_suite_local_sources_note_matches_the_planner() {
         .strip_suffix(&note)
         .unwrap_or_else(|| panic!("{detail}"));
     assert!(!base.contains(" ["), "{detail}");
+}
+
+// Policy schema v2. Stage 1 parsed it and blocked every v2-only shape;
+// stage 2 plans INPUT and FORWARD (ADR-0007 4.3-4.5) and keeps blocking the
+// shapes of stages 3-5, while v1 plans keep every v1 refusal.
+
+const PLANNER_GOLDEN_SCENARIOS: [&str; 17] = [
+    "host-only",
+    "nft-runtime-missing-nf-tables",
+    "nft-runtime-missing-binary",
+    "nft-runtime-old",
+    "docker-iptables",
+    "docker-iptables-without-docker-user",
+    "docker-native-nftables",
+    "docker-unknown-firewall-mode",
+    "docker-userland-proxy",
+    "mixed-managers",
+    "conflicting-hook-priorities",
+    "unknown-capability",
+    "foreign-drop-v4-before",
+    "foreign-drop-v4-after",
+    "foreign-drop-v6",
+    "foreign-drop-possible",
+    "foreign-drop-redundant",
+];
+
+fn blocked_reasons(plan: &DiagnosticPlan) -> Vec<BlockReason> {
+    match &plan.applicability {
+        PlanApplicability::Applicable => Vec::new(),
+        PlanApplicability::Blocked { reasons } => reasons.clone(),
+    }
+}
+
+/// The input with every host id that schema v2 does not resolve renamed to
+/// `host:self`, which v1 plans exactly like any other generic host id.
+fn with_v2_host_ids(mut input: PlannerInput) -> PlannerInput {
+    for rule in &mut input.policy.rules {
+        if let Selector::Host(id) = &mut rule.destination {
+            if !id.starts_with("local-address:") {
+                *id = "self".into();
+            }
+        }
+    }
+    input
+}
+
+fn connection_states(plan: &DiagnosticPlan) -> BTreeSet<(PacketPath, AddressFamily)> {
+    plan.operations
+        .iter()
+        .filter_map(|operation| match operation {
+            PlanOperation::ConnectionState { path, family, .. } => Some((*path, *family)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn without_connection_state(plan: &DiagnosticPlan) -> Vec<PlanOperation> {
+    plan.operations
+        .iter()
+        .filter(|operation| !matches!(operation, PlanOperation::ConnectionState { .. }))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn v2_allow_default_plans_v1_shapes_with_v1_rules_plus_connection_state() {
+    let mut compared_applicable = 0;
+    for name in PLANNER_GOLDEN_SCENARIOS {
+        let mut v1 = with_v2_host_ids(planner_golden_input(name));
+        v1.policy.default_action = Action::Allow;
+        let mut v2 = v1.clone();
+        v2.policy.version = 2;
+        let v1_plan = Planner::plan(&v1);
+        let v2_plan = Planner::plan(&v2);
+        // The same rules and defaults, in the same order...
+        assert_eq!(
+            without_connection_state(&v2_plan),
+            v1_plan.operations,
+            "{name}"
+        );
+        // ...each chain scope with its connection state (RouterOS order),
+        // which v1 plans never have.
+        let scopes = v1_plan
+            .operations
+            .iter()
+            .filter_map(super::operation_scope)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(connection_states(&v2_plan), scopes, "{name}");
+        assert!(connection_states(&v1_plan).is_empty(), "{name}");
+        // The same refusals, except that v2's generated connection state
+        // also requires conntrack (and the input loopback exception
+        // interface matching), which v1's rules alone may not.
+        let generated = |reason: &BlockReason| {
+            matches!(reason, BlockReason::Capability { name, .. }
+                if name == "conntrack" || name == "interface_matching")
+        };
+        let without_generated = |plan: &DiagnosticPlan| {
+            blocked_reasons(plan)
+                .into_iter()
+                .filter(|reason| !generated(reason))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            without_generated(&v2_plan),
+            without_generated(&v1_plan),
+            "{name}"
+        );
+        let conntrack = v2.backend.capabilities.conntrack;
+        assert_eq!(
+            blocked_reasons(&v2_plan).contains(&BlockReason::Capability {
+                name: "conntrack".into(),
+                state: conntrack,
+            }),
+            !scopes.is_empty() && !conntrack.is_supported(),
+            "{name}"
+        );
+        let without_generated_unknowns = |plan: &DiagnosticPlan| {
+            plan.unknowns
+                .iter()
+                .filter(|unknown| {
+                    *unknown != "capability conntrack is unknown"
+                        && *unknown != "capability interface_matching is unknown"
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            without_generated_unknowns(&v2_plan),
+            without_generated_unknowns(&v1_plan),
+            "{name}"
+        );
+        if v1_plan.applicability == PlanApplicability::Applicable {
+            compared_applicable += 1;
+        }
+    }
+    assert!(compared_applicable >= 3, "{compared_applicable}");
+}
+
+fn v2_policy(rules: &str) -> NormalizedPolicy {
+    v2_policy_with("allow", "", rules)
+}
+
+fn v2_policy_with(default: &str, zones: &str, rules: &str) -> NormalizedPolicy {
+    crate::parse_and_normalize(&format!(
+        "version = 2\ndefault_action = \"{default}\"\n\n[zones.lan]\ninterfaces = [\"eth0\"]\n\n{zones}\n{rules}"
+    ))
+    .unwrap()
+    .policy
+}
+
+fn v2_rule(source: &str, destination: &str, action: &str) -> String {
+    format!(
+        "[[rules]]\nid = \"r1\"\nsource = \"{source}\"\ndestination = \"{destination}\"\nprotocol = \"tcp\"\nports = [22]\naction = \"{action}\"\npriority = 10\n"
+    )
+}
+
+fn plan_v2(policy: NormalizedPolicy) -> DiagnosticPlan {
+    let mut fixture = input(CapabilityState::Supported);
+    fixture.policy = policy;
+    Planner::plan(&fixture)
+}
+
+/// The fixture's snapshot with Docker's networks observed: `bridges` are
+/// bridge-driver networks (`name` -> its bridge), plus `host` and `none`.
+fn with_docker_networks(mut input: PlannerInput, bridges: &[(&str, &str)]) -> PlannerInput {
+    use crate::docker::{CollectionOutcome, NetworkBridge, NetworkDiscovery, NetworkObservation};
+    let mut docker = input.observation.docker();
+    let mut host = input.observation.host();
+    // Each bridge is a `bridge` link in this namespace holding its network's
+    // gateway (172.(20+i).0.1/16), so it correlates with its network.
+    let mut networks = Vec::new();
+    for (position, (name, bridge)) in bridges.iter().enumerate() {
+        let octet = 20 + position as u8;
+        let gateway: IpAddr = format!("172.{octet}.0.1").parse().unwrap();
+        let index = 100 + position as u32;
+        networks.push(NetworkObservation {
+            id: Some(format!("{name}-id")),
+            name: (*name).into(),
+            driver: "bridge".into(),
+            bridge: NetworkBridge::Interface((*bridge).into()),
+            subnets: vec![format!("172.{octet}.0.0/16").parse().unwrap()],
+            gateways: vec![gateway],
+        });
+        host.interfaces.records.push(crate::host::NetworkInterface {
+            index,
+            name: (*bridge).into(),
+            administrative_state: crate::host::InterfaceState::Up,
+            operational_state: crate::host::InterfaceState::Up,
+            kind: Some("bridge".into()),
+        });
+        host.addresses.records.push(crate::host::InterfaceAddress {
+            interface_index: Some(index),
+            interface_name: Some((*bridge).into()),
+            address: gateway,
+            prefix_length: Some(16),
+            scope: crate::host::AddressScope::Global,
+        });
+    }
+    for (name, driver) in [("host", "host"), ("none", "null")] {
+        networks.push(NetworkObservation {
+            id: None,
+            name: name.into(),
+            driver: driver.into(),
+            bridge: NetworkBridge::NotApplicable,
+            subnets: Vec::new(),
+            gateways: Vec::new(),
+        });
+    }
+    docker.networks = Some(NetworkDiscovery {
+        outcome: CollectionOutcome::Complete,
+        networks,
+    });
+    input.observation = snapshot::ObservationSnapshot::compose(docker, host);
+    // These scenarios write ManyFW's forward chain: observe its hook.
+    if !input
+        .backend
+        .observation
+        .hooks
+        .iter()
+        .any(|hook| hook.hook == Hook::Forward)
+    {
+        input.backend.observation.hooks.push(HookObservation {
+            hook: Hook::Forward,
+            priority: Some(0),
+            present: CapabilityState::Supported,
+        });
+    }
+    input
+}
+
+fn rule_operations<'a>(plan: &'a DiagnosticPlan, rule: &str) -> Vec<&'a PlanOperation> {
+    plan.operations
+        .iter()
+        .filter(|operation| {
+            matches!(operation, PlanOperation::EnsureRule { rule_id, .. } if rule_id == rule)
+        })
+        .collect()
+}
+
+#[test]
+fn v2_deny_default_plans_the_forward_default_and_its_container_bridge_exemption() {
+    let mut fixture = input(CapabilityState::Supported);
+    fixture.policy = v2_policy_with("deny", "", &v2_rule("zone:lan", "host:self", "allow"));
+    let fixture = with_docker_networks(
+        fixture,
+        &[("bridge", "docker0"), ("app_net", "br-0123456789ab")],
+    );
+    let plan = Planner::plan(&fixture);
+    assert_eq!(
+        plan.applicability,
+        PlanApplicability::Applicable,
+        "{:?}",
+        plan.unknowns
+    );
+    for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+        let resource = Some(format!(
+            "manyfw-forward-{}",
+            if family == AddressFamily::Ipv4 {
+                "v4"
+            } else {
+                "v6"
+            }
+        ));
+        assert!(
+            plan.operations
+                .contains(&PlanOperation::ForwardIngressExemption {
+                    // Each exempted bridge with its correlated link.
+                    bridge_links: vec![
+                        crate::backend::BridgeLink {
+                            name: "br-0123456789ab".into(),
+                            ifindex: 101,
+                        },
+                        crate::backend::BridgeLink {
+                            name: "docker0".into(),
+                            ifindex: 100,
+                        },
+                    ],
+                    family,
+                    interfaces: vec!["br-0123456789ab".into(), "docker0".into(), "lo".into()],
+                    managed_resource: resource.clone(),
+                })
+        );
+        assert!(plan.operations.contains(&PlanOperation::SetManagedDefault {
+            action: Action::Deny,
+            path: PacketPath::Forward,
+            family,
+            managed_resource: resource,
+        }));
+        assert!(connection_states(&plan).contains(&(PacketPath::Forward, family)));
+        assert!(connection_states(&plan).contains(&(PacketPath::Input, family)));
+    }
+    // The input default is the v1 one.
+    assert!(plan.operations.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::SetManagedDefault {
+            action: Action::Deny,
+            path: PacketPath::Input,
+            ..
+        }
+    )));
+    crate::transaction::TransactionPlan::from_planner_input(
+        &fixture,
+        "tx".into(),
+        "domain".into(),
+        "fingerprint".into(),
+        10,
+    )
+    .unwrap();
+}
+
+#[test]
+fn v2_forward_default_refuses_unresolvable_container_bridges() {
+    let base = || {
+        let mut fixture = input(CapabilityState::Supported);
+        fixture.policy = v2_policy_with("deny", "", &v2_rule("zone:lan", "host:self", "allow"));
+        fixture
+    };
+    let exemption_refused = |fixture: &PlannerInput| {
+        let plan = Planner::plan(fixture);
+        assert!(
+            blocked_reasons(&plan).iter().any(|reason| matches!(
+                reason,
+                BlockReason::Unknown { detail } if detail.contains("exemption for container traffic cannot be planned")
+            )),
+            "{:?}",
+            plan.applicability
+        );
+        assert!(!plan.operations.iter().any(|operation| matches!(
+            operation,
+            PlanOperation::SetManagedDefault {
+                path: PacketPath::Forward,
+                ..
+            } | PlanOperation::ForwardIngressExemption { .. }
+        )));
+    };
+    // Docker's containers observed, its networks not.
+    exemption_refused(&base());
+    // A network whose bridge cannot be resolved.
+    let mut unresolved = with_docker_networks(base(), &[("bridge", "docker0")]);
+    let mut docker = unresolved.observation.docker();
+    docker
+        .networks
+        .as_mut()
+        .unwrap()
+        .networks
+        .push(crate::docker::NetworkObservation {
+            id: None,
+            name: "plugin".into(),
+            driver: "weave".into(),
+            bridge: crate::docker::NetworkBridge::Unresolved(
+                "driver \"weave\" has no known host bridge".into(),
+            ),
+            subnets: Vec::new(),
+            gateways: Vec::new(),
+        });
+    unresolved.observation =
+        snapshot::ObservationSnapshot::compose(docker, unresolved.observation.host());
+    exemption_refused(&unresolved);
+    // Docker unavailable, but an interface looks like a Docker bridge.
+    let docker_down = |interfaces: &[&str]| {
+        let mut fixture = base();
+        let mut docker = fixture.observation.docker();
+        docker.outcome = crate::docker::CollectionOutcome::Unavailable;
+        docker.completeness = crate::docker::Completeness::Unavailable;
+        let mut host = fixture.observation.host();
+        host.interfaces.records = interfaces
+            .iter()
+            .enumerate()
+            .map(|(index, name)| crate::host::NetworkInterface {
+                index: index as u32 + 1,
+                name: (*name).into(),
+                administrative_state: crate::host::InterfaceState::Up,
+                operational_state: crate::host::InterfaceState::Up,
+                kind: None,
+            })
+            .collect();
+        fixture.observation = snapshot::ObservationSnapshot::compose(docker, host);
+        fixture
+    };
+    exemption_refused(&docker_down(&["lo", "eth0", "docker0"]));
+    exemption_refused(&docker_down(&["lo", "eth0", "br-0123456789ab"]));
+    // A host without Docker exempts only `lo`.
+    let plan = Planner::plan(&docker_down(&["lo", "eth0"]));
+    assert!(plan.operations.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::ForwardIngressExemption { interfaces, .. } if interfaces == &["lo".to_owned()]
+    )));
+}
+
+/// A host whose local sources are known: `addresses`, a local table, and
+/// non-local bind off.
+fn with_known_local_sources(mut input: PlannerInput, addresses: &[&str]) -> PlannerInput {
+    use crate::host::{IpFamily, NetworkRoute, RouteType};
+    let mut host = input.observation.host();
+    for address in addresses {
+        let address: IpAddr = address.parse().unwrap();
+        host.addresses.records.push(crate::host::InterfaceAddress {
+            interface_index: Some(2),
+            interface_name: Some("eth0".into()),
+            address,
+            prefix_length: Some(if address.is_ipv4() { 24 } else { 64 }),
+            scope: crate::host::AddressScope::Global,
+        });
+    }
+    for (destination, family, prefix) in [
+        ("127.0.0.0", IpFamily::Ipv4, 8),
+        ("::1", IpFamily::Ipv6, 128),
+    ] {
+        host.routes.records.push(NetworkRoute {
+            family,
+            destination: destination.parse().unwrap(),
+            prefix_length: prefix,
+            gateway: None,
+            interface_index: None,
+            interface_name: None,
+            table: Some(255),
+            metric: None,
+            route_type: RouteType::Local,
+        });
+    }
+    host.nonlocal_bind = nonlocal_bind("0", "0");
+    input.observation = snapshot::ObservationSnapshot::compose(input.observation.docker(), host);
+    input
+}
+
+#[test]
+fn v2_cidr_destination_is_forward_plus_input_when_it_may_hold_a_local_source() {
+    let policy = v2_policy(&v2_rule("zone:lan", "cidr:198.51.100.0/24", "allow"));
+    let mut fixture = input(CapabilityState::Supported);
+    fixture.policy = policy;
+    let remote = Planner::plan(&with_known_local_sources(fixture.clone(), &["192.0.2.1"]));
+    let operations = rule_operations(&remote, "r1");
+    // The destination holds no local source: FORWARD only, both families
+    // the source (an interface-only zone) may carry, IPv4 only here.
+    assert_eq!(operations.len(), 1, "{operations:#?}");
+    assert!(matches!(
+        operations[0],
+        PlanOperation::EnsureRule {
+            path: PacketPath::Forward,
+            family: AddressFamily::Ipv4,
+            action: Action::Allow,
+            destination_subnets,
+            destination_interfaces,
+            ..
+        } if **destination_subnets == ["198.51.100.0/24".parse::<ipnet::IpNet>().unwrap()]
+            && destination_interfaces.is_empty()
+    ));
+    // A destination holding one of this host's addresses: INPUT too.
+    let local = Planner::plan(&with_known_local_sources(
+        fixture.clone(),
+        &["198.51.100.7"],
+    ));
+    let paths = rule_operations(&local, "r1")
+        .iter()
+        .filter_map(|operation| match operation {
+            PlanOperation::EnsureRule {
+                path,
+                destination_subnets,
+                destination_interfaces,
+                ..
+            } => Some((
+                *path,
+                (**destination_subnets).clone(),
+                (**destination_interfaces).clone(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        vec![
+            (
+                PacketPath::Forward,
+                vec!["198.51.100.0/24".parse().unwrap()],
+                Vec::new()
+            ),
+            (
+                PacketPath::Input,
+                vec!["198.51.100.0/24".parse().unwrap()],
+                Vec::new()
+            ),
+        ]
+    );
+    // Unknown local sources: INPUT too.
+    let unknown = Planner::plan(&fixture);
+    assert_eq!(rule_operations(&unknown, "r1").len(), 2);
+}
+
+#[test]
+fn v2_zone_destinations_match_their_interfaces_on_forward_only_and_need_subnets() {
+    let zones = "[zones.wan]\ninterfaces = [\"eth1\"]\nsubnets = [\"203.0.113.0/24\"]\n\n[zones.ifonly]\ninterfaces = [\"eth2\"]\n";
+    let mut fixture = input(CapabilityState::Supported);
+    fixture.policy = v2_policy_with("allow", zones, &v2_rule("zone:lan", "zone:wan", "deny"));
+    let plan = Planner::plan(&with_known_local_sources(fixture.clone(), &["203.0.113.1"]));
+    let paths = rule_operations(&plan, "r1")
+        .iter()
+        .filter_map(|operation| match operation {
+            PlanOperation::EnsureRule {
+                path,
+                destination_interfaces,
+                ..
+            } => Some((*path, (**destination_interfaces).clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        vec![
+            (
+                PacketPath::Forward,
+                vec![InterfaceSelector::Exact("eth1".into())]
+            ),
+            (PacketPath::Input, Vec::new()),
+        ]
+    );
+    // ADR-0007 4.3: an interface-only destination zone is refused.
+    fixture.policy = v2_policy_with("allow", zones, &v2_rule("zone:lan", "zone:ifonly", "deny"));
+    let plan = Planner::plan(&fixture);
+    assert!(rule_operations(&plan, "r1").is_empty());
+    assert!(blocked_reasons(&plan).iter().any(|reason| matches!(
+        reason,
+        BlockReason::Unknown { detail } if detail.contains("lists only interfaces") && detail.contains("4.3")
+    )));
+}
+
+#[test]
+fn v2_any_source_matches_every_source_of_both_families() {
+    let plan = plan_v2(v2_policy(&v2_rule("any", "host:self", "allow")));
+    let families = rule_operations(&plan, "r1")
+        .iter()
+        .filter_map(|operation| match operation {
+            PlanOperation::EnsureRule {
+                family,
+                source_subnets,
+                source_interfaces,
+                path: PacketPath::Input,
+                ..
+            } if source_subnets.is_empty() && source_interfaces.is_empty() => Some(*family),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(families, vec![AddressFamily::Ipv4, AddressFamily::Ipv6]);
+}
+
+#[test]
+fn v2_docker_allow_is_a_forward_allow_naming_the_container_bridge() {
+    let mut fixture = planner_golden_input("docker-native-nftables");
+    fixture.policy.version = 2;
+    fixture.policy.default_action = Action::Allow;
+    fixture.policy.rules[0].action = Action::Allow;
+    let without_networks = Planner::plan(&fixture);
+    let fixture = with_docker_networks(
+        fixture,
+        &[("bridge", "docker0"), ("web_net", "br-0123456789ab")],
+    );
+    let plan = Planner::plan(&fixture);
+    let forward = rule_operations(&plan, "r1")
+        .into_iter()
+        .filter(|operation| {
+            matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    path: PacketPath::Forward,
+                    ..
+                }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(!forward.is_empty());
+    for operation in &forward {
+        let PlanOperation::EnsureRule {
+            action,
+            destination_interfaces,
+            container_targets,
+            ..
+        } = operation
+        else {
+            unreachable!()
+        };
+        assert_eq!(*action, Action::Allow);
+        assert!(!container_targets.is_empty());
+        assert!(!destination_interfaces.is_empty(), "{operation:?}");
+    }
+    // Without Docker's networks the bridge cannot be resolved: the allow is
+    // refused, never planned without it (#65 stage-2 audit).
+    assert!(
+        !rule_operations(&without_networks, "r1")
+            .iter()
+            .any(|operation| matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    path: PacketPath::Forward,
+                    ..
+                }
+            ))
+    );
+    assert!(blocked_reasons(&without_networks).iter().any(|reason| matches!(
+        reason,
+        BlockReason::Unknown { detail } if detail.contains("cannot be resolved from Docker's networks")
+    )));
+    // A bridge that does not correlate with its link (here: the link is not
+    // a bridge) is unresolved too.
+    let mut not_a_bridge = fixture.clone();
+    let mut host = not_a_bridge.observation.host();
+    for interface in &mut host.interfaces.records {
+        if interface.name == "docker0" {
+            interface.kind = Some("veth".into());
+        }
+    }
+    not_a_bridge.observation =
+        snapshot::ObservationSnapshot::compose(not_a_bridge.observation.docker(), host);
+    assert!(
+        rule_operations(&Planner::plan(&not_a_bridge), "r1")
+            .iter()
+            .all(|operation| !matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    path: PacketPath::Forward,
+                    ..
+                }
+            ))
+    );
+    // A drop never names one: a container moved to another network cannot
+    // escape it.
+    let mut deny = fixture.clone();
+    deny.policy.rules[0].action = Action::Deny;
+    assert!(rule_operations(&Planner::plan(&deny), "r1").iter().all(|operation| matches!(
+        operation,
+        PlanOperation::EnsureRule { destination_interfaces, .. } if destination_interfaces.is_empty()
+    )));
+}
+
+#[test]
+fn v2_docker_allow_to_a_host_network_container_is_refused() {
+    // A host-network container listens on this host's addresses: the allow
+    // would be host-wide, with no evidence of which listeners are its own.
+    let mut fixture = input(CapabilityState::Supported);
+    fixture.policy = v2_policy(&v2_rule("zone:lan", "docker:hostnet", "allow"));
+    let mut docker = fixture.observation.docker();
+    docker.containers = vec![host_network_container()];
+    fixture.observation =
+        snapshot::ObservationSnapshot::compose(docker, fixture.observation.host());
+    let plan = Planner::plan(&fixture);
+    assert!(rule_operations(&plan, "r1").is_empty());
+    assert!(
+        blocked_reasons(&plan).iter().any(|reason| matches!(
+            reason,
+            BlockReason::Unknown { detail }
+                if detail.contains("host network namespace") && detail.contains("host:self")
+        )),
+        "{:?}",
+        plan.applicability
+    );
+}
+
+/// A rule whose protocol and source share no family matches nothing: it is
+/// refused, never planned without a source match (#65 stage-2 audit).
+#[test]
+fn protocol_and_source_families_are_intersected_before_planning() {
+    let zones = "[zones.v4only]\nsubnets = [\"192.0.2.0/24\"]\n\n[zones.v6only]\nsubnets = [\"2001:db8::/64\"]\n\n[zones.v4if]\ninterfaces = [\"eth1\"]\nsubnets = [\"192.0.2.0/24\"]\n\n[zones.dual]\nsubnets = [\"192.0.2.0/24\", \"2001:db8::/64\"]\n";
+    let rule = |source: &str, protocol: &str| {
+        format!(
+            "[[rules]]\nid = \"r1\"\nsource = \"{source}\"\ndestination = \"host:self\"\nprotocol = \"{protocol}\"\naction = \"allow\"\npriority = 10\n"
+        )
+    };
+    let families = |plan: &DiagnosticPlan| {
+        rule_operations(plan, "r1")
+            .iter()
+            .map(|operation| match operation {
+                PlanOperation::EnsureRule {
+                    family,
+                    source_subnets,
+                    ..
+                } => {
+                    // Every planned family carries a source match of it.
+                    assert!(
+                        !source_subnets.is_empty()
+                            && source_subnets
+                                .iter()
+                                .all(|net| net.addr().is_ipv4() == (*family == AddressFamily::Ipv4)),
+                        "{operation:?}"
+                    );
+                    *family
+                }
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>()
+    };
+    // ICMPv6 from IPv4-only subnets, and ICMP from IPv6-only ones (with or
+    // without interfaces): no family in common, refused.
+    for (source, protocol) in [
+        ("zone:v4only", "icmpv6"),
+        ("zone:v4if", "icmpv6"),
+        ("zone:v6only", "icmp"),
+    ] {
+        let plan = plan_v2(v2_policy_with("allow", zones, &rule(source, protocol)));
+        assert!(
+            rule_operations(&plan, "r1").is_empty(),
+            "{source} {protocol}"
+        );
+        assert!(
+            blocked_reasons(&plan).iter().any(|reason| matches!(
+                reason,
+                BlockReason::Unknown { detail } if detail.contains("share no address family")
+            )),
+            "{source} {protocol}: {:?}",
+            plan.applicability
+        );
+    }
+    // The family both share is planned, restricted to its subnets.
+    let plan = plan_v2(v2_policy_with("allow", zones, &rule("zone:dual", "icmpv6")));
+    assert_eq!(families(&plan), vec![AddressFamily::Ipv6]);
+    let plan = plan_v2(v2_policy_with("allow", zones, &rule("zone:dual", "icmp")));
+    assert_eq!(families(&plan), vec![AddressFamily::Ipv4]);
+    // TCP spans both families, but a source with IPv4 subnets only has no
+    // IPv6 source: IPv4 alone.
+    let plan = plan_v2(v2_policy_with(
+        "allow",
+        zones,
+        &v2_rule("zone:v4if", "host:self", "allow"),
+    ));
+    assert_eq!(families(&plan), vec![AddressFamily::Ipv4]);
+    // A source without subnets has no subnet constraint: both families.
+    let plan = plan_v2(v2_policy_with("allow", zones, &rule("zone:lan", "icmpv6")));
+    assert!(rule_operations(&plan, "r1").iter().all(|operation| matches!(
+        operation,
+        PlanOperation::EnsureRule { family: AddressFamily::Ipv6, source_subnets, source_interfaces, .. }
+            if source_subnets.is_empty() && !source_interfaces.is_empty()
+    )));
+    assert!(!rule_operations(&plan, "r1").is_empty());
+}
+
+/// The generated v2 operations need the capabilities their matches use, as
+/// explicit rules do: conntrack for connection state, interface matching for
+/// the input loopback exception and the forward exemption.
+#[test]
+fn v2_generated_operations_require_conntrack_and_interface_matching() {
+    let base = || {
+        let mut fixture = input(CapabilityState::Supported);
+        fixture.policy = v2_policy_with(
+            "deny",
+            "[zones.peer]\nsubnets = [\"192.0.2.0/24\"]\n",
+            &v2_rule("zone:peer", "host:self", "allow"),
+        );
+        with_docker_networks(fixture, &[("bridge", "docker0")])
+    };
+    assert_eq!(
+        Planner::plan(&base()).applicability,
+        PlanApplicability::Applicable
+    );
+    for (name, state) in [
+        ("conntrack", CapabilityState::Unknown),
+        ("conntrack", CapabilityState::Unsupported),
+        ("interface_matching", CapabilityState::Unknown),
+        ("interface_matching", CapabilityState::Unsupported),
+    ] {
+        let mut fixture = base();
+        match name {
+            "conntrack" => fixture.backend.capabilities.conntrack = state,
+            _ => fixture.backend.capabilities.interface_matching = state,
+        }
+        let plan = Planner::plan(&fixture);
+        assert!(
+            blocked_reasons(&plan).contains(&BlockReason::Capability {
+                name: name.into(),
+                state,
+            }),
+            "{name} {state:?}: {:?}",
+            plan.applicability
+        );
+    }
+}
+
+/// Container bridges are correlated with their links before a forward
+/// default exempts them (#65 stage-2 audit): a bridge link of that name,
+/// holding the network's gateway with its subnet's prefix.
+#[test]
+fn v2_forward_exemption_requires_each_bridge_to_correlate_with_its_link() {
+    let base = || {
+        let mut fixture = input(CapabilityState::Supported);
+        fixture.policy = v2_policy_with("deny", "", &v2_rule("zone:lan", "host:self", "allow"));
+        with_docker_networks(
+            fixture,
+            &[("bridge", "docker0"), ("app", "br-0123456789ab")],
+        )
+    };
+    let plan = Planner::plan(&base());
+    assert_eq!(plan.applicability, PlanApplicability::Applicable);
+    let refused = |edit: &dyn Fn(
+        &mut crate::host::HostNetworkObservation,
+        &mut crate::docker::DockerDiscoveryResult,
+    )| {
+        let mut fixture = base();
+        let mut host = fixture.observation.host();
+        let mut docker = fixture.observation.docker();
+        edit(&mut host, &mut docker);
+        fixture.observation = snapshot::ObservationSnapshot::compose(docker, host);
+        let plan = Planner::plan(&fixture);
+        assert!(
+            !plan.operations.iter().any(|operation| matches!(
+                operation,
+                PlanOperation::ForwardIngressExemption { .. }
+            )),
+            "{:?}",
+            plan.operations
+        );
+        blocked_reasons(&plan)
+            .iter()
+            .find_map(|reason| match reason {
+                BlockReason::Unknown { detail }
+                    if detail.contains("exemption for container traffic") =>
+                {
+                    Some(detail.clone())
+                }
+                _ => None,
+            })
+            .expect("the forward default is refused")
+    };
+    // The link is missing, not a bridge, or appears twice.
+    assert!(
+        refused(&|host, _| host
+            .interfaces
+            .records
+            .retain(|link| link.name != "docker0"))
+        .contains("not one link")
+    );
+    assert!(
+        refused(&|host, _| {
+            for link in &mut host.interfaces.records {
+                if link.name == "docker0" {
+                    link.kind = None;
+                }
+            }
+        })
+        .contains("not a bridge link")
+    );
+    assert!(
+        refused(&|host, _| {
+            let mut twin = host.interfaces.records[0].clone();
+            twin.index = 300;
+            host.interfaces.records.push(twin);
+        })
+        .contains("not one link")
+    );
+    // The link does not hold the network's gateway, or holds it with another
+    // prefix, or on another link.
+    assert!(
+        refused(&|host, _| host
+            .addresses
+            .records
+            .retain(|address| address.interface_name.as_deref() != Some("docker0")))
+        .contains("does not hold gateway")
+    );
+    assert!(
+        refused(&|host, _| {
+            for address in &mut host.addresses.records {
+                address.prefix_length = Some(24);
+            }
+        })
+        .contains("does not hold gateway")
+    );
+    assert!(
+        refused(&|host, _| {
+            for address in &mut host.addresses.records {
+                if address.interface_name.as_deref() == Some("docker0") {
+                    address.interface_index = Some(101);
+                }
+            }
+        })
+        .contains("does not hold gateway")
+    );
+    // The network reports no gateway.
+    assert!(
+        refused(&|_, docker| {
+            for network in &mut docker.networks.as_mut().unwrap().networks {
+                network.gateways.clear();
+            }
+        })
+        .contains("reports no gateway")
+    );
+    // Incomplete host interfaces.
+    assert!(
+        refused(&|host, _| host.interfaces.completeness = crate::host::Completeness::Partial)
+            .contains("incomplete")
+    );
+}
+
+/// INPUT derivation uses local delivery (#65 stage-2 audit): a `cidr:` or
+/// `zone:` destination is also planned on INPUT unless no local, broadcast,
+/// anycast, or multicast delivery can reach it.
+#[test]
+fn v2_input_derivation_follows_local_delivery_not_local_sources() {
+    use crate::host::{IpFamily, NetworkRoute, RouteType};
+    let paths_for = |destination: &str, extra: &[(&str, u8, RouteType)]| {
+        let mut fixture = input(CapabilityState::Supported);
+        fixture.policy = v2_policy(&v2_rule(
+            "zone:lan",
+            &format!("cidr:{destination}"),
+            "allow",
+        ));
+        let mut fixture = with_known_local_sources(fixture, &["192.0.2.1"]);
+        let mut host = fixture.observation.host();
+        for (network, prefix, route_type) in extra {
+            let address: IpAddr = network.parse().unwrap();
+            host.routes.records.push(NetworkRoute {
+                family: if address.is_ipv4() {
+                    IpFamily::Ipv4
+                } else {
+                    IpFamily::Ipv6
+                },
+                destination: address,
+                prefix_length: *prefix,
+                gateway: None,
+                interface_index: Some(2),
+                interface_name: Some("eth0".into()),
+                table: Some(255),
+                metric: None,
+                route_type: *route_type,
+            });
+        }
+        fixture.observation =
+            snapshot::ObservationSnapshot::compose(fixture.observation.docker(), host);
+        rule_operations(&Planner::plan(&fixture), "r1")
+            .iter()
+            .filter_map(|operation| match operation {
+                PlanOperation::EnsureRule { path, .. } => Some(*path),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // A remote network: FORWARD only.
+    assert_eq!(paths_for("198.51.100.0/24", &[]), vec![PacketPath::Forward]);
+    // A broadcast route in the local table (not a local source): INPUT too.
+    assert_eq!(
+        paths_for(
+            "198.51.100.0/24",
+            &[("198.51.100.255", 32, RouteType::Broadcast)]
+        ),
+        vec![PacketPath::Forward, PacketPath::Input]
+    );
+    // Multicast and the limited broadcast are always delivered locally.
+    assert_eq!(
+        paths_for("239.1.0.0/16", &[]),
+        vec![PacketPath::Forward, PacketPath::Input]
+    );
+    assert_eq!(
+        paths_for("255.255.255.255/32", &[]),
+        vec![PacketPath::Forward, PacketPath::Input]
+    );
+    // An anycast route (IPv6 subnet-router anycast).
+    assert_eq!(
+        paths_for(
+            "2001:db8:7::/64",
+            &[("2001:db8:7::", 128, RouteType::Anycast)]
+        ),
+        vec![PacketPath::Forward, PacketPath::Input]
+    );
+    assert_eq!(paths_for("2001:db8:7::/64", &[]), vec![PacketPath::Forward]);
+}
+
+/// The plan lists every Docker publication a v2 deny default closes, with
+/// the allows that reopen it (ADR-0007 4.5).
+#[test]
+fn v2_deny_default_lists_the_publications_it_closes() {
+    let mut fixture = planner_golden_input("docker-native-nftables");
+    fixture.policy.version = 2;
+    fixture.policy.default_action = Action::Deny;
+    fixture.policy.rules[0].action = Action::Allow;
+    let fixture = with_docker_networks(fixture, &[("bridge", "docker0")]);
+    let plan = Planner::plan(&fixture);
+    assert!(!plan.forward_default_closures.is_empty());
+    assert!(
+        plan.forward_default_closures
+            .iter()
+            .all(|closure| closure.allowed_by == vec!["r1".to_owned()])
+    );
+    // Without an allow, every publication is closed to forwarded traffic,
+    // never "to every source": the exempted bridges and this host still
+    // reach it (#65 stage-2 re-audit, H2).
+    let mut closed = fixture.clone();
+    closed.policy.rules[0].action = Action::Deny;
+    let plan = Planner::plan(&closed);
+    assert!(!plan.forward_default_closures.is_empty());
+    for closure in &plan.forward_default_closures {
+        assert!(closure.allowed_by.is_empty());
+        let rendered = closure.rendered();
+        assert!(
+            rendered.contains("closed to forwarded traffic, except from the exempted container bridges (and traffic from this host)")
+                && !rendered.contains("every source"),
+            "{rendered}"
+        );
+    }
+    // An allow default closes nothing, and the JSON field is absent.
+    let mut open = fixture.clone();
+    open.policy.default_action = Action::Allow;
+    let plan = Planner::plan(&open);
+    assert!(plan.forward_default_closures.is_empty());
+    assert!(
+        !serde_json::to_string(&plan)
+            .unwrap()
+            .contains("forward_default_closures")
+    );
+}
+
+fn host_network_container() -> docker::ContainerObservation {
+    docker::ContainerObservation {
+        netns: None,
+        netns_gap: None,
+        names: Vec::new(),
+        addresses: Vec::new(),
+        logical_identity: Some(docker::LogicalIdentity {
+            value: "docker:hostnet".into(),
+            source: docker::IdentitySource::ManyfwLabel,
+        }),
+        instance: docker::ContainerInstance {
+            id: "hostnet-1".into(),
+            replica_key: "hostnet".into(),
+        },
+        lifecycle: docker::LifecycleState::Running,
+        operational_status: docker::OperationalStatus::Running,
+        network_mode: docker::NetworkMode::Host,
+        configured_publications: Vec::new(),
+        observed_endpoints: Vec::new(),
+    }
+}
+
+#[test]
+fn v2_docker_deny_to_a_host_network_container_is_planned_on_input() {
+    let mut fixture = input(CapabilityState::Supported);
+    fixture.policy = v2_policy(&v2_rule("zone:lan", "docker:hostnet", "deny"));
+    let mut docker = fixture.observation.docker();
+    docker.containers = vec![host_network_container()];
+    fixture.observation =
+        snapshot::ObservationSnapshot::compose(docker, fixture.observation.host());
+    let plan = Planner::plan(&fixture);
+    let operations = rule_operations(&plan, "r1");
+    assert!(!operations.is_empty());
+    assert!(operations.iter().all(|operation| matches!(
+        operation,
+        PlanOperation::EnsureRule {
+            path: PacketPath::Input,
+            publication: None,
+            host_port: None,
+            destination: Selector::Docker(_),
+            ..
+        }
+    )));
+}
+
+#[test]
+fn v2_shapes_under_a_v1_label_are_refused_as_needing_schema_v2() {
+    for (source, destination) in [
+        ("any", "host:self"),
+        ("zone:lan", "cidr:192.0.2.0/24"),
+        ("zone:lan", "zone:lan"),
+        ("host:self", "cidr:192.0.2.0/24"),
+        ("host:self", "any"),
+    ] {
+        let mut policy = v2_policy(&v2_rule(source, destination, "allow"));
+        policy.version = 1;
+        let plan = plan_v2(policy);
+        assert!(
+            rule_operations(&plan, "r1").is_empty(),
+            "{source} -> {destination}"
+        );
+        let reasons = blocked_reasons(&plan);
+        assert!(
+            reasons.iter().any(|reason| matches!(
+                reason,
+                BlockReason::Unknown { detail } if detail.contains("requires policy schema version 2")
+            )),
+            "{reasons:?}"
+        );
+        assert!(
+            !reasons
+                .iter()
+                .any(|reason| matches!(reason, BlockReason::NotYetSupported { .. }))
+        );
+    }
+}
+
+#[test]
+fn planner_blocks_no_shape_by_stage_number_since_stage_5() {
+    // Stages 2 to 5 are planned: no selector shape is blocked as "not yet
+    // supported" any more, `docker:` sources (#65 stage 5) included. What
+    // is refused is refused by a shape rule of its own.
+    for (source, destination, action) in [
+        ("docker:web", "host:self", "allow"),
+        ("docker:web", "cidr:192.0.2.0/24", "allow"),
+        ("zone:lan", "host:self", "allow"),
+        ("any", "cidr:192.0.2.0/24", "deny"),
+        ("host:self", "any", "deny"),
+    ] {
+        let plan = plan_v2(v2_policy(&v2_rule(source, destination, action)));
+        assert!(
+            !blocked_reasons(&plan)
+                .iter()
+                .any(|reason| matches!(reason, BlockReason::NotYetSupported { .. })),
+            "{source} -> {destination}"
+        );
+    }
+    for source in [
+        Selector::Docker("web".into()),
+        Selector::Host("self".into()),
+        Selector::Any,
+        Selector::Zone("lan".into()),
+    ] {
+        for destination in [
+            Selector::Docker("db".into()),
+            Selector::Host("self".into()),
+            Selector::Cidr("192.0.2.0/24".parse().unwrap()),
+            Selector::Any,
+        ] {
+            assert_eq!(
+                v2_only_selector_shape("r1", &source, &destination),
+                None,
+                "{source:?} -> {destination:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn planner_refuses_a_v2_reject_default_and_unresolved_v2_host_ids() {
+    let mut policy = v2_policy(&v2_rule("zone:lan", "host:self", "allow"));
+    policy.default_action = Action::Reject;
+    let plan = plan_v2(policy);
+    let invalid = "schema v2 default_action = \"reject\" is invalid: schema v2 accepts only \"allow\" or \"deny\"";
+    assert!(blocked_reasons(&plan).contains(&BlockReason::Unknown {
+        detail: invalid.into()
+    }));
+    assert!(
+        !plan
+            .operations
+            .iter()
+            .any(|operation| matches!(operation, PlanOperation::SetManagedDefault { .. }))
+    );
+
+    let plan = plan_v2(v2_policy(&v2_rule("zone:lan", "host:service", "allow")));
+    let detail = "rule r1: host selector host:service is unresolved; schema v2 resolves only host:self and host:local-address:<ip>";
+    assert!(blocked_reasons(&plan).contains(&BlockReason::Unknown {
+        detail: detail.into()
+    }));
+
+    // v1 keeps planning any host id.
+    let mut v1 = input(CapabilityState::Supported);
+    v1.policy.default_action = Action::Allow;
+    assert_eq!(
+        Planner::plan(&v1).applicability,
+        PlanApplicability::Applicable
+    );
+}
+
+#[test]
+fn planner_blocks_unknown_policy_versions() {
+    let mut policy = v2_policy(&v2_rule("zone:lan", "host:self", "allow"));
+    policy.version = 3;
+    assert!(
+        blocked_reasons(&plan_v2(policy)).contains(&BlockReason::Unknown {
+            detail: "policy schema version 3 is unsupported".into()
+        })
+    );
+}
+
+/// A v1 planner input whose rule names `host:local-address:<address>`, with
+/// that address observed on the host.
+fn local_address_input(address: IpAddr) -> PlannerInput {
+    let mut v1 = input(CapabilityState::Supported);
+    v1.policy.default_action = Action::Allow;
+    v1.policy.zones.get_mut("lan").unwrap().subnets = vec!["192.0.2.0/24".parse().unwrap()];
+    v1.policy.rules[0].destination = Selector::Host(format!("local-address:{address}"));
+    let mut host = v1.observation.host();
+    host.addresses.records.push(crate::host::InterfaceAddress {
+        interface_index: Some(1),
+        interface_name: Some("eth0".into()),
+        address,
+        prefix_length: Some(24),
+        scope: crate::host::AddressScope::Global,
+    });
+    v1.observation = snapshot::ObservationSnapshot::compose(v1.observation.docker(), host);
+    v1
+}
+
+#[test]
+fn planner_plans_v2_local_address_with_v1_rules() {
+    let address: IpAddr = "192.0.2.10".parse().unwrap();
+    let v1 = local_address_input(address);
+    let mut v2 = v1.clone();
+    v2.policy.version = 2;
+    let v1_plan = Planner::plan(&v1);
+    assert!(v1_plan.operations.iter().any(|operation| matches!(
+        operation,
+        PlanOperation::EnsureRule { host_address, .. } if **host_address == Some(address)
+    )));
+    assert_eq!(
+        without_connection_state(&Planner::plan(&v2)),
+        v1_plan.operations
+    );
+}
+
+#[test]
+fn v2_planner_refuses_a_limited_broadcast_local_address_that_v1_keeps_planning() {
+    use crate::transaction::TransactionPlan;
+    let broadcast: IpAddr = "255.255.255.255".parse().unwrap();
+    let v1 = local_address_input(broadcast);
+    assert!(
+        Planner::plan(&v1)
+            .operations
+            .iter()
+            .any(|operation| matches!(
+                operation,
+                PlanOperation::EnsureRule { host_address, .. } if **host_address == Some(broadcast)
+            ))
+    );
+    let mut v2 = v1.clone();
+    v2.policy.version = 2;
+    let plan = Planner::plan(&v2);
+    assert!(
+        blocked_reasons(&plan).iter().any(|reason| matches!(
+            reason,
+            BlockReason::Unknown { detail } if detail.contains("local Host address binding for rule r1")
+        )),
+        "{:?}",
+        plan.applicability
+    );
+    assert!(
+        TransactionPlan::from_planner_input(
+            &v2,
+            "tx".into(),
+            "domain".into(),
+            "fingerprint".into(),
+            10
+        )
+        .is_err()
+    );
+}
+
+/// `docker:` source shapes without their owned set: since #65 stage 5 they
+/// are planned, but only with the set the planner derives from Docker.
+fn docker_source_shapes() -> Vec<(Selector, Selector)> {
+    let cidr = || Selector::Cidr("192.0.2.0/24".parse().unwrap());
+    let host = || Selector::Host("self".into());
+    let docker = || Selector::Docker("web".into());
+    vec![(docker(), host()), (docker(), cidr())]
+}
+
+fn convert_plan(
+    plan: &DiagnosticPlan,
+) -> Result<crate::transaction::TransactionPlan, crate::transaction::TransactionError> {
+    crate::transaction::TransactionPlan::from_diagnostic_plan(
+        plan,
+        "tx".into(),
+        "domain".into(),
+        "fingerprint".into(),
+        10,
+    )
+}
+
+/// An applicable plan of `version` for `zone:lan -> host:self`, its unknowns
+/// (the empty snapshot's local-source advisories) cleared, and its
+/// transaction.
+fn convertible_base(
+    version: u32,
+) -> (
+    PlannerInput,
+    DiagnosticPlan,
+    crate::transaction::TransactionPlan,
+) {
+    let mut base = input(CapabilityState::Supported);
+    base.policy.version = version;
+    base.policy.default_action = Action::Allow;
+    base.policy.rules[0].destination = Selector::Host("self".into());
+    let mut plan = Planner::plan(&base);
+    assert_eq!(
+        plan.applicability,
+        PlanApplicability::Applicable,
+        "v{version}"
+    );
+    plan.unknowns.clear();
+    plan.local_source_advisories.clear();
+    let transaction = convert_plan(&plan).unwrap();
+    transaction.validate_for_execution().unwrap();
+    (base, plan, transaction)
+}
+
+fn reshaped(plan: &DiagnosticPlan, source: &Selector, destination: &Selector) -> DiagnosticPlan {
+    let mut plan = plan.clone();
+    for operation in &mut plan.operations {
+        if let PlanOperation::EnsureRule {
+            source: planned_source,
+            destination: planned_destination,
+            ..
+        } = operation
+        {
+            *planned_source = source.clone();
+            *planned_destination = destination.clone();
+        }
+    }
+    plan
+}
+
+fn reshaped_transaction(
+    transaction: &crate::transaction::TransactionPlan,
+    source: &Selector,
+    destination: &Selector,
+) -> crate::transaction::TransactionPlan {
+    let mut transaction = transaction.clone();
+    for operation in &mut transaction.operations {
+        if let Some(PlanOperation::EnsureRule {
+            source: planned_source,
+            destination: planned_destination,
+            ..
+        }) = operation.planned_operation.as_mut()
+        {
+            *planned_source = source.clone();
+            *planned_destination = destination.clone();
+        }
+    }
+    transaction
+}
+
+#[track_caller]
+fn refused_with(
+    result: Result<crate::transaction::TransactionPlan, crate::transaction::TransactionError>,
+    expected: &str,
+) {
+    match result {
+        Err(crate::transaction::TransactionError::Backend(detail)) => {
+            assert!(detail.contains(expected), "{detail}");
+        }
+        other => panic!("{expected}: {other:?}"),
+    }
+}
+
+#[test]
+fn no_docker_source_without_its_set_becomes_a_transaction_under_either_version_label() {
+    use crate::transaction::TransactionPlan;
+    for version in [1, 2] {
+        let (base, base_plan, base_transaction) = convertible_base(version);
+        for (source, destination) in docker_source_shapes() {
+            let label = format!("v{version} {source:?} -> {destination:?}");
+            // A v1 label has no v2 layout; a v2 one has no owned set.
+            let refusal = if version == 1 {
+                "requires the schema v2 chain layout"
+            } else {
+                "a docker: source carries its owned source set"
+            };
+            let mut shaped = base.clone();
+            shaped.policy.rules[0].source = source.clone();
+            shaped.policy.rules[0].destination = destination.clone();
+            assert!(
+                TransactionPlan::from_planner_input(
+                    &shaped,
+                    "tx".into(),
+                    "domain".into(),
+                    "fingerprint".into(),
+                    10
+                )
+                .is_err(),
+                "{label}"
+            );
+            let forged = reshaped(&base_plan, &source, &destination);
+            assert_eq!(forged.applicability, PlanApplicability::Applicable);
+            refused_with(convert_plan(&forged), "the plan is blocked");
+            assert!(
+                TransactionPlan::refusal_reasons(&forged)
+                    .iter()
+                    .any(|reason| reason.contains(refusal)),
+                "{label}: {:?}",
+                TransactionPlan::refusal_reasons(&forged)
+            );
+            let transaction = reshaped_transaction(&base_transaction, &source, &destination);
+            refused_with(
+                transaction
+                    .validate_for_execution()
+                    .map(|()| transaction.clone()),
+                "the plan is blocked",
+            );
+        }
+    }
+}
+
+#[test]
+fn schema_v2_shapes_need_the_v2_layout_and_their_destination_networks() {
+    let (_, v1_plan, v1_transaction) = convertible_base(1);
+    let (_, v2_plan, v2_transaction) = convertible_base(2);
+    let any = Selector::Any;
+    let host = Selector::Host("self".into());
+    let cidr = Selector::Cidr("198.51.100.0/24".parse().unwrap());
+    // A v1-layout plan (no connection state) never carries a v2 shape.
+    for (source, destination) in [(&any, &host), (&Selector::Zone("lan".into()), &cidr)] {
+        let forged = reshaped(&v1_plan, source, destination);
+        refused_with(convert_plan(&forged), "the plan is blocked");
+        assert!(
+            crate::transaction::TransactionPlan::refusal_reasons(&forged)
+                .iter()
+                .any(|reason| reason.contains("requires the schema v2 chain layout")),
+            "{source:?} -> {destination:?}"
+        );
+        let transaction = reshaped_transaction(&v1_transaction, source, destination);
+        refused_with(
+            transaction
+                .validate_for_execution()
+                .map(|()| transaction.clone()),
+            "the plan is blocked",
+        );
+    }
+    // In the v2 layout an `any` source converts...
+    convert_plan(&reshaped(&v2_plan, &any, &host)).unwrap();
+    // ...but a `cidr:` destination without its networks never does.
+    refused_with(
+        convert_plan(&reshaped(&v2_plan, &any, &cidr)),
+        "carries no destination networks",
+    );
+    let transaction = reshaped_transaction(&v2_transaction, &any, &cidr);
+    refused_with(
+        transaction
+            .validate_for_execution()
+            .map(|()| transaction.clone()),
+        "carries no destination networks",
+    );
+}
+
+/// v2 planner scenarios with a versioned golden artifact (their v1
+/// counterparts are unchanged).
+fn v2_golden_input(name: &str) -> PlannerInput {
+    match name {
+        "v2-forward-cidr-deny-default" => {
+            let zones = "[zones.wan]\ninterfaces = [\"eth1\"]\nsubnets = [\"203.0.113.0/24\"]\n";
+            let mut fixture = input(CapabilityState::Supported);
+            fixture.policy = v2_policy_with(
+                "deny",
+                zones,
+                &format!(
+                    "{}\n{}",
+                    v2_rule("zone:lan", "host:self", "allow"),
+                    v2_rule("any", "zone:wan", "allow")
+                        .replace("id = \"r1\"", "id = \"r2\"")
+                        .replace("priority = 10", "priority = 20")
+                ),
+            );
+            with_known_local_sources(
+                with_docker_networks(fixture, &[("bridge", "docker0")]),
+                &["192.0.2.1"],
+            )
+        }
+        "v2-docker-allow-deny-default" => {
+            let mut fixture = planner_golden_input("docker-native-nftables");
+            fixture.policy.version = 2;
+            fixture.policy.default_action = Action::Deny;
+            fixture.policy.rules[0].action = Action::Allow;
+            with_docker_networks(
+                fixture,
+                &[("bridge", "docker0"), ("web_net", "br-0123456789ab")],
+            )
+        }
+        // #65 stage 3: OUTPUT denies under an allow default (input default
+        // allow, no FORWARD tail); the DNS deny warns because the
+        // nameservers were not observed.
+        "v2-output-deny-allow-default" => {
+            let mut fixture = input(CapabilityState::Supported);
+            fixture.policy = v2_policy(&format!(
+                "{}\n{}\n{}",
+                v2_rule("zone:lan", "host:self", "allow"),
+                v2_rule("host:self", "any", "deny")
+                    .replace("id = \"r1\"", "id = \"no-smtp\"")
+                    .replace("ports = [22]", "ports = [25]")
+                    .replace("priority = 10", "priority = 20"),
+                v2_rule("host:self", "cidr:198.51.100.0/24", "deny")
+                    .replace("id = \"r1\"", "id = \"no-dns\"")
+                    .replace("protocol = \"tcp\"", "protocol = \"udp\"")
+                    .replace("ports = [22]", "ports = [53]")
+                    .replace("priority = 10", "priority = 30"),
+            ));
+            fixture.backend.observation.hooks.push(HookObservation {
+                hook: Hook::Output,
+                priority: Some(-100),
+                present: CapabilityState::Supported,
+            });
+            output::with_statements_observed(with_known_local_sources(fixture, &["192.0.2.1"]))
+        }
+        // #65 stage-3 audit, item 5 (owner decision): an OUTPUT allow to a
+        // `docker:` destination is refused in stage 3, the plan blocked
+        // with the cidr: suggestion; the deny after it plans as before.
+        "v2-output-docker-refused" => {
+            let mut fixture = planner_golden_input("docker-native-nftables");
+            fixture.policy.version = 2;
+            fixture.policy.default_action = Action::Allow;
+            let allow = Rule {
+                id: "to-web".into(),
+                source: Selector::Host("self".into()),
+                destination: Selector::Docker("web".into()),
+                protocol: Protocol::Tcp,
+                ports: PortScope::Specific(vec![PortRange {
+                    start: 8080,
+                    end: 8080,
+                }]),
+                action: Action::Allow,
+                priority: 10,
+            };
+            let deny = Rule {
+                id: "no-8080".into(),
+                destination: Selector::Any,
+                action: Action::Deny,
+                priority: 20,
+                ..allow.clone()
+            };
+            fixture.policy.rules = vec![allow, deny];
+            fixture.backend.observation.hooks.push(HookObservation {
+                hook: Hook::Output,
+                priority: Some(-100),
+                present: CapabilityState::Supported,
+            });
+            output::with_statements_observed(with_docker_networks(
+                fixture,
+                &[("bridge", "docker0")],
+            ))
+        }
+        // #65 stage 3: a first-match OUTPUT allow to a zone before a broader
+        // deny, under a deny default (INPUT and FORWARD closed, output not);
+        // the HTTPS deny warns (it covers no DNS, so the local stub resolver
+        // adds none).
+        "v2-output-zone-deny-default" => {
+            let zones = "[zones.wan]\ninterfaces = [\"eth1\"]\nsubnets = [\"203.0.113.0/24\"]\n";
+            let mut fixture = input(CapabilityState::Supported);
+            fixture.policy = v2_policy_with(
+                "deny",
+                zones,
+                &format!(
+                    "{}\n{}\n{}",
+                    v2_rule("zone:lan", "host:self", "allow"),
+                    v2_rule("host:self", "zone:wan", "allow")
+                        .replace("id = \"r1\"", "id = \"mirror\"")
+                        .replace("ports = [22]", "ports = [443]")
+                        .replace("priority = 10", "priority = 20"),
+                    v2_rule("host:self", "any", "deny")
+                        .replace("id = \"r1\"", "id = \"no-https\"")
+                        .replace("ports = [22]", "ports = [443]")
+                        .replace("priority = 10", "priority = 30"),
+                ),
+            );
+            fixture.backend.observation.hooks.push(HookObservation {
+                hook: Hook::Output,
+                priority: Some(-100),
+                present: CapabilityState::Supported,
+            });
+            let fixture = with_known_local_sources(
+                with_docker_networks(fixture, &[("bridge", "docker0")]),
+                &["192.0.2.1"],
+            );
+            let mut host = fixture.observation.host();
+            host.resolvers =
+                crate::host::ResolverObservation::Nameservers(vec!["127.0.0.53".parse().unwrap()]);
+            output::with_statements_observed(PlannerInput {
+                observation: snapshot::ObservationSnapshot::compose(
+                    fixture.observation.docker(),
+                    host,
+                ),
+                ..fixture
+            })
+        }
+        _ => panic!("unknown v2 golden scenario {name}"),
+    }
+}
+
+#[test]
+fn v2_planner_scenarios_match_versioned_golden_artifacts() {
+    for name in [
+        "v2-forward-cidr-deny-default",
+        "v2-docker-allow-deny-default",
+        "v2-output-deny-allow-default",
+        "v2-output-zone-deny-default",
+        "v2-output-docker-refused",
+    ] {
+        let plan = Planner::plan(&v2_golden_input(name));
+        if name.ends_with("-refused") {
+            assert!(
+                matches!(plan.applicability, PlanApplicability::Blocked { .. }),
+                "{name}: {:?}",
+                plan.applicability
+            );
+        } else {
+            assert_eq!(
+                plan.applicability,
+                PlanApplicability::Applicable,
+                "{name}: {:?}",
+                plan.unknowns
+            );
+        }
+        let actual = serde_json::to_string_pretty(&plan).unwrap() + "\n";
+        crate::test_support::assert_golden("planner", name, &actual);
+    }
+}
+
+/// v1 safety exception (owner decision 2026-12-04, #65 stage-2 re-audit):
+/// an ICMPv6 rule from a zone whose subnets are IPv4 only is refused under
+/// schema v1 too. The earlier v1 operation matched only the zone's
+/// interface for IPv6, admitting every IPv6 source on it, more than the
+/// policy names.
+#[test]
+fn v1_icmpv6_from_an_ipv4_only_zone_is_refused_as_a_safety_exception() {
+    let mut fixture = input(CapabilityState::Supported);
+    assert_eq!(fixture.policy.version, 1);
+    let zone = fixture.policy.zones.get_mut("lan").unwrap();
+    zone.subnets = vec!["192.0.2.0/24".parse().unwrap()];
+    assert!(!zone.interfaces.is_empty());
+    let rule = &mut fixture.policy.rules[0];
+    rule.protocol = Protocol::Icmpv6;
+    rule.ports = PortScope::NotApplicable;
+    rule.action = Action::Allow;
+    let plan = Planner::plan(&fixture);
+    assert!(rule_operations(&plan, "r1").is_empty());
+    assert!(
+        blocked_reasons(&plan).contains(&BlockReason::Unknown {
+            detail: "rule r1: protocol icmpv6 (IPv6) and the subnets of its source share no address family, so it matches nothing; add a source subnet of that family or remove the rule".into(),
+        }),
+        "{:?}",
+        plan.applicability
+    );
+    // ICMP from the same zone stays planned, restricted to its subnets.
+    let mut icmp = fixture.clone();
+    icmp.policy.rules[0].protocol = Protocol::Icmp;
+    let plan = Planner::plan(&icmp);
+    assert!(
+        rule_operations(&plan, "r1")
+            .iter()
+            .all(|operation| matches!(
+                operation,
+                PlanOperation::EnsureRule { family: AddressFamily::Ipv4, source_subnets, .. }
+                    if !source_subnets.is_empty()
+            ))
+    );
+    assert!(!rule_operations(&plan, "r1").is_empty());
+}
+
+/// #65 stage-2 re-audit: the closure list follows the effective first-match
+/// FORWARD rules: a `cidr:` allow holding the translated target reopens the
+/// publication, and a higher-priority deny makes it uncertain, never
+/// closed or reopened by an allow it shadows.
+#[test]
+fn closures_follow_the_effective_first_match_forward_rules() {
+    let base = || {
+        let mut fixture = planner_golden_input("docker-native-nftables");
+        fixture.policy.version = 2;
+        fixture.policy.default_action = Action::Deny;
+        fixture.policy.rules[0].action = Action::Allow;
+        fixture
+    };
+    let ipv4 = |plan: &DiagnosticPlan| {
+        plan.forward_default_closures
+            .iter()
+            .find(|closure| closure.family == AddressFamily::Ipv4)
+            .cloned()
+            .unwrap()
+    };
+    let target_network = |cidr: &str, action: Action, priority: u32, id: &str| Rule {
+        id: id.into(),
+        source: Selector::Cidr("198.51.100.0/24".parse().unwrap()),
+        destination: Selector::Cidr(cidr.parse().unwrap()),
+        protocol: Protocol::Tcp,
+        ports: PortScope::Specific(vec![crate::PortRange {
+            start: 8080,
+            end: 8080,
+        }]),
+        action,
+        priority,
+    };
+    // A cidr: allow holding the container address, with no docker: allow.
+    let mut cidr = base();
+    cidr.policy.rules = vec![target_network(
+        "172.18.0.0/16",
+        Action::Allow,
+        10,
+        "cidr-allow",
+    )];
+    let plan = Planner::plan(&with_docker_networks(cidr, &[("bridge", "docker0")]));
+    let closure = ipv4(&plan);
+    assert_eq!(closure.allowed_by, vec!["cidr-allow".to_owned()]);
+    assert_eq!(closure.coverage, ClosureCoverage::Reopened);
+    // A cidr: allow for another network does not reopen it.
+    let mut elsewhere = base();
+    elsewhere.policy.rules = vec![target_network("10.9.0.0/16", Action::Allow, 10, "other")];
+    let plan = Planner::plan(&with_docker_networks(elsewhere, &[("bridge", "docker0")]));
+    assert_eq!(ipv4(&plan).coverage, ClosureCoverage::Closed);
+    // A higher-priority deny covering the target shadows the docker: allow
+    // (at least for the sources they share): uncertain, not reopened.
+    let mut shadowed = base();
+    shadowed.policy.rules[0].priority = 20;
+    shadowed.policy.rules.push(target_network(
+        "172.18.0.0/16",
+        Action::Deny,
+        10,
+        "deny-first",
+    ));
+    let plan = Planner::plan(&with_docker_networks(shadowed, &[("bridge", "docker0")]));
+    let closure = ipv4(&plan);
+    assert!(
+        matches!(&closure.coverage, ClosureCoverage::Uncertain { reason }
+            if reason.contains("deny-first") && reason.contains("r1")),
+        "{closure:?}"
+    );
+    assert!(closure.allowed_by.is_empty());
+    assert!(closure.rendered().contains("coverage uncertain"));
+    assert!(!closure.rendered().contains("closed to forwarded traffic"));
+    // The same deny after the allow: the allow reopens it.
+    let mut after = base();
+    after.policy.rules[0].priority = 10;
+    after.policy.rules.push(target_network(
+        "172.18.0.0/16",
+        Action::Deny,
+        20,
+        "deny-after",
+    ));
+    let plan = Planner::plan(&with_docker_networks(after, &[("bridge", "docker0")]));
+    assert_eq!(ipv4(&plan).coverage, ClosureCoverage::Reopened);
+}
+
+/// #65 stage-2 third audit: closure coverage evaluates address and bridge on
+/// the same attachment, and takes the rules in the order the layout emits
+/// them (equal priority: rule id).
+#[test]
+fn closures_use_one_attachment_at_a_time_and_the_emitted_rule_order() {
+    use crate::docker::{
+        CollectionOutcome, ContainerAddress, FieldProvenance, NetworkBridge, NetworkDiscovery,
+        NetworkObservation,
+    };
+    use crate::docker::{
+        ContainerInstance, ContainerObservation, HostBinding, IpFamily, LifecycleState,
+        LogicalIdentity, NetworkMode, ObservedPublishedEndpoint, OperationalStatus,
+        PublicationMechanism, TransportProtocol,
+    };
+    let container_port = 80;
+    let mut docker = crate::fixtures::docker_result();
+    // Two attachments: 172.20.0.5 on `front` (br-front), 172.21.0.5 on
+    // `back` (br-back).
+    docker.containers = vec![ContainerObservation {
+        netns: None,
+        netns_gap: None,
+        names: Vec::new(),
+        addresses: Vec::new(),
+        logical_identity: Some(LogicalIdentity {
+            value: "docker:multi".into(),
+            source: crate::docker::IdentitySource::ManyfwLabel,
+        }),
+        instance: ContainerInstance {
+            id: "multi-1".into(),
+            replica_key: "multi".into(),
+        },
+        lifecycle: LifecycleState::Running,
+        operational_status: OperationalStatus::Running,
+        network_mode: NetworkMode::Bridge,
+        configured_publications: Vec::new(),
+        observed_endpoints: vec![ObservedPublishedEndpoint {
+            instance_id: "multi-1".into(),
+            host: HostBinding {
+                address: Some("198.18.51.1".parse().unwrap()),
+                port: 8080,
+            },
+            container_port,
+            container_addresses: vec![
+                ContainerAddress {
+                    network: "front".into(),
+                    address: "172.20.0.5".parse().unwrap(),
+                    provenance: FieldProvenance::DockerInspection,
+                },
+                ContainerAddress {
+                    network: "back".into(),
+                    address: "172.21.0.5".parse().unwrap(),
+                    provenance: FieldProvenance::DockerInspection,
+                },
+            ],
+            protocol: TransportProtocol::Tcp,
+            family: IpFamily::Ipv4,
+            network_mode: NetworkMode::Bridge,
+            mechanism: PublicationMechanism::Nat,
+            provenance: FieldProvenance::PortBinding,
+        }],
+    }];
+    docker.networks = Some(NetworkDiscovery {
+        outcome: CollectionOutcome::Complete,
+        networks: [
+            ("front", "br-front", "172.20.0.0/16"),
+            ("back", "br-back", "172.21.0.0/16"),
+        ]
+        .into_iter()
+        .map(|(name, bridge, subnet)| NetworkObservation {
+            id: None,
+            name: name.into(),
+            driver: "bridge".into(),
+            bridge: NetworkBridge::Interface(bridge.into()),
+            subnets: vec![subnet.parse().unwrap()],
+            gateways: Vec::new(),
+        })
+        .collect(),
+    });
+    let rule = |id: &str, action: Action, priority: u32, subnet: &str, bridge: Option<&str>| {
+        PlanOperation::EnsureRule {
+            excluded_destination_interfaces: Box::new(Vec::new()),
+            source_set: None,
+            rule_id: id.into(),
+            source: Selector::Cidr("198.51.100.0/24".parse().unwrap()),
+            source_interfaces: Vec::new(),
+            source_subnets: Box::new(vec!["198.51.100.0/24".parse().unwrap()]),
+            destination: Selector::Cidr(subnet.parse().unwrap()),
+            priority,
+            requires_dnat_original_destination: false,
+            requires_conntrack: true,
+            path: PacketPath::Forward,
+            family: AddressFamily::Ipv4,
+            action,
+            protocol: Protocol::Tcp,
+            ports: PortScope::Any,
+            host_port: None,
+            container_port: None,
+            publication: None,
+            container_targets: Box::new(Vec::new()),
+            host_address: Box::new(None),
+            managed_resource: Some("manyfw-forward-ipv4".into()),
+            destination_subnets: Box::new(vec![subnet.parse().unwrap()]),
+            destination_interfaces: Box::new(
+                bridge
+                    .map(|bridge| vec![InterfaceSelector::Exact(bridge.into())])
+                    .unwrap_or_default(),
+            ),
+            excluded_source_interfaces: Box::default(),
+        }
+    };
+    let default = PlanOperation::SetManagedDefault {
+        action: Action::Deny,
+        path: PacketPath::Forward,
+        family: AddressFamily::Ipv4,
+        managed_resource: Some("manyfw-forward-ipv4".into()),
+    };
+    let closure = |rules: Vec<PlanOperation>| {
+        let mut operations = rules;
+        operations.push(default.clone());
+        let closures = publication_closures(&operations, &docker);
+        closures
+            .into_iter()
+            .find(|closure| {
+                closure.family == AddressFamily::Ipv4 && closure.container_port == container_port
+            })
+            .unwrap()
+    };
+    // Crossed: the front address with the back bridge matches neither
+    // attachment (a packet translated to 172.20.0.5 leaves on br-front).
+    assert_eq!(
+        closure(vec![rule(
+            "crossed",
+            Action::Allow,
+            10,
+            "172.20.0.5/32",
+            Some("br-back")
+        )])
+        .coverage,
+        ClosureCoverage::Closed
+    );
+    // The same attachment's address and bridge: it matches that attachment
+    // only, so it may not match the translated one.
+    let partial = closure(vec![rule(
+        "front",
+        Action::Allow,
+        10,
+        "172.20.0.5/32",
+        Some("br-front"),
+    )]);
+    assert!(
+        matches!(&partial.coverage, ClosureCoverage::Uncertain { reason }
+            if reason.contains("covers only some")),
+        "{partial:?}"
+    );
+    // Both attachments covered: reopened.
+    assert_eq!(
+        closure(vec![rule("both", Action::Allow, 10, "172.16.0.0/12", None)]).coverage,
+        ClosureCoverage::Reopened
+    );
+    // Equal priority: the deny whose rule id sorts first is emitted first and
+    // shadows the allow; one that sorts after does not.
+    let first = closure(vec![
+        rule("m-allow", Action::Allow, 10, "172.16.0.0/12", None),
+        rule("a-deny", Action::Deny, 10, "172.16.0.0/12", None),
+    ]);
+    assert!(
+        matches!(&first.coverage, ClosureCoverage::Uncertain { reason }
+            if reason.contains("a-deny precedes allow rule m-allow")),
+        "{first:?}"
+    );
+    assert_eq!(
+        closure(vec![
+            rule("m-allow", Action::Allow, 10, "172.16.0.0/12", None),
+            rule("z-deny", Action::Deny, 10, "172.16.0.0/12", None),
+        ])
+        .coverage,
+        ClosureCoverage::Reopened
+    );
+}
+
+mod bare_host;
+mod docker_source;
+mod nat;
+mod output;
+
+/// Discovery now serializes each container's names and network namespace
+/// identity (when it has any), which changes the input fingerprint of a freshly built bundle. Names are only
+/// read by the `container:<name>` namespace resolution of a `docker:` source;
+/// for every other scenario they change nothing a plan emits: v1 and v2 plans
+/// are identical (operations, explanations, diagnostics) with the names
+/// observed or not, the fingerprint aside, and a container without names
+/// serializes exactly as before (#65 stage-5 audit; documented in the
+/// specification as an observation format change, not policy behaviour).
+#[test]
+fn container_names_change_the_input_fingerprint_and_nothing_emitted() {
+    // Names, and the network namespace identity of every container (all in ONE
+    // namespace in the second variant: for a policy with no `docker:` source
+    // nothing reads sharing, so it still emits the same).
+    let with_names = |input: PlannerInput, one_namespace: bool| {
+        let mut docker = input.observation.docker();
+        for (index, container) in docker.containers.iter_mut().enumerate() {
+            container.names = vec![format!("name-{}", container.instance.id)];
+            container.netns = Some(docker::NetnsIdentity {
+                dev: 4,
+                ino: if one_namespace { 1 } else { 100 + index as u64 },
+            });
+            container.netns_gap = (index % 2 == 1).then(|| "gap-text-never-emitted".into());
+        }
+        PlannerInput {
+            observation: snapshot::ObservationSnapshot::compose(docker, input.observation.host()),
+            ..input
+        }
+    };
+    let emitted = |plan: &DiagnosticPlan| {
+        let mut value = serde_json::to_value(plan).unwrap();
+        value["preconditions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("input_fingerprint");
+        value
+    };
+    let mut inputs = Vec::new();
+    for name in [
+        "v2-forward-cidr-deny-default",
+        "v2-docker-allow-deny-default",
+        "v2-output-deny-allow-default",
+        "v2-output-zone-deny-default",
+    ] {
+        inputs.push((name.to_owned(), v2_golden_input(name)));
+    }
+    for name in [
+        "docker-iptables",
+        "docker-native-nftables",
+        "docker-userland-proxy",
+    ] {
+        inputs.push((
+            format!("v1 {name}"),
+            with_docker_networks(
+                planner_golden_input(name),
+                &[("bridge", "docker0"), ("web_net", "br-0123456789ab")],
+            ),
+        ));
+    }
+    let mut with_containers = 0;
+    let mut fingerprints_changed = 0;
+    for (name, input) in inputs {
+        let plain = Planner::plan(&input);
+        let named_input = with_names(input.clone(), false);
+        let named = Planner::plan(&named_input);
+        assert_eq!(emitted(&plain), emitted(&named), "{name}");
+        let one = Planner::plan(&with_names(input.clone(), true));
+        assert_eq!(emitted(&plain), emitted(&one), "{name}: one namespace");
+        for plan in [&named, &one] {
+            let operations = serde_json::to_string(&plan.operations).unwrap();
+            assert!(
+                !operations.contains("name-") && !operations.contains("gap-text"),
+                "{name}: an operation carries a container name or a namespace reason"
+            );
+        }
+        if !input.observation.docker().containers.is_empty() {
+            with_containers += 1;
+            let fingerprint = |plan: &DiagnosticPlan| {
+                serde_json::to_value(plan).unwrap()["preconditions"]["input_fingerprint"].clone()
+            };
+            if fingerprint(&plain) != fingerprint(&named) {
+                fingerprints_changed += 1;
+            }
+        }
+    }
+    assert!(with_containers > 0, "the comparison saw no container");
+    // The input fingerprint binds the observation, names included.
+    assert_eq!(fingerprints_changed, with_containers);
+    // A container without names or a namespace identity serializes as it
+    // always did.
+    let plain_docker = serde_json::to_string(
+        &v2_golden_input("v2-docker-allow-deny-default")
+            .observation
+            .docker(),
+    )
+    .unwrap();
+    assert!(!plain_docker.contains("\"names\"") && !plain_docker.contains("netns"));
+}
+
+/// Discovery now serializes each Docker network's ID, which changes the input
+/// fingerprint of a freshly built bundle. It must change nothing a plan
+/// emits for an operation that does not consume it: for the same topology,
+/// with the IDs observed or not, every v1 and v2 scenario plans identically
+/// (operations, explanations, diagnostics), the fingerprint aside (#65
+/// stage-5 re-audit).
+#[test]
+fn network_ids_change_the_input_fingerprint_and_nothing_emitted() {
+    let without_ids = |input: PlannerInput| {
+        let mut docker = input.observation.docker();
+        if let Some(networks) = docker.networks.as_mut() {
+            for network in &mut networks.networks {
+                network.id = None;
+            }
+        }
+        PlannerInput {
+            observation: snapshot::ObservationSnapshot::compose(docker, input.observation.host()),
+            ..input
+        }
+    };
+    let emitted = |plan: &DiagnosticPlan| {
+        let mut value = serde_json::to_value(plan).unwrap();
+        value["preconditions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("input_fingerprint");
+        value
+    };
+    let mut compared = 0;
+    // The v2 scenarios that observe networks, and v1 scenarios with the same
+    // networks observed.
+    let mut inputs = Vec::new();
+    for name in [
+        "v2-forward-cidr-deny-default",
+        "v2-docker-allow-deny-default",
+        "v2-output-deny-allow-default",
+        "v2-output-zone-deny-default",
+    ] {
+        inputs.push((name.to_owned(), v2_golden_input(name)));
+    }
+    for name in [
+        "docker-iptables",
+        "docker-native-nftables",
+        "docker-userland-proxy",
+    ] {
+        inputs.push((
+            format!("v1 {name}"),
+            with_docker_networks(
+                planner_golden_input(name),
+                &[("bridge", "docker0"), ("web_net", "br-0123456789ab")],
+            ),
+        ));
+    }
+    for (name, input) in inputs {
+        let with_ids = Planner::plan(&input);
+        let without = Planner::plan(&without_ids(input.clone()));
+        assert_eq!(emitted(&with_ids), emitted(&without), "{name}");
+        // A v1 policy consumes no network: its fingerprint-free plan is also
+        // what it was before IDs were observed, and a v2 plan with no
+        // docker: source carries no ID.
+        assert!(
+            !serde_json::to_string(&with_ids.operations)
+                .unwrap()
+                .contains("\"id\""),
+            "{name}: an operation carries a network id"
+        );
+        compared += 1;
+    }
+    assert_eq!(compared, 7);
 }

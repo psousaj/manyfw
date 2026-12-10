@@ -7,6 +7,9 @@ impl DockerTransport for Fake {
     fn list_containers(&self) -> Result<ContainerList, TransportError> {
         self.result.clone()
     }
+    fn list_networks(&self) -> Option<Result<Vec<NetworkRecord>, TransportError>> {
+        Some(Ok(Vec::new()))
+    }
 }
 struct T(u64);
 impl Clock for T {
@@ -32,6 +35,10 @@ fn record(id: &str, labels: &[(&str, &str)]) -> ContainerRecord {
         }
     }
     ContainerRecord {
+        netns: None,
+        netns_gap: None,
+        names: Vec::new(),
+        network_addresses: Vec::new(),
         id: id.into(),
         labels: identity_labels,
         state: "running".into(),
@@ -512,4 +519,189 @@ fn response_order_is_stable() {
     let left = discovery(vec![a.clone(), b.clone()]).collect();
     let right = discovery(vec![b, a]).collect();
     assert_eq!(left.containers, right.containers);
+}
+
+fn network(name: &str, id: &str, driver: &str, option: Option<&str>) -> NetworkRecord {
+    NetworkRecord {
+        name: name.into(),
+        id: id.into(),
+        driver: driver.into(),
+        bridge_name_option: option.map(str::to_owned),
+        ipam: Vec::new(),
+    }
+}
+
+#[test]
+fn network_bridges_resolve_from_docker_naming() {
+    let resolved = |record: NetworkRecord| resolve_network(&record).bridge;
+    // The default network names its bridge in its options; without the
+    // option it is still docker0.
+    assert_eq!(
+        resolved(network("bridge", "f00dbabe", "bridge", Some("docker0"))),
+        NetworkBridge::Interface("docker0".into())
+    );
+    assert_eq!(
+        resolved(network("bridge", "f00dbabe", "bridge", None)),
+        NetworkBridge::Interface("docker0".into())
+    );
+    // A user network: br- and the first twelve characters of its id, unless
+    // `com.docker.network.bridge.name` overrides it.
+    assert_eq!(
+        resolved(network("app_net", "0123456789abcdef0123", "bridge", None)),
+        NetworkBridge::Interface("br-0123456789ab".into())
+    );
+    assert_eq!(
+        resolved(network(
+            "app_net",
+            "0123456789abcdef0123",
+            "bridge",
+            Some("appbr0")
+        )),
+        NetworkBridge::Interface("appbr0".into())
+    );
+    for driver in ["host", "null", "overlay", "macvlan", "ipvlan"] {
+        assert_eq!(
+            resolved(network("n", "0123456789ab", driver, None)),
+            NetworkBridge::NotApplicable,
+            "{driver}"
+        );
+    }
+    // Unknown drivers, short or non-hex ids, and invalid names never resolve.
+    for record in [
+        network("n", "0123456789ab", "weave", None),
+        network("n", "0123", "bridge", None),
+        network("n", "zzzzzzzzzzzzzz", "bridge", None),
+        network(
+            "n",
+            "0123456789ab",
+            "bridge",
+            Some("a name too long for linux"),
+        ),
+        network("n", "0123456789ab", "bridge", Some("br/0")),
+    ] {
+        assert!(
+            matches!(resolved(record.clone()), NetworkBridge::Unresolved(_)),
+            "{record:?}"
+        );
+    }
+}
+
+struct NetworkFake {
+    networks: Option<Result<Vec<NetworkRecord>, TransportError>>,
+}
+impl DockerTransport for NetworkFake {
+    fn list_containers(&self) -> Result<ContainerList, TransportError> {
+        Ok(ContainerList {
+            collected_at: 10,
+            containers: Vec::new(),
+            inspection_failures: Vec::new(),
+            inspected_at: Some(10),
+        })
+    }
+    fn list_networks(&self) -> Option<Result<Vec<NetworkRecord>, TransportError>> {
+        self.networks.clone()
+    }
+}
+
+#[test]
+fn discovery_records_networks_only_when_the_transport_observes_them() {
+    let collect = |networks| {
+        DockerDiscovery::new(NetworkFake { networks }, T(10))
+            .collect()
+            .networks
+    };
+    // A transport that lists no networks leaves `networks` absent, and that
+    // is never a Complete discovery (see the test below).
+    assert_eq!(collect(None), None);
+    let observed = collect(Some(Ok(vec![
+        network("bridge", "f00dbabe", "bridge", Some("docker0")),
+        network("app_net", "0123456789abcdef", "bridge", None),
+        network("host", "aaaa", "host", None),
+    ])))
+    .unwrap();
+    assert_eq!(observed.outcome, CollectionOutcome::Complete);
+    assert_eq!(
+        observed.bridges().unwrap(),
+        vec!["br-0123456789ab".to_owned(), "docker0".to_owned()]
+    );
+    assert_eq!(
+        observed.bridge_of("app_net"),
+        Some("br-0123456789ab".into())
+    );
+    assert_eq!(observed.bridge_of("host"), None);
+    // A failed listing is recorded, and its bridges are not trusted.
+    let failed = collect(Some(Err(TransportError::PermissionDenied))).unwrap();
+    assert_eq!(failed.outcome, CollectionOutcome::PermissionDenied);
+    assert!(failed.bridges().is_err());
+    assert_eq!(failed.bridge_of("bridge"), None);
+    // One unresolved bridge makes the whole set unknown.
+    let unresolved = collect(Some(Ok(vec![
+        network("bridge", "f00dbabe", "bridge", Some("docker0")),
+        network("plugin", "0123456789ab", "weave", None),
+    ])))
+    .unwrap();
+    assert!(unresolved.bridges().unwrap_err().contains("plugin"));
+}
+
+/// Docker's container names are kept without the leading slash, sorted and
+/// deduplicated, and only those the adapter can match exactly; they are what
+/// `container:<name>` resolves against (never a label).
+#[test]
+fn container_names_lose_the_slash_and_unmatchable_names_are_dropped() {
+    let names = [
+        "/web-main",
+        "web-main",
+        "/b.c_d",
+        "/a",
+        "weird name",
+        "/x/y",
+        "",
+    ]
+    .map(String::from);
+    assert_eq!(
+        super::container_names(&names),
+        vec!["a".to_owned(), "b.c_d".to_owned(), "web-main".to_owned()]
+    );
+    assert!(super::container_names(&[]).is_empty());
+}
+
+/// A transport that lists no networks is a defect, never a quiet absence:
+/// the discovery is Partial with a diagnostic and the `NetworksNotObserved`
+/// limitation, so a snapshot without `networks` can never be `Complete`
+/// (a regression once dropped the live engine's listing and left exactly that,
+/// refusing every Docker-dependent plan with a misleading reason).
+#[test]
+fn a_transport_that_lists_no_networks_is_never_a_complete_discovery() {
+    let result = DockerDiscovery::new(NetworkFake { networks: None }, T(10)).collect();
+    assert_eq!(result.networks, None);
+    assert_eq!(result.outcome, CollectionOutcome::Partial);
+    assert_ne!(result.completeness, Completeness::Complete);
+    assert!(
+        result
+            .limitations
+            .contains(&Limitation::NetworksNotObserved)
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("networks were not observed")),
+        "{:?}",
+        result.diagnostics
+    );
+    // With the listing it is Complete, as ever.
+    let result = DockerDiscovery::new(
+        NetworkFake {
+            networks: Some(Ok(Vec::new())),
+        },
+        T(10),
+    )
+    .collect();
+    assert_eq!(result.outcome, CollectionOutcome::Complete);
+    assert!(result.networks.is_some());
+    assert!(
+        !result
+            .limitations
+            .contains(&Limitation::NetworksNotObserved)
+    );
 }

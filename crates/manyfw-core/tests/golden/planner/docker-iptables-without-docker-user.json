@@ -140,7 +140,7 @@
     "Docker iptables mode is evaluated through observed FORWARD/DOCKER-USER boundaries",
     "Docker destination web: Docker firewall mode is iptables; the published NAT path is DNAT then FORWARD; DOCKER-USER is absent from complete IPv4 and IPv6 iptables observations",
     "ManyFW FORWARD deny rules use an independent accept-policy base chain at priority -300 after an established/related exception",
-    "managed INPUT default-deny exceptions: established/related return traffic, loopback ingress, and ICMPv6 neighbor discovery/router advertisements",
+    "managed INPUT default-deny exceptions: established/related return traffic, loopback ingress, ICMPv6 neighbor discovery/router advertisements, and (IPv6) DHCPv6 server replies from link-local addresses",
     "DOCKER-USER remains Docker-owned; it is observed as a path boundary, never a ManyFW write target",
     "foreign manager resources are preserved and global atomicity is not assumed"
   ]

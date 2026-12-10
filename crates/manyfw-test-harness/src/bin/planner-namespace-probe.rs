@@ -107,6 +107,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 priority: 20,
             },
         ],
+        nat: Vec::new(),
     };
     let expect_blocked = args.iter().any(|argument| argument == "--blocked");
     let state = if expect_blocked {
@@ -144,6 +145,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rules: Vec::new(),
         ruleset: None,
         limitations: Vec::new(),
+        owned_table: None,
+        hooks_without_foreign_chains: Vec::new(),
     };
     let capabilities = manyfw_core::fixtures::capabilities(state);
     let input = PlannerInput {
@@ -281,6 +284,7 @@ fn install_test_rules_from_plan(
         let chain = match path {
             PacketPath::Input => "input",
             PacketPath::Forward => "forward",
+            PacketPath::Output => "output",
         };
         let nfproto = match family {
             AddressFamily::Ipv4 => "ipv4",

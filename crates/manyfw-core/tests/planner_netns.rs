@@ -128,6 +128,8 @@ fn planner_input() -> PlannerInput {
         rules: Vec::new(),
         ruleset: None,
         limitations: Vec::new(),
+        owned_table: None,
+        hooks_without_foreign_chains: Vec::new(),
     };
     let capabilities = BackendCapabilities {
         backend: BackendKind::Nftables,
@@ -161,6 +163,7 @@ fn planner_input() -> PlannerInput {
                 action: Action::Allow,
                 priority: 10,
             }],
+            nat: Vec::new(),
         },
         observation: snapshot::ObservationSnapshot::compose(docker, host),
         backend: BackendCapabilityObservation {
@@ -192,6 +195,10 @@ fn docker_native_nat_input() -> PlannerInput {
 
     let mut docker = input.observation.docker();
     docker.containers.push(docker::ContainerObservation {
+        netns: None,
+        netns_gap: None,
+        names: Vec::new(),
+        addresses: Vec::new(),
         logical_identity: Some(docker::LogicalIdentity {
             value: "docker:web".into(),
             source: docker::IdentitySource::ManyfwLabel,
@@ -552,12 +559,12 @@ fn typed_plan_matches_isolated_packet_verdicts_and_does_not_mutate_rules() {
             managed_resource: Some(resource),
             ..
         } if zone == "lan" && source_interfaces == &[InterfaceSelector::Exact(target_interface.into())]
-            && source_subnets == &["198.18.1.0/24".parse().unwrap()] && resource == "manyfw-input-v4"
+            && **source_subnets == ["198.18.1.0/24".parse().unwrap()] && resource == "manyfw-input-v4"
     )));
     assert!(plan.operations.iter().any(|operation| matches!(
         operation,
         PlanOperation::EnsureRule { family: AddressFamily::Ipv6, source_subnets, managed_resource: Some(resource), .. }
-            if source_subnets == &["2001:db8::/64".parse().unwrap()] && resource == "manyfw-input-v6"
+            if **source_subnets == ["2001:db8::/64".parse().unwrap()] && resource == "manyfw-input-v6"
     )));
     assert!(plan.operations.iter().any(|operation| matches!(
         operation,
@@ -1035,7 +1042,7 @@ fn docker_native_nat_plan_matches_real_forwarded_packets_without_planning_mutati
         .expect("native Docker publication produces a typed FORWARD drop operation");
     let (interfaces, subnets, host_address, host_port, container_port, targets, resource) = forward;
     assert_eq!(interfaces, &[InterfaceSelector::Exact("wan0".into())]);
-    assert_eq!(subnets, &["198.18.1.0/24".parse().unwrap()]);
+    assert_eq!(**subnets, ["198.18.1.0/24".parse().unwrap()]);
     assert_eq!(host_address.as_ref().unwrap().to_string(), "192.0.2.20");
     assert_eq!(
         (*host_port, *container_port, resource.as_str()),

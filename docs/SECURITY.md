@@ -1,14 +1,19 @@
 # Security model
 
 **v0.4.0 adds only the opt-in experimental adapter documented in ADR-0005,**
-restricted to disposable isolated QEMU/KVM guests; v0.3.0 and earlier have no
-privileged enforcement, and production deployment remains unauthorized.
+which that release restricted to disposable isolated QEMU/KVM guests; v0.3.0
+and earlier have no privileged enforcement. Owner decision, 2026-12-09: the
+product no longer requires a marked disposable guest. Host enforcement is
+experimental and opt-in (`--experimental`) on real hosts; see
+[Host enforcement on real hosts](#host-enforcement-on-real-hosts).
 The ordinary CLI validates local policy and analyzes supplied observation
 snapshots. `discover` performs read-only Docker Engine and host-network
 collection; it does not inspect or modify firewall state.
 
-Publishing v0.4.0 is not operational authorization; production and
-development-host firewall mutation remain unauthorized.
+Publishing v0.4.0 was not operational authorization. Since the owner
+decision of 2026-12-09 an operator may run the experimental enforcement on a
+real host; agents and this repository's tests never run it on a development or
+WSL host, and nothing here is a claim that this checkout protects a host.
 
 Backend observation is separate from `discover`. Linux firewall listings use
 fixed read-only argument vectors (`nft -j list ruleset`, `iptables-save -c`,
@@ -87,15 +92,141 @@ status`, `fib` reverse-path checks, marks, set lookups, output interfaces)
 and unverified extensions (`rt`, `hl`, `recent`, `hashlimit`) leave a drop behind
 them a possible conflict, which refuses every IPv6 allow on a default UFW or
 firewalld host; without a correlating iptables-nft dump xtables rules are
-unknown; an allow that names no destination address may conflict with any
-foreign drop on a specific destination; and planner inputs that carry only
+unknown; an allow that names no destination address (`host:self`) is delivered to this
+host, so a foreign drop that requires a destination address outside this
+host's deliverable set (its addresses, local, broadcast, anycast and AnyIP
+routes, multicast, the limited broadcast; observed completely, per family)
+is disjoint from it (Docker's per-container `raw` PREROUTING drops no longer
+refuse an SSH allow), while one that can reach that set, a drop with no
+destination restriction, or an unknown set still conflicts: the residual is
+an address of such a drop that is added to this host later, which makes the
+drop apply to host traffic (it only ever drops, never admits, and Apply
+analyses the live state again); and planner inputs that carry only
 flat rule observations are analysed without rewrites, so destinations,
 ports, and interfaces outside INPUT never rule a rule out there, and neither
 do sources where an unseen source translation may have run first (OUTPUT,
 POSTROUTING, INPUT after priority 100, unplaced hooks). Apply always
 analyses the structured live state.
-A FORWARD allow is rejected by pre-mutation validation even when
-presented in a stale or crafted plan.
+Under schema v1, a FORWARD allow is rejected by pre-mutation validation
+even when presented in a stale or crafted plan. Schema v2 (#65 stage 2)
+plans FORWARD allows, experimental and only in the
+v2 layout (a plan carrying connection state). Pre-mutation validation
+admits one only as that layout writes it: a published-service allow
+naming its correlated container bridge and its verified translated
+target, or a `cidr:`/`zone:` allow naming its destination networks. A v1
+plan, or a v2 operation outside that layout, is still rejected. Schema v2
+OUTPUT rules (#65 stage 3) are admitted the same way, only from a `host:`
+source and only in the v2 layout's own output chain (priority -180,
+established/related and `lo` accepted first, no default: output is accepted
+unless a rule says otherwise), and only while the live listing a new
+Apply binds shows a base chain with a readable priority on the output hook
+(recovery and rollback never require it); every OUTPUT rule to a `docker:` destination
+is refused (matching a container by address fails open on recreation or
+address reuse; use a `cidr:` destination naming the network's subnet).
+Conflict analysis follows an OUTPUT allow through OUTPUT and POSTROUTING
+for every source a `host:self` rule admits, and refuses an OUTPUT deny,
+analysed in every conntrack state, when a foreign statement before
+ManyFW's chain (or at its priority) may change the destination its traffic
+addressed or, for a `host:local-address:` deny, its source, or, for a
+deny naming output interfaces, when a write before, at, or after the chain
+may reroute traffic onto them; a deny planned from rules observed without
+their statements (a flat projection) is refused, and an OUTPUT allow is
+refused by any route-changing write of its traffic on OUTPUT.
+Apply prints the OUTPUT warnings to stderr before the transaction starts.
+Observed Apply (#65 stage 6; experimental, opt-in):
+`plan -f POLICY --observe` and `apply -f POLICY` observe the host themselves.
+Because the observation runs `nft --check`, which can load kernel modules,
+`plan --observe` has Apply's opt-in: it needs `--experimental` and root,
+checked before anything is observed (it is read-only and needs no recovery
+supervisor); `plan --input` (offline) stays ungated.
+The only process that runs `nft --check` is ManyFW, for two purposes: the
+capability probe (a batch that creates one throwaway `inet manyfw_probe_<digits>`
+table, never committed; a table of that name already present is refused and
+never touched) and `apply --dry-run`'s validation of the change. Neither can
+mutate. A hook (INPUT, OUTPUT, prerouting, postrouting) with no foreign base
+chain is accepted as the place for ManyFW's chain only on a four-part proof: the
+nftables listing fully read with no `ip`, `ip6` or `inet` base chain on it (a
+chain with base attributes and no readable hook counts for every hook),
+iptables-legacy inactive or readable with none on it, and the probe having
+accepted ManyFW's chain there. Apply repeats that same proof on the live capture
+it binds, in nftables and in iptables-legacy, and refuses a plan that relied on a
+bare hook when a foreign chain has appeared; recovery never repeats it. A failed
+iptables frontend dump leaves its family unobserved and blocks plans in it. For
+a policy, the review of what Apply is about to do is shown before the
+transaction starts.
+Schema v2 `[[nat]]` entries (#65 stage 4, IPv4 only) are written only in the
+v2 layout's own nat chains of `inet manyfw` (`dstnat` on prerouting at -110,
+`srcnat` on postrouting at 90, before Docker's -100 and 100); each `dnat` or
+`redirect` derives a filter accept of exactly the connections it translated
+(`ct status dnat`, the original destination and ports, the translated
+destination and port), after the explicit rules of its chain, so an
+explicit deny still wins. Planner and Apply refuse a collision with any
+readable foreign translation of the same protocol and port (dstnat) or of an
+overlapping match (srcnat), undecidable counting as a collision; a dstnat to
+a Docker container address (use Docker's publish); a `dnat` forwarding to
+another host while `net.ipv4.ip_forward` is not `1` (read-only: ManyFW never
+changes sysctls); a foreign nat chain at or before ManyFW's (prerouting
+-110, postrouting 90), even empty; and a plan whose own dstnat may
+translate traffic its own INPUT deny, or its own FORWARD deny of the
+diverted destination, names (the translation would run before that deny).
+A derived accept names the destinations the analysis assumes (a
+`host:self` entry's and a redirect's are this host's planned addresses,
+rechecked live) and binds ports pair by pair. Apply repeats the Docker
+rule (publications of any mechanism, container targets) for every dstnat;
+that rule needs Docker observed completely, a gap of unidentified
+containers alone excepted (it never reads identities, and their
+publications and addresses are still checked; every other gap refuses).
+Since the owner decision of 2026-12-09 (#65 stage 6) that exception is
+shared by every consumer that reads publications, addresses and networks and
+never identities: the planner's Docker gate, Apply's and the dry run's
+revalidation, the deny-default closures, the FORWARD targets check, and
+`forward-check`. An unidentified container counts there as an anonymous
+identity of its own (`container:<id>` in the closures); one that publishes a
+host port, protocol and address a FORWARD rule to a published service also
+matches refuses the plan, and as drift in `forward-check`. A policy that
+consumes no Docker evidence at all (no `docker:` selector, no v2 deny
+default, no NAT) is not held back by Docker's identity gaps. Every other gap
+(an inspection failure, a malformed container, a temporal inconsistency,
+networks not observed, host-network discovery) still refuses.
+ManyFW's own translations are exact rewrite events of the conflict analysis.
+Schema v2 `docker:` sources (#65 stage 5, ADR-0007 4.6) are allow-only (a
+deny or reject would miss a new container address) and never to a `docker:`
+destination. Each identity gets an owned PAIR of sets per family in `inet manyfw`
+(`docker_src_<digest>_v4_a`/`_v4_b`, `_v6_a`/`_v6_b`, the digest binding
+identity, family, and the planned networks with their bridge links), declared
+empty by Apply; the rule is emitted twice (once per set of the pair,
+identical but for the set) and matches the planned networks' bridges
+(`iifname`), their subnets (`saddr`), and the set, so the pair can only
+narrow what the reviewed plan admits, and the conflict analysis reads the
+subnets and bridges, a superset of every element. `manyfw docker-sync --watch`
+is the only writer of the elements: root with a working nft and an executable
+other users cannot replace (the check Apply and confirm make), it submits **only `create element` with a timeout** (an add with `NLM_F_EXCL`)
+in the owned sets the live, verified table declares (a guard refuses anything
+else before nft runs: no `add`, no delete, no flush, no replace), only addresses of the identity's running
+containers on the planned networks inside the planned subnets, taken from a
+plan of this build's recovery semantics the live table verifies against. It
+reads, decides, and writes under the transaction lock (retrying while a
+transaction holds it), so it never interleaves with a checkpoint, an apply,
+or a rollback. **It never deletes an element, on any path** (owner decision,
+2026-12-09): no flush on a stop signal, a reconnect, repeated failures, or
+drift, no init stop hook, and no `docker-sync --flush`. When Docker is
+unreachable, its event stream breaks, a planned bridge disappears, a planned
+network is recreated, or anything else is in doubt, it stops renewing the
+addresses concerned and the kernel expires them: every element carries a
+timeout of at most 30 s anchored to the Docker observation it came from, in
+sets declared `flags timeout` (30 s). It renews an address by creating it in the
+other set of its pair (never in a set that holds it). It uses `create`, not
+`add`, because a plain `add` of an element a timed set holds updates its
+expiry from Linux 6.12 (earlier or later): a `create` of an existing element
+fails with `EEXIST` on every kernel and the atomic batch applies nothing. Because it
+only creates, nothing it does can remove, update, or shorten an element of a table that is
+not ManyFW's after all. The binding, the checkpoint, rollback, the firewall
+capture consistency check, and every verification exclude exactly these sets'
+elements (one canonical form); a restored checkpoint declares the sets empty.
+A host-network container cannot be a
+source (no bridge), and an unidentified container keeps blocking a policy
+with a `docker:` source (matched by identity: the decision of 2026-12-09
+above relaxes it for no other rule than the ones that never read identities).
 
 ## Threat boundaries
 
@@ -104,6 +235,13 @@ presented in a stale or crafted plan.
 - Restrict Tailscale traffic using verified ingress interface (and optional peer identity in a future integration), not solely the shared CGNAT range `100.64.0.0/10`.
 - IPv4 and IPv6, host-network containers, routed traffic, NAT and proxies must be accounted for.
 - An audit finding describes observable policy and potential exposure, not a guaranteed internet reachability test.
+- Named limit (pre-existing): an INPUT deny (schema v1, or v2 to a `cidr:` destination this host delivers locally) is decided after PREROUTING, so a foreign `redirect` (or `dnat` to a local address) of the denied traffic to another local port can deliver it to that port's listener. Only schema v2 FORWARD denies to `cidr:`/`zone:` destinations are analysed for, and refused under, such translations; resolve them in their owning tool.
+- OUTPUT rules (schema v2) match the destination a local process addressed: traffic this host delivers to itself leaves through `lo` and is never decided by them (a published container port reached on a local address included), a translation after ManyFW's output chain changes where a packet goes but not what a rule matched, and a new deny does not cut established connections (ManyFW never flushes conntrack). An OUTPUT deny that may cut DNS, NTP, or package pulls is a warning, never a refusal; recovery needs no network.
+- ManyFW's NAT (schema v2) does not cut existing connections: a rollback or a later Apply removes a translation for new connections only, and a connection already translated keeps its conntrack mapping until it ends (ManyFW never flushes conntrack). A srcnat entry whose match covers this host's own connections (no input interface named; a source of `any` or holding a host address) rewrites their source too, management connections included: a typed plan warning, never a refusal.
+- ManyFW's NAT (schema v2) runs first: a foreign translation of the same connection added after Apply in a later chain is shadowed by it (the kernel keeps a connection's first NAT mapping; KVM scenario `v2_nat_first_mapping_wins`); a foreign nat chain added after Apply at or before ManyFW's priority (-110, 90) would take or race the mapping instead. Apply refuses both shapes, but once added later only a later plan or `status` reports them. A derived accept admits only connections ManyFW's dstnat chain translated; NAT of locally generated traffic is out of scope. Overlapping own dstnat entries are refused, because the earlier one diverts part of the later one's traffic.
+- **docker-sync holds `CAP_SYS_PTRACE` (owner decision, 2026-12-09):** `manyfw-docker-sync.service` has `CAP_NET_ADMIN` (it writes the owned sets) and `CAP_SYS_PTRACE`, in both `CapabilityBoundingSet` and `AmbientCapabilities`, exactly those two (pinned by `crates/manyfw-cli/tests/packaging_units.rs`). `CAP_SYS_PTRACE` is used only to read `/proc/<pid>/ns/net`, and it is needed for essentially every container, not only those of another uid: the kernel's `ptrace_may_access` (`PTRACE_MODE_READ_FSCREDS`) also refuses a caller whose permitted capabilities are not a superset of the target's, and the capabilities of an ordinary root container (Docker's defaults: `CAP_CHOWN`, `CAP_NET_RAW`, `CAP_SETUID`, ...) are not a subset of `CAP_NET_ADMIN`; a container of another uid or a user namespace is refused for the same reason and for its uid (rootless Docker is not plannable by `docker:` sources anyway). docker-sync never attaches to, signals, or traces a process. The grant is accepted because docker-sync already has Docker API access (root-equivalent: a container can be started with the host's filesystem and namespaces), so the capability widens nothing an attacker who controls docker-sync does not already have; without it essentially every container is a namespace gap and nothing is admitted. The OpenRC service has no capability bounding and runs as root as before.
+- `docker:` sources (schema v2) admit by address: from a container's death (or Docker becoming unreachable, or docker-sync stopping) until the last lease that justified its address ends, up to 30 seconds, another container that takes the freed address on a planned network is admitted, and a container on a planned network that spoofs an admitted address (Docker grants `CAP_NET_RAW`) is admitted like any address-based rule; the planned subnets and bridges bound both. Elements are admissions, so their lifetime is enforced by the kernel (audit): the owned set pairs are declared `flags timeout` with a 30-second timeout, and docker-sync creates every element with a lease anchored to the Docker observation it came from (the fixed 30 seconds less the observation's age, rounded up; nothing is created from an observation older than 5 seconds), renewing each address by creating it in the other set of its pair when 12 seconds or fewer remain (checking every 5 seconds), and it never deletes or flushes anything (owner decision, 2026-12-09). **Stated plainly: an admission lasts up to 30 seconds after the last Docker observation that justified it, including after the container died, after Docker became unreachable, and after docker-sync stopped, crashed, or was upgraded; and a container started with an address freed within that window is admitted, because the set matches addresses.** Nothing shortens that window: docker-sync stops renewing what it cannot justify and the kernel expires it, there is no stop hook, and a slow collection or a long wait for the lock never extends a lease (a stale observation creates nothing). Every write passes one validator on a fresh listing: the table carries the ownership marker, each `docker_src_*` set has the owned declaration, the pair is complete and symmetric (each source accept emitted exactly once per set, the twins adjacent, `_a` first), and every rule that mentions a set is a ManyFW `manyfw-rule-v1` INPUT/FORWARD accept that mentions exactly one owned set, once, as a positive same-family source-address match (`ip saddr @set` / `ip6 saddr @set`, never negated, never another field or a nested reference); a drop, a negated or destination match, or anything else refuses with nothing submitted. `--watch` needs root with a working nft, an executable other users cannot replace, and a trusted recovery store (it runs those gates, not Apply's: no recovery supervisor check, and no environment restriction; a failed gate creates and takes no lock and submits nothing). A watcher late by more than the renewal margin (a wedged Docker, a lock held for over about 11 seconds, or a Docker whose collection takes longer than 5 seconds, which admits nobody) can leave a running container unadmitted until its next step: availability, never exposure. **Residual (stated plainly):** the validator reads a listing, and an `nft` batch cannot be bound to the table that was listed: libnftables-json addresses an element by family, table, and set name only (a table or set `handle` is accepted in `delete` of the table or set itself, not of elements), the kernel's batch generation check (`NFNL_BATCH_GENID`) is computed by the `nft` process from its own cache after the listing, so it protects only the interval inside that process, and the table `owner`/`persist` flags bind a table to one long-lived netlink socket, which short-lived `nft` subprocesses are not (and `persist` needs Linux 6.9). If a foreign manager replaces `inet manyfw` between ManyFW's listing under the transaction lock and nft's commit (milliseconds, with the lock held by ManyFW but not by the foreign manager), a same-named set of the replacement that has `flags timeout` can receive one batch of timed `create element`s of addresses ManyFW had decided to admit, but only if it holds none of the batch's addresses (a `create` of an element that exists fails the whole batch with `EEXIST`, so a replacement set holding any address in the batch receives nothing and none of its elements is updated or shortened); what can land changes a foreign policy by those addresses for at most the element timeout (30 seconds, then the kernel removes them) and is not an exposure ManyFW introduces on its own tables, and it is not prevented. A replacement set without `flags timeout` rejects the whole batch (a timed `create` into it is `EINVAL`; the batch is atomic). No foreign element is ever deleted, updated, or shortened by docker-sync: it has no delete, no flush, no `add`, and a `create` changes nothing that exists. The loss when the service is down, or a holder keeps the lock past the timeout, is availability for the allowed containers, never an exposure. A Docker bridge created after planning, a container of another or unresolved identity sharing an admitted container's network namespace, and a network recreated under the same name, subnets, bridge name, and link (its Docker ID differs) are detected at Apply's final admission, at every docker-sync step (the addresses concerned are no longer renewed; the window is at most the 5-second step, bounded by the lease besides), and by `forward-check` (`drifted`); a shared namespace is refused at planning. `forward-check` reports `drifted` while a set holds an address Docker does not justify and `unknown` while a set lacks an address docker-sync would create now (and `drifted` for an element of an owned set with more than 30 seconds left, which only a foreign write can have put there; docker-sync refuses its step for it); docker-sync's own health is `manyfw status`'s (#65 stage 8). docker-sync's own Docker collection is narrower and bounded so the 5-second age bound holds on busy hosts: no firewall-mode probe, only containers that can hold an address are inspected (running, paused, restarting), concurrently (8 at a time) with a 2-second per-call and a 3-second whole-collection bound; any inspection that fails or times out is an evidence gap (nothing is admitted or renewed from that observation), never an absence, and the collection's duration is logged every step with a warning above 3 seconds. A refused batch is logged with nft's own error line and, after repeated refusals, retried with a doubling wait up to 10 seconds. Shared network namespaces are identified exactly, by the inode of each running or paused container's `/proc/<pid>/ns/net` (read as root, with the process checked to still be the container's by cgroup and start time): Docker joins a `container:` target through the target's process, so a sharer stays in a namespace after its target stops, is renamed, or is removed; containers in one namespace are sharers whatever their `HostConfig` says. Anything not settled withholds addresses: a container whose own namespace is unreadable or unverifiable (or a sharer with unknown own namespace whose `container:` target is not a container currently holding a namespace) withholds every identity host-wide, because it may be anywhere; once both ends are identified the grouping is exact, so a sharer with an identified namespace is placed by it whatever its claim says, and a claim the kernel contradicts withholds only the identity's containers in the two namespaces involved (and those whose own is unknown). Only processes Docker reports (each container's `State.Pid`) are read: a non-container process that joined a container's namespace (`nsenter`, `setns`) needs root or `CAP_SYS_ADMIN` and is in the trusted base (root is not treated as an adversary, above). The `/proc` reading needs a root observation: `CAP_SYS_PTRACE` (see the next item) for docker-sync, root for `discover`, `plan --observe` and `forward-check`; a non-root observation carries a namespace gap for every running container, so a `docker:` source is neither applied nor admitted from it (Apply refuses, docker-sync withholds). Residual: a writer with root can put an element with more than 30 seconds left into an owned set; docker-sync then stops renewing until it expires (fail closed) and never deletes or shortens it.
+- Container-to-container traffic on one Docker bridge is out of scope and not protected: it reaches ManyFW's chains only when bridge netfilter (`br_netfilter`) presents it to the IP hooks, which ManyFW does not assume (Docker in native nftables mode does not load it). Whatever a v2 rule or the forward exemption does to it there is incidental, never a protection.
 
 ### Experimental supervisor trust boundary
 
@@ -117,9 +255,9 @@ unresolved security finding. Do not add per-invocation identity infrastructure
 solely to address this accepted boundary.
 
 This acceptance does not weaken non-root authorization or transaction
-protection. Apply remains gated on effective root, a marked disposable KVM
-guest, an active explicitly installed recovery supervisor, and the existing
-durable transaction/arm protocol. OS-enforced ownership, restrictive file
+protection. Apply remains gated on effective root, `--experimental`, an active
+explicitly installed recovery supervisor, and the existing durable
+transaction/arm protocol. OS-enforced ownership, restrictive file
 permissions, process privileges, and applicable service authorization remain
 the controls. Transaction identity and recovery-arm binding continue to scope
 each transaction; they are not represented as cryptographic supervisor-process
@@ -151,7 +289,7 @@ defence against an executable that was already tampered with, which would not
 check itself.
 
 An authorized root operator may invoke `recover --rollback` while the recovery
-supervisor is inactive. That path still requires the marked KVM guest and root,
+supervisor is inactive. That path still requires root,
 prepares/validates protected recovery storage, serializes transaction access,
 verifies transaction/checkpoint integrity and ownership/fingerprint guards,
 restores only ManyFW-owned resources, and verifies the resulting state. This
@@ -159,10 +297,92 @@ manual recovery path does not replace independent supervisor recovery: Apply
 still requires the active supervisor, and unattended interrupted-Apply,
 timeout, and reboot recovery retain their existing supervisor requirements.
 
+## Host enforcement on real hosts
+
+**Owner decision, 2026-12-09.** Nothing in the product requires a marked
+disposable KVM guest any more: the `/etc/manyfw-disposable-vm` marker, the KVM
+CPU check and the systemd units' `ConditionPathExists` are gone, for Apply
+(bundle and policy), `apply --dry-run`, `plan --observe`, `confirm`, recovery
+and `recover --rollback`, `docker-sync` and `forward-check`. Host enforcement
+is experimental and opt-in: `--experimental` stays on `apply` and
+`plan --observe`, and what protected the guest case is unchanged: root (ManyFW
+never elevates itself), a root-owned executable others cannot replace, an
+enabled and active recovery supervisor, the transaction lock, the one-time
+confirmation token with its deadline and **automatic rollback** (including
+after a crash, lost SSH or reboot), the owned-state binding, the live
+conflict analysis and admission checks, and the recovery semantics. The
+confirmation deadline with automatic rollback is the lockout protection, **if
+you confirm from a new connection** (first residual below).
+
+A deny default closes INPUT for **both** IPv4 and IPv6 whatever the families
+of the policy's rules (owner decision, 2026-12-09): an IPv4-only policy cuts
+IPv6, including an SSH session over IPv6. ManyFW warns when the plan has no
+IPv6 INPUT allow and the host has IPv6 addresses ("IPv6 INPUT is closed by the
+deny default; add an IPv6 rule for SSH if you reach this host over IPv6"); add
+an IPv6 rule for the management path before applying. The IPv6 INPUT baseline
+of a deny default is established/related, loopback, ICMPv6 neighbour discovery
+and router advertisements, and **DHCPv6 server replies** (`ip6 saddr fe80::/10
+udp sport 547 udp dport 546`, owner decision 2026-12-09, as firewalld's
+`dhcpv6-client`): a host that takes its IPv6 address by DHCPv6 keeps it. That
+accept admits packets from any link-local source to the client port, nothing
+else (no other port, no global source), including on-link containers on a Docker
+bridge; it runs before the policy's own rules, so like the ICMPv6 exceptions it
+overrides an explicit deny of UDP 546 from link-local sources.
+
+Residual risks, stated plainly. It is experimental software on a machine you
+may care about:
+- **Confirm from a NEW connection, never from the session that ran Apply.**
+  The lockout protection is the confirmation deadline's automatic rollback,
+  and it protects you only if you do not defeat it. A session the new rules
+  would cut survives on its established connection (`ct state
+  established,related` is accepted first), so confirming from that session, from a
+  tmux or screen inside it, or through an SSH ControlMaster, ends the rollback
+  while every new connection is refused: the lockout becomes permanent until
+  you reach the console and remove ManyFW's `inet manyfw` table (or reboot, which
+  also removes the policy, below). ManyFW does **not** check where a confirmation
+  comes from: the refusal of plans that drop the management connection and of
+  confirmation from that connection (ADR-0007 §2, stage 7) is **deferred** to a
+  follow-up issue (owner decision, 2026-12-09). Until then: open a new
+  connection after Apply (for example `ssh -o ControlPath=none -o
+  ControlMaster=no <host>`), confirm only if it works, and otherwise do nothing:
+  the change rolls back at the deadline. Apply's review, its report
+  (`confirm_instructions`) and `confirm --help` say the same.
+- A plan that drops your management path is in force from the start of the
+  transaction until it rolls back (the deadline, at most 300 s) or, once
+  confirmed, until you remove it. Keep console access for remote hosts and do not
+  stop the recovery supervisor while a transaction is pending.
+- **There is no boot restore** (stage 8, not implemented): a confirmed policy
+  lives in the kernel only and **disappears at reboot**; ManyFW writes nothing
+  that reloads it. Until boot restore exists, re-apply the policy after every
+  boot (the host is not protected by ManyFW from boot until then). A reboot
+  while a transaction is pending restores the checkpoint (the state before
+  Apply), as documented under recovery.
+- The conflict analysis refuses what it cannot prove safe, but it assumes one
+  traversal of the hooks and local delivery through the local routing table; it
+  does not model VRF, re-injected traffic, cloud security groups or upstream
+  NAT, and an allow is only as good as the other managers let it be.
+- Evidence is from disposable KVM guests: the stage-6 observed-apply scenarios
+  (bare host, Docker in nftables and iptables modes, the IPv6 drop of an
+  IPv4-only policy) and all six production-recovery shards passed in run
+  48424360921 (b06c1a2); the changes made after it (DHCPv6 baseline, confirm
+  guidance) need a re-run. Real hosts differ (other distributions, managers,
+  kernels, Docker versions); no release has shipped this behavior yet.
+- The refusals of ADR-0007 §1.1 for a Docker container or a non-initial network
+  namespace went away with host authorization: ManyFW assumes it runs in the
+  host's initial network namespace, as root, on the host it observes. Run inside a
+  container or another namespace it would observe and write that namespace's
+  tables only, and nothing checks it.
+- Rollback restores ManyFW's own table to its checkpoint; it cannot undo what a
+  foreign manager did meanwhile, and connections established under a
+  temporary rule are not reset.
+- Agents and this repository's tests never run Apply, `plan --observe`,
+  `docker-sync` or any firewall or Docker command on a development or WSL
+  host; operators run them on their own hosts.
+
 ## Apply/rollback design gate
 
 Experimental architecture/security approval for implementations developed and
-verified exclusively in disposable isolated QEMU/KVM guests may be performed
+verified in disposable isolated QEMU/KVM guests may be performed
 by the Goal agent through a dedicated review phase, as explicitly authorized
 by the project owner. The phase must be separate from implementation and cover
 ownership and trust boundaries, privileges, failure and recovery, concurrency,
@@ -173,20 +393,23 @@ technical self-review, not independent review. The project owner is the
 project's architecture and experimental-scope approval authority; record both
 the owner's authorization and the review evidence in the applicable ADR.
 
-This approval path is limited to the explicitly approved experiment and its
-verified disposable test environments. It does not permit mutation on the
-WSL/development host, production deployment, unrestricted operations, or
-bypassing mandatory security/integration tests. Production deployment or
-operation outside the explicitly authorized isolated scope requires separate
-project-owner operational authorization and independent architecture/security review.
+This approval path is limited to the explicitly approved experiment. It does
+not permit agents or the repository's tests to mutate the WSL/development
+host, unrestricted operations, or bypassing mandatory security/integration
+tests. (The product itself may enforce on a real host under the owner decision
+below; an operator, not an agent, runs it there.) Operation outside the experimental, opt-in scope (no `--experimental` gate, a
+different privilege model) requires separate project-owner authorization and
+independent architecture/security review.
 Material changes to the reviewed operation subset, resource ownership,
 privileges, recovery supervisor, or environment invalidate the experimental
 approval. Reassess material architecture changes and complete the new review
 before enabling changed behavior. Test-only recovery is not production-code
 recovery validation.
 
-No production mutation adapter is approved or enabled. ADR-0005 records
-approval only for the bounded isolated experimental implementation.
+ADR-0005 records the review of the bounded experimental implementation; the
+owner decision of 2026-12-09 (above) lifts its restriction to disposable
+guests for the experimental, opt-in enforcement only. No claim of production
+readiness or of protection is made.
 
 The transaction `FileStore` opens record and lock files without following
 symlinks, verifies that they are regular files owned by the effective user,
@@ -220,8 +443,8 @@ packet/recovery evidence and a dedicated review, as recorded in ADR-0005. This
 approval is limited to the bounded experimental scope; allow never overrides
 foreign drop, and unsupported/bypassed paths cannot be claimed protected. The
 bounded experimental integrations verify systemd or OpenRC; unknown supervisors
-refuse Apply. This is not universal Linux portability. Production remains
-unauthorized.
+refuse Apply. This is not universal Linux portability. The enforcement is
+experimental on real hosts (owner decision, 2026-12-09), not production-ready.
 Observed nftables flowtables are rejected before mutation because they may
 bypass INPUT; other kernel/device offload or unobservable paths remain unknown
 unless independently excluded or measured.

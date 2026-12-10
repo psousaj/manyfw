@@ -54,6 +54,14 @@
       }
     },
     {
+      "SetManagedDefault": {
+        "action": "Deny",
+        "path": "input",
+        "family": "ipv6",
+        "managed_resource": "manyfw-input-v6"
+      }
+    },
+    {
       "Diagnostic": {
         "code": "foreign_drop_conflict",
         "detail": "allow rule r1 conflicts with foreign rule table filter chain INPUT hook Input priority -400 handle 42 owner unknown; resolve the foreign rule in its owning tool before applying [locally generated traffic was analysed for every allowed source: this host's IPv4 local sources are unknown: the host routes show no local table; /proc/sys/net/ipv4/ip_nonlocal_bind was not observed (a host snapshot without it, such as one taken before issue #63)]"
@@ -96,7 +104,7 @@
     "plan generation is read-only and produces typed diagnostic operations",
     "native nftables mode is evaluated independently and does not require DOCKER-USER",
     "nft runtime: nf_tables=Supported, nft_binary=Supported, nft_version=nftables v1.1.3 (stable), kernel_version=6.8.0",
-    "managed INPUT default-deny exceptions: established/related return traffic, loopback ingress, and ICMPv6 neighbor discovery/router advertisements",
+    "managed INPUT default-deny exceptions: established/related return traffic, loopback ingress, ICMPv6 neighbor discovery/router advertisements, and (IPv6) DHCPv6 server replies from link-local addresses",
     "applicability is blocked; proposed operations are not executable",
     "foreign manager resources are preserved and global atomicity is not assumed"
   ],

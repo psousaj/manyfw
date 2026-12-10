@@ -3,14 +3,22 @@
 
 mod firewall;
 mod netlink;
+pub mod nft_probe;
 mod procfs;
+mod proved;
 mod trust;
 
 pub use firewall::{
-    DockerNatEvidence, DockerNatMapping, FirewallObservationError, IptablesNftDumps,
-    LegacyFirewallObservation, conflicting_port_translations, legacy_observation_from_dump,
-    nft_foreign_ruleset, observe_firewall, observe_iptables_nft_dumps, observe_legacy_firewall,
-    parse_nft_rule_observations, verify_docker_nat_mapping,
+    CaptureScope, CapturedFirewall, DockerNatEvidence, DockerNatMapping, FirewallObservationError,
+    IptablesNftDumps, LegacyFirewallObservation, OwnTranslation, capture_firewall,
+    conflicting_port_translations_captured, docker_dnat_identity, legacy_observation_from_dump,
+    nft_foreign_ruleset, observe_captured_firewall, observe_firewall, observe_iptables_nft_dumps,
+    observe_legacy_firewall, parse_nft_rule_observations, verify_docker_nat_captured,
+    verify_docker_nat_evidence_captured, verify_docker_nat_mapping,
+};
+pub use proved::{
+    ObservedFacts, ProvedFacts, hooks_without_foreign_chains, live_hook_without_foreign_chains,
+    project_observed_facts, project_proved_facts,
 };
 pub use trust::executable_trust_violation;
 
@@ -436,13 +444,114 @@ fn local_sources(
     sources
 }
 
+/// This namespace's links (with their kinds) and addresses, read-only
+/// through rtnetlink, for correlating Docker's container bridges with their
+/// links. A failed or partial dump is an error: an unreadable link must not
+/// pass for a missing one.
+pub fn link_dumps() -> Result<(Vec<NetworkInterface>, Vec<InterfaceAddress>), String> {
+    let links =
+        netlink::interfaces().map_err(|error| format!("the link dump failed: {error:?}"))?;
+    if links.partial || !links.limitations.is_empty() {
+        return Err(format!(
+            "the link dump is partial ({:?})",
+            links.limitations
+        ));
+    }
+    let addresses = netlink::local_address_dump()?;
+    Ok((links.records, addresses))
+}
+
+/// What this host delivers to its own sockets, read-only, per family, by
+/// the planner's rule (`plan_local_delivery`): its addresses, the prefixes
+/// of routes that may deliver locally in any table, multicast, and (IPv4)
+/// the limited broadcast. A family is unknown (every destination may be
+/// local, with the reason) when the address dump fails or is partial, or
+/// its route dump fails or shows no local table.
+pub fn local_delivery() -> manyfw_core::backend::LocalSources {
+    let routes = netlink::local_routes().unwrap_or_else(|error| {
+        let reason = format!("the route dumps failed: {error:?}");
+        [Err(reason.clone()), Err(reason)]
+    });
+    local_delivery_from(netlink::local_address_dump(), routes)
+}
+
+/// [`local_delivery`] from already-read inputs.
+fn local_delivery_from(
+    addresses: Result<Vec<InterfaceAddress>, String>,
+    routes: [netlink::LocalRouteDump; 2],
+) -> manyfw_core::backend::LocalSources {
+    use manyfw_core::backend::AddressFamily;
+    let mut delivery = manyfw_core::backend::LocalSources::default();
+    for (family, routes) in [AddressFamily::Ipv4, AddressFamily::Ipv6]
+        .into_iter()
+        .zip(routes)
+    {
+        let ipv4 = family == AddressFamily::Ipv4;
+        let mut reasons = Vec::new();
+        let mut networks = manyfw_core::backend::always_local_delivery(family);
+        match &addresses {
+            Ok(addresses) => networks.extend(
+                addresses
+                    .iter()
+                    .filter(|record| record.address.is_ipv4() == ipv4)
+                    .map(|record| ipnet::IpNet::from(record.address)),
+            ),
+            Err(reason) => reasons.push(reason.clone()),
+        }
+        match routes {
+            Ok(routes) => {
+                if !routes.iter().any(|route| route.table == RT_TABLE_LOCAL) {
+                    reasons.push("the route dump shows no local table".into());
+                }
+                networks.extend(
+                    routes
+                        .iter()
+                        .filter(|route| route.delivers_locally)
+                        .map(|route| route.destination.trunc()),
+                );
+            }
+            Err(reason) => reasons.push(reason),
+        }
+        if reasons.is_empty() {
+            delivery.networks.extend(networks);
+        } else {
+            delivery.unknown.push((family, reasons.join("; ")));
+        }
+    }
+    delivery.networks.sort();
+    delivery.networks.dedup();
+    delivery
+}
+
 pub fn collect() -> HostNetworkObservation {
     let mut observation = host::HostDiscovery::new(LinuxHostSources::new(), SystemClock).collect();
     // Read-only: the plan-time local sources use the same rule as Apply.
     observation.nonlocal_bind = host::NonlocalBindObservation::read(&|path| {
         std::fs::read_to_string(path).map_err(|error| error.to_string())
     });
+    // Read-only: the DNS an explicit OUTPUT deny may cut (ADR-0007 4.8).
+    observation.resolvers = resolvers();
+    // Read-only: a forwarding dnat needs its family's forwarding on
+    // (ADR-0007 4.7); ManyFW never changes these sysctls.
+    observation.forwarding = forwarding();
     observation
+}
+
+/// The forwarding sysctls (`net.ipv4.ip_forward`,
+/// `net.ipv6.conf.all.forwarding`), read-only. Apply reads them live for a
+/// plan with a `dnat` to a target this host does not deliver locally.
+pub fn forwarding() -> host::ForwardingObservation {
+    host::ForwardingObservation::read(&|path| {
+        std::fs::read_to_string(path).map_err(|error| error.to_string())
+    })
+}
+
+/// The nameservers of `/etc/resolv.conf`, read-only (#65 stage 3), for the
+/// OUTPUT warnings: Apply and the dry run read them live.
+pub fn resolvers() -> host::ResolverObservation {
+    host::ResolverObservation::read(&|path| {
+        std::fs::read_to_string(path).map_err(|error| error.to_string())
+    })
 }
 
 struct SystemClock;

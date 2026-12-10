@@ -28,6 +28,7 @@ check_policy() {
 }
 
 check_policy examples/manyfw.toml
+check_policy examples/manyfw-v2.toml
 check_policy examples/warnings/broad-ports.toml
 for fixture in examples/invalid/*.toml; do
   if check_policy "$fixture"; then

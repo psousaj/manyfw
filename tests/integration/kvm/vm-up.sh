@@ -9,11 +9,10 @@ run_id="mfw-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 start_guest "$run_id"
 
 printf 'Provisioning Docker Engine inside the isolated Ubuntu guest...\n'
+vm_apt update
+vm_apt install -y ca-certificates conntrack curl gnupg jq iptables iproute2 nftables python3 tcpdump
 vm_ssh sudo bash -s <<'GUEST'
 set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y ca-certificates conntrack curl gnupg jq iptables iproute2 nftables python3 tcpdump
 install -m 0755 -d /etc/apt/keyrings
 curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
     -o /etc/apt/keyrings/docker.asc
@@ -22,8 +21,11 @@ chmod a+r /etc/apt/keyrings/docker.asc
 printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu %s stable\n' \
     "$(dpkg --print-architecture)" "$VERSION_CODENAME" \
     >/etc/apt/sources.list.d/docker.list
-apt-get update
-apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+GUEST
+vm_apt update
+vm_apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+vm_ssh sudo bash -s <<'GUEST'
+set -euo pipefail
 systemctl enable --now docker
 systemctl is-active --quiet docker
 test -S /var/run/docker.sock

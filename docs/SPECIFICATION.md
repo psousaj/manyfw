@@ -1,14 +1,16 @@
 # Configuration and CLI
 
 Ordinary ManyFW commands are read-only policy coordination. The separately
-opted-in experimental Apply below changes only verified ManyFW-owned nftables
-state in disposable KVM guests; it does not modify foreign managers' objects
-or prove internet reachability.
+opted-in experimental Apply below (`--experimental`; on a real host since the
+owner decision of 2026-12-09) changes only verified ManyFW-owned nftables
+state; it does not modify foreign managers' objects or prove internet
+reachability.
 
 The latest published version is v0.4.0, whose Apply is experimental and limited
-to marked disposable KVM guests; v0.3.0 and earlier are read-only. Version
-distribution does not authorize applying firewall policy on production or
-development hosts.
+to marked disposable KVM guests; v0.3.0 and earlier are read-only. Since the
+owner decision of 2026-12-09, this checkout's Apply no longer requires a
+guest: it runs on a real host, behind `--experimental` (see
+[ADR-0007](adr/0007-host-enforcement.md)); a release still has to ship it.
 
 The expanded Linux INPUT execution target is specified once in
 [issue #24](specs/issue-24-linux-enforcement.md): exact source interfaces,
@@ -24,10 +26,13 @@ scope only for explicit deny rules for published Docker services (#51
 amendment, accepted 2026-12-03): an owned accept-policy chain accepts
 established/related traffic first, then drops matching published flows by
 their conntrack original publication (`ct status dnat`, original host address
-when named, host port, protocol). FORWARD allows,
-FORWARD default actions, and OUTPUT rules remain refused. The earlier
+when named, host port, protocol). For schema v1 plans, FORWARD allows,
+FORWARD default actions, and OUTPUT rules remain refused; schema v2 plans
+FORWARD allows and the FORWARD default (#65 stage 2, below) and OUTPUT
+rules of `host:` sources (#65 stage 3, below), experimental (the guest
+restriction was lifted by the owner on 2026-12-09). The earlier
 `experimental-forward` build feature is gone: the default build applies these
-drops under the same guest, root, supervisor, and confirmation gates as INPUT
+drops under the same root, supervisor, and confirmation gates as INPUT
 rules. This
 experimental behavior was accepted on 2026-12-03 for disposable KVM guests
 only, on its own disposable-KVM evidence and Architecture/Security review; it
@@ -36,16 +41,24 @@ governing decision and its residual risks are in
 [ADR-0005](adr/0005-scoped-experimental-nftables-apply.md#amendment-acceptance-2026-12-03)
 and the [nftables-by-default spec](specs/nftables-by-default.md). Schema
 details below describe that accepted experimental shape, not broader
-acceptance. CIDR
+acceptance. In schema v1, CIDR
 selectors remain source-only; arbitrary destination CIDRs are unsupported and
-refused, with no destination-CIDR schema expansion.
+refused. [Schema version 2](#schema-version-2) adds destination CIDRs and
+other shapes; the planner plans those of #65 stages 2 (INPUT and FORWARD)
+and 3 (OUTPUT) and refuses the others until the stage that implements them.
 
 ## Schema version
 
-The policy schema remains TOML `version = 1`. This version is experimental and
-may receive breaking validation changes before a public stable contract exists.
-The Rust TOML parser follows the current TOML specification, but the parser
-version does not change the ManyFW policy schema version.
+The policy schema is TOML `version = 1` or `version = 2`. Both versions are
+experimental and may receive breaking validation changes before a public
+stable contract exists. Version 1 keeps its exact semantics, refusals and
+output; version 2 is defined by [ADR-0007](adr/0007-host-enforcement.md#4-policy-model-schema-version-2)
+and specified [below](#schema-version-2). Any other integer version is an
+`UnsupportedSchema` error, decided from the top-level `version` before any
+other field is decoded (so `version = 3` with `[[nat]]` is unsupported, not
+an unknown field). The Rust TOML parser follows the current TOML
+specification, but the parser version does not change the ManyFW policy
+schema version.
 
 Unknown fields are rejected. A policy must explicitly declare its behavior for
 traffic that matches no rule:
@@ -90,6 +103,7 @@ NormalizedPolicy {
   default_action: Action,
   zones: ordered zones,
   rules: ordered normalized rules,
+  nat: ordered NAT entries (schema v2 only; omitted from JSON when empty),
   diagnostics: ordered non-blocking diagnostics,
 }
 ```
@@ -105,19 +119,25 @@ Canonical selectors use an explicit type prefix:
 - `cidr:<CIDR>` — an IPv4 or IPv6 network/address;
 - `identity:<stable-id>` — a verifiable logical identity;
 - `docker:<stable-service-id>` — a Docker service identified by stable metadata;
-- `host:<stable-host-id>` — a host resource managed by ManyFW.
+- `host:<stable-host-id>` — a host resource managed by ManyFW;
+- `any` (schema v2 only) — a reserved bare selector meaning every IPv4 and
+  IPv6 address.
 
 The valid positions are:
 
-| Selector | Source | Destination |
-| --- | --- | --- |
-| `zone:` | yes | no |
-| `cidr:` | yes | no |
-| `identity:` | yes | yes |
-| `docker:` | no | yes |
-| `host:` | no | yes |
+| Selector | v1 source | v1 destination | v2 source | v2 destination |
+| --- | --- | --- | --- | --- |
+| `zone:` | yes | no | yes | yes |
+| `cidr:` | yes | no | yes | yes |
+| `identity:` | yes | yes | yes | yes |
+| `docker:` | no | yes | yes, `allow` only | yes |
+| `host:` | no | yes | yes (traffic from the host itself) | yes |
+| `any` | no (not a selector) | no | yes | only with a `host:` source |
 
 Position errors identify the selector, its position, and the allowed types.
+Schema v2 also refuses a `host:` source with a `host:` destination
+(local-to-local traffic) and a `docker:` source with a `docker:` destination
+(container-to-container traffic is out of scope), as `InvalidSelectorPosition`.
 Selectors are parsed into typed domain values; prefixes are not retained as
 unvalidated arbitrary strings. Empty, unknown, malformed, or ambiguous
 selectors fail validation. No selector is coerced into another type.
@@ -143,6 +163,19 @@ selectors. Interface selectors are either exact names or simple globs:
 interfaces = ["eth0", "enp*"]
 subnets = ["192.168.10.0/24", "2001:db8:10::/64"]
 ```
+
+In schema v1 `interfaces` is required and non-empty. In schema v2 both
+`interfaces` and `subnets` are optional, but a zone must list at least one
+interface or subnet (an empty list counts as absent); when it lists both, a
+packet must match both.
+
+A zone without interfaces matches by subnet only. That is not new with v2:
+a planner input (JSON) has always been able to carry such a zone, and
+hand-built planner inputs and the KVM harness bundles use one, although v1
+TOML cannot express it. The planner and Apply keep planning and applying it
+for both versions; a compatibility test converts bundles the pre-v2 build
+generated with one (`base_generated_v1_subnet_only_zone_bundles_still_convert`
+in `crates/manyfw-test-harness/tests/bundles.rs`).
 
 The domain supports `*` (zero or more characters) and `?` (one character), but
 not regular expressions, character classes, shell expansion, or brace syntax.
@@ -239,7 +272,1241 @@ impassable `LegacyMigrationRequired` error with the missing fields and a
 suggested `[[rules]]` equivalent. A valid legacy conversion emits a
 `LegacySyntax` warning. Legacy IDs share the global namespace with canonical
 IDs, and collisions are errors. Legacy support may be removed only in a future
-major schema version.
+major schema version; schema v2 removes it.
+
+## Schema version 2
+
+Schema version 2 is the policy model of
+[ADR-0007](adr/0007-host-enforcement.md) (#65). Stage 1 added its parsing,
+validation, and normalization; stage 2 plans and applies its INPUT and
+FORWARD shapes (chain derivation, FORWARD allows, the FORWARD default, and
+connection state); stage 3 its OUTPUT shapes (`host:` sources, `any`
+destinations, the owned output chain; see [OUTPUT](#output-adr-0007-44-45-48-65-stage-3));
+stage 4 its `[[nat]]` entries (ManyFW's own nat chains and the accepts they
+derive; see [NAT](#nat-adr-0007-47-65-stage-4)); stage 5 its `docker:`
+sources (owned sets maintained by `manyfw docker-sync`; see [`docker:`
+sources](#docker-sources-adr-0007-46-65-stage-5)). No selector shape is
+blocked as not yet supported any more (see [Planning v2
+policies](#planning-v2-policies)). Apply is experimental (`--experimental`)
+and, by the owner decision of 2026-12-09, runs on real hosts.
+
+```toml
+version = 2
+default_action = "deny"          # "allow" or "deny"
+
+[zones.office]
+subnets = ["198.51.100.0/24"]    # interfaces are optional in v2
+
+[[rules]]
+id = "ssh-office"
+source = "zone:office"
+destination = "host:self"
+protocol = "tcp"
+ports = [22]
+action = "allow"
+priority = 10
+
+[[rules]]
+id = "no-outbound-smtp"
+source = "host:self"
+destination = "any"
+protocol = "tcp"
+ports = [25]
+action = "deny"
+priority = 20
+
+[[nat]]
+id = "vpn-egress"
+chain = "srcnat"
+action = "masquerade"
+source = "cidr:10.8.0.0/24"
+destination = "any"
+priority = 10
+```
+
+[`examples/manyfw-v2.toml`](../examples/manyfw-v2.toml) uses every v2
+construct. Differences from v1:
+
+- **Default action.** `default_action` accepts only `allow` or `deny`
+  (`reject` is `InvalidDefaultAction`). Under v2, `deny` also closes inbound
+  *forwarded* traffic, including Docker-published ports (ADR-0007 4.1 and
+  4.5); output is accepted unless a rule says otherwise. This is why v2 is a
+  new schema version: the same text would silently change an existing v1
+  policy.
+- **No `[services]`.** The deprecated service syntax is an
+  `UnsupportedSchema` error; write explicit `[[rules]]`.
+- **Selectors and positions.** See the [selector table](#selectors). `any` is
+  written bare (`source = "any"`); every other selector keeps its prefix, and a
+  bare word other than `any` is `InvalidSelector`.
+- **Host ids.** `host:self` (any address of this host) and
+  `host:local-address:<ip>` (one observed local address) are the only host ids
+  v2 resolves. A `local-address` must be a unicast IPv4 or IPv6 address (not
+unspecified, multicast, or the limited broadcast `255.255.255.255`; the
+planner applies the same test to a v2 planner input) and is
+  stored in canonical form (`2001:DB8::1` becomes `2001:db8::1`); anything
+  else is `InvalidSelector`. Other host ids are structurally valid, but the
+  planner blocks them as unresolved. v1 keeps its behaviour: any host id is
+  accepted and planned as before.
+- **`docker:` source.** Only `action = "allow"`: a `deny` or `reject` is
+  `InvalidAction`, because a new container address would escape it
+  (ADR-0007 4.6).
+- **CIDR families.** An `icmp` rule refuses an IPv6 CIDR and an `icmpv6` rule
+  an IPv4 CIDR in the destination too, and a rule whose source and
+  destination CIDRs are different families is `InvalidCidr`.
+- **Overlap analysis.** `any` contains every CIDR, so it overlaps (and can
+  cover) a `cidr:` selector; overlaps with symbolic selectors stay
+  `UnknownOverlap`.
+
+### NAT entries
+
+`[[nat]]` declares a destination or source translation (ADR-0007 4.7). NAT is
+**IPv4-only** in this release.
+
+| Field | Required | Values |
+| --- | --- | --- |
+| `id` | yes | rule-id syntax; shares one namespace with `[[rules]]` ids (`DuplicateRuleId`), and `legacy.` stays reserved |
+| `chain` | yes | `dstnat` or `srcnat` |
+| `action` | yes | `dstnat`: `dnat` or `redirect`; `srcnat`: `snat` or `masquerade` |
+| `source` | yes | `zone:`, `cidr:`, or `any` |
+| `destination` | yes | `dstnat`: `host:`, `cidr:`, or `any`; `srcnat`: `zone:`, `cidr:`, or `any` |
+| `protocol` | `dstnat`: yes (`tcp` or `udp`); `srcnat`: optional (`tcp`, `udp`, or `icmp`) | absent on a `srcnat` entry means every protocol, and then `ports` and `port_scope` are refused |
+| `ports` / `port_scope` | as for rules; a `dstnat` entry must list `ports` (`port_scope = "any"` is refused) | single ports and ranges |
+| `to_address` | `dnat` and `snat`: yes; `redirect` and `masquerade`: refused | one unicast IPv4 address, not loopback (use `redirect`), unspecified, multicast, or broadcast |
+| `to_port` | `dnat` and `redirect`: optional; `snat` and `masquerade`: refused | one port, or a range whose length equals a single `ports` range, mapped one to one |
+| `priority` | yes | `u32`; lowest first within its chain |
+
+A `dstnat` destination cannot be a `zone:` because prerouting has no output
+interface yet, and a `srcnat` destination cannot be a `host:` because locally
+delivered traffic never reaches postrouting. IPv6 is refused wherever it
+appears (`InvalidNat`): an IPv6 `cidr:`, `host:local-address:`, or
+`to_address`, a referenced zone listing an IPv6 subnet, or `icmpv6`. Other
+NAT errors are `InvalidNat`, `MissingField`, `InvalidSelectorPosition`, and
+the shared port, protocol and id codes.
+
+Within one chain, two entries with the same match, priority and effective
+translation are `DuplicateRule` (a `dnat` without `to_port` and one mapping
+`8000-8010` to `"8000-8010"` are duplicates); a proven same-priority overlap whose translations differ
+on some port both entries match is `Conflict`. Translations are compared as
+the effective mapping of each port of the overlap, not as written: `8000-8010`
+to `to_port = "9000-9010"` and `8005-8015` to the same `to_port` conflict
+(8005 becomes 9005 in one and 9000 in the other), while `8005-8015` to
+`"9005-9015"` agrees with the first on its whole overlap; an overlap that depends on symbolic selectors is
+an `UnknownOverlap` warning. Normalized NAT entries sort by chain (`dstnat`
+first), priority, source, destination, protocol, ports, action, translation,
+and id. Whether a target is a Docker container address, collisions with
+foreign translations, and forwarding sysctls are planner checks (#65 stage
+4; see [NAT](#nat-adr-0007-47-65-stage-4)).
+
+### Planning v2 policies
+
+The planner receives the normalized policy as JSON, so it judges the shapes
+themselves whatever version the input declares.
+
+**Shapes of later stages.** Until the #65 stage that implements a shape, the
+plan is blocked with a typed `BlockReason::NotYetSupported { stage, detail }`
+whose detail says "not yet supported (#65 stage N)", and the rule is not
+planned. The same shape guard runs when a transaction is built, whether from
+the planner or from a plan taken as given, and when a transaction plan is
+validated for execution: an operation with one of these selector shapes never
+becomes a transaction, whatever its plan claims. Since #65 stage 5
+(`docker:` sources) no selector shape is blocked by stage; the typed reason
+and the guard remain for a later stage that needs them, and every remaining
+refusal is a shape rule of its own (below).
+
+`[[nat]]` entries are planned since stage 4 (a v1 input carrying one, which
+validation never produces, is refused as needing schema version 2).
+
+A stage-2 or stage-3 shape (an `any` source, a `zone:` or `cidr:`
+destination, a `host:` source, an `any` destination) under a v1 label is
+refused as needing schema version 2: v1 has no chain layout for it. A hand-built v2 `reject` default (validation never produces one) is
+blocked as an invalid default with no default operation, and so is any
+default under a policy version other than 1 or 2. A v2 host id other than
+`host:self` or `host:local-address:<ip>` (as a source or a destination) is
+blocked as an unresolved `BlockReason::Unknown`. Transaction conversion and
+execution validation also refuse a schema v2 operation in a plan without the
+v2 chain layout (no `ConnectionState` operation), a `zone:`/`cidr:`
+destination operation that carries no destination networks (on OUTPUT a
+destination zone may name output interfaces only), and an operation of
+another shape than OUTPUT's: a `host:` source off OUTPUT, an OUTPUT
+operation without one, an `any` destination without one, a `host:` source
+to a `host:` destination, every OUTPUT rule to a `docker:` destination
+(refused in stage 3), and an OUTPUT rule matching an ingress interface, a
+publication, or a container target.
+
+**Chain derivation (ADR-0007 4.4, stage 2).** The policy never names chains:
+
+| Source \ destination | `host:` | `docker:` | `cidr:` / `zone:` |
+| --- | --- | --- | --- |
+| `zone:`, `cidr:`, `any` | INPUT, as v1 | FORWARD on each DNAT'd publication; a drop also on INPUT for the identity's host-network containers (an allow to those is refused) | FORWARD, matched by the destination's networks of the family and (zone) its interfaces as output interfaces; plus INPUT, matched by the destination networks, unless they provably cannot be delivered to this host |
+| `host:` (stage 3) | refused (local to local) | refused in stage 3 (see [OUTPUT](#output-adr-0007-44-45-48-65-stage-3)) | OUTPUT; an `any` destination too |
+| `docker:` (stage 5, allow only) | INPUT | refused (container-to-container, out of scope) | FORWARD (container egress), plus INPUT unless the destination provably cannot be delivered to this host; see [`docker:` sources](#docker-sources-adr-0007-46-65-stage-5) |
+
+- **Families.** A rule matches the families its protocol (ICMP is IPv4,
+  ICMPv6 IPv6, TCP and UDP both) and its source share. A source that names
+  subnets (a `cidr:`, a zone with subnets) has only their families; one
+  without subnets (an interface-only zone, `any`) has no subnet constraint
+  and spans both. A rule whose protocol and source subnets share no family
+  (ICMPv6 from a zone of IPv4 subnets) is refused; it is never planned
+  without a source match. This applies to schema v1 too, as a documented
+  safety exception to "v1 keeps its refusals and output exactly" (owner
+  decision 2026-12-04): the earlier v1 operation matched only the zone's
+  interface for IPv6 and so admitted every IPv6 source on it, more than the
+  policy names. Its refusal reads `rule <id>: protocol icmpv6 (IPv6) and the
+  subnets of its source share no address family, so it matches nothing;
+  add a source subnet of that family or remove the rule`.
+- `any` as a source matches every source of both families (no source
+  match).
+- **A local translation before FORWARD.** A v2 deny or reject to a
+  `cidr:`/`zone:` destination is refused, by the planner and by Apply, while
+  a foreign translation before FORWARD that its traffic may reach could
+  deliver that traffic to a local socket instead: a `redirect`, a `dnat` to
+  one of this host's addresses or local routes (or to an unknown target), an
+  unknown statement such as `NETMAP`; native, iptables-nft, and legacy rules
+  alike. One provably disjoint from the denied traffic (another port or
+  destination network, a local destination type) is admitted
+  (`docs/specs/nftables-by-default.md`, decision 13). A rewrite before
+  FORWARD (a destination address or port set, a non-local `dnat`) is
+  followed: every later chain is analysed with the rewritten field widened,
+  so a redirect of the rewritten traffic is still refused.
+- **Named limit (pre-existing): an INPUT deny and a foreign redirect.** An
+  INPUT deny (v1, or v2 to a `cidr:` destination this host delivers
+  locally) is decided on INPUT, after PREROUTING; a foreign `redirect` (or
+  `dnat` to a local address) of the denied traffic to another local port
+  changes the port the deny matches, so the denied connection may reach
+  that other port's listener. ManyFW does not analyse INPUT denies for this
+  (only FORWARD denies, above); resolve such a translation in its owning
+  tool.
+- **INPUT for `cidr:`/`zone:` destinations.** The rule is also planned on
+  INPUT unless no destination network of the family overlaps what this host
+  delivers locally: its addresses, the prefixes of `local`, `broadcast`,
+  `anycast`, `multicast`, and unclassified routes in any table, multicast
+  (`224.0.0.0/4`, `ff00::/8`), and the IPv4 limited broadcast. Local delivery
+  is known only from complete host addresses and routes that include the
+  local table; unknown delivery plans INPUT. Apply repeats the derivation
+  on live routes and refuses, as a stale plan, a FORWARD operation whose
+  destination the live routes may deliver here without the INPUT operation
+  for the same rule, family, and destination; `forward-check` reports it as
+  drift.
+- **Published services.** A FORWARD rule to a published Docker service
+  matches the conntrack original publication (`ct status dnat`, `ct
+  original` host address when named, `ct original proto-dst`). A FORWARD
+  *allow* also matches the translated destination (the observed container
+  addresses, `ip`/`ip6 daddr`, and the container port, `tcp`/`udp dport`)
+  and the container's bridge as output interface, so it admits only
+  connections translated to its own container: of two services on one
+  bridge, it admits one. The bridge must resolve from Docker's networks and
+  correlate with its link (below); an allow whose bridge does not is
+  refused. A publication that names no host address is verified only
+  through a DNAT that translates local destinations only: the rule carries
+  `fib daddr type local`, or every control-flow transfer to its chain is a
+  plain `jump` preceded only by matches and counters and either guarded by
+  `fib daddr type local` or made from a chain that is itself reached only
+  that way (recursively); a `goto`, a verdict map (anonymous or named), or
+  an unguarded path through an intermediate chain leaves it unproven. In
+  iptables mode every transfer to `DOCKER` must be a `-j DOCKER` from
+  `PREROUTING` or `OUTPUT` with `-m addrtype --dst-type LOCAL`, as Docker
+  emits, and the nftables listing must show the same guard on the same
+  jump. Without that proof the mapping is not verified and the allow is
+  refused, by Apply's final check and by `forward-check` alike. Docker's
+  DNAT excludes the target network's bridge as ingress (`! -i docker0`); for
+  an allow, the verifier admits that exclusion when the bridge is the
+  allow's own (verified by name and ifindex) and another interface still
+  reaches the publication, and the allow excludes the same interface
+  (`meta iifname != <bridge>`), so `docker run -p 8080:80` is allowable in
+  both Docker modes. An allow whose source interfaces are all excluded is
+  refused, and a live DNAT excluding other interfaces than the reviewed
+  allow is drift (`docs/specs/nftables-by-default.md`, decision 14). A
+  FORWARD drop passes no bridge: a wildcard publication stays unverified for
+  it, as before. A FORWARD *drop* never names the bridge or the target, so a
+  recreated, readdressed, or re-networked container cannot escape it.
+- **Host-network containers.** A container in the host network namespace
+  listens on this host's own addresses; an allow to it would be a host-wide
+  INPUT allow of those ports with no evidence of which listeners are the
+  container's. It is refused: name `host:self` (with the ports) for an
+  intentionally host-wide rule. A drop to such a container is planned on
+  INPUT.
+- ADR-0007 4.3: a destination zone that lists only interfaces names every
+  address, this host's own among them, and INPUT cannot match an output
+  interface; the rule is refused (name `host:` instead, or add subnets).
+- A source and destination with no address family in common are refused.
+- FORWARD `reject` is unsupported (use `deny`).
+
+**Chain layout and connection state (ADR-0007 4.5, stage 2).** A v2 plan
+carries a typed `ConnectionState` operation per chain scope (path and
+family); its presence selects the v2 layout of `inet manyfw`, both chains
+`policy accept` base chains at priority -300, in RouterOS order:
+
+- input: `ct state established,related accept`, `ct state invalid drop`,
+  `iifname "lo" accept`, the ICMPv6 neighbour-discovery accept and the DHCPv6
+  client accept (`ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept`,
+  owner decision 2026-12-09, `chains-v12`; both with an IPv6 input scope), the
+  rules in priority order (first match wins), then the family-scoped default;
+- forward (when the plan has a FORWARD rule or default):
+  `ct state established,related accept`, `ct state invalid drop`, the rules
+  in priority order, then, with a deny default, per family the ingress
+  exemption (`meta nfproto <family> iifname { lo, <container bridges> }
+  accept`) and the family-scoped default drop.
+
+**Both families, always (owner decision, 2026-12-09; schema v1 and v2).** With
+`default_action = "deny"` the INPUT default is planned for IPv4 **and** IPv6
+whatever the families of the policy's INPUT rules, as the FORWARD default of a
+v2 deny always was: an IPv4-only policy closes IPv6 INPUT. Each family gets
+what its default needs (v2: the connection state with established/related,
+invalid and loopback, and the ICMPv6 neighbour-discovery and DHCPv6 client accepts for IPv6; v1:
+the default's own exceptions, now including the same DHCPv6 client accept); the emitted rules change only by the added
+IPv6 default operations and that DHCPv6 accept, which is new ingress for v1 too. A family the host cannot enforce (`ipv6` capability
+unsupported or unknown, or a limitation of the IPv6 observation) is refused
+like a rule of that family would be, never silently skipped. An allow default
+plans none of this. The same plan carries the warning
+`IPv6 INPUT is closed by the deny default; add an IPv6 rule for SSH if you reach this host over IPv6`
+(`plan.input_warnings`, absent without one; `plan --observe` prints it to
+stderr, Apply and `apply --dry-run` repeat it in their `warnings`) when it
+holds the IPv6 INPUT deny default and no IPv6 INPUT allow while the host has an
+IPv6 address that is not loopback or link-local (or its addresses are not
+observed completely). A bundle planned by an earlier build for an IPv4-only
+deny policy holds no IPv6 default, so it is no longer the plan of its input
+and Apply refuses it as stale: re-plan it.
+
+These generated operations need the capabilities their matches use, as
+explicit rules do: connection state requires `conntrack`, and the input
+loopback exception and the forward exemption require `interface_matching`.
+
+**Forward default and its exemption.** Under a v2 deny default the FORWARD
+default closes inbound forwarded traffic, Docker-published ports included
+unless an allow names them. It is planned only when Docker's networks were
+observed completely and every bridge-driver network's bridge both resolves
+(`com.docker.network.bridge.name`, else `docker0` for the default network,
+else `br-` and the first 12 characters of the network id; `host`, `null`,
+`overlay`, `macvlan`, and `ipvlan` have none) and correlates with its link in
+this network namespace: exactly one link of that name, of kind `bridge`
+(rtnetlink `IFLA_INFO_KIND`), holding each of the network's IPAM gateways
+with that subnet's prefix length. A network that reports no gateway, an
+unresolved bridge, or a missing, non-bridge, or non-correlating link blocks
+the forward default. Each exemption records the correlated links (`name`,
+`ifindex`, the `bridge_links` of the operation). Only a host where Docker is
+unavailable and no interface looks like a Docker bridge (`docker0`, `br-`
+and 12 hex digits) exempts `lo` alone. The exemption follows the rules
+(ADR-0007 4.5 interpretation): a rule can still restrict container traffic
+routed off its bridge, and the default never applies to it. Traffic between
+containers on one bridge crosses the IP hooks only with bridge netfilter on
+(`br_netfilter`, which Docker in native nftables mode does not load), and
+otherwise never reaches ManyFW's chains. ManyFW does not rely on either:
+whatever a rule or the exemption does to same-bridge traffic where bridge
+netfilter presents it is incidental, never protection, and
+container-to-container traffic is out of scope. A v2 allow default
+plans no FORWARD default. Established connections survive a new deny until
+they close; ManyFW never flushes conntrack.
+
+The plan lists every observed Docker publication a v2 deny default closes
+(`forward_default_closures`: identity, family, protocol, host address and
+port, container port, the allow rules that reopen it for their sources, and
+its `coverage`; absent without a FORWARD default), by the effective
+first-match FORWARD rules: a rule covers a publication when it is a
+`docker:` rule for it, or a `cidr:`/`zone:` rule whose networks hold its
+translated container address, whose ports admit its container port, and
+whose output interfaces (if any) include its bridge, address and bridge
+taken from the same network attachment (a container on several networks
+is evaluated per attachment, and an allow covering only some of them is
+`uncertain`). Rules are taken in the order the layout emits them
+(priority, then rule id), so of two rules of equal priority the one whose
+id sorts first matches first. `closed` means no allow covers it: it is
+closed to forwarded traffic, except from the exempted container bridges
+(containers of other Docker networks, and hairpin connections from its own
+bridge when Docker translates them, as with `userland-proxy: false`) and
+traffic from this host, which crosses OUTPUT, never FORWARD; it is never
+closed to every source. `reopened` lists the allows no covering deny
+precedes (closed to other forwarded traffic, with the same exceptions);
+`uncertain` (with the reason) means a covering deny precedes an allow, or an
+allow may not match it (an interface pattern, an unresolved bridge). Apply and `apply --dry-run` recompute the list on
+live Docker and refuse a plan whose list differs, for example a publication
+added after planning on an unchanged bridge. Apply also binds the reviewed
+list into the transaction (a `manyfw-forward-default-closures:`
+precondition), and the backend compares it with its own final Docker
+observation during admission, immediately before the first change, so a
+publication added after Apply's first check is refused too. Apply prints
+the list in its warning and in its JSON output (`forward_default_closures`).
+
+**Ordering of foreign chains.** A schema v2 plan whose foreign ruleset is
+fully read (structured, nothing unanalysable, and no unreadable statement:
+an unreadable expression list or expression, an unknown statement kind, an
+uncorrelated xtables target, an unreadable verdict map or match; a read
+predicate the analysis takes both ways does not count) is not refused
+because several foreign base chains share a hook, nor for iptables-save's
+missing priority metadata: its conflict analysis places every base chain by
+hook and priority (chains of the same or an unknown priority in either
+order), and Apply repeats that analysis on the live listing. The plan's
+explanations name each such hook. Apply also refuses a v2 plan whose rule
+operations are not in the planner's order (priority, then rule id), the
+order the layout emits and the closure list assumes; and when an allow's
+DNAT is not verified, the refusal says why. Every other plan keeps these gates,
+deny-only plans included, and so does a v2 plan with an allow default and
+explicit Docker drops: the historical carve-out of a verified drop-only
+plan from these gates is schema v1's alone. Apply repeats the completeness test on the
+live listing: a v2 plan meets a live ruleset that is not fully read with a
+hook holding more than one base chain (ManyFW's own included) and is
+refused.
+
+**Apply and verification.** The v1 layout and every v1 refusal are
+unchanged for plans without connection state. Live verification,
+interrupted-recovery verification, the checkpoint and restore grammar, and
+the owned-table ownership check accept the v2 layout (and only with its
+forward invalid drop present may a forward chain hold accepts, exemptions,
+or defaults). A checkpoint carrying any v2 rule must hold the emitted order
+whole: input established/related, invalid, loopback, at most one ICMPv6
+accept (then, with it, at most one DHCPv6 client accept; a table of an earlier
+build has none and is restored as it was), the rules, then one default per family; forward established/related,
+invalid, the rules, the exemptions, then the defaults, with exactly one
+exemption and one default for each family with a FORWARD default. A deny
+default is one layout: while any input default survives, the forward chain
+must hold the exemption and default of both families (a checkpoint without
+the whole forward tail, or without one family's pair, is refused), and the
+typed admission of a v2 plan requires the same (an allow default plans
+neither). Apply and `apply --dry-run`:
+
+- revalidate the exempted bridges on live Docker and live links: the same
+  correlation, the same names and ifindexes (a bridge deleted and recreated
+  under its name is refused); a plan that exempted only `lo` needs Docker
+  still unavailable and no live link that looks like a Docker bridge;
+- revalidate the live network attachment `(network, address)` of every v2
+  allow's targets and the bridge of that live network (a container that
+  kept its address on another network has moved);
+- verify the live DNAT of every Docker FORWARD rule, allows included, and
+  locate the verified rules in the listing the conflict analysis reads: only
+  those occurrences are the expected rewrite, at their base chain's
+  priority (`docs/specs/nftables-by-default.md`, decision 9). Each check
+  reads one consistent capture: the nftables listing, the legacy state, and
+  the iptables-nft frontend dumps, each read once and replayed for every
+  consumer (a failed read replays as that failure, never as an empty
+  state: a denied legacy table-name read leaves the legacy state unknown);
+  the listing is read again last and must be unchanged (counters aside).
+  The nat dump every consumer reads is the `*nat` section of the one
+  `iptables-save -c` read of each family; it is read again at the end of
+  the capture and its nat section must be unchanged, counters aside (an
+  in-place `iptables -R` can keep the nft rule and its handle while changing
+  options the listing shows only as an opaque `xt` expression). For an iptables-nft frontend it
+  must describe the listing's nat table rule by rule: the same chains (an
+  empty, accepting built-in chain that iptables-nft never created may
+  appear in the dump only), the same rules in the same order, and in each
+  the same predicates (addresses, interfaces, protocol, ports, the
+  address-type guard, connection state, comments, extensions and targets,
+  each as the listing shows it: native, or an `xt` match or target by
+  name). Otherwise Apply refuses and `forward-check` reports `unknown`. The
+  search for other translations of a published port reads it by verdict: a
+  translation to the publication's own container target and port by another
+  manager is the same service and does not refuse a drop (v1 and v2, as
+  before stage 2), while a v2 allow admits only Docker's located DNAT;
+- compare Docker's networks with the planned observation only when the
+  plan's operations consume them (a v2 exemption, or an allow naming a
+  bridge): a network created between planning and Apply never refuses a v1
+  publication drop.
+
+`forward-check` verifies the same bindings on a confirmed plan (exempted
+links, allow bridges and targets, the INPUT derivation on live routes, the
+publications; not yet a NAT entry's live target delivery and forwarding,
+which Apply checks and `status`, #65 stage 8, will) and reports `drifted`, or `unknown` when one cannot be read;
+it never reports `in_sync` for one it did not check. Owned tables in this
+layout are a new recovery semantics (`publication-v1+fence-v1+chains-v12`;
+`chains-v2` was the stage-2 build before its audit, `chains-v3` the build
+before a v2 allow could exclude its DNAT's ingress bridge, `chains-v4` the
+build before the output chain (#65 stage 3), `chains-v5` the build
+before the nat chains (#65 stage 4), `chains-v6` the stage-4 build
+before its audit, and `chains-v7` the build before the `docker:` source
+sets (#65 stage 5), whose records this build does not recover
+automatically);
+upgrades stay quiescent.
+
+### OUTPUT (ADR-0007 4.4, 4.5, 4.8; #65 stage 3)
+
+A schema v2 rule with a `host:` source is locally generated traffic and is
+planned on OUTPUT only, one operation per family its protocol, its source,
+and its destination share (`ConnectionState` with `path: output`; owned
+resources `manyfw-output-v4`/`-v6`):
+
+- **Source.** `host:self` matches every source (no source match);
+  `host:local-address:<ip>` matches exactly that address (`ip`/`ip6
+  saddr`), which must be an observed local address of the host snapshot.
+- **Destination.** `any` matches every address (no destination match);
+  `cidr:` its network; a `zone:` its networks of the family and its
+  interfaces as output interfaces (`oifname`), ANDed, or its output
+  interfaces alone when it lists no subnets (ADR-0007 4.3; only INPUT
+  refuses such a zone). A `host:` destination is local to local and refused
+  (validation refuses it, and so does the planner for a hand-built input),
+  as is an `any` destination without a `host:` source.
+- **`docker:` destination.** Refused in stage 3, whatever the action
+  (owner decision, #65 stage-3 audit): `rule <id>: an OUTPUT <Action> to
+  docker:<name> is refused: it would match the containers' current
+  addresses, which a recreated container does not keep and another container
+  on the same network may reuse, and a confirmed exception would not be
+  revoked when that happens; for an intentional network-wide output rule,
+  use a cidr: destination naming the Docker network's subnet instead`.
+  Matching by address fails open on recreation and same-bridge address
+  reuse, and containers on several networks would be matched as the cross
+  product of their addresses and bridges; a deny would also miss their
+  publications, which this host reaches through `lo`. Typed admission, the
+  transaction shape guard, and the rule emitter refuse such an operation
+  whatever produced the plan, so no OUTPUT plan binds live Docker state.
+- **Hook.** OUTPUT has no capability field: its evidence is the observed
+  hook itself, a base chain of an `ip`, `ip6`, or `inet` table on it with
+  its priority (a `bridge`, `arp`, or `netdev` chain on the output hook is
+  not; a host without any is
+  blocked, `MissingHook { hook: Output }`, as for FORWARD). The admission
+  of a new Apply (and its dry run) rechecks it on the live listing it binds:
+  a plan with OUTPUT rules is refused when no `ip`, `ip6`, or `inet` base
+  chain on the output hook is listed, and, separately, when those listed
+  have no readable priority (ManyFW's own counts, with the owned table
+  present). Recovery, rollback, the changed-boot restore, and the
+  recognition of an already restored checkpoint never run that check: after
+  a reboot no foreign chain may have recreated the hook, and restoring a
+  valid checkpoint must not depend on it.
+  Connection state needs `conntrack` and the loopback accept
+  `interface_matching`.
+
+The owned `output` chain is a `policy accept` filter base chain at priority
+**-180** (after conntrack at -200, so `ct state` works; before mangle at -150
+and dstnat at -100, so it sees the destination the process addressed):
+`ct state established,related accept`, `oifname "lo" accept`, then the
+OUTPUT rules in the planner's order (priority, then rule id; first match).
+It has **no default rule**: output is accepted unless a rule says
+otherwise, and `default_action` governs inbound and forwarded traffic only
+(a plan never carries an OUTPUT `SetManagedDefault`; under an allow default
+the families of OUTPUT rules still get their INPUT default, as FORWARD
+rules do). Every destination this host delivers to itself leaves through
+`lo` and is never decided by an OUTPUT rule. OUTPUT `reject` is allowed (the
+local socket gets the ICMP error). The rules match the destination the
+process addressed: a translation after the chain changes where a packet
+goes, not what the rule matched. A new deny applies to new connections;
+established connections survive until they close, and ManyFW never flushes
+conntrack. The plan says so in its explanations.
+
+**Conflict analysis** (`docs/specs/nftables-by-default.md`, decisions
+15-18): an OUTPUT allow is analysed on the output path (OUTPUT, then
+POSTROUTING, and unplaced hooks first), decided by ManyFW's chain at -180.
+A `host:self` allow, emitted without a source match, is analysed for every
+source (`::` during duplicate address detection included); a
+`host:local-address:` allow for its address. A foreign drop anywhere on
+that path refuses it, as do a destination translation of its traffic, any
+rewrite before -180, and any route-changing write of its traffic on OUTPUT
+(a source, destination, or mark change, any other identified non-address
+field, a source translation): the kernel looks the route up again, and a
+policy route may then be `local` (the packet would leave through `lo`, then
+cross PREROUTING and INPUT); no route evidence rules that out. A write on
+POSTROUTING reroutes nothing; there a source, destination, or mark change
+only widens the output interface for later chains.
+
+An OUTPUT deny needs foreign rules whose statements were observed: one
+planned from a flat projection is blocked for insufficient evidence (so is
+a FORWARD deny). It is analysed for packets in every conntrack state (the
+owner's conntrack scope restricts allows only) and refused when something
+that may run before ManyFW's chain (OUTPUT at priority -180 or lower,
+-180 itself, an unknown priority, an unplaced hook) may change the
+destination its traffic addressed: a destination translation or rewrite
+(any target), an unknown statement (`queue`, a `mangle` of a field the
+analysis does not identify, such as a raw payload offset), or an
+unresolvable transfer; for a `host:local-address:` deny, a source rewrite
+or translation of its traffic too. A deny that names output interfaces (a
+`zone:` destination with interfaces) is refused by any route-changing write
+its traffic may reach before or at -180, walked from every output
+interface (that ManyFW's chain then matches the rerouted interface is not
+established), and by any such write, translation, or unknown statement
+after it whose result may be its traffic: the later pass walks every
+connection of its protocol and source, to any destination, port, and
+destination type (a local-type-guarded DNAT of a connection to this host,
+Docker's nat OUTPUT, reroutes it off `lo` onto a bridge). A chain at -180
+or of unknown priority or hook is evaluated in both orders. Chains after
+-180 change nothing a deny without interfaces matched.
+
+**Warnings (ADR-0007 4.8).** An explicit OUTPUT deny or reject is reported,
+never refused, when its own match covers (an earlier allow is not
+subtracted):
+
+- DNS: TCP/UDP 53 to the nameservers of `/etc/resolv.conf`, or to any
+  address when the stub resolver is local (a nameserver on loopback or on
+  one of the host's addresses, or a resolv.conf that lists none, whose
+  resolver library then uses 127.0.0.1) or the nameservers are unknown (the
+  file unreadable, or not observed);
+- NTP: UDP 123, any address;
+- HTTP/HTTPS package and registry pulls: TCP 80 or 443, any address;
+- IPv6 neighbour discovery: an ICMPv6 deny or reject to `any`, a zone of
+  interfaces only, or a network overlapping `ff02::/16` or `fe80::/10`
+  (service `neighbour_discovery`): ManyFW's output chain has no
+  neighbour-discovery exception (INPUT's does not cover OUTPUT), so the
+  host may lose IPv6 on the link. A deny of ICMPv6 to an on-link global
+  prefix also stops unicast neighbour-unreachability probes to neighbours
+  there and is not warned about.
+
+The host snapshot records `/etc/resolv.conf` read-only
+(`resolvers`: `Nameservers([...])`, an IPv6 zone index dropped, or
+`Unreadable(reason)`; absent from older snapshots, which read as not
+observed, and omitted when not observed so their JSON is unchanged).
+`plan` lists the warnings in the plan (`output_warnings`: rule id, service
+`dns`/`ntp`/`package_pulls`, families, detail; absent without one). Apply
+and `apply --dry-run` recompute them from the **live** `/etc/resolv.conf`
+before any change, print each in `warnings` with a note (OUTPUT denies apply
+to new connections; traffic to this host through `lo` is never denied; the
+recovery path needs no network: the deadline rolls back locally), and list
+them typed in `output_warnings` (absent without one). Apply writes those
+lines (`warning: ...`) and the typed list (one JSON line,
+`{"output_warnings":[...]}`) to stderr and flushes it before the
+transaction starts, so the operator has them even when the submission then
+fails; a write failure refuses Apply before any change. The success report
+repeats them. A plan without an OUTPUT deny or reject reads no resolv.conf
+at Apply or in the dry run. When one rule's IPv4 and IPv6 operations cut a
+service for different reasons (different nameservers), the warning's
+`detail` keeps each family's (`IPv4: ...; IPv6: ...`).
+
+**Apply and verification.** The apply batch creates the output chain only
+for a plan with an OUTPUT rule. Live verification, interrupted-recovery
+verification, the checkpoint and restore grammar, and the owned-table
+ownership check accept it only in the v2 layout (with the input invalid
+drop) and only as emitted: the chain at -180 on the output hook,
+established/related, loopback, then at least one rule and nothing else (no
+default; no ingress interface, `ct status`, or `ct original` match in an
+OUTPUT rule). A rule's listed expressions must be the emitted ones, or
+exactly those without a leading `meta nfproto` match that a later `ip`/`ip6`
+header match of the same family implies: nft lists an inet rule such as
+`meta nfproto ipv4 ip daddr 198.51.100.0/24 udp dport 53 drop` without it
+(KVM run 47845070654 refused its own table before this was accepted); this
+holds for every owned rule, v1 included. Typed admission refuses an OUTPUT
+operation in another resource, an OUTPUT scope without its connection state
+(or connection state without an OUTPUT rule), and an OUTPUT default. The live chain-ordering
+check counts ManyFW's own output chain on the OUTPUT hook. Owned tables
+with an output chain are recovery semantics `chains-v5` (`chains-v7` since
+#65 stage 4 and its audit, `chains-v8` since stage 5, `chains-v9` since its KVM fix, `chains-v10` since the audit's element timeout, `chains-v11` since the owner decision that makes every source a pair of sets, `chains-v12` since the DHCPv6 client accept of the IPv6 INPUT baseline).
+
+### NAT (ADR-0007 4.7; #65 stage 4)
+
+A schema v2 `[[nat]]` entry (validated as in [NAT entries](#nat-entries);
+IPv4 only) is planned as a typed `EnsureTranslation` in ManyFW's own nat
+chains of `inet manyfw`, and each `dnat` or `redirect` also as the
+`EnsureTranslationAccept` it derives:
+
+- **Chains.** `dstnat`: a `policy accept` nat base chain on prerouting at
+  priority **-110**; `srcnat`: on postrouting at **90**. Both run before
+  Docker's (-100 and 100), and the kernel keeps a connection's first NAT
+  mapping, so ManyFW's translation does what it says (KVM scenario
+  `v2_nat_first_mapping_wins`). A chain exists only with an entry of it.
+  Entries are emitted in NAT priority order, then by id (first match).
+- **Matches.** `meta nfproto ipv4`, then the source (`cidr:` its network,
+  `zone:` its subnets as `ip saddr` and its exact interfaces as `iifname`;
+  a zone naming an interface pattern is refused), the destination
+  (`host:self`: `fib daddr type local`; `host:local-address:<ip>`: that
+  observed address; `cidr:` its network; a srcnat `zone:` its subnets and
+  its interfaces as `oifname`; `any`: none), the protocol and ports, then
+  the translation: `dnat ip to <address>[:<port>]`, `redirect [to :<port>]`,
+  `snat ip to <address>`, `masquerade`. A `to_port` range shifted from its
+  `ports` range is emitted one rule per port (at most 1024 ports; more is
+  refused); the identity mapping keeps the port.
+- **Derived accept.** It admits exactly the connections the entry
+  translated: its sources and input interfaces, the original destination
+  (`ct original ip daddr`: the entry's network or address, and for
+  `host:self` this host's IPv4 addresses observed at planning), the
+  translated destination (`ip daddr`: a dnat's target, a redirect's
+  delivery, which is this host's planned IPv4 addresses), `ct status dnat`,
+  and the original and translated ports (`ct original proto-dst`, then the
+  transport `dport`), bound pair by pair: one rule per port of a shifted
+  range, a kept port or range with itself, every original port to one
+  target port; never their cross product (#65 stage-4 audit, H2 and L3). An
+  `any` entry names no original destination (it matches every one). The
+  planned addresses are every observed IPv4 interface address but
+  loopback, unspecified, multicast, and the limited broadcast; an entry that
+  names them is refused unless the addresses are observed completely. A
+  redirect's is on INPUT, a dnat's on INPUT
+  when this host delivers its target locally and on FORWARD otherwise
+  (unknown local delivery is refused). It follows the explicit rules of its
+  chain and precedes the FORWARD exemptions and the defaults, so an
+  explicit deny of the translated traffic still wins and a deny default does
+  not close it. Its scope gets the chain's connection state (FORWARD
+  included); under an allow default the INPUT default of IPv4 is planned as
+  for FORWARD and OUTPUT rules.
+- **Refusals.** A dstnat to a Docker container address (an observed
+  container address, a published endpoint's or any network attachment's,
+  or one in a Docker network's subnets; with Docker's
+  networks not observed completely only a host where Docker is unavailable
+  and no interface looks like a Docker bridge is free of them): `publish the
+  container with Docker instead`. A dnat to a target this host does not
+  deliver while `net.ipv4.ip_forward` is not `1`: the host snapshot records
+  `net.ipv4.ip_forward` and `net.ipv6.conf.all.forwarding` read-only
+  (`forwarding`, omitted when not observed, so older snapshots are
+  unchanged); ManyFW never changes sysctls. A dstnat of a port an observed
+  Docker endpoint publishes, whatever its mechanism (a userland-proxy one
+  without any DNAT rule included); Docker must be observed completely,
+  unless it is unavailable and no interface looks like a Docker bridge
+  (#65 stage-4 audit, M2 and L1). For this rule alone (planner and Apply),
+  an observation that is partial only because some containers have no
+  ManyFW or Compose identity counts as complete: its only diagnostics and
+  limitations are `IdentityUnresolved` and its networks are observed
+  completely. The rule reads publications, container addresses, and
+  networks, never identities, and an unidentified container's are read and
+  checked like any other's (a failure to read them is a diagnostic of its
+  own); every other gap (an inspection failure, a malformed container, a
+  temporal inconsistency, another limitation, networks not observed
+  completely) still refuses (decided 2026-12-07 by the coordinator under
+  the owner's delegation, after KVM run 47880361782). The owner extended
+  the exception on 2026-12-09 (#65 stage 6) to every consumer that never
+  reads identities, and the planner's plan-wide gate on a published endpoint
+  without identity now applies only to a policy with a `docker:` source (see
+  ADR-0007). An entry whose hook (prerouting for dstnat,
+  postrouting for srcnat) has no observed `ip`/`ip6`/`inet` base chain with
+  a priority (`MissingHook`/`MissingPriority`), as for OUTPUT.
+- **Conflict analysis** (`docs/specs/nftables-by-default.md`, decisions
+  19-22): ManyFW's nat chains join the analysed ruleset exactly as written,
+  so its translations are exact rewrite events: an own dstnat that
+  translates an own allow's traffic refuses (`allow rule <id> ... ManyFW NAT
+  entry <id> ...: change the policy`), and so do two own dstnat entries
+  whose matches overlap. A derived accept is analysed like an allow whose
+  one expected rewrite is its own entry: chains before -110 see the original
+  tuple, the rest the translated one; a foreign drop of either refuses it
+  (Docker's iptables `FORWARD` drop policy refuses a forwarded one until
+  that traffic is accepted in `DOCKER-USER`). A dstnat entry collides with
+  any readable foreign destination translation that may match its protocol
+  and port, in any chain or hook, whatever addresses either names; a srcnat
+  entry with any foreign source translation whose match may overlap its
+  own; an unknown statement, a transfer to an unobserved chain, an
+  unreadable listing, or a flat projection counts as a collision
+  (`own_translation_collision`). A foreign nat base chain on prerouting at
+  a priority at or below -110 refuses a plan with a dstnat entry, one on
+  postrouting at or below 90 a plan with a srcnat entry, even without a
+  colliding rule: a lower priority takes the connection's first NAT
+  mapping, an equal one runs in an unspecified order; a chain of unknown
+  type or priority there counts (owner decision, #65 stage-4 audit, M1). A
+  dstnat entry whose original match (sources, input interfaces,
+  destination, protocol, ports) may overlap an own INPUT deny or reject, or
+  an own FORWARD deny of a destination network the entry diverts, refuses
+  the plan: the translation would run before that deny decides
+  (`own_translation_bypass`: `deny rule <id> (<path>) may be bypassed by
+  ManyFW NAT entry <id>`; owner decision, #65 stage-4 audit, H1). A deny of
+  the translated traffic precedes the derived accept and wins; a FORWARD
+  drop of a Docker publication matches the conntrack original, which an own
+  translation keeps.
+- **Warnings.** A srcnat entry whose match covers connections this host
+  originates (it names no input interface, and its source is `any` or holds
+  one of this host's IPv4 addresses, every address when they are not
+  observed completely) also rewrites their source, management and outbound
+  connections included: the plan carries a typed warning (`nat_warnings`,
+  absent without one), which Apply and `apply --dry-run` repeat in their
+  `warnings`, never a refusal (#65 stage-4 audit, L4).
+
+**Apply.** The batch adds the nat chains with the layout's other chains and
+their rules after the filter rules. A new Apply (and its dry run) rechecks
+on live state: the nat hooks (an `ip`/`ip6`/`inet` base chain with a
+readable priority on prerouting or postrouting), the collisions (the live
+analysis, the early foreign nat chains included), for a plan with a dnat,
+where the live routes deliver each target (a plan whose derived accept is
+on the other chain is stale) and IPv4 forwarding for a forwarded one, and
+for every plan with a dstnat entry the planner's Docker rule on live Docker
+and live links, and the planned local IPv4 addresses a derived accept names
+against the live address dump (a change makes the plan stale). Recovery
+never runs these checks. Apply and `apply --dry-run` list the translations
+and derived accepts (`translations`, absent without a NAT entry), and warn
+that a rollback (or a later Apply) removes ManyFW's translations for new
+connections only: connections already translated keep their conntrack
+mapping until they end (ManyFW never flushes conntrack). Live and interrupted verification, the checkpoint and restore
+grammar, and the ownership check accept the nat chains only in the v2
+layout and only as emitted: each chain at its hook and priority with at
+least one `manyfw-nat-v1-` rule of its own direction (a dnat or redirect in
+dstnat, with a destination port; an snat or masquerade in srcnat), IPv4
+matches in rank order, no other match or statement; each derived accept
+(`manyfw-nat-accept-v1-`) in input or forward after the rules and before
+the exemptions and defaults, with its translated destination (`ip daddr`),
+`ct status dnat`, its original and translated ports, and accept. The
+ownership check of a live or listed table reads every NAT rule's and
+derived accept's shape and digest by that grammar. A listing may omit the leading `meta nfproto
+ipv4` where a later match or statement implies it (an `ip` header match,
+`ct original ip daddr`, `dnat ip to`, `snat ip to`). Typed admission binds
+each translation to its chain's resource and refuses NAT operations out of
+the planner's order. Owned tables with nat chains are recovery semantics
+`publication-v1+fence-v1+chains-v7` (`chains-v6` was the stage-4 build
+before its audit, fc21b42; `chains-v11` since #65 stage 5, its KVM fix, its audits, and the pair decision, `chains-v12` since the DHCPv6 accept); `chains-v7`,
+`chains-v6`, and `chains-v5` (eeacc74) records are not this build's to
+recover automatically.
+
+Limits: NAT of locally generated traffic (output dstnat) is out of scope; a
+foreign translation added after Apply on a ManyFW NAT port is shadowed by
+ManyFW and reported only by a later plan; overlapping own dstnat entries are
+refused; foreign redirects keep the pre-existing named limit for INPUT
+denies (own ones are refused, above); a kept port range's accept still
+pairs the range with itself (an original port to another port of the same
+range is admitted only for a translation that made it, which the collision
+refusal leaves to ManyFW's own).
+
+### `docker:` sources (ADR-0007 4.6; #65 stage 5)
+
+A schema v2 rule whose source is a `docker:` identity is accepted only with
+`action = "allow"` (validation; the planner refuses a hand-built deny or
+reject too: a new container address would escape it) and never with a
+`docker:` destination (container-to-container traffic is out of scope) or
+an `any` one. It is planned from the Docker observation:
+
+- **Planned networks.** Every running container of the identity, none in
+  the host network namespace (it has no bridge; name `host:self` as the
+  source instead), each with at least one network address; every network it
+  is attached to must be observed exactly once with a host bridge
+  correlated with its link (the forward exemption's rule, applied to that
+  network: a link of that name and kind `bridge` holding the network's
+  gateways with their prefixes), and every address must lie in that
+  network's subnets. No running container, an unbridged network (macvlan,
+  ipvlan, overlay), an uncorrelated bridge, or a partial network
+  observation refuses the rule. Docker must be observed completely, as for
+  a `docker:` destination, and an unidentified container with a published
+  endpoint keeps blocking the plan (a `docker:` source is matched by
+  identity; ADR-0007, decision of 2026-12-09). The Docker
+  observation records every container's network attachments (`addresses`:
+  network and address, published or not; omitted when empty, so older
+  snapshots are unchanged).
+- **Owned sets.** For each family the planned networks have subnets of, one
+  owned set in `inet manyfw`: `docker_src_` followed by the first 16 hex
+  digits of the SHA-256 of the identity, the family, and the planned
+  networks (name, bridge name and ifindex, subnets of the family), then
+  `_v4` or `_v6`; `type ipv4_addr` or `ipv6_addr`, no flags. A re-plan
+  against another network, bridge, or subnet names another set. The
+  operation (`EnsureRule`) carries it (`source_set`: name, identity,
+  family, networks; omitted from every other operation, so their JSON is
+  unchanged).
+- **Paths.** To a `host:` destination, INPUT; to a `cidr:`/`zone:`
+  destination, FORWARD, plus INPUT unless the destination provably cannot
+  be delivered to this host (the stage-2 rule for every such destination,
+  which Apply rechecks on live routes). Only the families the planned
+  networks have are planned.
+- **Match.** `ip`/`ip6 saddr` the planned subnets, then `saddr
+  @docker_src_…`, then `iifname` the planned bridges, then the destination
+  (on FORWARD, `oifname != { every Docker bridge the planner observed }`
+  next: container egress only; the operation carries the names as
+  `excluded_destination_interfaces`, omitted from every other operation),
+  protocol, and ports, accept. The subnets and bridges bound whatever the
+  set holds; the conflict analysis reads them as the source, a sound
+  superset of every element (`docs/specs/nftables-by-default.md`, decision
+  23 for its local-origin path), and the output-interface exclusion as the
+  allow's output interfaces, so Docker's isolation drops of traffic to a
+  bridge (KVM run 47891106193) are not conflicts while a drop on the uplink,
+  the container's bridge as input, or the destination still is. A
+  destination zone that names a Docker bridge as output interface (or a
+  pattern that may match one) refuses the rule: container-to-container
+  traffic is out of scope.
+
+Apply declares each set empty after the chains and before the rules (`add
+set`), and lists the sets with their identities and networks
+(`docker_source_sets` in Apply's and `apply --dry-run`'s output, absent
+without a `docker:` source) with a warning that the allowed containers are
+admitted only once docker-sync has filled the sets. A new Apply (and its dry
+run, and the submission's last revalidation) rechecks every planned network
+on live Docker and live links (same network, same bridge name and ifindex,
+same subnets), also for a plan without FORWARD rules; a change is a stale
+plan. Typed admission, the transaction shape guard, and the rule emitter
+refuse a `docker:` source without its planned set, with a set whose name is
+not the digest of its definition, with other subnets or bridges than its
+set's, on OUTPUT, or other than allow, and any other source carrying a set.
+
+**Elements are volatile.** The sets' declarations are owned state; their
+elements are not. One canonical form, shared by the owned-state binding,
+the checkpoint, rollback's comparisons, live and interrupted verification,
+and the ruleset fingerprints, removes the elements of `inet manyfw`'s
+`docker_src_*` sets (and only those). A checkpoint therefore never holds
+elements, and restoring it declares the sets empty. The ownership check
+accepts such a set only in the v2 layout and only as Apply declares it
+(family, table, a pair's `_a` or `_b` name, type, `flags timeout`, the fixed
+`timeout 30`, and its elements); the checkpoint grammar also requires every
+declared set to be referenced and every reference declared, a set match only in
+an INPUT or FORWARD accept and only with the planned subnets and bridges it
+narrows, and the pair complete and symmetric: both sets declared, and each
+accept that references one directly followed by its twin (identical but for the
+other set, `_a` first, in the same chain under the same comment). The live
+listing verification compares every chain in order, which enforces the same
+adjacency, and docker-sync's validator holds the checkpoint's rule.
+
+**`manyfw docker-sync --watch`** (a service: `packaging/systemd/manyfw-docker-sync.service`,
+`packaging/openrc/manyfw-docker-sync`; installed by the KVM harness until
+`manyfw enable` installs it, #65 stage 8) requires root in the same
+environment gate as Apply and a working nft; it is the only mode (`--watch`
+is required, and there is no `--flush`). It subscribes to Docker's container
+and network events on the local socket, looks at the sets at once, then on
+every event and at least every 5 seconds after the previous observation
+began. Each step observes Docker and the links, then under the transaction
+lock (retrying after 1 second while a transaction or its nft batch holds it)
+reads the verified owned table, finds a transaction of this build's recovery
+semantics whose plan the table verifies against (elements aside), and
+computes the addresses each pair should cover: those, on the planned
+networks, of the identity's running containers that lie in the planned
+subnets of the pair's family; others are not admitted and are logged.
+**It only ever creates.** The one command it submits is `create element`
+(libnftables-json `{"create": {"element": ...}}`: an add with `NLM_F_EXCL`;
+`create` is valid for any `ADD_OBJECT`, an `ELEMENT` included, in
+libnftables-json(5) as shipped with nft 1.0.6 and later), with an explicit
+timeout, in an owned `docker_src_*` set of the verified table (a guard refuses
+any other command, table, set, element shape, or timeout: no `add`, no
+`delete`, no `flush`, no `replace`, no `insert`, no other object). The reason
+for `create` over a plain `add`: an `add` of an element a timed set already
+holds does nothing before Linux 6.12 but **updates its expiry from 6.12**
+(nf_tables commit 4201f3938914, earlier or later), so on 6.12 and later it
+could shorten a foreign element in a replacement set; a `create` of one fails
+with `EEXIST` on every kernel (the kernel returns the error when
+`NLM_F_EXCL` is set and the element exists, whatever the expiry) and the
+batch, being atomic, applies nothing. Doubt does not empty anything: when Docker is unreachable or its event stream breaks (it
+reconnects after 5 seconds), a planned network is removed or recreated, its
+bridge is replaced or gone, its subnets changed, a bridge appeared that the
+plan's frozen exclusion lacks, a namespace is shared, an observation has a
+gap, the links or the transaction records cannot be read, or no plan of this
+build matches the live table, docker-sync simply stops renewing the
+addresses concerned, and they expire on their own at most 30 seconds after
+the last observation that justified them. An instance Docker reports with an
+`IdentityConflict` or `DuplicateLogicalIdentity` diagnostic is not admitted
+(one that names no instance admits nobody). Elements are created only after an
+observation; a container that takes an address freed by another before the
+freed address's last lease ends (up to 30 seconds after the last observation
+that justified it) is admitted (ADR-0007 residual risk).
+
+**Every owned source is a PAIR of sets** (`chains-v11`, owner decision
+2026-12-09): `docker_src_<16 hex>_v4_a` and `_v4_b` (`_v6_a`/`_v6_b` for an
+IPv6 source), both declared `type ipv4_addr|ipv6_addr`, `flags timeout`,
+`timeout 30`; the plan names the pair by its base (`docker_src_<16 hex>_v4`,
+the digest of identity, family, and networks). Every docker-source accept is
+emitted twice, identical but for the set reference (`ip saddr @…_a`, then
+`ip saddr @…_b`, adjacent, under one comment), so an address in either set
+is admitted. Renewal alternates between the sets, because a refresh by
+delete-and-create would need a delete, and re-adding a present element is not
+a refresh on every kernel (see above). For each desired address docker-sync
+looks at the listing: held by neither set, it is created in `_a`; held by
+exactly one set with at most 12 seconds left (or no expiry listed), created in
+the other; held by both, nothing. It never creates in a set whose listing holds
+the address, so a batch fails `EEXIST` only when the table changed since the
+listing, in which case it is listed again and tried once more in the same step
+(never turned into an `add`, never a delete; nft's own error is not captured,
+so any refused batch is treated alike), and a second refusal fails the step,
+retried a second later. **An element that expired but is not yet collected is
+no obstacle**: the kernel's hash backend, the only one with timeouts and no
+interval flag, treats an expired element as absent when it looks for the key to
+insert (`nft_rhash_cmp` rejects it: `nft_set_elem_expired` on 5.15 and 6.1,
+`__nft_set_elem_expired` with the transaction timestamp on 6.8 and 6.12), and
+`nft` does not list it, so neither the listing nor the create sees a conflict
+(sources read for 5.15, 6.1, 6.8, and 6.12).
+
+**The exact condition for a healthy watcher never leaving a gap.** The
+constants are fixed in `manyfw-core`: element timeout 30 s, the oldest
+admitted observation `MAX_OBSERVATION_AGE` 5 s (nothing at all is created from
+an older one: a Docker whose collection, the listing, and the record scan add
+up to more than that admits nobody, which fails closed), the renewal threshold
+`T` 12 s, the step period 5 s. The shortest lease is `L = 30 - 5 = 25` s. An
+address created in one set at `t0` for `L` seconds is handed to the other set
+by the first listing in `[t0 + L - T, t0 + L)`, a window `T` wide; the first
+set is created again by the first listing in `[t0 + L, t1 + L')` where `t1` is
+the hand-over, a window at least `L - T` wide. Both are at least 12 s wide, so
+**a healthy watcher leaves no instant at which a running container is held by
+neither set while the interval between the listings of the owned table of two
+consecutive admitted steps is at most `T - 1 = 11` seconds** (12 s less the
+whole-second rounding of the listed expiry; the commit latency of the create,
+milliseconds, is not modelled). The condition is on the interval between
+LISTINGS, not between step starts: a long start gap followed by a slow
+collection stretches it (steps 11 s apart with collections alternating between
+0.2 s and 4.7 s put listings up to 15.5 s apart), while a constant collection
+time keeps listings exactly as far apart as the starts. Whatever lengthens the
+interval is availability only: lock contention (retried after a second), a
+failed step (retried after a second, doubling for each further failure up to
+10 s), the reconnect backoff (5 s), a wedged Docker. The condition is proved
+by simulation with a fake clock over a grid of constant and alternating
+collection times (0.2 s to 4.7 s) and step-start gaps, asserting that every
+configuration whose measured longest listing interval is within 11 s has no
+hole; beyond it holes appear (at 15 s between listings in the worst phase, and
+for a single late listing about 20 s). A late step costs availability for the
+allowed container until the next step re-creates the address, never an
+exposure.
+
+**docker-sync's own Docker collection.** So that the 5 s age bound is
+reachable on a busy host, docker-sync does not use the planner's and Apply's
+discovery: it asks Docker for no firewall mode (no `version`, no `/info`: the
+set logic does not use it), lists only the containers that can hold an address
+(a status filter at Docker for running, paused and restarting, and the same
+filter again on the summary's state; a summary naming no state is inspected),
+and inspects them concurrently, 8 at a time, each call within 2 s and the whole
+within 3 s (60% of the age bound): the budget covers the container listing, the
+inspections and the network listing (which gets what is left of it, at most 2 s,
+and is a timeout, so a gap, when nothing is left); the link dumps are local
+netlink reads outside it. Each worker thread has its own connection and runtime,
+dropped when its work is done. Namespace identities are read for each running or
+paused container as described above. An inspection that fails, times out, or
+is not started in time is an inspection failure: an evidence gap that withholds
+(nothing is admitted or renewed from that observation, and `forward-check` is
+`unknown`), never read as the container's absence. A container listed as
+exited is not observed, so one that restarts within the step is admitted by the
+next step from a fresh observation, never from stale data, and one listed as
+running that stopped before its inspection is projected from that current
+inspection. Every step logs how long the collection took, with a warning above
+3 s. The planner's and Apply's discovery (every container, the firewall mode)
+is unchanged.
+
+**A refused batch and a foreign element.** When nft refuses a batch, its first
+line of stderr (bounded to 300 characters, control characters removed) is
+logged, the step lists again once, and a second refusal fails the step; after
+repeated failures the retry waits 1, 2, 4, 8, then 10 seconds instead of
+collecting Docker every second. An element of an owned set with more than the
+30-second timeout left cannot have been created by docker-sync: it can only be
+a foreign write into the set, so docker-sync refuses the step (nothing is
+submitted, the element is untouched) and `forward-check` reports `drifted`.
+Residual: a writer with root can put such an element there, and docker-sync then
+stops renewing (fail closed: nothing is admitted or renewed from that table
+until the element expires, however long that is); this is availability, and
+docker-sync still never deletes or shortens it.
+
+**Element lifetime is kernel-enforced and observation-anchored** (audit): every
+element is created as `{"elem":{"val":<address>,"timeout":N}}`. N is the lease:
+30 seconds less the age of the Docker observation the address came from,
+counted from when that observation began (the collection and any wait for the
+transaction lock included) and rounded up to whole seconds, so a lease never
+outlives its observation by more than the fixed 30 seconds. docker-sync creates
+nothing from an observation older than 5 seconds, and it reads the
+observation's age as late as userspace can: immediately before it builds the
+batch and hands it to `nft`, after the listing, the ownership validator, and
+the transaction-record scan (not when the lock was taken), so a slow step after
+the lock counts against the lease and an empty pair is not filled from an
+observation that went stale meanwhile. The instant the kernel commits the
+batch after `nft` has it is not bounded by userspace; the whole-second rounding
+up of the age is the only slack against it. Whatever happens to docker-sync, a
+stop signal, a kill, a crash, the transaction lock, or an upgrade, the kernel
+expires what nobody renews: **a stale element admits until at most 30 seconds
+after the last Docker observation that justified it**, not 30 seconds after the
+last submission, and no process, hook, or lock is needed to expire it. The
+declarations are owned state (the ownership check, the plan verification, the
+checkpoint grammar with its symmetric-pair rule, the restore, the nft probe,
+and the KVM batch validator require them), their elements and their expiry are
+not (nft lists them as `{"elem":{"val":...,"timeout":...,"expires":...}}`, read
+like a plain address, and every canonical form, including the firewall capture
+consistency check, drops them).
+
+**docker-sync never deletes anything, on any path** (owner decision,
+2026-12-09, replacing every earlier flush design): there is no flush on a stop
+signal (SIGTERM and SIGINT just return), on a reconnect, on repeated failure,
+or on drift; no systemd `ExecStopPost=` and no OpenRC `stop_post`; no
+`docker-sync --flush`. The elements already added expire by themselves, so a
+stopped, killed, or failed service leaves nothing admitted for longer than
+the lease, and nothing docker-sync does can remove or shorten an element of a
+table that turns out not to be ManyFW's. A failed step is retried after 1
+second and logged; it counts toward nothing. **One reference validator guards
+every write** (the ordinary step too), run on a fresh listing under the lock:
+the `inet manyfw` table carries the ownership marker; each `docker_src_*`
+set has the owned declaration (a pair's `_a` or `_b`, `flags timeout`, the
+fixed timeout) and is declared once; every pair is complete (both sets
+declared); every rule that mentions a set is a ManyFW `manyfw-rule-v1`
+INPUT/FORWARD accept that mentions exactly one owned set, once, as a positive
+same-family source-address lookup (`ip saddr @set`, `ip6 saddr @set` for a v6
+set; never negated, never another field or header, never nested), at least one
+rule doing so for each set; and the pair is symmetric: every such rule has
+exactly one twin, identical but for the other set of the pair (same chain,
+comment, and expression, interface-name set members compared sorted). Anything
+else (a drop that uses a set, a negated lookup, a foreign marker, an untimed
+set, a lone `_a`, a missing or altered twin, a `chains-v10` single set) is
+refused with the reason and zero submissions: the watcher logs the refusal and
+tries again on its next step. `--watch` needs root, a working nft, and a
+trusted recovery store (created and secured by it) before anything else: a
+failed gate creates and takes no lock and submits nothing. All of it writes
+only timed `create element`, under the transaction lock.
+
+**Residual: the listing-to-commit interval.** The validation is of a listing;
+an nft batch cannot be bound to the table that was listed (libnftables-json
+addresses an element by family, table, and set name; handles are input only
+for `delete` of the table or set itself; the kernel's `NFNL_BATCH_GENID` check
+is computed by the nft process from its own cache, after the listing; the
+table `owner`/`persist` flags tie a table to one long-lived netlink socket,
+which short-lived `nft` subprocesses are not). A foreign manager that
+replaces `inet manyfw` in that interval (milliseconds, under ManyFW's lock,
+not the foreign manager's) can leave a same-named set of the replacement
+receiving timed `create element`s of addresses ManyFW had decided to admit,
+**but only if the replacement set holds none of the batch's addresses**: a
+`create` of an element the set already holds fails the whole batch with
+`EEXIST`, so a replacement set that holds any address in the batch receives
+nothing, and no element of it is updated, shortened, or extended, on any
+kernel (a plain `add` would update it from Linux 6.12, which is why it is not
+used). What can land lasts at most the element timeout (30 seconds, then the
+kernel removes it). A replacement set without `flags timeout` rejects the
+whole batch (a timed create into it is `EINVAL`, and the batch is atomic), so
+nothing is created. No foreign element is ever deleted or shortened by
+docker-sync: it has no delete, no flush, no `add`, and a `create` changes
+nothing that exists.
+
+**Evidence gap versus drift.** The shared revalidation of a plan's sources
+distinguishes proven drift (a recreated network, a bridge outside an
+exclusion, a zone naming a bridge, a proven shared namespace) from
+insufficient evidence (a container Docker could not inspect, a sharer whose
+target cannot be placed). Apply refuses both. `forward-check` reports drift
+for the first and `unknown` for the second, whether the sets are empty or
+filled; drift proven alongside a gap stays drift. An address counts in
+`forward-check` if either set of its pair lists it.
+
+**Firewall capture consistency.** Apply, recovery, `forward-check`, and the
+other consumers read one capture of the firewall (the `nft -j list ruleset`
+listing before and after the dumps) and refuse it when the ruleset changed
+while it was captured. The elements of ManyFW's own `docker_src_*` sets in
+`inet manyfw` are volatile by design (timed, counting down second by second,
+and rewritten by docker-sync), so they are dropped from that comparison
+(KVM run 48328154151: an Apply was refused right after docker-sync refilled a
+set); everything else, including those sets' declarations, every rule, and
+any other table's sets, is compared whole. An inconsistent capture is read
+again up to three times and is never used; one that keeps changing is refused.
+Apply and recovery hold the transaction lock while they capture, so the
+watcher's writes cannot interleave; the watcher takes the lock without
+waiting and holds it for one short step, `apply` retries a collision with a
+step for at most 5 seconds (the lock is never held while it waits), and the
+recovery worker's deadline-driven rollback polls the lock, so docker-sync
+cannot starve either.
+
+**Discovery format (not policy behaviour).** Docker discovery now serializes
+three more things: each container's names (without the leading `/`; omitted
+when a container has none, so a snapshot without them serializes as before),
+each running or paused container's network namespace identity (`netns`: the
+device and inode of its `/proc/<pid>/ns/net`, omitted when not collected) or
+the reason it could not be identified (`netns_gap`), and each network's Docker
+ID. They are observation fields: the discovery JSON a
+build emits carries them and the input fingerprint of a freshly built bundle
+binds them, so a bundle built before an upgrade is stale against live
+discovery (re-plan, bind, and Apply), exactly as for any other observed field.
+They change no emitted rule: for every v1 and v2 scenario the plan (operations,
+explanations, diagnostics) is identical with them observed or not, the input
+fingerprint aside
+(`container_names_change_the_input_fingerprint_and_nothing_emitted`,
+`network_ids_change_the_input_fingerprint_and_nothing_emitted`, the first also
+with every container in one namespace and with namespace reasons). Only a
+`docker:` source reads them: names to resolve `--network container:<name>`,
+namespace identities to group sharers, IDs to bind a planned network to the one
+Docker has. Also in discovery, v1 included: a container inspection that reports no
+`State` or no (or an empty) `State.Status` is Malformed (the collection is
+`Malformed`, the container is not observed), never completed from the container
+listing's state or read as `unknown`: it fails closed.
+
+**Upgrade handoff (any `docker-sync` build change).** Stop the running
+watcher before installing the new binary (`systemctl stop
+manyfw-docker-sync` / `rc-service manyfw-docker-sync stop`; nothing is
+deleted, the elements expire on their own), install, then start it. As a
+backstop the watcher checks on every loop that the executable it runs is
+still the installed file (the `/proc/self/exe` link not ` (deleted)`, its
+inode equal to the path's, as the recovery worker checks its own); when it is
+not, it logs the reason and exits non-zero so the init system starts the
+installed build. An old watcher therefore never keeps writing leases under
+replaced semantics.
+
+**Upgrade from `chains-v9` or `chains-v10`.** Records written by earlier
+builds stay readable (the planned network's `id` is optional in storage;
+required of every new plan and admission) and are fenced by the recovery
+semantics: never recovered or synced by v11. A live `chains-v9` or
+`chains-v10` table declares one set per source (and `chains-v9` without
+`flags timeout`), which v11 refuses to write into (the step refuses, and Apply
+refuses a table it cannot verify as owned): the handoff is that the operator
+drains the old watcher (above), verifies the table is ManyFW's (the
+`manyfw-owner-v1` marker; every `docker_src_*` set referenced only by ManyFW's
+own accepts) before removing it (disable or roll back with the old build, or
+delete `inet manyfw`; never a table that is not
+provably ManyFW's), re-plans with the v11 build (the stored plan is fenced,
+its records stay readable), and applies it, which declares the pairs.
+
+**Drift the sets and the plan must notice.** A FORWARD allow keeps its traffic
+off Docker's bridges in one of two forms, each checked in its own form: the
+negative `oifname != { ... }` list of the Docker bridges observed at planning
+(the full observed bridge inventory is compared with it, and a bridge it lacks
+is stale), and a destination zone's positive exact `oifname == { ... }` (its
+outputs must stay disjoint from the live Docker bridges). A set shared by
+several allows has one bound per allow, and all must hold. This is checked at
+Apply's final admission (a stale plan), at every docker-sync step (the
+affected addresses are no longer renewed and expire), and by `forward-check`
+(`drifted`), because Docker's own isolation drop of traffic to a new bridge is
+not unconditional; the detection window is at most the 5-second step interval
+plus the remaining lease (30 seconds at most), which bounds it besides. A
+container Docker could not inspect (an inspection failure, a malformed
+container, any collection error) leaves a container out of the namespace
+graph, and it may share an admitted container's namespace: nothing is admitted
+or renewed while the observation has such a gap, Apply's admission refuses,
+and `forward-check` is `unknown`, never `in_sync` (it needs complete evidence
+before it reports in sync; drift proven by the complete parts stays drift). A
+container with `--network container:<id>` that shares an admitted identity's
+network namespace (transitively) with a different or unresolved identity is
+refused at planning, withheld by docker-sync (a sharer appearing after Apply
+included), and `drifted` in `forward-check`; one that shares the namespace
+of a container that is not observed is refused too. A `container:<target>`
+resolves as Docker resolves a container reference: an exact container ID, else
+an exact container name (Docker's names, collected at discovery, without the
+leading `/`), else an ID prefix of at least four characters; never a service
+label or replica key, which name no container. An ambiguous target joins the
+sharer to every candidate, and a paused or restarting container (it keeps its
+namespace) stays in the graph as an intermediate node. **Network namespaces
+are grouped exactly, by the namespace itself**: Docker joins a `container:`
+target through the target's process, so in web <- M (`container:web`) <- S
+(`container:M`, another identity) S stays in web's namespace after M stops, is
+renamed, or is removed, which no `HostConfig` name shows. For every running or
+paused container that has a namespace of its own the Docker adapter reads the
+device and inode of `/proc/<State.Pid>/ns/net` (as root, in the initial pid
+namespace; in docker-sync's collection and in the planner's, Apply's and
+`forward-check`'s discovery alike) and the observation carries it. Containers
+with the same identity are sharers whatever their network modes say
+(host-network containers excepted: the host namespace says nothing); a sharer
+of another or an unestablished identity refuses the source at planning and
+Apply and withholds the address in docker-sync, and is `drifted` in
+`forward-check`. The pid Docker reports can be reused between its inspection
+and the read, so the process must still be the container's: a whole component
+of one of its cgroup paths is the container's full ID (`/docker/<id>`) or
+`docker-<id>.scope` (a substring or a short ID does not match), and its start time (field 22 of `/proc/<pid>/stat`) is the
+same before and after the namespace is read. A running or paused container
+whose namespace cannot be identified (pid 0 or none reported, `/proc`
+unreadable, a process that is not the container's, a changed start time) is an
+evidence gap (nothing is admitted or renewed, Apply refuses, `forward-check` is
+`unknown`); a restarting container holds no namespace now and is not read (its
+sharers hold the namespace through their own processes and are read). The
+network modes still add their edges (an older snapshot has only those), and
+two things the namespace cannot settle are evidence gaps too: **a running,
+paused, or restarting sharer whose `container:` target does not resolve to a
+container that currently holds a namespace** (unlisted, stopped, renamed,
+removed: docker-sync's filtered listing and the full discovery agree) while its
+own namespace is unknown (a restarting one, waiting between runs with no
+process, holds no namespace and sends nothing, so it raises no gap until it
+runs again and is read; Docker will not start a container that joins a target
+that is not running), and a sharer whose identified namespace differs from
+its identified target's (Docker's claim and `/proc` disagree). Where both ends
+are identified the grouping is exact, so such a finding is scoped: a sharer
+whose own namespace is identified is placed by it whatever its claim says (in
+web's namespace it is a proven sharer, elsewhere it concerns nothing of web's),
+and a contradicted claim withholds only the identity's containers in the two
+namespaces involved and those whose own is unknown. A container whose own
+namespace cannot be identified, or a sharer whose own is unknown, withholds
+every identity host-wide. In a gap the containers it concerns are withheld and
+`forward-check` is `unknown`. An inspection that does not report the container's
+state (no `State`, no `Status`) is malformed, an evidence gap like any
+inspection that failed. Only the processes Docker reports are read: a
+non-container process that joined a container's namespace (`nsenter`, `setns`)
+needs root or `CAP_SYS_ADMIN` and is in the trusted base (SECURITY). The
+reading needs a **root observation** (docker-sync holds `CAP_SYS_PTRACE` for it,
+`packaging/systemd/manyfw-docker-sync.service`): a non-root `discover` or
+`plan --observe` emits a `netns_gap` for every running container, and a
+`docker:` source is neither applied nor admitted from it (planning reads proven
+sharing only; Apply's admission refuses, docker-sync withholds, `forward-check`
+is `unknown`).
+A discovery whose transport lists no Docker networks is never `Complete`: it is
+`Partial` with a diagnostic and the `NetworksNotObserved` limitation (the live
+engine lists them in both collection modes). A container whose identity Docker reports as conflicting or
+duplicated counts as another identity throughout its connected namespace,
+whatever label selected it, so the whole namespace is withheld (an unaffected
+replica elsewhere stays admitted). Docker's ID of each
+planned network is bound into the plan (and the set's name): a network
+recreated under the same name, subnets, bridge name, and link is refused by
+Apply, stops the renewal, and is `drifted`.
+
+`forward-check` on a confirmed plan with `docker:` sources reports
+`drifted` when a planned network changed or a set holds an address Docker
+does not justify (a stale admission), and `unknown` (never `in_sync`) while
+a set lacks an address docker-sync would create now;
+docker-sync's own health is `manyfw status`'s (#65 stage 8). The listing it
+reads the elements from is verified against the confirmed plan itself
+(declarations included), and a Docker observation that cannot tell a
+container that is gone from one it failed to inspect (partial, unavailable)
+is `unknown`, never `drifted`. Owned tables with these sets are recovery
+semantics `publication-v1+fence-v1+chains-v12` (`chains-v11` before the DHCPv6 accept); `chains-v10` (one set per
+source, deleting refreshes), `chains-v9` (the sets
+without `flags timeout`), `chains-v8` (1573ec9, 09db78d: the FORWARD accept
+without its output-interface exclusion), and `chains-v7` records (1664ae5)
+are not this build's to recover automatically.
+
+### Migrating from v1
+
+`manyfw check` on a v1 policy prints one non-blocking `Info Migration`
+diagnostic pointing to schema v2. It is printed by `check` only and is not
+part of the normalized report, so `plan --file` output and the JSON forms of
+v1 policies are unchanged. To migrate: set `version = 2`, rewrite any
+`[services]` as `[[rules]]`, replace `reject` defaults, name host
+destinations `host:self` or `host:local-address:<ip>`, and review what a
+`deny` default now closes.
 
 ## IDs and normalized ordering
 
@@ -282,8 +1549,9 @@ Diagnostic {
 Diagnostic codes include `LegacySyntax`, `Migration`, `BroadPortScope`,
 `Redundant`, and `UnknownOverlap`. Errors such as malformed TOML, invalid
 schema, missing required fields, unsupported selectors/protocols, conflicts,
-duplicates, and migration failures are structured `PolicyError` values with
-stable codes and actionable context.
+duplicates, migration failures, and invalid schema v2 NAT entries
+(`InvalidNat`) are structured `PolicyError` values with stable codes and
+actionable context.
 
 Diagnostics sort deterministically by code, involved IDs, source location, and
 message. Source locations refer to the original TOML and are not part of
@@ -299,12 +1567,16 @@ there is no repository-relative default policy path.
 
 - `manyfw check --file <path>` parses and normalizes a policy, prints warnings
   and informational diagnostics, and exits zero for valid policies with
-  warnings. It exits nonzero for any `PolicyError`.
+  warnings. It exits nonzero for any `PolicyError`. For a v1 policy it also
+  prints the `Info Migration` diagnostic described in
+  [Migrating from v1](#migrating-from-v1); for a v2 policy with NAT entries
+  its summary line also counts them.
 - `manyfw plan --file <path> [-F|--format auto|human|json]` remains a read-only
   policy summary and is not an executable kernel ruleset. The default is the
   human summary; `json` emits `{"version":1,"kind":"policy_summary",
-  "executable":false,...}` with the normalized policy and diagnostics. `--file`
-  and `--input` are mutually exclusive.
+  "executable":false,...}` with the normalized policy and diagnostics. A v2
+  summary also lists NAT entries and notes that the planner blocks v2-only
+  shapes. `--file` and `--input` are mutually exclusive.
 - `manyfw audit --file <policy> --snapshot <snapshot.json> [-F|--format auto|human|json]`
   evaluates a policy against a previously collected, sanitized observation
   snapshot. It performs no live or privileged collection. A valid complete or
@@ -327,13 +1599,76 @@ there is no repository-relative default policy path.
   while `-v/--verbose` includes per-record detail in human mode. File output is
   always JSON. Docker socket, permission, and partial-source
   failures remain represented in the report or snapshot; discovery never reads
-  or writes firewall rules.
+  or writes firewall rules. The Docker observation also records Docker's
+  networks (name, driver, resolved bridge interface, and IPAM subnets and
+  gateways, from the Engine's network listing) when the Engine was reached,
+  and the host observation each link's kind (`IFLA_INFO_KIND`) when netlink
+  reports it; older snapshots without them stay valid.
 - `manyfw plan --input <planner-input.json> [--bind]` emits a versioned JSON
   planner bundle (`--diagnostic-input` remains an accepted alias). Without
   `--bind` it does not inspect live firewall state, needs no privilege, and
   does not apply the plan. `--bind` additionally performs the same read-only
   owned-state read as `manyfw bind` and emits the bundle already bound; the
   output equals the unbound bundle plus `owned_state_binding`.
+- `manyfw plan --file <policy.toml> --observe --experimental [--bind]` (#65
+  stage 6) observes this host and plans the policy against it, emitting the same versioned
+  planner bundle as `plan --input` (the input is the observation it just
+  made). Because its capability probe runs `nft --check` (which can load kernel
+  modules), it has Apply's opt-in: it refuses without `--experimental`, and
+  without root, before it observes anything; `--experimental` is accepted only
+  with `--observe`. (It needs no recovery supervisor: it is read-only.)
+  `plan --input` (offline) stays ungated. It is read-only and records no
+  transaction: it reads the
+  nftables, iptables and Docker state, and probes capabilities with
+  `nft --check` of a throwaway `inet manyfw_probe_<digits>` table, which never
+  commits and leaves nothing (a table of that name already there is refused,
+  never removed). `--bind` binds the bundle to the owned state read BEFORE the
+  observation. A plan the planner blocks is still printed, exits 0, and lists
+  its reasons on stderr (`plan is blocked: ...`). `--observe` needs `--file`,
+  excludes `--input`, and has no `--format`. (Needs `--experimental`, above.) A bare host (no foreign firewall
+  state, Docker disabled) plans INPUT, OUTPUT, NAT and the forward default:
+  the plan's `preconditions.hooks_without_foreign_chains` records the hooks
+  that rest on the observation's proof that no foreign base chain sits on
+  them, and `owned_table` records `absent` or the verified table's chains. For
+  such a plan ManyFW's INPUT chain is named by the planner
+  (`manyfw-input-v4`, `manyfw-input-v6`), where a plan resting on an observed
+  chain names the observed resource (`manyfw/input`); the difference is
+  intended. Observation and planner failures are reported as
+  `observation: ...`, `capability probe: ...` and `planner refused: ...`.
+- `manyfw apply --file <FILE> --experimental` takes a planner bundle or a TOML
+  policy. The file is a bundle when its first non-blank byte, after a UTF-8 BOM,
+  is `{`; otherwise it is parsed as a policy; a file that is neither is
+  refused with both parse errors. A policy is observed, planned and bound in
+  memory by the one pipeline of `plan --observe --bind` and then goes through
+  the unchanged Apply path. For a policy, Apply prints and flushes a review
+  (every operation by owned chain, the publications the forward default
+  closes, the warnings) to stderr before the transaction starts; the
+  confirmation token exists only after the start. With `--dry-run` a policy
+  runs a `policy_observation` check first, then every check below on the
+  bundle it produced. The Apply and dry-run reports gain `plan_source`
+  (`bundle` or `policy`) and `operations_by_chain` (every operation by owned
+  chain: `input`, `forward`, `output`, `dstnat`, `srcnat`). These are the only
+  additions to those JSON reports: byte-identity covers the planner's artifacts
+  and the emitted rules, not the reports, and the golden
+  `crates/manyfw-cli/tests/golden/apply-report-bundle.json` shows an old
+  bundle's report with just those two fields added (and `confirm_instructions`,
+  added by the stage-6 final audit).
+
+  **Streams (a contract the KVM harness tests).** `apply`, `apply --dry-run`,
+  `confirm`, `recover` and `docker-sync` write **stdout: one pure JSON object on
+  success and nothing on a refusal**; **stderr: human lines (the review, the
+  warnings, one structured `{"output_warnings": ...}` line) and, on a failure,
+  the structured diagnostic `{"status": "error", "stage": ..., "diagnostic":
+  ...}` as the last non-empty line, exactly one**. A consumer reads stdout as
+  the report and the last non-empty stderr line as the diagnostic; it never
+  parses all of stderr. For a **policy** Apply the review is printed and flushed
+  before the transaction starts (so a refusal after it ends stderr with the
+  review and then the one diagnostic). For a **bundle** Apply (reviewed when it
+  was planned) the review (the OUTPUT warnings, the plan's IPv6 INPUT warning
+  and `review: confirm: ...`, where to confirm from) is printed only after
+  every pre-mutation check has passed, at the transaction runner's last guard,
+  immediately before the batch is submitted: a refused bundle Apply prints no
+  review, only the diagnostic.
 - `manyfw bind --file <planner-bundle.json> [--output <path>]` is read-only. It
   checks that the bundle is current with its input, reads the ManyFW-owned
   `inet manyfw` table (verifying its marker), and records its canonical
@@ -349,7 +1684,20 @@ there is no repository-relative default policy path.
   (`plan --input <planner-input.json> --bind`, or `bind` right after
   planning), not at Apply time. An Apply refusal because the owned state
   changed means it changed since review: re-plan and review again.
-- `manyfw forward-check` is read-only (root in the marked guest). For each
+- `manyfw docker-sync --watch` (#65 stage 5) runs as the docker-sync
+  service and keeps the owned `docker:` source set pairs covering the
+  identities' running containers; see [`docker:`
+  sources](#docker-sources-adr-0007-46-65-stage-5). It only ever creates timed
+  elements (alternating between the two sets of a pair to renew) and deletes
+  or flushes nothing, on any path; what it stops justifying expires on its
+  own within 30 seconds. `--watch` is required, otherwise it is a usage
+  error; there is no `--flush`. Outside the enforcement environment it
+  refuses with `stage: docker_sync` before creating or taking anything.
+- `manyfw confirm` and `manyfw apply` wait up to five seconds for a transaction
+  lock another process (docker-sync's step) holds (`apply` only retries its
+  start, which fails `Busy` before it changes anything, and never while holding
+  the lock; `confirm` never past the confirmation deadline).
+- `manyfw forward-check` is read-only (root). For each
   FORWARD drop of the latest confirmed transaction it checks that the Docker
   identity still publishes the host address, port, and protocol the drop
   matches, that no other identity publishes an overlapping tuple, and that
@@ -378,8 +1726,10 @@ there is no repository-relative default policy path.
   replaces the owned table.
 - `manyfw apply --file <planner-bundle.json> --experimental --dry-run [-t|--timeout N]`
   runs every Apply admission check below without mutating anything: the
-  experimental opt-in and timeout bounds, root in a marked KVM guest from a
-  root-owned non-replaceable executable with an active recovery supervisor, bundle currency and binding format, FORWARD
+  experimental opt-in and timeout bounds, root with a root-owned
+  non-replaceable executable, a working nft and an active recovery supervisor
+  (the `apply_environment` check; it was `isolated_guest` while Apply required a
+  marked guest), bundle currency and binding format, FORWARD
   Docker revalidation, the ruleset fingerprint and transaction-plan
   construction, read-only recovery-state inspection (unsafe directories,
   blocking recovery arms, and pending or rollback-failure transactions refuse;
@@ -396,8 +1746,9 @@ there is no repository-relative default policy path.
   naming the refusing check. A live race between the dry run and a later
   Apply is not excluded; Apply repeats every check.
 - `manyfw apply --file <planner-bundle.json> --experimental [-t|--timeout N]` is an
-  isolated experimental operation, not a supported production firewall
-  manager. It requires root in a marked KVM guest, a root-owned executable
+  experimental operation, not a supported production firewall manager: it
+  changes this host's firewall, behind the confirmation deadline and automatic
+  rollback. It requires root, a root-owned executable
   that other users cannot replace (see the
   [security model](SECURITY.md#experimental-supervisor-trust-boundary)), an
   active explicitly installed recovery supervisor (verified `manyfw-recovery.service` under
@@ -435,11 +1786,11 @@ there is no repository-relative default policy path.
   readable ruleset holds another destination translation for the same
   protocol and host port: a native `dnat` or `redirect` statement in any
   foreign nftables table, or a `DNAT`, `REDIRECT`, or `NETMAP` rule in the
-  iptables-nft `nat` table (`iptables-save -t nat`) or in an active
+  iptables-nft `nat` table (the `*nat` section of `iptables-save -c`) or in an active
   iptables-legacy `nat` table. An xtables target listed in nft JSON (its
   tuple is opaque there) counts unless it correlates with a rule of the
   same chain, position, target, protocol, and port in that family's
-  `iptables-save -t nat` dump, which is then judged instead. Only a
+  nat dump, which is then judged instead. Only a
   translation to the publication's own container address and port is
   excepted, read from the same `addr`/`port` fields the NAT verifier reads:
   Docker's mapping, or the same translation made by another manager, which
@@ -531,7 +1882,7 @@ there is no repository-relative default policy path.
   investigate/remediate and may retry the transaction with
   `manyfw recover --rollback <transaction-id>`. This root-authorized manual
   retry is available even while the recovery supervisor is inactive; it still
-  enforces the marked-KVM guard, protected storage, transaction locking,
+  enforces root, protected storage, transaction locking,
   checkpoint integrity, ownership/fingerprint checks, scoped restoration, and
   actual resource verification. It does not relax Apply's active-supervisor
   prerequisite or replace independent recovery for unattended interrupted
@@ -565,7 +1916,25 @@ there is no repository-relative default policy path.
   Upgrades must be quiescent: no pending transaction, and the recovery
   supervisor restarted on the installed binary before the next Apply. Every
   transaction records the recovery semantics it was created under
-  (`manyfw-recovery-semantics:publication-v1+fence-v1`), and the worker's
+  (`manyfw-recovery-semantics:publication-v1+fence-v1+chains-v12`; `chains-v2`
+  since #65 stage 2, when owned tables may carry the schema v2 layout,
+  `chains-v3` since its audit changed that layout: a v2 allow's translated
+  target, the exemption's bound bridge links, the whole-order checkpoint
+  grammar, `chains-v4` since a v2 allow may exclude its DNAT's ingress
+  bridge, `meta iifname != B`, `chains-v5` since #65 stage 3, when an
+  owned table may carry the output chain at priority -180, `chains-v6`
+  since #65 stage 4, when it may carry the nat chains and their derived
+  accepts, `chains-v7` since its audit changed those accepts, `chains-v8`
+  since #65 stage 5, when it may declare `docker:` source sets whose
+  elements every canonical form excludes, `chains-v9` since the KVM fix
+  that makes a `docker:` source's FORWARD accept exclude every Docker bridge
+  as output interface, `chains-v10` since the audit that declares the
+  sets `flags timeout` and adds their elements with the fixed timeout, and
+  `chains-v11` since the owner decision that makes every source a pair of
+  sets, the accept emitted once per set, and docker-sync add-only, and
+  `chains-v12` since the DHCPv6 client accept of the IPv6 INPUT baseline), and
+  the
+  worker's
   arm acknowledgement carries the same semantics with its package version
   and the SHA-256 of its running executable; Apply refuses, before changing
   anything, unless all three match its own. Automatic recovery does not
@@ -589,7 +1958,7 @@ there is no repository-relative default policy path.
   lock, so recovery keeps waiting until the last of them exits.
   If an expired transaction's lock stays held for more than 60 seconds, the
   worker reports it as critical, naming the likely holder, and keeps
-  waiting. The worker starts with only the root and guest checks, so it can
+  waiting. The worker starts with only the root check, so it can
   expire (abort) waiters that never mutated even while its nft does not
   run; it handles an expired request before, and independently of, the
   readiness check (nft runs, build identity known) that gates a new
@@ -599,9 +1968,12 @@ there is no repository-relative default policy path.
   bound), is different: nothing was changed, so the transaction ends as
   `failure` without a rollback attempt and the next Apply can start at once.
 
-Apply is not enabled by default and is not authorized on development/WSL or
-production hosts. The test harness must verify disposable VM identity from
-outside the guest and may mutate firewall state only inside that guest. A
+Apply is not enabled by default: it needs `--experimental`. Since the owner
+decision of 2026-12-09 it does not need a marked disposable guest and may run
+on a real host; agents and the repository's tests never run it on a
+development or WSL host. The KVM test harness verifies disposable VM identity
+from outside the guest and keeps its own marker for its own bookkeeping; the
+product ignores it. A
 successful input-chain rule is not a global reachability guarantee.
 
 All human-readable CLI commands accept `--color auto|always|never`. `auto`
@@ -623,16 +1995,16 @@ manyfw discover --output snapshot.json  # JSON file
 manyfw discover -F human -v --color always
 ```
 
-Planning and binding at review time (Apply itself is experimental and
-restricted to disposable KVM guests):
+Planning and binding at review time (Apply itself is experimental and opt-in):
 
 ```sh
 manyfw plan --input planner-input.json > plan.json            # unprivileged
 sudo manyfw plan --input planner-input.json --bind > bound.json  # review this
 ```
 
-Experimental Apply is documented separately from ordinary read-only CLI use;
-do not run its integration command against a development or production host.
+Experimental Apply is documented separately from ordinary read-only CLI use
+(`--experimental`, an operator on a real host, by owner decision of 2026-12-09;
+agents and this repository's tests never run it on a development or WSL host).
 
 ## Testing contract
 
@@ -651,7 +2023,8 @@ stable.
 
 ## Not implemented in this issue
 
-- Docker event discovery.
+- Docker event discovery beyond docker-sync's (#65 stage 5) use of the
+  event stream as a resynchronisation trigger.
 - General-purpose firewall-state inspection beyond the experimental adapter's
   narrowly scoped ownership/preflight checks.
 - Host resource identity resolution beyond observed host records.
@@ -661,11 +2034,20 @@ stable.
   adapter supports only the bounded operation allowlist documented above. Per
   ADR-0006, nftables is the only enforcement backend; iptables is observed
   only and will not gain an execution adapter.
-- General-purpose or host-enabled enforcement. The experimental nftables
-  `apply`, `confirm`, rollback, and recovery path is limited to the reviewed
-  disposable-KVM scope described in the security and architecture documents;
-  it is not supported on development or production hosts.
+- General-purpose enforcement. The experimental nftables `apply`, `confirm`,
+  rollback, and recovery path is opt-in (`--experimental`) and, by owner
+  decision of 2026-12-09, may run on a real host (ADR-0007); it is not claimed
+  production-ready, a confirmed policy is not restored at boot, and the lockout
+  protection is the confirmation deadline (confirm from a new connection;
+  the refusal of plans and confirmations that cut the management connection is
+  deferred).
 - Reachability proofs or claims that a policy protects a host.
+- The remaining #65 stages: lockout protection (stage 7, deferred by the owner
+  on 2026-12-09), host authorization and boot restore and `status` (stage 8).
+  Stage 2 (INPUT and FORWARD derivation, FORWARD allows and default,
+  connection state), stage 3 (OUTPUT), stage 4 (NAT), stage 5 (`docker:`
+  sources and docker-sync) and stage 6 (live observation and the one-step
+  command) are implemented (experimental; KVM evidence in `docs/TEST-MATRIX.md`).
 
 Future planners must verify target resolution, backend capabilities, effective
 managed scope, unresolved overlaps, and ownership boundaries before producing

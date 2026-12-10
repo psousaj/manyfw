@@ -22,6 +22,7 @@ fn docker(outcome: docker::CollectionOutcome) -> docker::DockerDiscoveryResult {
             operation: "test".into(),
         },
         limitations: Vec::new(),
+        networks: None,
     }
 }
 
@@ -57,6 +58,8 @@ fn host(listeners: Vec<host::SocketListener>) -> host::HostNetworkObservation {
         tailscale: dimension(Vec::<host::TailscaleObservation>::new()),
         diagnostics: Vec::new(),
         nonlocal_bind: Default::default(),
+        resolvers: Default::default(),
+        forwarding: Default::default(),
     }
 }
 
@@ -66,6 +69,7 @@ fn policy() -> NormalizedPolicy {
         default_action: Action::Deny,
         zones: Default::default(),
         rules: Vec::new(),
+        nat: Vec::new(),
     }
 }
 
@@ -126,6 +130,10 @@ fn golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::ObservationSnapsh
         )
         .collect::<Vec<_>>();
     docker_observation.containers.push(ContainerObservation {
+        netns: None,
+        netns_gap: None,
+        names: Vec::new(),
+        addresses: Vec::new(),
         logical_identity: Some(LogicalIdentity {
             value: "docker:demo/web".into(),
             source: IdentitySource::ComposeLabels,
@@ -163,6 +171,7 @@ fn golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::ObservationSnapsh
                 name: (*interface).into(),
                 administrative_state: InterfaceState::Up,
                 operational_state: InterfaceState::Up,
+                kind: None,
             });
         }
         let ip: IpAddr = address.parse().unwrap();
@@ -382,6 +391,10 @@ fn docker_published_port_fixture() -> (crate::NormalizedPolicy, snapshot::Observ
     docker_observation
         .containers
         .push(docker::ContainerObservation {
+            netns: None,
+            netns_gap: None,
+            names: Vec::new(),
+            addresses: Vec::new(),
             logical_identity: Some(docker::LogicalIdentity {
                 value: "docker:demo/api".into(),
                 source: docker::IdentitySource::ComposeLabels,
@@ -656,6 +669,10 @@ fn failed_collection_outcome_cannot_be_reported_as_complete_coverage() {
     docker_observation
         .containers
         .push(docker::ContainerObservation {
+            netns: None,
+            netns_gap: None,
+            names: Vec::new(),
+            addresses: Vec::new(),
             logical_identity: None,
             instance: docker::ContainerInstance {
                 id: "retained-instance".into(),
@@ -693,6 +710,10 @@ fn failed_collection_outcome_cannot_be_reported_as_complete_coverage() {
 fn endpoint_assessment_is_deterministic_and_sanitized() {
     let mut d = docker(docker::CollectionOutcome::Complete);
     d.containers.push(docker::ContainerObservation {
+        netns: None,
+        netns_gap: None,
+        names: Vec::new(),
+        addresses: Vec::new(),
         logical_identity: Some(docker::LogicalIdentity {
             value: "docker:public/service secret".into(),
             source: docker::IdentitySource::ManyfwLabel,

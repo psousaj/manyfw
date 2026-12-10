@@ -23,3 +23,5 @@ tokio = { version = "1.38", features = ["rt"] }
 
 [dev-dependencies]
 manyfw-core = { path = "../manyfw-core", features = ["test-support"] }
+# The harness producers' facts, which the product observation must equal.
+manyfw-test-harness = { path = "../manyfw-test-harness" }

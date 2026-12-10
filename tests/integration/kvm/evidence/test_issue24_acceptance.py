@@ -1,11 +1,13 @@
 """Synthetic receipts only; never runs a guest or firewall command."""
 import hashlib
 import ast
+import copy
 import io
 import importlib.util
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 import tempfile
 import tarfile
@@ -114,6 +116,151 @@ class NftBatchEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'mutates outside inet manyfw'):
             nft_batch_evidence.validate(batch)
 
+    def test_accepts_the_owned_output_chain_and_refuses_other_hooks(self):
+        # #65 stage 3 adds ManyFW's output filter chain at -180 (run 47853079293
+        # refused its batch). Other hooks and chain types stay refused.
+        def batch(**chain):
+            details = {'family': 'inet', 'table': 'manyfw', 'name': chain.pop('name', 'output'),
+                       'type': 'filter', 'hook': 'output', 'prio': -180, 'policy': 'accept'}
+            details.update(chain)
+            return json.dumps({'nftables': [
+                {'create': {'table': {'family': 'inet', 'name': 'manyfw'}}},
+                {'add': {'chain': details}},
+            ]})
+        nft_batch_evidence.validate(batch())
+        # An object or list where a hook or priority belongs is a malformed
+        # batch to refuse, never an unhashable-value crash.
+        for bad in ({'hook': 'prerouting'}, {'hook': 'postrouting'}, {'type': 'nat'},
+                    {'policy': 'drop'}, {'prio': 'x'}, {'hook': {'set': ['output']}},
+                    {'hook': ['output']}, {'prio': {'x': 1}}, {'prio': [-180]}):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
+                    nft_batch_evidence.validate(batch(**bad))
+
+    def test_accepts_the_owned_nat_chains_only_at_their_hooks_and_priorities(self):
+        # #65 stage 4 adds ManyFW's dstnat (prerouting -110) and srcnat
+        # (postrouting 90) nat chains; any other nat chain stays refused.
+        def batch(**chain):
+            details = {'family': 'inet', 'table': 'manyfw', 'name': 'dstnat',
+                       'type': 'nat', 'hook': 'prerouting', 'prio': -110, 'policy': 'accept'}
+            details.update(chain)
+            return json.dumps({'nftables': [
+                {'create': {'table': {'family': 'inet', 'name': 'manyfw'}}},
+                {'add': {'chain': details}},
+            ]})
+        nft_batch_evidence.validate(batch())
+        nft_batch_evidence.validate(batch(name='srcnat', hook='postrouting', prio=90))
+        for bad in ({'prio': -100}, {'hook': 'postrouting'}, {'hook': 'output', 'prio': -110},
+                    {'hook': 'input'}, {'policy': 'drop'}, {'type': 'route'},
+                    {'name': 'srcnat', 'hook': 'postrouting', 'prio': 100},
+                    {'type': 'filter'}, {'hook': {'set': ['prerouting']}}, {'prio': [-110]},
+                    {'type': 'nat', 'hook': ['prerouting'], 'prio': {'a': 1}}):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
+                    nft_batch_evidence.validate(batch(**bad))
+
+    def test_accepts_only_the_owned_docker_source_set_pairs_and_timed_element_creates(self):
+        # #65 stage 5 (chains-v11): Apply and restore declare the owned
+        # docker: source set PAIRS (`_a`, `_b`) with `flags timeout` and the
+        # fixed element timeout; docker-sync only CREATES elements (an add
+        # with NLM_F_EXCL, so an existing element is never updated), each with
+        # a timeout of 1 to 30, never `add`s an element and never deletes one. Flushes stay refused, and so
+        # does any other set, flag, timeout, name, or element shape.
+        name = 'docker_src_0123456789abcdef_v4_a'
+        def batch(*commands):
+            return json.dumps({'nftables': list(commands)})
+        def declared(**fields):
+            details = {'family': 'inet', 'table': 'manyfw', 'name': name,
+                       'type': 'ipv4_addr', 'flags': ['timeout'], 'timeout': 30}
+            details.update(fields)
+            return {'add': {'set': details}}
+        def timed(address='172.30.65.10', **fields):
+            elem = {'val': address, 'timeout': 30}
+            elem.update(fields)
+            return {'elem': elem}
+        def element(verb='create', **fields):
+            details = {'family': 'inet', 'table': 'manyfw', 'name': name,
+                       'elem': [timed() if verb in ('create', 'add') else '172.30.65.10']}
+            details.update(fields)
+            return {verb: {'element': details}}
+        nft_batch_evidence.validate(batch(
+            {'create': {'table': {'family': 'inet', 'name': 'manyfw'}}}, declared()))
+        # Both sets of a pair are declared, in both families.
+        nft_batch_evidence.validate(batch(
+            declared(), declared(name='docker_src_0123456789abcdef_v4_b'),
+            declared(name='docker_src_0123456789abcdef_v6_a', type='ipv6_addr'),
+            declared(name='docker_src_0123456789abcdef_v6_b', type='ipv6_addr')))
+        nft_batch_evidence.validate(batch(element()))
+        # A renewal: the address created in the other set of its pair.
+        nft_batch_evidence.validate(batch(
+            element(), element(name='docker_src_0123456789abcdef_v4_b')))
+        # A lease anchored to an observation that began some seconds ago.
+        for timeout in (1, 20, 22, 29, 30):
+            nft_batch_evidence.validate(batch(element(elem=[timed(timeout=timeout)])))
+        nft_batch_evidence.validate(batch(
+            declared(name='docker_src_0123456789abcdef_v6_b', type='ipv6_addr'),
+            element(name='docker_src_0123456789abcdef_v6_b', elem=[timed('fd65::10')])))
+        for bad in (
+            declared(type='ipv6_addr'),
+            declared(flags=['interval']),
+            declared(flags=['timeout', 'interval']),
+            declared(timeout=3600),
+            declared(timeout='30'),
+            declared(size=65535),
+            {'add': {'set': {'family': 'inet', 'table': 'manyfw', 'name': name,
+                             'type': 'ipv4_addr'}}},
+            {'add': {'set': {'family': 'inet', 'table': 'manyfw', 'name': name,
+                             'type': 'ipv4_addr', 'flags': ['timeout']}}},
+            declared(name='allowed'),
+            declared(table='filter'),
+            # A v10 set (no slot), a third slot, and a bare base are not owned sets.
+            declared(name='docker_src_0123456789abcdef_v4'),
+            declared(name='docker_src_0123456789abcdef_v4_c'),
+            declared(name='docker_src_0123456789abcdef_v4_ab'),
+            declared(name='docker_src_0123456789abcdef_v4_a_b'),
+            declared(name='docker_src_0123456789abcdef_v4_', ),
+            element(name='docker_src_0123456789abcdef_v4'),
+            element(name='docker_src_0123456789abcdef_v4_c'),
+            element(elem=[timed('fd65::10')]),
+            element(elem=[{'prefix': {'addr': '172.30.65.0', 'len': 24}}]),
+            element(elem=[]),
+            # An add names its timeout, 1 to the fixed 30.
+            element(elem=['172.30.65.10']),
+            element(elem=[{'elem': {'val': '172.30.65.10'}}]),
+            element(elem=[timed(timeout=3600)]),
+            element(elem=[timed(timeout=31)]),
+            element(elem=[timed(timeout=0)]),
+            element(elem=[timed(timeout=-1)]),
+            element(elem=[timed(timeout='30')]),
+            element(elem=[timed(expires=5)]),
+            element(elem=[timed(comment='x')]),
+            # A plain `add` of an element updates the expiry of one that exists
+            # (Linux 6.12 and later): never valid, alone or beside a create.
+            element('add'),
+            element('add', name='docker_src_0123456789abcdef_v4_b'),
+            element('insert'),
+            # Nothing is ever deleted: not a plain address, not a timed one, not the set.
+            element('delete'),
+            element('delete', elem=[timed()]),
+            element('delete', elem=['172.30.65.10', '172.30.65.77']),
+            element('delete', name='docker_src_0123456789abcdef_v4_b'),
+            element(name='docker_src_0123456789ABCDEF_v4_a'),
+            element(timeout=5),
+            element(table='filter'),
+            element('replace'),
+            {'delete': {'set': {'family': 'inet', 'table': 'manyfw', 'name': name}}},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
+                    nft_batch_evidence.validate(batch(bad))
+        # A delete or an add beside a valid create refuses the whole batch.
+        for other in (element('delete'), element('add')):
+            with self.assertRaisesRegex(ValueError, 'invalid nftables operation'):
+                nft_batch_evidence.validate(batch(element(), other))
+        with self.assertRaisesRegex(ValueError, 'flush'):
+            nft_batch_evidence.validate(batch(
+                {'flush': {'set': {'family': 'inet', 'table': 'manyfw', 'name': name}}}))
+
     def test_rejects_rule_without_expression(self):
         batch = json.dumps({'nftables': [
             {'add': {'rule': {
@@ -169,6 +316,10 @@ class AcceptanceTests(unittest.TestCase):
             (root / 'installed-binary.sha256').write_text('b' * 64 + '  /usr/bin/manyfw\n')
         statuses = {name: 'Passed' for name in acceptance.RECOVERY}
         (self.recovery / 'status.tsv').write_text(''.join(f'{n}\t{s}\n' for n, s in statuses.items()))
+        # An unsharded run owns the observed-apply mark: its guest archived both
+        # kinds of check-only batch.
+        (self.recovery / 'production-nft-batches.txt').write_text(
+            'CHECK-PROBE {"nftables":[]}\nCHECK-OWNED {"nftables":[]}\n{"nftables":[]}\n')
         self.rg = {'contract_version': acceptance.RECOVERY_CONTRACT, 'suite_type': 'production_recovery',
                    'teardown': 'destroyed', 'critical_scenarios': dict(statuses, harness_completion='Passed'),
                    'recovery_eligible': True, 'release_eligible': False, 'compatibility_scenarios': {
@@ -208,6 +359,7 @@ class AcceptanceTests(unittest.TestCase):
                 name, ['manyfw-exception-v1-established-related',
                        'manyfw-exception-v1-loopback',
                        'manyfw-exception-v1-icmpv6-control',
+                       'manyfw-exception-v1-dhcpv6-client',
                        'manyfw-default-v1-v4'],
             )
         name = 'icmpv6-neighbor-discovery-default-deny'
@@ -225,8 +377,13 @@ class AcceptanceTests(unittest.TestCase):
         self.add_ruleset_evidence(
             name, ['manyfw-exception-v1-established-related',
                    'manyfw-exception-v1-loopback',
-                   'manyfw-exception-v1-icmpv6-control', 'manyfw-default-v1-v6'],
+                   'manyfw-exception-v1-icmpv6-control',
+                   'manyfw-exception-v1-dhcpv6-client', 'manyfw-default-v1-v6'],
         )
+        # Schema v2 routed FORWARD allow (#65 stage 2): one probe per path.
+        self.results['cases'][acceptance.ROUTED_V2_CASE] = {
+            label: {'outcome': outcome, 'wire_events': []}
+            for label, outcome in acceptance.ROUTED_V2_OUTCOMES.items()}
         self.results['cases']['default-Reject'] = {
             'stage': 'apply', 'returncode': 2, 'error': 'default Reject is unsupported',
             'before': {'nftables': []}, 'after': {'nftables': []}}
@@ -335,6 +492,19 @@ class AcceptanceTests(unittest.TestCase):
                                'right': {'set': names}}},
                     {'accept': None},
                 ]
+            if comment == 'manyfw-exception-v1-dhcpv6-client':
+                return [
+                    {'match': {'op': '==',
+                               'left': {'payload': {'protocol': 'ip6', 'field': 'saddr'}},
+                               'right': {'prefix': {'addr': 'fe80::', 'len': 10}}}},
+                    {'match': {'op': '==',
+                               'left': {'payload': {'protocol': 'udp', 'field': 'sport'}},
+                               'right': 547}},
+                    {'match': {'op': '==',
+                               'left': {'payload': {'protocol': 'udp', 'field': 'dport'}},
+                               'right': 546}},
+                    {'accept': None},
+                ]
             return [{'match': {'op': '==', 'left': {'meta': {'key': 'nfproto'}},
                                'right': 'ipv4'}}, {'drop': None}]
 
@@ -380,13 +550,29 @@ class AcceptanceTests(unittest.TestCase):
                 self.assertEqual(
                     acceptance.expected_outcome(f'iptables-nft-{family}-{external}'), 'drop')
 
+    def test_routed_v2_forward_case_requires_each_probe_outcome(self):
+        self.assertIn(acceptance.ROUTED_V2_CASE, acceptance.packet_cases())
+        self.assertTrue(self.result()['evidence_gates_passed'])
+        for label, wrong in (('allowed', 'drop'), ('other-source', 'allow'),
+                             ('input-still-open', 'drop')):
+            with self.subTest(label=label):
+                saved = copy.deepcopy(self.results['cases'][acceptance.ROUTED_V2_CASE])
+                self.results['cases'][acceptance.ROUTED_V2_CASE][label]['outcome'] = wrong
+                self.sync_packet()
+                result = self.result()
+                self.assertFalse(result['evidence_gates_passed'])
+                self.assertIn('routed destination-CIDR forward allow evidence mismatch',
+                              result['blockers'])
+                self.results['cases'][acceptance.ROUTED_V2_CASE] = saved
+                self.sync_packet()
+
     def test_cross_family_and_protocol_composition_cases_are_required(self):
         cases = {f'composition-{family}-{protocol}-{priority}-{verdict}'
                  for family, protocol in (('v6', 'Tcp'), ('v4', 'Udp'))
                  for priority in (-400, 100) for verdict in ('accept', 'drop')}
         self.assertTrue(cases <= acceptance.packet_cases())
         self.assertEqual(len(cases), 8)
-        self.assertEqual(len(acceptance.packet_cases()), 108)
+        self.assertEqual(len(acceptance.packet_cases()), 109)
         self.assertTrue(all(acceptance.expected_outcome(case) == 'drop' for case in cases))
 
     def test_success_receipt_never_authorizes_production(self):
@@ -484,6 +670,46 @@ class AcceptanceTests(unittest.TestCase):
         self.assertFalse(result['evidence_gates_passed'])
         self.assertTrue(any('invalid default-deny exception expression' in blocker
                             for blocker in result['blockers']))
+
+    def test_the_dhcpv6_exception_is_verified_exactly_and_required(self):
+        name = 'outbound-return-default-deny'
+        submitted_path = self.results['cases'][name + '-submitted-json']
+        original = self.ruleset_files[submitted_path]
+
+        def rule_of(document):
+            return next(command['add']['rule'] for command in document['nftables']
+                        if command.get('add', {}).get('rule', {}).get('comment') ==
+                        'manyfw-exception-v1-dhcpv6-client')
+
+        for label, edit in (
+            ('a wider prefix', lambda rule: rule['expr'][0]['match'].update(
+                right={'prefix': {'addr': 'fe00::', 'len': 7}})),
+            ('another source port', lambda rule: rule['expr'][1]['match'].update(right=53)),
+            ('another destination port', lambda rule: rule['expr'][2]['match'].update(right=22)),
+            ('another verdict', lambda rule: rule['expr'].__setitem__(3, {'drop': None})),
+        ):
+            with self.subTest(label):
+                submitted = json.loads(original)
+                edit(rule_of(submitted))
+                self.ruleset_files[submitted_path] = json.dumps(submitted).encode()
+                self.sync_packet()
+                result = self.result()
+                self.assertFalse(result['evidence_gates_passed'])
+                self.assertTrue(any('invalid default-deny exception expression' in blocker
+                                    for blocker in result['blockers']), result['blockers'])
+        with self.subTest('missing'):
+            submitted = json.loads(original)
+            submitted['nftables'] = [
+                command for command in submitted['nftables']
+                if command.get('add', {}).get('rule', {}).get('comment') !=
+                'manyfw-exception-v1-dhcpv6-client']
+            self.ruleset_files[submitted_path] = json.dumps(submitted).encode()
+            self.sync_packet()
+            result = self.result()
+            self.assertFalse(result['evidence_gates_passed'])
+            self.assertTrue(any('missing or duplicate default-deny exception rules' in blocker
+                                for blocker in result['blockers']), result['blockers'])
+        self.ruleset_files[submitted_path] = original
 
     def test_exception_expression_rejects_unexpected_object_fields(self):
         name = 'outbound-return-default-deny'
@@ -706,6 +932,18 @@ class AcceptanceTests(unittest.TestCase):
             self.assertEqual(actual, {'Cargo.toml', 'Cargo.lock', 'crates/demo/build.rs',
                                       'crates/demo/data.txt', '.cargo/config.toml'})
 
+    def test_the_gates_read_the_inventory_of_the_repository_root(self):
+        # Run 48368177532: the gates listed tests/integration instead of the
+        # repository, so the inventory was empty and every manifest mismatched.
+        root = acceptance.REPOSITORY_ROOT
+        self.assertTrue((root / 'Cargo.toml').is_file())
+        self.assertTrue((root / '.git').exists())
+        inventory = REAL_INVENTORY(root)
+        self.assertIn('Cargo.toml', inventory)
+        self.assertIn('crates/manyfw-core/Cargo.toml', inventory)
+        source = pathlib.Path(acceptance.__file__).read_text(encoding='utf-8')
+        self.assertNotIn('production_inventory(pathlib.Path(__file__)', source)
+
     def test_reject_wrong_code_fails_for_each_family(self):
         for name, wrong_code, correct_code in (('Tcp-Reject', 4, 3),
                                                 ('Tcp-ipv6-Reject', 3, 4)):
@@ -787,6 +1025,204 @@ class AcceptanceTests(unittest.TestCase):
                    dict(self.rg, contract_version='issue24-linux-packets-v3'))
         self.assertFalse(self.result()['evidence_gates_passed'])
 
+    # The production recovery suite runs as shards on separate guests; the
+    # gate accepts only the union of every shard's evidence.
+    def shard_dirs(self, **overrides):
+        """One evidence directory per shard, as the sharded suite writes them."""
+        plan = acceptance.shard_plan()
+        roots = {}
+        for shard in plan.SHARDS:
+            root = pathlib.Path(self.temp.name) / f'shard-{shard}'
+            shutil.rmtree(root, ignore_errors=True)
+            root.mkdir()
+            for name in ('vm-down.log', 'source-manifest.json', 'installed-binary.sha256'):
+                shutil.copy(self.recovery / name, root / name)
+            owned = plan.scenarios(shard)
+            if acceptance.OBSERVED_APPLY_MARK in owned:
+                # The guest that observed the host archived both kinds of
+                # check-only batch (as the shim tags them).
+                (root / 'production-nft-batches.txt').write_text(
+                    'CHECK-PROBE {"nftables":[]}\nCHECK-OWNED {"nftables":[]}\n'
+                    '{"nftables":[]}\n')
+            (root / 'status.tsv').write_text(''.join(f'{name}\tPassed\n' for name in owned))
+            gate = dict(self.rg, shard=shard, critical_scenarios=dict(
+                {name: 'Passed' for name in owned}, harness_completion='Passed'))
+            self.write(root, 'issue24-release-gate.json', gate)
+            (root / 'metadata.txt').write_text(
+                f'recovery_shard={shard}\ncandidate_commit=' + 'c' * 40
+                + '\nbinary_sha256=' + 'b' * 64 + '\n')
+            roots[shard] = root
+        return roots
+
+    def sharded(self, roots):
+        return acceptance.aggregate(list(roots.values()), self.packet)
+
+    def test_sharded_recovery_evidence_is_accepted_as_a_complete_union(self):
+        roots = self.shard_dirs()
+        result = self.sharded(roots)
+        self.assertTrue(result['evidence_gates_passed'], result['blockers'])
+        self.assertEqual(result['recovery_shards'], sorted(roots))
+        only = acceptance.aggregate_recovery(list(roots.values()), 'c' * 40)
+        self.assertTrue(only['recovery_evidence_gates_passed'], only['blockers'])
+
+    def observed_apply_root(self, **batches):
+        roots = self.shard_dirs()
+        root = roots['observed-apply']
+        if batches:
+            (root / 'production-nft-batches.txt').write_text(batches['text'])
+        else:
+            (root / 'production-nft-batches.txt').unlink()
+        return roots
+
+    def test_observed_apply_evidence_needs_both_kinds_of_check_only_batch(self):
+        probe = 'CHECK-PROBE {"nftables":[]}\n'
+        owned = 'CHECK-OWNED {"nftables":[]}\n'
+        production = '{"nftables":[]}\n'
+        self.assertTrue(self.sharded(self.observed_apply_root(text=probe + owned + production))
+                        ['evidence_gates_passed'])
+        for label, text in {
+            'only probes': probe + production,
+            'only owned checks': owned + production,
+            'the old tag': 'CHECK-ONLY {"nftables":[]}\n' + production,
+            'a tag that is not at the start of a line': ' ' + probe + ' ' + owned + production,
+            'none': production,
+        }.items():
+            with self.subTest(label):
+                result = self.sharded(self.observed_apply_root(text=text))
+                self.assertFalse(result['evidence_gates_passed'], label)
+        with self.subTest('no archive'):
+            self.assertFalse(self.sharded(self.observed_apply_root())['evidence_gates_passed'])
+
+    def test_the_other_shards_need_no_check_only_batch(self):
+        roots = self.shard_dirs()
+        for shard, root in roots.items():
+            if shard != 'observed-apply':
+                self.assertFalse((root / 'production-nft-batches.txt').exists(), shard)
+        self.assertTrue(self.sharded(roots)['evidence_gates_passed'])
+
+    def test_a_missing_recovery_shard_blocks_the_union(self):
+        roots = self.shard_dirs()
+        gone = next(iter(roots))
+        del roots[gone]
+        for result in (self.sharded(roots),
+                       acceptance.aggregate_recovery(list(roots.values()))):
+            self.assertEqual(result['blockers'], ['missing recovery shard evidence: ' + gone])
+
+    def test_a_failed_or_incomplete_shard_blocks_the_union(self):
+        for shard in acceptance.shard_plan().SHARDS:
+            with self.subTest(shard=shard, defect='mark'):
+                roots = self.shard_dirs()
+                name = acceptance.shard_plan().scenarios(shard)[0]
+                (roots[shard] / 'status.tsv').write_text(
+                    (roots[shard] / 'status.tsv').read_text().replace(
+                        name + '\tPassed', name + '\tFailed'))
+                self.assertIn('recovery scenario not passed: ' + name,
+                              self.sharded(roots)['blockers'])
+            with self.subTest(shard=shard, defect='harness'):
+                roots = self.shard_dirs()
+                gate = json.loads((roots[shard] / 'issue24-release-gate.json').read_text())
+                gate['critical_scenarios']['harness_completion'] = 'NotRun'
+                self.write(roots[shard], 'issue24-release-gate.json', gate)
+                self.assertIn('additional recovery critical scenario not passed',
+                              self.sharded(roots)['blockers'])
+            with self.subTest(shard=shard, defect='teardown'):
+                roots = self.shard_dirs()
+                gate = json.loads((roots[shard] / 'issue24-release-gate.json').read_text())
+                self.write(roots[shard], 'issue24-release-gate.json',
+                           dict(gate, teardown='diagnostic-retained'))
+                self.assertEqual(self.sharded(roots)['blockers'],
+                                 ['guest not destroyed: ' + str(roots[shard])])
+
+    def test_a_shard_from_another_commit_binary_or_sources_blocks_the_union(self):
+        roots = self.shard_dirs()
+        victim = roots['core']
+        metadata = (victim / 'metadata.txt').read_text()
+        (victim / 'metadata.txt').write_text(metadata.replace('c' * 40, 'e' * 40))
+        self.assertTrue(any('different commits' in blocker
+                            for blocker in self.sharded(roots)['blockers']))
+        # Every shard agrees but not with the commit the run was dispatched on.
+        roots = self.shard_dirs()
+        for root in roots.values():
+            (root / 'metadata.txt').write_text(
+                (root / 'metadata.txt').read_text().replace('c' * 40, 'e' * 40))
+        result = acceptance.aggregate_recovery(list(roots.values()), 'c' * 40)
+        self.assertEqual(result['blockers'], ['recovery evidence is not from the expected commit'])
+        roots = self.shard_dirs()
+        (roots['v2-docker-source'] / 'metadata.txt').write_text(
+            (roots['v2-docker-source'] / 'metadata.txt').read_text().replace('b' * 64, 'f' * 64))
+        (roots['v2-docker-source'] / 'installed-binary.sha256').write_text('f' * 64 + '  /usr/bin/manyfw\n')
+        self.assertTrue(any('different binaries' in blocker
+                            for blocker in self.sharded(roots)['blockers']))
+        roots = self.shard_dirs()
+        manifest = json.loads((roots['core'] / 'source-manifest.json').read_text())
+        manifest['sources'][0]['sha256'] = '9' * 64
+        self.write(roots['core'], 'source-manifest.json', manifest)
+        self.assertTrue(any('different production source manifests' in blocker
+                            for blocker in self.sharded(roots)['blockers']))
+
+    def test_shard_evidence_must_be_unambiguous_and_match_its_plan(self):
+        roots = self.shard_dirs()
+        # The same shard twice.
+        twice = list(roots.values()) + [roots['core']]
+        self.assertEqual(acceptance.aggregate(twice, self.packet)['blockers'],
+                         ['duplicate recovery shard evidence: core'])
+        # An unsharded run mixed with shards.
+        mixed = list(roots.values()) + [self.recovery]
+        self.assertEqual(acceptance.aggregate(mixed, self.packet)['blockers'],
+                         ['unsharded recovery evidence cannot be mixed with shard evidence'])
+        # A shard that claims another shard's marks, or drops its own.
+        for change in ('claims', 'drops'):
+            roots = self.shard_dirs()
+            gate = json.loads((roots['core'] / 'issue24-release-gate.json').read_text())
+            if change == 'claims':
+                gate['critical_scenarios']['v2_nat_timeout_rollback'] = 'Passed'
+            else:
+                del gate['critical_scenarios']['partial_apply']
+            self.write(roots['core'], 'issue24-release-gate.json', gate)
+            self.assertTrue(any('recovery scenario not passed' in blocker
+                                or 'reports marks other than its own' in blocker
+                                for blocker in self.sharded(roots)['blockers']), change)
+        # A shard name the plan does not have.
+        roots = self.shard_dirs()
+        gate = json.loads((roots['core'] / 'issue24-release-gate.json').read_text())
+        self.write(roots['core'], 'issue24-release-gate.json', dict(gate, shard='bogus'))
+        self.assertEqual(self.sharded(roots)['blockers'], ['unknown recovery shard: bogus'])
+        # The metadata and the gate must name the same shard.
+        roots = self.shard_dirs()
+        (roots['core'] / 'metadata.txt').write_text(
+            (roots['core'] / 'metadata.txt').read_text().replace(
+                'recovery_shard=core', 'recovery_shard=v2-nat'))
+        self.assertEqual(self.sharded(roots)['blockers'],
+                         ['recovery shard metadata disagrees with its gate: core'])
+
+    def test_a_required_scenario_owned_by_no_shard_blocks_the_union(self):
+        plan = acceptance.shard_plan()
+        dropped = plan.SHARDS['v2-docker-source']['scenarios'][0]
+        shards = dict(plan.SHARDS)
+        shards['v2-docker-source'] = dict(
+            shards['v2-docker-source'],
+            scenarios=tuple(n for n in shards['v2-docker-source']['scenarios'] if n != dropped))
+        # The shards ran under a plan that forgot a required scenario.
+        with mock.patch.object(plan, 'SHARDS', shards), \
+                mock.patch.object(acceptance, 'shard_plan', return_value=plan):
+            result = self.sharded(self.shard_dirs())
+        self.assertIn('owned by no shard', ' '.join(result['blockers']))
+        self.assertIn(dropped, ' '.join(result['blockers']))
+
+    def test_the_downloaded_artifact_root_of_a_shard_is_accepted(self):
+        roots = self.shard_dirs()
+        wrapped = []
+        for shard, root in roots.items():
+            outer = pathlib.Path(self.temp.name) / f'artifact-{shard}'
+            outer.mkdir()
+            root.rename(outer / 'issue24-production-mfw-test')
+            wrapped.append(outer)
+        result = acceptance.aggregate_recovery(wrapped)
+        self.assertTrue(result['recovery_evidence_gates_passed'], result['blockers'])
+        empty = pathlib.Path(self.temp.name) / 'artifact-empty'
+        empty.mkdir()
+        self.assertFalse(acceptance.aggregate_recovery([empty])['recovery_evidence_gates_passed'])
+
 
 class RecoverySuiteContractTests(unittest.TestCase):
     """The aggregator and the production suite must agree on the contract."""
@@ -794,6 +1230,10 @@ class RecoverySuiteContractTests(unittest.TestCase):
     KVM = pathlib.Path(__file__).resolve().parents[1]
     SUITE = KVM / 'suites' / 'production-recovery.sh'
     LIBRARY = KVM / 'lib' / 'docker-forward-recovery.sh'
+    V2_LIBRARY = KVM / 'lib' / 'v2-forward.sh'
+    V2_OUTPUT_LIBRARY = KVM / 'lib' / 'v2-output.sh'
+    V2_NAT_LIBRARY = KVM / 'lib' / 'v2-nat.sh'
+    V2_DOCKER_SOURCE_LIBRARY = KVM / 'lib' / 'v2-docker-source.sh'
 
     def suite_text(self):
         return self.SUITE.read_text(encoding='utf-8')
@@ -806,10 +1246,14 @@ class RecoverySuiteContractTests(unittest.TestCase):
         return ast.literal_eval('\n'.join(lines))
 
     def marked_scenarios(self):
-        text = self.suite_text() + self.LIBRARY.read_text(encoding='utf-8')
+        text = (self.suite_text() + self.LIBRARY.read_text(encoding='utf-8')
+                + self.V2_LIBRARY.read_text(encoding='utf-8')
+                + self.V2_OUTPUT_LIBRARY.read_text(encoding='utf-8')
+                + self.V2_NAT_LIBRARY.read_text(encoding='utf-8')
+                + self.V2_DOCKER_SOURCE_LIBRARY.read_text(encoding='utf-8'))
         marked = set(re.findall(r'^\s*mark ([a-z0-9_]+) Passed$', text, re.M))
         per_mode = re.findall(r'mark "([a-z0-9_]+)_\$mode" Passed', text)
-        modes = set(re.findall(r'^\s*seam3_[a-z_]+ (nftables|iptables)$', text, re.M))
+        modes = set(re.findall(r'^\s*(?:seam3|v2)_[a-z_]+ (nftables|iptables)$', text, re.M))
         marked.update(f'{prefix}_{mode}' for prefix in per_mode for mode in modes)
         if 'mark "${name}_reload_preserves_manyfw" Passed' in text:
             marked.update(f'{manager}_reload_preserves_manyfw' for manager in
@@ -833,6 +1277,225 @@ class RecoverySuiteContractTests(unittest.TestCase):
         self.assertTrue(acceptance.ISSUE55_RECOVERY <= acceptance.RECOVERY)
         self.assertEqual(acceptance.ISSUE55_RECOVERY - set(self.suite_critical()), set())
         self.assertEqual(acceptance.ISSUE55_RECOVERY - self.marked_scenarios(), set())
+
+    def test_v2_forward_scenarios_are_required_critical_and_marked(self):
+        self.assertTrue(acceptance.V2_FORWARD_RECOVERY <= acceptance.RECOVERY)
+        self.assertEqual(acceptance.V2_FORWARD_RECOVERY - set(self.suite_critical()), set())
+        self.assertEqual(acceptance.V2_FORWARD_RECOVERY - self.marked_scenarios(), set())
+
+    def test_v2_output_scenarios_are_required_critical_and_marked(self):
+        self.assertTrue(acceptance.V2_OUTPUT_RECOVERY <= acceptance.RECOVERY)
+        self.assertEqual(acceptance.V2_OUTPUT_RECOVERY - set(self.suite_critical()), set())
+        self.assertEqual(acceptance.V2_OUTPUT_RECOVERY - self.marked_scenarios(), set())
+        # The library is sourced, and its scenario run, by the suite.
+        text = self.suite_text()
+        self.assertIn('source "$KVM_DIR/lib/v2-output.sh"', text)
+        self.assertRegex(text, r'(?m)^v2_output_deny_scenario$')
+        # The confirmed checkpoint with the output chain is restored too.
+        self.assertIn('v2_output_checkpoint_rollback', acceptance.V2_OUTPUT_RECOVERY)
+        # The egress verdicts come from the tested classifier, never from a
+        # shell pattern over the probe's output.
+        library = self.V2_OUTPUT_LIBRARY.read_text(encoding='utf-8')
+        self.assertIn('"$KVM_DIR/lib/output-egress.py"', library)
+        self.assertNotIn('ConnectionRefusedError', library)
+
+    def test_v2_nat_scenarios_are_required_critical_and_marked(self):
+        self.assertTrue(acceptance.V2_NAT_RECOVERY <= acceptance.RECOVERY)
+        self.assertEqual(acceptance.V2_NAT_RECOVERY - set(self.suite_critical()), set())
+        self.assertEqual(acceptance.V2_NAT_RECOVERY - self.marked_scenarios(), set())
+        text = self.suite_text()
+        self.assertIn('source "$KVM_DIR/lib/v2-nat.sh"', text)
+        self.assertRegex(text, r'(?m)^v2_nat_scenario$')
+        # The producer is built, recorded, and installed with the candidate.
+        self.assertIn('--bin nat-bundle', text)
+        self.assertIn('nat_bundle_sha256=', text)
+        library = self.V2_NAT_LIBRARY.read_text(encoding='utf-8')
+        # Refusals are proved before mutation: the owned table is compared.
+        self.assertIn('assert_same_json_ignoring_counters', library)
+        # The first-mapping proof keeps its control and its counter check.
+        self.assertIn('shadow-control', library)
+        self.assertIn('v2_nat_foreign_counter', library)
+
+    def test_observed_apply_scenarios_are_required_critical_and_marked(self):
+        scenarios = acceptance.OBSERVED_APPLY_RECOVERY
+        self.assertTrue(scenarios <= acceptance.RECOVERY)
+        self.assertEqual(scenarios - set(self.suite_critical()), set())
+        self.assertEqual(scenarios - self.marked_scenarios(), set())
+        self.assertIn(acceptance.OBSERVED_APPLY_MARK, scenarios)
+        text = self.suite_text()
+        self.assertIn('source "$KVM_DIR/lib/observed-apply.sh"', text)
+        for call in ('observed_plan_bare_host_scenario', 'observed_apply_bare_host_scenario',
+                     'observed_plan_dry_run_scenario', 'observed_apply_docker_scenario iptables',
+                     'observed_apply_docker_scenario nftables'):
+            self.assertRegex(text, rf'(?m)^\s*{call}$')
+        # The shard's own evidence is searched for both check-only kinds, and
+        # the gate requires them too.
+        self.assertIn('observed-plan.py" check-count', text)
+        self.assertIn("CHECK-${check_kind^^}", text)
+        self.assertEqual(acceptance.CHECK_ONLY_TAGS, ('CHECK-PROBE ', 'CHECK-OWNED '))
+
+    def test_v2_docker_source_scenarios_are_required_critical_and_marked(self):
+        scenarios = acceptance.V2_DOCKER_SOURCE_RECOVERY
+        self.assertTrue(scenarios <= acceptance.RECOVERY)
+        self.assertEqual(scenarios - set(self.suite_critical()), set())
+        self.assertEqual(scenarios - self.marked_scenarios(), set())
+        text = self.suite_text()
+        self.assertIn('source "$KVM_DIR/lib/v2-docker-source.sh"', text)
+        self.assertRegex(text, r'(?m)^v2_docker_source_scenario$')
+        # The producer is built, recorded, and installed with the candidate.
+        self.assertIn('--bin docker-source-bundle', text)
+        self.assertIn('docker_source_bundle_sha256=', text)
+        self.assertIn('/usr/local/bin/docker-source-bundle', text)
+        # The packaged docker-sync unit is installed, its batches routed
+        # through the shim, and stopped by the cleanup.
+        self.assertIn('packaging/systemd/manyfw-docker-sync.service', text)
+        self.assertIn('manyfw-docker-sync.service.d/test-nft-path.conf', text)
+        self.assertIn("record_cleanup_failure 'stop the ManyFW docker-sync service'", text)
+        self.assertIn('v2_src_restore_daemon', text)
+        library = self.V2_DOCKER_SOURCE_LIBRARY.read_text(encoding='utf-8')
+        # The probes run in the containers' namespaces (also with dockerd
+        # stopped), judged by the shared probe helper.
+        self.assertIn('nsenter "--net=/proc/$pid/ns/net"', library)
+        self.assertIn('"$v2_nat_probe_helper" classify', library)
+        # Each step waits for docker-sync's set, never a fixed sleep alone.
+        for step in ('pending', 'reused', 'readdressed',
+                     'daemon-restarted',
+                     'service-restarted',
+                     'service-expiry-filled', 'service-expired-restarted',
+                     'replacement-refilled'):
+            self.assertIn(f'v2_src_wait_elements "$name-{step}"', library)
+        # The other container on the same network is probed denied, and a
+        # timeout rollback restores the checkpoint exactly.
+        self.assertIn('v2_src_expect closed "$name-other-host"', library)
+        self.assertIn('v2_src_expect closed "$name-other-backend"', library)
+        self.assertIn('assert_same_json_ignoring_counters', library)
+        # The checkpoint rollback compares declarations, elements excluded.
+        self.assertIn('v2_src_assert_same_declarations', library)
+        self.assertIn('cleaned.pop("elem", None)', library)
+        # The service's own end (audit H1): stopped (SIGTERM) and killed
+        # (SIGKILL, Restart= held off so it is observable, the result must be
+        # a signal): in both nothing deletes, the pair expires on its own,
+        # and the denied probes follow. The drop-in is removed by the suite's
+        # cleanup.
+        self.assertIn('systemctl stop manyfw-docker-sync.service', library)
+        self.assertIn('systemctl kill --signal=SIGKILL --kill-whom=main manyfw-docker-sync.service', library)
+        self.assertIn('Restart=no', library)
+        self.assertIn('[[ "$result" == signal ]]', library)
+        self.assertIn('stop requested; the docker: source sets expire within the element timeout', library)
+        self.assertNotIn('emptied the docker: source sets', library)
+        self.assertNotIn('docker-sync --flush)', library)
+        self.assertNotIn('v2_src_disable_stop_post', library)
+        for step in ('service-stopped', 'service-expired', 'daemon-stopped'):
+            for target in ('host', 'backend'):
+                self.assertIn(f'v2_src_expect closed "$name-{step}-{target}"', library)
+        self.assertIn('v2_src_allow_restart', text)
+        # The Docker daemon stop and the service stop empty the pair by
+        # expiry only, within the element timeout plus a margin.
+        for step in ('daemon-stopped', 'service-stopped', 'service-expired', 'after-removal'):
+            self.assertIn(f'v2_src_wait_elements_within "$name-{step}" "" "$(scaled 50)"', library)
+        # The kernel-enforced lifetime: with restarts held off, the killed
+        # watcher's pair empties by itself, and the journal since the kill
+        # reports nothing emptied, flushed, or deleted.
+        self.assertIn('something emptied or deleted after the kill', library)
+        # The journal must be readable (never read as "no flush"), and the
+        # expiry is timed on the guest's clock against the last lease.
+        self.assertNotIn('--since "$since" >"$evidence/$name-service-expired-docker-sync.log" 2>&1 || true', library)
+        self.assertNotRegex(library, r'--output=cat --lines=200 >[^\n]*\|\| true')
+        # The lease and the guest clock are sampled in one guest call only
+        # after the writer is confirmed gone (a renewal cannot land after the
+        # sample), never before the kill.
+        self.assertIn('v2_src_wait_writer_gone "$name-service-expired"', library)
+        self.assertIn('v2_src_lease_and_uptime', library)
+        self.assertNotIn('v2_src_lease_left', library)
+        self.assertNotIn('v2_src_guest_uptime', library)
+        self.assertLess(
+            library.index('v2_src_wait_writer_gone "$name-service-expired"'),
+            library.index('sample=$(v2_src_lease_and_uptime)'),
+        )
+        self.assertLess(
+            library.index('sample=$(v2_src_lease_and_uptime)'),
+            library.index('v2_src_wait_elements_within "$name-service-expired"'),
+        )
+        self.assertIn('MainPID', library)
+        self.assertIn('service-expired-timing.json', library)
+        self.assertIn('lease - 3.0 <= elapsed <= lease + margin', library)
+        # The lease sample reads the longest remaining lease across the PAIR.
+        self.assertIn('for s in sets for e in s.get("elem", [])', library)
+        # A healthy watcher keeps the container admitted without a gap on the
+        # guest's real kernel: more than 60 s, a probe at least every 2 s
+        # (every 0.5 s), zero failures, and the journal shows adds to both
+        # sets of the pair.
+        self.assertIn('v2_src_probe_continuously "$name-healthy" "$(scaled 70)"', library)
+        self.assertIn('result["failures"] or result["longest_gap_seconds"] > 2.0', library)
+        self.assertIn('time.sleep(max(0.0, 0.5 - (time.monotonic() - attempted)))', library)
+        self.assertIn('for slot in _a _b; do', library)
+        self.assertIn('no renewal reached the $slot set during the healthy window', library)
+        # Nothing ever deletes: no stop hook, no `--flush` mode, no delete or
+        # flush in the whole journal, and a proof the check can see an add.
+        self.assertIn('systemctl show --property=ExecStopPost --value manyfw-docker-sync.service', library)
+        self.assertIn('docker-sync --flush >"$evidence/$name-flush-mode.txt"', library)
+        self.assertIn('the docker-sync journal reports a deletion or a flush', library)
+        self.assertIn('the docker-sync journal shows no submitted add', library)
+        # The owned layout the scenario asserts is a PAIR: both sets, and one
+        # input and one forward rule per set.
+        self.assertIn('[n[-2:] for n in names] != ["_a", "_b"]', library)
+        self.assertIn('{"forward": ["a", "b"], "input": ["a", "b"]}', library)
+        # The owned declaration the scenario asserts carries the timeout.
+        self.assertIn('flags") != ["timeout"]', library)
+        # The scenario network's bridge and docker0 are excluded as output
+        # interface by the FORWARD allow (KVM run 47891106193).
+        self.assertIn('excluded_destination_interfaces', library)
+        self.assertIn('"oifname"', library)
+        # The Docker daemon stop keeps the containers (live-restore).
+        self.assertIn('config["live-restore"] = True', library)
+        self.assertIn('systemctl stop docker.socket docker.service', library)
+        # Exact network namespaces (stage-5 round-6 audit): web <- M (the same
+        # identity) <- S (another identity), M stopped. The renewal stops for
+        # the namespace reason, the pair empties by expiry, web is denied,
+        # forward-check is not in sync, and the identity is read on the guest.
+        self.assertIn('--network "container:$target"', library)
+        self.assertIn('v2_src_run_in_namespace_of "$v2_src_chain_middle" "$web" "$web"', library)
+        self.assertIn('v2_src_run_in_namespace_of "$v2_src_chain_sidecar" "issue65-src-chain-sidecar" "$v2_src_chain_middle"', library)
+        self.assertIn('docker stop --time 1 "$v2_src_chain_middle"', library)
+        self.assertIn("'not (renewing|admitting) .*network namespace'", library)
+        self.assertIn('v2_src_wait_elements_within "$name-withheld" "" "$(scaled 50)"', library)
+        self.assertIn('v2_src_expect closed "$name-withheld-host"', library)
+        self.assertIn('v2_src_expect closed "$name-withheld-backend"', library)
+        self.assertIn('report.get("status") not in ("unknown", "drifted") or sys.argv[2] != "1"', library)
+        self.assertIn('v2_src_wait_elements "$name-readmitted" "$address"', library)
+        self.assertIn('"/proc/$pid/cgroup"', library)
+        self.assertIn('grep -qF -- "$id" "$evidence/$name-$who-cgroup.txt"', library)
+        self.assertIn('if found["web"]["netns"] != found["sidecar"]["netns"]', library)
+        self.assertIn('v2_src_namespace_chain "$name-namespace-chain"', library)
+        # It runs after the never-deletes check (which reads the whole journal)
+        # and before the checkpoint rollback.
+        self.assertLess(library.index('v2_docker_source_never_deletes Passed'),
+                        library.index('v2_docker_source_namespace_chain_withheld Passed'))
+        self.assertLess(library.index('v2_docker_source_namespace_chain_withheld Passed'),
+                        library.index('v2_docker_source_checkpoint_rollback Passed'))
+        self.assertIn('"$v2_src_chain_sidecar" "$v2_src_chain_middle" \\\n        "$v2_src_allowed"', library)
+
+    def test_the_packaged_docker_sync_units_have_no_deletion_hook(self):
+        root = pathlib.Path(__file__).resolve().parents[4] / 'packaging'
+        unit = (root / 'systemd' / 'manyfw-docker-sync.service').read_text(encoding='utf-8')
+        # Nothing deletes an element (owner decision, 2026-12-09): no
+        # ExecStopPost= and no `docker-sync --flush` anywhere in the units.
+        self.assertIn('ExecStart=/usr/bin/manyfw docker-sync --watch', unit)
+        self.assertIn('Restart=always', unit)
+        self.assertNotRegex(unit, r'(?m)^ExecStopPost=')
+        self.assertNotRegex(unit, r'(?m)^ExecStop=')
+        self.assertNotIn('docker-sync --flush', ''.join(
+            line for line in unit.splitlines(keepends=True) if not line.startswith('#')))
+        openrc = (root / 'openrc' / 'manyfw-docker-sync').read_text(encoding='utf-8')
+        self.assertNotRegex(openrc, r'(?m)^stop_post\(\)')
+        self.assertNotIn('docker-sync --flush', ''.join(
+            line for line in openrc.splitlines(keepends=True) if not line.lstrip().startswith('#')))
+        # supervise-daemon never gives up respawning.
+        self.assertRegex(openrc, r'(?m)^respawn_max=0$')
+        # Both units document the bounded window and the upgrade handoff.
+        for text in (unit, openrc):
+            self.assertIn('owner decision, 2026-12-09', text)
+            self.assertIn('Upgrade handoff', text)
 
     def test_submitter_death_scenario_is_required_and_marked(self):
         name = 'cli_kill_before_commit_kills_submitter'

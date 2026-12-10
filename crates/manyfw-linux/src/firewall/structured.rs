@@ -138,6 +138,20 @@ pub fn nft_foreign_ruleset(
                     ));
                     continue;
                 }
+                // A chain with a base chain's attributes (type, priority,
+                // policy) but no hook is neither a user chain nor a base
+                // chain we can place: it could be on any hook, so the
+                // listing is not fully read.
+                if hook.is_none_or(serde_json::Value::is_null)
+                    && ["type", "prio", "policy"]
+                        .iter()
+                        .any(|attribute| object.get(*attribute).is_some())
+                {
+                    unreadable.insert(format!(
+                        "chain {family} {table} {name} has base chain attributes but no hook"
+                    ));
+                    continue;
+                }
                 let base = hook
                     .and_then(serde_json::Value::as_str)
                     .map(|hook| BaseChainHook {
@@ -148,6 +162,10 @@ pub fn nft_foreign_ruleset(
                             .and_then(|value| i32::try_from(value).ok()),
                         policy_drop: object.get("policy").and_then(serde_json::Value::as_str)
                             == Some("drop"),
+                        kind: object
+                            .get("type")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
                     });
                 let key = (family.clone(), table.clone(), name.clone());
                 if chain_index.contains_key(&key) {
@@ -456,6 +474,16 @@ fn nft_key_condition(
                 }
                 Some(vec![Condition::InputInterface { negated, names }])
             }
+            "oifname" => {
+                let names = json_strings(right)?;
+                if names
+                    .iter()
+                    .any(|name| name.is_empty() || name.contains('*') || name.starts_with('@'))
+                {
+                    return None;
+                }
+                Some(vec![Condition::OutputInterface { negated, names }])
+            }
             _ => None,
         };
     }
@@ -646,14 +674,21 @@ fn nft_verdict_map(
         let pair = element.as_array().filter(|pair| pair.len() == 2)?;
         let verdict = nft_verdict(&pair[1])?;
         if output_interface {
-            // The output interface is never modelled; the key is opaque.
-            pair[0].as_str()?;
-            entries.push(VerdictMapEntry {
-                key: Condition::Opaque {
+            // An exact name is an output-interface key (decided only on a
+            // FORWARD allow's FORWARD and POSTROUTING chains); a pattern or
+            // anything else stays opaque.
+            let name = pair[0].as_str()?;
+            let key = if name.is_empty() || name.contains('*') || name.starts_with('@') {
+                Condition::Opaque {
                     detail: "output interface".into(),
-                },
-                verdict,
-            });
+                }
+            } else {
+                Condition::OutputInterface {
+                    negated: false,
+                    names: vec![name.to_owned()],
+                }
+            };
+            entries.push(VerdictMapEntry { key, verdict });
             continue;
         }
         let conditions = nft_key_condition(key, &pair[0], false)?;
@@ -747,7 +782,25 @@ fn nft_rewrite(value: &serde_json::Value) -> Statement {
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|port| u16::try_from(port).ok()),
         ),
-        _ => (RewriteField::Other, None, None),
+        // A positively identified meta or conntrack key (a mark, a
+        // priority, a conntrack mark, label, or zone): no address or port.
+        None if key
+            .and_then(|key| key.get("meta").or_else(|| key.get("ct")))
+            .and_then(|object| object.get("key"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| IDENTIFIED_META_CT_WRITES.contains(&name)) =>
+        {
+            (RewriteField::Other, None, None)
+        }
+        // Any other target (another header field, a raw payload offset, an
+        // extension header or TCP option, an unrecognised key) may change
+        // anything, the addresses included: an unknown statement (#65
+        // stage-3 re-audit, item 2).
+        _ => {
+            return Statement::Unknown {
+                detail: "a write to a field this analysis does not identify".into(),
+            };
+        }
     };
     Statement::Rewrite {
         field,
@@ -756,6 +809,21 @@ fn nft_rewrite(value: &serde_json::Value) -> Statement {
         detail: "a packet or connection field rewrite".into(),
     }
 }
+
+/// The `meta` and `ct` keys a `mangle` statement may set that are neither
+/// an address nor a port.
+const IDENTIFIED_META_CT_WRITES: &[&str] = &[
+    "mark",
+    "priority",
+    "nftrace",
+    "pkttype",
+    "secmark",
+    "label",
+    "zone",
+    "event",
+    "helper",
+    "expiration",
+];
 
 // ---------------------------------------------------------------------------
 // iptables-save
@@ -835,6 +903,8 @@ pub(super) fn save_chains(
                     hook,
                     priority: Some(priority),
                     policy_drop: policy == "DROP",
+                    // An xtables table's chains are of its own type.
+                    kind: Some(if current == "nat" { "nat" } else { "filter" }.into()),
                 }),
                 (None, "-") => None,
                 _ => return None,
@@ -1017,7 +1087,17 @@ fn save_rule_items(
                     })
                 }
             }
-            "-o" | "--out-interface" => opaque("an output interface"),
+            "-o" | "--out-interface" => {
+                let value = single_arg(option)?;
+                if value.contains('+') || value.is_empty() {
+                    opaque("an output interface pattern")
+                } else {
+                    RuleItem::Match(Condition::OutputInterface {
+                        negated,
+                        names: vec![value.to_owned()],
+                    })
+                }
+            }
             "-f" | "--fragment" => opaque("a fragment match"),
             "-c" | "--set-counters" => continue,
             _ => unknown(format!("option {name}")),

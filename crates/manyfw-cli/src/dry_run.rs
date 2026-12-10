@@ -16,8 +16,8 @@ const DRY_RUN_TRANSACTION_ID: &str = "mfw-dry-run";
 
 /// Read-only probes for each Apply admission check.
 pub(crate) trait AdmissionProbe {
-    /// Root, marked disposable KVM guest, nft runtime, active recovery supervisor.
-    fn require_isolated_guest(&self) -> TxResult<()>;
+    /// Root, trusted executable, nft runtime, active recovery supervisor.
+    fn require_apply_ready(&self) -> TxResult<()>;
     /// Live Docker observation for FORWARD revalidation.
     fn live_docker(&self) -> Result<DockerDiscoveryResult, String>;
     /// Live foreign nftables and legacy rules (warnings only).
@@ -42,6 +42,14 @@ pub(crate) trait AdmissionProbe {
     fn change_artifact(&self, plan: &TransactionPlan) -> TxResult<ChangeArtifact>;
     /// Validates the artifact with `nft --check`, which never commits.
     fn check_change_artifact(&self, artifact: &ChangeArtifact) -> TxResult<()>;
+    /// The live `/etc/resolv.conf` (read-only), for the warnings of a plan
+    /// with an OUTPUT deny (ADR-0007 4.8). Never called for other plans.
+    fn live_resolvers(&self) -> manyfw_core::host::ResolverObservation;
+    /// A policy observed and planned against this host (#65 stage 6): the
+    /// bound bundle `apply -f <policy>` would run, read-only (the
+    /// capability probe is `nft --check`, which never commits). Only
+    /// called when the file is a policy.
+    fn observed_bundle(&self, policy: &manyfw_core::NormalizedPolicy) -> Result<Vec<u8>, String>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -55,6 +63,23 @@ pub(crate) struct DryRunReport {
     pub(crate) status: &'static str,
     pub(crate) warnings: Vec<String>,
     pub(crate) checks: Vec<CheckResult>,
+    /// Where the plan came from: the `bundle` file, or the `policy`
+    /// observed against this host.
+    pub(crate) plan_source: &'static str,
+    /// Every operation of the plan, by owned chain (ADR-0007 3.4).
+    pub(crate) operations_by_chain: std::collections::BTreeMap<&'static str, Vec<String>>,
+    /// The OUTPUT denies that may cut DNS, NTP, or package pulls (ADR-0007
+    /// 4.8), judged against the live `/etc/resolv.conf`; absent without one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) output_warnings: Vec<manyfw_core::backend::OutputCutWarning>,
+    /// The plan's NAT translations and the accepts they derive (#65 stage
+    /// 4, ADR-0007 4.7); absent without a `[[nat]]` entry.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) translations: Vec<String>,
+    /// The plan's owned `docker:` source sets and their identities (#65
+    /// stage 5, ADR-0007 4.6); absent without a `docker:` source.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) docker_source_sets: Vec<manyfw_core::backend::DockerSourceSet>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,8 +144,23 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
         "experimental_opt_in",
         crate::check_apply_opt_in(experimental, timeout),
     )?;
-    checks.run("isolated_guest", probe.require_isolated_guest())?;
+    checks.run("apply_environment", probe.require_apply_ready())?;
     let bytes = checks.run("bundle_readable", read_bundle())?;
+    // A policy is observed and planned first (read-only); everything after
+    // is the dry run of the bundle that produces, exactly as Apply runs it.
+    let (bytes, plan_source) = match crate::classify_apply_input(&bytes) {
+        Ok(crate::ApplyInput::Bundle(bundle)) => (bundle, "bundle"),
+        Ok(crate::ApplyInput::Policy(policy)) => (
+            checks.run("policy_observation", probe.observed_bundle(&policy))?,
+            "policy",
+        ),
+        Err(reason) => {
+            return Err(DryRunRefusal {
+                check: "bundle_current",
+                reason,
+            });
+        }
+    };
     let (bundle, owned_state_binding) =
         checks.run("bundle_current", crate::parse_apply_bundle(&bytes))?;
     let has_forward_rules = crate::bundle_has_forward_rules(&bundle);
@@ -136,6 +176,10 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
     }
     let mut warnings =
         crate::apply_warnings(&bundle, probe.live_foreign_rules(), has_forward_rules);
+    // Apply's OUTPUT warnings, from the live resolv.conf, only for a plan
+    // with an OUTPUT deny or reject.
+    let output_warnings = crate::bundle_output_warnings(&bundle, || probe.live_resolvers());
+    warnings.extend(crate::output_warning_lines(&bundle, &output_warnings));
     let fingerprint = checks.run("ruleset_fingerprint", probe.transaction_fingerprint())?;
     let plan = checks.run(
         "transaction_plan",
@@ -161,7 +205,8 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
         "restorable_owned_table",
         probe.check_restorable_owned_table(),
     )?;
-    if has_forward_rules {
+    // A `docker:` source's networks are revalidated there too (#65 stage 5).
+    if has_forward_rules || !crate::bundle_docker_source_sets(&bundle).is_empty() {
         checks.run(
             "forward_targets",
             probe.validate_live_forward_targets(&plan),
@@ -175,8 +220,15 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
         status: "would_apply",
         warnings,
         checks: checks.0,
+        plan_source,
+        operations_by_chain: crate::operations_by_chain(&bundle.plan),
+        output_warnings,
+        translations: crate::bundle_translations(&bundle),
+        docker_source_sets: crate::bundle_docker_source_sets(&bundle),
     })
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+#[cfg(test)]
+pub(crate) mod unidentified_tests;

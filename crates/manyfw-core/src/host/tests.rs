@@ -270,12 +270,14 @@ fn records_are_sorted_and_wildcard_family_is_retained() {
                     name: "eth0".into(),
                     administrative_state: InterfaceState::Up,
                     operational_state: InterfaceState::Up,
+                    kind: None,
                 },
                 NetworkInterface {
                     index: 1,
                     name: "lo".into(),
                     administrative_state: InterfaceState::Up,
                     operational_state: InterfaceState::Up,
+                    kind: None,
                 },
             ]),
         },
@@ -362,6 +364,7 @@ fn cross_source_reference_is_partial_not_silently_dropped() {
                 name: "lo".into(),
                 administrative_state: InterfaceState::Up,
                 operational_state: InterfaceState::Up,
+                kind: None,
             }]),
         },
         Fake {
@@ -407,6 +410,7 @@ fn reconciliation_covers_listeners_routes_and_tailscale_partial_state() {
                 name: "lo".into(),
                 administrative_state: InterfaceState::Up,
                 operational_state: InterfaceState::Up,
+                kind: None,
             }]),
         },
         Fake {

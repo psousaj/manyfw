@@ -993,12 +993,17 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         backend_version: None,
         required_hooks: Vec::new(),
         required_priorities: Vec::new(),
+        hooks_without_foreign_chains: Vec::new(),
         policy_priorities: Vec::new(),
         backend: crate::backend::BackendKind::Nftables,
         mode: crate::backend::BackendMode::NativeNftables,
     };
     let blocked = DiagnosticPlan {
         local_source_advisories: Vec::new(),
+        forward_default_closures: Vec::new(),
+        output_warnings: Vec::new(),
+        nat_warnings: Vec::new(),
+        input_warnings: Vec::new(),
         version: 1,
         applicability: PlanApplicability::Blocked {
             reasons: Vec::new(),
@@ -1020,10 +1025,12 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         Err(TransactionError::InvalidState)
     ));
     let operation = PlanOperation::EnsureRule {
+        excluded_destination_interfaces: Box::new(Vec::new()),
+        source_set: None,
         rule_id: "allow-web".into(),
         source: crate::Selector::Cidr("192.0.2.0/24".parse().unwrap()),
         source_interfaces: Vec::new(),
-        source_subnets: vec!["192.0.2.0/24".parse().unwrap()],
+        source_subnets: Box::new(vec!["192.0.2.0/24".parse().unwrap()]),
         destination: crate::Selector::Host("web".into()),
         priority: 10,
         requires_dnat_original_destination: false,
@@ -1042,6 +1049,9 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
         publication: None,
         container_targets: Box::default(),
         managed_resource: Some("manyfw-input-v4".into()),
+        destination_subnets: Box::default(),
+        destination_interfaces: Box::default(),
+        excluded_source_interfaces: Box::default(),
     };
     let applicable = DiagnosticPlan {
         applicability: PlanApplicability::Applicable,
@@ -1098,6 +1108,10 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
     );
     let with = |advisories: &[&LocalSourceAdvisory], unknowns: &[String]| DiagnosticPlan {
         unknowns: unknowns.to_vec(),
+        forward_default_closures: Vec::new(),
+        output_warnings: Vec::new(),
+        nat_warnings: Vec::new(),
+        input_warnings: Vec::new(),
         local_source_advisories: advisories
             .iter()
             .map(|advisory| (*advisory).clone())
@@ -1198,14 +1212,20 @@ fn planner_conversion_refuses_blocked_or_foreign_plans() {
 fn forward_drop_plan(action: crate::Action) -> DiagnosticPlan {
     DiagnosticPlan {
         local_source_advisories: Vec::new(),
+        forward_default_closures: Vec::new(),
+        output_warnings: Vec::new(),
+        nat_warnings: Vec::new(),
+        input_warnings: Vec::new(),
         version: 1,
         applicability: PlanApplicability::Applicable,
         operations: vec![
             PlanOperation::EnsureRule {
+                excluded_destination_interfaces: Box::new(Vec::new()),
+                source_set: None,
                 rule_id: "deny-published-web".into(),
                 source: crate::Selector::Cidr("198.18.51.2/32".parse().unwrap()),
                 source_interfaces: Vec::new(),
-                source_subnets: vec!["198.18.51.2/32".parse().unwrap()],
+                source_subnets: Box::new(vec!["198.18.51.2/32".parse().unwrap()]),
                 destination: crate::Selector::Docker("web".into()),
                 priority: 10,
                 requires_dnat_original_destination: false,
@@ -1228,6 +1248,9 @@ fn forward_drop_plan(action: crate::Action) -> DiagnosticPlan {
                 }]),
                 host_address: Box::new(Some("198.18.51.1".parse().unwrap())),
                 managed_resource: Some("manyfw-forward-v4".into()),
+                destination_subnets: Box::default(),
+                destination_interfaces: Box::default(),
+                excluded_source_interfaces: Box::default(),
             },
             PlanOperation::SetManagedDefault {
                 action: crate::Action::Allow,
@@ -1255,6 +1278,7 @@ fn forward_drop_plan(action: crate::Action) -> DiagnosticPlan {
             policy_priorities: vec![10],
             backend: crate::backend::BackendKind::Nftables,
             mode: crate::backend::BackendMode::NativeNftables,
+            hooks_without_foreign_chains: Vec::new(),
         },
         ownership: vec![
             crate::backend::OwnershipBoundary {
@@ -1722,4 +1746,82 @@ fn linux_clock_reads_boot_scoped_monotonic_time() {
     assert!(!reading.boot_id.is_empty());
     assert!(reading.wall_clock_seconds > 0);
     assert!(reading.monotonic_seconds > 0);
+}
+
+/// The notice of `with_before_submit` runs at the backend's last guard: once,
+/// after every pre-mutation check, immediately before the change is
+/// submitted; never for a transaction refused before that, and its own
+/// failure refuses the transaction before any mutation.
+#[test]
+fn the_before_submit_notice_runs_once_at_the_last_guard_and_never_for_a_refusal() {
+    use std::sync::atomic::AtomicUsize;
+    let notices = Arc::new(AtomicUsize::new(0));
+    let notice = |count: &Arc<AtomicUsize>| -> BeforeSubmit {
+        let count = count.clone();
+        Box::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+    };
+    // An Apply that goes through: the notice ran once, before the change.
+    let backend = Backend::new();
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        Arc::new(MemoryStore::default()),
+        TestClock::at(100),
+        TestTokens,
+    )
+    .with_before_submit(notice(&notices));
+    runner.start(plan("notified")).unwrap();
+    assert_eq!(notices.load(Ordering::Relaxed), 1);
+    assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 1);
+
+    // A backend refusal before the guard: no notice, no change.
+    notices.store(0, Ordering::Relaxed);
+    let backend = Backend::new();
+    backend
+        .refuse_before_mutation
+        .store(true, Ordering::Relaxed);
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        Arc::new(MemoryStore::default()),
+        TestClock::at(100),
+        TestTokens,
+    )
+    .with_before_submit(notice(&notices));
+    assert!(runner.start(plan("refused")).is_err());
+    assert_eq!(notices.load(Ordering::Relaxed), 0);
+
+    // An invalid plan, refused before the backend is asked anything.
+    let runner = TransactionRunner::new(
+        Backend::new(),
+        Arc::new(MemoryStore::default()),
+        TestClock::at(100),
+        TestTokens,
+    )
+    .with_before_submit(notice(&notices));
+    let mut invalid = plan("invalid");
+    invalid.ownership_fingerprint.clear();
+    assert!(runner.start(invalid).is_err());
+    assert_eq!(notices.load(Ordering::Relaxed), 0);
+
+    // The notice failing (a review that cannot be written) refuses before any
+    // mutation: nothing applied, the transaction failed.
+    let backend = Backend::new();
+    let store = Arc::new(MemoryStore::default());
+    let runner = TransactionRunner::new(
+        backend.clone(),
+        store.clone(),
+        TestClock::at(100),
+        TestTokens,
+    )
+    .with_before_submit(Box::new(|| {
+        Err(TransactionError::Backend("cannot write the review".into()))
+    }));
+    assert!(runner.start(plan("unwritable")).is_err());
+    assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        store.load("unwritable").unwrap().unwrap().state,
+        TransactionState::Failure
+    );
 }

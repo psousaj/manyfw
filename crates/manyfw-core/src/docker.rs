@@ -20,6 +20,192 @@ pub struct DockerDiscoveryResult {
     pub diagnostics: Vec<DiscoveryDiagnostic>,
     pub provenance: Provenance,
     pub limitations: Vec<Limitation>,
+    /// Docker networks and the host bridge interface of each, from network
+    /// inspection (#65 stage 2). `None` when the transport does not observe
+    /// networks; omitted from JSON then, so older snapshots are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub networks: Option<NetworkDiscovery>,
+}
+
+/// Docker's networks as observed, with their bridge resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkDiscovery {
+    pub outcome: CollectionOutcome,
+    pub networks: Vec<NetworkObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkObservation {
+    /// The network name (sanitized).
+    pub name: String,
+    /// Docker's network ID (sanitized), as inspection reports it: a network
+    /// deleted and recreated under the same name, subnet, and bridge name
+    /// has another one (#65 stage-5 audit). Older snapshots omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub driver: String,
+    pub bridge: NetworkBridge,
+    /// The network's IPAM subnets and gateways (#65 stage-2 audit): a
+    /// bridge-driver network's gateway is an address of its bridge, which
+    /// correlates the bridge link with this network. Older snapshots omit
+    /// them, and then no bridge can be correlated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subnets: Vec<ipnet::IpNet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateways: Vec<IpAddr>,
+}
+
+/// The host interface a network's containers reach the host through.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NetworkBridge {
+    /// A Linux bridge (driver `bridge`): `com.docker.network.bridge.name`,
+    /// else `docker0` for the default `bridge` network, else
+    /// `br-<first 12 characters of the network id>`.
+    Interface(String),
+    /// A driver whose containers have no host bridge on this host: `host`,
+    /// `null`, `none`, `overlay` (its egress uses `docker_gwbridge`, itself a
+    /// bridge network), `macvlan`, and `ipvlan`.
+    NotApplicable,
+    /// The bridge cannot be resolved (an unknown driver, a malformed id or
+    /// name); a forward default must not be planned.
+    Unresolved(String),
+}
+
+/// One network as a transport reports it, before resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkRecord {
+    pub name: String,
+    pub id: String,
+    pub driver: String,
+    /// The `com.docker.network.bridge.name` option, when set.
+    pub bridge_name_option: Option<String>,
+    /// The IPAM configuration entries: (subnet, gateway), as reported.
+    pub ipam: Vec<(Option<String>, Option<String>)>,
+}
+
+/// A Linux interface name ManyFW can match exactly.
+pub fn valid_bridge_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < 16
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+/// Resolves the host bridge of one network (see [`NetworkBridge`]).
+pub fn resolve_network(record: &NetworkRecord) -> NetworkObservation {
+    let driver = record.driver.trim().to_ascii_lowercase();
+    let bridge = match driver.as_str() {
+        "bridge" => {
+            let candidate = match record.bridge_name_option.as_deref() {
+                Some(name) => Some(name.to_owned()),
+                None if record.name == "bridge" => Some("docker0".to_owned()),
+                None => {
+                    let id = record.id.as_bytes();
+                    (id.len() >= 12 && id[..12].iter().all(u8::is_ascii_hexdigit))
+                        .then(|| format!("br-{}", &record.id[..12]))
+                }
+            };
+            match candidate {
+                Some(name) if valid_bridge_name(&name) => NetworkBridge::Interface(name),
+                _ => NetworkBridge::Unresolved(
+                    "its bridge interface name is missing or invalid".into(),
+                ),
+            }
+        }
+        "host" | "null" | "none" | "overlay" | "macvlan" | "ipvlan" => NetworkBridge::NotApplicable,
+        _ => NetworkBridge::Unresolved(format!(
+            "driver {:?} has no known host bridge",
+            sanitize_token(&driver)
+        )),
+    };
+    let mut subnets = Vec::new();
+    let mut gateways = Vec::new();
+    let mut malformed = false;
+    for (subnet, gateway) in &record.ipam {
+        if let Some(subnet) = subnet {
+            match subnet.trim().parse::<ipnet::IpNet>() {
+                Ok(network) => subnets.push(network),
+                Err(_) => malformed = true,
+            }
+        }
+        if let Some(gateway) = gateway {
+            match gateway.trim().parse::<IpAddr>() {
+                Ok(address) => gateways.push(address),
+                Err(_) => malformed = true,
+            }
+        }
+    }
+    let bridge = match bridge {
+        NetworkBridge::Interface(_) if malformed => NetworkBridge::Unresolved(
+            "its IPAM configuration is malformed, so its bridge cannot be correlated".into(),
+        ),
+        bridge => bridge,
+    };
+    subnets.sort();
+    subnets.dedup();
+    gateways.sort();
+    gateways.dedup();
+    NetworkObservation {
+        name: sanitize_token(&record.name),
+        id: (!record.id.is_empty()).then(|| sanitize_token(&record.id)),
+        driver: sanitize_token(&driver),
+        bridge,
+        subnets,
+        gateways,
+    }
+}
+
+impl NetworkDiscovery {
+    /// The bridge interface of the network a container address names, when
+    /// the observation is complete and resolves it.
+    pub fn bridge_of(&self, network: &str) -> Option<String> {
+        if self.outcome != CollectionOutcome::Complete {
+            return None;
+        }
+        let name = sanitize_token(network);
+        let mut matching = self
+            .networks
+            .iter()
+            .filter(|observed| observed.name == name);
+        match (matching.next(), matching.next()) {
+            (
+                Some(NetworkObservation {
+                    bridge: NetworkBridge::Interface(bridge),
+                    ..
+                }),
+                None,
+            ) => Some(bridge.clone()),
+            _ => None,
+        }
+    }
+
+    /// Every resolved bridge, sorted; `Err` names the first network whose
+    /// bridge cannot be resolved, or an incomplete observation.
+    pub fn bridges(&self) -> Result<Vec<String>, String> {
+        if self.outcome != CollectionOutcome::Complete {
+            return Err(format!(
+                "the Docker network observation is {:?}",
+                self.outcome
+            ));
+        }
+        let mut bridges = Vec::new();
+        for network in &self.networks {
+            match &network.bridge {
+                NetworkBridge::Interface(name) => bridges.push(name.clone()),
+                NetworkBridge::NotApplicable => {}
+                NetworkBridge::Unresolved(reason) => {
+                    return Err(format!(
+                        "the bridge of Docker network {} cannot be resolved: {reason}",
+                        network.name
+                    ));
+                }
+            }
+        }
+        bridges.sort();
+        bridges.dedup();
+        Ok(bridges)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +289,10 @@ pub enum Limitation {
     UnknownPublicationMechanism,
     HostNetworkRequiresHostDiscovery,
     IdentityUnresolved,
+    /// The transport lists no Docker networks, so no bridge or subnet can be
+    /// resolved: never a `Complete` discovery (a transport that does not
+    /// observe networks is a defect, not a quiet absence).
+    NetworksNotObserved,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +322,43 @@ pub struct ContainerObservation {
     pub network_mode: NetworkMode,
     pub configured_publications: Vec<ConfiguredPublication>,
     pub observed_endpoints: Vec<ObservedPublishedEndpoint>,
+    /// Every network attachment of the container (network name and
+    /// address), published or not (#65 stage 5: a `docker:` source is
+    /// matched by these addresses). Older snapshots omit it, and so does a
+    /// container without one, so their JSON is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<ContainerAddress>,
+    /// Docker's names of the container (without the leading `/`), sorted:
+    /// `--network container:<name>` may name a container by it (#65 stage-5
+    /// re-audit). Never a service label or a replica key. Older snapshots
+    /// omit it, and then a name target cannot be resolved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
+    /// The identity of the container's network namespace: the device and
+    /// inode of `/proc/<State.Pid>/ns/net`, read as root in the initial pid
+    /// namespace by the Docker adapter for a running or paused container
+    /// (#65 stage-5 round-6 audit). Containers with the same identity share a
+    /// namespace, whatever their `HostConfig` says: Docker joins a
+    /// `container:` target through the target's process, so a sharer outlives
+    /// the target's stopping, renaming, or removal in the same namespace.
+    /// `None` when it was not collected (an older snapshot, a container with
+    /// no namespace of its own); then only the network mode is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netns: Option<NetnsIdentity>,
+    /// Why the namespace of a running or paused container could not be
+    /// identified (no pid, `/proc` unreadable, the process is not the
+    /// container's, a changed start time): an evidence gap for every
+    /// consumer that needs exact namespace sharing (`docker:` sources).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netns_gap: Option<String>,
+}
+
+/// The identity of a network namespace: the device and inode of its nsfs
+/// file (`stat` of `/proc/<pid>/ns/net`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NetnsIdentity {
+    pub dev: u64,
+    pub ino: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +506,15 @@ pub struct ContainerRecord {
     pub configured_ports: Vec<ConfiguredPortRecord>,
     pub bindings: Vec<BindingRecord>,
     pub observed_at: u64,
+    /// Every network attachment the inspection reports (#65 stage 5).
+    pub network_addresses: Vec<ContainerAddressRecord>,
+    /// The container's names as Docker reports them (inspection and listing),
+    /// with or without the leading `/`.
+    pub names: Vec<String>,
+    /// The network namespace identity the adapter read, and why it could not
+    /// (see [`ContainerObservation::netns`]).
+    pub netns: Option<NetnsIdentity>,
+    pub netns_gap: Option<String>,
 }
 
 /// Labels allowlisted by the Docker adapter before they cross the core boundary.
@@ -347,6 +583,11 @@ pub trait DockerTransport: Send + Sync {
 
     fn firewall_mode(&self) -> DockerFirewallMode {
         DockerFirewallMode::Unknown
+    }
+
+    /// Docker's networks; `None` when this transport does not observe them.
+    fn list_networks(&self) -> Option<Result<Vec<NetworkRecord>, TransportError>> {
+        None
     }
 }
 
@@ -421,6 +662,22 @@ impl DockerDiscovery {
         let started_at = self.clock.now();
         let list = self.transport.list_containers();
         let firewall_mode = self.transport.firewall_mode();
+        let networks = self.transport.list_networks().map(|listed| match listed {
+            Ok(records) => {
+                let mut networks = records.iter().map(resolve_network).collect::<Vec<_>>();
+                networks.sort_by(|left, right| {
+                    (&left.name, &left.driver).cmp(&(&right.name, &right.driver))
+                });
+                NetworkDiscovery {
+                    outcome: CollectionOutcome::Complete,
+                    networks,
+                }
+            }
+            Err(error) => NetworkDiscovery {
+                outcome: self.errors.convert(error),
+                networks: Vec::new(),
+            },
+        });
         let finished_at = self.clock.now();
         let interval = CollectionInterval {
             started_at,
@@ -450,6 +707,7 @@ impl DockerDiscovery {
                     }],
                     provenance: provenance("list"),
                     limitations: vec![limitation_for(outcome)],
+                    networks,
                 };
             }
         };
@@ -463,6 +721,18 @@ impl DockerDiscovery {
                 .inspected_at
                 .is_some_and(|at| at < started_at || at > finished_at || at < list.collected_at);
         let inspection_failures = list.inspection_failures;
+        // A discovery whose transport lists no networks is never complete:
+        // bridges, subnets and network IDs are what `docker:` sources, forward
+        // rules and Docker destinations are planned from (a regression that
+        // dropped the live engine's listing once left outcome Complete and
+        // `networks` absent, and every plan refused with "not observed").
+        if networks.is_none() {
+            diagnostics.push(DiscoveryDiagnostic {
+                code: DiagnosticCode::CollectionError,
+                message: "Docker's networks were not observed (the transport lists none)".into(),
+                instance_id: None,
+            });
+        }
         for failure in inspection_failures {
             let (code, message) = match failure.kind {
                 InspectionFailureKind::Failed => (
@@ -579,6 +849,9 @@ impl DockerDiscovery {
         {
             limitations.push(Limitation::InspectionFailed);
         }
+        if networks.is_none() {
+            limitations.push(Limitation::NetworksNotObserved);
+        }
         if observations.iter().any(|o| o.logical_identity.is_none()) {
             limitations.push(Limitation::IdentityUnresolved);
         }
@@ -601,6 +874,7 @@ impl DockerDiscovery {
             diagnostics,
             provenance: provenance("list-and-project"),
             limitations,
+            networks,
         }
     }
 
@@ -687,6 +961,7 @@ fn project(
         .collect::<Vec<_>>();
     observed_endpoints.sort_by_key(endpoint_key);
     observed_endpoints.dedup();
+    let addresses = attachment_addresses(record.network_addresses, &record.id, diagnostics);
     Some(ContainerObservation {
         logical_identity,
         instance: ContainerInstance {
@@ -698,7 +973,56 @@ fn project(
         network_mode,
         configured_publications,
         observed_endpoints,
+        addresses,
+        names: container_names(&record.names),
+        netns: record.netns,
+        netns_gap: record.netns_gap.clone(),
     })
+}
+
+/// Docker's container names: the leading `/` removed, only names the adapter
+/// can match exactly kept, sorted and deduplicated.
+fn container_names(names: &[String]) -> Vec<String> {
+    let mut names = names
+        .iter()
+        .map(|name| name.trim_start_matches('/'))
+        .filter(|name| !name.contains('/') && valid_component(name))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// A container's network attachments, sorted; an unparsable address is a
+/// malformed container, as for a published endpoint's.
+fn attachment_addresses(
+    records: Vec<ContainerAddressRecord>,
+    instance_id: &str,
+    diagnostics: &mut Vec<DiscoveryDiagnostic>,
+) -> Vec<ContainerAddress> {
+    let mut addresses = Vec::new();
+    for record in records {
+        match record.address.parse::<IpAddr>() {
+            Ok(address) => addresses.push(ContainerAddress {
+                network: record.network,
+                address,
+                provenance: FieldProvenance::DockerInspection,
+            }),
+            Err(_) => diagnostics.push(DiscoveryDiagnostic {
+                code: DiagnosticCode::MalformedContainer,
+                message: "container network attachment has an invalid IP address".into(),
+                instance_id: Some(instance_id.into()),
+            }),
+        }
+    }
+    addresses.sort_by(|left, right| {
+        left.network
+            .cmp(&right.network)
+            .then(left.address.cmp(&right.address))
+    });
+    addresses.dedup();
+    addresses
 }
 
 fn identity(

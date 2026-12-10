@@ -52,6 +52,7 @@ jobs:
       - run: cargo test --workspace --doc
       - run: cargo build --workspace --locked
       - run: cargo run -p manyfw -- check --file examples/manyfw.toml
+      - run: cargo run -p manyfw -- check --file examples/manyfw-v2.toml
       - name: Reject invalid policy fixtures
         shell: bash
         run: |

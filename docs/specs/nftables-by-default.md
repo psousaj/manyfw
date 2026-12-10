@@ -111,7 +111,7 @@ evidence and review gates above passed.
 ## Implementation Decisions
 
 - **Backend policy (ADR-0006).** nftables is the only enforcement backend. iptables (legacy or nft compatibility) is observed only. There is no fallback. Missing nf_tables or `nft`, or an `nft` below the minimum version, is a hard capability failure that blocks Apply.
-- **Capability observation.** The read-only Linux firewall observation records nf_tables query status, `nft` availability/version, and kernel version. Planner input carries these values; missing or unknown capability remains blocking. `plan --diagnostic-input` reports the supplied observation and does not independently query or mutate the live firewall.
+- **Capability observation.** The read-only Linux firewall observation records nf_tables query status, `nft` availability/version, and kernel version. Planner input carries these values; missing or unknown capability remains blocking. `plan --diagnostic-input` (`plan --input`) reports the supplied observation and does not independently query or mutate the live firewall. `plan --file POLICY --observe --experimental` (#65 stage 6) is the one-step alternative: it reads the live state itself (root, read-only, in a disposable guest like Apply, plus an `nft --check` capability probe that never commits) and plans the policy against it; the capabilities it establishes are the probe's, not declared.
 - **Minimum versions.** The runtime compatibility gate currently requires `nft` 1.0.9 and Linux 5.10.0; rationale and security limitations are recorded in ADR-0006. These version floors do not prove vendor patch status or absence of unpatched CVEs.
 - **Install-time warning.** The installer checks that the `nft` tool runs (`nft --version`) and prints a prominent "nftables required" warning when it does not. It never reads firewall state and cannot reliably probe kernel nf_tables support without privilege, so kernel support is left to runtime detection, which is authoritative. It does not install nftables or block installation.
 - **Verdict model.** The final verdict of a hook is the conjunction across all base chains: accept is non-final per base chain, drop is final. ManyFW's block is guaranteed; ManyFW's allow is guaranteed only within its own table. ManyFW never mutates foreign objects to change that.
@@ -119,11 +119,11 @@ evidence and review gates above passed.
 - **Path analysis of allows (issue #55).** Each planned allow is followed through every foreign base chain on its packet path, in rule order, through `jump`, `goto`, `return`, and verdict maps; see [Conflict analysis: path model and decisions](#conflict-analysis-path-model-and-decisions-issue-55) for the model, the decision on each of the eight limits recorded in #55, their soundness arguments, and what remains. It replaces the earlier per-rule comparison, in which every rule in a regular chain was a possible conflict and `dnat`, `snat`, and `masquerade` were skipped. Planned blocks keep the per-rule informational notes.
 - **Whole-plan refusal.** Any blocking conflict makes the entire plan non-applicable. Apply never applies a subset. The same analysis runs again against the live state at pre-mutation revalidation and under the transaction lock; foreign drift that creates no conflict is an Apply warning. Bundles are bound to the ManyFW-owned table state (`manyfw bind`) and Apply refuses under the lock if that owned state changed.
 - **Legacy detection.** Detect iptables-legacy activity via `/proc/net/ip_tables_names` and `/proc/net/ip6_tables_names`, then use `iptables-legacy-save -c` and `ip6tables-legacy-save -c` with fixed read-only argument vectors. Readable rules are normalized with their family, table, chain/hook, verdict and supported packet predicates, and join the same conflict analysis as nftables rules. Unsupported predicates remain possible conflicts; an active but unreadable or malformed dump yields `unknown` and blocks Apply. No active kernel legacy table names means no legacy diagnostic.
-- **Default deny shape.** The managed default deny is rendered after explicit exceptions in ManyFW's own chain: established/related, loopback ingress, and ICMPv6 neighbor discovery/router advertisement. Exceptions are shown in plan output. The base-chain policy remains accept; deny is expressed as family-matched rules.
+- **Default deny shape.** The managed default deny is rendered after explicit exceptions in ManyFW's own chain: established/related, loopback ingress, ICMPv6 neighbor discovery/router advertisement, and (with an IPv6 default, owner decision 2026-12-09) the DHCPv6 client accept `ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept`. Exceptions are shown in plan output. The base-chain policy remains accept; deny is expressed as family-matched rules.
 - **Table creation.** First Apply creates the table exclusively and fails if it already exists; existing tables follow the current ownership-marker verification.
 - **JSON apply format.** The adapter emits nftables JSON for apply, checkpoint, and restore. The JSON document is stored with the transaction record as the versioned change artifact. Reads continue using `nft -j list`. Text-script paths are removed once JSON parity is verified.
 - **Proposed FORWARD drops.** The candidate FORWARD operation supports drop-only rules in a ManyFW-owned `inet` base chain on the forward hook at fixed priority `-300`, with accept policy. It accepts established/related first, then applies drops matched on the original destination of a connection Docker translated: `ct status dnat`, the `ct original` host address when the publication names one, the host port, and the protocol. The publication comes from Docker stable identity and publish mappings; the container address is not matched (owner decision 2026-12-03, superseding the 2026-12-02 binding to observed container targets), so a drop keeps covering a recreated or readdressed container. Apply still requires the planned container targets to match live Docker. `manyfw forward-check` reports, read-only, a publication that moved, disappeared, or now serves another identity; then re-plan, bind, and Apply. Docker-owned chains, including `DOCKER-USER`, are observed but not written or required as an insertion point. FORWARD allow rules and FORWARD default-drop policies are refused. FORWARD execution was enabled in default builds only for the final candidate, whose candidate-bound disposable-KVM evidence and separate Architecture/Security review are recorded in ADR-0005.
-- **Asymmetric FORWARD applicability.** For a verified, explicit drop-only plan targeting an observed Docker NAT publication, uncertainty limited to foreign chain ownership or priority metadata does not itself block applicability: an unknown foreign drop can only make the requested drop redundant, and a foreign accept cannot override ManyFW's terminal drop. This holds for packets that reach ManyFW's forward chain. A foreign rule can divert them first: a `tproxy` in prerouting delivers the published traffic locally, so the proxy's own connection leaves through OUTPUT, and a `queue` hands the verdict to a user-space program whose decision this analysis cannot see. A plan with FORWARD drops is therefore refused while any foreign nftables rule uses `tproxy` or `queue`, or the iptables-nft `TPROXY` or `NFQUEUE` target, or a readable iptables-legacy rule uses the `TPROXY`, `NFQUEUE`, or `QUEUE` target, wherever that rule sits. Userland-proxy publications remain a named limit of the FORWARD drop. Those limitations remain visible in plan diagnostics. Unanalysable foreign rule expressions remain preserved in rule observations and diagnostics; they do not become a global observation-incomplete blocker for this deny-only plan. Incomplete host interface, address, or listener observations still block. The host route collector's specific `CurrentNamespaceOnly`, `PolicyRoutingIncomplete`, and `UnsupportedDimension` limitations may remain visible without blocking this deny-only plan because the plan does not use route observations to claim reachability or infer a packet path; malformed/unavailable route observations and every other unclassified observation limitation still block. The plan also requires owner-bound INPUT default-Allow scopes for both address families; it does not implicitly create INPUT scopes to accompany a FORWARD rule, so a missing/unknown INPUT ownership scope blocks before transaction conversion. Unknown hooks, malformed or incomplete ruleset data, unknown runtime capability, unresolved publication identity/mapping, and unsupported packet paths block. Apply independently revalidates the complete live nftables state, flowtable absence, ownership boundary, and exact publication target before mutation. This is not a claim that traffic outside the verified published path is controlled, nor a reachability guarantee.
+- **Asymmetric FORWARD applicability.** For a verified, explicit schema v1 drop-only plan (a schema v2 plan, allow default and explicit drops included, keeps the ordering gates unless its foreign ruleset is fully read: #65 stage-2 third audit) targeting an observed Docker NAT publication, uncertainty limited to foreign chain ownership or priority metadata does not itself block applicability: an unknown foreign drop can only make the requested drop redundant, and a foreign accept cannot override ManyFW's terminal drop. This holds for packets that reach ManyFW's forward chain. A foreign rule can divert them first: a `tproxy` in prerouting delivers the published traffic locally, so the proxy's own connection leaves through OUTPUT, and a `queue` hands the verdict to a user-space program whose decision this analysis cannot see. A plan with FORWARD drops is therefore refused while any foreign nftables rule uses `tproxy` or `queue`, or the iptables-nft `TPROXY` or `NFQUEUE` target, or a readable iptables-legacy rule uses the `TPROXY`, `NFQUEUE`, or `QUEUE` target, wherever that rule sits. Userland-proxy publications remain a named limit of the FORWARD drop. Those limitations remain visible in plan diagnostics. Unanalysable foreign rule expressions remain preserved in rule observations and diagnostics; they do not become a global observation-incomplete blocker for this deny-only plan. Incomplete host interface, address, or listener observations still block. The host route collector's specific `CurrentNamespaceOnly`, `PolicyRoutingIncomplete`, and `UnsupportedDimension` limitations may remain visible without blocking this deny-only plan because the plan does not use route observations to claim reachability or infer a packet path; malformed/unavailable route observations and every other unclassified observation limitation still block. The plan also requires owner-bound INPUT default-Allow scopes for both address families; it does not implicitly create INPUT scopes to accompany a FORWARD rule, so a missing/unknown INPUT ownership scope blocks before transaction conversion. Unknown hooks, malformed or incomplete ruleset data, unknown runtime capability, unresolved publication identity/mapping, and unsupported packet paths block. Apply independently revalidates the complete live nftables state, flowtable absence, ownership boundary, and exact publication target before mutation. This is not a claim that traffic outside the verified published path is controlled, nor a reachability guarantee.
 - **Docker mode detection.** The Docker adapter reads Docker Engine `GET /info` `FirewallBackend.Driver` using the API version advertised by that daemon and reports iptables, native nftables, or unknown; absent, unsupported, malformed, or unrecognized data stays unknown. This is informational and never by itself blocks planning. A published NAT endpoint follows DNAT then FORWARD, where a ManyFW-owned drop has the same effect in either Docker mode. In iptables mode DOCKER-USER is mentioned only when its observed presence/absence is known; its name alone does not prove ownership. Native nftables mode does not provide DOCKER-USER. Userland-proxy publications traverse host INPUT instead of the DNAT/FORWARD path. Unknown mode is reported without inferring an unverified Docker path. ManyFW never writes DOCKER-USER or Docker-owned tables. Native mode also needs persisted forwarding: Docker's native nftables backend does not enable IP forwarding itself and refuses to start when `net.ipv4.ip_forward` (and, for IPv6 publications, `net.ipv6.conf.all.forwarding`) is disabled. Persist these sysctls on the host, for example in `/etc/sysctl.d/`, so dockerd starts after a reboot; a runtime `sysctl -w` does not survive it. ManyFW never changes these sysctls; they are host prerequisites of that Docker mode.
 - **Input priority.** The input chain keeps priority −300. Behavior after UFW/firewalld reload is validated in KVM.
 - **Out-of-hook bypass.** Flowtable refusal and existing unsupported-path refusals remain.
@@ -379,9 +379,20 @@ port> -j DNAT --to-destination <container>:<port>` is disjoint from an allow
 on another port and a conflict for the published port (the traffic leaves
 INPUT). The per-container raw `PREROUTING` drop (`-d <container> ! -i
 <bridge> -j DROP`; no port) matches the container address, so it is
-disjoint from an allow bound to a host address and a possible conflict for
-an allow that names no destination (this host's destination addresses are
-not modelled). The `POSTROUTING` masquerade of the bridge subnet is a source
+disjoint from an allow bound to a host address. For an allow that names no
+destination (`host:self`) it is disjoint too when the host's deliverable
+destinations (its addresses, the local table's local, broadcast, anycast and
+AnyIP routes, multicast and the limited broadcast: `plan_local_delivery`,
+read live by Apply) are observed completely for the family and the container
+address is none of them: an INPUT allow is addressed to this host, so a drop
+that requires another destination cannot concern it (KVM run 48409859852:
+the drop refused every `host:self` allow, SSH included, on a Docker native
+nftables host). A container address that is one of the host's, an incomplete
+observation, and a drop with no destination restriction still refuse. The
+residual: an address of such a drop that is added to this host later would
+make the drop apply to host traffic; it only ever drops (availability),
+never admits, and Apply analyses the live state again. A FORWARD or OUTPUT
+allow is not narrowed. The `POSTROUTING` masquerade of the bridge subnet is a source
 translation (decision 1). Docker's filter drops are reachable only from
 FORWARD. Native nftables mode has the same shapes in `ip docker-bridges`
 with static named verdict maps.
@@ -413,13 +424,580 @@ allow is analysed in every state, and those matches carry the protocol
 dependency the allow's own protocol decides). A rule made only of matches
 and no-op statements is skipped whatever it matches.
 
+### Schema v2 FORWARD allows (#65 stage 2)
+
+Schema v2 plans FORWARD allows (ADR-0007 4.4). Each is analysed on the
+forward path (PREROUTING, FORWARD, POSTROUTING, and unplaced chains first),
+decided by ManyFW's forward chain at priority -300, with decisions 1-8
+unchanged. Four further decisions apply to FORWARD allows only; INPUT
+allows, and therefore every v1 plan, are analysed exactly as before.
+
+| # | Limit | Decision |
+| --- | --- | --- |
+| 9 | Docker's DNAT of a published service | Modelled: the one expected rewrite of an allow to that publication |
+| 10 | Output interface | Modelled on FORWARD and POSTROUTING for FORWARD allows; opaque elsewhere, as before |
+| 11 | A publication that names no host address | Its original destination is this host's local addresses when they are known |
+| 12 | Forwarded destination type | Never local (that traffic takes INPUT, planned separately) |
+| 13 | A local translation before a v2 `cidr:`/`zone:` FORWARD deny | Fail closed: refused unless provably disjoint from the denied traffic |
+| 14 | Docker's DNAT excluding the target's bridge as ingress | Modelled: the v2 allow excludes the same interface |
+
+**9. The verified Docker DNAT (modelled, by identity).** A v2 allow to a
+published Docker service matches the conntrack original of a translated
+connection (`ct status dnat`, `ct original` host address when the
+publication names one, `ct original proto-dst`) and the translated
+destination (the container addresses and port), so the allowed traffic has
+two forms: the publication tuple before Docker's DNAT, and the container
+tuple after it (routed out of the container's bridge). Apply runs the NAT
+verifier against the very listing the analysis reads and locates each
+verified DNAT rule in it (`VerifiedDnat`): a native rule by its table, chain,
+and handle; an iptables-nft `DOCKER` rule by its position among the
+frontend dump's nat `-A DOCKER` lines, which must be the same position in
+the listing's `nat DOCKER` chain (the same number of rules, that one an
+xtables `DNAT`). Each also names the prerouting base chain that runs it
+(the chain itself, or the one prerouting base chain of its table that jumps
+to it) and that chain's actual priority. Only those occurrences, run from
+that base chain at that priority, are the expected rewrite: the traffic
+leaves the chain translated without a finding, and in the pre-image pass it
+is not a rewrite to follow. Every other translation keeps decisions 1 and 3,
+a translation to the same container target included (another chain, another
+original destination, another priority): it refuses (`translates the allowed
+traffic to ...`). Without a located identity even Docker's own DNAT refuses
+(fail closed); an opaque xtables `DNAT` without the iptables-nft dump cannot
+be located either. The translation's place is the verified base chain's
+priority, never an assumed dstnat priority: PREROUTING chains below it see
+the publication tuple, above it the container tuple, that base chain itself
+the publication tuple, and a chain at the same or an unknown priority both;
+FORWARD and POSTROUTING see the container tuple; with no located identity
+every PREROUTING chain sees both. Soundness: the main pass follows the
+publication tuple through every chain before the located DNAT and the
+container tuple through every chain after it, and a chain whose order
+relative to it is unknown sees both; that DNAT's pre-image is the
+publication traffic itself (it keeps the source and turns exactly the
+publication tuple into the container tuple), which the main pass already
+follows, so skipping it as a rewrite loses no packet. Apply's search for
+other translations of the published port and protocol
+(`conflicting_port_translations_captured`, over the same capture as the
+verifier) reads them by verdict (owner decision, #65 stage-2 re-audit): for
+a v2 *allow* only the located occurrences are exempt, so another rule
+translating to the same target is another translation and refuses; for a
+*drop* (v1 and v2 alike) every translation to the publication's own
+container target and port is exempt, as before stage 2, since the drop
+covers that same service whichever manager translated to it.
+
+**10. Output interface (modelled for FORWARD allows).** `oifname` and
+iptables `-o` are read as an output-interface condition (patterns and sets
+stay opaque). For a FORWARD allow the class carries its output interfaces:
+the destination zone's interfaces, or the container's bridge for a
+published service (the v2 allow names it, and so matches it, so the class
+is exact); every interface otherwise. The condition is decided only on
+FORWARD and POSTROUTING of a FORWARD allow, where the routed output
+interface exists; on every other chain and for every INPUT allow it stays
+opaque (both branches, possible findings), exactly as before it was
+modelled, so no v1 result changes. This is what lets an allow to a
+published service pass Docker's iptables `DOCKER` chain (`-d <container>
+! -i <bridge> -o <bridge> ... -j ACCEPT` then `! -i <bridge> -o <bridge>
+-j DROP`) and native mode's `oifname` verdict map. The planner and
+Apply refuse a v2 allow whose bridge does not resolve and correlate with its
+link; an operation that names none (a hand-built plan) would meet the
+FORWARD policy drop for the other interfaces here and be refused too.
+
+**11. Local original destination (modelled).** Docker translates a
+publication only for a local destination (`--dst-type LOCAL`, `fib daddr
+type local`), and Apply refuses any other destination translation for the
+publication's protocol and host port. When this host's local addresses are
+known (Apply reads them live; the planner when the snapshot proves them),
+the original destination of a publication that names no host address is one
+of them, so Docker's per-container raw drop of the container address is
+disjoint from it. Unknown local addresses keep every address (fail closed).
+
+**12. Forwarded destination type.** A FORWARD allow's traffic is routed,
+so its destination type is never local; a v2 destination that may hold one
+of this host's local sources is also planned on INPUT, where decisions 1-8
+analyse it as any INPUT allow.
+
+**13. Local translation past a FORWARD deny (fail closed; #65 stage-2 Opus
+audit, H1).** A v2 FORWARD deny (or reject) to a `cidr:`/`zone:`
+destination is decided on FORWARD; a foreign destination translation before
+it whose result is local delivers the denied traffic to a local socket
+instead (a transparent proxy: `iptables -t nat -A PREROUTING -i lan0 -p tcp
+--dport 80 -j REDIRECT --to-ports 3128`). The deny's traffic (its sources,
+input interfaces, destination networks, ports, a non-local destination type)
+is walked through PREROUTING (and chains on hooks the model does not place)
+by the same path model as an allow's, main pass only, every allow finding
+suppressed; a rewrite (a destination address or port set, a source
+translation, a non-local `dnat`) is followed rather than reported, widening
+its field for the rest of its chain and, on the next round, for every chain,
+until the widening stops growing (so `ip daddr set` or `tcp dport set`
+followed by a redirect of the rewritten traffic is refused, and the same
+rewrite alone is not). Each
+statement that traffic may reach is refused when its result may be local: a
+`redirect` (native, xtables, legacy), a `dnat` to one of this host's
+addresses or local (AnyIP) routes, to loopback, or to an unobserved target,
+a destination-address rewrite that may be local, and every unknown
+statement or unresolvable transfer (NETMAP, an uncorrelated xtables target:
+its target is unknown, so it counts as local). A `dnat` to another host
+forwards the traffic and is not this finding. Unknown local addresses make
+every `dnat` count as local. Provably disjoint translations (another port or
+protocol, another destination network, a local destination type, as
+Docker's own DNAT is) are admitted; an input interface is not disjoint
+before routing (a VRF can change it, decision 1's rule for allows), so a
+redirect on another interface is still refused. OUTPUT carries locally
+generated traffic, which never reaches FORWARD. A FORWARD deny *default*
+leaves redirected traffic to the INPUT deny default of the same layout.
+
+**14. The DNAT's excluded ingress (modelled; #65 stage-2 Opus audit).**
+Docker's DNAT excludes the target network's own bridge as ingress (`! -i
+docker0`, `iifname != "docker0"`): a container on it reaching the published
+port is not translated. That bridge holds an address of the family, so for a
+publication on every address (`docker run -p 8080:80`) the exclusion used to
+leave the mapping unverified. The verifier now admits an exact excluded name
+when it is not an interface the publication is reachable on (as before), or
+when it is the target network's own bridge passed by a v2 allow (its bridge,
+verified by name and ifindex) and some other interface still reaches the
+publication; patterns never. Drops pass no bridge, so v1 and drops are
+unchanged. The located DNAT records what it excludes (`VerifiedDnat.
+excluded_ingress`); the planner copies it into the allow
+(`excluded_source_interfaces`), which the layout emits as `meta iifname !=
+B` (only on a v2 FORWARD allow to a published service, only its own bridge),
+so the allow's domain is the DNAT's; the analysis gives the allow's traffic
+every input interface but B. Apply and `forward-check` refuse (drift) a live
+DNAT excluding other interfaces than the reviewed allow, and the planner
+refuses an allow whose source interfaces are all excluded (it admits
+nothing). A wildcard publication still needs its local-destination proof,
+and a drop matching only a literal destination this host does not deliver
+locally (Docker's direct-routing drop of the container address) is disjoint
+from its traffic only when this host's addresses and local routes are known.
+
+Negative tests (`crates/manyfw-cli/src/nft_apply/conflict_fixtures.rs`,
+`v2_*`): a FORWARD drop of the translated traffic, a raw drop of the
+publication before the DNAT, a DNAT to another container, a missing
+bridge, a missing iptables-nft dump, and a routed allow under UFW's or
+Docker's FORWARD drop policy each refuse; so do another rule translating
+to the same container target (from the same or a non-local original
+destination), Docker's own DNAT without a located identity, and a filter
+between Docker's nonstandard nat priority (-50) and the dstnat priority
+(-100) that drops the publication tuple. Docker's own iptables and native
+nftables rules admit the allow. `manyfw-linux` tests locate the identities
+(native handle, iptables-nft position) and exempt only them from the
+translation search.
+
+### Schema v2 OUTPUT (#65 stage 3)
+
+Schema v2 plans OUTPUT rules for `host:` sources (ADR-0007 4.4), decided by
+ManyFW's `output` chain at priority **-180** (after conntrack, before mangle
+and dstnat). Its traffic is locally generated and not local: the chain
+accepts every packet leaving through `lo` (every destination this host
+delivers to itself) before its rules. Decisions 1-8 apply unchanged;
+decisions 15-17 apply to OUTPUT operations only, and decision 18 to every
+deny's bypass analysis (FORWARD denies included, a stricter stage-2
+result); INPUT and FORWARD allow analyses, and therefore every v1 result,
+are unchanged. The #65 stage-3 audit tightened 15-17 and added 18; its
+re-audit tightened them again (route-changing writes, the identification of
+rewrite targets, the evidence a deny needs).
+
+A deny's bypass walk needs foreign rules whose statements were observed: a
+flat projection (`statements_observed` false) carries the drops and rejects
+but none of the translations and rewrites the walk looks for, so a deny
+planned from one (OUTPUT or FORWARD) is refused for insufficient evidence
+(re-audit item 5). The nftables reader turns a `mangle` statement into a
+rewrite only when it identifies its target: an address or a destination
+port, or a `meta` or `ct` key (a mark, a priority, a conntrack mark, label,
+or zone). Any other target (another header field such as the DSCP, a raw
+payload offset, an extension header or TCP option) is an unknown statement
+(re-audit item 2). A route-changing write is a source or destination
+change, or a write of an identified non-address field (a mark changes the
+policy route; the others are counted with it); a destination port rewrite
+is not.
+
+| # | Limit | Decision |
+| --- | --- | --- |
+| 15 | The output path of an OUTPUT allow | Modelled: OUTPUT then POSTROUTING, decided at -180; every source for `host:self`; a route-changing write on OUTPUT refuses it |
+| 16 | A destination or source change before an OUTPUT deny | Fail closed: refused unless provably disjoint; ties evaluated in both orders |
+| 17 | Rerouting around ManyFW's output chain | Fail closed: an interface deny is refused by a reachable route-changing write before, at, or after -180 |
+| 18 | The conntrack state of a deny's traffic | Every state: the owner's conntrack scope restricts allows only |
+
+**15. The output path (modelled).** An OUTPUT allow's traffic crosses
+OUTPUT, then POSTROUTING (`paths_for(Output)`; chains on hooks the model does
+not place first, as everywhere), and is decided by ManyFW's chain on OUTPUT
+at -180: an OUTPUT chain at -180 or lower, or of unknown priority, runs
+before it (decision 1a: a rewrite there refuses the allow; for an allow,
+"before" is the stricter of the two orders a tie allows, so a tie is
+evaluated that way), every later one and POSTROUTING after it (decision 1b:
+a rewrite there widens its field). The traffic is the allow's protocol,
+ports, destination networks, output interfaces when it names them,
+conntrack scope, and destination route types other than `local`. Its
+sources: a `host:self` allow is emitted without a source match, so it is
+analysed for every source of its family (owner decision, audit item 9: a
+raw socket's choice, or `::` during duplicate address detection, is not one
+of this host's addresses); a `host:local-address:` allow for its address.
+A drop or reject anywhere on the path refuses it: an `accept` in ManyFW's
+chain ends only that chain. A `dnat`/`redirect` of its traffic on OUTPUT
+refuses it (decision 3), and so does any route-changing write of its
+traffic on OUTPUT, before or after -180 (audit and re-audit item 3): the
+kernel looks the route up again, and a policy route may then be `local`
+for the new destination, or for the unchanged one under a mark-selected
+table (TPROXY's `local default dev lo` setup); the packet would leave
+through `lo`, then cross PREROUTING and INPUT, a path this allow does not
+decide. Neither the policy rules nor every table's local routes are
+observed, so nothing rules that out; a rewrite to a known non-local address
+is refused too. On POSTROUTING no route lookup follows a write. Soundness:
+locally generated non-local traffic reaches only the OUTPUT and POSTROUTING
+hooks unless a route lookup after a write on OUTPUT makes it local, which is
+refused; every base chain on them is placed by hook and priority with
+ManyFW's at -180, and decisions 1-8 hold for any deciding chain. Docker's
+nat OUTPUT jump is guarded by the local destination type (`--dst-type
+LOCAL`, `fib daddr type local`), which the allowed traffic never has, so it
+never refuses an OUTPUT allow. The output interface is decided on OUTPUT and
+POSTROUTING for OUTPUT operations (it is opaque on every other chain, as
+before); the source address is the one the process chose up to the srcnat
+priority 100 on POSTROUTING. An OUTPUT rule to a `docker:` destination is
+refused by the planner (audit item 5), so none is analysed.
+
+**16. A destination or source change before the deny (fail closed).** An
+OUTPUT rule matches the destination the process addressed (ADR-0007 4.4
+places the chain before dstnat for that reason), and a `host:local-address:`
+rule the source it chose. What may run before ManyFW's chain (OUTPUT at
+priority -180 or lower, an unknown priority, an unplaced hook) can change
+them first: an OUTPUT deny's traffic is walked through those chains by the
+path model (main pass, every allow finding suppressed, a rewrite followed
+and widened round after round as for decision 13), and each statement it
+may reach that changes the destination is refused
+(`foreign_translation_bypass`): a destination translation to any target, a
+`redirect`, a destination address or port rewrite, an unknown statement
+(`queue`, NETMAP, an uncorrelated xtables target), or an unresolvable
+transfer. For a deny restricted to a source (`host:local-address:`), a
+source rewrite or translation of its traffic is refused too ("may change
+the source the process chose"; audit item 1); a `host:self` deny matches
+every source and is not concerned. One provably disjoint from the denied
+traffic (another port, protocol, destination network) is admitted. A chain
+at -180 itself, or of unknown priority or hook, may run before or after
+ManyFW's: it is evaluated in both orders (audit item 2), as here and as in
+decision 17. A translation *after* the chain (Docker's nat OUTPUT at -100,
+a foreign dstnat) is not a finding: it changes where an allowed packet goes,
+never what the deny matched, and a connection to a published port on one of
+this host's addresses leaves through `lo`, which no OUTPUT rule decides.
+The exception is decision 17. A listing that cannot be read as a whole
+refuses every OUTPUT deny. Soundness: by induction along the chains that
+may run before -180 in any of their possible orders, the deny sees the
+addressed destination and the chosen source unless one of the refused
+statements may have run on its traffic; the widening covers a rewrite whose
+result a later chain translates again.
+
+**17. Rerouting (fail closed).** The kernel reroutes a locally generated
+packet whose source, destination, or mark changed after routing
+(`ip_route_me_harder`: policy routing by source or mark included). Such a
+change (`ip saddr set`, `ip daddr set`, `meta mark set`, a destination or
+source translation, a write of another identified non-address field, an
+unknown statement) may move the packet to another output interface:
+
+- For an allow, such a write on OUTPUT is refused (decision 15). One on
+  POSTROUTING reroutes nothing; the output interface is still widened for
+  the rest of that chain and every chain that may follow.
+- A deny that names output interfaces (a `zone:` destination with
+  interfaces) matches the output interface ManyFW's chain sees. Before or at
+  -180 (and in a chain of unknown priority or hook), a route-changing write
+  its traffic may reach is refused: that the -180 chain then matches the
+  rerouted interface is a kernel assumption no evidence in this repository
+  establishes (re-audit item 7; the simplest sound choice until the KVM
+  suite proves it). Those walks start from every output interface, so a
+  write that matches the interface the traffic was first routed out of is
+  reached. After -180 (and at -180 or of unknown priority or hook, in their
+  later order), the walk covers every connection of the deny's protocol and
+  source, to any destination, port, and destination type, through any
+  interface (`lo` included: a connection to this host is accepted by the
+  chain before its rules, and a local-type-guarded DNAT after it, Docker's
+  nat OUTPUT, reroutes it onto a bridge; re-audit item 4); each route-
+  changing write, translation, or unknown statement there whose result may
+  be the deny's traffic (its destination and port after the statement) is
+  refused ("may reroute the traffic"). A mark of another port's traffic, or
+  a DNAT to another port, is not. On Docker hosts that makes every deny
+  naming the bridge of a published container's network a refusal.
+
+Soundness: an output interface changes after routing only through a
+reroute, which only those writes trigger; every chain that may run before
+ManyFW's is walked from every interface, and every one that may run after
+it from every connection whose rewritten result may be denied.
+
+**18. Every conntrack state for a deny (fail closed).** The owner-confirmed
+conntrack scope (`TRANSPORT_CONNTRACK_SCOPE`: new, established, related)
+bounds what an *allow* is analysed for. ManyFW's chains accept only
+established and related packets before their rules, so a deny decides
+`invalid` and `untracked` packets too: every deny's bypass walk (FORWARD and
+OUTPUT) starts from all five states (audit item 4). A rewrite or
+translation guarded by `ct state untracked` (after a `notrack`) or
+`invalid` is therefore a finding for a deny whose traffic it may reach.
+
+Negative tests (`crates/manyfw-core/src/backend/paths/tests/output.rs`,
+`crates/manyfw-cli/src/nft_apply/conflict_fixtures.rs`,
+`v2_output_rules_are_analysed_on_the_output_path_of_the_synthesized_hosts`,
+on Docker's synthesized native-nftables fixture with injected rules): an
+OUTPUT drop before or after -180 and a POSTROUTING drop refuse an allow
+(not its deny); drops on PREROUTING, INPUT, FORWARD, another port or network,
+or a local destination type do not; a drop of a source this host does not
+hold refuses a `host:self` allow (an IPv6 drop of `::` included) and not a
+`host:local-address:` one; an interface the allow does not name is
+disjoint; a mark set or a source rewrite on OUTPUT refuses the allow
+outright (with an INPUT drop: the mark-selected local route), one on
+POSTROUTING does not, nor one of another port's traffic; a raw OUTPUT rewrite, an OUTPUT DNAT of the allowed traffic,
+and a mangle rewrite to a local, loopback, unknown, or known non-local
+destination refuse; Docker's nat OUTPUT jump does not. A
+destination translation, a port rewrite, a redirect at -180, and a `queue`
+before the chain refuse a deny; a source rewrite at -300, at -180, or of
+unknown priority refuses a `host:local-address:` deny and not a `host:self`
+one; the same DNAT at -100, a redirect on PREROUTING, one of another port,
+and a foreign drop do not; an unanalysable listing does; a mark set on
+mangle, a source rewrite on mangle, a DNAT at -100 to the denied port, an
+unknown statement after the chain, a mark or source rewrite at -300, -200,
+-180 or of unknown priority (even one that marks only traffic routed out of
+another interface), and a local-type-guarded DNAT at -100 (Docker's shape)
+refuse a deny naming output interfaces and no other deny, while a DNAT to
+another port or a mark of another port's traffic after the chain do not; a
+`mangle` of a raw payload offset, the IP DSCP, or an extension header,
+parsed from nft JSON, refuses any OUTPUT deny, and a `meta mark` or `ct
+mark` write only one naming interfaces
+(`output_mangle_statements_are_parsed_then_judged_for_output_denies`); a
+flat projection refuses every deny
+(`an_output_deny_from_a_flat_projection_reports_insufficient_evidence`); an
+`untracked`-guarded port rewrite at -190 refuses a UDP OUTPUT deny (not the
+allow of the same traffic), and an `untracked`-guarded redirect on
+PREROUTING a FORWARD deny.
+
+Real captures (`v2_output_https_on_the_real_captures`, KVM run 47245246082:
+Docker in iptables mode, Docker in native nftables mode, UFW with Docker,
+firewalld with Docker), for a `host:self` OUTPUT rule of TCP 443: an allow
+and a deny to the remote IPv4 `cidr:203.0.113.0/24` are admitted on all
+four; an IPv6 deny to `cidr:2001:db8:5::/48`, `any`, `::ffff:0:0/96`, or
+`2002::/16` is admitted on all four; an IPv6 allow to those four
+destinations is admitted on both Docker captures; on firewalld it is
+admitted to `2001:db8:5::/48` and refused to `any`, `::ffff:0:0/96`, and
+`2002::/16`, which its `filter_OUTPUT` rejects (`::/96`, `::ffff:0:0/96`,
+6to4 ranges); on UFW it is refused to every destination, because
+`ufw6-before-output` drops packets with a type 0 routing header through an
+`rt` match this analysis cannot read (a possible conflict for all IPv6
+traffic). The synthesized Docker native-nftables, UFW, and firewalld
+fixtures
+(`v2_output_rules_are_analysed_on_the_output_path_of_the_synthesized_hosts`)
+admit the IPv4 allow and deny of HTTPS to `cidr:203.0.113.0/24` and carry
+the drop, rewrite, and translation negatives above that need injected
+foreign rules.
+
+### Schema v2 NAT (#65 stage 4)
+
+Schema v2 `[[nat]]` entries (ADR-0007 4.7; IPv4 only) are rules of
+ManyFW's own nat chains: `dstnat` on prerouting at -110 and `srcnat` on
+postrouting at 90. Each dnat or redirect derives a filter accept of the
+connections it translated (`docs/SPECIFICATION.md`, NAT). Decisions 1-18
+apply unchanged; decisions 19-22 govern ManyFW's own translations.
+
+| # | Limit | Decision |
+| --- | --- | --- |
+| 19 | ManyFW's own translations | Modelled exactly: its nat chains join the analysed ruleset as written |
+| 20 | The derived accept's traffic | Modelled: its own entry is its one expected rewrite (decision 9's model) |
+| 21 | Collision with a foreign translation, or a foreign nat chain at or before ManyFW's | Fail closed: refused when the foreign match may overlap, undecidable overlaps; an early nat chain refuses whatever it holds |
+| 22 | Own NAT past an own deny | Fail closed: an own dstnat overlapping an own INPUT deny, or an own FORWARD deny of the destination it diverts, refuses |
+
+**19. Own translations (modelled exactly).** For every planned operation
+set, the analysis adds ManyFW's nat chains to the foreign ruleset exactly
+as the layout writes them (the same rules, in the same order, a shifted
+port range one rule per port, each its matches then a literal translation
+of family IPv4), as an `inet manyfw` chain on prerouting at -110 and one on
+postrouting at 90 (a chain of that name a planner input carries is
+replaced). Every decision then treats them as any translation: an own
+dstnat that translates the traffic of an own INPUT or FORWARD allow is a
+conflict (decision 3; `ManyFW NAT entry <id>` is named, the remedy is the
+policy), an own srcnat a source translation (decision 1; `masquerade`
+produces one of this host's local sources when they are known, as for a
+foreign one). Soundness: the analysed chains are the written ones, so the
+model of every other decision holds for them as for any observed chain.
+
+**20. The derived accept (modelled, as decision 9).** A derived accept's
+traffic is its entry's match before ManyFW's dstnat chain (the sources and
+input interfaces, the original destination: the entry's networks, for
+`host:self` this host's IPv4 addresses observed at planning, every address
+for `any`, the original ports, the local destination type for
+`host:self`) and the translated tuple after it (the dnat target, a
+redirect's delivery: the same planned addresses, and the translated ports;
+a redirect's or a local target's destination is local, a forwarded one's
+never). The emitted accept names exactly these destinations (`ct original
+ip daddr`, `ip daddr`; #65 stage-4 audit, H2), and Apply rechecks the
+planned addresses live, so the analysed traffic is the admitted traffic;
+its ports are bound pair by pair (one rule per pair; the class keeps the
+port sets, a sound over-approximation). Its own entry's rules, run from ManyFW's dstnat
+chain on prerouting, are its one expected rewrite: chains before -110 see
+the original tuple, chains after it, FORWARD, INPUT, and POSTROUTING the
+translated one, a chain at -110 or of unknown priority both. Only the
+remote path is analysed: the accept matches `ct status dnat` connections
+ManyFW's prerouting chain translated, which locally generated traffic never
+takes (NAT of locally generated traffic is out of scope). Every other
+translation keeps decisions 1 and 3; in particular an earlier own entry
+whose match overlaps diverts part of the accept's traffic and refuses it.
+Soundness: the argument of decision 9, with the expected rewrite at a
+known priority (-110, never assumed), its pre-image the original tuple the
+main pass follows, and the accept never admitting a destination outside
+the analysed ones.
+
+**21. Collisions (fail closed).** A dstnat entry collides with every
+foreign destination translation (`dnat`, `redirect`, xtables `DNAT`,
+`REDIRECT`, `NETMAP` read through a correlated dump) that may match its
+protocol and a port of its own, in any chain on any hook (Docker's OUTPUT
+DNAT included), whatever addresses or interfaces either names: only a
+family, protocol, or destination port match that provably excludes them
+rules a rule out. A srcnat entry collides with every foreign `snat` or
+`masquerade` whose match may overlap its own: the family, protocol, port,
+source and destination addresses, and input and output interfaces are
+compared; any other match overlaps. The matches considered are those of the
+rule before its statement (after a field rewrite in the rule, later matches
+never rule it out); a transfer into the rule's chain is not subtracted (a
+sound over-approximation). An unknown statement, a verdict map with one, a
+transfer to an unobserved chain, an unreadable listing, and a flat
+projection count as collisions (`own_translation_collision`). A foreign
+nat base chain on prerouting at a priority at or below -110 (a dstnat
+entry), or on postrouting at or below 90 (a srcnat entry), collides
+whatever rules it holds (owner decision, #65 stage-4 audit, M1): a lower
+priority takes the connection's first NAT mapping, an equal one runs in an
+unspecified order, and a rule added there later would win silently; a
+chain whose type (read from the listing; an xtables table's chains are its
+table's type) or priority is unknown counts. Soundness: ManyFW's
+translation runs first and wins against every later chain, so any foreign
+translation that may see the same connection would be shadowed, and no
+earlier one is admitted; refusing every one that is not provably disjoint
+never admits a shadowed one or a race.
+
+Docker's publications are the same kind of collision, read from Docker
+rather than the ruleset (the NAT Docker rule, planner and Apply: a dstnat
+of a port Docker publishes, whatever the mechanism, or to a container
+address or Docker network). It needs Docker observed completely, except
+that a gap of unidentified containers alone (only `IdentityUnresolved`
+diagnostics and limitations, networks observed completely) does not count
+(decided 2026-12-07 by the coordinator under the owner's delegation).
+Soundness: the rule reads publications, container addresses, and networks,
+never identities; an unidentified container's are read like any other's,
+and every failure to read them is a diagnostic of its own that still
+refuses, so the containers the rule checks are every container there is.
+
+**22. Own NAT past an own deny (fail closed; owner decision, #65 stage-4
+audit, H1).** ManyFW's dstnat chain runs on PREROUTING, before its INPUT
+and FORWARD chains decide: a deny of the original destination or port
+would see the translated one, and the derived accept would admit the
+traffic. A plan is refused (`own_translation_bypass`) when a dstnat
+entry's original match (its sources, input interfaces, destination:
+`host:self` this host's local sources, every address when unknown;
+protocol; ports) may overlap an own INPUT deny or reject (its sources,
+interfaces, destination: networks, its address, or this host's local
+sources; protocol; ports), or an own FORWARD deny of a destination network
+the entry diverts. A deny of the translated traffic is not refused: it
+precedes the derived accept and wins. A FORWARD drop of a Docker
+publication matches the conntrack original, which an own translation
+keeps, and is not diverted. The deny-bypass walk of decision 13 also
+includes ManyFW's own dstnat chain (an own redirect, or dnat to a local
+address, of a FORWARD deny's traffic is reported there too). Soundness:
+every packet a ManyFW deny names that ManyFW's own translation may change
+before the deny is in an overlapping entry's match; refusing every
+overlapping pair leaves each admitted deny to see its traffic unchanged by
+ManyFW.
+
+Negative tests (`crates/manyfw-core/src/backend/tests/nat.rs`,
+`crates/manyfw-cli/src/nft_apply/conflict_fixtures.rs`): a foreign drop of
+the translated tuple on FORWARD, a raw drop of the original tuple at -300,
+and a foreign FORWARD drop policy refuse a derived accept, while a drop of
+the original tuple at -100, of another target, or of another port do not;
+an own dnat of an own INPUT allow's port and two overlapping own dstnat
+entries refuse; an own redirect of an own INPUT deny's port, an own dnat
+diverting an own FORWARD deny's network, and an own dnat of an own INPUT
+deny's port refuse, while a deny of the translated port, of another
+protocol, or of another network do not; a foreign nat chain at prerouting
+-150 or -110 (or of unknown type at -300) refuses a dstnat entry and one at
+postrouting 50 or 90 a srcnat entry, one at -100 or 100, a filter chain at
+-300, or one on the other hook do not; a `host:self` redirect refuses
+without this host's addresses observed completely, and a raw drop of
+another address is disjoint from its original destination; a foreign dnat or redirect of the same protocol and port,
+an opaque port match, and an unknown statement collide with a dstnat
+entry, another port, protocol, or family does not; an overlapping,
+negated-but-not-covering, undecidable, or unrestricted foreign masquerade
+collides with a srcnat entry, Docker's masquerade of its own subnet does
+not; a flat projection and an unanalysable listing collide; an own
+redirect of a FORWARD deny's traffic refuses the plan, of another port it
+does not.
+
+Real captures (`v2_nat_on_the_real_captures`, KVM run 47245246082): a
+dstnat of Docker's published tcp 18081 collides with Docker's own DNAT on
+both Docker captures (iptables-nft, read through the dump, and native
+nftables) and with nothing on the others; a dstnat of another port collides
+with nothing anywhere; a masquerade of a VPN subnet is admitted on all six
+and one of every source collides with Docker's masquerade; the accept of a
+forwarding dnat meets the captured `filter FORWARD` drop policy (and on
+firewalld the `DOCKER` chain's drop) and is refused until that traffic is
+accepted in `DOCKER-USER`; a redirect's INPUT accept is admitted except on
+UFW (its INPUT drop policy) and firewalld (its undecided input policies).
+`v2_nat_collides_with_a_foreign_nft_dnat_on_a_real_capture` injects a
+foreign nft dnat of the entry's port into the native-nftables capture.
+
+### Schema v2 `docker:` sources (#65 stage 5)
+
+A schema v2 rule from a `docker:` identity (ADR-0007 4.6; allow-only) is
+planned on INPUT (to a `host:` destination) or FORWARD (to a `cidr:`/`zone:`
+one, plus INPUT where the destination may be delivered locally, as every
+`cidr:`/`zone:` destination). Its match is the planned networks' bridges
+(`iifname`), their subnets (`saddr`), and an owned set whose elements
+docker-sync maintains (`saddr @docker_src_…`). Decisions 1-22 apply
+unchanged, and the analysis takes the source as the planned subnets and
+bridges: every element docker-sync may add lies inside them, so that class
+is a sound superset of the admitted traffic (a foreign drop of any address
+of the subnet refuses the allow, though no container holds it yet).
+
+| # | Limit | Decision |
+| --- | --- | --- |
+| 23 | Locally generated traffic and a `docker:` source INPUT allow | Modelled: the local-origin path cannot reach it |
+
+**23. A `docker:` source's local-origin path (modelled).** Decision 2 puts
+OUTPUT and POSTROUTING on the path of every INPUT allow whose sources may be
+this host's: a planned Docker subnet always holds the bridge's gateway, an
+address of this host, so Docker's own masquerade of the subnet on
+POSTROUTING refused every such allow on every captured Docker host (decision
+1, the local path's source translation). A `docker:` source INPUT allow
+matches only its planned bridges by exact name, never `lo`, and locally
+generated traffic delivered to this host is looped back through `lo`: its
+INPUT ingress interface is `lo`, so the allow never matches it and the
+local-origin path is not analysed for it. The remote path (PREROUTING, then
+INPUT, arriving on the bridge) is analysed as for any allow. Soundness: a
+packet a local process sends to a local address takes the local route, whose
+device is the loopback device, and is received with that device as its
+input interface; VRF devices, which change that, are outside the supported
+scope (decision 4). The refinement is scoped to `docker:` sources (the shape
+this stage adds); a `zone:` with the same subnet and interfaces keeps
+decision 2 as before.
+
+Real captures (`v2_docker_sources_on_the_real_captures`, KVM run
+47245246082, docker0's `172.17.0.0/16` as the source): Docker's masquerade
+no longer refuses an INPUT allow; one to `host:self` passes Docker's
+per-container raw PREROUTING drop (disjoint once the host's local delivery is
+known, below) and still meets UFW's INPUT policy; one to the guest's
+`host:local-address:` passes every Docker capture; container egress to a
+remote network passes the iptables captures and meets the native capture's
+iptables-nft FORWARD drop policy.
+
+KVM run 47891106193 (a second Docker bridge `mfw-src0` next to `docker0`)
+refused container egress: Docker's `-A DOCKER ! -i docker0 -o docker0 -j DROP`
+matches traffic in from `mfw-src0` out through `docker0`, and an allow that
+left the output interface open could match it. The FORWARD allow of a
+`docker:` source now excludes every Docker bridge as output interface
+(`oifname != { ... }`), which the analysis reads as the allow's output
+interfaces (`v2_docker_source_egress_from_a_second_bridge_on_the_real_captures`,
+with Docker's rules for the second bridge added to the real iptables
+captures): container egress passes, the unexcluded shape is refused with
+that drop, and a foreign drop on the uplink, on the bridge as input
+interface, or on the destination still refuses
+(`v2_docker_source_egress_still_meets_genuinely_matching_foreign_drops`).
+
 ### What remains
 
 - Decision 4: re-injection and local delivery outside the local routing
   table are not modelled.
 - The two owner-confirmed scope decisions above: a foreign drop of `invalid`
   or `untracked` TCP/UDP packets, and traffic sent from a non-local (non-host) source
-  address, are outside the analysis.
+  address, are outside the analysis of an allow (a deny's bypass analysis
+  covers every conntrack state, decision 18; a `host:self` OUTPUT allow
+  every source, decision 15).
 - Unmodelled read-only matches (`ct status`, `fib` other than the
   destination type, `meta mark`, set lookups, `oifname`, ICMP types, source
   ports, `ip6 nexthdr`) are undecided, so a drop or reject behind them is a
@@ -433,13 +1011,16 @@ and no-op statements is skipped whatever it matches.
   extensions are unknown: Docker's DNAT targets and UFW's matches then
   refuse.
 - An allow that names no destination address is a possible conflict with
-  any foreign drop on a specific destination (Docker's per-container raw
-  drop), and loopback-sourced traffic is not tied to the loopback device, so
+  any foreign drop on a specific destination that this host may deliver to
+  (or when its local delivery is not observed completely); Docker's
+  per-container raw drop of a container address is disjoint from it, and
+  loopback-sourced traffic is not tied to the loopback device, so
   an allow from `127.0.0.1` that names no interface reaches UFW's and
   firewalld's later drops.
 - Source translation on the local path refuses an allow whose restricted
   source overlaps the translated subnet and includes an address of this host
-  (an allow from Docker's bridge subnet, which holds `172.17.0.1`).
+  (an allow from Docker's bridge subnet, which holds `172.17.0.1`), except a
+  `docker:` source INPUT allow (decision 23).
 - Older planner inputs carry flat rule observations only; they are lifted
   into one base chain per rule with rewrites unobserved. Destination, port,
   and interface matches outside the deciding hook never rule a rule out, and
@@ -471,7 +1052,8 @@ drops by UFW's INPUT policy; 9 possible drops on the firewalld host, behind
 its undecided `ct status dnat` accept or its IPv6 reverse-path filter; 2
 possible drops on the UFW host for allows that name no destination; 9
 possible drops on the Docker hosts, its per-container raw drop for allows
-that name no destination; 2 UFW IPv6 allows behind the unverified `rt`
+that name no destination (measured before the local-delivery rule above,
+which makes that drop disjoint); 2 UFW IPv6 allows behind the unverified `rt`
 match; and 4 bridge-subnet allows refused by source translation on the
 local path (decision 1), the only refusals a fail-closed decision causes
 alone. Without a correlating iptables-nft dump, the pre-image check also
@@ -490,7 +1072,7 @@ targets are then unknown.
 
 - Making a ManyFW allow override a foreign drop by modifying, removing, or reordering foreign rules.
 - Any iptables execution backend or fallback.
-- FORWARD allow rules, FORWARD default-drop policies, ManyFW NAT enforcement, OUTPUT enforcement.
+- FORWARD allow rules, FORWARD default-drop policies, ManyFW NAT enforcement, OUTPUT enforcement (as scoped here; schema v2 plans them since #65 stages 2-4, decisions 9-22).
 - Writing to DOCKER-USER or Docker-owned nftables tables.
 - Historical (multi-version) rollback UX; this spec only produces the versioned JSON artifacts it will need.
 - Tailscale support (tracked separately) and production authorization.

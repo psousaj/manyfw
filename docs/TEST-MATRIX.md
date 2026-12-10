@@ -416,6 +416,78 @@ critical scenario is `Failed`, `Skipped`, or `NotApplicable`. The release
 workflow does not run these suites or infer eligibility from build or smoke
 success. No workflow in this repository applies host firewall rules.
 
+### Production recovery shards
+
+The `production-recovery` suite takes one 36.6 minute job when run as a single
+guest (KVM run 48314833973: setup 0.5 min, guest boot and Docker 1 min, build 2
+min, scenarios 33 min), so CI runs it as parallel shards, each a separate job on
+its own fresh disposable guest. The shard plan is
+`tests/integration/kvm/lib/production_recovery_shards.py`, read by the suite
+(which stages a guest runs, and which marks its release gate reports), by the
+workflow matrix, and by `issue24-acceptance.py`; the contract tests
+(`test_production_recovery_shards.py`) pin that the shards partition the
+suite's critical list exactly, that every stage runs and keeps the suite's
+order, and that the shards agree with the suite and the gate.
+
+| Shard | Scenarios | Covers |
+| --- | --- | --- |
+| `core` | 27 + `no_global_or_table_flush` | The issue #24 baseline: reboots (before Apply, during Applying, Verifying and confirmation, pending, non-empty checkpoint), partial and ambiguous commits, CLI and submitter kill, SSH loss, supervisor retry and loss, corrupt checkpoint/store, arm mismatch/missing/orphan, wrong and expired token, wall-clock rollback, confirmation, IPv4/IPv6 loopback |
+| `docker-forward-rollback` | 9 + `no_global_or_table_flush` | Docker's native nftables mode (`docker_native_nftables`): FORWARD packet drops v4/v6, IP change, timeout rollback and CLI kill; then Docker's iptables mode: timeout rollback, so `rollback_timeliness` (which states that both timeout rollbacks met the guest-clock bound) is owned by the guest that ran both |
+| `docker-forward-recovery` | 20 + `no_global_or_table_flush` | Docker iptables baseline (`docker_iptables`, `docker_forward_drop_iptables`); native nftables mode: container churn, `forward-check` drift, reboot restore, schema v2 FORWARD default and wildcard; iptables mode: IP change, drift, schema v2 FORWARD default and wildcard |
+| `v2-output-nat-coexistence` | 22 + `no_global_or_table_flush` | Schema v2 OUTPUT and NAT, issue #55 conflict analysis (Docker published port, foreign drop, UFW, firewalld), external-manager divergence, readable iptables-legacy, UFW and firewalld coexistence and reload |
+| `v2-docker-source` | 10 + `no_global_or_table_flush` | Schema v2 `docker:` sources and docker-sync: timeout and checkpoint rollback, recreate/readdress/reuse, daemon stop, service stop and kill expiry, the healthy-watcher minute-long probe, never-deletes, and the namespace chain (about a minute more, so this shard runs about as long as `core`) |
+| `observed-apply` | 5 + `no_global_or_table_flush` | Observed Apply (#65 stage 6): the product observes the host itself, with a policy file and no harness bundle builder. A bare host (Docker disabled and the guest rebooted, so the ruleset is empty) for `plan -f --observe`, `apply -f` with a confirmation and a rollback at the deadline, and `apply -f --dry-run`; then a `docker run -p` published service in Docker's iptables and (inside the native bracket) native nftables modes, with an unlabelled publishing container. About 6 minutes. It starts from a fresh guest with no baseline plan, because its bare-host scenarios need an empty ruleset |
+
+Every scenario and assertion runs exactly as in the single-guest suite
+(`run-suite.sh production-recovery` without a shard still runs every stage in
+one guest). A shard sets up inside its own guest everything its scenarios need:
+a fresh guest with Docker, the candidate binary, the recovery supervisor and
+the nft shim, then (for every shard but `core` and `observed-apply`) an Apply and confirmation of the
+suite's v1 baseline plan, which the monolithic run's earlier scenarios leave in
+place and the later ones plan against or restore; the three shards that use
+Docker's native nftables mode each switch to it and restore it themselves
+(`docker_native_nftables` is marked by one of them). `no_global_or_table_flush`
+is marked by every shard, because each guest's own nft batch log is validated.
+Scenario order inside a shard is the suite's order, and the plan keeps together
+what depends on it (`rollback_timeliness` with both timeout rollbacks; a
+`native-*` stage with its Docker-mode bracket).
+
+Evidence is assembled per shard and accepted only as a union. Each shard's
+artifact is `kvm-evidence-production-recovery-<shard>-<sha>`, holding its own
+`status.tsv`, `issue24-release-gate.json` (which names its `shard` and reports
+exactly the marks it owns), `metadata.txt` (`recovery_shard`, commit, binary
+hash), `source-manifest.json`, `installed-binary.sha256` and `vm-down.log`.
+`issue24-acceptance.py` takes the evidence directory of every shard
+(`RECOVERY_DIR... PACKET_DIR OUTPUT_JSON`, or `--recovery-only` for the
+recovery suite alone) and passes only when all of these hold: every shard of the
+plan is present once (an unsharded run stands alone and is never mixed with
+shards); each shard's guest was destroyed, its gate is `recovery_eligible`, and
+every mark it owns is `Passed` in both `status.tsv` and the gate; the shards
+together own every scenario the contract requires; all shards report the same
+candidate commit (and the one given with `--expected-commit`), the same binary
+hash, the same production source manifest, and an installed guest binary equal
+to it. A missing, failed, incomplete or foreign-commit shard blocks the receipt.
+The workflow's `kvm-production-recovery-evidence` job runs
+`issue24-acceptance.py --recovery-only --expected-commit "$GITHUB_SHA"` over the
+shard artifacts of the run (even when a shard job failed or never started) and
+keeps its receipt as `kvm-receipt-production-recovery-<sha>`. Offline coverage:
+`AcceptanceTests.test_sharded_recovery_evidence_is_accepted_as_a_complete_union`
+and its siblings in `test_issue24_acceptance.py`.
+
+Measured breakdown of run 48314833973 (one job, 36.6 min; UTC, from the job
+log's timestamps and the timestamps inside the evidence; the suite did not
+record per-scenario times): runner setup 0.5 min; guest boot 0.3 min; Docker
+provisioning in the guest 0.7 min; release builds and install 1.9 min; issue #24
+baseline scenarios 6.8 min; Docker iptables and non-empty reboot 0.8 min;
+native-nftables mode with the Seam 3 scenarios 9.8 min (the CLI-kill one 3.3
+min of it, which is mostly its fixed delay) and the iptables ones 3.2 min;
+schema v2 OUTPUT and NAT about 4.2 min; `docker:` sources 6.2 min (expiry waits
+of up to 150 s each, and the 70-second continuous probe); issue #55, manager
+divergence, iptables-legacy, UFW and firewalld 1.6 min; evidence upload 5 s.
+Image pulls cost 3 s (`python:3.12-alpine`, once). Expected wall time of the
+sharded suite is the longest shard, about 7.5 min of scenarios plus about 3 min
+of setup, so about 10 to 11 min, against 36.6.
+
 ## nftables-only backend final candidate evidence (2026-12-03)
 
 Candidate `6fffc212c220089ed8cc38f09417bb96602f13bf`, default build, hosted-runner run
@@ -512,7 +584,7 @@ Apply proves the allow is effective before it is confirmed.
 
 | Scenario | Proves | Status |
 | --- | --- | --- |
-| `issue55_docker_published_allow_applies` | Docker in iptables mode with a published port (`--publish 18081:8080`, DNAT verified in `iptables-save -t nat`): an INPUT allow on another port (tcp/22) applies, a new SSH connection passes it under default deny, and foreign nftables and Docker iptables state are unchanged | Passed (47245246082, `af6fb0c`) |
+| `issue55_docker_published_allow_applies` | Docker in iptables mode with a published port (`--publish 18081:8080`, DNAT verified in the nat section of `iptables-save -c`): an INPUT allow on another port (tcp/22) applies, a new SSH connection passes it under default deny, and foreign nftables and Docker iptables state are unchanged | Passed (47245246082, `af6fb0c`) |
 | `issue55_docker_published_port_allow_refused` | An allow for the published port itself is refused before mutation (`translates the allowed traffic to`), owned table unchanged | Passed (47245246082, `af6fb0c`) |
 | `issue55_foreign_drop_refuses_allow` | A guest listener on tcp/65436 is reached from the host through a temporary QEMU `hostfwd` (the guest sees the SSH peer as source). With a foreign `inet` input chain dropping tcp/65436 (the listener confirmed still listening) the connection is refused or times out, and the allow for it is refused before mutation (`conflicts with foreign rule table issue55_foreign chain input hook Input priority 0`), owned table unchanged; after the foreign table is removed the same allow applies under a ManyFW default deny (the bundle allows tcp/22 and tcp/65436 from the SSH peer, so SSH stays allowed) and the listener is reached before confirmation, so the allow itself admits the traffic | Passed (47245246082, `af6fb0c`) |
 | `issue55_ufw_permitted_allow_applies` | UFW active over iptables-nft (`default deny incoming`, `allow 22/tcp`): an allow UFW also permits applies and a new SSH connection passes it under default deny. | Passed (47245246082, `af6fb0c`) |
@@ -547,3 +619,733 @@ sources), `crates/manyfw-cli/src/nft_apply/conflict_fixtures.rs` (the
 synthesized rulesets in `nft_apply/fixtures/conflicts/`, for shapes the
 captures lack) and `crates/manyfw-core/src/backend/paths/tests.rs`.
 
+
+## Issue #65 stage 2: schema v2 INPUT and FORWARD (development evidence on `a17d536`)
+
+**Development evidence (2026-12-07):** all six suites passed on `a17d536`
+(run [47832348314](https://github.com/psousaj/manyfw/actions/runs/47832348314)),
+including every scenario below in both Docker modes. `869b873` changed only
+the analysis (unit-tested), and stage 3 bumped the recovery semantics to
+`chains-v5`, so acceptance still needs the final candidate run.
+
+ADR-0007 requires candidate-bound KVM evidence for every stage. Stage 2
+(chain derivation, FORWARD allows and default, connection state) adds the
+scenarios below. They are registered (`issue24-acceptance.py`:
+`V2_FORWARD_RECOVERY` and the packet case `routed-destination-cidr-forward-allow`;
+the contract labels stay `issue24-linux-packets-v5`/`-v4`, and a report
+without them fails acceptance). They passed with the later stages in KVM run
+48420781855 (12856be) and run 48424360921 (b06c1a2), all suites and all six
+production-recovery shards; an earlier candidate's pass does not satisfy
+acceptance, and the changes after b06c1a2 (below) need a re-run.
+
+| Scenario | Suite | Proves | Status |
+| --- | --- | --- | --- |
+| `routed-destination-cidr-forward-allow` | packet-verdicts (`m24target` routed namespace) | A v2 `zone:` (192.0.2.2/32) to `cidr:198.51.100.0/24` TCP 65434 FORWARD allow under the v2 deny default: the allowed flow is routed (and masqueraded by the namespace's own NAT); another source, UDP, and another port are dropped by the forward default; INPUT left open still admits; rollback restores the checkpoint and every positive control | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_forward_default_docker_allow_{nftables,iptables}` | production-recovery | A v2 policy (deny default; management SSH from 10.0.2.2 allowed on INPUT; the published service allowed for 198.18.51.2): the planned source reaches the published port, 198.18.51.3 is dropped by the forward default, before and after confirmation over new SSH connections; container egress (container to the client namespace) and container-to-container traffic on the same network keep working; the owned forward chain has the v2 layout and names the container bridge; foreign nftables and iptables state unchanged | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_forward_default_rollback_{nftables,iptables}` | production-recovery | An unconfirmed v1 plan replaces the confirmed v2 table (its checkpoint passes the v2 restore grammar) and rolls back at its deadline to exactly that table, which is effective again | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_forward_default_reboot_restore_{nftables,iptables}` | production-recovery | Reboot during a pending Apply restores the v2 checkpoint exactly, forward chain included; once Docker and the containers are back the allow, the default, egress, and container-to-container traffic hold | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+
+Local coverage: planner (`crates/manyfw-core/src/backend/tests.rs`, `v2_*`
+and the goldens `v2-forward-cidr-deny-default`,
+`v2-docker-allow-deny-default`), the v2 owned-table layout and Apply/
+forward-check revalidation (`crates/manyfw-cli/src/nft_apply/tests_v2.rs`),
+forward-path conflict analysis over the captured Docker, UFW, and firewalld
+rulesets (`conflict_fixtures.rs`, `v2_*`), dry-run parity
+(`crates/manyfw-cli/src/dry_run/tests.rs`), Docker network discovery
+(`crates/manyfw-core/src/docker/tests.rs`,
+`crates/manyfw-cli/src/docker_engine/tests.rs`), and the `docker-forward-bundle`
+producer per Docker mode over the captured hosts
+(`crates/manyfw-test-harness/tests/docker_forward_producer.rs`).
+
+The audit fixes change the schema v2 owned-table layout, so the stage-2
+recovery semantics were `publication-v1+fence-v1+chains-v4` (stage 2 before the
+audit, cd30296, was `chains-v2`; 53200fe was `chains-v3`, before a v2 allow could
+exclude its DNAT's ingress bridge; stage 3 made it `chains-v5`, below): evidence from runs of earlier builds, such as
+KVM runs 47397801725 and 47427430224, does not cover this layout, and their
+pending records are not recovered automatically by it
+(`recovery_semantics_mark_the_stage_two_audit_boundary`).
+
+Stage-2 audit regressions (2026-12-04), each with negative tests:
+
+| Finding | Tests |
+| --- | --- |
+| Host-network `docker:` allow refused | `v2_docker_allow_to_a_host_network_container_is_refused`, `v2_structure_refuses_an_input_allow_to_a_docker_destination` |
+| Published allow matches the translated target, needs its bridge; drift refuses | `v2_docker_allow_matches_its_translated_target_not_the_bridge_alone`, `v2_docker_allow_drift_refuses_apply_and_is_forward_check_drift`, `v2_docker_allow_is_a_forward_allow_naming_the_container_bridge` |
+| Expected DNAT by verified identity and priority | `v2_another_dnat_to_the_same_target_is_not_the_expected_rewrite`, `v2_same_target_dnat_from_a_nonlocal_original_destination_is_refused`, `v2_dnat_priority_is_the_verified_base_chain_priority`, `dockers_own_mapping_for_the_publication_does_not_conflict` (`manyfw-linux`) |
+| Bridge exemption correlated with links, ifindex bound, live `lo`-only check | `v2_forward_exemption_requires_each_bridge_to_correlate_with_its_link`, `apply_revalidates_the_planned_container_bridges_and_their_links` |
+| Protocol and source families intersected | `protocol_and_source_families_are_intersected_before_planning` |
+| INPUT derivation from local delivery, rechecked at Apply | `v2_input_derivation_follows_local_delivery_not_local_sources`, `apply_refuses_a_plan_whose_input_derivation_is_stale`, `local_delivery_adds_broadcast_multicast_and_anycast_to_the_local_sources` (`manyfw-linux`) |
+| Producer projects only proved facts (per Docker mode) | `v2_allow_producer_inputs_are_applicable_in_both_docker_modes`, `v2_allow_producer_inputs_need_every_proved_fact`, `a_leftover_iptables_forward_drop_policy_still_refuses_the_native_allow`, `v1_plans_keep_the_hook_priority_gates` |
+| v2 checkpoint grammar order and default pairs | `v2_checkpoint_grammar_enforces_the_emitted_order_and_default_pairs` |
+| Network revalidation by consumption | `network_only_drift_refuses_only_plans_that_consume_networks` |
+| forward-check verifies v2 bindings | `forward_check_verifies_the_v2_bindings` |
+| Capabilities of generated operations | `v2_generated_operations_require_conntrack_and_interface_matching` |
+| Publications a deny default closes | `v2_deny_default_lists_the_publications_it_closes` |
+
+Stage-2 re-audit regressions (2026-12-04), each with negative tests:
+
+| Finding | Tests |
+| --- | --- |
+| Wildcard DNAT needs a local-destination-only proof | `local_destination_proof::*` (`manyfw-linux`: guarded child chain accepted, unguarded direct base-chain rule and unguarded extra jump refused, iptables `--dst-type LOCAL`), `v2_a_wildcard_dnat_without_its_local_destination_proof_is_not_expected` |
+| NAT verification and translation search on one capture | `single_capture::*` (`manyfw-linux`: listing changed between reads, a nat dump that no longer lines up, replay without further firewall reads) |
+| Unreadable statements keep the chain-ordering gates | `an_unreadable_rule_keeps_the_gates_for_a_deny_only_v2_plan`, `unreadable_statements_are_not_opaque_predicates`, `apply_refuses_unordered_foreign_chains_on_an_unreadable_live_ruleset` |
+| v1 ICMPv6-from-IPv4-only-zone refusal (documented exception) | `v1_icmpv6_from_an_ipv4_only_zone_is_refused_as_a_safety_exception` |
+| Drops keep the same-target reading; v2 allows are strict | `same_target_translations_refuse_allows_but_not_drops`, `by_target_and_identity_readings_differ_only_for_same_target_rules` |
+| Whole deny layout in v2 checkpoints | `v2_checkpoint_grammar_requires_the_whole_deny_layout` |
+| Live network attachment of allow targets | `v2_docker_allow_drift_refuses_apply_and_is_forward_check_drift` |
+| Closures by first-match rules; publication inventory at Apply | `closures_follow_the_effective_first_match_forward_rules`, `a_publication_added_after_planning_refuses_a_default_only_plan` |
+| Foreign-drift warning only for plans that observed foreign rules | `foreign_drift_is_reported_only_for_plans_that_observed_foreign_rules` |
+
+`v2_forward_default_docker_allow_{nftables,iptables}` also records hook
+traversal per probe: a harness-only `issue65_trace` table marks each probe's
+own packet tuple with nftrace (the planned source to the published port,
+the container's egress to the planned source's listener, the peer to the
+service container), and `evidence/check-hook-trace.py` reads
+`<name>-hook-trace.txt` (`nft monitor trace`), associates each trace with
+its probe by tuple, and requires that probe's own verdict: the published
+service accepted by ManyFW's FORWARD allow rule, and egress (its own tuple,
+container to the planned source's port 18090, never a reply from the
+service port; routed, so always through the IP hooks) accepted by the
+exemption arriving on the container bridge. The peer's container-to-container
+probe on the same bridge must connect, and is judged by the guest's bridge
+netfilter, recorded per Docker mode in `<name>-bridge-netfilter.txt`
+(`br_netfilter` loaded, `bridge-nf-call-iptables`/`-ip6tables`): with it on,
+a trace accepted by the exemption is required (none fails); with it off, a
+probe without a trace is recorded as "not routed through IP hooks" (a trace
+there is judged as with it on). No probe packet may be dropped by ManyFW.
+Its result, with that judgement, is `<name>-hook-trace-check.txt`;
+`test_hook_trace.py` covers the checker, every combination of the setting
+and a peer trace included. KVM run 47433417009 (99509e5, native nftables
+mode) showed bridge netfilter off: the peer's probe connected without
+crossing the IP hooks.
+
+Stage-2 third audit regressions (2026-12-04):
+
+| Finding | Tests |
+| --- | --- |
+| A failed legacy table-name read replays as a failure | `a_failed_legacy_table_read_is_replayed_as_a_failure`, `a_denied_legacy_table_read_refuses_apply_and_is_unknown_to_forward_check` |
+| The wildcard proof covers every transfer, recursively | `every_indirect_transfer_to_the_dnat_chain_must_be_accounted_for`, `every_iptables_transfer_to_docker_must_be_a_guarded_hook_jump`, `v2_an_unaccounted_transfer_to_the_wildcard_dnat_chain_is_not_verified` |
+| One nat dump, correlated by ordered predicates | `nat_correlation::*` (the six real captures correlate; equal-count replacement, reordering, changed guard, chains in one view only refused), `a_dump_that_does_not_line_up_with_the_listing_is_an_inconsistent_capture`, `a_real_docker_iptables_host_is_captured_consistently`, `iptables_wildcard_publications_need_the_local_address_type_guard` |
+| An input deny default needs the whole FORWARD tail | `v2_checkpoint_grammar_requires_the_whole_deny_layout`, `v2_typed_admission_requires_the_forward_tail_of_a_deny_default` |
+| Drop-only ordering carve-out is v1's | `an_unreadable_rule_keeps_the_gates_for_a_v2_allow_default_drop_plan` |
+| Closure list bound into backend admission | `the_closure_inventory_is_revalidated_inside_backend_admission` |
+| Closures per attachment, in emitted order | `closures_use_one_attachment_at_a_time_and_the_emitted_rule_order` |
+| The producer verifies every owned object | `an_unexpected_owned_object_is_refused` |
+
+Stage-2 Opus audit regressions (2026-12-04):
+
+| Finding | Tests |
+| --- | --- |
+| H1: a local translation before FORWARD bypasses a v2 `cidr:`/`zone:` deny | `a_local_destination_translation_before_forward_bypasses_a_cidr_deny` (transparent proxy, DNAT to a local address / AnyIP route / loopback, unknown local addresses, NETMAP, legacy, through a jump; another port or destination network admitted; another interface refused, VRF), `v2_a_transparent_proxy_before_forward_refuses_a_cidr_deny` (iptables-nft `REDIRECT` at Apply) |
+| N1: the dump read again at the end of the capture | `a_dump_that_changes_between_reads_is_an_inconsistent_capture` (in-place replacement refused, counter-only change admitted) |
+| N2: v2 rule operations in planner order | `v2_rule_operations_out_of_planner_order_are_refused` |
+| N3: the verifier's reason in the refusal | `the_verifier_reason_is_carried_into_the_refusal` |
+| Wildcard allows: the DNAT's excluded ingress bridge | `wildcard_allow::*` (`manyfw-linux`: the real captures verify for an allow in both modes and stay unverified for a drop or another bridge; excluding the uplink or another network's bridge refused; unknown local routes keep the native wildcard unverified), `the_v2_allow_excludes_the_ingress_its_dnat_excludes_in_both_modes`, `an_allow_from_only_the_excluded_bridge_is_refused`, `v2_allow_excluding_its_bridge_is_emitted_and_restorable`, `a_live_dnat_excluding_other_ingress_than_the_allow_is_drift`, `v2_wildcard_allow_excluding_its_bridge_passes_the_real_iptables_host` |
+
+Stage-2 re-audit of 99509e5 (2026-12-07):
+
+| Finding | Tests |
+| --- | --- |
+| H-a: a rewrite before FORWARD, then a local translation | `a_rewrite_then_a_local_translation_bypasses_a_cidr_deny` (`ip daddr set` then a redirect, `tcp dport set` then a redirect, a non-local `dnat` then a redirect: refused; the rewrites alone admitted) |
+| H2: closures never "closed to every source" | `closures_follow_the_effective_first_match_forward_rules`, the closure-list planner test (`closed to forwarded traffic, except from the exempted container bridges (and traffic from this host)`) |
+| N-a: IPv6 local routes | `unknown_local_destinations_keep_the_native_wildcard_unverified` (either local table unread) |
+| N-b: drops keep refusing a wildcard behind Docker's raw drop | `only_an_allow_proves_the_raw_drop_disjoint_for_a_wildcard` |
+| An unidentified container alone no longer blocks a v2 plan (owner decision 2026-12-09); any other gap does | `an_unidentified_container_alone_no_longer_blocks_a_v2_plan` (the outcome from Docker discovery itself); core: `a_policy_that_consumes_no_docker_evidence_ignores_an_unidentified_container`, `a_docker_destination_rule_reads_an_unidentified_container_as_an_anonymous_identity`, `an_unidentified_container_overlapping_a_rule_s_publication_refuses_the_plan`; cli: `dry_run/unidentified_tests.rs` (closures, Apply's and the dry run's revalidation, `docker:` source stays strict), `forward_check/tests.rs` (FORWARD targets, `forward-check`) |
+
+`v2_wildcard_docker_allow_{nftables,iptables}` (production-recovery):
+the service publishes `-p 18082:8080` on every address from the default
+bridge, a labelled peer runs on docker0, and the v2 allow (deny default)
+must name and exclude docker0 (plan and applied table); the planned source
+reaches the publication, another source is dropped, and
+`check-hook-trace.py --wildcard` requires the planned source's traced
+connection accepted by the allow and the peer's traced connection from
+docker0 never accepted by it (`test_hook_trace.py`, `WildcardTraceTests`).
+KVM run 47427430224 blocked the v2 scenario because its peer container had
+no ManyFW identity (discovery `Partial`, `IdentityUnresolved`): the harness
+now labels it (`com.manyfw.service-id=issue65-peer`).
+
+`expired_token_refused` (production-recovery): KVM run 47407740598 failed
+there because Apply with a fixed 2 s deadline expired inside Apply itself on
+the hosted runner. The deadline is now the smallest that covers Apply on the
+runner: the preceding wrong-token Apply's measured wall time (bind and SSH
+included), rounded up, plus `scaled 2`, at least `scaled 3`; both Apply
+durations and the deadline are recorded in `apply-duration.txt`. Apply also
+does less inside the deadline window: the persisted plan is admitted once
+there (it was admitted twice), the recovery-arm acknowledgement is polled
+every 20 ms instead of 100 ms, and plans without a FORWARD chain skip Docker
+discovery and link reads in preflight.
+
+Residual risks the KVM runs must address: `br_netfilter` is not assumed.
+Container traffic routed off its bridge (egress) reaches the IP forward hook
+with the bridge as `iifname` and is exempted there; container-to-container
+traffic on one bridge reaches the IP hooks only with bridge netfilter on (then
+also exempted, the bridge as `iifname`), and otherwise is delivered on the
+bridge without crossing them, so ManyFW neither blocks nor exempts it, which
+is consistent with container-to-container traffic being out of scope (KVM
+run 47433417009, native nftables mode: bridge netfilter off); Docker networks created after planning lose their
+egress until re-plan (fail closed, Apply refuses changed bridges); a live
+host route observation that is incomplete blocks a v2 plan (no v1
+forward-drop exception applies); a Docker network whose bridge holds no
+gateway (`com.docker.network.bridge.inhibit_ipv4`) blocks the forward
+default (fail closed); the captured native-mode host carried a leftover
+iptables-nft `filter FORWARD` drop policy, which refuses a v2 allow unless
+the suite's test baseline (policy ACCEPT) is in place.
+
+## Issue #65 stage 3: schema v2 OUTPUT (development evidence on `66e0ed3`)
+
+**Development evidence (2026-12-07):** all six suites passed on `66e0ed3`
+(run [47859579428](https://github.com/psousaj/manyfw/actions/runs/47859579428)),
+including the three v2 OUTPUT marks and the stage-2 scenarios under
+`chains-v5`. Later commits change recovery semantics again, so acceptance
+still needs the final candidate run.
+
+Stage 3 (`host:` sources and `any` destinations on OUTPUT, the owned output
+chain at -180, the 4.8 warnings) adds the scenarios below. They are
+registered (`issue24-acceptance.py`: `V2_OUTPUT_RECOVERY`; critical in
+`production-recovery.sh`; marked by `lib/v2-output.sh`, which the suite
+sources and runs after the iptables-mode v2 FORWARD scenarios). No candidate
+has evidence for them yet.
+
+KVM run 47845070654 (7399e14) passed every scenario up to and including
+`v2_wildcard_docker_allow_iptables`, then failed at the first OUTPUT Apply
+(`apply_plan /tmp/issue65-plan-v2-output-deny.json 30`) with `{"diagnostic":
+"ownership changed outside the transaction","stage":"apply_or_recovery"}`;
+the plan was applicable and the bundle bound to the live owned table (the
+confirmed v1 baseline). Root cause (reproduced locally against the form
+nft lists; the run kept no transaction record to confirm the failing step):
+the OUTPUT deny is emitted as `meta
+nfproto ipv4 ip daddr 198.18.51.2 tcp dport { 53, 18090 } drop`; in an inet
+table the `ip daddr` match already implies the family, so nft lists the rule
+without the `meta nfproto` match, and post-apply verification
+(`verify_owned_rules` -> `verify_interrupted_plan`) compared the listed
+expressions exactly, refused its own table as changed, and recovered. The
+rollback classification used the same comparison, so it could not prove the
+table as applied either. Every owned rule with a destination match and no
+source match has that form (stage-2 FORWARD and INPUT `cidr:`/`zone:`
+destinations from `any` too); no earlier KVM scenario applied one (their v2
+allows came from a `cidr:` source, emitted as `ip saddr` without `meta
+nfproto`). Fix: every verification path accepts the emitted expressions and,
+besides them, exactly those without a leading `meta nfproto` match that a
+later `ip`/`ip6` header match of its family implies
+(`listed_expression_matches`); the test listing simulates nft's form
+(`owned_rules_listed_without_their_family_dependency_verify_and_restore`,
+which fails without the fix, as do `output_listings_verify_restore_and_bind`
+and the stage-2 `v2_listing_verifies_restores_and_binds`). The producer and
+the bundle binding were not involved.
+
+| Scenario | Suite | Proves | Status |
+| --- | --- | --- | --- |
+| `v2_output_timeout_rollback` | production-recovery | `output-deny-bundle` plans a v2 policy (allow default) whose one rule denies `host:self` -> `cidr:198.18.51.2/32` TCP 53 and 18090: the plan is applicable, plans the deny on OUTPUT only (no OUTPUT default) and warns that it may cut DNS (the guest's resolver is the local stub); an unconfirmed Apply reports the warning (typed and in its warnings, with the recovery note), installs the output chain at -180 in its emitted layout, makes the guest's connection to 198.18.51.2:18090 time out at its connect stage while 198.18.51.2:18091, 198.18.51.3:18090 (connected, answered), and a new SSH connection keep working; at the deadline the checkpoint (the confirmed v1 baseline) is restored exactly and egress to 198.18.51.2:18090 works again | Failed on 7399e14 (run 47845070654, verification of nft's listed form; fixed); pending |
+| `v2_output_deny_with_warning` | production-recovery | The same plan applied again reports the warning, is in force before and after a confirmation over a new SSH connection with the same egress verdicts, and leaves foreign nftables state unchanged | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_output_checkpoint_rollback` | production-recovery | With that deny confirmed (the checkpoint now holds the output chain), a replacement (the suite's v1 baseline plan, no output chain) left unconfirmed lifts it while pending (no output chain listed, egress to 198.18.51.2:18090 answered); at its deadline the confirmed table, output chain included, is restored exactly, keeps the emitted layout, and the deny is in force again (connect-stage timeout); the suite then returns to its v1 baseline and egress is open again | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+
+Egress verdicts come from `lib/output-egress.py` (tested offline by
+`evidence/test_output_egress.py`): the guest program reports the connect
+stage apart from the response stage; a deny is proved only by a
+connect-stage timeout (no SYN-ACK), reachability only by an established
+connection with the listener's answer; a failed SSH or helper command, an
+empty, malformed, or repeated line, a line for another address or port, a
+refusal by the peer, any other connect error, and an established connection
+whose read timed out prove nothing and fail the scenario.
+
+The stage-3 re-audit (after dbbea02, KVM run 47853079293 in progress at the
+time) changes no scenario above. It moves the live output-hook check to the
+admission of a new Apply only (the changed-boot restore of a v1 checkpoint
+no longer needs a recreated output hook:
+`changed_boot_restore_does_not_need_a_live_output_hook`), and tightens the
+OUTPUT analysis (route-changing writes, `mangle` target identification, flat
+projections, the late reroute pass); the scenarios' policy (a `cidr:` deny
+naming no interface, planned from the structured capture) is admitted as
+before.
+
+Local coverage: planner (`crates/manyfw-core/src/backend/tests/output.rs`
+and the goldens `v2-output-deny-allow-default`, `v2-output-zone-deny-default`,
+and the refusal golden `v2-output-docker-refused`), the output path analysis
+(`crates/manyfw-core/src/backend/paths/tests/output.rs`, the stage-3 audit
+regressions included), the output chain's layout, verification of the
+emitted and of nft's listed form, checkpoint grammar, typed admission (the
+live output hook included) and the refusal of OUTPUT `docker:` rules
+(`crates/manyfw-cli/src/nft_apply/tests_v2/output.rs`), the real captures
+of Docker in both modes, UFW with Docker, and firewalld with Docker
+(`v2_output_https_on_the_real_captures`: a `host:self` OUTPUT allow and
+deny of TCP 443 to `cidr:203.0.113.0/24` admitted on all four; IPv6 denies
+admitted on all four; IPv6 allows admitted on both Docker captures, on
+firewalld only to a global `cidr:` (its `filter_OUTPUT` rejects `::/96`,
+`::ffff:0:0/96`, and 6to4, so `any` and those ranges are refused), and on
+UFW to nothing (its type 0 routing header drop is unreadable)), the
+synthesized Docker native-nftables, UFW, and firewalld fixtures with
+injected foreign rules
+(`v2_output_rules_are_analysed_on_the_output_path_of_the_synthesized_hosts`),
+the bridge-family output chain that is no output-hook evidence
+(`only_ip_family_chains_observe_the_output_hook`), the neighbour-discovery
+warning (`an_output_icmpv6_deny_covering_neighbour_discovery_warns`), the
+dry run (`output_dry_run_reports_the_cuts_judged_against_the_live_resolv_conf`,
+`an_output_rule_to_docker_is_refused_with_its_container_observed`), Apply's
+stderr warnings before the transaction starts
+(`output_warnings_are_flushed_before_apply_starts_even_when_it_fails`), the
+transaction shape guards
+(`no_output_shape_becomes_a_transaction_outside_its_layout`), and the
+`output-deny-bundle` producer over the captured Docker hosts in both modes
+(`output_deny_producer_inputs_are_applicable_in_both_docker_modes`).
+
+Owned tables with an output chain are recovery semantics
+`publication-v1+fence-v1+chains-v5`; `chains-v4` records (869b873, the
+stage-2 head) are not recovered automatically by this build
+(`recovery_semantics_mark_the_stage_two_audit_boundary`), and the stage-2
+scenarios above must run again on this candidate.
+
+## Issue #65 stage 4: schema v2 NAT (KVM evidence: runs 48420781855 and 48424360921)
+
+Stage 4 (`[[nat]]` entries as ManyFW's own `dstnat` at -110 and `srcnat` at
+90 nat chains, the accepts each dnat or redirect derives, collisions with
+foreign translations, the forwarding sysctl) adds the scenarios below. They
+are registered (`issue24-acceptance.py`: `V2_NAT_RECOVERY`; critical in
+`production-recovery.sh`; marked by `lib/v2-nat.sh`, which the suite sources
+and runs after the OUTPUT scenarios, with Docker in iptables mode and the
+v1 baseline plan confirmed). The planner input comes from the new
+`nat-bundle` producer (a policy file, the live observation, and an `nft
+--check` probe of the exact NAT constructs, `nat_capability_rules`),
+built, recorded (`nat_bundle_sha256`), and installed with the candidate.
+They passed in KVM runs 48420781855 (12856be) and 48424360921 (b06c1a2). Earlier,
+KVM run 47873651960 ran fc21b42,
+the stage-4 commit before its audit; the audit's fixes below (owned-table
+grammar, derived accepts naming the planned addresses, the early nat chain
+refusal, Apply's Docker rule) change what that run proves, so the scenarios
+must run again on the fixed candidate. KVM run 47880361782 (1664ae5) passed
+everything through the stage-3 OUTPUT scenarios and failed
+`v2_nat_refuses_docker_publish_collision` (an unlabelled container; see its
+row); the local test
+`an_unidentified_container_alone_does_not_hide_docker_from_the_nat_rule`
+and the Apply test `a_new_apply_repeats_the_docker_rule_for_every_dstnat`
+cover the NAT Docker rule's reading of such a container.
+
+Topology: the client namespace (`198.18.51.2`, `.3` behind the guest's
+`198.18.51.1`) and a backend namespace (`198.18.52.2`, `.3` behind the
+guest's `198.18.52.1`; the client has no route to it). The policy (allow
+default): `issue65-dnat` tcp 18095 from `198.18.51.2/32` to
+`host:local-address:198.18.51.1` -> `198.18.52.2:18095` (a FORWARD accept is
+derived); `issue65-redirect` tcp 18096 from `198.18.51.0/24` to
+`host:self` -> local port 18097 (an INPUT accept); `issue65-masquerade`
+`198.18.52.0/24` to `198.18.51.0/24`. Docker's iptables `FORWARD` drop
+policy would refuse the forwarded flows (the plan's analysis says so), so
+the scenario first accepts them in `DOCKER-USER`, as an operator must, and
+deletes those rules at the end.
+
+| Scenario | Suite | Proves | Status |
+| --- | --- | --- | --- |
+| `v2_nat_refuses_docker_publish_collision` | production-recovery | A dnat of tcp 18098, planned (applicable) before a labelled container (`com.manyfw.service-id=issue65-nat-published`) publishes 18098, is refused by Apply once it does: Apply's Docker rule on live Docker, which runs before the conflict analysis, names the publication (`NAT entry issue65-docker: Docker publishes tcp port 18098`), before any change: the owned table is unchanged; planned with the publication present it is blocked (`Docker publishes tcp port 18098`). KVM run 47880361782 (1664ae5) failed it: the container was unlabelled, so live Docker was Partial and Apply refused for that instead | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_nat_refuses_foreign_dnat_collision` | production-recovery | A dnat of tcp 18099, planned before a foreign `ip issue65_foreign` nat prerouting -100 dnat of tcp 18099 exists, is refused by Apply once it does, naming that chain, before any change: the owned table is unchanged; then an empty foreign nat chain at prerouting -150 (`ip issue65_early`) refuses the same plan the same way (stage-4 audit, M1) | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_nat_timeout_rollback` | production-recovery | The NAT plan is applicable and lists every translation and derived accept; an unconfirmed Apply lists them (`translations`), installs `dstnat` (prerouting -110) and `srcnat` (postrouting 90) with the entries' rules and the derived accepts in input and forward; while pending: the client `198.18.51.2` reaches the backend (`backend 198.18.52.2`), `198.18.51.3` is not translated (refused), the redirect answers on the local port, the backend reaches the client masqueraded (`client 198.18.51.1`), SSH management works; at the deadline the checkpoint (the v1 baseline, no nat chains) is restored exactly and nothing answers | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_nat_dnat_redirect_masquerade` | production-recovery | The same plan applied again holds the same verdicts before and after a confirmation over a new SSH connection, keeps the emitted layout, and leaves foreign nftables state unchanged | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_nat_first_mapping_wins` | production-recovery | ADR-0007 4.7's kernel assumption: a foreign `ip issue65_shadow` nat prerouting -100 dnat of tcp 18095 to `198.18.52.3`, alone, translates the client's connection (`backend 198.18.52.3`, its counter > 0); added while ManyFW's -110 dnat is in force, the connection reaches `198.18.52.2` and the foreign rule's counter stays 0 | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_nat_checkpoint_rollback` | production-recovery | With the NAT plan confirmed (the checkpoint now holds the nat chains), the v1 baseline left unconfirmed removes them while pending (nothing answers); at its deadline the confirmed table, nat chains and derived accepts included, is restored exactly, keeps the emitted layout, and every translation works again; the suite then returns to its v1 baseline | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+
+Connection verdicts come from `lib/nat-probe.py` (tested offline by
+`evidence/test_nat_probe.py`): an answer is proved only by an established
+connection with the listener's exact data (each listener names the address
+it was reached on, or the peer it saw); `closed` only by a refusal or a
+connect-stage timeout; a failed SSH or helper command, an empty, malformed,
+or repeated line, or a line for another address or port proves nothing.
+The production batch validator accepts ManyFW's nat chains only at
+prerouting -110 and postrouting 90 (`test_accepts_the_owned_nat_chains_only_at_their_hooks_and_priorities`).
+
+Local coverage: planner (`crates/manyfw-core/src/backend/tests/nat.rs` and
+the goldens `v2-nat-dnat-deny-default`, `v2-nat-redirect-allow-default`,
+`v2-nat-srcnat`: dnat, redirect, snat, masquerade; the forwarding-sysctl
+block; Docker container targets and published ports; the nat hooks; own
+NAT as exact rewrite events of own allows and overlapping entries; own
+redirect past an own FORWARD deny; the derived accept on its original and
+translated tuples; collisions with foreign destination and source
+translations, undecidable ones, flat and unanalysable rulesets; the shape
+guard; shifted port ranges), the apply document, verification of the
+emitted and nft's listed forms, rollback recreating the nat chains, the
+checkpoint grammar and its order, typed admission, the live nat hooks, a
+stale or unforwardable dnat target, and live Docker targets
+(`crates/manyfw-cli/src/nft_apply/tests_v2/nat.rs`), the real captures
+(`v2_nat_on_the_real_captures`,
+`v2_nat_collides_with_a_foreign_nft_dnat_on_a_real_capture`), the dry run's
+and Apply's `translations` (`apply_output_lists_translations_and_their_derived_accepts`),
+and the harness probe and owned-table check
+(`the_nat_chains_are_verified_at_their_hooks_and_priorities`).
+
+The stage-4 audit (same-family, after fc21b42) adds local negative tests
+for each finding: an own dstnat overlapping an own deny of its original
+traffic (three scenarios: an INPUT deny and a redirect, a FORWARD deny and a
+dnat diverting its network, an INPUT deny and a forwarding dnat) refused,
+disjoint ones (a deny of the translated port, another protocol, another
+network) admitted
+(`an_own_dstnat_that_overlaps_an_own_deny_of_its_original_traffic_is_refused`);
+the derived accept naming this host's planned addresses for `host:self`
+and redirects (`a_redirect_derives_an_input_accept_and_a_local_dnat_target_too`,
+`a_local_entrys_accept_needs_this_hosts_addresses_observed`, the apply
+document test) and Apply's live recheck of them
+(`a_new_apply_refuses_stale_local_addresses_of_a_derived_accept`); port
+pairs, never the cross product
+(`a_derived_accept_binds_port_pairs_not_their_cross_product`); a foreign nat
+chain at or before ManyFW's
+(`a_foreign_nat_chain_at_or_before_manyfws_own_is_refused`); Apply's Docker
+rule for every dstnat, a redirect-only plan, a userland-proxy publication,
+partial Docker, and unavailable Docker with a Docker-looking link
+(`a_new_apply_repeats_the_docker_rule_for_every_dstnat`); the ownership
+check and grammar reading NAT shapes and the accept's destination
+(`the_ownership_check_reads_nat_rule_shapes`); and the srcnat warning and
+the conntrack note (`a_srcnat_covering_this_hosts_own_connections_warns`,
+`apply_warns_about_srcnat_of_host_traffic_and_live_nat_mappings`).
+
+Owned tables with nat chains are recovery semantics
+`publication-v1+fence-v1+chains-v7` (`chains-v6` was fc21b42, before the
+stage-4 audit, whose records are not recovered automatically either);
+`chains-v5` records (eeacc74, the
+stage-3 head) are not recovered automatically by this build, and the stage
+2 and 3 scenarios above must run again on this candidate.
+
+## Issue #65 stage 5: schema v2 `docker:` sources (KVM evidence: runs 48420781855 and 48424360921)
+
+Stage 5 (`docker:` identities as sources, matched by an owned set per
+identity and family in `inet manyfw`, `docker_src_<digest>_v4`/`_v6`, and
+the planned networks' bridges and subnets; `manyfw docker-sync --watch`
+maintaining the sets' elements) adds the scenarios below. They are
+registered (`issue24-acceptance.py`: `V2_DOCKER_SOURCE_RECOVERY`; critical in
+`production-recovery.sh`; marked by `lib/v2-docker-source.sh`, which the
+suite sources and runs after the NAT scenarios, with Docker in iptables mode
+and the v1 baseline plan confirmed). The planner input comes from the new
+`docker-source-bundle` producer (a policy file, the live observation, and an
+`nft --check` probe of the exact constructs: both set types, a
+set-narrowed accept, an element add and delete;
+`docker_source_capability_rules`), built, recorded
+(`docker_source_bundle_sha256`), and installed with the candidate. The
+harness installs the packaged `manyfw-docker-sync.service` (with a test
+drop-in routing its nft through the shim, so its element batches are
+recorded and validated with the rest); the scenario starts it and stops it.
+They passed in KVM runs 48420781855 (12856be) and 48424360921 (b06c1a2). Run 47891106193 (09db78d) ran the
+first scenario in Docker iptables mode and was Blocked by Docker's isolation
+drop of the other bridge, which the `docker:` source's FORWARD allow now
+avoids by excluding every Docker bridge as output interface (`chains-v9`;
+`v2_docker_source_egress_from_a_second_bridge_on_the_real_captures`,
+`v2_docker_source_egress_still_meets_genuinely_matching_foreign_drops`); the
+plan and layout assertions of the scenario check the exclusion.
+
+Topology: the Docker network `issue65-src` (`172.30.65.0/24` on the bridge
+`mfw-src0`, gateway `172.30.65.1`), the containers `docker:issue65-src-allowed`
+(`172.30.65.10`) and `docker:issue65-src-other` (`172.30.65.11`), a guest
+listener on `172.30.65.1:18101` naming the peer it saw, and a backend
+namespace (`198.18.54.2` behind the guest's `198.18.54.1`) listening on
+18102. The policy (allow default): the allowed identity to
+`host:local-address:172.30.65.1` tcp 18101 (INPUT) and to
+`cidr:198.18.54.2/32` tcp 18102 (FORWARD), each followed by a deny of the
+whole `172.30.65.0/24` to the same destination. The probes run in the
+containers' network namespaces from the guest (`nsenter`, so they also run
+while dockerd is stopped) with `lib/nat-probe.py`'s program and verdicts.
+The scenario turns on Docker's `live-restore` (restored afterwards, and by
+the suite's cleanup) so the containers survive the daemon stop.
+
+| Scenario | Suite | Proves | Status |
+| --- | --- | --- | --- |
+| `v2_docker_source_timeout_rollback` | production-recovery | The plan is applicable with the docker: source on INPUT and FORWARD, each matching `mfw-src0`, `172.30.65.0/24`, and one IPv4 owned set of `docker:issue65-src-allowed`, and explains the set; an unconfirmed Apply lists it (`docker_source_sets`) and declares it (`ipv4_addr`, no flags) with an input and a forward rule matching it; docker-sync fills it with `172.30.65.10`; while pending the allowed container reaches the host service and the backend, the other container on the same network neither; at the deadline the checkpoint (the v1 baseline, no set) is restored exactly | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_docker_source_allow_and_deny` | production-recovery | The same verdicts after a confirmation over a new SSH connection, the emitted layout kept, foreign nftables state unchanged | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_docker_source_recreate_readdress_reuse` | production-recovery | The allowed container removed: docker-sync deletes its address; a container of another identity reusing `172.30.65.10` stays out of the set and is denied both destinations; the identity recreated at `172.30.65.77`: the set holds only the new address and the verdicts hold again | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_docker_source_daemon_stop_expires` | production-recovery | Docker stopped (`docker.socket` and `docker.service`; its containers kept by live-restore): docker-sync stays active but renews nothing and deletes nothing, so the pair empties on its own within the element timeout (the wait is 50 s at most) and the allowed container is then denied both destinations; Docker started again: the pair is refilled and the verdicts hold | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_docker_source_service_stop_expires` | production-recovery | `systemctl stop manyfw-docker-sync` (SIGTERM): the watcher exits without touching the pair (the journal says the sets expire within the element timeout; there is no flush and no stop hook), the pair empties by expiry and the allowed container is then denied both destinations; the service started again: the pair is refilled and the verdicts hold | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_docker_source_service_kill_expires` | production-recovery | SIGKILL of the service's main process with `Restart=` held off by a runtime drop-in: the unit's result is `signal`; once the writer is confirmed gone (`MainPID` 0, not active), one guest call samples the longest remaining lease across the pair and the guest's monotonic time, and the pair empties by itself when that lease runs out (no earlier than lease − 3 s, no later than lease + 6 s, never past 36 s), with no line about emptying, flushing, or deleting in the journal since the kill; the allowed container is then denied both destinations; restart policy restored, service started: the pair is refilled | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_docker_source_healthy_watcher_continuous` | production-recovery | A healthy watcher keeps the allowed container admitted without a gap on the guest's real kernel: for more than 60 s (`scaled 70`) a probe from inside the container to the host service every 0.5 s (never over 2 s apart) with zero failures, while the journal shows renewals reaching both the `_a` and the `_b` set; the service's own journal of that window holds no `could not be identified` or network-namespace withhold line (the packaged unit's `CAP_SYS_PTRACE` reads the namespaces), the unit's ambient capabilities are exactly `cap_net_admin cap_sys_ptrace`, and it holds no `docker-sync: WARNING: the Docker collection took` line (a Docker collection over 3 s, 60% of the 5 s age bound, which would admit nothing), and the `docker-sync: collected Docker in N ms` lines docker-sync logs every step are kept as `v2-docker-source-healthy-collection-durations.json` (steps, minimum, median, maximum: the real-host margin; the whole scenario's are in `v2-docker-source-collection-durations.json`, informational) | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_docker_source_never_deletes` | production-recovery | The unit has no `ExecStopPost=`, `docker-sync --flush` is a usage error, and neither the whole journal of the service nor (by the production batch validator) any archived nft batch holds a delete, an emptying, or a flush; the journal does show submitted adds (the check can see one) | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_docker_source_namespace_chain_withheld` | production-recovery | With docker-sync healthy and the allowed container (web) admitted, M (`--network container:<web>`, web's identity label) and S (`--network container:<M>`, another identity label) are started and M is stopped: S stays in web's namespace, which only the namespace inode shows. docker-sync's journal says why it stops renewing (`not renewing`/`not admitting` ... `network namespace`), the pair empties by expiry (within the 50 s wait: the lease plus a margin; nothing is deleted), web's connections to the allowed host service and backend are denied, and `forward-check` is `unknown` or `drifted` (exit 1), never in sync. Evidence that the identity was read on this guest: `manyfw discover` JSON with the same `netns` (device and inode, no `netns_gap`) for web and S, equal to the guest's own `stat -L` of `/proc/<pid>/ns/net` (inode compared), and each process's `/proc/<pid>/cgroup` line, which must name the full container ID (`...-identity-*-cgroup.txt`, `-ns-net.txt`, `-namespace-identity.json`). With S and M removed web is admitted again and the probes hold | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `v2_docker_source_checkpoint_rollback` | production-recovery | With the plan confirmed (the checkpoint now declares the set), the v1 baseline left unconfirmed removes the set while pending; at its deadline the confirmed table is restored with the set declared and its rules, equal to the confirmed listing with the set's elements excluded (the checkpoint never holds them), and docker-sync refills it; the suite then returns to its v1 baseline | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `observed_plan_bare_host_hooks_absent` | production-recovery (`observed-apply`) | Docker disabled and the guest rebooted, the ruleset, iptables, iptables-legacy table names and interfaces asserted empty (established if not); `sudo manyfw plan -f POLICY --observe --experimental` plans INPUT, OUTPUT, NAT and the forward default with `hooks_without_foreign_chains` recorded for all five hooks, `owned_table` absent and INPUT named `manyfw-input-v4/v6`; the ruleset is unchanged, no transaction or arm record changed, no `manyfw_probe_*` table remains, and the shim archived a CHECK-PROBE batch | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `observed_apply_bare_host_confirm_and_rollback` | production-recovery (`observed-apply`) | On that bare host `apply -f POLICY --experimental` reports `plan_source: policy` and its operations by chain, and its stderr (captured) holds the `review:` block (header, INPUT and OUTPUT operations, in one run) and not the confirmation token (the same for the second Apply and the Docker scenarios, with the closure of the unlabelled container); the allowed port answers its source only, the other port and source are closed (positive controls first), and a new SSH connection works, pending and confirmed; the owned table has the five base chains; a second Apply left unconfirmed is in force, then rolls back at its deadline to the confirmed table exactly | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `observed_plan_dry_run_is_read_only` | production-recovery (`observed-apply`) | With the confirmed bare-host policy in force, `apply -f POLICY --dry-run` reports `would_apply` from the policy (`policy_observation` first, `nft_check` passed); the normalized ruleset, the owned table and the transaction and arm records are unchanged, no probe table remains, and the shim archived a CHECK-PROBE and a CHECK-OWNED batch | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `observed_apply_docker_published_allow_iptables` / `_nftables` | production-recovery (`observed-apply`; the nftables one in Docker's native bracket) | A `docker run -p` labelled service allowed by a v2 rule through `apply -f POLICY` (no bundle builder), beside an UNLABELLED publishing container: the plan lists it as `container:<id>` closed, the allowed port is reachable from the planned source only, the unlabelled one from nobody (positive controls first), Docker's iptables and foreign nftables state unchanged | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
+| `host:self` beside Docker's per-container raw drops (local-delivery rule) | cargo | KVM run 48409859852 on the real Docker captures: `a_host_self_allow_passes_dockers_per_container_raw_drops_on_the_real_captures` (both Docker captures pass with the host's local delivery; refused without it, with an incomplete observation, when the container address equals a host address or an AnyIP route covers it, and for a drop with no destination restriction), `derived_docker_raw_drop_is_disjoint_from_allows_without_a_destination`, `v2_docker_sources_on_the_real_captures` (`docker:` to `host:self`), and at the planner/analysis `a_host_self_allow_is_planned_beside_dockers_per_container_raw_drops`, `a_host_self_allow_is_disjoint_from_a_drop_of_addresses_this_host_does_not_deliver`, `a_host_self_allow_still_meets_a_drop_that_can_reach_this_host`, `the_host_delivery_set_never_narrows_a_forward_allow`, `a_nat_derived_accept_is_never_narrowed_by_the_hosts_local_delivery` (redirect and local-target dnat, destination `any`, beside a raw drop, a notrack and an unknown statement), `the_unspecified_ipv4_address_is_always_delivered_locally`; both-family deny default (owner decision 2026-12-09): `an_ipv4_only_deny_policy_closes_ipv6_input_with_the_whole_baseline`, `an_ipv6_rule_does_not_change_the_both_families_default`, `an_allow_default_plans_no_input_default_for_either_family`, `a_family_the_host_cannot_enforce_is_refused_not_skipped`, `the_ipv6_closed_warning_is_given_only_when_it_can_matter`, `a_schema_v1_ipv4_only_deny_policy_closes_ipv6_input_too`, `apply_repeats_the_plans_ipv6_input_closed_warning`, `a_bundle_planned_before_the_ipv6_input_default_is_refused_as_stale`; no guest requirement: `no_guest_marker_is_needed_only_the_opt_in_and_root`, `the_product_and_its_packaging_have_no_guest_gate` |
+
+Stage-6 final audit (after b06c1a2; **needs a KVM re-run**, not yet run): the IPv6
+INPUT baseline's DHCPv6 accept (`chains-v12`, M1): `managed_default_deny_exceptions_precede_family_drops`,
+`dhcpv6_client_expression_verification_rejects_every_widening`,
+`reboot_checkpoint_accepts_the_dhcpv6_exception_only_as_emitted`,
+`v2_checkpoint_grammar_admits_the_dhcpv6_accept_only_as_emitted` (an earlier build's table without it is still
+restorable; a wider prefix, another port, another verdict, a misplaced or
+control-less accept is refused), `recovery_semantics_mark_the_stage_two_audit_boundary`
+(`chains-v11` is not current), `test_the_dhcpv6_exception_is_verified_exactly_and_required` (the issue-24 evidence
+validator); confirm from a new connection (H1): `the_operator_is_told_where_to_confirm_from_and_a_bundle_shows_the_ipv6_warning`
+(`confirm --help`, both reviews, the report's `confirm_instructions`, the bundle's IPv6 warning before the start, L1),
+the apply-report golden, and in `test_observed_plan.py` the review and report checks; `watch_refuses_an_executable_other_users_could_replace` (L2).
+
+KVM run 48438977300 (907be98) follow-up (needs a KVM re-run, not yet run): a bundle Apply's review is
+printed at the runner's last guard, never ahead of a refusal
+(`the_before_submit_notice_runs_once_at_the_last_guard_and_never_for_a_refusal`,
+`a_bundle_review_is_written_only_at_the_last_guard_and_a_policy_review_before_the_start`,
+`a_refused_command_ends_stderr_with_one_json_diagnostic_and_prints_no_review`); the harness reads the
+diagnostic from the last non-empty stderr line and the report from stdout
+(`test_harness_contracts.py::ApplyStreamContractTests`), and the OpenRC firewall-loss probe has a hard
+ceiling (`vm_ssh_bounded`; root cause: an attempt that began just before the rule landed stalled until the
+rollback and read as reachable).
+
+Stage-6 re-audit follow-ups (local coverage): `plan_observe_needs_the_experimental_opt_in_before_it_observes_anything` and `plan_observe_argument_matrix` (the gate of `plan --observe`), `the_probe_table_is_created_exclusively_first_and_once` and, in `test_nft_check_batches.py`, `test_the_probe_creates_its_table_exclusively_and_first` / `test_the_probe_never_adds_or_deletes_its_table_or_creates_it_twice` (probe grammar), `test_no_fault_is_ever_injected_into_a_check_only_call` with its control `test_the_same_faults_still_fire_on_a_real_submission` and `test_a_flush_on_the_command_line_is_logged_as_one_locked_record_per_log` (shim), `ContainerIdTests`, `ReviewAndTableNameTests` and `DryRunOrderTests` in `test_observed_plan.py` (helper), and `only_a_missing_program_is_unavailable_and_other_spawn_errors_limit_the_family`.
+
+The `observed-apply` judgements are `lib/observed-plan.py`, tested offline by
+`evidence/test_observed_plan.py`; the shim and validator by
+`evidence/test_nft_check_batches.py` (probe, owned-change and production
+grammars, mislabelled batches, a probe + owned dry run + real transaction
+archive, checks alone, overlapping writers). Local coverage of the stage-6
+cross-family audit: `a_chain_with_base_attributes_but_no_hook_is_unreadable_never_a_user_chain`
+(H4), `a_failed_iptables_family_is_carried_into_the_product_candidate_both_pairings`
+(H2), `a_bare_output_hook_is_refused_live_for_a_legacy_only_chain_on_it` and
+`a_bare_nat_hook_is_refused_live_for_a_legacy_only_chain_on_it` (H3),
+`an_anonymous_overlapping_publication_is_drift_in_every_mode_and_for_allows` (H1),
+`a_deny_default_needs_publication_completeness_without_any_docker_selector` (M1),
+`a_complete_collection_with_a_gap_is_not_complete_except_identities` (M2),
+`a_policy_review_is_flushed_before_apply_starts_and_never_holds_the_token` (M3),
+`a_v1_input_zone_source_with_exact_interfaces_is_planned_on_the_input_probe` (M5),
+`apply_s_report_for_an_old_bundle_differs_from_before_by_two_additive_fields` (a),
+`iptables_legacy_state_that_changes_during_a_capture_is_inconsistent` (b),
+`a_colliding_probe_table_is_refused_and_never_cleaned_up` and
+`a_probe_table_that_appears_is_a_mutation_whatever_the_check_said` (c).
+
+The service marks cover audit H1 (a stale element admits) under the owner
+decision of 2026-12-09 that nothing deletes an element: the stop, the kill,
+and the daemon stop all leave the pair to expire, the kill measured against
+the lease sampled after the writer is gone (the OpenRC respawn is not run by
+the KVM suite, whose OpenRC guest has no Docker). The production batch
+validator accepts the owned set pairs' declarations (`docker_src_<16 hex>_v4_a`/
+`_v4_b`, `_v6_a`/`_v6_b`) and only timed element adds (1 to 30 s), and refuses
+every delete, flush, replace, bare base name, third slot, and other shape
+(`test_accepts_only_the_owned_docker_source_set_pairs_and_timed_element_adds`);
+the contract test pins the packaged units' lack of any deletion hook
+(`test_the_packaged_docker_sync_units_have_no_deletion_hook`), the
+scenario's registration, producer, unit, probes, waits, ordering of the
+writer-gone check before the lease sample, the pair layout assertion, the
+continuous probe, and the no-delete journal check
+(`test_v2_docker_source_scenarios_are_required_critical_and_marked`).
+
+Local coverage for the tightening of the owner decision (`create` instead of
+`add`, the age bound and threshold, adjacent twins, the discovery format):
+`a_create_of_a_held_element_fails_the_whole_batch_and_shortens_nothing`
+(the fake kernel refuses a create of a held element whole with EEXIST, and the
+planted foreign element keeps its hour), `a_batch_refused_twice_fails_the_step_and_never_becomes_an_add`,
+`an_expired_element_not_yet_collected_is_no_obstacle_to_a_create`, the batch
+guard refusing a plain `add`, an `insert`, and an `add` beside a valid
+`create` (`the_batch_guard_admits_only_timed_creates_in_live_owned_sets`), the
+nft probe's `create element` and its absence of any element `add`, the KVM
+batch validator accepting only `create` for an element
+(`test_accepts_only_the_owned_docker_source_set_pairs_and_timed_element_creates`),
+the exact gap-freedom condition (`a_healthy_watcher_never_leaves_a_gap_for_any_collection_time_within_the_age_bound`:
+collections of 0 to 4.7 s, steady steps and jitter up to 11 s;
+`past_the_condition_the_cost_is_availability_only`: holes at 15 s between steps
+and one 22 s step, none for an observation the age bound refuses, which admits
+nobody; `the_renewal_constants_leave_room_for_a_late_step`), the twins being
+adjacent in the live verification, the checkpoint grammar, docker-sync's
+validator, and the restore
+(`the_twins_of_a_pair_are_adjacent_a_first_in_every_reader`), and container
+names changing the input fingerprint and nothing a plan emits
+(`container_names_change_the_input_fingerprint_and_nothing_emitted`, beside the
+network IDs' test). Discovery JSON and input fingerprints gain container names
+(when a container has any), network IDs, and the namespace identity (`netns`:
+the device and inode of `/proc/<State.Pid>/ns/net`, read for every running or
+paused container and verified by the process cgroup naming the full container
+ID and an unchanged start time; `netns_gap` says why one could not be read; a
+`container:` target that is unresolved or stopped is an evidence gap, never
+"joins nothing"): an observation format change, not policy behaviour; a bundle
+built before an upgrade is stale against live discovery and must be re-planned.
+
+The gap-free condition is stated on the interval between the LISTINGS of
+consecutive admitted steps, not on the step period or the step starts: the
+shortest lease is 25 s (the 30 s element timeout less the 5 s age bound), the
+renewal threshold 12 s, so a healthy watcher whose consecutive admitted
+listings are at most 11 s apart (`RENEW_THRESHOLD` less the whole-second
+rounding of a listed expiry; the create's commit latency of a few milliseconds
+is not modelled) never leaves an instant at which a running container is held
+by neither set. A slow collection after a long start gap stretches that
+interval (the listing is taken after the collection), so the collection time
+is part of it. The steady step period is 5 s, but lock contention (a step
+retries after 1 s instead of waiting for the lock), the wait after a failed
+step (1, 1, 2, 4, 8, then 10 s, reset by a success), and the 5 s backoff
+before reconnecting to an unreachable Docker can stretch the interval past
+11 s: that costs availability only, never an element's safety, because an
+unrenewed element expires on its own at its lease and nothing is ever
+admitted from an observation older than the age bound. docker-sync logs the
+duration of its Docker collection every step and warns above 3 s. Unit tests,
+run by `bash scripts/verify.sh` (`cargo test --workspace`):
+
+| Test | Where | Proves |
+| --- | --- | --- |
+| `the_gap_free_condition_is_on_the_interval_between_listings` | `crates/manyfw-cli/src/nft_apply/docker_sync/tests.rs` | Over a grid of alternating collection times (0.2 to 4.7 s) and step-start gaps, no hole where the longest listing interval is at most 11 s, and a hole found beyond it (a 16 s start gap with alternating collections lists 20 s apart) |
+| `the_sync_collection_skips_the_firewall_mode_and_inspects_only_active_containers` | `crates/manyfw-cli/src/docker_engine/tests.rs` | docker-sync's own Docker collection asks for no firewall mode and inspects only what can hold an address (running, paused, restarting, or naming no state); exited, created, dead and removing containers are ignored however many there are, while the planner's and Apply's discovery keeps asking for the mode and inspecting everything |
+| `the_sync_collection_inspects_concurrently_within_the_bound` | `docker_engine/tests.rs` | Inspections run concurrently, never more than the bound at once, and every result stays in its container's place |
+| `a_slow_or_failing_sync_inspection_is_an_evidence_gap_never_an_absence` | `docker_engine/tests.rs` | A slow or failing inspection is an `InspectionFailed` diagnostic and a Partial collection (nothing renewed from it, nothing deleted), never an absence |
+| `the_sync_collection_budget_turns_late_inspections_into_gaps` | `docker_engine/tests.rs` | The whole collection has a budget: inspections not started in time are timeouts (gaps), so a slow Docker costs a step's admissions, never an observation older than the age bound |
+| `a_container_that_changes_state_within_the_step_is_never_admitted_from_stale_data` | `docker_engine/tests.rs` | A container listed as exited is skipped (admitted by the next step from a fresh observation), and one listed as running that exited before its inspection is projected from that inspection (not running) |
+| `an_element_that_outlives_the_timeout_refuses_the_step` | `docker_sync/tests.rs` | An element with more than the 30 s timeout left (3600 s, 31 s) can only have been written by someone else: the step submits nothing (refused) and the element is untouched; 30 s and 5 s are fine |
+| `an_element_that_outlives_the_timeout_is_drift_in_forward_check` | `crates/manyfw-cli/src/nft_apply/forward_check/tests.rs` | `forward-check` reports such an element as `drifted`, whatever Docker shows; 30 s and an element with no expiry listed are fine |
+| `repeated_failures_back_off_exponentially_up_to_ten_seconds` | `docker_sync/tests.rs` | After repeated failed steps the wait is 1, 1, 2, 4, 8, then 10 s at most, and a success resets it |
+| `nft_s_error_is_logged_when_it_refuses_a_batch` | `docker_sync/tests.rs` | nft's own error text is logged when it refuses a batch, and the step lists again once |
+| `the_collection_duration_is_logged_every_step_and_a_slow_one_warns` | `docker_sync/tests.rs` | `docker-sync: collected Docker in N ms` once per step; a `WARNING` above 3 s (still admitted within the 5 s age bound) and none at exactly 3 s; past the age bound a warning and nothing admitted |
+
+Exact network namespaces (stage-5 round-6 audit): two containers are sharers when
+their namespaces have the same device and inode, whatever their network modes say,
+because Docker joins a `container:` target through the target's process and so a
+sharer outlives the target's stopping, renaming or removal in the same namespace.
+Local tests run by `bash scripts/verify.sh`:
+
+| Test | Where | Proves |
+| --- | --- | --- |
+| `containers_in_one_namespace_are_sharers_without_any_network_mode_hint` | `crates/manyfw-core/src/backend/docker_source/tests.rs` | Two containers with one inode are sharers though both claim a bridge network: web of one identity and a sidecar of another are refused and withheld; different inodes are not sharers |
+| `a_sharer_that_outlives_its_target_stays_in_the_namespace_the_inode_shows` | `docker_source/tests.rs` | web <- M (`container:web`) <- S (`container:M`, another identity), then M stops (gone from the listing, renamed, or removed): S stays in web's namespace and every variant withholds web |
+| `a_container_whose_namespace_could_not_be_identified_is_an_evidence_gap` | `docker_source/tests.rs` | A running or paused container with a `netns_gap` is a gap for the whole observation: docker-sync withholds, Apply's admission refuses and `forward-check` says `unknown`, as for an uninspectable container |
+| `a_sharer_in_web_s_namespace_stops_the_renewal_however_it_is_found` | `crates/manyfw-cli/src/nft_apply/docker_sync/tests.rs` | Web's renewal stops (nothing deleted) for a sharer found by inode with no network-mode hint, through a `container:` target no longer listed, through a target that holds no namespace, and when a namespace could not be identified |
+| `the_namespace_identity_is_the_inode_of_the_process_namespace` | `crates/manyfw-cli/src/docker_engine/tests.rs` | The identity is the device and inode of the process namespace: equal for containers whose processes share one, different otherwise, with no reference to any network mode |
+| `an_unreadable_or_mismatched_process_is_a_gap_never_an_identity` | `docker_engine/tests.rs` | No pid, an unreadable `/proc`, a process that is not the container's (a reused pid: the cgroup does not name the full ID) and a changing start time each give a reason, never an identity |
+| `both_collection_paths_attach_the_namespace_identity` | `docker_engine/tests.rs` | The planner's and Apply's discovery and docker-sync's collection attach `netns` to every running or paused container and a reason for one that could not be identified; restarting, stopped and host-networked containers are not asked; the collection stays Complete |
+| `the_sync_budget_covers_the_network_listing` | `docker_engine/tests.rs` | docker-sync's deadline covers the network listing: it gets what is left of the container collection's budget (at most the per-call bound), and a collection that used it all lists no networks (a gap) |
+| `every_worker_owns_its_state_and_drops_it` | `docker_engine/tests.rs` | Each inspection worker builds its own state and drops it when done, with no thread-local left behind, and no more workers than the bound |
+| `the_live_engine_lists_networks_in_both_collection_modes` | `docker_engine/tests.rs` | The REAL engine (`LocalDockerEngine` over a Unix socket, against a fake daemon that records what it serves), in the planner's discovery and in docker-sync's collection, asks the daemon for `/networks` and the discovery carries `networks` (Complete, bridges resolved, serialized): the regression of KVM run 48360787398 (live discovery `Complete` without `networks`); mutating the engine to return no listing fails it |
+| `an_engine_that_lists_no_networks_is_partial_never_complete` | `docker_engine/tests.rs` | An API that observes no networks yields a Partial discovery with a diagnostic and `NetworksNotObserved`, in both modes (`DockerEngineApi::list_networks` has no default) |
+| `a_transport_that_lists_no_networks_is_never_a_complete_discovery` | `crates/manyfw-core/src/docker/tests.rs` | The core rule: no `networks` means Partial, a diagnostic and the limitation; with the listing it is Complete |
+| `an_inspection_without_a_state_is_malformed_in_both_modes` | `docker_engine/tests.rs` | No `State`, no `Status`, or an empty one is a Malformed inspection (a gap), never completed from the listing |
+| `the_cgroup_must_name_the_container_by_a_whole_path_component` | `docker_engine/tests.rs` | `/docker/<id>` and `docker-<id>.scope` match as whole components; a substring, a short ID, another container's ID or an ID in the controller field do not |
+| `a_gap_concerns_only_the_identities_that_could_share_the_affected_namespace` | `docker_source/tests.rs` | An unresolved target with the sharer's own namespace identified concerns nothing of web's (in web's namespace it is a proven sharer by inode); a sharer with an unknown own namespace is host-wide; a contradicted claim withholds only the identities in the two namespaces involved and those with an unknown own; an unidentified container is host-wide |
+| `a_restarting_sharer_with_a_removed_target_blocks_nobody_until_it_runs` | `docker_source/tests.rs` | A crash-looping (restarting, no process) sidecar whose `container:` target was removed raises no gap and web is admitted; once running or paused with an unknown namespace it is a host-wide gap again; a restarting one whose target resolves keeps its claim edge |
+| `docker_sync_holds_exactly_net_admin_and_sys_ptrace` | `crates/manyfw-cli/tests/packaging_units.rs` | The packaged unit's bounding and ambient sets are exactly `CAP_NET_ADMIN CAP_SYS_PTRACE` (owner decision, 2026-12-09), with `NoNewPrivileges`, root, and no stop hook; the recovery unit keeps `CAP_NET_ADMIN` alone; the checker refuses a deny list, a missing or repeated key |
+| `test_vm_apt.py` | `tests/integration/kvm/evidence/` | The guest's apt retry (`vm_apt`: 3 attempts, 5 s then 20 s backoff, `Acquire::Retries=3`) retries a mirror-sync failure, never ignores a final failure, and no shell script calls `apt-get` outside it |
+
+Local coverage for the owner decision (pairs, add-only docker-sync, `chains-v11`):
+`crates/manyfw-cli/src/nft_apply/docker_sync/tests.rs` against a fake host
+whose kernel models the pre-6.12 semantics (an `add` of a present element
+succeeds and changes nothing; `refresh_on_add` models 6.12+) and counts every
+add that named a held element: renewal adds to the other set only when due
+(`renewal_adds_to_the_set_that_does_not_hold_the_address_and_only_when_due`),
+a healthy watcher never leaves an instant held by neither set
+(`a_healthy_watcher_never_leaves_a_gap_for_any_collection_time_within_the_age_bound`,
+above), a step later than the bound costs availability only
+(`past_the_condition_the_cost_is_availability_only`), a stale address is
+gone from both sets by its last justifying observation + 30 s
+(`a_stale_address_is_gone_within_30_seconds_of_its_last_justifying_observation`),
+nothing is ever deleted on a container's death, a stop, a dead Docker, a
+broken stream, repeated failures, or an upgrade
+(`a_container_that_goes_away_is_never_deleted_its_address_expires`,
+`no_path_deletes_a_stop_a_dead_docker_a_broken_stream_failures_or_an_upgrade`,
+which also asserts the fake kernel never saw a delete), drift, an evidence
+gap, a recreated network, a new bridge, a sharer, a failed inspection,
+unreadable records, and a plan-less table each stop the renewal without a
+delete (`assert_not_renewed` cases), the batch guard refusing every delete,
+flush, replace, bare base, and timeout outside 1 to 30
+(`the_batch_guard_admits_only_timed_adds_to_live_owned_sets`), one reference
+validator guarding every write on both sets of the pair and the pair being
+complete and symmetric (`one_reference_validator_guards_every_write`,
+`the_pair_must_be_complete_and_symmetric`: a missing twin set, a missing or
+altered or duplicated twin rule, one rule naming both sets, a set declared
+twice, a `chains-v10` single set beside the pair), the late lease
+(`the_observation_age_is_read_just_before_the_batch_not_at_the_lock`,
+`a_stale_observation_never_resurrects_an_expired_admission`), an element
+expiring between listing and submission costing nothing, docker-sync
+yielding the lock without a flood after contention
+(`docker_sync_yields_the_lock_and_does_not_flood_after_contention`), the log
+reading the submitted batch, the upgrade handoff
+(`a_replaced_executable_is_noticed_mid_stream`, the executable-replacement
+check), and a table with unpaired sets never written into. The layout and
+the readers (`crates/manyfw-cli/src/nft_apply/tests_v2/docker_source.rs`):
+two declarations before every rule, the accept emitted twice under one
+comment, and the plan verification, the checkpoint grammar, the restore, and
+the ownership check all requiring the complete symmetric pair
+(`every_reader_requires_the_pair_to_be_complete_and_symmetric`). The firewall
+capture (`crates/manyfw-linux/src/firewall/tests.rs`,
+`owned_source_set_elements_are_volatile_and_nothing_else_is`: a ticking
+`expires`, an added or an expired element is the same capture, while a
+foreign table's identically named set, another set of ManyFW's table, the
+declaration, and the rules are still compared; `crates/manyfw-cli/src/nft_apply/tests.rs`,
+`a_capture_is_retried_a_bounded_number_of_times_and_never_used_inconsistent`:
+three attempts, never an inconsistent one used, other failures not retried)
+and `apply`'s bounded `Busy` retry (`retry_while_busy`). The command
+(`docker_sync_requires_watch_and_the_enforcement_environment_and_has_no_flush`)
+and the harness probe (`nft_probes_cover_the_constructs_each_stage_writes`:
+the pair, the accept per set, timed adds, no delete) complete it.
+
+The remaining paragraphs of this section list the coverage of the earlier
+designs; the tests that named the removed flush, fallback, stop-hook, and
+refresh behaviours were replaced by the ones above.
+
+Local coverage for the stage-5 re-audit of 810b34b
+(`crates/manyfw-cli/src/nft_apply/docker_sync/tests.rs`, `forward_check/tests.rs`,
+`crates/manyfw-core/src/backend/docker_source/tests.rs`): the observation age
+is read just before the batch (a 15 s record or listing delay adds nothing to
+an initially empty set, an 8 s one leases to observation + 30 s);
+`container:` targets resolve by ID, name and ID prefix, never by label, with a
+paused intermediate node and an unplaced sharer withholding; an inspection
+failure is `unknown` in `forward-check` for empty and filled sets and a refusal
+in Apply, while proven drift stays drift; a watcher whose executable was
+replaced returns non-zero without touching the sets (and the inode/` (deleted)`
+check itself); the log shows the submitted batch.
+
+Local coverage: planner (`crates/manyfw-core/src/backend/tests/docker_source.rs`
+and the goldens `v2-docker-source-input-allow-default`,
+`v2-docker-source-forward-deny-default`: INPUT to a host service, FORWARD to
+a remote network and FORWARD plus INPUT to a locally delivered one; the set's
+digest name; hand-built deny, reject, and container-to-container refusals;
+host-network, stopped, unbridged, misaddressed, and partially observed
+sources refused; unidentified containers keep blocking; a v1 label; forged
+sets never converting; the conflict analysis reading the planned subnet as
+the source, and decision 23 scoped to `docker:` sources), the shared sync
+decision (`crates/manyfw-core/src/backend/docker_source/tests.rs`: replicas
+admitted, other identities and stopped containers not, readdressing,
+addresses outside the planned subnets or networks refused, a removed or
+recreated network, a vanished bridge, unavailable Docker emptying the set),
+the CLI layout (`crates/manyfw-cli/src/nft_apply/tests_v2/docker_source.rs`:
+the set declared empty before its rules; the rule's subnet, set, and bridge;
+elements excluded from the binding, the checkpoint, the restore, rollback's
+classification, and the fingerprints, while a foreign set's elements still
+count; set differences as ownership changes; the checkpoint grammar; typed
+admission; Apply's live network revalidation, also without FORWARD rules),
+docker-sync (the owner-decision coverage above replaces the earlier flush,
+fallback, and refresh tests; the bridge, sharer, ID, zone-bound, namespace,
+and evidence tests of the earlier audits remain, now asserting that the
+renewal stops instead of the set being emptied: `a_docker_bridge_created_after_planning_stops_the_renewal`,
+`a_sharer_appearing_after_apply_or_a_recreated_network_stops_the_renewal`,
+`a_zone_forward_allow_keeps_its_pair_and_a_zone_naming_a_bridge_stops_its_renewal`,
+`a_failed_inspection_stops_the_renewal_of_every_admission`), at
+Apply's admission (`a_new_apply_refuses_a_new_bridge_a_changed_network_id_and_a_shared_namespace`),
+in `forward-check` (`forward_check_reports_drift_for_a_new_bridge_a_sharer_and_a_recreated_network`,
+`forward_check_verifies_the_exact_listing_it_reads_the_elements_from`,
+`an_inspection_failure_is_unknown_to_forward_check_and_a_refusal_to_apply`:
+`unknown` for a partial or unavailable Docker, for empty and filled sets), in
+the planner (`a_shared_namespace_or_an_unobserved_network_id_refuses_the_source`,
+`a_container_target_is_an_id_or_a_name_never_a_label_or_replica_key`,
+`a_paused_intermediate_node_stays_in_the_namespace_graph`), on the real
+capture with an earlier foreign accept hiding the new bridge from the
+analysis
+(`v2_a_new_bridge_with_an_earlier_foreign_accept_passes_the_analysis_but_not_the_inventory`),
+the checkpoint grammar requiring the destination and the exclusion (or the
+zone's exact output match) on both twins, with its removal fixtures refused by
+validation and restore, interface-name set order normalized in the binding,
+checkpoint, restore, fingerprints, and the pair's symmetry comparison, and a
+pre-stage-5 snapshot not stale against live discovery
+(`a_pre_stage_5_snapshot_is_not_stale_against_the_new_fields_unless_a_docker_source_uses_them`);
+both forward output bounds through the planner, Apply, docker-sync, and
+forward-check (`the_planned_forward_allows_yield_a_bound_in_their_own_form`,
+`the_two_forward_output_bounds_are_checked_in_their_own_form`,
+`a_new_apply_reads_a_zone_bound_and_refuses_an_unobserved_container`,
+`forward_check_reads_both_output_bounds_in_their_own_form`); forward-check
+needing complete evidence before in sync
+(`forward_check_needs_complete_docker_evidence_before_it_reports_synced`); a
+fresh bundle's network IDs changing only the input fingerprint
+(`network_ids_change_the_input_fingerprint_and_nothing_emitted`), 
+`manyfw confirm`'s bounded Busy retry
+(`confirm_retries_a_busy_lock_for_a_bounded_time_and_never_past_the_deadline`),
+instances with identity diagnostics not admitted
+(`an_instance_with_an_identity_conflict_or_duplicate_diagnostic_is_not_admitted`),
+`forward-check` reporting `drifted` for an address Docker does not justify,
+and the stage-5 FORWARD exclusion (planner, typed admission, listing
+verification, checkpoint grammar, the real captures),
+`forward-check` never reporting `in_sync` for an unsynced or emptied set
+(`forward_check_never_reports_in_sync_while_a_docker_source_set_is_unrenewed_or_unsynced`),
+the real captures (`v2_docker_sources_on_the_real_captures`), Docker
+discovery's attachments (`every_network_attachment_is_projected_published_or_not`),
+the command's gate (`docker_sync_requires_watch_and_the_enforcement_environment_and_has_no_flush`),
+and the harness probe and owned-table check (`nft_probes_cover_the_constructs_each_stage_writes`,
+`an_unexpected_owned_object_is_refused`: only ManyFW's own `docker_src_*`
+sets are accepted in `inet manyfw`).
+
+Owned tables with `docker:` source sets are recovery semantics
+`publication-v1+fence-v1+chains-v11`; `chains-v10` records (one set per
+source), `chains-v9` records (the sets without
+`flags timeout`), `chains-v8` records (1573ec9 and
+09db78d, before the output-interface exclusion) and `chains-v7` records
+(1664ae5, the stage-4 head) are not recovered automatically by this build,
+and the stage 2 to 4 scenarios above must run again on this candidate.

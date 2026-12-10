@@ -1,0 +1,79 @@
+# Policy schema version 2 (ADR-0007). ManyFW validates this schema, but the
+# planner blocks every construct v1 cannot express until #65 implements it.
+version = 2
+default_action = "deny"
+
+[zones.lan]
+interfaces = ["eth0"]
+subnets = ["192.168.10.0/24"]
+
+[zones.office]
+subnets = ["198.51.100.0/24"]
+
+[zones.wan]
+interfaces = ["eth1"]
+
+[[rules]]
+id = "ssh-lan"
+source = "zone:lan"
+destination = "host:self"
+protocol = "tcp"
+ports = [22]
+action = "allow"
+priority = 10
+
+[[rules]]
+id = "https-public"
+source = "any"
+destination = "host:local-address:203.0.113.10"
+protocol = "tcp"
+ports = [443]
+action = "allow"
+priority = 20
+
+[[rules]]
+id = "office-backup"
+source = "zone:office"
+destination = "cidr:10.20.0.5"
+protocol = "tcp"
+ports = [873]
+action = "allow"
+priority = 30
+
+[[rules]]
+id = "app-to-postgres"
+source = "docker:homelab/app"
+destination = "host:self"
+protocol = "tcp"
+ports = [5432]
+action = "allow"
+priority = 40
+
+[[rules]]
+id = "no-outbound-smtp"
+source = "host:self"
+destination = "any"
+protocol = "tcp"
+ports = [25]
+action = "deny"
+priority = 50
+
+[[nat]]
+id = "game"
+chain = "dstnat"
+action = "dnat"
+source = "any"
+destination = "host:local-address:203.0.113.10"
+protocol = "udp"
+ports = [27015]
+to_address = "10.8.0.2"
+to_port = 27015
+priority = 10
+
+[[nat]]
+id = "vpn-egress"
+chain = "srcnat"
+action = "masquerade"
+source = "cidr:10.8.0.0/24"
+destination = "zone:wan"
+priority = 10

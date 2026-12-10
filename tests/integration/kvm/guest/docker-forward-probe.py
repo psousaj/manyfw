@@ -4,8 +4,10 @@
 Read-only with respect to firewall state: it only opens TCP connections from
 the test-owned ``issue51-client`` namespace inside the disposable KVM guest.
 
-usage: docker-forward-probe.py reachable ADDRESS SOURCE READINESS_SECONDS
-       docker-forward-probe.py dropped ADDRESS SOURCE
+usage: docker-forward-probe.py reachable ADDRESS SOURCE READINESS_SECONDS [PORT]
+       docker-forward-probe.py dropped ADDRESS SOURCE [PORT]
+
+PORT is the published host port (default 18080).
 
 ``reachable`` retries a new connection plus one request/reply exchange until
 the (caller-scaled) readiness deadline. ``dropped`` requires every one of a
@@ -29,11 +31,11 @@ def family(address):
     return socket.AF_INET6 if ":" in address else socket.AF_INET
 
 
-def exchange(address, source, timeout):
+def exchange(address, source, timeout, port=PORT):
     with socket.socket(family(address), socket.SOCK_STREAM) as connection:
         connection.settimeout(timeout)
         connection.bind((source, 0))
-        connection.connect((address, PORT))
+        connection.connect((address, port))
         connection.sendall(b"probe\n")
         response = bytearray()
         while not response.endswith(b"\n"):
@@ -47,13 +49,13 @@ def exchange(address, source, timeout):
             raise RuntimeError(f"unexpected published-port reply: {bytes(response)!r}")
 
 
-def reachable(address, source, readiness):
+def reachable(address, source, readiness, port=PORT):
     deadline = time.monotonic() + readiness
     attempts, last_error = 0, None
     while time.monotonic() < deadline:
         attempts += 1
         try:
-            exchange(address, source, 3)
+            exchange(address, source, 3, port)
             return {"result": "reachable", "attempts": attempts}
         except OSError as error:
             last_error = f"{type(error).__name__}: {error}"
@@ -63,11 +65,11 @@ def reachable(address, source, readiness):
     return {"result": "unreachable", "attempts": attempts, "last_error": last_error}
 
 
-def dropped(address, source):
+def dropped(address, source, port=PORT):
     outcomes = []
     for _ in range(DROP_ATTEMPTS):
         try:
-            exchange(address, source, DROP_CONNECT_TIMEOUT)
+            exchange(address, source, DROP_CONNECT_TIMEOUT, port)
             outcomes.append("connected")
         except socket.timeout:
             outcomes.append("timed-out")
@@ -85,7 +87,9 @@ def main():
     if not arguments or arguments[0] not in ("reachable", "dropped"):
         raise SystemExit(__doc__)
     mode = arguments[0]
-    if (mode == "reachable" and len(arguments) != 4) or (mode == "dropped" and len(arguments) != 3):
+    if (mode == "reachable" and len(arguments) not in (4, 5)) or (
+        mode == "dropped" and len(arguments) not in (3, 4)
+    ):
         raise SystemExit(__doc__)
     if os.environ.get("ISSUE51_PROBE_IN_NAMESPACE") != "1":
         os.execvp("ip", ["ip", "netns", "exec", NAMESPACE, "env",
@@ -93,12 +97,14 @@ def main():
                          os.path.abspath(__file__), *arguments])
     address, source = arguments[1], arguments[2]
     if mode == "reachable":
-        report = reachable(address, source, float(arguments[3]))
+        port = int(arguments[4]) if len(arguments) == 5 else PORT
+        report = reachable(address, source, float(arguments[3]), port)
         expected = "reachable"
     else:
-        report = dropped(address, source)
+        port = int(arguments[3]) if len(arguments) == 4 else PORT
+        report = dropped(address, source, port)
         expected = "dropped"
-    report.update(mode=mode, address=address, port=PORT, source=source)
+    report.update(mode=mode, address=address, port=port, source=source)
     print(json.dumps(report, sort_keys=True))
     return 0 if report["result"] == expected else 1
 

@@ -10,6 +10,10 @@ fn snapshot_for_identities(identities: &[&str]) -> snapshot::ObservationSnapshot
             .iter()
             .enumerate()
             .map(|(index, identity)| docker::ContainerObservation {
+                netns: None,
+                netns_gap: None,
+                names: Vec::new(),
+                addresses: Vec::new(),
                 logical_identity: Some(docker::LogicalIdentity {
                     value: (*identity).into(),
                     source: docker::IdentitySource::ComposeLabels,
@@ -66,6 +70,7 @@ fn empty_policy() -> NormalizedPolicy {
         default_action: Action::Deny,
         zones: Default::default(),
         rules: Vec::new(),
+        nat: Vec::new(),
     }
 }
 
@@ -139,6 +144,10 @@ fn explain_golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::Observati
             finished_at: 20,
         },
         containers: vec![ContainerObservation {
+            netns: None,
+            netns_gap: None,
+            names: Vec::new(),
+            addresses: Vec::new(),
             logical_identity: Some(LogicalIdentity {
                 value: "docker:demo/web".into(),
                 source: IdentitySource::ComposeLabels,
@@ -169,6 +178,7 @@ fn explain_golden_scenario(name: &str) -> (NormalizedPolicy, snapshot::Observati
             name: "eth0".into(),
             administrative_state: InterfaceState::Up,
             operational_state: InterfaceState::Up,
+            kind: None,
         });
         addresses.push(InterfaceAddress {
             interface_index: Some(2),
@@ -493,6 +503,10 @@ fn ipv6_host_bindings_are_bracketed_in_terminal_details() {
 #[test]
 fn non_running_container_never_produces_an_observed_runtime_path() {
     let container_for = |lifecycle, operational_status| docker::ContainerObservation {
+        netns: None,
+        netns_gap: None,
+        names: Vec::new(),
+        addresses: Vec::new(),
         logical_identity: None,
         instance: docker::ContainerInstance {
             id: "instance-id".into(),
@@ -698,6 +712,7 @@ fn policy_summary_reports_distinct_endpoint_actions_instead_of_one_action() {
             default_action: Action::Deny,
             zones: Default::default(),
             rules: Vec::new(),
+            nat: Vec::new(),
         },
         Some("docker:demo/api"),
         &paths,
