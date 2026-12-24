@@ -75,9 +75,11 @@ scenario_manager_apply_refused_foreign_input() {
 }
 
 # The foreign state is taken before `enable`, so the manager's ruleset after the
-# reboot must equal the one ManyFW was never enabled beside.
+# reboot must equal the one ManyFW was never enabled beside. The ordering cycles
+# of the guest are recorded on a boot of that state too.
 scenario_manager_boot_ordering_without_policy() {
     remove_manyfw
+    record_ordering_baseline
     foreign_begin reboot
     enable_manyfw enable
     reboot_guest

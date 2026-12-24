@@ -409,6 +409,16 @@ PY
 
 # Debian 13 (#69): the kernel the `create element` choice is about (from 6.12
 # an `add` of a held element updates its expiry), and whether Apply accepts it.
+# The IPv6 default route of this guest, from a router advertisement, goes through
+# a nexthop object (systemd-networkd on Debian 13); ManyFW once refused to apply
+# on such a route (run 51624455707), so the shard must keep having one.
+default_route_has_nexthop_id() {
+    groot ip -j -6 route show default >"$scenario_dir/default-route6.json" || return 1
+    python3 -I -c 'import json,sys
+routes = json.load(open(sys.argv[1], encoding="utf-8"))
+sys.exit(0 if any("nhid" in route for route in routes) else 1)' "$scenario_dir/default-route6.json"
+}
+
 scenario_debian_kernel_and_nft_versions() {
     local release version
     reset_manyfw
@@ -422,6 +432,10 @@ found = re.match(r"(\d+)\.(\d+)", sys.argv[1])
 sys.exit(0 if found and tuple(map(int, found.groups())) >= (6, 12) else 1)' "$release" \
         || die "the Debian guest runs kernel $release, older than 6.12"
     ok "kernel $release is 6.12 or newer; $version"
+    wait_until 30 'an IPv6 default route with a nexthop ID (nhid), the host shape this shard covers (see default-route6.json)' \
+        default_route_has_nexthop_id
+    note "IPv6 default route: $(tr -d '\n' <"$scenario_dir/default-route6.json")"
+    ok 'the IPv6 default route goes through a nexthop object (nhid)'
     policy_allow | stage_policy allow
     session dry allow 60
     fetch_session dry

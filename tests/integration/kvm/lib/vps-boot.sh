@@ -129,8 +129,32 @@ manager_services() {
     esac
 }
 
-# After a boot: no ordering cycle, and the restore after every service of
-# manager_services and before the network.
+# A boot of this guest before `manyfw enable`, with every manager and service of
+# the scenario installed: an ordering cycle it has is not ManyFW's. The caller
+# removes ManyFW first. OpenRC reports no job to compare with.
+record_ordering_baseline() {
+    systemd_guest || return 0
+    reboot_guest
+    groot journalctl -b --no-pager -o short-monotonic >"$scenario_dir/baseline-journal.txt" \
+        || die 'cannot read the journal of the boot before enable'
+}
+
+# The cycles of this boot, in journal.txt: none may name a ManyFW unit, and any
+# other must be one the boot before enable had (lib/ordering-cycles.py).
+expect_no_manyfw_ordering_cycle() {
+    local cycle
+    python3 -I "$KVM_DIR/lib/ordering-cycles.py" "$scenario_dir/baseline-journal.txt" \
+        "$scenario_dir/journal.txt" >"$scenario_dir/ordering-cycles.txt" \
+        2>"$scenario_dir/ordering-cycles.err" \
+        || die "systemd reports an ordering cycle: $(cat "$scenario_dir/ordering-cycles.err")"
+    while IFS= read -r cycle; do
+        note "ordering cycle of this guest, also on the boot before enable: $cycle"
+    done <"$scenario_dir/ordering-cycles.txt"
+    ok 'no ordering cycle names a ManyFW unit, and any other was on the boot before enable'
+}
+
+# After a boot: no ordering cycle of ManyFW's, and the restore after every
+# service of manager_services and before the network.
 expect_boot_order() {
     local service restore_start
     if systemd_guest; then
@@ -139,9 +163,9 @@ expect_boot_order() {
         groot systemd-analyze critical-chain manyfw-restore.service \
             >"$scenario_dir/critical-chain.txt" 2>&1 || true
         groot journalctl -b --no-pager -o short-monotonic >"$scenario_dir/journal.txt"
-        ! grep -qiE 'ordering cycle|dependency cycle' "$scenario_dir/journal.txt" \
-            "$scenario_dir/systemd-analyze-verify.txt" || die 'systemd reports an ordering cycle'
-        ok 'no ordering cycle in the boot journal or systemd-analyze verify'
+        ! grep -qiE 'ordering cycle|dependency cycle' "$scenario_dir/systemd-analyze-verify.txt" \
+            || die 'systemd-analyze verify reports an ordering cycle'
+        expect_no_manyfw_ordering_cycle
         restore_start=$(unit_time manyfw-restore.service ExecMainStartTimestampMonotonic)
         for service in $(manager_services); do
             groot systemctl is-active --quiet "$service" || die "$service did not start at boot"
@@ -159,18 +183,18 @@ expect_boot_order() {
 }
 
 scenario_boot_ordering_no_cycle() {
-    confirm_baseline
+    remove_manyfw
     if loads_nftables_service; then
         # The distribution's service starts with `flush ruleset`; a restore
-        # ordered before it would lose its table. Its table is loaded here too
-        # so that the foreign state before and after the boot can be compared.
+        # ordered before it would lose its table. The baseline reboot loads its
+        # table, so that the foreign state before and after the next boot can
+        # be compared.
         groot sh -c 'cp -p /etc/nftables.conf /etc/nftables.conf.vps-orig
 printf "%s\n" "#!/usr/sbin/nft -f" "flush ruleset" "table inet vps_nftables_service {" "  chain preserved {" "    counter" "  }" "}" >/etc/nftables.conf
-systemctl enable nftables.service
-nft add table inet vps_nftables_service
-nft add chain inet vps_nftables_service preserved
-nft add rule inet vps_nftables_service preserved counter'
+systemctl enable nftables.service'
     fi
+    record_ordering_baseline
+    confirm_baseline
     foreign_begin reboot
     reboot_guest
     expect_boot_restored

@@ -288,9 +288,9 @@ Speed-ups that were measured and adopted or rejected (run 48314833973):
 
 `vps-host` is the VPS-like evidence for host enforcement: SSH-only guests on
 which ManyFW is installed and enabled as an operator would. It has no accepted
-receipt: its first run (51608494230) failed the gate, and the
-[test matrix](TEST-MATRIX.md#run-51608494230-611b47c-gate-failed) says what
-passed in it. It always runs as its eleven
+receipt: both runs so far (51608494230 and 51624455707) failed the gate, and the
+[test matrix](TEST-MATRIX.md#run-51624455707-82b23b4-gate-failed) says what
+passed in the latest one. It always runs as its eleven
 shards (`core`, `boot`, `console`, `nat`, `docker`, `docker-nft`, `debian`, `ufw`, `firewalld`,
 `persistent`, `openrc`), one job and one fresh guest each, named
 `KVM vps-host-<shard>`, within the same 60-minute limit; the image cache key

@@ -30,6 +30,26 @@ confirm() {
     echo $? >"$dir/$name.rc"
 }
 
+# The harness reads stdout FILE as one JSON document, as an operator's script
+# would. Anything else on it fails here, by name: nothing is skipped. The file
+# may hold the confirmation token, so it is removed and only a line that is not
+# JSON is shown.
+one_json_document() {
+    python3 -I - "$1" "$2" <<'PY'
+import json, os, sys
+path, command = sys.argv[1:]
+with open(path, encoding="utf-8", errors="replace") as source:
+    text = source.read()
+try:
+    json.loads(text)
+except ValueError:
+    first = text.split("\n", 1)[0]
+    shown = "(starts like JSON)" if first.startswith("{") else repr(first[:80])
+    os.unlink(path)
+    sys.exit(f"{command} wrote something other than one JSON document on stdout; first line: {shown}")
+PY
+}
+
 netns_ssh() {
     ip netns exec vpsclient ssh -i "/home/$MFW_USER/.ssh/mfw-vps" -o BatchMode=yes \
         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -49,7 +69,9 @@ mkdir -p "$dir"
 if [ "$mode" = dry ]; then
     manyfw apply -f "$policy" --experimental --dry-run --timeout "$timeout" "$@" \
         >"$dir/dry.json" 2>"$dir/dry.err"
-    echo $? >"$dir/dry.rc"
+    rc=$?
+    echo "$rc" >"$dir/dry.rc"
+    [ "$rc" != 0 ] || one_json_document "$dir/dry.json" 'manyfw apply --dry-run' || exit 1
     exit 0
 fi
 manyfw apply -f "$policy" --experimental --timeout "$timeout" "$@" \
@@ -57,6 +79,7 @@ manyfw apply -f "$policy" --experimental --timeout "$timeout" "$@" \
 rc=$?
 echo "$rc" >"$dir/apply.rc"
 [ "$rc" = 0 ] || exit 0
+one_json_document "$dir/apply.json" 'manyfw apply' || exit 1
 python3 -I - "$dir" <<'PY' || exit 1
 import json, os, sys
 directory = sys.argv[1]

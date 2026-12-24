@@ -33,6 +33,7 @@ def load(name, path):
 plan = load("vps_host_shards", KVM / "lib" / "vps_host_shards.py")
 shards = load("production_recovery_shards", KVM / "lib" / "production_recovery_shards.py")
 window = load("rule_window", KVM / "lib" / "rule-window.py")
+ordering = load("ordering_cycles", KVM / "lib" / "ordering-cycles.py")
 
 
 # Shards whose manager owns an INPUT base chain: Apply refuses there.
@@ -809,6 +810,7 @@ scenario_manager_apply_refused_foreign_input
                 result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
 scenario_dir={directory}
 remove_manyfw() {{ :; }}; foreign_begin() {{ :; }}; enable_manyfw() {{ :; }}
+record_ordering_baseline() {{ :; }}
 reboot_guest() {{ :; }}; expect_boot_order() {{ echo ordered; }}; expect_no_owned_table() {{ :; }}
 boot_result() {{ echo '{{"status": "{status}", "boot_id": "{boot}"}}' >"$1"; }}
 boot_id() {{ echo now; }}
@@ -824,8 +826,185 @@ scenario_manager_boot_ordering_without_policy
 
     def test_the_pre_enable_state_is_what_the_reboot_is_compared_with(self):
         body = scenario_bodies()["manager_boot_ordering_without_policy"]
-        self.assertLess(body.index("remove_manyfw"), body.index("foreign_begin reboot"))
+        self.assertLess(body.index("remove_manyfw"), body.index("record_ordering_baseline"))
+        self.assertLess(body.index("record_ordering_baseline"), body.index("foreign_begin reboot"))
         self.assertLess(body.index("foreign_begin reboot"), body.index("enable_manyfw"))
+
+
+class OrderingCycleTests(unittest.TestCase):
+    """Cycles of the guest's own are accepted only as the boot before enable had them."""
+
+    # The members of the cycle run 51624455707 logged beside firewalld.
+    MEMBERS = ("systemd-networkd.service", "network-pre.target", "firewalld.service",
+               "dbus.service", "basic.target", "sockets.target", "lxd-installer.socket",
+               "sysinit.target", "cloud-init.service")
+    WAIT = "systemd-networkd-wait-online.service"
+
+    @staticmethod
+    def journal(*messages, identifier="systemd[1]"):
+        # The guest's hostname starts with `manyfw-`, and systemd says so.
+        lines = ("Hostname set to <manyfw-kvm>.", *messages)
+        return "".join(f"[    5.1] manyfw-kvm {identifier}: {line}\n" for line in lines)
+
+    def multiline(self, members=MEMBERS, deleted=WAIT, filed="cloud-init.service"):
+        """systemd 255: one line per member."""
+        return [f"{filed}: Found ordering cycle on {self.WAIT}/start",
+                *(f"{filed}: Found dependency on {name}/start" for name in members),
+                f"{filed}: Job {deleted}/start deleted to break ordering cycle "
+                f"starting with {filed}/start"]
+
+    def judge(self, baseline, boot):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [pathlib.Path(directory) / name for name in ("baseline", "boot")]
+            for path, text in zip(paths, (baseline, boot)):
+                path.write_text(text)
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", str(KVM / "lib" / "ordering-cycles.py"),
+                 *map(str, paths)], capture_output=True, text=True, check=False)
+        return result.returncode == 0, result.stdout + result.stderr
+
+    def test_a_boot_without_a_cycle_passes(self):
+        self.assertEqual(self.judge(self.journal(), self.journal()), (True, ""))
+        # A cycle the baseline had may be gone after enable.
+        self.assertEqual(self.judge(self.journal(*self.multiline()), self.journal()), (True, ""))
+
+    def test_the_same_foreign_cycle_passes_and_is_reported(self):
+        # Found from another unit and walked in another order: the same cycle.
+        passed, output = self.judge(
+            self.journal(*self.multiline()),
+            self.journal(*self.multiline(members=self.MEMBERS[::-1], filed="basic.target")))
+        self.assertTrue(passed, output)
+        for name in (*self.MEMBERS, self.WAIT, "deleted jobs: " + self.WAIT):
+            self.assertIn(name, output)
+
+    def test_a_new_or_different_cycle_fails(self):
+        baseline = self.journal(*self.multiline())
+        for why, before, after in (
+            ("no baseline cycle", self.journal(), baseline),
+            ("another member", baseline,
+             self.journal(*self.multiline(members=(*self.MEMBERS, "other.service")))),
+            ("a member less", baseline,
+             self.journal(*self.multiline(members=self.MEMBERS[1:]))),
+            ("another deleted job", baseline,
+             self.journal(*self.multiline(deleted="dbus.service"))),
+            ("a second cycle", baseline,
+             self.journal(*self.multiline(), *self.multiline(deleted="dbus.service"))),
+        ):
+            with self.subTest(why):
+                passed, output = self.judge(before, after)
+                self.assertFalse(passed, output)
+                self.assertIn("did not have", output)
+
+    def test_a_cycle_naming_a_manyfw_unit_fails_whatever_the_baseline_had(self):
+        for line in ("cloud-init.service: Found dependency on manyfw-restore.service/start",
+                     "manyfw-recovery.service: Found ordering cycle on basic.target/start",
+                     "cloud-init.service: Job manyfw-docker-sync.service/start deleted to break "
+                     "ordering cycle starting with cloud-init.service/start",
+                     "Found ordering cycle: a.service/start after manyfw-restore.service/start "
+                     "- after a.service/start"):
+            with self.subTest(line):
+                journal = self.journal(*self.multiline(), line)
+                passed, output = self.judge(self.journal(*self.multiline()), journal)
+                self.assertFalse(passed, output)
+                self.assertIn("names a ManyFW unit", output)
+
+    def test_the_one_line_form_is_compared_by_its_members(self):
+        def one_line(*names):
+            path = " after ".join(f"{name}/start" for name in (*names, names[0]))
+            head, _, last = path.rpartition(" after ")
+            return f"{names[0]}: Found ordering cycle: {head} - after {last}"
+        first = one_line("a.service", "b.target", "c.socket")
+        same = one_line("b.target", "c.socket", "a.service")
+        passed, output = self.judge(self.journal(first), self.journal(same))
+        self.assertTrue(passed, output)
+        self.assertIn("members: a.service/start, b.target/start, c.socket/start", output)
+        self.assertFalse(self.judge(self.journal(first),
+                                    self.journal(one_line("a.service", "b.target")))[0])
+
+    def test_an_unknown_cycle_line_is_compared_word_for_word(self):
+        known = self.journal("x.service: Ordering cycle found, skipping y.service")
+        self.assertTrue(self.judge(known, known)[0])
+        other = self.journal("x.service: Ordering cycle found, skipping z.service")
+        self.assertFalse(self.judge(known, other)[0])
+        self.assertFalse(self.judge(self.journal(), other)[0])
+
+    def test_only_systemd_reports_a_cycle(self):
+        quoted = self.journal("COMMAND=/usr/bin/grep 'ordering cycle' manyfw-restore.service",
+                              identifier="sudo[9]")
+        self.assertTrue(self.judge(self.journal(), self.journal() + quoted)[0])
+
+    def test_a_useless_baseline_is_refused(self):
+        passed, output = self.judge("", self.journal())
+        self.assertFalse(passed)
+        self.assertIn("not a boot journal", output)
+        passed, output = self.judge(
+            self.journal("Started manyfw-recovery.service - ManyFW."), self.journal())
+        self.assertFalse(passed)
+        self.assertIn("not one without ManyFW", output)
+
+    def test_the_scenario_fails_or_records_the_foreign_cycle(self):
+        body = shell_function(KVM / "lib" / "vps-boot.sh", "expect_no_manyfw_ordering_cycle")
+        foreign = self.journal(*self.multiline())
+        for baseline, passes in ((foreign, True), (self.journal(), False)):
+            with tempfile.TemporaryDirectory() as directory:
+                pathlib.Path(directory, "baseline-journal.txt").write_text(baseline)
+                pathlib.Path(directory, "journal.txt").write_text(foreign)
+                result = bash(f"""KVM_DIR={KVM} scenario_dir={directory}
+{body}
+expect_no_manyfw_ordering_cycle
+""")
+                written = {path.name: path.read_text() for path in
+                           pathlib.Path(directory).glob("*.txt")}
+            self.assertEqual(result.returncode == 0, passes, result.stderr)
+            if passes:
+                self.assertIn("also on the boot before enable: members:", written["details.txt"])
+                self.assertIn("no ordering cycle names a ManyFW unit", written["checks.txt"])
+            else:
+                self.assertIn("systemd reports an ordering cycle", written["failure.txt"])
+                self.assertNotIn("checks.txt", written)
+
+    def test_both_ordering_scenarios_take_the_baseline_before_enable(self):
+        body = scenario_bodies()["boot_ordering_no_cycle"]
+        order = [body.index(step) for step in (
+            "remove_manyfw", "systemctl enable nftables.service", "record_ordering_baseline",
+            "confirm_baseline", "foreign_begin reboot", "reboot_guest", "expect_boot_order")]
+        self.assertEqual(order, sorted(order))
+        # The baseline reboot loads the harness's nftables table; adding it at
+        # run time too would leave a second rule the next boot does not have.
+        self.assertNotIn("nft add", body)
+        record = shell_function(KVM / "lib" / "vps-boot.sh", "record_ordering_baseline")
+        self.assertNotIn("manyfw ", record)
+        for platform, expected in (("ubuntu", ["reboot", "journal"]), ("alpine", [])):
+            with tempfile.TemporaryDirectory() as directory:
+                result = bash(f"""platform={platform} scenario_dir={directory}
+{record}
+reboot_guest() {{ echo reboot; }}
+groot() {{ echo journal >&2; }}
+record_ordering_baseline
+""")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.split(), expected[:1])
+
+
+class DebianNexthopTests(unittest.TestCase):
+    def test_the_shard_keeps_a_default_route_with_a_nexthop_id(self):
+        function = shell_function(KVM / "lib" / "vps-docker.sh", "default_route_has_nexthop_id")
+        for routes, passes in (
+            ('[{"dst":"default","nhid":7,"gateway":"fe80::2"}]', True),
+            ('[{"dst":"default","gateway":"fe80::2"}]', False),
+            ("[]", False),
+            ("", False),
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                result = bash(f"""scenario_dir={directory}
+{function}
+groot() {{ printf '%s' '{routes}'; }}
+default_route_has_nexthop_id
+""")
+            self.assertEqual(result.returncode == 0, passes, (routes, result.stderr))
+        body = scenario_bodies()["debian_kernel_and_nft_versions"]
+        self.assertLess(body.index("default_route_has_nexthop_id"), body.index("session dry"))
+        self.assertIn("wait_until", body)
 
 
 class GuestHelperTests(unittest.TestCase):
@@ -857,6 +1036,52 @@ class GuestHelperTests(unittest.TestCase):
             self.assertEqual((base / "session" / "dry.err").read_text(), "refusal\n")
             self.assertEqual((base / "calls").read_text(),
                              "apply -f /policy.toml --experimental --dry-run --timeout 60\n")
+
+
+class SessionOutputTests(unittest.TestCase):
+    """The guest session reads manyfw's stdout as one JSON document, nothing skipped."""
+
+    REPORT = '{"transaction_id": "tx-1", "confirmation_token": "SECRET"}'
+    # What OpenRC's `rc-service status` printed there in run 51624455707.
+    CHATTER = " * status: started"
+
+    def session(self, mode, stdout):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            (base / "output").write_text(stdout)
+            stub = base / "manyfw"
+            stub.write_text(f"#!/bin/sh\ncat {base}/output\n")
+            stub.chmod(0o755)
+            script = base / "session.sh"
+            script.write_text((KVM / "guest" / "vps-session.sh").read_text(encoding="utf-8")
+                              .replace("/run/mfw-vps/session", f"{base}/session"))
+            result = subprocess.run(
+                ["sh", str(script), mode, "/policy.toml", "60"], capture_output=True, text=True,
+                check=False, env={"PATH": f"{base}:/usr/bin:/bin"})
+            kept = {path.name: path.read_text() for path in (base / "session").iterdir()}
+        return result, kept
+
+    def test_one_json_document_is_accepted(self):
+        result, kept = self.session("apply", self.REPORT + "\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(kept["token"], "SECRET\n")
+        self.assertNotIn("SECRET", kept["apply.json"])
+        result, kept = self.session("dry", self.REPORT + "\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(kept["dry.rc"], "0\n")
+
+    def test_anything_else_on_stdout_fails_and_keeps_no_token(self):
+        for mode, command in (("apply", "manyfw apply"), ("dry", "manyfw apply --dry-run")):
+            for stdout in (f"{self.CHATTER}\n{self.REPORT}\n",
+                           f"{self.REPORT}\n{self.CHATTER}\n"):
+                with self.subTest(mode=mode, stdout=stdout):
+                    result, kept = self.session(mode, stdout)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"{command} wrote something other than one JSON document",
+                                  result.stderr)
+                    self.assertNotIn("SECRET", result.stderr)
+                    self.assertNotIn(f"{mode}.json", kept)
+                    self.assertNotIn("token", kept)
 
 
 class KeyboardTests(unittest.TestCase):
