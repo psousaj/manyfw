@@ -4,7 +4,7 @@ use super::{
     ManagementCheck, SnapshotEntry, Surroundings, check_confirmation_origin, check_management_path,
     connection_snapshot,
 };
-use manyfw_core::backend::{AddressFamily, PacketPath, PlanOperation};
+use manyfw_core::backend::{AddressFamily, LocalSources, PacketPath, PlanOperation};
 use manyfw_core::lockout::HeldAddress;
 use manyfw_linux::management::Connection;
 use std::net::SocketAddr;
@@ -18,6 +18,7 @@ pub(crate) struct FakeSurroundings {
     pub(crate) listeners: Result<Vec<SocketAddr>, String>,
     pub(crate) addresses: Result<Vec<HeldAddress>, String>,
     pub(crate) terminal: Result<Option<String>, String>,
+    pub(crate) delivery: LocalSources,
 }
 
 impl Default for FakeSurroundings {
@@ -31,6 +32,7 @@ impl Default for FakeSurroundings {
                 address: "192.0.2.10".parse().unwrap(),
             }]),
             terminal: Ok(None),
+            delivery: LocalSources::default(),
         }
     }
 }
@@ -47,6 +49,9 @@ impl Surroundings for FakeSurroundings {
     }
     fn held_addresses(&self) -> Result<Vec<HeldAddress>, String> {
         self.addresses.clone()
+    }
+    fn local_delivery(&self) -> LocalSources {
+        self.delivery.clone()
     }
     fn console_terminal(&self) -> Result<Option<String>, String> {
         self.terminal.clone()
@@ -362,4 +367,34 @@ fn the_override_and_console_flags_parse() {
         parsed.command,
         crate::Command::Confirm { console: true, .. }
     ));
+}
+
+/// AnyIP: an address no interface holds that a local route delivers to this
+/// host is a local hop, and unreadable local routes prove nothing either way.
+#[test]
+fn a_client_a_local_route_delivers_here_is_a_local_hop() {
+    let caller = connection("198.51.100.7:50002", "192.0.2.10:22");
+    let (mut host, snapshot) = after_apply(&[caller]);
+    check_confirmation_origin(&host, false, &snapshot).unwrap();
+
+    host.delivery.networks = vec!["198.51.100.0/24".parse().unwrap()];
+    let error = check_confirmation_origin(&host, false, &snapshot).unwrap_err();
+    assert!(error.contains("comes from this host itself"), "{error}");
+    let error = check_management_path(&[], &host, false).unwrap_err();
+    assert!(error.contains("comes from this host itself"), "{error}");
+
+    host.delivery = LocalSources {
+        networks: Vec::new(),
+        unknown: vec![(AddressFamily::Ipv4, "the route dumps failed".into())],
+    };
+    let error = check_confirmation_origin(&host, false, &snapshot).unwrap_err();
+    assert!(error.contains("the route dumps failed"), "{error}");
+    let error = check_management_path(&[], &host, false).unwrap_err();
+    assert!(error.contains("the route dumps failed"), "{error}");
+    let overridden = check_management_path(&[], &host, true).unwrap();
+    assert_eq!(overridden.report.check, "overridden");
+
+    // The other family's gap says nothing about this client.
+    host.delivery.unknown[0].0 = AddressFamily::Ipv6;
+    check_confirmation_origin(&host, false, &snapshot).unwrap();
 }

@@ -376,6 +376,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Enable => {
             let report = service::enable(&service::LiveSystem)?;
             println!("{}", serde_json::to_string(&report)?);
+            // The services are enabled, but the policy will not come back.
+            if let Some(blocker) = &report.restore_blocker {
+                eprintln!(
+                    "ERROR: {}: {}",
+                    blocker.state,
+                    escape_terminal_text(&blocker.details.join("; "))
+                );
+                std::process::exit(1);
+            }
             return Ok(());
         }
         Command::Disable => {
@@ -1875,16 +1884,46 @@ fn retry_while_busy<T>(
 }
 
 fn run_confirm(transaction_id: &str, console: bool) -> Result<(), Box<dyn std::error::Error>> {
-    run_confirm_on(&command_host::Live, transaction_id, console, || {
+    let uncertain = run_confirm_on(&command_host::Live, transaction_id, console, || {
         let mut token = String::new();
         std::io::stdin().read_line(&mut token)?;
         Ok(token)
     })?;
+    if let Some(warning) = &uncertain {
+        eprintln!("WARNING: {}", escape_terminal_text(warning));
+    }
     println!(
         "{}",
-        serde_json::json!({"status":"confirmed", "transaction_id":transaction_id})
+        confirmation_report(transaction_id, uncertain.as_deref())
     );
     Ok(())
+}
+
+/// A confirmation that is in place but could not be synced to disk is still a
+/// confirmation: it is returned as the warning to print, never as a failure
+/// that would suggest the change will be rolled back.
+fn confirmation_outcome(
+    result: Result<(), manyfw_core::transaction::TransactionError>,
+) -> Result<Option<String>, manyfw_core::transaction::TransactionError> {
+    use manyfw_core::transaction::TransactionError;
+    match result {
+        Ok(()) => Ok(None),
+        Err(error @ TransactionError::ConfirmationNotDurable(_)) => Ok(Some(format!(
+            "{error}; fix the recovery storage and check `sudo manyfw status`, also after the next boot"
+        ))),
+        Err(error) => Err(error),
+    }
+}
+
+fn confirmation_report(transaction_id: &str, uncertain: Option<&str>) -> serde_json::Value {
+    match uncertain {
+        None => serde_json::json!({"status":"confirmed", "transaction_id":transaction_id}),
+        Some(detail) => serde_json::json!({
+            "status":"confirmed_durability_uncertain",
+            "transaction_id":transaction_id,
+            "detail":detail
+        }),
+    }
 }
 
 /// Confirm against `host`, with the token `read_token` reads.
@@ -1893,7 +1932,7 @@ fn run_confirm_on<H: command_host::CommandHost>(
     transaction_id: &str,
     console: bool,
     read_token: impl FnOnce() -> std::io::Result<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
     use manyfw_core::transaction::{
         ConfirmationToken, LinuxClock, OsTokenSource, TransactionError, TransactionRunner,
         TransactionStore,
@@ -1918,7 +1957,7 @@ fn run_confirm_on<H: command_host::CommandHost>(
     // A step of docker-sync (a short, exclusive hold of the transaction
     // lock) may be running: wait for it briefly instead of failing a
     // confirmation the operator has little time for.
-    retry_while_busy(
+    let confirmed = retry_while_busy(
         || runner.confirm(transaction_id, &token),
         || {
             // Never past the confirmation deadline (nor with one that
@@ -1936,8 +1975,8 @@ fn run_confirm_on<H: command_host::CommandHost>(
         std::thread::sleep,
         CONFIRM_BUSY_LIMIT,
         CONFIRM_BUSY_INTERVAL,
-    )?;
-    Ok(())
+    );
+    Ok(confirmation_outcome(confirmed)?)
 }
 
 fn run_recovery_worker(
@@ -1946,7 +1985,6 @@ fn run_recovery_worker(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use manyfw_core::transaction::{
         Clock, FileStore, LinuxClock, OsTokenSource, TransactionRunner, TransactionState,
-        TransactionStore,
     };
     nft_apply::warn_if_untrusted_executable();
     if let Some(transaction_id) = rollback {
@@ -1989,20 +2027,7 @@ fn run_recovery_worker(
     let mut rollback_retry_after = std::collections::BTreeMap::new();
     let mut busy_alarms = BusyAlarms::default();
     loop {
-        // An Apply that stopped before it armed anything mutated nothing, and
-        // nothing else would ever end its transaction. A live one holds its
-        // lock and is left alone.
-        match manyfw_core::transaction::fail_unstarted(&store) {
-            Ok(failed) => {
-                for id in failed {
-                    eprintln!(
-                        "INFO: transaction {id} stopped before it changed anything; recorded as failed"
-                    );
-                }
-            }
-            Err(error) => eprintln!("cannot end transactions that never mutated: {error}"),
-        }
-        let records = match store.list() {
+        let records = match end_unstarted_then_list(&store) {
             Ok(records) => records,
             Err(error) => {
                 eprintln!(
@@ -2180,6 +2205,25 @@ fn run_recovery_worker(
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+}
+
+/// What each pass of the recovery worker starts from. An Apply that stopped
+/// before it armed anything mutated nothing, and nothing else would ever end
+/// its transaction; a live one holds its lock and is left alone.
+fn end_unstarted_then_list<S: manyfw_core::transaction::TransactionStore>(
+    store: &S,
+) -> manyfw_core::transaction::Result<Vec<manyfw_core::transaction::TransactionRecord>> {
+    match manyfw_core::transaction::fail_unstarted(store) {
+        Ok(failed) => {
+            for id in failed {
+                eprintln!(
+                    "INFO: transaction {id} stopped before it changed anything; recorded as failed"
+                );
+            }
+        }
+        Err(error) => eprintln!("cannot end transactions that never mutated: {error}"),
+    }
+    store.list()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

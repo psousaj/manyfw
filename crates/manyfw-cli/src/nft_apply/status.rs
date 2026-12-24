@@ -6,6 +6,7 @@ use super::boot_restore::{BootOutcome, BootResult, RESULT_FILE, trusted_storage}
 use super::forward_check::{
     Report as ForwardReport, SetHealth, check_source_sets, forward_check, stale_source_networks,
 };
+use super::host_state::RestoreOrder;
 use super::{
     NftBackend, STORE, TransactionError, TxResult, admission, discover_live_docker, host_state,
     plan_has_docker_sources,
@@ -45,6 +46,10 @@ pub(super) trait StatusProbe {
     fn source_networks(&self, plan: &TransactionPlan) -> Result<Option<String>, String>;
     /// Whether the recovery supervisor is running.
     fn recovery_running(&self) -> Result<bool, String>;
+    /// Whether it is enabled, as Apply requires too.
+    fn recovery_enabled(&self) -> Result<bool, String>;
+    /// Whether the next boot can tell which policy to restore.
+    fn restore_order(&self) -> Result<RestoreOrder, String>;
     /// The `forward-check` report.
     fn publications(&self) -> ForwardReport;
 }
@@ -193,13 +198,16 @@ pub(crate) struct StatusReport {
     /// `none`, `pending`, or `unknown`.
     pub(crate) pending_transaction: Item,
     pub(crate) owned_table: Item,
-    /// `running`, `not_running`, or `unknown`.
+    /// `running`, `not_running`, `not_enabled` (running only), or `unknown`.
     pub(crate) recovery_supervisor: Item,
     /// The last boot restore: an outcome of this boot,
     /// `superseded_by_later_confirmation` (a refused or failed one that no
     /// longer matters), `never_run`, `not_run_this_boot`, `not_enabled`, or
     /// `unknown`.
     pub(crate) boot_restore: Item,
+    /// Whether the next boot can tell which policy to restore: `none`,
+    /// `latest_confirmation_unknown`, or `unknown`.
+    pub(crate) restore_blocker: Item,
     /// `healthy`, `not_needed`, `not_running`, `unsynced`, `drifted`,
     /// `docker_source_replan_required`, or `unknown`.
     pub(crate) docker_sync: Item,
@@ -278,6 +286,7 @@ impl StatusReport {
             ("inet manyfw", &self.owned_table),
             ("recovery supervisor", &self.recovery_supervisor),
             ("boot restore", &self.boot_restore),
+            ("restore blocker", &self.restore_blocker),
             ("docker-sync", &self.docker_sync),
             ("NAT host addresses", &self.nat_host_addresses),
             ("conflicts", &self.conflicts),
@@ -351,14 +360,8 @@ pub(super) fn status<P: StatusProbe>(probe: &P) -> StatusReport {
         ),
         Err(error) => Item::with("unknown", error),
     };
-    let recovery_supervisor = match probe.recovery_running() {
-        Ok(true) => Item::new("running"),
-        Ok(false) => Item::with(
-            "not_running",
-            "manyfw-recovery is not running: an unconfirmed Apply would not be rolled back, and Apply refuses (run `manyfw enable`)",
-        ),
-        Err(error) => Item::with("unknown", error),
-    };
+    let recovery_supervisor = supervisor_item(probe);
+    let restore_blocker = restore_blocker_item(probe);
     // A confirmation made since the boot, now in place, settles what that
     // boot could not restore.
     let later_in_sync = record.and_then(|(record, _)| {
@@ -426,6 +429,7 @@ pub(super) fn status<P: StatusProbe>(probe: &P) -> StatusReport {
                 grade(owned_table.state),
                 grade(recovery_supervisor.state),
                 grade(boot_restore.state),
+                grade(restore_blocker.state),
                 grade(docker_sync.state),
                 grade(nat_host_addresses.state),
                 grade(conflicts.state),
@@ -457,10 +461,54 @@ pub(super) fn status<P: StatusProbe>(probe: &P) -> StatusReport {
         owned_table,
         recovery_supervisor,
         boot_restore,
+        restore_blocker,
         docker_sync,
         nat_host_addresses,
         conflicts,
         docker_publications,
+    }
+}
+
+fn supervisor_item<P: StatusProbe>(probe: &P) -> Item {
+    match probe.recovery_running() {
+        Ok(true) => match probe.recovery_enabled() {
+            Ok(true) => Item::new("running"),
+            Ok(false) => Item::with(
+                "not_enabled",
+                "manyfw-recovery is running but not enabled: Apply refuses, and it does not start at the next boot (run `manyfw enable`)",
+            ),
+            Err(error) => Item::with("unknown", error),
+        },
+        Ok(false) => Item::with(
+            "not_running",
+            "manyfw-recovery is not running: an unconfirmed Apply would not be rolled back, and Apply refuses (run `manyfw enable`)",
+        ),
+        Err(error) => Item::with("unknown", error),
+    }
+}
+
+fn restore_blocker_item<P: StatusProbe>(probe: &P) -> Item {
+    match probe.restore_order() {
+        Err(error) => Item::with("unknown", error),
+        Ok(RestoreOrder {
+            blocker: Some(reason),
+            ..
+        }) => Item {
+            state: service::RESTORE_BLOCKED,
+            details: vec![reason, service::RESTORE_REMEDY.into()],
+        },
+        Ok(order) => Item {
+            state: "none",
+            details: order
+                .damaged
+                .iter()
+                .map(|id| {
+                    format!(
+                        "the confirmation order of transaction {id} is damaged; a later confirmation supersedes it"
+                    )
+                })
+                .collect(),
+        },
     }
 }
 
@@ -854,6 +902,27 @@ impl StatusProbe for LiveProbe<'_> {
                 system.succeeds("rc-service", &[service::RECOVERY.name, "status"])
             }
         }
+    }
+
+    fn recovery_enabled(&self) -> Result<bool, String> {
+        let system = service::LiveSystem;
+        let manager = system
+            .manager()
+            .ok_or("no supported service manager is running")?;
+        // The queries Apply's own check makes.
+        match manager {
+            service::ServiceManager::Systemd => system.succeeds(
+                "systemctl",
+                &["is-enabled", "--quiet", "manyfw-recovery.service"],
+            ),
+            service::ServiceManager::OpenRc => {
+                Ok(system.exists(Path::new("/etc/runlevels/default/manyfw-recovery")))
+            }
+        }
+    }
+
+    fn restore_order(&self) -> Result<RestoreOrder, String> {
+        text(host_state::restore_order_at(self.root, self.uid))
     }
 
     fn publications(&self) -> ForwardReport {

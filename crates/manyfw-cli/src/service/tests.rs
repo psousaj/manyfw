@@ -26,6 +26,9 @@ struct Host {
     restore_blocker: Option<String>,
     /// How often `is-active` of the recovery service still succeeds.
     active_answers: std::cell::Cell<usize>,
+    lock_held_elsewhere: bool,
+    /// Whether each pending check ran under the lock.
+    checked_locked: RefCell<Vec<bool>>,
 }
 
 struct Lock(Rc<RefCell<Vec<String>>>);
@@ -53,6 +56,8 @@ impl Host {
             failed_unstarted: std::cell::Cell::new(false),
             restore_blocker: None,
             active_answers: std::cell::Cell::new(usize::MAX),
+            lock_held_elsewhere: false,
+            checked_locked: RefCell::default(),
         }
     }
 
@@ -181,6 +186,13 @@ impl System for Host {
     }
 
     fn pending_transactions(&self) -> Result<Vec<String>, String> {
+        let locked = self
+            .entries()
+            .iter()
+            .rev()
+            .find(|entry| *entry == "lock" || *entry == "unlock")
+            .is_some_and(|entry| entry == "lock");
+        self.checked_locked.borrow_mut().push(locked);
         if !self.failed_unstarted.get() {
             return Ok([&self.pending[..], &self.unstarted[..]].concat());
         }
@@ -192,6 +204,9 @@ impl System for Host {
     }
 
     fn lock_transactions(&self) -> Result<Box<dyn std::any::Any>, String> {
+        if self.lock_held_elsewhere {
+            return Err("transaction is already owned by another operation".into());
+        }
         self.log("lock");
         Ok(Box::new(Lock(Rc::clone(&self.log))))
     }
@@ -239,6 +254,7 @@ fn enable_installs_the_embedded_systemd_units_and_only_enables_the_restore() {
     );
     assert_eq!(host.file(SYNC_SERVICE), None, "not needed, not installed");
     let mut expected = vec![
+        "lock".to_owned(),
         "prepare storage".to_owned(),
         format!("write {RECOVERY_SERVICE}"),
         format!("write {RESTORE_SERVICE}"),
@@ -262,6 +278,7 @@ fn enable_installs_the_embedded_systemd_units_and_only_enables_the_restore() {
         expected.push(format!("systemctl {verb} manyfw-restore.service"));
     }
     expected.push("record restore pending".into());
+    expected.push("unlock".into());
     assert_eq!(host.entries(), expected);
 }
 
@@ -640,15 +657,60 @@ fn an_apply_killed_before_arming_blocks_neither_command() {
 fn enable_says_when_the_boot_restore_would_refuse() {
     let mut host = Host::new(ServiceManager::Systemd);
     host.restore_blocker = Some("cannot determine the latest confirmed transaction".into());
+
     let report = enable(&host).unwrap();
-    assert!(
-        report
-            .notes
-            .iter()
-            .any(|note| note.contains("next boot") && note.contains("cannot determine")),
-        "{:?}",
-        report.notes
+
+    // Named, with the reason and the remedy, and the units enabled anyway.
+    assert_eq!(report.status, "enabled_restore_blocked");
+    let blocker = report.restore_blocker.as_ref().unwrap();
+    assert_eq!(blocker.state, "latest_confirmation_unknown");
+    assert!(blocker.details[0].contains("cannot determine"));
+    assert!(blocker.details[1].contains("manyfw confirm"));
+    assert!(blocker.details[1].contains("manyfw status"));
+    assert_eq!(
+        states(&report),
+        [
+            ("manyfw-recovery", "enabled_and_active"),
+            ("manyfw-restore", "enabled_for_next_boot"),
+        ]
     );
+    assert!(host.file(RESTORE_SERVICE).is_some());
+    assert!(report.notes.iter().any(|note| note.contains("will REFUSE")));
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(
+        json["restore_blocker"]["state"],
+        "latest_confirmation_unknown"
+    );
+
+    // A failure elsewhere does not hide it.
+    host.failing = vec!["systemctl is-enabled --quiet manyfw-restore.service"];
+    let error = enable(&host).unwrap_err();
+    assert!(error.contains("latest_confirmation_unknown"), "{error}");
+
+    let report = enable(&Host::new(ServiceManager::Systemd)).unwrap();
+    assert_eq!(report.status, "enabled");
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(json.get("restore_blocker").is_none());
+}
+
+/// No Apply can start between the pending check and the restart of the
+/// recovery supervisor.
+#[test]
+fn enable_holds_the_transaction_lock_from_the_pending_check_to_the_end() {
+    let host = Host::new(ServiceManager::Systemd);
+    enable(&host).unwrap();
+    assert_eq!(*host.checked_locked.borrow(), [true]);
+    let entries = host.entries();
+    assert_eq!(entries.first().map(String::as_str), Some("lock"));
+    assert_eq!(entries.last().map(String::as_str), Some("unlock"));
+    assert_eq!(entries.iter().filter(|entry| *entry == "unlock").count(), 1);
+
+    let mut host = Host::new(ServiceManager::Systemd);
+    host.lock_held_elsewhere = true;
+    let error = enable(&host).unwrap_err();
+    assert!(error.contains("another operation"), "{error}");
+    assert!(error.contains("nothing was changed"), "{error}");
+    assert!(host.entries().is_empty(), "{:?}", host.entries());
 }
 
 /// A scratch directory for the live file writer.

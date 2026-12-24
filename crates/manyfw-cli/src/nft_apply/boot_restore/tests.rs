@@ -725,3 +725,73 @@ fn a_policy_with_docker_sources_does_not_promise_their_elements() {
     assert!(detail.contains("docker_source_replan_required"), "{detail}");
     assert!(!detail.contains("docker-sync fills them"), "{detail}");
 }
+
+/// A leftover arm of a finished transaction, matching or not, means nothing to
+/// the restore; Apply's admission keeps refusing it.
+#[test]
+fn a_bad_leftover_arm_of_a_finished_transaction_does_not_block_the_restore() {
+    for state in [
+        TransactionState::Confirmed,
+        TransactionState::RolledBack,
+        TransactionState::Failure,
+    ] {
+        for leftover in ["{}", "{not json"] {
+            let storage = Storage::new();
+            storage.save(&confirmed("mfw-1"));
+            if state != TransactionState::Confirmed {
+                storage.save(&record("mfw-0", state));
+            }
+            let id = if state == TransactionState::Confirmed {
+                "mfw-1"
+            } else {
+                "mfw-0"
+            };
+            std::fs::write(storage.0.join(format!("arm/{id}.json")), leftover).unwrap();
+            let host = Host::booted("mfw-1");
+
+            let result = run(&host, &storage).unwrap();
+
+            assert_eq!(result.status, BootOutcome::Restored, "{state:?} {leftover}");
+            let records = storage.store().list().unwrap();
+            assert!(
+                crate::nft_apply::verify_recovery_arms(&storage.0.join("arm"), &records).is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_bad_arm_of_an_unfinished_transaction_still_refuses() {
+    for state in [
+        TransactionState::Confirmation,
+        TransactionState::RollbackFailure,
+    ] {
+        let storage = Storage::new();
+        storage.save(&confirmed("mfw-1"));
+        storage.save(&record("mfw-2", state));
+        std::fs::write(storage.0.join("arm/mfw-2.json"), b"{}").unwrap();
+        let host = Host::booted("mfw-1");
+        assert!(refused(&host, &storage).contains("mismatched recovery arm"));
+    }
+}
+
+/// A leftover temporary file under a recurring process ID never blocks a later
+/// write, and a failed write leaves none behind.
+#[test]
+fn the_atomic_writer_survives_leftovers_and_leaves_none() {
+    let storage = Storage::new();
+    let path = storage.0.join(RESULT_FILE);
+    let stale = storage
+        .0
+        .join(format!("{RESULT_FILE}.tmp.{}", std::process::id()));
+    std::fs::write(&stale, "from an earlier boot").unwrap();
+    crate::nft_apply::write_atomic(path.to_str().unwrap(), b"new".to_vec()).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+
+    let entries = || std::fs::read_dir(&storage.0).unwrap().count();
+    let occupied = storage.0.join("occupied");
+    std::fs::create_dir_all(occupied.join("child")).unwrap();
+    let before = entries();
+    assert!(crate::nft_apply::write_atomic(occupied.to_str().unwrap(), b"x".to_vec()).is_err());
+    assert_eq!(entries(), before);
+}

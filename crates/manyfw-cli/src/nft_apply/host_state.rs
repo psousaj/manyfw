@@ -11,7 +11,7 @@ use super::{
 };
 use manyfw_core::transaction::{
     FileStore, TransactionRecord, TransactionState, TransactionStore, fail_unstarted,
-    latest_confirmed,
+    latest_confirmed, superseded_damaged_confirmations,
 };
 use std::path::Path;
 
@@ -100,6 +100,25 @@ pub(crate) fn confirmed_needs() -> TxResult<(bool, Option<String>)> {
     confirmed_needs_at(Path::new(STORE), 0)
 }
 
+/// What `status` reports of the confirmation order: why the boot restore
+/// would refuse, and the damaged records a later confirmation superseded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct RestoreOrder {
+    pub(super) blocker: Option<String>,
+    pub(super) damaged: Vec<String>,
+}
+
+pub(super) fn restore_order_at(root: &Path, uid: u32) -> TxResult<RestoreOrder> {
+    if !trusted_storage(root, uid)? {
+        return Ok(RestoreOrder::default());
+    }
+    let records = read_records_unrepaired(root, uid)?;
+    Ok(RestoreOrder {
+        blocker: latest_confirmed(&records).err(),
+        damaged: superseded_damaged_confirmations(&records),
+    })
+}
+
 pub(super) const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 /// About ten seconds of a held lock.
 const LOCK_ATTEMPTS: u32 = 100;
@@ -120,7 +139,7 @@ pub(super) fn acquire_retrying(
     store.acquire_domain_exclusive(OWNERSHIP_DOMAIN, owner)
 }
 
-const LOCK_OWNER: &str = "disable";
+const LOCK_OWNER: &str = "enable-disable";
 
 /// The transaction lock, held so that no transaction can start meanwhile.
 pub(crate) struct TransactionLock(FileStore);

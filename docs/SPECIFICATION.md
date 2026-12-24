@@ -1746,7 +1746,12 @@ there is no repository-relative default policy path.
   release. Success prints `{"status":"enabled","service_manager",
   "services":[{"name","state":"enabled_and_active"|"enabled_for_next_boot"}],
   "notes":[...]}` and exits 0; `enabled_for_next_boot` is `manyfw-restore`'s. Any step that fails exits 1 with a structured error (`stage: enable`)
-  naming each service's state.
+  naming each service's state. When the latest confirmed policy cannot be told,
+  so that the next boot's restore would refuse, the units are still installed
+  and enabled, but the report has `"status":"enabled_restore_blocked"` and
+  `"restore_blocker":{"state":"latest_confirmation_unknown","details":[reason,
+  remedy]}`, a line goes to stderr, and it exits 1. It holds the transaction
+  lock from the pending check to the end.
 - `manyfw disable` (#68, root) stops and disables ManyFW's services, deletes
   only the verified marked `inet manyfw` table by kernel handle under the
   transaction lock, removes the marked unit files, and keeps `/var/lib/manyfw`.
@@ -1760,7 +1765,8 @@ there is no repository-relative default policy path.
   free ([security model](SECURITY.md#services-boot-restore-and-status)).
 - "Latest confirmed" is the confirmation order written by `confirm`, never a
   clock or a file time; `status`, `forward-check` and the boot restore refuse
-  when it cannot be told ([security
+  when it cannot be told. A later confirmation supersedes records without a
+  valid order that existed when it was made ([security
   model](SECURITY.md#services-boot-restore-and-status)).
 - `manyfw recover --boot-restore` (#68, root; run by `manyfw-restore`) recreates
   an absent `inet manyfw` from the latest confirmed transaction with one
@@ -1778,7 +1784,10 @@ there is no repository-relative default policy path.
   `confirmed_at_unix` from the record file's time, for information only,
   summary), `pending_transaction`, `owned_table` (`in_sync`, `differs`,
   `missing`, `unconfirmed`, `none`, `unknown`), `recovery_supervisor`
-  (`running`, `not_running`, `unknown`), `boot_restore` (this boot's outcome,
+  (`running`, `not_running`, `not_enabled` when running but not enabled, which
+  Apply refuses too, `unknown`), `restore_blocker` (`none`, with a detail for
+  each superseded damaged confirmation, `latest_confirmation_unknown`,
+  `unknown`), `boot_restore` (this boot's outcome,
   `pending_next_boot` when `enable` enabled it in this boot and it has not run,
   `superseded_by_later_confirmation` when it was `refused` or `failed` and a
   policy confirmed afterwards is `in_sync`, `never_run`, `not_run_this_boot`,
@@ -2147,7 +2156,7 @@ back or failed; a removal failure is a warning on stderr.
 
 **Confirm.** Under the transaction lock, after the deadline, state and token
 checks, `confirm` succeeds only if the management connection is absent from the
-snapshot and is not a local hop, or there is none, `--console` is given and the
+snapshot and is not a local hop (a loopback, held or locally routed client), or there is none, `--console` is given and the
 controlling terminal is `/dev/ttyN`, `/dev/ttyS*`, `/dev/ttyAMA*` or `/dev/hvc*`. It refuses with
 `confirmation refused: ...` (exit non-zero, the transaction stays pending): a
 connection already open at Apply; a local hop; no management connection without
@@ -2159,6 +2168,11 @@ deadline is checked again after these, and an expired one rolls back as the
 first check does (`transaction deadline has expired`). The record format is otherwise
 unchanged, so the recovery semantics are not bumped: rollback never reads the
 snapshot.
+
+`confirm` prints `{"status":"confirmed","transaction_id"}` and exits 0. When
+the record was replaced but syncing it failed, the status is
+`confirmed_durability_uncertain`, with a `detail` also warned on stderr, and it
+exits 0: the transaction is confirmed.
 
 ## Not implemented in this issue
 

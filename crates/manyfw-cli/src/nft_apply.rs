@@ -520,6 +520,26 @@ impl NftBackend {
 
 /// Refuses orphaned, malformed, unsafe, or mismatched recovery arms. Reads only.
 fn verify_recovery_arms(arm_dir: &std::path::Path, records: &[TransactionRecord]) -> TxResult<()> {
+    check_recovery_arms(arm_dir, records, None)
+}
+
+/// The boot restore's check: the same, except that a malformed or mismatched
+/// leftover of a finished transaction, which nothing will act on, is returned
+/// as a warning. Orphaned arms and unfinished records still refuse.
+fn verify_recovery_arms_except_finished(
+    arm_dir: &std::path::Path,
+    records: &[TransactionRecord],
+) -> TxResult<Vec<String>> {
+    let mut warnings = Vec::new();
+    check_recovery_arms(arm_dir, records, Some(&mut warnings))?;
+    Ok(warnings)
+}
+
+fn check_recovery_arms(
+    arm_dir: &std::path::Path,
+    records: &[TransactionRecord],
+    mut finished: Option<&mut Vec<String>>,
+) -> TxResult<()> {
     for entry in
         std::fs::read_dir(arm_dir).map_err(|error| TransactionError::Store(error.to_string()))?
     {
@@ -547,18 +567,29 @@ fn verify_recovery_arms(arm_dir: &std::path::Path, records: &[TransactionRecord]
                     "critical orphaned recovery arm blocks new firewall transactions".into(),
                 )
             })?;
-        let request: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(&path).map_err(|error| TransactionError::Store(error.to_string()))?,
-        )
-        .map_err(|_| {
-            TransactionError::Store(
-                "critical malformed recovery arm blocks new firewall transactions".into(),
-            )
-        })?;
-        if !recovery_arm_matches_record(&request, record) {
-            return Err(TransactionError::Store(
-                "critical mismatched recovery arm blocks new firewall transactions".into(),
-            ));
+        let checked = std::fs::read(&path)
+            .map_err(|error| TransactionError::Store(error.to_string()))
+            .and_then(|bytes| {
+                let request: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+                    TransactionError::Store(
+                        "critical malformed recovery arm blocks new firewall transactions".into(),
+                    )
+                })?;
+                if recovery_arm_matches_record(&request, record) {
+                    Ok(())
+                } else {
+                    Err(TransactionError::Store(
+                        "critical mismatched recovery arm blocks new firewall transactions".into(),
+                    ))
+                }
+            });
+        if let Err(error) = checked {
+            match finished.as_deref_mut() {
+                Some(warnings) if !boot_restore::is_pending(record) => warnings.push(format!(
+                    "ignored the leftover recovery arm of finished transaction {id}: {error}"
+                )),
+                _ => return Err(error),
+            }
         }
     }
     Ok(())
@@ -6497,19 +6528,31 @@ fn backend_error(message: &str) -> TransactionError {
     TransactionError::Backend(message.to_owned())
 }
 fn write_atomic(path: &str, data: Vec<u8>) -> TxResult<()> {
-    let temp = format!("{path}.tmp.{}", std::process::id());
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|error| TransactionError::Store(error.to_string()))?;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // A leftover of a process that had this ID, in an earlier boot, is skipped.
+    let (temp, mut file) = loop {
+        let suffix = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = format!("{path}.tmp.{}.{suffix}", std::process::id());
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(TransactionError::Store(error.to_string())),
+        }
+    };
     file.write_all(&data)
         .and_then(|()| file.sync_all())
-        .map_err(|error| TransactionError::Store(error.to_string()))?;
-    std::fs::rename(&temp, path).map_err(|error| TransactionError::Store(error.to_string()))?;
+        .and_then(|()| std::fs::rename(&temp, path))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&temp);
+            TransactionError::Store(error.to_string())
+        })?;
     if let Some(parent) = std::path::Path::new(path).parent() {
         std::fs::File::open(parent)
             .and_then(|directory| directory.sync_all())

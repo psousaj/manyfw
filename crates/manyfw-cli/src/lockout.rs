@@ -3,7 +3,7 @@
 //! over, the connections open when the change committed, and where a
 //! confirmation may come from. Read-only.
 
-use manyfw_core::backend::{AddressFamily, PlanOperation};
+use manyfw_core::backend::{AddressFamily, LocalSources, PlanOperation};
 use manyfw_core::lockout::{
     HeldAddress, Listener, NewConnection, Outcome, cut_listeners, simulate_new_connection,
 };
@@ -18,14 +18,35 @@ pub(crate) mod tests;
 pub(crate) const OVERRIDE_FLAG: &str = "--allow-management-change";
 
 /// Why a connection from this host itself shows nothing about the network.
-const LOCAL_HOP: &str = "comes from this host itself (loopback or one of its own addresses): a local hop, such as `ssh localhost`, a forward over an older connection or a tunnel agent, does not prove the remote path";
+const LOCAL_HOP: &str = "comes from this host itself (loopback, one of its own addresses, or one a local route delivers here): a local hop, such as `ssh localhost`, a forward over an older connection or a tunnel agent, does not prove the remote path";
 
-fn is_local_hop(connection: &Connection, addresses: &[HeldAddress]) -> bool {
+/// An error, with the reason, when what this host delivers to itself cannot
+/// be read for the client's family.
+fn is_local_hop(
+    connection: &Connection,
+    addresses: &[HeldAddress],
+    delivery: &LocalSources,
+) -> Result<bool, String> {
     let client = connection.client.ip().to_canonical();
-    client.is_loopback()
+    if client.is_loopback()
         || addresses
             .iter()
             .any(|held| held.address.to_canonical() == client)
+    {
+        return Ok(true);
+    }
+    let family = if client.is_ipv4() {
+        AddressFamily::Ipv4
+    } else {
+        AddressFamily::Ipv6
+    };
+    if let Some((_, reason)) = delivery.unknown.iter().find(|(gap, _)| *gap == family) {
+        return Err(format!("cannot read this host's local routes: {reason}"));
+    }
+    Ok(delivery
+        .networks
+        .iter()
+        .any(|network| network.contains(&client)))
 }
 
 /// What this command can read about the connection it runs over.
@@ -34,6 +55,8 @@ pub(crate) trait Surroundings {
     fn open_connections(&self) -> Result<Vec<Connection>, String>;
     fn remote_access_listeners(&self) -> Result<Vec<SocketAddr>, String>;
     fn held_addresses(&self) -> Result<Vec<HeldAddress>, String>;
+    /// What this host delivers to its own sockets, by address and local route.
+    fn local_delivery(&self) -> LocalSources;
     /// The controlling terminal's name when it is a console device.
     fn console_terminal(&self) -> Result<Option<String>, String>;
 }
@@ -73,6 +96,10 @@ impl Surroundings for Host {
                 })
             })
             .collect()
+    }
+
+    fn local_delivery(&self) -> LocalSources {
+        manyfw_linux::local_delivery()
     }
 
     fn console_terminal(&self) -> Result<Option<String>, String> {
@@ -154,9 +181,18 @@ pub(crate) fn check_management_path(
             )?;
         }
         Ok(addresses) => {
+            let delivery = surroundings.local_delivery();
             for connection in &connections {
                 // The path behind a local hop is unknown, whatever `lo` accepts.
-                if is_local_hop(connection, &addresses) {
+                let local_hop = match is_local_hop(connection, &addresses, &delivery) {
+                    Ok(local_hop) => local_hop,
+                    Err(error) => {
+                        refused = true;
+                        refuse(&mut warnings, error)?;
+                        continue;
+                    }
+                };
+                if local_hop {
                     refused = true;
                     refuse(
                         &mut warnings,
@@ -322,10 +358,13 @@ pub(crate) fn check_confirmation_origin(
         let addresses = surroundings
             .held_addresses()
             .map_err(|error| format!("cannot read this host's addresses: {error}; {REOPEN}"))?;
-        if let Some(hop) = connections
-            .iter()
-            .find(|connection| is_local_hop(connection, &addresses))
-        {
+        let delivery = surroundings.local_delivery();
+        for hop in &connections {
+            if !is_local_hop(hop, &addresses, &delivery)
+                .map_err(|error| format!("{error}; {REOPEN}"))?
+            {
+                continue;
+            }
             return Err(format!(
                 "the connection {} -> {} {LOCAL_HOP}. Confirm over a new remote connection that reaches this host's SSH server directly, or on the physical or serial console with `manyfw confirm <transaction> --console`; otherwise do not confirm: the change rolls back at the deadline",
                 hop.client, hop.local

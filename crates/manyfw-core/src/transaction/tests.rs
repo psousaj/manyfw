@@ -1661,6 +1661,7 @@ fn file_store_round_trips_durable_record() {
 #[cfg(unix)]
 #[test]
 fn file_store_rejects_symlinked_records_and_lock_files() {
+    let _serial = fork_and_flock_guard();
     use std::os::unix::fs::symlink;
 
     let directory = fresh_test_directory("symlink-store");
@@ -1693,6 +1694,7 @@ fn file_store_rejects_symlinked_records_and_lock_files() {
 #[cfg(unix)]
 #[test]
 fn file_store_creates_private_locks_and_tightens_existing_lock_modes() {
+    let _serial = fork_and_flock_guard();
     use std::os::unix::fs::PermissionsExt;
 
     let directory = fresh_test_directory("lock-mode");
@@ -1938,6 +1940,7 @@ fn a_refused_confirmation_leaves_the_transaction_pending_for_another() {
 
 #[test]
 fn a_missing_altered_or_unreadable_snapshot_refuses_before_the_guard() {
+    let _serial = fork_and_flock_guard();
     use std::os::unix::fs::symlink;
     let directory = fresh_test_directory("snapshot");
     let store = FileStore::new(&directory);
@@ -2057,6 +2060,7 @@ fn a_deadline_passing_during_the_confirmation_guard_rolls_back() {
 
 #[test]
 fn a_terminal_state_removes_the_connection_snapshot() {
+    let _serial = fork_and_flock_guard();
     let directory = fresh_test_directory("snapshot-cleanup");
     let store = FileStore::new(&directory);
     let refuse = Arc::new(AtomicBool::new(true));
@@ -2109,6 +2113,7 @@ fn a_terminal_state_removes_the_connection_snapshot() {
 
 #[test]
 fn a_connection_snapshot_must_be_a_private_file_of_this_user() {
+    let _serial = fork_and_flock_guard();
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let directory = fresh_test_directory("snapshot-owner");
     let store = FileStore::new(&directory);

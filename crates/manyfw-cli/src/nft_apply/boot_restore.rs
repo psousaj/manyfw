@@ -17,11 +17,12 @@ use super::{
     refuse_forward_bypass_chains, refuse_legacy_forward_diversion, refuse_unordered_foreign_chains,
     require_trusted_executable, run_nft_json, validate_foreign_rules_with_delivery,
     validate_plan_structure_against, verified_allow_dnat, verify_change_artifact_binding,
-    verify_recovery_arms, with_unverified_reasons, write_atomic,
+    verify_recovery_arms_except_finished, with_unverified_reasons, write_atomic,
 };
 use manyfw_core::transaction::{
     Clock, FileStore, LinuxClock, TransactionPlan, TransactionRecord, TransactionState,
     TransactionStore, fail_if_unstarted, newest_confirmation_sequence,
+    superseded_damaged_confirmations,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -274,7 +275,9 @@ fn attempt<H: BootHost>(
     }
     let arm_dir = root.join("arm");
     if arm_dir.is_dir() {
-        verify_recovery_arms(&arm_dir, &records)?;
+        for warning in verify_recovery_arms_except_finished(&arm_dir, &records)? {
+            eprintln!("WARNING: {warning}");
+        }
     }
     let pending = records
         .iter()
@@ -298,6 +301,11 @@ fn attempt<H: BootHost>(
             "no confirmed ManyFW transaction; nothing to restore",
         ));
     };
+    for id in superseded_damaged_confirmations(&records) {
+        eprintln!(
+            "WARNING: the confirmation order of transaction {id} is damaged; a later confirmation supersedes it"
+        );
+    }
     let id = record.plan.transaction_id.clone();
     *transaction_id = Some(id.clone());
     let document = confirmed_restore_document(&store, &record)?;

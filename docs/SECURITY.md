@@ -334,8 +334,9 @@ Three read-only checks close that:
   checked again after this. The sidecar is removed once the transaction is
   confirmed, rolled back or failed (best effort; a failure is a warning) and
   kept while it is pending or its rollback failed.
-- **Local hops.** A management connection whose client is a loopback address
-  or an address this host holds (IPv4, IPv6, IPv4-mapped) does not prove the
+- **Local hops.** A management connection whose client is a loopback address,
+  an address this host holds or one a local route delivers to it (AnyIP)
+  (IPv4, IPv6, IPv4-mapped) does not prove the
   remote path: `ssh localhost`, a forward over an older `ControlMaster` or a
   relay agent on this host opens a *new* such connection over an *old* network
   path. `confirm` refuses it, and Apply treats it as undecided. **If you reach
@@ -360,6 +361,14 @@ What this does **not** cover:
 - **Other network namespaces.** A session socket in another network namespace
   than the command's is not in the dump and reads as no connection: no
   pre-mutation check, and `confirm` refuses without `--console`.
+- **Hairpin NAT.** A connection from this host to a public address that only
+  an upstream NAT holds (a cloud elastic IP, a home router) can come back with
+  an address this host neither holds nor routes locally. It is not recognised
+  as a local hop.
+- **Unreadable local routes.** When the addresses or routes of the client's
+  family cannot be read, Apply treats the connection as undecided and `confirm`
+  refuses. A `local` route in any table counts, so a TPROXY setup with
+  `local default` makes every client of that family a local hop.
 - **Translated ports.** The simulation dials the port the socket has on this
   host, which is the port after any translation: a client that reaches `sshd`
   through a redirect or `dnat` from another port is judged on the translated
@@ -383,7 +392,8 @@ What this does **not** cover:
 - Tests run on injected `/proc`, `sock_diag` and terminal data. There is **no
   real-kernel evidence** yet ([#69](https://github.com/psousaj/manyfw/issues/69))
   An independent audit of the first implementation found no critical or high
-  defect; the repairs made after it have not been audited.
+  defect, and an independent re-audit of the repairs reviewed d86cef5 (source
+  review only). The fixes made after that re-audit have not been audited.
 
 ## Host enforcement on real hosts
 
@@ -441,7 +451,9 @@ may care about:
   IPv4-only policy) and all six production-recovery shards passed in run
   48424360921 (b06c1a2); the changes made after it (DHCPv6 baseline, confirm
   guidance) need a re-run. Real hosts differ (other distributions, managers,
-  kernels, Docker versions); no release has shipped this behavior yet.
+  kernels, Docker versions). v0.5.0 published host enforcement; the lockout
+  protection (#67), boot restore with `enable`/`disable`/`status` (#68) and the
+  VPS-like suite (#69) came after it and have no KVM run.
 - The refusals of ADR-0007 §1.1 for a Docker container or a non-initial network
   namespace went away with host authorization: ManyFW assumes it runs in the
   host's initial network namespace, as root, on the host it observes. Run inside a
@@ -469,7 +481,13 @@ enabled. **`enable` never creates,
 replaces or deletes `inet manyfw`**: starting the restore would load a stored
 plan into a running host with no confirmation deadline and no rollback, which is
 the lockout the deadline exists to prevent. Any failure is reported and nothing
-is claimed enabled. `manyfw disable` refuses
+is claimed enabled. `enable` holds the transaction lock from its pending check
+to the end; no holder waits for that lock, so the supervisor it restarts cannot
+deadlock on it. When the next boot's restore is known to refuse because the
+latest confirmed policy cannot be told, `enable` still installs and enables the
+units, but reports `enabled_restore_blocked` with a `restore_blocker` and exits
+1: apply and confirm again, then check `status` ([upgrading from
+v0.5.0](#upgrading-from-v050)). `manyfw disable` refuses
 while a transaction is pending or in `rollback_failure`, holds the transaction
 lock (waiting about ten seconds for it), stops and disables ManyFW's services, deletes only the verified marked
 `inet manyfw` table by its kernel handle, and removes only marked unit files. It
@@ -493,7 +511,17 @@ is newer than the unnumbered ones that existed when it was made. Anything else
 (several unnumbered records and nothing newer, an unnumbered one that appeared
 afterwards, as after a downgrade, a repeated or altered number) is refused by the
 boot restore, `status` and `forward-check`, until a policy is applied and
-confirmed again. The digest detects corruption and editing mistakes, not a
+confirmed again. A new confirmation names, inside its bound stamp, every
+confirmed record that then had no number or a damaged one (altered, unreadable
+or doubled): they were confirmed before it, so it supersedes them, and `status`
+and the boot restore report the damaged ones. A damaged record that no valid
+stamp names could be the newest and is still refused. A record file that cannot
+be read or parsed at all is not covered: it refuses everything, `confirm`
+included, until it is moved out of the recovery storage. When the confirmed
+record is in place but syncing it to disk fails, `confirm` reports
+`confirmed_durability_uncertain`: it is confirmed and nothing rolls it back now,
+but a crash or power loss could bring back the pending record, which recovery
+then rolls back. The digest detects corruption and editing mistakes, not a
 writer with root: deleting the newest record makes the previous one current.
 
 **Boot restore** (`manyfw recover --boot-restore`, run by `manyfw-restore`
@@ -509,14 +537,30 @@ another build's, when a table of that name exists that is not the confirmed
 one, and when the foreign ruleset now loaded would make Apply refuse the plan
 (forwarding bypasses and the conflict analysis). While any transaction is
 pending or in `rollback_failure` it changes nothing and leaves it to the
-recovery supervisor.
+recovery supervisor. A malformed or mismatched recovery arm left by a finished
+transaction is only warned about; an orphaned one, or one of an unfinished
+transaction, refuses.
+
+### Upgrading from v0.5.0
+
+v0.5.0 recorded no confirmation order, so two or more policies confirmed by it
+leave the next boot nothing to restore. Before the first reboot:
+
+1. With no pending transaction, install the new binary.
+2. `sudo manyfw enable`. With `enabled_restore_blocked` and exit 1 it has
+   installed the services all the same; go on.
+3. `sudo manyfw apply -f <policy> --experimental`.
+4. `sudo manyfw confirm <transaction-id>` from a new connection.
+5. `sudo manyfw status` until it reports healthy, with `restore_blocker: none`.
+6. Only then reboot.
 
 Residual risks, stated plainly:
 
 - **No real boot has been tested.** The ordering, the confinement of the unit
   and the early-boot observations are covered by fakes only; KVM evidence is
-  [#69](https://github.com/psousaj/manyfw/issues/69). The candidate has had no
-  independent audit.
+  [#69](https://github.com/psousaj/manyfw/issues/69). #67 and #68 each had one
+  independent audit and one independent re-audit of its repairs at d86cef5
+  (source review only); the fixes made after that re-audit are not audited.
 - **A refusal at boot leaves the host without ManyFW's policy**, including its
   deny defaults. Nothing retries it. Run `manyfw status` after a boot.
 - **The restore checks less than Apply.** The network and Docker are not up, so

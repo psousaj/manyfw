@@ -4,9 +4,11 @@
 //! number. The stamp is a `progress` entry bound by a digest to the record's
 //! identity, checkpoint, and post-Apply fingerprint.
 //!
-//! Records confirmed by earlier builds have no stamp. A stamp names the
-//! unstamped confirmed records that existed when it was made: those are
-//! older. Anything that cannot be ordered this way is refused.
+//! Records confirmed by earlier builds have no stamp, and a damaged stamp
+//! (altered, unreadable, or doubled) says nothing. A stamp names the confirmed
+//! records of both kinds that existed when it was made: they were confirmed
+//! before it, so they are older. Anything that cannot be ordered this way is
+//! refused; a new confirmation then names it.
 
 use super::*;
 
@@ -15,7 +17,8 @@ const PREFIX: &str = "confirmation-v1:";
 #[derive(Serialize, Deserialize)]
 struct Stamp {
     sequence: u64,
-    /// The confirmed records without a stamp that this one is newer than.
+    /// The confirmed records without a valid stamp when this one was made,
+    /// which it is therefore newer than.
     supersedes: Vec<String>,
     digest: String,
 }
@@ -82,27 +85,39 @@ pub fn newest_confirmation_sequence(records: &[TransactionRecord]) -> u64 {
 }
 
 /// The transaction confirmed last, `None` when none is confirmed; the reason
-/// when that cannot be told.
+/// when that cannot be told. Only a valid stamp selects: a record without one
+/// is used when it is the only confirmed one and undamaged, or is passed over
+/// when the selected stamp names it.
 pub fn latest_confirmed(
     records: &[TransactionRecord],
 ) -> std::result::Result<Option<&TransactionRecord>, String> {
+    const REMEDY: &str = "apply and confirm the policy again";
     let mut stamped = Vec::new();
-    let mut unstamped = Vec::new();
+    // With the reason, for a record whose stamp is damaged.
+    let mut unordered = Vec::new();
     for record in records
         .iter()
         .filter(|record| record.state == TransactionState::Confirmed)
     {
-        match stamp(record)? {
-            Some(stamp) => stamped.push((stamp, record)),
-            None => unstamped.push(record),
+        match stamp(record) {
+            Ok(Some(stamp)) => stamped.push((stamp, record)),
+            Ok(None) => unordered.push((record, None)),
+            Err(damage) => unordered.push((record, Some(damage))),
         }
     }
     stamped.sort_by_key(|(stamp, _)| stamp.sequence);
     let Some((latest, record)) = stamped.pop() else {
-        return match unstamped.as_slice() {
+        if let Some(damage) = unordered.iter().find_map(|(_, damage)| damage.as_ref()) {
+            return Err(format!(
+                "cannot determine the latest confirmed transaction: {damage}; {REMEDY}"
+            ));
+        }
+        return match unordered.as_slice() {
             [] => Ok(None),
-            [only] => Ok(Some(only)),
-            _ => Err("cannot determine the latest confirmed transaction: several were confirmed by a build that did not record their order; apply and confirm the policy again".into()),
+            [(only, _)] => Ok(Some(only)),
+            _ => Err(format!(
+                "cannot determine the latest confirmed transaction: several were confirmed by a build that did not record their order; {REMEDY}"
+            )),
         };
     };
     if stamped
@@ -110,20 +125,50 @@ pub fn latest_confirmed(
         .is_some_and(|(other, _)| other.sequence == latest.sequence)
     {
         return Err(format!(
-            "cannot determine the latest confirmed transaction: two have confirmation sequence {}",
+            "cannot determine the latest confirmed transaction: two have confirmation sequence {}; {REMEDY}",
             latest.sequence
         ));
     }
-    if let Some(newer) = unstamped
+    let selected = &record.plan.transaction_id;
+    // Possible only when a damaged record was restored to its valid form: the
+    // confirmation that saw it damaged is the newer one, whatever the numbers.
+    if let Some((_, newer)) = stamped
         .iter()
-        .find(|other| !latest.supersedes.contains(&other.plan.transaction_id))
+        .find(|(other, _)| other.supersedes.contains(selected))
     {
         return Err(format!(
-            "cannot determine the latest confirmed transaction: {} was confirmed without an order, so it may be newer than {}; apply and confirm the policy again",
-            newer.plan.transaction_id, record.plan.transaction_id
+            "cannot determine the latest confirmed transaction: {} was confirmed after {selected}, which has the higher sequence; {REMEDY}",
+            newer.plan.transaction_id
+        ));
+    }
+    if let Some((other, damage)) = unordered
+        .iter()
+        .find(|(other, _)| !latest.supersedes.contains(&other.plan.transaction_id))
+    {
+        let other = damage.clone().unwrap_or_else(|| {
+            format!(
+                "{} was confirmed without an order",
+                other.plan.transaction_id
+            )
+        });
+        return Err(format!(
+            "cannot determine the latest confirmed transaction: {other}, so it may be newer than {selected}; {REMEDY}"
         ));
     }
     Ok(Some(record))
+}
+
+/// The confirmed records with a damaged stamp that [`latest_confirmed`] passes
+/// over because a later confirmation names them, for reporting.
+pub fn superseded_damaged_confirmations(records: &[TransactionRecord]) -> Vec<String> {
+    if !matches!(latest_confirmed(records), Ok(Some(_))) {
+        return Vec::new();
+    }
+    records
+        .iter()
+        .filter(|record| record.state == TransactionState::Confirmed && stamp(record).is_err())
+        .map(|record| record.plan.transaction_id.clone())
+        .collect()
 }
 
 /// Saves `record`, awaiting confirmation until now, as confirmed, stamped
@@ -135,13 +180,24 @@ pub fn save_confirmed<S: TransactionStore + ?Sized>(
     record: &mut TransactionRecord,
 ) -> Result<()> {
     let records = store.list()?;
-    let sequence = newest_confirmation_sequence(&records).saturating_add(1);
+    // Above every number claimed, valid or not, so that a damaged record
+    // restored later does not tie with or outrank this one.
+    let newest = newest_confirmation_sequence(&records);
+    let sequence = newest.checked_add(1).ok_or_else(|| {
+        let holder = records
+            .iter()
+            .find(|other| newest_confirmation_sequence(std::slice::from_ref(*other)) == newest)
+            .map_or("unknown", |other| other.plan.transaction_id.as_str());
+        TransactionError::Store(format!(
+            "no confirmation sequence is left: transaction {holder} claims {newest}; move its record out of the recovery storage"
+        ))
+    })?;
     let supersedes = records
         .iter()
         .filter(|other| {
             other.state == TransactionState::Confirmed
                 && other.plan.transaction_id != record.plan.transaction_id
-                && claimed(other).is_empty()
+                && !matches!(stamp(other), Ok(Some(_)))
         })
         .map(|other| other.plan.transaction_id.clone())
         .collect::<Vec<_>>();

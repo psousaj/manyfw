@@ -111,6 +111,7 @@ impl Host {
         crate::run_confirm_on(&host, transaction_id(report), false, || {
             Ok(format!("{token}\n"))
         })
+        .map(drop)
         .map_err(|error| error.to_string())
     }
 
@@ -339,6 +340,9 @@ impl Surroundings for Blocking {
     }
     fn held_addresses(&self) -> Result<Vec<manyfw_core::lockout::HeldAddress>, String> {
         self.surroundings.held_addresses()
+    }
+    fn local_delivery(&self) -> manyfw_core::backend::LocalSources {
+        self.surroundings.local_delivery()
     }
     fn console_terminal(&self) -> Result<Option<String>, String> {
         self.surroundings.console_terminal()

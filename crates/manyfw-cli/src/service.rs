@@ -185,11 +185,27 @@ pub(crate) struct ServiceState {
     pub(crate) state: &'static str,
 }
 
+/// The `restore_blocker` state of `enable` and `status`: the confirmation
+/// order cannot be told, so the next boot restores nothing.
+pub(crate) const RESTORE_BLOCKED: &str = "latest_confirmation_unknown";
+pub(crate) const RESTORE_REMEDY: &str = "apply the policy again (`sudo manyfw apply -f <policy> --experimental`), confirm it from a new connection (`sudo manyfw confirm <transaction-id>`), and check `sudo manyfw status` before rebooting";
+
+#[derive(Debug, Serialize)]
+pub(crate) struct RestoreBlocker {
+    pub(crate) state: &'static str,
+    /// Why, then the remedy.
+    pub(crate) details: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct ServiceReport {
+    /// `enabled`, `enabled_restore_blocked`, or `disabled`.
     pub(crate) status: &'static str,
     pub(crate) service_manager: &'static str,
     pub(crate) services: Vec<ServiceState>,
+    /// Only `enable` sets it, and then exits non-zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) restore_blocker: Option<RestoreBlocker>,
     pub(crate) notes: Vec<String>,
 }
 
@@ -216,6 +232,13 @@ fn refuse_pending(pending: &[String]) -> Result<(), String> {
 /// manyfw-docker-sync, and enables manyfw-restore for the next boot without
 /// starting it: `enable` never creates, replaces, or deletes `inet manyfw`.
 /// Any step that fails makes the command fail, naming every service's state.
+/// A boot restore known to refuse is reported in `restore_blocker`, with the
+/// units installed and enabled all the same.
+///
+/// The transaction lock is held from the pending check to the end, so no Apply
+/// starts while the recovery supervisor is being restarted. Nothing waits for
+/// it: every holder takes it without blocking, and the supervisor's start only
+/// takes it for records that stopped before mutating, skipping them when held.
 pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
     let manager = preconditions(system)?;
     let executable = system.executable()?;
@@ -229,6 +252,11 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
     // failed here too, because the supervisor that would fail it may be what
     // this command is about to start.
     system.fail_unstarted()?;
+    let _lock = system.lock_transactions().map_err(|error| {
+        format!(
+            "cannot take the transaction lock ({error}): an Apply or recovery step is running; wait for it and run this again; nothing was changed"
+        )
+    })?;
     refuse_pending(&system.pending_transactions()?)?;
     let docker_sync = system.needs_docker_sync()?;
     let blocker = system.restore_blocker()?;
@@ -318,22 +346,34 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
             .map(|service| format!("{} {}", service.name, service.state))
             .collect::<Vec<_>>()
             .join(", ");
+        let refusal = blocker.map_or_else(String::new, |reason| {
+            format!("; {RESTORE_BLOCKED}: {reason}; {RESTORE_REMEDY}")
+        });
         return Err(format!(
-            "ManyFW is NOT fully enabled ({states}): {}; the unit files stay installed, see `manyfw status` and the service logs",
+            "ManyFW is NOT fully enabled ({states}): {}; the unit files stay installed, see `manyfw status` and the service logs{refusal}",
             failures.join("; ")
         ));
     }
-    let next_boot = match blocker {
-        None => "the latest confirmed policy will be restored at the next boot".into(),
-        Some(reason) => format!("the restore at the next boot will refuse: {reason}"),
+    let next_boot = if blocker.is_none() {
+        "the latest confirmed policy will be restored at the next boot"
+    } else {
+        "the units are installed and enabled, but the restore at the next boot will REFUSE and leave this host without ManyFW's policy (see restore_blocker)"
     };
     notes.push(format!(
         "{next_boot}; `enable` did not change inet manyfw, and the live policy is changed only by `manyfw apply`, with its confirmation deadline"
     ));
     Ok(ServiceReport {
-        status: "enabled",
+        status: if blocker.is_none() {
+            "enabled"
+        } else {
+            "enabled_restore_blocked"
+        },
         service_manager: manager.name(),
         services,
+        restore_blocker: blocker.map(|reason| RestoreBlocker {
+            state: RESTORE_BLOCKED,
+            details: vec![reason, RESTORE_REMEDY.into()],
+        }),
         notes,
     })
 }
@@ -535,6 +575,7 @@ pub(crate) fn disable<S: System>(system: &S) -> Result<ServiceReport, String> {
         status: "disabled",
         service_manager: manager.name(),
         services,
+        restore_blocker: None,
         notes,
     })
 }

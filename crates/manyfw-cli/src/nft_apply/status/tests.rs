@@ -91,6 +91,8 @@ struct Probe {
     admission: Result<(), AdmissionFailure>,
     networks: Result<Option<String>, String>,
     supervisor: Result<bool, String>,
+    supervisor_enabled: Result<bool, String>,
+    order: Result<RestoreOrder, String>,
     publications: &'static str,
 }
 
@@ -108,6 +110,8 @@ impl Probe {
             admission: Ok(()),
             networks: Ok(None),
             supervisor: Ok(true),
+            supervisor_enabled: Ok(true),
+            order: Ok(RestoreOrder::default()),
             publications: "in_sync",
         }
     }
@@ -149,6 +153,12 @@ impl StatusProbe for Probe {
     }
     fn recovery_running(&self) -> Result<bool, String> {
         self.supervisor.clone()
+    }
+    fn recovery_enabled(&self) -> Result<bool, String> {
+        self.supervisor_enabled.clone()
+    }
+    fn restore_order(&self) -> Result<RestoreOrder, String> {
+        self.order.clone()
     }
     fn publications(&self) -> ForwardReport {
         forward_report_for_tests(self.publications)
@@ -549,4 +559,71 @@ fn a_later_confirmation_in_sync_makes_a_refused_boot_historical() {
             "superseded_by_later_confirmation"
         );
     }
+}
+
+/// Apply refuses a supervisor that is active and not enabled, so `status`
+/// does not call it healthy.
+#[test]
+fn an_active_but_disabled_recovery_supervisor_is_degraded() {
+    for (running, enabled, state, overall) in [
+        (true, Ok(false), "not_enabled", Overall::Degraded),
+        (false, Ok(false), "not_running", Overall::Degraded),
+        (
+            true,
+            Err("no systemctl".to_owned()),
+            "unknown",
+            Overall::Unknown,
+        ),
+    ] {
+        let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+        probe.supervisor = Ok(running);
+        probe.supervisor_enabled = enabled;
+        let report = status(&probe);
+        assert_eq!(report.recovery_supervisor.state, state);
+        assert_eq!(report.overall, overall, "{state}");
+    }
+}
+
+#[test]
+fn an_unprovable_latest_confirmation_is_named_and_degraded() {
+    let healthy = status(&Probe::healthy(plan(DOCKER_GOLDEN)));
+    assert_eq!(healthy.restore_blocker.state, "none");
+
+    let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+    probe.confirmed = Err("cannot determine the latest confirmed transaction".into());
+    probe.order = Ok(RestoreOrder {
+        blocker: Some("cannot determine the latest confirmed transaction".into()),
+        damaged: Vec::new(),
+    });
+    let report = status(&probe);
+    assert_eq!(report.restore_blocker.state, "latest_confirmation_unknown");
+    assert!(report.restore_blocker.details[0].contains("cannot determine"));
+    assert!(report.restore_blocker.details[1].contains("manyfw confirm"));
+    assert_eq!(report.overall, Overall::Degraded);
+    assert!(
+        report
+            .human()
+            .contains("restore blocker: latest_confirmation_unknown")
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(
+        json["restore_blocker"]["state"],
+        "latest_confirmation_unknown"
+    );
+
+    // Damaged stamps a later confirmation superseded are reported, and do not
+    // count against the host.
+    let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+    probe.order = Ok(RestoreOrder {
+        blocker: None,
+        damaged: vec!["mfw-0".into()],
+    });
+    let report = status(&probe);
+    assert_eq!(report.restore_blocker.state, "none");
+    assert!(report.restore_blocker.details[0].contains("mfw-0"));
+    assert_eq!(report.overall, Overall::Healthy);
+
+    let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+    probe.order = Err("unreadable".into());
+    assert_eq!(status(&probe).overall, Overall::Unknown);
 }

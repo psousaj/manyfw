@@ -76,6 +76,20 @@ fn an_interrupted_apply_stops_being_pending_once_failed() {
 }
 
 #[test]
+fn the_restore_order_names_its_blocker() {
+    let root = Root::new("restore-order");
+    root.save("old-1", TransactionState::Confirmed, plain_plan());
+    assert_eq!(
+        restore_order_at(&root.0, uid()).unwrap(),
+        RestoreOrder::default()
+    );
+    root.save("old-2", TransactionState::Confirmed, plain_plan());
+    let order = restore_order_at(&root.0, uid()).unwrap();
+    assert!(order.blocker.unwrap().contains("apply and confirm"));
+    assert!(order.damaged.is_empty());
+}
+
+#[test]
 fn an_unknown_order_blocks_the_restore_but_not_enabling_docker_sync() {
     let root = Root::new("order");
     root.save("one", TransactionState::Confirmed, plain_plan());

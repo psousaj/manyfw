@@ -181,7 +181,8 @@ enables and starts `manyfw-recovery` and, when the confirmed policy has
 `docker:` sources, `manyfw-docker-sync`, and enables `manyfw-restore` for the
 next boot without starting it, so `enable` never loads a stored policy into the
 running host. Run it again after confirming a `docker:` policy and after
-upgrading. At boot, before the network is configured,
+upgrading. It exits 1 with `enabled_restore_blocked` when the next boot could
+not tell which policy to restore (see the upgrade steps below). At boot, before the network is configured,
 `manyfw-restore` recreates `inet manyfw` from the latest confirmed transaction,
 or refuses and leaves the host as it found it (then ManyFW does not protect it:
 check `sudo manyfw status`). A policy with `docker:` sources may need a new
@@ -248,11 +249,16 @@ Current limits:
   the observed host (a planner-input file is still how the offline `plan
   --input` and the integration harness work);
 - upgrade only with no pending transaction: Apply refuses a recovery worker
-  of another build, and a pending transaction from another build is not
-  rolled back automatically (`manyfw recover --rollback <id>` still works);
-- after upgrading, re-apply the policy: a table confirmed by an earlier build
-  lacks the DHCPv6 client accept, so `forward-check` reports `unknown` and
-  `docker-sync` renews nothing until it is re-applied (both fail closed).
+  of another build. A pending v0.5.0 transaction cannot be confirmed by this
+  build (it has no connection snapshot) and is rolled back automatically. One
+  recorded under other recovery semantics (builds before v0.5.0) is not rolled
+  back automatically (`manyfw recover --rollback <id>` still works);
+- upgrading from v0.5.0, which recorded no confirmation order: upgrade, then
+  `sudo manyfw enable` (exit 1 with `enabled_restore_blocked` is expected after
+  two or more confirmations; the services are installed), `sudo manyfw apply`
+  the policy, `sudo manyfw confirm` it from a new connection, check that
+  `sudo manyfw status` is healthy, and only then reboot. Skipping the Apply can
+  leave the host without its policy after the reboot.
 
 The reasoning and evidence are in
 [ADR-0005](docs/adr/0005-scoped-experimental-nftables-apply.md),

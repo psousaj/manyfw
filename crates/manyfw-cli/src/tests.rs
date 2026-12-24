@@ -1528,3 +1528,70 @@ fn plan_observe_needs_the_experimental_opt_in_before_it_observes_anything() {
     use clap::Parser;
     assert!(crate::Cli::try_parse_from(["manyfw", "plan", "--input", "i.json", "--bind"]).is_ok());
 }
+
+/// A confirmation that is in place but not synced is reported as one, and
+/// never as a failure.
+#[test]
+fn an_unsynced_confirmation_is_reported_as_confirmed_with_uncertain_durability() {
+    use manyfw_core::transaction::TransactionError;
+    let warning = crate::confirmation_outcome(Err(TransactionError::ConfirmationNotDurable(
+        "store: directory sync failed".into(),
+    )))
+    .unwrap()
+    .unwrap();
+    assert!(warning.contains("is confirmed"), "{warning}");
+    assert!(!warning.contains("roll"), "{warning}");
+    let report = crate::confirmation_report("mfw-1", Some(&warning));
+    assert_eq!(report["status"], "confirmed_durability_uncertain");
+    assert_eq!(report["detail"], warning.as_str());
+
+    assert_eq!(crate::confirmation_outcome(Ok(())), Ok(None));
+    assert_eq!(
+        crate::confirmation_report("mfw-1", None)["status"],
+        "confirmed"
+    );
+    assert_eq!(
+        crate::confirmation_outcome(Err(TransactionError::Busy)),
+        Err(TransactionError::Busy)
+    );
+}
+
+/// The recovery worker itself ends an Apply that stopped before mutating, and
+/// leaves one whose lock is held.
+#[test]
+fn the_recovery_worker_pass_fails_only_unstarted_records_with_a_free_lock() {
+    use manyfw_core::transaction::{FileStore, TransactionStore};
+    let directory =
+        std::env::temp_dir().join(format!("manyfw-worker-unstarted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let store = FileStore::new(&directory);
+    let record = TransactionRecord {
+        plan: TransactionPlan {
+            transaction_id: "mfw-unstarted".into(),
+            ownership_domain: "nft:inet:input".into(),
+            operations: vec![],
+            preconditions: vec![],
+            ownership_fingerprint: "before".into(),
+            deadline_seconds: 1,
+        },
+        state: TransactionState::Checkpoint,
+        checkpoint: None,
+        confirmation_token_hash: None,
+        confirmed_deadline: None,
+        post_apply_fingerprint: None,
+        progress: vec![],
+        diagnostics: vec![],
+    };
+    store.save(&record).unwrap();
+    let apply = FileStore::new(&directory);
+    let domain = record.plan.ownership_domain.clone();
+    apply.acquire_domain(&domain, "running").unwrap();
+
+    let records = crate::end_unstarted_then_list(&store).unwrap();
+    assert_eq!(records[0].state, TransactionState::Checkpoint);
+
+    apply.release_domain(&domain, "running");
+    let records = crate::end_unstarted_then_list(&store).unwrap();
+    assert_eq!(records[0].state, TransactionState::Failure);
+    std::fs::remove_dir_all(directory).unwrap();
+}

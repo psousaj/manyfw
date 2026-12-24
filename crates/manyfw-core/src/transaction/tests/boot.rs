@@ -19,6 +19,8 @@ fn saved(id: &str, state: TransactionState) -> TransactionRecord {
 
 #[test]
 fn a_record_interrupted_before_arming_fails_only_once_its_lock_is_free() {
+    // A child forked by another test would briefly hold the lock too.
+    let _serial = fork_and_flock_guard();
     for state in [TransactionState::Preflight, TransactionState::Checkpoint] {
         let directory = fresh_test_directory("unstarted");
         let store = FileStore::new(&directory);
@@ -192,4 +194,220 @@ fn a_tampered_or_repeated_sequence_is_refused() {
 
     store.save(&original).unwrap();
     assert_eq!(latest(&store), Ok(Some("two".into())));
+}
+
+/// Edits the confirmation entry of a stored record.
+fn rewrite_stamp(store: &MemoryStore, id: &str, rewrite: impl FnOnce(&str) -> String) {
+    let mut record = store.load(id).unwrap().unwrap();
+    let entry = record.progress.last_mut().unwrap();
+    *entry = rewrite(entry);
+    store.save(&record).unwrap();
+}
+
+/// The entry is no longer readable at all.
+fn garble(store: &MemoryStore, id: &str) {
+    rewrite_stamp(store, id, |_| "confirmation-v1:{".into());
+}
+
+#[test]
+fn a_damaged_confirmation_that_a_later_one_saw_no_longer_blocks() {
+    type Damage = fn(&MemoryStore, &str);
+    let altered: Damage = |store, id| {
+        rewrite_stamp(store, id, |entry| {
+            entry.replace("\"digest\":\"", "\"digest\":\"0")
+        });
+    };
+    let doubled: Damage = |store, id| {
+        let mut record = store.load(id).unwrap().unwrap();
+        let entry = record.progress.last().unwrap().clone();
+        record.progress.push(entry);
+        store.save(&record).unwrap();
+    };
+    for damage in [altered, garble as Damage, doubled] {
+        // The oldest record damaged, then the one that was the newest.
+        for damaged in ["one", "two"] {
+            let store = Arc::new(MemoryStore::default());
+            confirm_at(&store, "one", 100);
+            confirm_at(&store, "two", 100);
+            damage(&store, damaged);
+            // Nothing valid was written after the damage was seen: the
+            // damaged record could be the newest.
+            let error = latest(&store).unwrap_err();
+            assert!(error.contains(damaged), "{error}");
+            assert!(error.contains("apply and confirm"), "{error}");
+            assert!(superseded_damaged_confirmations(&store.list().unwrap()).is_empty());
+
+            confirm_at(&store, "three", 100);
+
+            assert_eq!(latest(&store), Ok(Some("three".into())), "{damaged}");
+            assert_eq!(
+                superseded_damaged_confirmations(&store.list().unwrap()),
+                [damaged]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_damaged_confirmation_alone_is_never_selected() {
+    let store = Arc::new(MemoryStore::default());
+    confirm_at(&store, "one", 100);
+    garble(&store, "one");
+    let error = latest(&store).unwrap_err();
+    assert!(error.contains("one"), "{error}");
+    // Nor beside a record confirmed without an order.
+    store
+        .save(&saved("unstamped", TransactionState::Confirmed))
+        .unwrap();
+    assert!(latest(&store).is_err());
+}
+
+/// A damaged record restored to its valid form may carry a number above a
+/// later confirmation that saw it: the later one stays the newer.
+#[test]
+fn a_repaired_record_never_outranks_a_confirmation_that_saw_it_damaged() {
+    let store = Arc::new(MemoryStore::default());
+    for id in ["a", "b", "c"] {
+        confirm_at(&store, id, 100);
+    }
+    let original = store.load("c").unwrap().unwrap();
+    garble(&store, "b");
+    garble(&store, "c");
+    confirm_at(&store, "d", 100);
+    assert_eq!(latest(&store), Ok(Some("d".into())));
+
+    store.save(&original).unwrap();
+
+    let error = latest(&store).unwrap_err();
+    assert!(error.contains('c') && error.contains('d'), "{error}");
+    confirm_at(&store, "e", 100);
+    assert_eq!(latest(&store), Ok(Some("e".into())));
+}
+
+#[test]
+fn two_valid_records_with_the_same_sequence_are_refused() {
+    let store = Arc::new(MemoryStore::default());
+    let other = Arc::new(MemoryStore::default());
+    confirm_at(&store, "here", 100);
+    confirm_at(&other, "there", 100);
+    store.save(&other.load("there").unwrap().unwrap()).unwrap();
+    assert_eq!(sequence(&store, "here"), Some(1));
+    assert_eq!(sequence(&store, "there"), Some(1));
+
+    let error = latest(&store).unwrap_err();
+    assert!(error.contains("confirmation sequence 1"), "{error}");
+    confirm_at(&store, "next", 100);
+    assert_eq!(latest(&store), Ok(Some("next".into())));
+}
+
+#[test]
+fn an_exhausted_sequence_fails_the_confirmation_instead_of_repeating() {
+    let store = Arc::new(MemoryStore::default());
+    let mut full = saved("full", TransactionState::Confirmed);
+    full.progress.push(format!(
+        "confirmation-v1:{{\"sequence\":{},\"supersedes\":[],\"digest\":\"x\"}}",
+        u64::MAX
+    ));
+    store.save(&full).unwrap();
+    let runner = TransactionRunner::new(
+        Backend::new(),
+        store.clone(),
+        TestClock::at(100),
+        TestTokens,
+    );
+    let token = runner.start(plan("next")).unwrap();
+
+    let error = runner.confirm("next", &token).unwrap_err().to_string();
+
+    assert!(error.contains("full"), "{error}");
+    assert_eq!(
+        store.load("next").unwrap().unwrap().state,
+        TransactionState::Confirmation
+    );
+}
+
+/// A store whose confirmed record is in place but whose write then fails, as
+/// when the directory cannot be synced after the rename.
+struct SyncFails {
+    inner: Arc<MemoryStore>,
+    renamed: bool,
+}
+
+impl TransactionStore for SyncFails {
+    fn save(&self, record: &TransactionRecord) -> Result<()> {
+        if record.state != TransactionState::Confirmed {
+            return self.inner.save(record);
+        }
+        if self.renamed {
+            self.inner.save(record)?;
+        }
+        Err(TransactionError::Store("directory sync failed".into()))
+    }
+    fn load(&self, id: &str) -> Result<Option<TransactionRecord>> {
+        self.inner.load(id)
+    }
+    fn list(&self) -> Result<Vec<TransactionRecord>> {
+        self.inner.list()
+    }
+    fn save_change_artifact(&self, id: &str, artifact: &ChangeArtifact) -> Result<()> {
+        self.inner.save_change_artifact(id, artifact)
+    }
+    fn load_change_artifact(&self, id: &str) -> Result<Option<ChangeArtifact>> {
+        self.inner.load_change_artifact(id)
+    }
+    fn save_connection_snapshot(&self, id: &str, snapshot: &str) -> Result<()> {
+        self.inner.save_connection_snapshot(id, snapshot)
+    }
+    fn load_connection_snapshot(&self, id: &str) -> Result<Option<String>> {
+        self.inner.load_connection_snapshot(id)
+    }
+    fn acquire_domain(&self, domain: &str, owner: &str) -> Result<()> {
+        self.inner.acquire_domain(domain, owner)
+    }
+    fn acquire_domain_exclusive(&self, domain: &str, owner: &str) -> Result<()> {
+        self.inner.acquire_domain_exclusive(domain, owner)
+    }
+    fn release_domain(&self, domain: &str, owner: &str) {
+        self.inner.release_domain(domain, owner)
+    }
+}
+
+#[test]
+fn a_confirmation_that_is_in_place_but_not_synced_says_so() {
+    for renamed in [true, false] {
+        let inner = Arc::new(MemoryStore::default());
+        let runner = TransactionRunner::new(
+            Backend::new(),
+            SyncFails {
+                inner: inner.clone(),
+                renamed,
+            },
+            TestClock::at(100),
+            TestTokens,
+        );
+        let token = runner.start(plan("one")).unwrap();
+
+        let error = runner.confirm("one", &token).unwrap_err();
+
+        let state = inner.load("one").unwrap().unwrap().state;
+        if renamed {
+            assert_eq!(state, TransactionState::Confirmed);
+            assert!(
+                matches!(error, TransactionError::ConfirmationNotDurable(_)),
+                "{error}"
+            );
+            assert!(error.to_string().contains("is confirmed"), "{error}");
+            assert!(!error.to_string().contains("roll"), "{error}");
+            // The locks were released.
+            inner
+                .acquire_domain_exclusive("host:manyfw", "next")
+                .unwrap();
+        } else {
+            assert_eq!(state, TransactionState::Confirmation);
+            assert_eq!(
+                error,
+                TransactionError::Store("directory sync failed".into())
+            );
+        }
+    }
 }

@@ -1363,6 +1363,8 @@ No claim of protection rests on the KVM rows.
 | Snapshot bound to the record; refused or altered sidecar; owner, link and mode checks; deadline passing during the guard; sidecar removal; failed snapshot rolls back | Passed | `cargo test -p manyfw-core --locked --offline transaction` |
 | Management connection detection, listener scan errors, console device names | Passed | `cargo test -p manyfw-linux --locked --offline management` |
 | Refusal, override, local hops, confirmation origin; simulator against the emitted v1 and v2 rules; `apply` and `confirm` wiring with a fake host and a real `FileStore` | Passed | `cargo test -p manyfw --locked --offline lockout` |
+| A client only a local route delivers here is a local hop; unreadable local routes of its family refuse | Passed | `cargo test -p manyfw --locked --offline a_client_a_local_route_delivers_here_is_a_local_hop` |
+| `confirm` whose write fails after the record was replaced reports uncertain durability, not a rollback | Passed | `cargo test -p manyfw-core --locked --offline not_synced_says_so`; `cargo test -p manyfw --locked --offline unsynced_confirmation` |
 | Dry-run refusal before the change artifact, and the listener warning | Passed | `cargo test -p manyfw --locked --offline management` |
 | KVM harness: confirmation over a second SSH connection, `--allow-management-change` in detached applies (offline contract only) | Passed | `python3 -B -m unittest discover -s tests/integration/kvm/evidence -p 'test_*.py'` |
 | Detection over OpenSSH and Dropbear, through `sudo`, IPv4, IPv6, dual-stack, `ssh.socket` | NotApplicable | #69 suite written, not run: `lockout_management_detected_through_sudo` (records `ssh.socket` activation), `lockout_ipv6_management`, `lockout_dropbear_detection` |
@@ -1387,6 +1389,10 @@ evidence.
 | Interrupted `Preflight`/`Checkpoint` records: failed only with the lock free; later states untouched | Passed | `cargo test -p manyfw-core --locked --offline transaction::tests::boot` |
 | `enable`/`disable` steps, ownership of unit files, symlinks, the lock wait, the owned-table delete | Passed | `cargo test -p manyfw --locked --offline service`; `cargo test -p manyfw --locked --offline host_state` |
 | `status` items and grading, including supervisor, `docker:` re-plan, evidence gaps and a superseded refused boot | Passed | `cargo test -p manyfw --locked --offline status` |
+| Damaged confirmation stamps: superseded only by a later confirmation that saw them; repaired record; equal sequences; exhausted sequence | Passed | `cargo test -p manyfw-core --locked --offline transaction::tests::boot` |
+| `enable` exits non-zero with `restore_blocker`, holds the lock from the pending check; `status` names the blocker and a not-enabled supervisor | Passed | `cargo test -p manyfw --locked --offline service`; `cargo test -p manyfw --locked --offline status`; `cargo test -p manyfw --locked --offline restore_order` |
+| Bad arms of finished transactions do not block the restore; the atomic writer survives leftovers and removes its own | Passed | `cargo test -p manyfw --locked --offline boot_restore` |
+| The recovery worker's own pass fails unstarted records with a free lock only | Passed | `cargo test -p manyfw --locked --offline recovery_worker_pass` |
 | Unit and OpenRC script contents and ordering | Passed | `cargo test -p manyfw --locked --offline --test packaging_units` |
 | Reboot restore on Ubuntu 24.04, Debian 13 and Alpine | NotApplicable | #69 suite written, not run: `boot_restore_after_reboot` (Ubuntu 24.04, Alpine); no Debian 13 guest |
 | Ordering against nftables, netfilter-persistent, iptables, UFW and firewalld services at boot | NotApplicable | #69 suite written, not run: `boot_ordering_no_cycle` (nftables, UFW, firewalld); netfilter-persistent and the iptables services have no scenario |

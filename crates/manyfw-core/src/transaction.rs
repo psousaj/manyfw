@@ -22,6 +22,7 @@ mod confirmation;
 mod unstarted;
 pub use confirmation::{
     confirmation_sequence, latest_confirmed, newest_confirmation_sequence, save_confirmed,
+    superseded_damaged_confirmations,
 };
 pub use unstarted::{fail_if_unstarted, fail_unstarted};
 
@@ -1522,6 +1523,11 @@ pub enum OwnedRollbackState {
 pub enum TransactionError {
     #[error("confirmation refused: {0}")]
     ConfirmationRefused(String),
+    /// The record is in place as confirmed, but writing it reported an error.
+    #[error(
+        "the transaction is confirmed, but the confirmation may not survive a crash or power loss: {0}"
+    )]
+    ConfirmationNotDurable(String),
     #[error("transaction is not in an applicable state")]
     InvalidState,
     #[error("transaction is already owned by another operation")]
@@ -2176,7 +2182,15 @@ where
         }
         record.state = TransactionState::Confirmed;
         record.confirmation_token_hash = None;
-        if let Err(error) = confirmation::save_confirmed(&self.store, &mut record) {
+        if let Err(mut error) = confirmation::save_confirmed(&self.store, &mut record) {
+            // The write can fail after the record was replaced (the directory
+            // sync): it is then confirmed, and nothing will roll it back.
+            if matches!(
+                self.store.load(id),
+                Ok(Some(saved)) if saved.state == TransactionState::Confirmed
+            ) {
+                error = TransactionError::ConfirmationNotDurable(error.to_string());
+            }
             self.store
                 .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
             release_lock(&self.locks, &record);

@@ -10,6 +10,11 @@ stage 7; implemented since by #67, see §2), boot restore with
 `enable`/`disable`/`status`, the VPS-like KVM
 suite, and the deadline check after the bundle review. Release through the
 version-bump trigger (#59) follows the merge.
+Note (2026-12-24): the list above is the 2026-12-10 state. Since then #67, #68,
+the #69 suite (written, never executed) and the deadline check (#70) have been
+implemented. #67 and #68 each had one independent audit and one independent
+re-audit of its repairs at d86cef5 (source review only); the fixes made after
+that re-audit are not audited, and no KVM evidence exists for #67, #68 or #69.
 Once accepted, this ADR replaces the guest-only *scope* of
 [ADR-0005](0005-scoped-experimental-nftables-apply.md). It keeps every
 transaction, recovery, ownership and conflict mechanism of ADR-0004, ADR-0005
@@ -142,6 +147,7 @@ On a marked guest, nothing changes.
 ### 2. Remote-management lockout protection
 
 **Implemented (2026-12-23, #67).** It was deferred from the stage-6 branch (owner decision, 2026-12-09; see the final-audit decisions at the end of this ADR). Unproven: there is no real-kernel KVM evidence (#69); an independent audit of the first implementation found no critical or high defect, and the repairs made after it have not been audited; the tests run on injected `/proc`, sock_diag and terminal data.
+Note (2026-12-24): those repairs were re-audited at d86cef5 (source review only); the fixes made after that re-audit are not audited.
 
 Choices made at implementation, where this section is silent or narrower than
 the code:
@@ -1045,6 +1051,9 @@ become an OR of the guest marker and the host authorization, with the OpenRC
 equivalent. This replaces ADR-0005's "the CLI never installs a service" with
 "the CLI installs services only in the explicit `enable` command".
 
+Note (2026-12-23): as implemented, `enable` never starts `manyfw-restore`, and
+there is no host authorization: see the [stage 8 note](#stage-8-note-boot-restore-enabledisable-and-status-2026-12-23-68).
+
 Decided (2026-12-04, coordinator, under the owner's delegation to decide): `enable` installs the units, so the unit always matches the running
 build; the rejected alternative was shipping units in the release archive with
 an installer `--with-services`.
@@ -1728,6 +1737,13 @@ acknowledgement flag, and the unit files have no environment condition. The
 gates are root, the root-owned executable, and the trusted recovery storage.
 Unproven: **no real boot has been tested** (KVM evidence is #69), and the change
 has had no independent audit.
+Note (2026-12-24): since then #68 had one independent audit and one independent
+re-audit of its repairs at d86cef5 (source review only). The fixes made after
+the re-audit are not audited: a later confirmation supersedes damaged
+confirmation stamps, `enable` exits 1 when the restore is known to refuse and
+holds the transaction lock, and bad recovery arms of finished transactions no
+longer refuse the boot restore
+([security model](../SECURITY.md#services-boot-restore-and-status)).
 
 **Deviation from 5.2 (coordinator decision, 2026-12-23):** `enable` enables,
 starts and verifies `manyfw-recovery` and, when needed, `manyfw-docker-sync`,
