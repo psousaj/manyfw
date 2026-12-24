@@ -145,9 +145,10 @@ fn parse_nft_version(version: &str) -> Option<(u32, u32, u32)> {
 }
 
 /// The leading `major.minor.patch` of a kernel release (`uname -r`). Each field
-/// is its leading ASCII digits, and whatever follows the patch digits is the
-/// distribution's suffix (`6.12.48+deb13-cloud-amd64`, `4.19.0+`), unless it
-/// is a `.`: a fourth numeric field, or nothing this reads, is refused.
+/// is its leading ASCII digits, and whatever follows the patch digits is a
+/// suffix of the distribution or vendor: `6.12.48+deb13-cloud-amd64`,
+/// `4.19.0+`, or further numeric fields (`6.18.58.1-microsoft-standard-WSL2`).
+/// Reading a release says nothing about the host being supported.
 fn parse_kernel_version(version: &str) -> Option<(u32, u32, u32)> {
     fn field(text: &str) -> Option<(u32, &str)> {
         let end = text
@@ -158,8 +159,8 @@ fn parse_kernel_version(version: &str) -> Option<(u32, u32, u32)> {
     }
     let (major, rest) = field(version)?;
     let (minor, rest) = field(rest.strip_prefix('.')?)?;
-    let (patch, rest) = field(rest.strip_prefix('.')?)?;
-    (!rest.starts_with('.')).then_some((major, minor, patch))
+    let (patch, _suffix) = field(rest.strip_prefix('.')?)?;
+    Some((major, minor, patch))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -5744,7 +5745,7 @@ pub fn kept_port_warnings(operations: &[PlanOperation]) -> Vec<String> {
                 ),
             };
             Some(format!(
-                "NAT entry {nat_id} ({action}) keeps port {ports}: a connection already addressed to {target} is not changed by it, so ct status dnat stays unset, its derived accept does not match, and the IPv4 INPUT default closes it unless an explicit allow covers it"
+                "NAT entry {nat_id} ({action}) keeps port {ports}: a connection already addressed to {target} is not changed by it, so ct status dnat stays unset, its derived accept does not match, and the IPv4 INPUT default closes it unless an explicit allow covers it; a connection addressed elsewhere is delivered to the target, where the lockout check does not know what listens"
             ))
         })
         .collect()

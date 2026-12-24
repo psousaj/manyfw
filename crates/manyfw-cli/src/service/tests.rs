@@ -2,6 +2,7 @@
 //! firewall of this machine is touched.
 
 use super::*;
+use crate::nft_apply::{RestoreBlock, RestoreRefusal};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -23,7 +24,7 @@ struct Host {
     /// Pending records that were interrupted before arming.
     unstarted: Vec<String>,
     failed_unstarted: std::cell::Cell<bool>,
-    restore_blocker: Option<String>,
+    restore_blocker: Option<RestoreRefusal>,
     /// How often `is-active` of the recovery service still succeeds.
     active_answers: std::cell::Cell<usize>,
     lock_held_elsewhere: bool,
@@ -177,7 +178,7 @@ impl System for Host {
         Ok(())
     }
 
-    fn restore_blocker(&self) -> Result<Option<String>, String> {
+    fn restore_blocker(&self) -> Result<Option<RestoreRefusal>, String> {
         Ok(self.restore_blocker.clone())
     }
 
@@ -656,7 +657,10 @@ fn an_apply_killed_before_arming_blocks_neither_command() {
 #[test]
 fn enable_says_when_the_boot_restore_would_refuse() {
     let mut host = Host::new(ServiceManager::Systemd);
-    host.restore_blocker = Some("cannot determine the latest confirmed transaction".into());
+    host.restore_blocker = Some(RestoreRefusal {
+        kind: RestoreBlock::LatestConfirmationUnknown,
+        reason: "cannot determine the latest confirmed transaction".into(),
+    });
 
     let report = enable(&host).unwrap();
 
@@ -691,6 +695,70 @@ fn enable_says_when_the_boot_restore_would_refuse() {
     assert_eq!(report.status, "enabled");
     let json = serde_json::to_value(&report).unwrap();
     assert!(json.get("restore_blocker").is_none());
+}
+
+/// The status the `manyfw enable` process ends with: this test runs itself as
+/// a child, which finishes an `enable` against a fake host.
+#[test]
+fn a_blocked_enable_ends_the_process_with_status_one() {
+    const CHILD: &str = "MANYFW_TEST_ENABLE_EXIT";
+    const NAME: &str = "service::tests::a_blocked_enable_ends_the_process_with_status_one";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let mut host = Host::new(ServiceManager::Systemd);
+        host.restore_blocker = (mode == "blocked").then(|| RestoreRefusal {
+            kind: RestoreBlock::ConfirmedArtifactUnusable,
+            reason: "why".into(),
+        });
+        finish_enable(&enable(&host).unwrap()).unwrap();
+        return;
+    }
+    for (mode, code) in [("blocked", 1), ("clear", 0)] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD, mode)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{mode}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.contains("ERROR: confirmed_artifact_unusable: why"),
+            mode == "blocked",
+            "{stderr}"
+        );
+    }
+}
+
+/// Every refusal the boot restore is known to make is named, with its remedy,
+/// and makes the command exit non-zero with the units installed.
+#[test]
+fn enable_names_every_known_boot_restore_refusal() {
+    for kind in [
+        RestoreBlock::RecoverySemanticsMismatch,
+        RestoreBlock::ConfirmedRecordUnusable,
+        RestoreBlock::ConfirmedArtifactUnusable,
+        RestoreBlock::RecoveryArmInvalid,
+    ] {
+        let mut host = Host::new(ServiceManager::Systemd);
+        host.restore_blocker = Some(RestoreRefusal {
+            kind,
+            reason: "why".into(),
+        });
+
+        let report = enable(&host).unwrap();
+
+        assert_eq!(report.status, "enabled_restore_blocked", "{kind:?}");
+        let blocker = report.restore_blocker.unwrap();
+        assert_eq!(blocker.state, kind.state());
+        assert_eq!(blocker.details, ["why", kind.remedy()]);
+        assert!(host.file(RESTORE_SERVICE).is_some());
+
+        host.failing = vec!["systemctl is-enabled --quiet manyfw-restore.service"];
+        let error = enable(&host).unwrap_err();
+        assert!(
+            error.contains(&format!("{}: why; {}", kind.state(), kind.remedy())),
+            "{error}"
+        );
+    }
 }
 
 /// No Apply can start between the pending check and the restart of the

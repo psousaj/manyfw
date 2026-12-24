@@ -12,8 +12,12 @@
 //! when the translation changes the connection's tuple, so a redirect or
 //! `dnat` that keeps the port of a connection already addressed to its target
 //! leaves it unset. A redirect's target is the first IPv4 address of the input
-//! interface (`nf_nat_redirect_ipv4`). Both are modelled from reading the
-//! kernel source, not yet evidenced on a real kernel.
+//! interface (`nf_nat_redirect_ipv4`), which drops the packet when that
+//! interface has none. Both are modelled from reading the kernel source, not
+//! yet evidenced on a real kernel.
+//!
+//! A translation to another address of this host is delivered there, where
+//! nothing may listen, so the connection is never `Accepted`.
 
 use crate::backend::{AddressFamily, PacketPath, PlanOperation, translation_rules};
 use crate::{
@@ -85,6 +89,7 @@ pub fn simulate_new_connection<'a>(
         destinations: vec![connection.local],
         port: connection.local_port,
         translated: Match::No,
+        undecided: None,
     };
     decide(possibilities(&operations, packet, addresses))
 }
@@ -119,6 +124,7 @@ pub fn cut_listeners<'a>(
                     destinations: vec![address],
                     port: listener.port,
                     translated: Match::No,
+                    undecided: None,
                 };
                 possibilities(&operations, packet, addresses)
                     .iter()
@@ -192,6 +198,8 @@ struct Packet {
     port: u16,
     /// Whether a translation changed the tuple: what `ct status dnat` reads.
     translated: Match,
+    /// Why the chains accepting it would still not decide the connection.
+    undecided: Option<String>,
 }
 
 /// Whether a rule matches: ordered so that a conjunction is the minimum.
@@ -255,7 +263,16 @@ fn possibilities(
     let mut results = Vec::new();
     for state in translate(operations, packet, addresses) {
         match state {
-            Ok(packet) => results.extend(filter(operations, &packet)),
+            Ok(packet) => {
+                results.extend(filter(operations, &packet).into_iter().map(|one| {
+                    match &packet.undecided {
+                        Some(reason) if one.outcome == Outcome::Accepted => {
+                            assessment(Outcome::Unknown, reason.clone())
+                        }
+                        _ => one,
+                    }
+                }));
+            }
             Err(stopped) => results.push(stopped),
         }
     }
@@ -354,7 +371,12 @@ fn translated(
             }
             vec![address]
         }
-        (NatAction::Redirect, None) => redirect_candidates(packet, addresses),
+        (NatAction::Redirect, None) => redirect_candidates(packet, addresses).ok_or_else(|| {
+            assessment(
+                Outcome::Dropped,
+                format!("nat `{nat_id}` redirects it, and its input interface has no IPv4 address"),
+            )
+        })?,
         _ => {
             return Err(assessment(
                 Outcome::Unknown,
@@ -375,24 +397,37 @@ fn translated(
     } else {
         Match::Maybe
     };
+    let undecided = if action == NatAction::Redirect && packet.ingress == Ingress::Unknown {
+        Some(format!(
+            "nat `{nat_id}` redirects it and its input interface is not known: a redirect drops a packet arriving on one without an IPv4 address"
+        ))
+    } else {
+        destinations
+            .iter()
+            .find(|address| **address != packet.original)
+            .map(|address| {
+                format!(
+                    "nat `{nat_id}` delivers it to {address}, and what listens there is not known"
+                )
+            })
+    };
     Ok(Packet {
         destinations,
         translated,
+        undecided,
         ..packet.clone()
     })
 }
 
 /// The addresses a redirect may deliver to: the input interface's primary
 /// IPv4 address, or, with the interface unknown, any of this host's and the
-/// dialled one.
-fn redirect_candidates(packet: &Packet, addresses: &[HeldAddress]) -> Vec<IpAddr> {
+/// dialled one. `None` for a known interface without an IPv4 address.
+fn redirect_candidates(packet: &Packet, addresses: &[HeldAddress]) -> Option<Vec<IpAddr>> {
     if let Ingress::Interface(name) = &packet.ingress {
-        if let Some(primary) = addresses
+        return addresses
             .iter()
             .find(|held| held.interface == *name && held.address.is_ipv4())
-        {
-            return vec![primary.address];
-        }
+            .map(|primary| vec![primary.address]);
     }
     let mut candidates = addresses
         .iter()
@@ -402,7 +437,7 @@ fn redirect_candidates(packet: &Packet, addresses: &[HeldAddress]) -> Vec<IpAddr
         .collect::<Vec<_>>();
     candidates.sort();
     candidates.dedup();
-    candidates
+    Some(candidates)
 }
 
 /// ManyFW's INPUT chain in emitted order. Connection-state and ICMPv6 rules

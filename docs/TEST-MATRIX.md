@@ -1365,6 +1365,9 @@ No claim of protection rests on the KVM rows.
 | Refusal, override, local hops, confirmation origin; simulator against the emitted v1 and v2 rules; `apply` and `confirm` wiring with a fake host and a real `FileStore` | Passed | `cargo test -p manyfw --locked --offline lockout` |
 | A client only a local route delivers here is a local hop; unreadable local routes of its family refuse | Passed | `cargo test -p manyfw --locked --offline a_client_a_local_route_delivers_here_is_a_local_hop` |
 | `confirm` whose write fails after the record was replaced reports uncertain durability, not a rollback | Passed | `cargo test -p manyfw-core --locked --offline not_synced_says_so`; `cargo test -p manyfw --locked --offline unsynced_confirmation` |
+| A changed destination address, or a redirect with unknown ingress, is never accepted | Passed | `cargo test -p manyfw-core --locked --offline lockout`; `cargo test -p manyfw --locked --offline lockout_parity` |
+| An interface's addresses keep the netlink dump's order | Passed | `cargo test -p manyfw-linux --locked --offline kernel_dump_order`; `cargo test -p manyfw --locked --offline dump_order` |
+| A netlink dump marked interrupted, or without its `Done`, is not accepted | Passed | `cargo test -p manyfw-linux --locked --offline marked_interrupted` |
 | Dry-run refusal before the change artifact, and the listener warning | Passed | `cargo test -p manyfw --locked --offline management` |
 | KVM harness: confirmation over a second SSH connection, `--allow-management-change` in detached applies (offline contract only) | Passed | `python3 -B -m unittest discover -s tests/integration/kvm/evidence -p 'test_*.py'` |
 | Detection over OpenSSH and Dropbear, through `sudo`, IPv4, IPv6, dual-stack, `ssh.socket` | NotApplicable | #69 suite written, not run: `lockout_management_detected_through_sudo` (records `ssh.socket` activation), `lockout_ipv6_management`, `lockout_dropbear_detection` |
@@ -1372,7 +1375,7 @@ No claim of protection rests on the KVM rows.
 | Lockout plan refused with ruleset unchanged and no record; override applies and the old session still cannot confirm | NotApplicable | #69 suite written, not run: `lockout_plan_cut_refused`, `lockout_override_old_session_refused` |
 | `--console` on `ttyS0`, `tty1`, `hvc`; refused over SSH and under `sudo` `use_pty` | NotApplicable | #69 suite written, not run: `lockout_console_serial_confirm`, `lockout_console_tty1_confirm`, `lockout_console_hvc_confirm`, `lockout_console_over_ssh_refused` |
 | Snapshot failure rolls back; tampered sidecar refuses | NotApplicable | #69 suite written, not run: `lockout_snapshot_failure_rolls_back`, `lockout_tampered_snapshot_refused` |
-| Simulator verdicts against real new connections (v1, v2, redirect, dnat, multi-homed), systemd and OpenRC | NotApplicable | #69 suite written, not run: `lockout_simulator_redirect_port_kept`, `lockout_simulator_redirect_port_moved`, `lockout_simulator_dnat_local`, `lockout_simulator_dnat_diverted`, `lockout_simulator_multihomed` (Ubuntu, v2); no v1 and no OpenRC simulator scenario |
+| Simulator verdicts against real new connections (v1, v2, redirect, dnat, multi-homed), systemd and OpenRC | NotApplicable | #69 suite written, not run: `lockout_simulator_redirect_port_kept`, `lockout_simulator_redirect_port_moved`, `lockout_simulator_dnat_local`, `lockout_simulator_dnat_diverted`, `lockout_simulator_multihomed` (Ubuntu, v2); no v1 and no OpenRC simulator scenario. `lockout_simulator_dnat_local` must expect a refusal from the simulation while the connection is accepted |
 
 ## Issue #68: boot restore, enable/disable and status (fakes only)
 
@@ -1391,7 +1394,11 @@ evidence.
 | `status` items and grading, including supervisor, `docker:` re-plan, evidence gaps and a superseded refused boot | Passed | `cargo test -p manyfw --locked --offline status` |
 | Damaged confirmation stamps: superseded only by a later confirmation that saw them; repaired record; equal sequences; exhausted sequence | Passed | `cargo test -p manyfw-core --locked --offline transaction::tests::boot` |
 | `enable` exits non-zero with `restore_blocker`, holds the lock from the pending check; `status` names the blocker and a not-enabled supervisor | Passed | `cargo test -p manyfw --locked --offline service`; `cargo test -p manyfw --locked --offline status`; `cargo test -p manyfw --locked --offline restore_order` |
-| Bad arms of finished transactions do not block the restore; the atomic writer survives leftovers and removes its own | Passed | `cargo test -p manyfw --locked --offline boot_restore` |
+| Every refusal the recovery storage decides (orphaned arm, order, missing fingerprint or checkpoint, other semantics, missing, truncated or altered artifact) is named by the verdict `enable` and `status` share with the boot restore, word for word and writing nothing; fresh storage and a superseded damaged record block nothing | Passed | `cargo test -p manyfw --locked --offline boot_restore`; `cargo test -p manyfw-core --locked --offline read_only_load` |
+| Each blocker makes `enable` report `enabled_restore_blocked` (the process exits 1, run as a child against a fake host) and `status` degraded | Passed | `cargo test -p manyfw --locked --offline ends_the_process`; `cargo test -p manyfw --locked --offline boot_restore_refusal` |
+| Malformed or mismatched arms of finished transactions do not block the restore, one that cannot be read refuses; the atomic writer survives leftovers and removes its own | Passed | `cargo test -p manyfw --locked --offline boot_restore` |
+| A finished transaction's arm is kept until its record is synced, and blocks nothing while kept | Passed | `cargo test -p manyfw --locked --offline arm_is_kept`; `cargo test -p manyfw --locked --offline kept_arm` |
+| A repeated `confirm` syncs before reporting success; a stamped record that is not `Confirmed` leaves the order unknown until a later confirmation names it | Passed | `cargo test -p manyfw-core --locked --offline transaction::tests::boot` |
 | The recovery worker's own pass fails unstarted records with a free lock only | Passed | `cargo test -p manyfw --locked --offline recovery_worker_pass` |
 | Unit and OpenRC script contents and ordering | Passed | `cargo test -p manyfw --locked --offline --test packaging_units` |
 | `docker:` source re-correlation proof: unchanged network at a new ifindex (IPv4, IPv6-only, dual-stack); refused for another ID, driver, bridge or subnets, a non-bridge link, a missing or duplicated gateway, incomplete observation, a default `bridge` with another ID; the new index then authoritative; missing evidence told from a mismatch | Passed | `cargo test -p manyfw-core --locked --offline docker_source` |
@@ -1528,7 +1535,7 @@ only, no guest has run either fix.
 
 | Scenario | Status | Evidence |
 | --- | --- | --- |
-| Distribution kernel releases (`6.12.48+deb13-cloud-amd64` and others) pass the runtime gate; old and malformed ones are refused | Passed | `cargo test -p manyfw-core --locked --offline kernel_releases`; `cargo test -p manyfw-core --locked --offline the_runtime_gate` |
+| Distribution and vendor kernel releases (`6.12.48+deb13-cloud-amd64`, four numeric fields) pass the runtime gate; old and malformed ones are refused (WSL is not thereby a supported enforcement host) | Passed | `cargo test -p manyfw-core --locked --offline kernel_releases`; `cargo test -p manyfw-core --locked --offline the_runtime_gate` |
 | `nft --version` lines of Debian 13, Alpine and Ubuntu 24.04 are read | Passed | `cargo test -p manyfw-core --locked --offline nft_version_lines` |
 | The simulation counts a derived accept only when the translation changes the tuple: redirect to the primary or a secondary address, `dnat` to the dialled or another address, unknown interface, explicit allow, both defaults | Passed | `cargo test -p manyfw-core --locked --offline lockout` |
 | The same cases against an interpretation of the emitted batch that sets `ct status dnat` only on a changed tuple | Passed | `cargo test -p manyfw --locked --offline lockout_parity` |

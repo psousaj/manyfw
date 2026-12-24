@@ -76,30 +76,42 @@ fn an_interrupted_apply_stops_being_pending_once_failed() {
 }
 
 #[test]
-fn the_restore_order_names_its_blocker() {
+fn the_restore_check_names_its_blocker() {
     let root = Root::new("restore-order");
-    root.save("old-1", TransactionState::Confirmed, plain_plan());
     assert_eq!(
-        restore_order_at(&root.0, uid()).unwrap(),
-        RestoreOrder::default()
+        restore_check_at(&root.0, uid()).unwrap(),
+        RestoreCheck::default()
+    );
+    // One confirmed record, of a build with other recovery semantics.
+    let mut older = plain_plan();
+    older
+        .preconditions
+        .retain(|entry| !entry.starts_with(super::super::RECOVERY_SEMANTICS_PRECONDITION_PREFIX));
+    root.save("old-1", TransactionState::Confirmed, older);
+    let check = restore_check_at(&root.0, uid()).unwrap();
+    assert_eq!(
+        check.blocker.unwrap().kind.state(),
+        "recovery_semantics_mismatch"
     );
     root.save("old-2", TransactionState::Confirmed, plain_plan());
-    let order = restore_order_at(&root.0, uid()).unwrap();
-    assert!(order.blocker.unwrap().contains("apply and confirm"));
-    assert!(order.damaged.is_empty());
+    let check = restore_check_at(&root.0, uid()).unwrap();
+    let blocker = check.blocker.unwrap();
+    assert_eq!(blocker.kind.state(), "latest_confirmation_unknown");
+    assert!(blocker.reason.contains("apply and confirm"));
+    assert!(check.damaged.is_empty());
 }
 
 #[test]
-fn an_unknown_order_blocks_the_restore_but_not_enabling_docker_sync() {
+fn an_unknown_order_does_not_stop_enabling_docker_sync() {
     let root = Root::new("order");
     root.save("one", TransactionState::Confirmed, plain_plan());
-    assert_eq!(confirmed_needs_at(&root.0, uid()).unwrap(), (false, None));
+    assert!(!confirmed_needs_at(&root.0, uid()).unwrap());
     root.save("two", TransactionState::Confirmed, plan());
 
-    let (docker_sync, blocker) = confirmed_needs_at(&root.0, uid()).unwrap();
-
-    assert!(docker_sync, "any candidate with docker: sources needs it");
-    assert!(blocker.unwrap().contains("apply and confirm"));
+    assert!(
+        confirmed_needs_at(&root.0, uid()).unwrap(),
+        "any candidate with docker: sources needs it"
+    );
     // Unreadable storage is an error, not an unknown order.
     std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(confirmed_needs_at(&root.0, uid()).is_err());
@@ -170,4 +182,22 @@ fn only_a_verified_table_is_deleted_and_by_handle() {
         *submitted.borrow(),
         [r#"{"nftables":[{"delete":{"table":{"family":"inet","handle":7}}}]}"#]
     );
+}
+
+/// An arm goes only once its transaction record is durable: after a crash an
+/// unsynced record can return pending, and its rollback needs the arm.
+#[test]
+fn an_arm_is_kept_while_the_records_cannot_be_synced() {
+    let root = Root::new("arm-sync");
+    let arm = root.0.join("arm/mfw-1.json");
+    let ack = root.0.join("arm/mfw-1.armed");
+    std::fs::write(&arm, "{}").unwrap();
+    std::fs::write(&ack, "{}").unwrap();
+
+    let unsyncable = FileStore::new(root.0.join("never-created"));
+    assert!(remove_recovery_arm(&unsyncable, &arm).is_err());
+    assert!(arm.exists() && ack.exists());
+
+    remove_recovery_arm(&root.store(), &arm).unwrap();
+    assert!(!arm.exists() && !ack.exists());
 }

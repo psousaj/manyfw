@@ -167,7 +167,7 @@ Needs root to list the owned table."
         after_help = "Confirm only from a NEW connection opened after Apply (for example `ssh -o \
 ControlPath=none -o ControlMaster=no <host>`), never from the session that ran Apply, a tmux or \
 screen inside it, or an SSH ControlMaster. ManyFW refuses a confirmation over a connection that \
-was already open when the change was applied: a session the new rules would cut survives on its \
+was already open when the change was applied: a session the new rules would cut may survive on its \
 established connection, so confirming from it would make a lockout permanent. If a new connection \
 fails, do not confirm: the change rolls back at the deadline.\n\n\
 On the physical or serial console, where no connection carries the command, use --console; it \
@@ -374,17 +374,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         Command::Enable => {
-            let report = service::enable(&service::LiveSystem)?;
-            println!("{}", serde_json::to_string(&report)?);
-            // The services are enabled, but the policy will not come back.
-            if let Some(blocker) = &report.restore_blocker {
-                eprintln!(
-                    "ERROR: {}: {}",
-                    blocker.state,
-                    escape_terminal_text(&blocker.details.join("; "))
-                );
-                std::process::exit(1);
-            }
+            service::finish_enable(&service::enable(&service::LiveSystem)?)?;
             return Ok(());
         }
         Command::Disable => {
@@ -1404,7 +1394,7 @@ fn bundle_review_lines(bundle: &ApplyBundle, output_lines: &[String]) -> Vec<Str
 
 /// Where to confirm from (H1 of the stage-6 final audit). `confirm` enforces
 /// it (ADR-0007 2.2).
-/// A session the new rules would cut survives through its established
+/// A session the new rules would cut may survive through its established
 /// connection, so a confirmation from it makes a lockout permanent.
 const CONFIRM_FROM_NEW_CONNECTION: &str = "confirm only from a NEW connection opened after Apply (for example `ssh -o ControlPath=none -o ControlMaster=no <host>`), never from the session that ran Apply, a tmux or screen inside it, or an SSH ControlMaster; `manyfw confirm` refuses a connection that was already open when the change was applied; on the physical or serial console use `manyfw confirm <transaction> --console`; if the new connection fails, do not confirm: the change rolls back at the deadline";
 
@@ -2026,6 +2016,23 @@ fn run_recovery_worker(
     let mut reported_orphans = std::collections::BTreeSet::new();
     let mut rollback_retry_after = std::collections::BTreeMap::new();
     let mut busy_alarms = BusyAlarms::default();
+    // Arms of finished transactions kept because the records did not sync;
+    // each is retried every pass and reported once.
+    let mut kept_arms = std::collections::BTreeSet::new();
+    let mut retire_arm = |path: &std::path::Path| match nft_apply::remove_recovery_arm(&store, path)
+    {
+        Ok(()) => {
+            kept_arms.remove(path);
+        }
+        Err(error) => {
+            if kept_arms.insert(path.to_path_buf()) {
+                eprintln!(
+                    "CRITICAL: cannot sync the transaction records ({error}); keeping the recovery arm {}",
+                    path.display()
+                );
+            }
+        }
+    };
     loop {
         let records = match end_unstarted_then_list(&store) {
             Ok(records) => records,
@@ -2057,8 +2064,7 @@ fn run_recovery_worker(
                 && fail_closed_recovery_arm(&runner, transaction_id, record)
             {
                 if let Some(path) = request_path {
-                    let _ = std::fs::remove_file(path.with_extension("armed"));
-                    let _ = std::fs::remove_file(path);
+                    retire_arm(&path);
                 }
             }
         }
@@ -2090,8 +2096,7 @@ fn run_recovery_worker(
                         && record.state != TransactionState::RollbackFailure)
                         || fail_closed_recovery_arm(&runner, id, record);
                     if resolved {
-                        let _ = std::fs::remove_file(path.with_extension("armed"));
-                        let _ = std::fs::remove_file(&path);
+                        retire_arm(&path);
                     }
                     continue;
                 }
@@ -2113,8 +2118,7 @@ fn run_recovery_worker(
                             rollback_retry_after.insert(id.to_owned(), std::time::Instant::now());
                             match runner.rollback(id) {
                                 Ok(()) => {
-                                    let _ = std::fs::remove_file(path.with_extension("armed"));
-                                    let _ = std::fs::remove_file(&path);
+                                    retire_arm(&path);
                                     rollback_retry_after.remove(id);
                                     eprintln!(
                                         "INFO: independent recovery supervisor completed rollback retry for transaction {id}"
@@ -2129,8 +2133,7 @@ fn run_recovery_worker(
                         }
                     }
                 } else {
-                    let _ = std::fs::remove_file(path.with_extension("armed"));
-                    let _ = std::fs::remove_file(&path);
+                    retire_arm(&path);
                 }
                 continue;
             }
@@ -2159,8 +2162,7 @@ fn run_recovery_worker(
                 // guarded recovery path so it either restores safely or remains
                 // a durable critical failure; never silently strand it.
                 if fail_closed_recovery_arm(&runner, id, record) {
-                    let _ = std::fs::remove_file(path.with_extension("armed"));
-                    let _ = std::fs::remove_file(&path);
+                    retire_arm(&path);
                 }
                 continue;
             }
@@ -2196,8 +2198,7 @@ fn run_recovery_worker(
                 },
             )?;
             if outcome == ArmOutcome::Resolved {
-                let _ = std::fs::remove_file(&ack_path);
-                let _ = std::fs::remove_file(&path);
+                retire_arm(&path);
             }
             if let Some(alarm) = busy_alarms.observe(id, outcome, std::time::Instant::now()) {
                 eprintln!("{alarm}");

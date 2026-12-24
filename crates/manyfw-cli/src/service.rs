@@ -4,7 +4,7 @@
 //! service-manager, filesystem, and ManyFW-state access goes through
 //! [`System`], which tests replace.
 
-use crate::nft_apply;
+use crate::nft_apply::{self, RestoreRefusal};
 use serde::Serialize;
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -166,9 +166,9 @@ pub(crate) trait System {
     /// Fails the records of Applys that stopped before they could have
     /// changed anything, so that they no longer count as pending.
     fn fail_unstarted(&self) -> Result<(), String>;
-    /// Why the boot restore would refuse for want of a known latest
-    /// confirmation, `None` when it is known.
-    fn restore_blocker(&self) -> Result<Option<String>, String>;
+    /// Why the recovery storage makes the next boot's restore refuse, `None`
+    /// when it does not.
+    fn restore_blocker(&self) -> Result<Option<RestoreRefusal>, String>;
     /// Waits briefly between two looks at a just-restarted service.
     fn pause(&self);
     fn pending_transactions(&self) -> Result<Vec<String>, String>;
@@ -184,11 +184,6 @@ pub(crate) struct ServiceState {
     pub(crate) name: &'static str,
     pub(crate) state: &'static str,
 }
-
-/// The `restore_blocker` state of `enable` and `status`: the confirmation
-/// order cannot be told, so the next boot restores nothing.
-pub(crate) const RESTORE_BLOCKED: &str = "latest_confirmation_unknown";
-pub(crate) const RESTORE_REMEDY: &str = "apply the policy again (`sudo manyfw apply -f <policy> --experimental`), confirm it from a new connection (`sudo manyfw confirm <transaction-id>`), and check `sudo manyfw status` before rebooting";
 
 #[derive(Debug, Serialize)]
 pub(crate) struct RestoreBlocker {
@@ -207,6 +202,22 @@ pub(crate) struct ServiceReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) restore_blocker: Option<RestoreBlocker>,
     pub(crate) notes: Vec<String>,
+}
+
+/// Prints what `enable` did and, when the next boot's restore is known to
+/// refuse, ends the process with status 1: the services are enabled, but the
+/// policy will not come back.
+pub(crate) fn finish_enable(report: &ServiceReport) -> Result<(), serde_json::Error> {
+    println!("{}", serde_json::to_string(report)?);
+    if let Some(blocker) = &report.restore_blocker {
+        eprintln!(
+            "ERROR: {}: {}",
+            blocker.state,
+            crate::escape_terminal_text(&blocker.details.join("; "))
+        );
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 /// The checks both commands make before touching anything.
@@ -345,8 +356,8 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
             .map(|service| format!("{} {}", service.name, service.state))
             .collect::<Vec<_>>()
             .join(", ");
-        let refusal = blocker.map_or_else(String::new, |reason| {
-            format!("; {RESTORE_BLOCKED}: {reason}; {RESTORE_REMEDY}")
+        let refusal = blocker.map_or_else(String::new, |RestoreRefusal { kind, reason }| {
+            format!("; {}: {reason}; {}", kind.state(), kind.remedy())
         });
         return Err(format!(
             "ManyFW is NOT fully enabled ({states}): {}; the unit files stay installed, see `manyfw status` and the service logs{refusal}",
@@ -369,9 +380,9 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
         },
         service_manager: manager.name(),
         services,
-        restore_blocker: blocker.map(|reason| RestoreBlocker {
-            state: RESTORE_BLOCKED,
-            details: vec![reason, RESTORE_REMEDY.into()],
+        restore_blocker: blocker.map(|RestoreRefusal { kind, reason }| RestoreBlocker {
+            state: kind.state(),
+            details: vec![reason, kind.remedy().into()],
         }),
         notes,
     })
@@ -697,10 +708,8 @@ impl System for LiveSystem {
             .map_err(|error| error.to_string())
     }
 
-    fn restore_blocker(&self) -> Result<Option<String>, String> {
-        nft_apply::confirmed_needs()
-            .map(|(_, blocker)| blocker)
-            .map_err(|error| error.to_string())
+    fn restore_blocker(&self) -> Result<Option<RestoreRefusal>, String> {
+        nft_apply::restore_refusal().map_err(|error| error.to_string())
     }
 
     fn pause(&self) {
@@ -712,9 +721,7 @@ impl System for LiveSystem {
     }
 
     fn needs_docker_sync(&self) -> Result<bool, String> {
-        nft_apply::confirmed_needs()
-            .map(|(docker_sync, _)| docker_sync)
-            .map_err(|error| error.to_string())
+        nft_apply::confirmed_needs().map_err(|error| error.to_string())
     }
 
     fn lock_transactions(&self) -> Result<Box<dyn std::any::Any>, String> {

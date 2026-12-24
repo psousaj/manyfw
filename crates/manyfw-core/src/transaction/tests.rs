@@ -789,6 +789,8 @@ struct Backend {
     partial: Arc<AtomicBool>,
     fail_rollback: Arc<AtomicBool>,
     reboot_recovery: Arc<AtomicBool>,
+    /// The boot changed and the recovery arm cannot be read.
+    reboot_arm_missing: Arc<AtomicBool>,
     /// `apply_record` refuses before changing anything, while foreign state
     /// has moved since the checkpoint.
     refuse_before_mutation: Arc<AtomicBool>,
@@ -818,6 +820,7 @@ impl Backend {
             current: Arc::new(Mutex::new("before".into())),
             partial: Arc::new(AtomicBool::new(false)),
             fail_rollback: Arc::new(AtomicBool::new(false)),
+            reboot_arm_missing: Arc::default(),
             reboot_recovery: Arc::new(AtomicBool::new(false)),
             refuse_before_mutation: Arc::new(AtomicBool::new(false)),
             fail_apply: Arc::new(AtomicBool::new(false)),
@@ -900,6 +903,9 @@ impl TransactionBackend for Backend {
         self.automatic_block.lock().unwrap().clone()
     }
     fn restore_checkpoint_after_reboot(&self, record: &TransactionRecord) -> Result<bool> {
+        if self.reboot_arm_missing.load(Ordering::Relaxed) {
+            return Err(TransactionError::Store("No such file or directory".into()));
+        }
         if !self.reboot_recovery.load(Ordering::Relaxed) {
             return Ok(false);
         }
@@ -2129,11 +2135,66 @@ fn a_connection_snapshot_must_be_a_private_file_of_this_user() {
     // Another owner (modelled by reading as another user).
     let other = fs::metadata(&path).unwrap().uid().wrapping_add(1);
     assert!(matches!(
-        read_secure_record_owned_by(&path, other),
+        read_secure_record_owned_by(&path, other, true),
         Err(TransactionError::Store(_))
     ));
     // A second name for the file.
     fs::hard_link(&path, directory.join("second-name")).unwrap();
     assert!(store.load_connection_snapshot("private").is_err());
     let _ = fs::remove_dir_all(directory);
+}
+
+/// `enable` and `status` judge an artifact without writing: a loose mode is
+/// left as it is, and the other file checks still refuse.
+#[test]
+fn an_artifact_is_read_without_repair_by_the_read_only_load() {
+    let _serial = fork_and_flock_guard();
+    use std::os::unix::fs::PermissionsExt;
+    let directory = fresh_test_directory("artifact-unrepaired");
+    let store = FileStore::new(&directory);
+    assert!(
+        store
+            .load_change_artifact_unrepaired("read")
+            .unwrap()
+            .is_none()
+    );
+    let artifact = ChangeArtifact {
+        format: "nftables-json".into(),
+        version: 1,
+        document: "{}".into(),
+    };
+    store.save_change_artifact("read", &artifact).unwrap();
+    let path = store.change_artifact_path("read");
+    let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        store.load_change_artifact_unrepaired("read").unwrap(),
+        Some(artifact)
+    );
+    assert_eq!(mode(), 0o644);
+    fs::hard_link(&path, directory.join("second-name")).unwrap();
+    assert!(store.load_change_artifact_unrepaired("read").is_err());
+    let _ = fs::remove_dir_all(directory);
+}
+
+/// Why an arm outlives a record that may not be durable: a pending record
+/// that returns after a boot without its arm cannot be rolled back by anyone.
+#[test]
+fn a_pending_record_without_its_arm_after_a_boot_stays_in_rollback_failure() {
+    let backend = Backend::new();
+    let arm_missing = backend.reboot_arm_missing.clone();
+    let store = Arc::new(MemoryStore::default());
+    let runner = TransactionRunner::new(backend, store.clone(), TestClock::at(100), TestTokens);
+    runner.start(plan("one")).unwrap();
+    arm_missing.store(true, Ordering::Relaxed);
+    let state = || store.load("one").unwrap().unwrap().state;
+
+    assert!(runner.rollback("one").is_err());
+    assert_eq!(state(), TransactionState::RollbackFailure);
+    assert!(runner.rollback_by_operator("one").is_err());
+    assert_eq!(state(), TransactionState::RollbackFailure);
+    assert_eq!(
+        runner.start(plan("two")).unwrap_err(),
+        TransactionError::Busy
+    );
 }

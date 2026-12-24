@@ -605,6 +605,14 @@ fn kernel_releases_are_read_as_their_leading_three_numeric_fields() {
         ("6.12.0~rc1", Some((6, 12, 0))),
         ("6.12.0_1", Some((6, 12, 0))),
         ("6.12.0rc1", Some((6, 12, 0))),
+        // Further numeric fields (WSL2, stable and vendor kernels) and any
+        // other suffix after the patch digits.
+        ("6.18.58.1-microsoft-standard-WSL2", Some((6, 18, 58))),
+        ("2.6.32.71", Some((2, 6, 32))),
+        ("6.12.48.1", Some((6, 12, 48))),
+        ("6.12.48.", Some((6, 12, 48))),
+        ("6.12.48.x", Some((6, 12, 48))),
+        ("6.12.48.4294967296", Some((6, 12, 48))),
         // The kernel release always has three fields.
         ("6.12", None),
         ("6.12-rc1", None),
@@ -615,8 +623,6 @@ fn kernel_releases_are_read_as_their_leading_three_numeric_fields() {
         ("6a.12.1", None),
         ("6.12.x", None),
         ("+6.12.1", None),
-        ("6.12.48.1", None),
-        ("6.12.48.", None),
         ("4294967296.0.0", None),
         ("6.4294967296.0", None),
         ("6.12.4294967296+deb13", None),

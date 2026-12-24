@@ -331,9 +331,20 @@ fn an_exhausted_sequence_fails_the_confirmation_instead_of_repeating() {
 struct SyncFails {
     inner: Arc<MemoryStore>,
     renamed: bool,
+    /// The directory still cannot be synced after that write.
+    still_failing: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TransactionStore for SyncFails {
+    fn sync(&self) -> Result<()> {
+        if self
+            .still_failing
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(TransactionError::Store("directory sync failed".into()));
+        }
+        Ok(())
+    }
     fn save(&self, record: &TransactionRecord) -> Result<()> {
         if record.state != TransactionState::Confirmed {
             return self.inner.save(record);
@@ -376,11 +387,13 @@ impl TransactionStore for SyncFails {
 fn a_confirmation_that_is_in_place_but_not_synced_says_so() {
     for renamed in [true, false] {
         let inner = Arc::new(MemoryStore::default());
+        let still_failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let runner = TransactionRunner::new(
             Backend::new(),
             SyncFails {
                 inner: inner.clone(),
                 renamed,
+                still_failing: still_failing.clone(),
             },
             TestClock::at(100),
             TestTokens,
@@ -398,6 +411,14 @@ fn a_confirmation_that_is_in_place_but_not_synced_says_so() {
             );
             assert!(error.to_string().contains("is confirmed"), "{error}");
             assert!(!error.to_string().contains("roll"), "{error}");
+            // Confirming again must not report plain success over it.
+            let again = runner.confirm("one", &token).unwrap_err();
+            assert!(
+                matches!(again, TransactionError::ConfirmationNotDurable(_)),
+                "{again}"
+            );
+            still_failing.store(false, std::sync::atomic::Ordering::Relaxed);
+            runner.confirm("one", &token).unwrap();
             // The locks were released.
             inner
                 .acquire_domain_exclusive("host:manyfw", "next")
@@ -410,4 +431,44 @@ fn a_confirmation_that_is_in_place_but_not_synced_says_so() {
             );
         }
     }
+}
+
+/// The digest does not cover the state: a stamped record that no longer says
+/// `Confirmed` must not silently leave the previous policy as the latest.
+#[test]
+fn a_stamped_record_that_is_not_confirmed_refuses_until_a_later_confirmation() {
+    for state in [
+        TransactionState::Failure,
+        TransactionState::RolledBack,
+        TransactionState::Confirmation,
+    ] {
+        let store = Arc::new(MemoryStore::default());
+        confirm_at(&store, "older", 100);
+        confirm_at(&store, "newest", 200);
+        let mut altered = store.load("newest").unwrap().unwrap();
+        altered.state = state;
+        store.save(&altered).unwrap();
+
+        let reason = latest(&store).unwrap_err();
+        assert!(reason.contains("newest"), "{reason}");
+        assert!(reason.contains("apply and confirm"), "{reason}");
+
+        // The remedy works, and the record is reported as superseded.
+        if state.is_terminal() {
+            confirm_at(&store, "next", 300);
+            assert_eq!(latest(&store), Ok(Some("next".into())), "{state:?}");
+            assert_eq!(
+                superseded_damaged_confirmations(&store.list().unwrap()),
+                ["newest"]
+            );
+        }
+    }
+
+    // With no other confirmed record it is not "nothing confirmed".
+    let store = Arc::new(MemoryStore::default());
+    confirm_at(&store, "only", 100);
+    let mut altered = store.load("only").unwrap().unwrap();
+    altered.state = TransactionState::Failure;
+    store.save(&altered).unwrap();
+    assert!(latest(&store).is_err());
 }

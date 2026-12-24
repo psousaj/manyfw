@@ -365,7 +365,8 @@ fn own_dstnat_applies_before_input() {
         derived_accept(22, "198.51.100.10"),
         default(AddressFamily::Ipv4, Action::Deny),
     ];
-    assert_eq!(outcome(&kept, ssh(), &host()), Outcome::Accepted);
+    // Admitted, but delivered to another address.
+    assert_eq!(outcome(&kept, ssh(), &host()), Outcome::Unknown);
     let without_accept = [kept[0].clone(), kept[1].clone(), kept[3].clone()];
     assert_eq!(outcome(&without_accept, ssh(), &host()), Outcome::Dropped);
 }
@@ -445,12 +446,14 @@ fn a_redirect_of_a_secondary_address_changes_it_to_the_primary_one() {
     let assessment = simulate_new_connection(&denied, secondary, &with_secondary());
     assert_eq!(
         assessment.outcome,
-        Outcome::Accepted,
+        Outcome::Unknown,
         "{}",
         assessment.detail
     );
     assert!(
-        assessment.detail.contains("derived accept"),
+        assessment
+            .detail
+            .contains("delivers it to 192.0.2.10, and what listens there is not known"),
         "{}",
         assessment.detail
     );
@@ -468,19 +471,66 @@ fn a_redirect_of_a_secondary_address_changes_it_to_the_primary_one() {
         );
         outcome(&operations, secondary, &with_secondary())
     };
-    assert_eq!(deny_of("192.0.2.11/32"), Outcome::Accepted);
+    assert_eq!(deny_of("192.0.2.11/32"), Outcome::Unknown);
     assert_eq!(deny_of("192.0.2.10/32"), Outcome::Dropped);
 }
 
+/// A kept-port translation that changes the address: the management listener
+/// may be bound to the dialled address only.
 #[test]
-fn a_redirect_whose_ingress_is_unknown_is_unknown_under_a_closing_default() {
-    let mut addresses = host();
-    addresses.push(held("eth2", "192.0.2.10"));
+fn a_changed_destination_address_is_never_accepted() {
+    for nat in [
+        dstnat(NatAction::Dnat, 22, Some("198.51.100.10"), None),
+        dstnat(NatAction::Dnat, 22, Some("198.51.100.10"), Some(22)),
+    ] {
+        let open = under(
+            Action::Allow,
+            nat.clone(),
+            derived_accept(22, "198.51.100.10"),
+        );
+        assert_eq!(outcome(&open, ssh(), &host()), Outcome::Unknown);
+        let mut allowed = open.to_vec();
+        allowed.insert(1, rule(RuleSpec::default()));
+        assert_eq!(outcome(&allowed, ssh(), &host()), Outcome::Unknown);
+        // What the plan drops stays dropped.
+        let mut denied = open.to_vec();
+        denied.insert(
+            1,
+            rule(RuleSpec {
+                action: Action::Deny,
+                ..RuleSpec::default()
+            }),
+        );
+        assert_eq!(outcome(&denied, ssh(), &host()), Outcome::Dropped);
+    }
+}
+
+/// The kernel drops a redirected packet whose input interface has no IPv4
+/// address, so with the interface unknown a redirect is never accepted.
+#[test]
+fn a_redirect_whose_ingress_is_unknown_is_never_accepted() {
     let nat = dstnat(NatAction::Redirect, 22, None, None);
-    let denied = under(Action::Deny, nat.clone(), redirect_accept(22));
-    assert_eq!(outcome(&denied, ssh(), &addresses), Outcome::Unknown);
-    let open = under(Action::Allow, nat, redirect_accept(22));
-    assert_eq!(outcome(&open, ssh(), &addresses), Outcome::Accepted);
+    let mut shared = host();
+    shared.push(held("eth2", "192.0.2.10"));
+    // The dialled address is this host's only one, on `lo`.
+    let only_on_lo = vec![held("lo", "127.0.0.1"), held("lo", "192.0.2.10")];
+    for addresses in [shared, only_on_lo, Vec::new()] {
+        for action in [Action::Allow, Action::Deny] {
+            let operations = under(action, nat.clone(), redirect_accept(22));
+            let outcome = outcome(&operations, ssh(), &addresses);
+            match action {
+                Action::Allow => assert_eq!(outcome, Outcome::Unknown, "{addresses:?}"),
+                _ => assert_ne!(outcome, Outcome::Accepted, "{addresses:?}"),
+            }
+        }
+    }
+    // A redirect of another port says nothing about this one.
+    let other = under(
+        Action::Allow,
+        dstnat(NatAction::Redirect, 80, None, None),
+        redirect_accept(80),
+    );
+    assert_eq!(outcome(&other, ssh(), &[]), Outcome::Accepted);
 }
 
 #[test]

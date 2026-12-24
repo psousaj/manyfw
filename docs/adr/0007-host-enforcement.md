@@ -1153,7 +1153,8 @@ version bump (0.5.0, #59).
 - Root is trusted; the authorization file and machine-id express consent and
   are not tamper-proof.
 - A console session opened before Apply can confirm with `--console`.
-- Established connections survive a new deny until they close.
+- Established connections survive a new deny until they close (schema v2; a
+  schema v1 explicit INPUT deny precedes the accept and stalls them).
 - Units that bring networking up before `manyfw-restore` are not covered.
 - Foreign drops added after Apply can make an allow ineffective; only `status`
   reports it.
@@ -1688,7 +1689,7 @@ as the final gate) was not clean; the owner decided:
   only over a new connection, and the refusal of plans that drop the management
   connection) are **not implemented**; a follow-up issue tracks the automatic
   refusal. Confirming from the SSH session that ran Apply survives through
-  `ct state established` and ends the deadline's rollback, so the lockout is
+  `ct state established` (schema v2) and ends the deadline's rollback, so the lockout is
   permanent until the console. ManyFW does not check where a confirmation comes
   from. Instead, the operator is told: `confirm --help`, Apply's stderr review
   (`review: confirm: ...`, bundle and policy), the report's
@@ -1744,6 +1745,16 @@ confirmation stamps, `enable` exits 1 when the restore is known to refuse and
 holds the transaction lock, and bad recovery arms of finished transactions no
 longer refuse the boot restore
 ([security model](../SECURITY.md#services-boot-restore-and-status)).
+Note (2026-12-24, later): the repairs after that re-audit (32d9f95), the
+kernel-release and lockout-simulation fix (7009706) and the Rust 1.85 build fix
+(8f0795a) then had one independent source-review audit. The repairs made from it
+are **not re-audited**: the storage judgement `enable`, `status` and the boot
+restore share, further kernel release forms, the arm kept until its record is
+synced, the sync of a repeated `confirm`, the refusal of a stamped record that
+is not confirmed or an arm that cannot be read, the simulation of changed
+destinations and unknown redirect ingress, the interrupted netlink dumps, and
+the documentation corrections that go with them. There is no KVM evidence for
+any of it.
 
 **Deviation from 5.2 (coordinator decision, 2026-12-23):** `enable` enables,
 starts and verifies `manyfw-recovery` and, when needed, `manyfw-docker-sync`,
@@ -1829,9 +1840,11 @@ pending).
 The runtime gate read the kernel release up to its first `-` only, so Debian
 13's `6.12.48+deb13-cloud-amd64` was malformed and a host that 5.1 names as
 supported was refused. The gate now reads the leading `major.minor.patch`, each
-field its leading digits, and ignores the suffix after the patch digits. A
-release with fewer than three fields, or with a `.` after the third, is still
-refused. The minimum (5.10) is unchanged. Found by reading; no guest has run it.
+field its leading digits, and ignores the suffix after the patch digits,
+further numeric fields included (`6.18.58.1-microsoft-standard-WSL2`, some
+stable and vendor releases). A release with fewer than three fields is still
+refused. The minimum (5.10) is unchanged. Reading a release says nothing about
+WSL being a supported enforcement host. Found by reading; no guest has run it.
 
 ### 2026-12-24: a translation that changes nothing is not `ct status dnat` (#69)
 
@@ -1847,7 +1860,11 @@ provably changes the tuple: a `dnat` to another address than the one dialled, or
 a redirect whose target, the input interface's first IPv4 address
 (`nf_nat_redirect_ipv4`), is another one. With the input interface unknown the
 accept is never counted as certain, which under a deny default refuses without
-`--allow-management-change`. The plan adds a `nat_warnings` entry for such an
+`--allow-management-change`. Amended the same day after an audit: a changed
+destination address, and a redirect with the input interface unknown, are never
+counted as accepted, whatever the rules and the default say, since no listening
+address is read and the kernel drops a redirected packet on an interface without
+an IPv4 address. The plan adds a `nat_warnings` entry for such an
 entry under an IPv4 INPUT deny default. The emitted rules and the recovery
 semantics are unchanged.
 

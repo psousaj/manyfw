@@ -20,9 +20,9 @@ use super::{
     verify_recovery_arms_except_finished, with_unverified_reasons, write_atomic,
 };
 use manyfw_core::transaction::{
-    Clock, FileStore, LinuxClock, TransactionPlan, TransactionRecord, TransactionState,
-    TransactionStore, fail_if_unstarted, newest_confirmation_sequence,
-    superseded_damaged_confirmations,
+    ChangeArtifact, Clock, FileStore, LinuxClock, TransactionPlan, TransactionRecord,
+    TransactionState, TransactionStore, fail_if_unstarted, latest_confirmed,
+    newest_confirmation_sequence, superseded_damaged_confirmations,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -273,42 +273,38 @@ fn attempt<H: BootHost>(
         remove_arms(root, &failed);
         records = read()?;
     }
-    let arm_dir = root.join("arm");
-    if arm_dir.is_dir() {
-        for warning in verify_recovery_arms_except_finished(&arm_dir, &records)? {
-            eprintln!("WARNING: {warning}");
+    let load = |id: &str| store.load_change_artifact(id);
+    let mut warnings = Vec::new();
+    let judged = judge_storage(root, uid, &records, Pending::Defers, load, &mut warnings);
+    for warning in warnings {
+        eprintln!("WARNING: {warning}");
+    }
+    let (record, document) = match judged {
+        Ok(Judged::Restore(record, document)) => (record, document),
+        Ok(Judged::Deferred(pending)) => {
+            return Ok(Attempt::new(
+                BootOutcome::DeferredToRecovery,
+                pending.first().map(String::as_str),
+                format!(
+                    "transaction {} is pending: the recovery supervisor handles it, and nothing was changed",
+                    pending.join(", ")
+                ),
+            ));
         }
-    }
-    let pending = records
-        .iter()
-        .filter(|record| is_pending(record))
-        .map(|record| record.plan.transaction_id.as_str())
-        .collect::<Vec<_>>();
-    if !pending.is_empty() {
-        return Ok(Attempt::new(
-            BootOutcome::DeferredToRecovery,
-            pending.first().copied(),
-            format!(
-                "transaction {} is pending: the recovery supervisor handles it, and nothing was changed",
-                pending.join(", ")
-            ),
-        ));
-    }
-    let Some(record) = latest_confirmed_record(root, uid)? else {
-        return Ok(Attempt::new(
-            BootOutcome::NoConfirmedPlan,
-            None,
-            "no confirmed ManyFW transaction; nothing to restore",
-        ));
+        Ok(Judged::NoConfirmedPlan) => {
+            return Ok(Attempt::new(
+                BootOutcome::NoConfirmedPlan,
+                None,
+                "no confirmed ManyFW transaction; nothing to restore",
+            ));
+        }
+        Err(refused) => {
+            *transaction_id = refused.transaction_id;
+            return Err(refused.error);
+        }
     };
-    for id in superseded_damaged_confirmations(&records) {
-        eprintln!(
-            "WARNING: the confirmation order of transaction {id} is damaged; a later confirmation supersedes it"
-        );
-    }
     let id = record.plan.transaction_id.clone();
     *transaction_id = Some(id.clone());
-    let document = confirmed_restore_document(&store, &record)?;
     host.require_nft()?;
     let listing = host.owned_listing().map_err(|error| {
         backend_error(&format!(
@@ -367,43 +363,235 @@ pub(super) fn is_pending(record: &TransactionRecord) -> bool {
     !record.state.is_terminal() || record.state == TransactionState::RollbackFailure
 }
 
+/// What the recovery storage alone can make the boot restore refuse with,
+/// each named for `enable` and `status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestoreBlock {
+    /// Which confirmation is the latest cannot be told.
+    LatestConfirmationUnknown,
+    /// It was recorded by a build with other recovery semantics.
+    RecoverySemanticsMismatch,
+    /// Its record cannot be restored from (fingerprint, checkpoint, plan).
+    ConfirmedRecordUnusable,
+    /// Its stored artifact is missing, damaged, or not this build's.
+    ConfirmedArtifactUnusable,
+    /// A recovery arm is orphaned, unreadable, or does not match its
+    /// unfinished transaction.
+    RecoveryArmInvalid,
+}
+
+impl RestoreBlock {
+    pub(crate) fn state(self) -> &'static str {
+        match self {
+            Self::LatestConfirmationUnknown => "latest_confirmation_unknown",
+            Self::RecoverySemanticsMismatch => "recovery_semantics_mismatch",
+            Self::ConfirmedRecordUnusable => "confirmed_record_unusable",
+            Self::ConfirmedArtifactUnusable => "confirmed_artifact_unusable",
+            Self::RecoveryArmInvalid => "recovery_arm_invalid",
+        }
+    }
+
+    pub(crate) fn remedy(self) -> &'static str {
+        match self {
+            Self::RecoveryArmInvalid => {
+                "move the file named above out of /var/lib/manyfw/arm/ (keep it for inspection), run `sudo manyfw enable` again, and check `sudo manyfw status` before rebooting"
+            }
+            _ => {
+                "apply the policy again (`sudo manyfw apply -f <policy> --experimental`), confirm it from a new connection (`sudo manyfw confirm <transaction-id>`), and check `sudo manyfw status` before rebooting"
+            }
+        }
+    }
+}
+
+/// A boot restore known to refuse, with the words it will refuse with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RestoreRefusal {
+    pub(crate) kind: RestoreBlock,
+    pub(crate) reason: String,
+}
+
+/// A refusal decided from recovery storage alone.
+struct Refused {
+    kind: RestoreBlock,
+    transaction_id: Option<String>,
+    error: TransactionError,
+}
+
+/// What the recovery storage alone decides about a restore.
+enum Judged {
+    Deferred(Vec<String>),
+    NoConfirmedPlan,
+    /// The confirmed record and its exclusive-create batch.
+    Restore(Box<TransactionRecord>, String),
+}
+
+/// Whether an unfinished transaction ends the judgement, as at boot, or is
+/// looked past: it only postpones the restore of the confirmed policy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    Defers,
+    LookPast,
+}
+
+/// Every check the boot restore makes of the recovery storage alone, in its
+/// order: recovery arms, pending transactions, the confirmation order, the
+/// confirmed record and its stored artifact. It writes nothing itself, so the
+/// boot restore, `enable` and `status` share it.
+fn judge_storage(
+    root: &Path,
+    uid: u32,
+    records: &[TransactionRecord],
+    pending: Pending,
+    load_artifact: impl FnOnce(&str) -> TxResult<Option<ChangeArtifact>>,
+    warnings: &mut Vec<String>,
+) -> Result<Judged, Refused> {
+    let refused = |kind, error| Refused {
+        kind,
+        transaction_id: None,
+        error,
+    };
+    let arm_dir = root.join("arm");
+    if arm_dir.is_dir() {
+        warnings.extend(
+            verify_recovery_arms_except_finished(&arm_dir, records)
+                .map_err(|error| refused(RestoreBlock::RecoveryArmInvalid, error))?,
+        );
+    }
+    if pending == Pending::Defers {
+        let unfinished = records
+            .iter()
+            .filter(|record| is_pending(record))
+            .map(|record| record.plan.transaction_id.clone())
+            .collect::<Vec<_>>();
+        if !unfinished.is_empty() {
+            return Ok(Judged::Deferred(unfinished));
+        }
+    }
+    let record = latest_confirmed_record(root, uid).map_err(|error| {
+        let kind = if latest_confirmed(records).is_err() {
+            RestoreBlock::LatestConfirmationUnknown
+        } else {
+            RestoreBlock::ConfirmedRecordUnusable
+        };
+        refused(kind, error)
+    })?;
+    let Some(record) = record else {
+        return Ok(Judged::NoConfirmedPlan);
+    };
+    for id in superseded_damaged_confirmations(records) {
+        warnings.push(format!(
+            "the confirmation order of transaction {id} is damaged; a later confirmation supersedes it"
+        ));
+    }
+    let id = &record.plan.transaction_id;
+    let document = confirmed_restore_document(&record, || load_artifact(id))?;
+    Ok(Judged::Restore(Box::new(record), document))
+}
+
+/// What [`boot_restore`] would refuse of the recovery storage under `root` at
+/// the next boot, by its own checks, writing and locking nothing. The host
+/// gates (nft, the live table, admission) are not judged. An error is storage
+/// that cannot be read, which the boot restore refuses too.
+pub(super) fn restore_refusal_at(root: &Path, uid: u32) -> TxResult<Option<RestoreRefusal>> {
+    if !trusted_storage(root, uid)? {
+        return Ok(None);
+    }
+    let mut records = read_records_unrepaired(root, uid)?;
+    // The boot restore first fails the Applys that never started.
+    for record in &mut records {
+        if record.plan.ownership_domain == OWNERSHIP_DOMAIN
+            && matches!(
+                record.state,
+                TransactionState::Preflight | TransactionState::Checkpoint
+            )
+        {
+            record.state = TransactionState::Failure;
+        }
+    }
+    let store = FileStore::new(root.join("transactions"));
+    let load = |id: &str| store.load_change_artifact_unrepaired(id);
+    let judged = judge_storage(
+        root,
+        uid,
+        &records,
+        Pending::LookPast,
+        load,
+        &mut Vec::new(),
+    );
+    Ok(judged.err().map(|refused| RestoreRefusal {
+        kind: refused.kind,
+        reason: refused.error.to_string(),
+    }))
+}
+
+/// [`restore_refusal_at`] on this host.
+pub(crate) fn restore_refusal() -> TxResult<Option<RestoreRefusal>> {
+    restore_refusal_at(Path::new(STORE), 0)
+}
+
 /// The exclusive-create batch of a confirmed transaction, after its
 /// integrity checks: this build's recovery semantics, an intact checkpoint
 /// bound to the stored artifact, and an artifact that is exactly what this
 /// build generates for the recorded plan (apart from the delete-by-handle of
 /// the table it replaced, whose handle means nothing after a reboot).
-fn confirmed_restore_document(store: &FileStore, record: &TransactionRecord) -> TxResult<String> {
+fn confirmed_restore_document(
+    record: &TransactionRecord,
+    load_artifact: impl FnOnce() -> TxResult<Option<ChangeArtifact>>,
+) -> Result<String, Refused> {
+    use RestoreBlock::{
+        ConfirmedArtifactUnusable as Artifact, ConfirmedRecordUnusable as Record,
+        RecoverySemanticsMismatch as Semantics,
+    };
     let id = &record.plan.transaction_id;
-    let refuse = |reason: &str| {
-        backend_error(&format!(
+    let refuse = |kind, reason: &str| Refused {
+        kind,
+        transaction_id: Some(id.clone()),
+        error: backend_error(&format!(
             "cannot restore confirmed transaction {id}: {reason}"
-        ))
+        )),
     };
     if !record_has_current_recovery_semantics(record) {
-        return Err(refuse(&format!(
-            "it was recorded under other recovery semantics than this build's ({RECOVERY_SEMANTICS}); apply and confirm the policy again with this build"
-        )));
+        return Err(refuse(
+            Semantics,
+            &format!(
+                "it was recorded under other recovery semantics than this build's ({RECOVERY_SEMANTICS}); apply and confirm the policy again with this build"
+            ),
+        ));
     }
     if record.plan.ownership_domain != OWNERSHIP_DOMAIN {
-        return Err(refuse("it names another ownership domain"));
+        return Err(refuse(Record, "it names another ownership domain"));
     }
-    record.plan.validate_for_execution()?;
+    record
+        .plan
+        .validate_for_execution()
+        .map_err(|error| Refused {
+            kind: Record,
+            transaction_id: Some(id.clone()),
+            error,
+        })?;
     let checkpoint = record
         .checkpoint
         .as_ref()
-        .ok_or_else(|| refuse("it has no checkpoint"))?;
-    let artifact = store
-        .load_change_artifact(id)
-        .map_err(|error| refuse(&format!("its stored artifact is unreadable ({error})")))?
-        .ok_or_else(|| refuse("its stored nftables artifact is missing"))?;
+        .ok_or_else(|| refuse(Record, "it has no checkpoint"))?;
+    let artifact = load_artifact()
+        .map_err(|error| {
+            refuse(
+                Artifact,
+                &format!("its stored artifact is unreadable ({error})"),
+            )
+        })?
+        .ok_or_else(|| refuse(Artifact, "its stored nftables artifact is missing"))?;
     if artifact.format != "nftables-json" || artifact.version != 1 {
-        return Err(refuse("unsupported nftables artifact format"));
+        return Err(refuse(Artifact, "unsupported nftables artifact format"));
     }
     verify_change_artifact_binding(checkpoint, &record.plan, &artifact).map_err(|_| {
-        refuse("its stored artifact or checkpoint does not match the integrity binding")
+        refuse(
+            Artifact,
+            "its stored artifact or checkpoint does not match the integrity binding",
+        )
     })?;
     let mut stored: Value = serde_json::from_str(&artifact.document)
-        .map_err(|_| refuse("its stored artifact is not JSON"))?;
+        .map_err(|_| refuse(Artifact, "its stored artifact is not JSON"))?;
     if let Some(commands) = stored["nftables"].as_array_mut() {
         let replaced = commands
             .first()
@@ -415,11 +603,16 @@ fn confirmed_restore_document(store: &FileStore, record: &TransactionRecord) -> 
             commands.remove(0);
         }
     }
-    let document = build_apply_document(&record.plan, None)?;
-    let expected: Value =
-        serde_json::from_str(&document).map_err(|_| refuse("this build's batch is not JSON"))?;
+    let document = build_apply_document(&record.plan, None).map_err(|error| Refused {
+        kind: Record,
+        transaction_id: Some(id.clone()),
+        error,
+    })?;
+    let expected: Value = serde_json::from_str(&document)
+        .map_err(|_| refuse(Record, "this build's batch is not JSON"))?;
     if stored != expected {
         return Err(refuse(
+            Artifact,
             "its stored artifact is not what this build generates for its plan",
         ));
     }

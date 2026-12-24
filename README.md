@@ -159,7 +159,8 @@ on its own (deadline, crash, lost SSH, or a reboot while it is pending).
 `ssh -o ControlPath=none -o ControlMaster=no <host>`, and only if it works.
 `confirm` refuses a connection that was already open when the change was applied
 (the session that ran Apply, an SSH ControlMaster): a session the new rules cut
-survives on its established connection. On the physical or serial console use
+may survive on its established connection (under schema v1 an explicit deny
+stalls it too). On the physical or serial console use
 `manyfw confirm <transaction-id> --console` (from a root login, not through a
 pseudo-terminal such as tmux or `sudo`'s `use_pty`). If the new connection
 fails, do not confirm: the change rolls back at the deadline.
@@ -181,8 +182,11 @@ enables and starts `manyfw-recovery` and, when the confirmed policy has
 `docker:` sources, `manyfw-docker-sync`, and enables `manyfw-restore` for the
 next boot without starting it, so `enable` never loads a stored policy into the
 running host. Run it again after confirming a `docker:` policy and after
-upgrading. It exits 1 with `enabled_restore_blocked` when the next boot could
-not tell which policy to restore (see the upgrade steps below). At boot, before the network is configured,
+upgrading. It exits 1 with `enabled_restore_blocked` when its storage already
+shows that the next boot's restore will refuse (confirmation order unknown,
+other recovery semantics, a damaged record or artifact, a bad recovery arm):
+`restore_blocker` names the cause and the remedy, and `status` reports it too.
+At boot, before the network is configured,
 `manyfw-restore` recreates `inet manyfw` from the latest confirmed transaction,
 or refuses and leaves the host as it found it (then ManyFW does not protect it:
 check `sudo manyfw status`). With `docker:` sources, docker-sync fills the sets

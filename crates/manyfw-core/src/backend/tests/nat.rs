@@ -986,8 +986,6 @@ fn a_local_entrys_accept_needs_this_hosts_addresses_observed() {
     }
 }
 
-/// #65 stage-4 audit, L4: a srcnat entry whose match covers connections
-/// this host originates is warned about (typed, never a refusal).
 /// The kernel sets `ct status dnat` only when a translation changes the
 /// tuple, so a kept-port redirect or dnat opens nothing for a connection
 /// already addressed to its target: a deny default then closes it.
@@ -1001,7 +999,7 @@ fn a_kept_port_translation_under_a_closing_input_default_warns() {
     let kept = PROXY.replace("to_port = 3128\n", "");
     let warning = |id: &str, action: &str, ports: &str, target: &str| {
         format!(
-            "NAT entry {id} ({action}) keeps port {ports}: a connection already addressed to {target} is not changed by it, so ct status dnat stays unset, its derived accept does not match, and the IPv4 INPUT default closes it unless an explicit allow covers it"
+            "NAT entry {id} ({action}) keeps port {ports}: a connection already addressed to {target} is not changed by it, so ct status dnat stays unset, its derived accept does not match, and the IPv4 INPUT default closes it unless an explicit allow covers it; a connection addressed elsewhere is delivered to the target, where the lockout check does not know what listens"
         )
     };
     let redirect_target = "the redirect's target, the primary address of its input interface";
@@ -1034,6 +1032,8 @@ fn a_kept_port_translation_under_a_closing_input_default_warns() {
     assert!(forwarded.nat_warnings.is_empty());
 }
 
+/// #65 stage-4 audit, L4: a srcnat entry whose match covers connections
+/// this host originates is warned about (typed, never a refusal).
 #[test]
 fn a_srcnat_covering_this_hosts_own_connections_warns() {
     let warned = |body: &str| Planner::plan(&nat_fixture("allow", "", body, None)).nat_warnings;

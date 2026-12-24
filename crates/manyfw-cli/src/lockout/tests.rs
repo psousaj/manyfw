@@ -2,9 +2,10 @@ mod wiring;
 
 use super::{
     ManagementCheck, SnapshotEntry, Surroundings, check_confirmation_origin, check_management_path,
-    connection_snapshot,
+    connection_snapshot, held_from,
 };
 use manyfw_core::backend::{AddressFamily, LocalSources, PacketPath, PlanOperation};
+use manyfw_core::host::{AddressScope, InterfaceAddress, InterfaceState, NetworkInterface};
 use manyfw_core::lockout::HeldAddress;
 use manyfw_linux::management::Connection;
 use std::net::SocketAddr;
@@ -397,4 +398,43 @@ fn a_client_a_local_route_delivers_here_is_a_local_hop() {
     // The other family's gap says nothing about this client.
     host.delivery.unknown[0].0 = AddressFamily::Ipv6;
     check_confirmation_origin(&host, false, &snapshot).unwrap();
+}
+
+#[test]
+fn held_addresses_keep_the_dump_order_of_each_interface() {
+    let dumped = |index, name: Option<&str>, address: &str| InterfaceAddress {
+        interface_index: Some(index),
+        interface_name: name.map(str::to_owned),
+        address: address.parse().unwrap(),
+        prefix_length: Some(24),
+        scope: AddressScope::Universe,
+    };
+    let links = [NetworkInterface {
+        index: 3,
+        name: "eth1".into(),
+        administrative_state: InterfaceState::Up,
+        operational_state: InterfaceState::Up,
+        kind: None,
+    }];
+    // The primary address of `eth0` sorts after its secondary one.
+    let held = held_from(
+        &links,
+        vec![
+            dumped(2, Some("eth0"), "192.0.2.200"),
+            dumped(3, None, "198.51.100.10"),
+            dumped(2, Some("eth0"), "192.0.2.10"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        held.iter()
+            .map(|one| (one.interface.as_str(), one.address.to_string()))
+            .collect::<Vec<_>>(),
+        [
+            ("eth0", "192.0.2.200".to_owned()),
+            ("eth1", "198.51.100.10".to_owned()),
+            ("eth0", "192.0.2.10".to_owned()),
+        ]
+    );
+    assert!(held_from(&links, vec![dumped(9, None, "192.0.2.1")]).is_err());
 }

@@ -84,6 +84,11 @@ pub fn newest_confirmation_sequence(records: &[TransactionRecord]) -> u64 {
         .unwrap_or(0)
 }
 
+/// A record with a confirmation stamp that is not `Confirmed`.
+fn stamped_elsewhere(record: &TransactionRecord) -> bool {
+    record.state != TransactionState::Confirmed && !claimed(record).is_empty()
+}
+
 /// The transaction confirmed last, `None` when none is confirmed; the reason
 /// when that cannot be told. Only a valid stamp selects: a record without one
 /// is used when it is the only confirmed one and undamaged, or is passed over
@@ -106,6 +111,22 @@ pub fn latest_confirmed(
         }
     }
     stamped.sort_by_key(|(stamp, _)| stamp.sequence);
+    // Only `confirm` stamps, as it makes a record `Confirmed`, and nothing
+    // moves it on: another state is an altered record, which may be the newest.
+    if let Some(altered) = records
+        .iter()
+        .filter(|record| stamped_elsewhere(record))
+        .find(|altered| {
+            stamped
+                .last()
+                .is_none_or(|(latest, _)| !latest.supersedes.contains(&altered.plan.transaction_id))
+        })
+    {
+        return Err(format!(
+            "cannot determine the latest confirmed transaction: {} carries a confirmation order but is recorded as {:?}; {REMEDY}",
+            altered.plan.transaction_id, altered.state
+        ));
+    }
     let Some((latest, record)) = stamped.pop() else {
         if let Some(damage) = unordered.iter().find_map(|(_, damage)| damage.as_ref()) {
             return Err(format!(
@@ -166,7 +187,10 @@ pub fn superseded_damaged_confirmations(records: &[TransactionRecord]) -> Vec<St
     }
     records
         .iter()
-        .filter(|record| record.state == TransactionState::Confirmed && stamp(record).is_err())
+        .filter(|record| {
+            stamped_elsewhere(record)
+                || (record.state == TransactionState::Confirmed && stamp(record).is_err())
+        })
         .map(|record| record.plan.transaction_id.clone())
         .collect()
 }
@@ -195,9 +219,10 @@ pub fn save_confirmed<S: TransactionStore + ?Sized>(
     let supersedes = records
         .iter()
         .filter(|other| {
-            other.state == TransactionState::Confirmed
-                && other.plan.transaction_id != record.plan.transaction_id
-                && !matches!(stamp(other), Ok(Some(_)))
+            other.plan.transaction_id != record.plan.transaction_id
+                && (stamped_elsewhere(other)
+                    || (other.state == TransactionState::Confirmed
+                        && !matches!(stamp(other), Ok(Some(_)))))
         })
         .map(|other| other.plan.transaction_id.clone())
         .collect::<Vec<_>>();

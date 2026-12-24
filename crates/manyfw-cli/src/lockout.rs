@@ -4,6 +4,7 @@
 //! confirmation may come from. Read-only.
 
 use manyfw_core::backend::{AddressFamily, LocalSources, PlanOperation};
+use manyfw_core::host::{InterfaceAddress, NetworkInterface};
 use manyfw_core::lockout::{
     HeldAddress, Listener, NewConnection, Outcome, cut_listeners, simulate_new_connection,
 };
@@ -79,23 +80,7 @@ impl Surroundings for Host {
 
     fn held_addresses(&self) -> Result<Vec<HeldAddress>, String> {
         let (links, addresses) = manyfw_linux::link_dumps()?;
-        addresses
-            .into_iter()
-            .map(|held| {
-                let interface = held.interface_name.or_else(|| {
-                    links
-                        .iter()
-                        .find(|link| Some(link.index) == held.interface_index)
-                        .map(|link| link.name.clone())
-                });
-                Ok(HeldAddress {
-                    interface: interface.ok_or_else(|| {
-                        format!("the interface of address {} is unknown", held.address)
-                    })?,
-                    address: held.address,
-                })
-            })
-            .collect()
+        held_from(&links, addresses)
     }
 
     fn local_delivery(&self) -> LocalSources {
@@ -105,6 +90,31 @@ impl Surroundings for Host {
     fn console_terminal(&self) -> Result<Option<String>, String> {
         management::console_terminal(std::process::id(), &Procfs::new())
     }
+}
+
+/// The dumped addresses under their interfaces' names, in the dump's order:
+/// an interface's first IPv4 address is its primary one.
+fn held_from(
+    links: &[NetworkInterface],
+    addresses: Vec<InterfaceAddress>,
+) -> Result<Vec<HeldAddress>, String> {
+    addresses
+        .into_iter()
+        .map(|held| {
+            let interface = held.interface_name.or_else(|| {
+                links
+                    .iter()
+                    .find(|link| Some(link.index) == held.interface_index)
+                    .map(|link| link.name.clone())
+            });
+            Ok(HeldAddress {
+                interface: interface.ok_or_else(|| {
+                    format!("the interface of address {} is unknown", held.address)
+                })?,
+                address: held.address,
+            })
+        })
+        .collect()
 }
 
 /// The `management` field of Apply's and the dry run's reports.

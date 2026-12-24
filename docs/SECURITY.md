@@ -299,10 +299,13 @@ timeout, and reboot recovery retain their existing supervisor requirements.
 
 ## Remote-management lockout protection
 
-ADR-0007 §2. A session the new rules would cut survives on its established
-connection (`ct state established,related` is accepted first), so confirming
-from it would end the automatic rollback while every new connection is refused.
-Three read-only checks close that:
+ADR-0007 §2. A session the new rules would cut may survive on its established
+connection, so confirming from it would end the automatic rollback while every
+new connection is refused. Under schema v2 it survives (`ct state
+established,related` is accepted first). Under schema v1 only what the deny
+default alone would cut survives: the explicit INPUT rules are emitted before
+that accept, so an explicit deny also stalls the running session. Three
+read-only checks close the lockout:
 
 - **Detection.** The *management connection* is the inbound TCP connection held
   by the nearest process among the command and its ancestors below `init`:
@@ -316,7 +319,8 @@ Three read-only checks close that:
   chains (ManyFW's `dstnat` first, then INPUT: first match, then the family
   default). A drop, reject, forward to another host, or anything the plan does
   not decide (an ambiguous input interface it matches on, a `docker:` source
-  set, a translation to another port) refuses, and nothing is changed. A
+  set, a translation to another port or address) refuses, and nothing is
+  changed. A
   management connection that is a **local hop** (below) is undecided too.
   `--allow-management-change` skips this check only. With no management
   connection, a plan that drops new connections from every source to an SSH
@@ -366,22 +370,32 @@ What this does **not** cover:
   an address this host neither holds nor routes locally. It is not recognised
   as a local hop.
 - **Unreadable local routes.** When the addresses or routes of the client's
-  family cannot be read, Apply treats the connection as undecided and `confirm`
+  family cannot be read (a netlink dump of links, addresses or routes that the
+  kernel marks interrupted by a concurrent change, `NLM_F_DUMP_INTR`, three
+  times in a row included), Apply treats the connection as undecided and `confirm`
   refuses. A `local` route in any table counts, so a TPROXY setup with
   `local default` makes every client of that family a local hop.
-- **Translated ports.** The simulation dials the port the socket has on this
-  host, which is the port after any translation: a client that reaches `sshd`
-  through a redirect or `dnat` from another port is judged on the translated
-  port, not the one it dials.
+- **Translated ports and addresses.** The simulation dials the address and port
+  the socket has on this host, which are those after any translation on the way
+  in; the ones the client dialled are not recovered (conntrack is not read). A
+  client that reaches `sshd` through a redirect or `dnat` from another port or
+  address is judged on the translated one. So a plan that **removes or changes
+  the translation the running connection came through** can pass the check
+  while a new connection to the dialled address or port no longer reaches
+  `sshd`. Only confirming from a new connection catches that: it cannot be
+  opened, and the change rolls back at the deadline.
 - **What NAT translates.** The derived accept of a `dnat` or `redirect` matches
   `ct status dnat`, which the kernel sets only when the translation changes the
   tuple (`nf_nat_setup_info`). The simulation counts the accept only then: a
   kept-port translation of a connection already addressed to its target is
-  judged by the explicit rules and the default. A redirect's target is taken to
-  be the first IPv4 address the netlink dump lists for the input interface
-  (`nf_nat_redirect_ipv4`); with the interface unknown, the accept is never
-  counted as certain. Both come from reading the kernel source, **not** from a
-  run on a real kernel.
+  judged by the explicit rules and the default. A translation that changes the
+  destination address is never counted as accepted, whatever the rules say:
+  which addresses the listener is bound to is not read. A redirect's target is
+  taken to be the first IPv4 address the netlink dump lists for the input
+  interface (`nf_nat_redirect_ipv4`), which drops the packet when that
+  interface has none; with the interface unknown, a redirected connection is
+  never counted as accepted. All of this comes from reading the kernel source,
+  **not** from a run on a real kernel.
 - **Paths without an inbound TCP socket** (mosh, a cloud provider's session
   agent, Tailscale SSH) and commands run from `tmux`, `screen`, `nohup`, a
   service or automation that no longer descends from the connection: there is
@@ -491,12 +505,17 @@ replaces or deletes `inet manyfw`**: starting the restore would load a stored
 plan into a running host with no confirmation deadline and no rollback, which is
 the lockout the deadline exists to prevent. Any failure is reported and nothing
 is claimed enabled. `enable` holds the transaction lock from its pending check
-to the end; no holder waits for that lock, so the supervisor it restarts cannot
-deadlock on it. When the next boot's restore is known to refuse because the
-latest confirmed policy cannot be told, `enable` still installs and enables the
-units, but reports `enabled_restore_blocked` with a `restore_blocker` and exits
-1: apply and confirm again, then check `status` ([upgrading from
-v0.5.0](#upgrading-from-v050)). `manyfw disable` refuses
+to the end; the supervisor it restarts takes that lock without waiting and tries
+again later, and whatever does wait for it (`confirm`, Apply's start, `enable`,
+`disable`, the boot restore) gives up after a bounded time, so none of them can
+deadlock on it. When the recovery storage already shows that the next boot's
+restore will refuse, `enable` still installs and enables the units, but reports
+`enabled_restore_blocked` with a named `restore_blocker` and its remedy, and
+exits 1; `status` reports the same and is not healthy. Both run the boot
+restore's own storage checks, writing nothing, so they cannot drift from it
+([blocker states](SPECIFICATION.md#cli-contract), [upgrading from
+v0.5.0](#upgrading-from-v050)). What the restore decides from the running host
+(nft, the live table, admission) is not predicted. `manyfw disable` refuses
 while a transaction is pending or in `rollback_failure`, holds the transaction
 lock (waiting about ten seconds for it), stops and disables ManyFW's services, deletes only the verified marked
 `inet manyfw` table by its kernel handle, and removes only marked unit files. It
@@ -524,7 +543,9 @@ confirmed again. A new confirmation names, inside its bound stamp, every
 confirmed record that then had no number or a damaged one (altered, unreadable
 or doubled): they were confirmed before it, so it supersedes them, and `status`
 and the boot restore report the damaged ones. A damaged record that no valid
-stamp names could be the newest and is still refused. A record file that cannot
+stamp names could be the newest and is still refused. A stamped record that is
+no longer `confirmed` (the digest does not cover the state) is refused the same
+way until a later confirmation names it. A record file that cannot
 be read or parsed at all is not covered: it refuses everything, `confirm`
 included, until it is moved out of the recovery storage. docker-sync selects
 the same way (an unfinished Apply of the live table aside) and renews nothing
@@ -532,7 +553,15 @@ when the order cannot be told. When the confirmed
 record is in place but syncing it to disk fails, `confirm` reports
 `confirmed_durability_uncertain`: it is confirmed and nothing rolls it back now,
 but a crash or power loss could bring back the pending record, which recovery
-then rolls back. The digest detects corruption and editing mistakes, not a
+then rolls back. Running `confirm` again syncs that directory, and reports the
+same while it cannot. That rollback, after a boot, needs the transaction's recovery
+arm, so the arm of a finished transaction is removed only after the transaction
+directory syncs, and is kept (blocking nothing) while it does not; a sync that
+reports success after an earlier one failed is trusted. A pending record that
+returns without its arm and had replaced a table cannot be rolled back:
+it stays in `rollback_failure`, the boot restore defers to it, Apply reports
+busy and `recover --rollback` fails too, until an operator has inspected
+`inet manyfw` and moved the record out of the recovery storage. The digest detects corruption and editing mistakes, not a
 writer with root: deleting the newest record makes the previous one current.
 
 **Boot restore** (`manyfw recover --boot-restore`, run by `manyfw-restore`
@@ -549,8 +578,8 @@ one, and when the foreign ruleset now loaded would make Apply refuse the plan
 (forwarding bypasses and the conflict analysis). While any transaction is
 pending or in `rollback_failure` it changes nothing and leaves it to the
 recovery supervisor. A malformed or mismatched recovery arm left by a finished
-transaction is only warned about; an orphaned one, or one of an unfinished
-transaction, refuses.
+transaction is only warned about; an orphaned one, one that cannot be read, or
+one of an unfinished transaction, refuses.
 
 ### Upgrading from v0.5.0
 
@@ -564,6 +593,10 @@ leave the next boot nothing to restore. Before the first reboot:
 4. `sudo manyfw confirm <transaction-id>` from a new connection.
 5. `sudo manyfw status` until it reports healthy, with `restore_blocker: none`.
 6. Only then reboot.
+
+A policy confirmed by a build before v0.5.0 has other recovery semantics, so the
+boot restore refuses it too (`recovery_semantics_mismatch`): the same steps
+apply.
 
 Residual risks, stated plainly:
 

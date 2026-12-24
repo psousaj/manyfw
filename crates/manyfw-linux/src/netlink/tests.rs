@@ -156,3 +156,68 @@ fn route_dump_mapping_preserves_family_table_gateway_and_interface() {
     assert_eq!(route.metric, Some(25));
     assert_eq!(route.route_type, RouteType::Unicast);
 }
+
+#[test]
+fn address_mapping_keeps_the_kernel_dump_order() {
+    let message = |last| {
+        let mut message = AddressMessage::default();
+        message.header = AddressHeader {
+            family: AddressFamily::Inet,
+            prefix_len: 24,
+            index: 7,
+            scope: KernelAddressScope::Universe,
+            ..Default::default()
+        };
+        message.attributes = vec![AddressAttribute::Local(IpAddr::V4(Ipv4Addr::new(
+            192, 0, 2, last,
+        )))];
+        message
+    };
+
+    let names = BTreeMap::from([(7, "eth0".into())]);
+    let (records, _) = map_addresses(vec![message(200), message(10), message(99)], &names);
+
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.address.to_string())
+            .collect::<Vec<_>>(),
+        ["192.0.2.200", "192.0.2.10", "192.0.2.99"]
+    );
+}
+
+#[test]
+fn a_dump_marked_interrupted_on_any_reply_is_not_accepted() {
+    use route_netlink::{DoneMessage, NetlinkHeader, NetlinkMessage, NetlinkPayload};
+    let reply = |flags, payload| {
+        let mut header = NetlinkHeader::default();
+        header.flags = flags;
+        NetlinkMessage::new(header, payload)
+    };
+    let link = |flags| {
+        reply(
+            flags,
+            NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(LinkMessage::default())),
+        )
+    };
+    let done = |flags, code| {
+        let mut done = DoneMessage::default();
+        done.code = code;
+        reply(flags, NetlinkPayload::Done(done))
+    };
+    let interrupted = route_netlink::NLM_F_DUMP_INTR;
+
+    assert_eq!(dump_replies(vec![link(0), done(0, 0)]).unwrap().len(), 1);
+    for replies in [
+        vec![link(interrupted), done(0, 0)],
+        vec![link(0), done(interrupted, 0)],
+        // Cut short: no `Done`.
+        vec![link(0)],
+    ] {
+        assert_eq!(dump_replies(replies), Err(HostSourceError::Interrupted));
+    }
+    assert_eq!(
+        dump_replies(vec![done(0, -libc::EPERM)]),
+        Err(HostSourceError::PermissionDenied)
+    );
+}

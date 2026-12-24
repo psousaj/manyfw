@@ -669,6 +669,11 @@ pub trait TransactionStore: Send + Sync {
             "store does not support connection snapshots".into(),
         ))
     }
+    /// Makes the records already saved survive a crash; an error when that
+    /// cannot be told. A store with nothing to flush succeeds.
+    fn sync(&self) -> Result<()> {
+        Ok(())
+    }
     fn save_if_state(&self, record: &TransactionRecord, expected: TransactionState) -> Result<()> {
         let current = self
             .load(&record.plan.transaction_id)?
@@ -712,6 +717,9 @@ impl<T: TransactionStore + ?Sized> TransactionStore for Arc<T> {
     }
     fn load_connection_snapshot(&self, id: &str) -> Result<Option<String>> {
         (**self).load_connection_snapshot(id)
+    }
+    fn sync(&self) -> Result<()> {
+        (**self).sync()
     }
     fn save_if_state(&self, record: &TransactionRecord, expected: TransactionState) -> Result<()> {
         (**self).save_if_state(record, expected)
@@ -1089,6 +1097,20 @@ impl FileStore {
     }
 }
 
+impl FileStore {
+    /// [`TransactionStore::load_change_artifact`] for callers that must not
+    /// write: the same file checks, without repairing a loose mode.
+    pub fn load_change_artifact_unrepaired(&self, id: &str) -> Result<Option<ChangeArtifact>> {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let owner = unsafe { libc::geteuid() };
+        parse_artifact(read_secure_record_owned_by(
+            &self.change_artifact_path(id),
+            owner,
+            false,
+        )?)
+    }
+}
+
 impl TransactionStore for FileStore {
     fn save(&self, record: &TransactionRecord) -> Result<()> {
         let path = self.path(&record.plan.transaction_id);
@@ -1160,13 +1182,11 @@ impl TransactionStore for FileStore {
             .map_err(|error| TransactionError::Store(error.to_string()))?;
         write_secure_file(&self.directory, &self.change_artifact_path(id), id, &bytes)
     }
+    fn sync(&self) -> Result<()> {
+        sync_directory(&self.directory)
+    }
     fn load_change_artifact(&self, id: &str) -> Result<Option<ChangeArtifact>> {
-        read_secure_record(&self.change_artifact_path(id))?
-            .map(|bytes| {
-                serde_json::from_slice(&bytes)
-                    .map_err(|error| TransactionError::Store(error.to_string()))
-            })
-            .transpose()
+        parse_artifact(read_secure_record(&self.change_artifact_path(id))?)
     }
     fn acquire_domain(&self, domain: &str, owner: &str) -> Result<()> {
         self.acquire_domain_lock(domain, owner, true)
@@ -1218,6 +1238,10 @@ fn write_secure_file(directory: &Path, path: &Path, id: &str, bytes: &[u8]) -> R
         let _ = fs::remove_file(&temp);
         return Err(TransactionError::Store(error.to_string()));
     }
+    sync_directory(directory)
+}
+
+fn sync_directory(directory: &Path) -> Result<()> {
     fs::File::open(directory)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| TransactionError::Store(error.to_string()))
@@ -1225,10 +1249,19 @@ fn write_secure_file(directory: &Path, path: &Path, id: &str, bytes: &[u8]) -> R
 
 fn read_secure_record(path: &Path) -> Result<Option<Vec<u8>>> {
     // SAFETY: geteuid has no preconditions and cannot fail.
-    read_secure_record_owned_by(path, unsafe { libc::geteuid() })
+    read_secure_record_owned_by(path, unsafe { libc::geteuid() }, true)
 }
 
-fn read_secure_record_owned_by(path: &Path, owner: u32) -> Result<Option<Vec<u8>>> {
+fn parse_artifact(bytes: Option<Vec<u8>>) -> Result<Option<ChangeArtifact>> {
+    bytes
+        .map(|bytes| {
+            serde_json::from_slice(&bytes)
+                .map_err(|error| TransactionError::Store(error.to_string()))
+        })
+        .transpose()
+}
+
+fn read_secure_record_owned_by(path: &Path, owner: u32, repair: bool) -> Result<Option<Vec<u8>>> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let mut file = match fs::OpenOptions::new()
         .read(true)
@@ -1247,7 +1280,7 @@ fn read_secure_record_owned_by(path: &Path, owner: u32) -> Result<Option<Vec<u8>
             "unsafe transaction record file".into(),
         ));
     }
-    if metadata.permissions().mode() & 0o077 != 0 {
+    if repair && metadata.permissions().mode() & 0o077 != 0 {
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|error| TransactionError::Store(error.to_string()))?;
     }
@@ -2110,10 +2143,15 @@ where
             return Err(TransactionError::InvalidState);
         }
         if record.state == TransactionState::Confirmed {
+            // An earlier confirm may have warned that this is not durable.
+            let synced = self
+                .store
+                .sync()
+                .map_err(|error| TransactionError::ConfirmationNotDurable(error.to_string()));
             self.store
                 .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
             release_lock(&self.locks, &record);
-            return Ok(());
+            return synced;
         }
         if record.state != TransactionState::Confirmation {
             self.store

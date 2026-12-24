@@ -925,7 +925,12 @@ chains of `inet manyfw`, and each `dnat` or `redirect` also as the
   interface's primary IPv4 address) changes nothing, so the derived accept does
   not match it: the explicit rules and the default decide. Under an IPv4 INPUT
   deny default the plan warns (`nat_warnings`), whether or not an explicit
-  allow covers the port; the emitted rules are the same. Read from the kernel
+  allow covers the port; the emitted rules are the same. A connection whose
+  destination address a translation changes is delivered to that address, where
+  nothing may listen: the lockout check never counts it as accepted, and
+  refuses a management connection over it. It does the same for a redirect
+  when it cannot tell the input interface, since the kernel drops a redirected
+  packet whose input interface has no IPv4 address. Read from the kernel
   source; not yet evidenced on a real kernel.
 - **Refusals.** A dstnat to a Docker container address (an observed
   container address, a published endpoint's or any network attachment's,
@@ -1768,11 +1773,20 @@ there is no repository-relative default policy path.
   release. Success prints `{"status":"enabled","service_manager",
   "services":[{"name","state":"enabled_and_active"|"enabled_for_next_boot"}],
   "notes":[...]}` and exits 0; `enabled_for_next_boot` is `manyfw-restore`'s. Any step that fails exits 1 with a structured error (`stage: enable`)
-  naming each service's state. When the latest confirmed policy cannot be told,
-  so that the next boot's restore would refuse, the units are still installed
-  and enabled, but the report has `"status":"enabled_restore_blocked"` and
-  `"restore_blocker":{"state":"latest_confirmation_unknown","details":[reason,
-  remedy]}`, a line goes to stderr, and it exits 1. It holds the transaction
+  naming each service's state. When the recovery storage already shows that the
+  next boot's restore will refuse, the units are still installed and enabled,
+  but the report has `"status":"enabled_restore_blocked"` and
+  `"restore_blocker":{"state":...,"details":[reason,remedy]}`, a line goes to
+  stderr, and it exits 1. `reason` is what the boot restore would record, and
+  `state` is the first of its refusals that applies:
+  `recovery_arm_invalid` (an orphaned arm, one that cannot be read, or a bad arm
+  of an unfinished transaction), `latest_confirmation_unknown`, `confirmed_record_unusable` (no
+  post-Apply fingerprint or checkpoint, or a plan that cannot be executed),
+  `recovery_semantics_mismatch`, or `confirmed_artifact_unusable` (missing,
+  unreadable, not matching its binding, or not what this build generates).
+  Without a confirmed policy nothing blocks (a bad arm aside), so `enable`
+  before the first Apply exits 0. The host gates of the restore (nft and kernel
+  versions, the live table, admission) are not judged. It holds the transaction
   lock from the pending check to the end.
 - `manyfw disable` (#68, root) stops and disables ManyFW's services, deletes
   only the verified marked `inet manyfw` table by kernel handle under the
@@ -1808,8 +1822,9 @@ there is no repository-relative default policy path.
   `missing`, `unconfirmed`, `none`, `unknown`), `recovery_supervisor`
   (`running`, `not_running`, `not_enabled` when running but not enabled, which
   Apply refuses too, `unknown`), `restore_blocker` (`none`, with a detail for
-  each superseded damaged confirmation, `latest_confirmation_unknown`,
-  `unknown`), `boot_restore` (this boot's outcome,
+  each superseded damaged confirmation, one of `enable`'s blocker states, found
+  by the same read-only check, or `unknown`; any blocker makes the report not
+  healthy), `boot_restore` (this boot's outcome,
   `pending_next_boot` when `enable` enabled it in this boot and it has not run,
   `superseded_by_later_confirmation` when it was `refused` or `failed` and a
   policy confirmed afterwards is `in_sync`, `never_run`, `not_run_this_boot`,
@@ -2147,7 +2162,10 @@ after `transaction_plan`), a new connection with the same client address, local
 address and port is evaluated against the planned owned chains: ManyFW's
 `dstnat`, then INPUT in emitted order (first match, family default). The input
 interface is the one non-`lo` interface holding the local address, otherwise
-unknown (which matters only if the outcome depends on it). A *local hop*, a
+unknown (which matters only if the outcome depends on it). The check is about
+new connections and promises nothing for the running one: schema v2 accepts
+established connections before the rules, schema v1 only after its explicit
+INPUT rules, so a v1 deny also stalls the session that matches it. A *local hop*, a
 management connection whose client is loopback or an address this host holds
 (IPv4-mapped included), is undecided whatever the rules say: it does not prove
 the remote path. The refusal reason
@@ -2157,7 +2175,7 @@ the deciding rule or default:
 | Reason | Meaning |
 | --- | --- |
 | `the planned policy would cut a new connection ...` | a drop or reject, or ManyFW's `dstnat` forwards it to another host |
-| `it cannot be told whether the planned policy accepts a new connection ...` | the plan does not decide it: an ambiguous input interface, a `docker:` source set, a translation to another port |
+| `it cannot be told whether the planned policy accepts a new connection ...` | the plan does not decide it: an ambiguous input interface, a `docker:` source set, a translation to another port or address |
 | `it cannot be told whether the planned policy accepts a new remote connection ...` | the management connection is a local hop |
 | `cannot determine the connection this command runs over ...` / `cannot read this host's addresses ...` | detection failed |
 

@@ -229,8 +229,9 @@ fn filtered(rules: &Rules, packet: &Packet, held: &[HeldAddress], members: &[&st
     }
 }
 
-/// Every outcome the kernel could give the connection, over set memberships
-/// and the address a redirect picks.
+/// Every outcome the connection could have, over set memberships and the
+/// address a redirect picks. Rules that accept it at another address than the
+/// one dialled still leave it unknown: what listens there is not known.
 fn interpret(rules: &Rules, packet: &Packet, held: &[HeldAddress]) -> BTreeSet<Outcome> {
     let mut outcomes = BTreeSet::new();
     for chosen in 0..(1_u32 << rules.sets.len()) {
@@ -282,7 +283,10 @@ fn interpret(rules: &Rules, packet: &Packet, held: &[HeldAddress]) -> BTreeSet<O
             dnat: destination != packet.destination,
             ..packet.clone()
         };
-        outcomes.insert(filtered(rules, &translated, held, &members));
+        outcomes.insert(match filtered(rules, &translated, held, &members) {
+            Outcome::Accepted if translated.dnat => Outcome::Unknown,
+            outcome => outcome,
+        });
     }
     outcomes
 }
@@ -596,11 +600,11 @@ fn the_simulator_and_the_emitted_rules_agree_on_ct_status_dnat() {
     // (target, to_port, connection, outcome under a deny default)
     let cases = [
         (None, None, primary, Outcome::Dropped),
-        (None, None, secondary, Outcome::Accepted),
+        (None, None, secondary, Outcome::Unknown),
         (None, Some(3128), primary, Outcome::Unknown),
         (Some("192.168.10.1"), None, primary, Outcome::Dropped),
-        (Some("192.168.10.1"), None, secondary, Outcome::Accepted),
-        (Some("203.0.113.10"), None, primary, Outcome::Accepted),
+        (Some("192.168.10.1"), None, secondary, Outcome::Unknown),
+        (Some("203.0.113.10"), None, primary, Outcome::Unknown),
         (Some("198.18.0.1"), None, primary, Outcome::Diverted),
     ];
     for (target, to_port, connection, denied) in cases {

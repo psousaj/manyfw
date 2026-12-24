@@ -93,7 +93,7 @@ struct Probe {
     recorrelated: Vec<String>,
     supervisor: Result<bool, String>,
     supervisor_enabled: Result<bool, String>,
-    order: Result<RestoreOrder, String>,
+    order: Result<RestoreCheck, String>,
     publications: &'static str,
 }
 
@@ -113,7 +113,7 @@ impl Probe {
             recorrelated: Vec::new(),
             supervisor: Ok(true),
             supervisor_enabled: Ok(true),
-            order: Ok(RestoreOrder::default()),
+            order: Ok(RestoreCheck::default()),
             publications: "in_sync",
         }
     }
@@ -162,7 +162,7 @@ impl StatusProbe for Probe {
     fn recovery_enabled(&self) -> Result<bool, String> {
         self.supervisor_enabled.clone()
     }
-    fn restore_order(&self) -> Result<RestoreOrder, String> {
+    fn restore_check(&self) -> Result<RestoreCheck, String> {
         self.order.clone()
     }
     fn publications(&self) -> ForwardReport {
@@ -627,8 +627,11 @@ fn an_unprovable_latest_confirmation_is_named_and_degraded() {
 
     let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
     probe.confirmed = Err("cannot determine the latest confirmed transaction".into());
-    probe.order = Ok(RestoreOrder {
-        blocker: Some("cannot determine the latest confirmed transaction".into()),
+    probe.order = Ok(RestoreCheck {
+        blocker: Some(RestoreRefusal {
+            kind: RestoreBlock::LatestConfirmationUnknown,
+            reason: "cannot determine the latest confirmed transaction".into(),
+        }),
         damaged: Vec::new(),
     });
     let report = status(&probe);
@@ -650,7 +653,7 @@ fn an_unprovable_latest_confirmation_is_named_and_degraded() {
     // Damaged stamps a later confirmation superseded are reported, and do not
     // count against the host.
     let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
-    probe.order = Ok(RestoreOrder {
+    probe.order = Ok(RestoreCheck {
         blocker: None,
         damaged: vec!["mfw-0".into()],
     });
@@ -662,4 +665,27 @@ fn an_unprovable_latest_confirmation_is_named_and_degraded() {
     let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
     probe.order = Err("unreadable".into());
     assert_eq!(status(&probe).overall, Overall::Unknown);
+}
+
+#[test]
+fn every_known_boot_restore_refusal_is_named_and_degrades_the_host() {
+    for kind in [
+        RestoreBlock::RecoverySemanticsMismatch,
+        RestoreBlock::ConfirmedRecordUnusable,
+        RestoreBlock::ConfirmedArtifactUnusable,
+        RestoreBlock::RecoveryArmInvalid,
+    ] {
+        let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+        probe.order = Ok(RestoreCheck {
+            blocker: Some(RestoreRefusal {
+                kind,
+                reason: "why".into(),
+            }),
+            damaged: Vec::new(),
+        });
+        let report = status(&probe);
+        assert_eq!(report.restore_blocker.state, kind.state());
+        assert_eq!(report.restore_blocker.details, ["why", kind.remedy()]);
+        assert_eq!(report.overall, Overall::Degraded, "{kind:?}");
+    }
 }

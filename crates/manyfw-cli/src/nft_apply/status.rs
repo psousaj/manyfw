@@ -2,12 +2,14 @@
 //! host still is what the confirmed plan assumes. Read-only. Whatever cannot
 //! be observed is reported as unknown, never as healthy.
 
-use super::boot_restore::{BootOutcome, BootResult, RESULT_FILE, trusted_storage};
+use super::boot_restore::{
+    BootOutcome, BootResult, RESULT_FILE, RestoreBlock, RestoreRefusal, trusted_storage,
+};
 use super::forward_check::{
     Report as ForwardReport, SetHealth, check_source_sets_in, forward_check,
     stale_source_networks_in,
 };
-use super::host_state::RestoreOrder;
+use super::host_state::RestoreCheck;
 use super::source_links;
 use super::{
     NftBackend, STORE, TransactionError, TxResult, admission, discover_live_docker, host_state,
@@ -53,8 +55,8 @@ pub(super) trait StatusProbe {
     fn recovery_running(&self) -> Result<bool, String>;
     /// Whether it is enabled, as Apply requires too.
     fn recovery_enabled(&self) -> Result<bool, String>;
-    /// Whether the next boot can tell which policy to restore.
-    fn restore_order(&self) -> Result<RestoreOrder, String>;
+    /// Whether the recovery storage makes the next boot's restore refuse.
+    fn restore_check(&self) -> Result<RestoreCheck, String>;
     /// The `forward-check` report.
     fn publications(&self) -> ForwardReport;
 }
@@ -210,8 +212,8 @@ pub(crate) struct StatusReport {
     /// longer matters), `never_run`, `not_run_this_boot`, `not_enabled`, or
     /// `unknown`.
     pub(crate) boot_restore: Item,
-    /// Whether the next boot can tell which policy to restore: `none`,
-    /// `latest_confirmation_unknown`, or `unknown`.
+    /// Whether the recovery storage makes the next boot's restore refuse:
+    /// `none`, a [`RestoreBlock`] state, or `unknown`.
     pub(crate) restore_blocker: Item,
     /// `healthy`, `not_needed`, `not_running`, `unsynced`, `drifted`,
     /// `docker_source_replan_required`, or `unknown`.
@@ -493,18 +495,18 @@ fn supervisor_item<P: StatusProbe>(probe: &P) -> Item {
 }
 
 fn restore_blocker_item<P: StatusProbe>(probe: &P) -> Item {
-    match probe.restore_order() {
+    match probe.restore_check() {
         Err(error) => Item::with("unknown", error),
-        Ok(RestoreOrder {
-            blocker: Some(reason),
+        Ok(RestoreCheck {
+            blocker: Some(RestoreRefusal { kind, reason }),
             ..
         }) => Item {
-            state: service::RESTORE_BLOCKED,
-            details: vec![reason, service::RESTORE_REMEDY.into()],
+            state: RestoreBlock::state(kind),
+            details: vec![reason, kind.remedy().into()],
         },
-        Ok(order) => Item {
+        Ok(check) => Item {
             state: "none",
-            details: order
+            details: check
                 .damaged
                 .iter()
                 .map(|id| {
@@ -969,8 +971,8 @@ impl StatusProbe for LiveProbe<'_> {
         }
     }
 
-    fn restore_order(&self) -> Result<RestoreOrder, String> {
-        text(host_state::restore_order_at(self.root, self.uid))
+    fn restore_check(&self) -> Result<RestoreCheck, String> {
+        text(host_state::restore_check_at(self.root, self.uid))
     }
 
     fn publications(&self) -> ForwardReport {

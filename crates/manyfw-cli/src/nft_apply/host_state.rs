@@ -2,7 +2,7 @@
 //! and the one change `disable` makes to the firewall: deleting ManyFW's
 //! verified table by its kernel handle.
 
-use super::boot_restore::{is_pending, trusted_storage};
+use super::boot_restore::{RestoreRefusal, is_pending, restore_refusal_at, trusted_storage};
 use super::{
     NftBackend, OWNERSHIP_DOMAIN, OwnedTable, STORE, TransactionError, TxResult, admission,
     delete_owned_table_command,
@@ -48,13 +48,27 @@ pub(crate) fn pending_transactions() -> TxResult<Vec<String>> {
     pending_at(Path::new(STORE), 0)
 }
 
+/// Removes the recovery arm `request`, and its acknowledgement, of a
+/// transaction in a final state, only once the records in `store` are synced:
+/// after a crash an unsynced record can return pending, and its rollback in a
+/// later boot needs the arm. Kept, with the error, otherwise: the arm of a
+/// finished transaction blocks nothing.
+pub(crate) fn remove_recovery_arm<S: TransactionStore>(store: &S, request: &Path) -> TxResult<()> {
+    store.sync()?;
+    let _ = std::fs::remove_file(request.with_extension("armed"));
+    let _ = std::fs::remove_file(request);
+    Ok(())
+}
+
 /// Removes the recovery arms of transactions just failed as unstarted: there
 /// is nothing left to recover.
 pub(super) fn remove_arms(root: &Path, ids: &[String]) {
+    let store = FileStore::new(root.join("transactions"));
     for id in ids {
         if let Some(path) = recovery_arm_path(&root.join("arm"), id) {
-            let _ = std::fs::remove_file(path.with_extension("armed"));
-            let _ = std::fs::remove_file(path);
+            if let Err(error) = remove_recovery_arm(&store, &path) {
+                eprintln!("WARNING: the recovery arm of transaction {id} is kept: {error}");
+            }
         }
     }
 }
@@ -75,46 +89,41 @@ pub(crate) fn fail_unstarted_transactions() -> TxResult<Vec<String>> {
 }
 
 /// Whether the confirmed policy has `docker:` sources, which only docker-sync
-/// fills, and why the latest confirmation cannot be told (the boot restore
-/// then refuses). With an unknown order, any confirmed policy that has them
-/// counts.
-pub(super) fn confirmed_needs_at(root: &Path, uid: u32) -> TxResult<(bool, Option<String>)> {
+/// fills. With an unknown order, any confirmed policy that has them counts.
+pub(super) fn confirmed_needs_at(root: &Path, uid: u32) -> TxResult<bool> {
     if !trusted_storage(root, uid)? {
-        return Ok((false, None));
+        return Ok(false);
     }
     let records = read_records_unrepaired(root, uid)?;
     let has_sources = |record: &TransactionRecord| super::plan_has_docker_sources(&record.plan);
     Ok(match latest_confirmed(&records) {
-        Ok(record) => (record.is_some_and(has_sources), None),
-        Err(reason) => (
-            records
-                .iter()
-                .filter(|record| record.state == TransactionState::Confirmed)
-                .any(has_sources),
-            Some(reason),
-        ),
+        Ok(record) => record.is_some_and(has_sources),
+        Err(_) => records
+            .iter()
+            .filter(|record| record.state == TransactionState::Confirmed)
+            .any(has_sources),
     })
 }
 
-pub(crate) fn confirmed_needs() -> TxResult<(bool, Option<String>)> {
+pub(crate) fn confirmed_needs() -> TxResult<bool> {
     confirmed_needs_at(Path::new(STORE), 0)
 }
 
-/// What `status` reports of the confirmation order: why the boot restore
-/// would refuse, and the damaged records a later confirmation superseded.
+/// What `status` reports of the next boot's restore: why the recovery storage
+/// makes it refuse, and the damaged records a later confirmation superseded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct RestoreOrder {
-    pub(super) blocker: Option<String>,
+pub(super) struct RestoreCheck {
+    pub(super) blocker: Option<RestoreRefusal>,
     pub(super) damaged: Vec<String>,
 }
 
-pub(super) fn restore_order_at(root: &Path, uid: u32) -> TxResult<RestoreOrder> {
+pub(super) fn restore_check_at(root: &Path, uid: u32) -> TxResult<RestoreCheck> {
     if !trusted_storage(root, uid)? {
-        return Ok(RestoreOrder::default());
+        return Ok(RestoreCheck::default());
     }
     let records = read_records_unrepaired(root, uid)?;
-    Ok(RestoreOrder {
-        blocker: latest_confirmed(&records).err(),
+    Ok(RestoreCheck {
+        blocker: restore_refusal_at(root, uid)?,
         damaged: superseded_damaged_confirmations(&records),
     })
 }

@@ -22,12 +22,16 @@ mod host_state;
 mod layout_v2;
 mod source_links;
 mod status;
-pub(crate) use boot_restore::{record_restore_pending, run_boot_restore};
+#[cfg(test)]
+pub(crate) use boot_restore::RestoreBlock;
+pub(crate) use boot_restore::{
+    RestoreRefusal, record_restore_pending, restore_refusal, run_boot_restore,
+};
 pub(crate) use docker_sync::run_watch as run_docker_sync_watch;
 pub(crate) use forward_check::forward_check;
 pub(crate) use host_state::{
     confirmed_needs, fail_unstarted_transactions, lock_transactions, pending_transactions,
-    remove_owned_table, require_trusted_root,
+    remove_owned_table, remove_recovery_arm, require_trusted_root,
 };
 pub(crate) use status::run_status;
 
@@ -561,28 +565,35 @@ fn check_recovery_arms(
                 "critical recovery arm has an unsafe transaction identity".into(),
             ));
         }
+        let refuse = |problem: &str| {
+            TransactionError::Store(format!(
+                "critical {problem} recovery arm blocks new firewall transactions ({})",
+                path.display()
+            ))
+        };
         let record = records
             .iter()
             .find(|record| record.plan.transaction_id == id)
-            .ok_or_else(|| {
-                TransactionError::Store(
-                    "critical orphaned recovery arm blocks new firewall transactions".into(),
-                )
-            })?;
-        let checked = std::fs::read(&path)
-            .map_err(|error| TransactionError::Store(error.to_string()))
-            .and_then(|bytes| {
-                let request: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
-                    TransactionError::Store(
-                        "critical malformed recovery arm blocks new firewall transactions".into(),
-                    )
-                })?;
+            .ok_or_else(|| refuse("orphaned"))?;
+        // A file that cannot be read cannot be judged, whatever its transaction.
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            // Removed since it was listed.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(TransactionError::Store(format!(
+                    "cannot read recovery arm ({}): {error}",
+                    path.display()
+                )));
+            }
+        };
+        let checked = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|_| refuse("malformed"))
+            .and_then(|request| {
                 if recovery_arm_matches_record(&request, record) {
                     Ok(())
                 } else {
-                    Err(TransactionError::Store(
-                        "critical mismatched recovery arm blocks new firewall transactions".into(),
-                    ))
+                    Err(refuse("mismatched"))
                 }
             });
         if let Err(error) = checked {

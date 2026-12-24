@@ -776,6 +776,21 @@ fn a_bad_arm_of_an_unfinished_transaction_still_refuses() {
     }
 }
 
+/// Only an arm that was read can be judged harmless.
+#[test]
+fn an_unreadable_arm_of_a_finished_transaction_refuses() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    // Reading a directory fails for every user.
+    std::fs::create_dir(storage.0.join("arm/mfw-1.json")).unwrap();
+    let host = Host::booted("mfw-1");
+
+    let reason = refused(&host, &storage);
+    assert!(reason.contains("cannot read recovery arm"), "{reason}");
+    assert!(reason.contains("mfw-1.json"), "{reason}");
+    blocked(&storage, "recovery_arm_invalid");
+}
+
 /// A leftover temporary file under a recurring process ID never blocks a later
 /// write, and a failed write leaves none behind.
 #[test]
@@ -795,4 +810,221 @@ fn the_atomic_writer_survives_leftovers_and_leaves_none() {
     let before = entries();
     assert!(crate::nft_apply::write_atomic(occupied.to_str().unwrap(), b"x".to_vec()).is_err());
     assert_eq!(entries(), before);
+}
+
+/// The storage-only verdict of `enable` and `status`, which changes nothing:
+/// no lock, no result, no repaired mode.
+fn verdict(storage: &Storage) -> Option<RestoreRefusal> {
+    let snapshot = || {
+        let mut entries = Vec::new();
+        let mut directories = vec![storage.0.clone()];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).into_iter().flatten() {
+                let path = entry.unwrap().path();
+                let metadata = std::fs::symlink_metadata(&path).unwrap();
+                if metadata.is_dir() {
+                    directories.push(path.clone());
+                }
+                entries.push((path, metadata.permissions().mode()));
+            }
+        }
+        entries.sort();
+        entries
+    };
+    let before = snapshot();
+    let refusal = restore_refusal_at(&storage.0, uid()).unwrap();
+    assert_eq!(snapshot(), before, "the verdict is read-only");
+    refusal
+}
+
+/// The verdict names what the boot restore then refuses with, word for word.
+fn blocked(storage: &Storage, state: &str) {
+    let refusal = verdict(storage).unwrap_or_else(|| panic!("{state} must block"));
+    assert_eq!(refusal.kind.state(), state);
+    assert_eq!(refusal.reason, refused(&Host::booted("mfw-1"), storage));
+}
+
+#[test]
+fn the_storage_verdict_is_the_boot_restores_refusal() {
+    let older = |record: &mut TransactionRecord| {
+        record
+            .plan
+            .preconditions
+            .retain(|entry| !entry.starts_with(RECOVERY_SEMANTICS_PRECONDITION_PREFIX));
+        record.plan.preconditions.push(format!(
+            "{RECOVERY_SEMANTICS_PRECONDITION_PREFIX}publication-v1+fence-v1+chains-v11"
+        ));
+    };
+    let storage = Storage::new();
+    let mut other = confirmed("mfw-1");
+    older(&mut other);
+    storage.save(&other);
+    blocked(&storage, "recovery_semantics_mismatch");
+
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    storage.save(&confirmed("mfw-2"));
+    blocked(&storage, "latest_confirmation_unknown");
+
+    for edit in [
+        |record: &mut TransactionRecord| record.post_apply_fingerprint = None,
+        |record: &mut TransactionRecord| record.checkpoint = None,
+        |record: &mut TransactionRecord| record.plan.ownership_domain = "other".into(),
+    ] {
+        let storage = Storage::new();
+        let mut broken = confirmed("mfw-1");
+        storage.save(&broken);
+        edit(&mut broken);
+        storage.store().save(&broken).unwrap();
+        blocked(&storage, "confirmed_record_unusable");
+    }
+
+    let storage = Storage::new();
+    storage.store().save(&confirmed("mfw-1")).unwrap();
+    blocked(&storage, "confirmed_artifact_unusable");
+
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    std::fs::write(storage.file_of("mfw-1", ".artifact.json"), b"{not json").unwrap();
+    blocked(&storage, "confirmed_artifact_unusable");
+
+    let storage = Storage::new();
+    let document = storage.save(&confirmed("mfw-1"));
+    storage.save_artifact(&confirmed("mfw-1"), &document.replace("accept", "drop"));
+    blocked(&storage, "confirmed_artifact_unusable");
+
+    // A truncated artifact file.
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    let artifact = storage.file_of("mfw-1", ".artifact.json");
+    let bytes = std::fs::read(&artifact).unwrap();
+    std::fs::write(&artifact, &bytes[..bytes.len() / 2]).unwrap();
+    blocked(&storage, "confirmed_artifact_unusable");
+
+    let storage = Storage::new();
+    let mut unbound = confirmed("mfw-1");
+    unbound.post_apply_fingerprint = Some(String::new());
+    storage.save(&unbound);
+    blocked(&storage, "confirmed_record_unusable");
+
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    std::fs::write(storage.0.join("arm/mfw-gone.json"), b"{}").unwrap();
+    blocked(&storage, "recovery_arm_invalid");
+    assert!(verdict(&storage).unwrap().reason.contains("mfw-gone.json"));
+}
+
+#[test]
+fn the_storage_verdict_passes_what_the_boot_restore_accepts() {
+    assert!(verdict(&Storage::absent()).is_none());
+    // A fresh install: storage, and nothing confirmed.
+    assert!(verdict(&Storage::new()).is_none());
+    let storage = Storage::new();
+    storage.save(&record("mfw-2", TransactionState::RolledBack));
+    assert!(verdict(&storage).is_none());
+
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    assert!(verdict(&storage).is_none());
+    // The boot restore repairs a loose artifact mode; the verdict leaves it.
+    chmod(&storage.file_of("mfw-1", ".artifact.json"), 0o644);
+    assert!(verdict(&storage).is_none());
+
+    // A bad leftover arm of a finished transaction, and one of an Apply that
+    // never started (the boot restore fails it and removes its arm).
+    for state in [TransactionState::Failure, TransactionState::Checkpoint] {
+        let storage = Storage::new();
+        storage.save(&confirmed("mfw-1"));
+        storage.save(&record("mfw-2", state));
+        std::fs::write(storage.0.join("arm/mfw-2.json"), b"{}").unwrap();
+        assert!(verdict(&storage).is_none(), "{state:?}");
+        assert!(run(&Host::booted("mfw-1"), &storage).is_ok(), "{state:?}");
+    }
+}
+
+/// A pending transaction only postpones the question: the confirmed policy
+/// that will be restored afterwards is still judged.
+#[test]
+fn the_storage_verdict_looks_past_a_pending_transaction() {
+    let storage = Storage::new();
+    storage.store().save(&confirmed("mfw-1")).unwrap();
+    storage.save(&record("mfw-2", TransactionState::Confirmation));
+    assert_eq!(
+        verdict(&storage).unwrap().kind.state(),
+        "confirmed_artifact_unusable"
+    );
+}
+
+#[test]
+fn every_blocker_has_a_distinct_name_and_a_remedy() {
+    let kinds = [
+        RestoreBlock::LatestConfirmationUnknown,
+        RestoreBlock::RecoverySemanticsMismatch,
+        RestoreBlock::ConfirmedRecordUnusable,
+        RestoreBlock::ConfirmedArtifactUnusable,
+        RestoreBlock::RecoveryArmInvalid,
+    ];
+    let states = kinds
+        .iter()
+        .map(|kind| kind.state())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(states.len(), kinds.len());
+    for kind in kinds {
+        assert!(kind.remedy().contains("manyfw status"), "{kind:?}");
+        assert_eq!(
+            kind.remedy().contains("/var/lib/manyfw/arm/"),
+            kind == RestoreBlock::RecoveryArmInvalid
+        );
+    }
+}
+
+/// A damaged record that the latest confirmation names does not block, even
+/// without its artifact: the verdict passes and the restore runs.
+#[test]
+fn a_damaged_superseded_record_does_not_block_the_restore() {
+    let storage = Storage::new();
+    let now = std::time::SystemTime::now();
+    confirm_in_order(&storage, "mfw-9", now);
+    let mut damaged = storage.store().load("mfw-9").unwrap().unwrap();
+    damaged.post_apply_fingerprint = Some("altered".into());
+    storage.store().save(&damaged).unwrap();
+    std::fs::remove_file(storage.file_of("mfw-9", ".artifact.json")).unwrap();
+    // Before a later confirmation names it, it blocks.
+    blocked(&storage, "latest_confirmation_unknown");
+
+    confirm_in_order(&storage, "mfw-1", now);
+
+    assert!(verdict(&storage).is_none());
+    let result = run(&Host::booted("mfw-1"), &storage).unwrap();
+    assert_eq!(result.status, BootOutcome::Restored);
+    assert_eq!(result.transaction_id.as_deref(), Some("mfw-1"));
+}
+
+/// An arm kept because its record could not be synced: it matches the finished
+/// transaction, and nothing refuses over it.
+#[test]
+fn a_kept_arm_of_a_finished_transaction_blocks_nothing() {
+    let storage = Storage::new();
+    let mut kept = confirmed("mfw-1");
+    kept.confirmed_deadline = Some(ConfirmationDeadline {
+        wall_clock_deadline_seconds: 160,
+        monotonic_deadline_seconds: 160,
+        boot_id: "boot-1".into(),
+    });
+    storage.save(&kept);
+    let request = json!({
+        "transaction_id":"mfw-1",
+        "ownership_domain":OWNERSHIP_DOMAIN,
+        "deadline_seconds":kept.plan.deadline_seconds,
+        "deadline_wall":160,
+        "checkpoint_digest":kept.checkpoint.as_ref().unwrap().integrity,
+        "boot_id":"boot-1",
+    });
+    std::fs::write(storage.0.join("arm/mfw-1.json"), request.to_string()).unwrap();
+
+    // Apply's strict check, the verdict and the restore.
+    crate::nft_apply::verify_recovery_arms(&storage.0.join("arm"), &[kept]).unwrap();
+    assert!(verdict(&storage).is_none());
+    let result = run(&Host::booted("mfw-1"), &storage).unwrap();
+    assert_eq!(result.status, BootOutcome::Restored);
 }
