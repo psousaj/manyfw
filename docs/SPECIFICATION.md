@@ -1853,9 +1853,10 @@ there is no repository-relative default policy path.
   lock from the pending check to the last service change.
 
   Under systemd it then runs, starting no unit and without the lock,
-  `systemd-analyze verify --man=no default.target` (debug logging, so that the
-  computed boot transaction is named; 30 s for all runs together) and reads only
-  the ordering-cycle lines, in the form of systemd 255 and of later releases.
+  `systemd-analyze verify --man=no --generators=yes default.target` (debug
+  logging, so that the computed boot transaction is named; 30 s for all runs
+  together) and reads the ordering-cycle lines, in the form of systemd 255 and
+  of later releases, and the jobs that show what was computed.
   A cycle whose members or deleted jobs include `manyfw-restore.service` or
   `manyfw-recovery.service` makes the report
   `"status":"enabled_restore_blocked"` with
@@ -1871,13 +1872,17 @@ there is no repository-relative default policy path.
   `manyfw-docker-sync.service` (`docker:` sources stay unadmitted if the boot
   skips it), or else that it is between other units and no ManyFW unit was
   named. The transaction counts as computed only when systemd logs the enqueued
-  start job and no `Failed to create <unit>/start`. When `systemd-analyze` is
+  start job, an installed `manyfw-restore.service/start` job and no `Failed to
+  create <unit>/start`. When `systemd-analyze` is
   missing, is ended by a signal, writes more than 32 MiB, does not finish in
   time or does not show a computed transaction, a note says that the check could
   not run; the status and exit code do not change (the check is advisory, and a
   failure none of these shows reads as an answer). The command starts no unit
-  but runs the host's systemd environment generators, as root. OpenRC has no
-  such check: it resolves dependency loops itself, deleting no service.
+  but runs the host's systemd unit and environment generators, as root; their
+  units go to temporary directories under `/tmp`. Without `--generators=yes` it
+  reads no generated unit, and a cycle through one goes unseen. A generator that
+  fails there is not noticed. OpenRC has no such check: it resolves dependency
+  loops itself, deleting no service.
 - `manyfw disable` (#68, root) stops and disables ManyFW's services, deletes
   only the verified marked `inet manyfw` table by kernel handle under the
   transaction lock, removes the marked unit files, and keeps `/var/lib/manyfw`.

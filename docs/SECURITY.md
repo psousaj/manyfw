@@ -778,14 +778,19 @@ Residual risks, stated plainly:
   or `manyfw-recovery`, reports `restore_ordering_cycle` and exits 1
   ([contract](SPECIFICATION.md#cli-contract)). That check is advisory and a
   prediction: systemd reports one cycle at a time in a random order, so it runs
-  up to eight times and may still miss ManyFW's; it sees the units and generated
-  files of the running boot, not what the next one generates; a check that
-  cannot run is only a note; and `status` does not run it. A failure of
+  up to eight times and may still miss ManyFW's; it generates units now, not as
+  the next boot will; a generator that fails or answers differently leaves its
+  units out unnoticed; a check that cannot run, or whose transaction lacks
+  `manyfw-restore`, is only a note; and `status` does not run it. A failure of
   `systemd-analyze` that neither its output, a signal nor the output's size
-  shows reads as an answer. **What this executes:** `systemd-analyze verify`
-  starts no unit, but runs the host's systemd environment generators with
-  `enable`'s root privileges. OpenRC deletes no job to break a dependency loop,
-  so there is no check there.
+  shows reads as an answer. **What this executes:** `systemd-analyze verify
+  --generators=yes` starts no unit, but runs the host's systemd unit and
+  environment generators with `enable`'s root privileges, as the
+  `daemon-reload` that `enable` runs before it does. Their units go to temporary
+  directories under `/tmp`, not `/run/systemd/generator*`; whatever else a
+  generator writes is not prevented. Without them `verify` reads no generated
+  unit and misses what only they pull into the boot, such as cloud-init. OpenRC
+  deletes no job to break a dependency loop, so there is no check there.
 - **The restore checks less than Apply.** The network and Docker are not up, so
   routes to targets, forwarding, Docker identities and bridges, and the
   base-chain prerequisites of a new Apply are not checked; a plan gone stale

@@ -1,10 +1,19 @@
 //! `enable`'s look at the next boot's ordering (#68). systemd breaks an
 //! ordering cycle by deleting a job of its choosing, so a cycle through
 //! `manyfw-restore` or `manyfw-recovery` can keep it from running. `systemd-analyze
-//! verify` computes the default target's transaction, ManyFW's enabled units
-//! included, starting no unit, and reports the cycles it breaks. It does run
-//! the host's environment generators, as root like `enable` itself.
-//! Advisory: whatever cannot be read changes no result, and a failure of
+//! verify` computes the default target's transaction in a manager of its own,
+//! starting no unit, and reports the cycles it breaks.
+//!
+//! That manager reads none of the running boot's generated units, and runs no
+//! unit generator unless asked: without them what only a generator pulls into
+//! the boot (`cloud-init.target`) is missing, and so is every cycle through it.
+//! So the host's unit and environment generators run, as root like `enable`
+//! itself. Their units go to temporary directories under `/tmp`, not
+//! `/run/systemd/generator*`; anything else they write they write, as at the
+//! daemon-reload `enable` has just run.
+//!
+//! Advisory: whatever cannot be read changes no result. A generator that fails
+//! or answers differently here leaves its units out unnoticed, and a failure of
 //! `systemd-analyze` that neither its output, a signal nor the output's size
 //! shows cannot be told from an answer.
 
@@ -13,9 +22,9 @@ use serde::Serialize;
 use std::time::{Duration, Instant};
 
 const PROGRAM: &str = "systemd-analyze";
-const ARGUMENTS: [&str; 3] = ["verify", "--man=no", "default.target"];
-/// Debug logging makes systemd say which job it enqueued, which shows that the
-/// transaction was computed: the exit status does not (a cycle leaves it zero,
+const ARGUMENTS: [&str; 4] = ["verify", "--man=no", "--generators=yes", "default.target"];
+/// Debug logging makes systemd say which jobs it installed and enqueued, which
+/// shows what was computed: the exit status does not (a cycle leaves it zero,
 /// an unrelated warning makes it non-zero).
 const ENVIRONMENT: [(&str, &str); 3] = [
     ("SYSTEMD_LOG_LEVEL", "debug"),
@@ -28,8 +37,9 @@ const ENVIRONMENT: [(&str, &str); 3] = [
 const RUNS: usize = 8;
 /// For all runs together.
 const BUDGET: Duration = Duration::from_secs(30);
+const RESTORE_UNIT: &str = "manyfw-restore.service";
 /// A cycle through one of these blocks.
-const BOOT_UNITS: [&str; 2] = ["manyfw-restore.service", "manyfw-recovery.service"];
+const BOOT_UNITS: [&str; 2] = [RESTORE_UNIT, "manyfw-recovery.service"];
 /// Skipped at boot, it costs `docker:` sources their admission only.
 const DOCKER_SYNC_UNIT: &str = "manyfw-docker-sync.service";
 
@@ -159,8 +169,9 @@ fn failure(log: &str) -> Option<&str> {
     })
 }
 
-/// Why this answer does not show the computed boot transaction. It does when
-/// systemd enqueued the job it was asked for and failed to create none;
+/// Why this answer does not show a boot transaction that could clear the
+/// restore. It does when systemd enqueued the job it was asked for, failed to
+/// create none and installed the restore's start job in it;
 /// `Creating .../start job` is logged before it tries, so shows nothing.
 fn unusable(answer: &Result<String, String>) -> Option<String> {
     let log = match answer {
@@ -174,7 +185,11 @@ fn unusable(answer: &Result<String, String>) -> Option<String> {
         ));
     }
     let enqueued = |line: &str| line.contains("Enqueued job ") && line.contains("/start as ");
-    (!log.lines().any(enqueued)).then(|| "it did not report the boot transaction".into())
+    if !log.lines().any(enqueued) {
+        return Some("it did not report the boot transaction".into());
+    }
+    (!log.contains(&format!("Installed new job {RESTORE_UNIT}/start as ")))
+        .then(|| format!("the boot transaction did not include {RESTORE_UNIT}"))
 }
 
 fn listed(jobs: &[String]) -> String {

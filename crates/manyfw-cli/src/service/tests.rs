@@ -901,15 +901,23 @@ fn enable_says_what_the_next_boot_can_restore() {
     }
 }
 
-const VERIFY: &str = "systemd-analyze verify --man=no default.target";
+const VERIFY: &str = "systemd-analyze verify --man=no --generators=yes default.target";
 
 /// The job `systemd-analyze verify` is about to create, logged before it tries.
 const CREATING: &str = "graphical.target: Creating graphical.target/start job\n";
 
+/// The job of the boot restore in the computed transaction.
+const RESTORE_JOB: &str =
+    "manyfw-restore.service: Installed new job manyfw-restore.service/start as 92\n";
+
+/// The job asked for, enqueued: the transaction was computed.
+const ENQUEUED: &str = "graphical.target: Enqueued job graphical.target/start as 1\n";
+
 /// What `systemd-analyze verify` writes to stderr with debug logging when it
-/// computes the transaction: whatever it has to say, then the enqueued job.
+/// computes the transaction: whatever it has to say, then the installed and
+/// enqueued jobs.
 fn analysis(lines: &str) -> String {
-    format!("{CREATING}{lines}graphical.target: Enqueued job graphical.target/start as 1\n")
+    format!("{CREATING}{lines}{RESTORE_JOB}{ENQUEUED}")
 }
 
 /// The same when it cannot: systemd 255 and 259 log
@@ -1108,6 +1116,8 @@ fn a_cycle_check_that_cannot_run_is_only_a_note() {
         Ok(cyclic),
         // It stopped before it could enqueue the job.
         Ok(CREATING.to_owned()),
+        // A computed transaction without the restore proves nothing about it.
+        Ok(format!("{CREATING}{ENQUEUED}")),
         // A success line beside a failure one is not a success.
         Ok(analysis(
             "graphical.target: Failed to create graphical.target/start: Unit a.service is masked.\n",
@@ -1191,6 +1201,101 @@ fn a_failed_later_run_keeps_the_foreign_cycle_note() {
             .any(|note| note.contains("ordering cycle between other units"))
     );
     assert_eq!(runs(&host), 2);
+}
+
+#[test]
+fn a_transaction_without_the_restore_cannot_clear_it() {
+    for lines in ["", CYCLE_FOREIGN] {
+        let host = inspecting([Ok(format!("{CREATING}{lines}{ENQUEUED}"))]);
+        let report = enable(&host).unwrap();
+        assert_eq!(report.status, "enabled");
+        assert!(
+            report.notes.iter().any(|note| note.contains(
+                "ordering cycle check could not run (the boot transaction did not include manyfw-restore.service)"
+            )),
+            "{:?}",
+            report.notes
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .all(|note| !note.contains("between other units"))
+        );
+    }
+}
+
+/// KVM run 51683574382, the stock image with firewalld (systemd 255): the
+/// journal's lines, which systemd-analyze prints the same way once the
+/// generated units are in its transaction. The boot before `enable`.
+const STOCK_BEFORE_ENABLE: &str = "\
+cloud-init.service: Found ordering cycle on systemd-networkd-wait-online.service/start
+cloud-init.service: Found dependency on systemd-networkd.service/start
+cloud-init.service: Found dependency on network-pre.target/start
+cloud-init.service: Found dependency on firewalld.service/start
+cloud-init.service: Found dependency on dbus.service/start
+cloud-init.service: Found dependency on sysinit.target/start
+cloud-init.service: Found dependency on cloud-init.service/start
+cloud-init.service: Job systemd-networkd-wait-online.service/start deleted to break ordering cycle starting with cloud-init.service/start
+";
+
+/// The boot after it: systemd deleted firewalld, and the cycle runs through
+/// the restore.
+const STOCK_AFTER_ENABLE: &str = "\
+manyfw-restore.service: Found ordering cycle on firewalld.service/start
+manyfw-restore.service: Found dependency on dbus.service/start
+manyfw-restore.service: Found dependency on sysinit.target/start
+manyfw-restore.service: Found dependency on cloud-init.service/start
+manyfw-restore.service: Found dependency on systemd-networkd-wait-online.service/start
+manyfw-restore.service: Found dependency on systemd-networkd.service/start
+manyfw-restore.service: Found dependency on network-pre.target/start
+manyfw-restore.service: Found dependency on manyfw-restore.service/start
+manyfw-restore.service: Job firewalld.service/start deleted to break ordering cycle starting with manyfw-restore.service/start
+";
+
+#[test]
+fn the_stock_image_cycles_of_a_real_boot_are_judged() {
+    let report = enable(&inspecting([Ok(analysis(STOCK_AFTER_ENABLE))])).unwrap();
+    assert_eq!(report.status, "enabled_restore_blocked");
+    let cycles = report.restore_ordering_cycle.unwrap().cycles;
+    assert_eq!(cycles.len(), 1);
+    assert_eq!(
+        cycles[0].members,
+        [
+            "firewalld.service/start",
+            "dbus.service/start",
+            "sysinit.target/start",
+            "cloud-init.service/start",
+            "systemd-networkd-wait-online.service/start",
+            "systemd-networkd.service/start",
+            "network-pre.target/start",
+            "manyfw-restore.service/start",
+        ]
+    );
+    assert_eq!(cycles[0].deleted_jobs, ["firewalld.service/start"]);
+
+    // The other cycle names no ManyFW unit, and is looked past.
+    let host = inspecting(std::iter::repeat_with(|| Ok(analysis(STOCK_BEFORE_ENABLE))).take(20));
+    let report = enable(&host).unwrap();
+    assert_eq!(report.status, "enabled");
+    assert_eq!(runs(&host), 8);
+    assert!(
+        report.notes.iter().any(|note| note.contains(
+            "ordering cycle between other units (deleted jobs: systemd-networkd-wait-online.service/start)"
+        )),
+        "{:?}",
+        report.notes
+    );
+    let host = inspecting([
+        Ok(analysis(STOCK_BEFORE_ENABLE)),
+        Ok(analysis(STOCK_AFTER_ENABLE)),
+    ]);
+    assert_eq!(enable(&host).unwrap().status, "enabled_restore_blocked");
+
+    // Without systemd's unit prefix the lines read the same.
+    let bare = STOCK_AFTER_ENABLE.replace("manyfw-restore.service: ", "");
+    let report = enable(&inspecting([Ok(analysis(&bare))])).unwrap();
+    assert_eq!(report.restore_ordering_cycle.unwrap().cycles, cycles);
 }
 
 #[test]
