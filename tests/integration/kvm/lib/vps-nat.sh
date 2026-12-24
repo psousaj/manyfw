@@ -62,7 +62,8 @@ dry_verdict() {
 # simulate NAME POLICY EXPECTED RUN PROBE: the dry run's verdict, then the same
 # plan applied with the override and judged by real new connections. An
 # accepted change is confirmed over a new connection (which proves it was still
-# in force); a refused one is left to roll back. Both must say EXPECTED.
+# in force); a refused one is left to roll back. Both must say EXPECTED, or
+# with `agree` only say the same.
 simulate() {
     local name=$1 policy=$2 expected=$3 run=$4 probe=$5 actual=refused
     dry_verdict "$name" "$policy" "$run"
@@ -83,7 +84,7 @@ simulate() {
     fi
     [[ "$VERDICT" == "$actual" ]] \
         || die "$name: the lockout simulator says $VERDICT, a real new connection was $actual"
-    [[ "$actual" == "$expected" ]] \
+    [[ "$expected" == agree || "$actual" == "$expected" ]] \
         || die "$name: expected $expected, simulator and connection say $actual"
 }
 
@@ -112,14 +113,16 @@ dnat_ssh_policy() {
     nat_entry vps-dnat dnat "cidr:$ssh_source/32" host:self tcp 22 to_address "\"$1\""
 }
 
-# The redirect keeps the port: the dry run and a new connection must agree
-# that SSH stays reachable through the derived accept alone.
+# The redirect keeps the port and nothing else allows SSH: the dry run and a new
+# connection must agree. Which verdict is right turns on the kernel: a
+# connection already to the redirect's target is not marked `ct status dnat`
+# (nf_nat_setup_info), so the derived accept should not admit it.
 scenario_lockout_simulator_redirect_port_kept() {
     confirm_baseline
     foreign_begin
     redirect_ssh_policy | stage_policy kept
-    simulate kept kept accepted session harness_connects
-    ok 'a redirect that keeps the port: simulator and new connection agree (accepted)'
+    simulate kept kept agree session harness_connects
+    ok "a redirect that keeps the port: simulator and new connection agree ($VERDICT)"
 }
 
 scenario_lockout_simulator_redirect_port_moved() {

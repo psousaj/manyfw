@@ -6,6 +6,14 @@
 //! family default, then the chain's `accept` policy). Foreign rules are not
 //! consulted, so [`Outcome::Accepted`] never means the connection will reach
 //! this host, only that the planned owned chains would not stop it.
+//!
+//! A derived NAT accept matches `ct status dnat`. In Linux
+//! `nf_nat_setup_info` (`net/netfilter/nf_nat_core.c`) sets `IPS_DST_NAT` only
+//! when the translation changes the connection's tuple, so a redirect or
+//! `dnat` that keeps the port of a connection already addressed to its target
+//! leaves it unset. A redirect's target is the first IPv4 address of the input
+//! interface (`nf_nat_redirect_ipv4`). Both are modelled from reading the
+//! kernel source, not yet evidenced on a real kernel.
 
 use crate::backend::{AddressFamily, PacketPath, PlanOperation, translation_rules};
 use crate::{
@@ -27,7 +35,9 @@ pub struct NewConnection {
     pub local_port: u16,
 }
 
-/// An address an interface of this host holds.
+/// An address an interface of this host holds. A slice of them lists each
+/// interface's addresses in the kernel's order (that of a netlink dump): its
+/// first IPv4 address is the one a redirect delivers to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldAddress {
     pub interface: String,
@@ -74,7 +84,7 @@ pub fn simulate_new_connection<'a>(
         original: connection.local,
         destinations: vec![connection.local],
         port: connection.local_port,
-        translated: false,
+        translated: Match::No,
     };
     decide(possibilities(&operations, packet, addresses))
 }
@@ -108,7 +118,7 @@ pub fn cut_listeners<'a>(
                     original: address,
                     destinations: vec![address],
                     port: listener.port,
-                    translated: false,
+                    translated: Match::No,
                 };
                 possibilities(&operations, packet, addresses)
                     .iter()
@@ -180,7 +190,8 @@ struct Packet {
     /// whose address is not known).
     destinations: Vec<IpAddr>,
     port: u16,
-    translated: bool,
+    /// Whether a translation changed the tuple: what `ct status dnat` reads.
+    translated: Match,
 }
 
 /// Whether a rule matches: ordered so that a conjunction is the minimum.
@@ -343,23 +354,7 @@ fn translated(
             }
             vec![address]
         }
-        (NatAction::Redirect, None) => {
-            let mut candidates = addresses
-                .iter()
-                .filter(|held| held.address.is_ipv4() && !held.address.is_loopback())
-                .filter(|held| match &packet.ingress {
-                    Ingress::Interface(name) => held.interface == *name,
-                    _ => true,
-                })
-                .map(|held| held.address)
-                .collect::<Vec<_>>();
-            if candidates.is_empty() || !matches!(packet.ingress, Ingress::Interface(_)) {
-                candidates.extend(packet.destinations.iter().copied());
-            }
-            candidates.sort();
-            candidates.dedup();
-            candidates
-        }
+        (NatAction::Redirect, None) => redirect_candidates(packet, addresses),
         _ => {
             return Err(assessment(
                 Outcome::Unknown,
@@ -367,11 +362,46 @@ fn translated(
             ));
         }
     };
+    // The port is kept (a moved one returned above), so the tuple changes
+    // exactly when the address does.
+    let kept = destinations
+        .iter()
+        .filter(|address| **address == packet.original)
+        .count();
+    let translated = if kept == 0 {
+        Match::Yes
+    } else if kept == destinations.len() {
+        Match::No
+    } else {
+        Match::Maybe
+    };
     Ok(Packet {
         destinations,
-        translated: true,
+        translated,
         ..packet.clone()
     })
+}
+
+/// The addresses a redirect may deliver to: the input interface's primary
+/// IPv4 address, or, with the interface unknown, any of this host's and the
+/// dialled one.
+fn redirect_candidates(packet: &Packet, addresses: &[HeldAddress]) -> Vec<IpAddr> {
+    if let Ingress::Interface(name) = &packet.ingress
+        && let Some(primary) = addresses
+            .iter()
+            .find(|held| held.interface == *name && held.address.is_ipv4())
+    {
+        return vec![primary.address];
+    }
+    let mut candidates = addresses
+        .iter()
+        .filter(|held| held.address.is_ipv4() && !held.address.is_loopback())
+        .map(|held| held.address)
+        .chain(packet.destinations.iter().copied())
+        .collect::<Vec<_>>();
+    candidates.sort();
+    candidates.dedup();
+    candidates
 }
 
 /// ManyFW's INPUT chain in emitted order. Connection-state and ICMPv6 rules
@@ -625,7 +655,8 @@ fn rule_match(operation: &PlanOperation, packet: &Packet) -> Match {
         })
 }
 
-/// A derived NAT accept. A translation that changes the port is already
+/// A derived NAT accept: it matches no more than the translation changed the
+/// tuple (`ct status dnat`). A translation that changes the port is already
 /// unknown, so only a kept port reaches it.
 fn accept_match(operation: &PlanOperation, packet: &Packet) -> Match {
     let PlanOperation::EnsureTranslationAccept {
@@ -642,9 +673,6 @@ fn accept_match(operation: &PlanOperation, packet: &Packet) -> Match {
     else {
         return Match::No;
     };
-    if !packet.translated {
-        return Match::No;
-    }
     let targets = match to_address {
         Some(address) => vec![IpNet::from(IpAddr::V4(*address))],
         None => redirect_targets.clone(),
@@ -665,6 +693,7 @@ fn accept_match(operation: &PlanOperation, packet: &Packet) -> Match {
             address_match(original_destinations, &[packet.original])
         })
         .min(address_match(&targets, &packet.destinations))
+        .min(packet.translated)
         .min(Match::from(
             *protocol == Protocol::Tcp
                 && !shifted

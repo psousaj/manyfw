@@ -1520,3 +1520,17 @@ Not covered by this suite, and still open:
 - ADR-0007 section 6 refusals without authorization, with another machine-id,
   in a container or in a non-initial namespace: dropped with host authorization
   by the owner decision of 2026-12-09.
+
+## Issue #69: product defects found while writing the suite
+
+Found by reading the code against the KVM scenarios; unit and fixture evidence
+only, no guest has run either fix.
+
+| Scenario | Status | Evidence |
+| --- | --- | --- |
+| Distribution kernel releases (`6.12.48+deb13-cloud-amd64` and others) pass the runtime gate; old and malformed ones are refused | Passed | `cargo test -p manyfw-core --locked --offline kernel_releases`; `cargo test -p manyfw-core --locked --offline the_runtime_gate` |
+| `nft --version` lines of Debian 13, Alpine and Ubuntu 24.04 are read | Passed | `cargo test -p manyfw-core --locked --offline nft_version_lines` |
+| The simulation counts a derived accept only when the translation changes the tuple: redirect to the primary or a secondary address, `dnat` to the dialled or another address, unknown interface, explicit allow, both defaults | Passed | `cargo test -p manyfw-core --locked --offline lockout` |
+| The same cases against an interpretation of the emitted batch that sets `ct status dnat` only on a changed tuple | Passed | `cargo test -p manyfw --locked --offline lockout_parity` |
+| Plan warning for a kept-port translation under an IPv4 INPUT deny default | Passed | `cargo test -p manyfw-core --locked --offline kept_port` |
+| A real kernel leaves `ct status dnat` unset for a translation that changes nothing | NotApplicable | read from the kernel source; KVM `lockout_simulator_redirect_port_kept` not executed |

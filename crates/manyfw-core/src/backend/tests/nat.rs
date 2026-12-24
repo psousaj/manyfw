@@ -988,6 +988,52 @@ fn a_local_entrys_accept_needs_this_hosts_addresses_observed() {
 
 /// #65 stage-4 audit, L4: a srcnat entry whose match covers connections
 /// this host originates is warned about (typed, never a refusal).
+/// The kernel sets `ct status dnat` only when a translation changes the
+/// tuple, so a kept-port redirect or dnat opens nothing for a connection
+/// already addressed to its target: a deny default then closes it.
+#[test]
+fn a_kept_port_translation_under_a_closing_input_default_warns() {
+    let warned = |default: &str, body: &str| {
+        let plan = Planner::plan(&nat_fixture(default, "", body, None));
+        assert_applicable(&plan);
+        plan.nat_warnings
+    };
+    let kept = PROXY.replace("to_port = 3128\n", "");
+    let warning = |id: &str, action: &str, ports: &str, target: &str| {
+        format!(
+            "NAT entry {id} ({action}) keeps port {ports}: a connection already addressed to {target} is not changed by it, so ct status dnat stays unset, its derived accept does not match, and the IPv4 INPUT default closes it unless an explicit allow covers it"
+        )
+    };
+    let redirect_target = "the redirect's target, the primary address of its input interface";
+    assert_eq!(
+        warned("deny", &kept),
+        [warning("proxy", "redirect", "80", redirect_target)]
+    );
+    assert!(warned("allow", &kept).is_empty());
+    // A moved port changes the tuple of every connection.
+    assert!(warned("deny", PROXY).is_empty());
+    // The identity mapping keeps it, and so does a target among the ports.
+    assert_eq!(
+        warned("deny", &PROXY.replace("to_port = 3128", "to_port = 80")),
+        [warning("proxy", "redirect", "80", redirect_target)]
+    );
+    assert_eq!(
+        warned("deny", &PROXY.replace("ports = [80]", "ports = [80, 3128]")),
+        [warning("proxy", "redirect", "3128", redirect_target)]
+    );
+    // A dnat to the address the client dialled.
+    let local = GAME.replace("10.8.0.2", "203.0.113.10");
+    assert_eq!(
+        warned("deny", &local),
+        [warning("game", "dnat", "27015", "203.0.113.10")]
+    );
+    // A destination that cannot be the target is always changed.
+    let elsewhere = local.replace("host:local-address:203.0.113.10", "cidr:198.51.100.0/24");
+    assert!(warned("deny", &elsewhere).is_empty());
+    let forwarded = Planner::plan(&nat_fixture("deny", "", GAME, Some("1")));
+    assert!(forwarded.nat_warnings.is_empty());
+}
+
 #[test]
 fn a_srcnat_covering_this_hosts_own_connections_warns() {
     let warned = |body: &str| Planner::plan(&nat_fixture("allow", "", body, None)).nat_warnings;

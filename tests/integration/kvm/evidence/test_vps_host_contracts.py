@@ -334,6 +334,11 @@ class HelperTests(unittest.TestCase):
             ("refused", "refused", "true", 0, False),
             # Reached, but the change was no longer in force to confirm.
             ("accepted", "accepted", "true", 1, False),
+            # "agree" pins neither outcome, only that both are the same.
+            ("accepted", "agree", "true", 0, True),
+            ("refused", "agree", "false", 0, True),
+            ("accepted", "agree", "false", 0, False),
+            ("refused", "agree", "true", 0, False),
         ):
             result = bash(f"""source {KVM / 'lib' / 'vps-nat.sh'}
 note() {{ :; }}; wait_ssh() {{ :; }}; expect_applied() {{ APPLY_ID=x; }}; wait_state() {{ :; }}

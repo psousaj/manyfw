@@ -370,6 +370,149 @@ fn own_dstnat_applies_before_input() {
     assert_eq!(outcome(&without_accept, ssh(), &host()), Outcome::Dropped);
 }
 
+fn redirect_accept(port: u16) -> PlanOperation {
+    let mut accept = derived_accept(port, "192.0.2.10");
+    let PlanOperation::EnsureTranslationAccept {
+        to_address,
+        redirect_targets,
+        ..
+    } = &mut accept
+    else {
+        unreachable!()
+    };
+    *to_address = None;
+    *redirect_targets = ["192.0.2.10/32", "192.0.2.11/32", "198.51.100.10/32"]
+        .map(|net| net.parse().unwrap())
+        .to_vec();
+    accept
+}
+
+/// `eth0` with a secondary address after its primary one, in the kernel's
+/// dump order.
+fn with_secondary() -> Vec<HeldAddress> {
+    let mut addresses = host();
+    addresses.push(held("eth0", "192.0.2.11"));
+    addresses
+}
+
+fn under(action: Action, nat: PlanOperation, accept: PlanOperation) -> [PlanOperation; 4] {
+    [
+        state(AddressFamily::Ipv4),
+        nat,
+        accept,
+        default(AddressFamily::Ipv4, action),
+    ]
+}
+
+/// `ct status dnat` is set only when the translation changes the tuple
+/// (`nf_nat_setup_info`), so a redirect that keeps the port of a connection
+/// to the interface's primary address is not admitted by its derived accept.
+#[test]
+fn a_redirect_that_leaves_the_tuple_unchanged_is_not_admitted_by_its_derived_accept() {
+    for to_port in [None, Some(22)] {
+        let nat = dstnat(NatAction::Redirect, 22, None, to_port);
+        let denied = under(Action::Deny, nat.clone(), redirect_accept(22));
+        let assessment = simulate_new_connection(&denied, ssh(), &with_secondary());
+        assert_eq!(
+            assessment.outcome,
+            Outcome::Dropped,
+            "{}",
+            assessment.detail
+        );
+        assert!(
+            assessment.detail.contains("IPv4 INPUT default"),
+            "{}",
+            assessment.detail
+        );
+        let rejected = under(Action::Reject, nat.clone(), redirect_accept(22));
+        assert_eq!(outcome(&rejected, ssh(), &host()), Outcome::Rejected);
+        let open = under(Action::Allow, nat.clone(), redirect_accept(22));
+        assert_eq!(outcome(&open, ssh(), &host()), Outcome::Accepted);
+        // An explicit allow of the port admits it, translated or not.
+        let mut allowed = denied.to_vec();
+        allowed.insert(1, rule(RuleSpec::default()));
+        let assessment = simulate_new_connection(&allowed, ssh(), &host());
+        assert_eq!(assessment.outcome, Outcome::Accepted);
+        assert_eq!(assessment.detail, "accepted by rule `rule`");
+    }
+}
+
+#[test]
+fn a_redirect_of_a_secondary_address_changes_it_to_the_primary_one() {
+    let nat = dstnat(NatAction::Redirect, 22, None, None);
+    let denied = under(Action::Deny, nat.clone(), redirect_accept(22));
+    let secondary = connection("203.0.113.5", "192.0.2.11", 22);
+    let assessment = simulate_new_connection(&denied, secondary, &with_secondary());
+    assert_eq!(
+        assessment.outcome,
+        Outcome::Accepted,
+        "{}",
+        assessment.detail
+    );
+    assert!(
+        assessment.detail.contains("derived accept"),
+        "{}",
+        assessment.detail
+    );
+    // The redirect delivers to the primary address, so a deny naming the
+    // dialled secondary address no longer matches, one naming the primary does.
+    let deny_of = |address| {
+        let mut operations = denied.to_vec();
+        operations.insert(
+            1,
+            rule(RuleSpec {
+                action: Action::Deny,
+                destinations: &[address],
+                ..RuleSpec::default()
+            }),
+        );
+        outcome(&operations, secondary, &with_secondary())
+    };
+    assert_eq!(deny_of("192.0.2.11/32"), Outcome::Accepted);
+    assert_eq!(deny_of("192.0.2.10/32"), Outcome::Dropped);
+}
+
+#[test]
+fn a_redirect_whose_ingress_is_unknown_is_unknown_under_a_closing_default() {
+    let mut addresses = host();
+    addresses.push(held("eth2", "192.0.2.10"));
+    let nat = dstnat(NatAction::Redirect, 22, None, None);
+    let denied = under(Action::Deny, nat.clone(), redirect_accept(22));
+    assert_eq!(outcome(&denied, ssh(), &addresses), Outcome::Unknown);
+    let open = under(Action::Allow, nat, redirect_accept(22));
+    assert_eq!(outcome(&open, ssh(), &addresses), Outcome::Accepted);
+}
+
+#[test]
+fn a_dnat_to_the_dialled_address_and_port_is_not_admitted_by_its_derived_accept() {
+    for to_port in [None, Some(22)] {
+        let nat = dstnat(NatAction::Dnat, 22, Some("192.0.2.10"), to_port);
+        let accept = derived_accept(22, "192.0.2.10");
+        let denied = under(Action::Deny, nat.clone(), accept.clone());
+        assert_eq!(outcome(&denied, ssh(), &host()), Outcome::Dropped);
+        let open = under(Action::Allow, nat.clone(), accept.clone());
+        assert_eq!(outcome(&open, ssh(), &host()), Outcome::Accepted);
+        let mut allowed = denied.to_vec();
+        allowed.insert(1, rule(RuleSpec::default()));
+        assert_eq!(outcome(&allowed, ssh(), &host()), Outcome::Accepted);
+    }
+}
+
+#[test]
+fn a_tuple_preserving_redirect_is_no_evidence_against_a_listener_cut() {
+    let listeners = [Listener {
+        address: ip("192.0.2.10"),
+        port: 22,
+    }];
+    // The connection's ingress is not known: the redirect may change it.
+    let operations = under(
+        Action::Deny,
+        dstnat(NatAction::Redirect, 22, None, None),
+        redirect_accept(22),
+    );
+    assert!(cut_listeners(&operations, &listeners, &host()).is_empty());
+}
+
 fn cut(listener: Listener, family: AddressFamily) -> CutListener {
     CutListener { listener, family }
 }

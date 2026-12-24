@@ -373,6 +373,15 @@ What this does **not** cover:
   host, which is the port after any translation: a client that reaches `sshd`
   through a redirect or `dnat` from another port is judged on the translated
   port, not the one it dials.
+- **What NAT translates.** The derived accept of a `dnat` or `redirect` matches
+  `ct status dnat`, which the kernel sets only when the translation changes the
+  tuple (`nf_nat_setup_info`). The simulation counts the accept only then: a
+  kept-port translation of a connection already addressed to its target is
+  judged by the explicit rules and the default. A redirect's target is taken to
+  be the first IPv4 address the netlink dump lists for the input interface
+  (`nf_nat_redirect_ipv4`); with the interface unknown, the accept is never
+  counted as certain. Both come from reading the kernel source, **not** from a
+  run on a real kernel.
 - **Paths without an inbound TCP socket** (mosh, a cloud provider's session
   agent, Tailscale SSH) and commands run from `tmux`, `screen`, `nohup`, a
   service or automation that no longer descends from the connection: there is

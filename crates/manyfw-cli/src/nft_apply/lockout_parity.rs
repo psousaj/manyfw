@@ -23,6 +23,8 @@ fn host() -> Vec<HeldAddress> {
         ("lo", "::1"),
         ("eth0", "192.168.10.1"),
         ("eth0", "2001:db8:10::1"),
+        // A secondary address, after the primary one as the kernel lists it.
+        ("eth0", "192.168.10.2"),
         ("eth1", "203.0.113.10"),
         ("eth1", "2001:db8:1::10"),
         ("docker0", "172.17.0.1"),
@@ -259,27 +261,28 @@ fn interpret(rules: &Rules, packet: &Packet, held: &[HeldAddress]) -> BTreeSet<O
             outcomes.insert(Outcome::Unknown);
             continue;
         }
-        let targets = match target {
+        let destination = match target {
             Some(address) if !held.iter().any(|one| one.address == address) => {
                 outcomes.insert(Outcome::Diverted);
                 continue;
             }
-            Some(address) => vec![address],
-            // A redirect takes an address of the input interface.
-            None => held
-                .iter()
-                .filter(|one| one.interface == packet.interface && one.address.is_ipv4())
-                .map(|one| one.address)
-                .collect(),
+            Some(address) => address,
+            // A redirect takes the input interface's primary address.
+            None => {
+                held.iter()
+                    .find(|one| one.interface == packet.interface && one.address.is_ipv4())
+                    .expect("the input interface holds an IPv4 address")
+                    .address
+            }
         };
-        for destination in targets {
-            let translated = Packet {
-                destination,
-                dnat: true,
-                ..packet.clone()
-            };
-            outcomes.insert(filtered(rules, &translated, held, &members));
-        }
+        // `nf_nat_setup_info` sets IPS_DST_NAT only when the tuple changes;
+        // the port is kept here.
+        let translated = Packet {
+            destination,
+            dnat: destination != packet.destination,
+            ..packet.clone()
+        };
+        outcomes.insert(filtered(rules, &translated, held, &members));
     }
     outcomes
 }
@@ -495,6 +498,136 @@ macro_rules! golden {
             ))),
         )
     };
+}
+
+/// The redirect golden as a translation of TCP port 80 arriving on `eth0`,
+/// under `default`, with or without an explicit allow of port 80.
+/// `target`: `None` for a redirect, else the dnat target; `to_port`: `None`
+/// keeps the port.
+fn translation_of_port_80(
+    default: &str,
+    allow: bool,
+    target: Option<&str>,
+    to_port: Option<u16>,
+) -> DiagnosticPlan {
+    let mut plan = serde_json::to_value(golden!("v2-nat-redirect-allow-default").1).unwrap();
+    let local = json!([
+        "172.17.0.1/32",
+        "192.168.10.1/32",
+        "192.168.10.2/32",
+        "203.0.113.10/32"
+    ]);
+    let port = to_port.unwrap_or(80);
+    let operations = plan["operations"].as_array_mut().unwrap();
+    for operation in operations.iter_mut() {
+        for (kind, fields) in operation.as_object_mut().unwrap() {
+            let fields = fields.as_object_mut().unwrap();
+            if kind == "SetManagedDefault" {
+                replace(fields, "action", json!(default));
+            }
+            if !kind.starts_with("EnsureTranslation") {
+                continue;
+            }
+            replace(fields, "original_destinations", local.clone());
+            replace(
+                fields,
+                "redirect_targets",
+                if target.is_some() {
+                    json!([])
+                } else {
+                    local.clone()
+                },
+            );
+            replace(
+                fields,
+                "action",
+                json!(target.map_or("Redirect", |_| "Dnat")),
+            );
+            replace(fields, "to_address", json!(target));
+            replace(
+                fields,
+                "to_port",
+                to_port.map_or(Value::Null, |port| json!({"start":port,"end":port})),
+            );
+            replace(
+                fields,
+                "translated_ports",
+                json!([{"start":port,"end":port}]),
+            );
+        }
+    }
+    if allow {
+        operations.push(json!({"EnsureRule": {
+            "rule_id": "direct",
+            "source": "Any",
+            "source_interfaces": [],
+            "source_subnets": [],
+            "destination": {"Host": "self"},
+            "priority": 10,
+            "requires_dnat_original_destination": false,
+            "requires_conntrack": false,
+            "path": "input",
+            "family": "ipv4",
+            "action": "Allow",
+            "protocol": "Tcp",
+            "ports": {"Specific": [{"start": 80, "end": 80}]},
+            "host_port": null,
+            "container_port": null,
+            "publication": null,
+            "container_targets": [],
+            "host_address": null,
+            "managed_resource": "manyfw-input-v4"
+        }}));
+    }
+    serde_json::from_value(plan).unwrap()
+}
+
+/// Kept-port translations: the derived accept admits only the connections
+/// whose tuple the translation changes.
+#[test]
+fn the_simulator_and_the_emitted_rules_agree_on_ct_status_dnat() {
+    let to = |local: &str| NewConnection {
+        client: ip("192.168.10.77"),
+        client_port: 50000,
+        local: ip(local),
+        local_port: 80,
+    };
+    let (primary, secondary) = (to("192.168.10.1"), to("192.168.10.2"));
+    // (target, to_port, connection, outcome under a deny default)
+    let cases = [
+        (None, None, primary, Outcome::Dropped),
+        (None, None, secondary, Outcome::Accepted),
+        (None, Some(3128), primary, Outcome::Unknown),
+        (Some("192.168.10.1"), None, primary, Outcome::Dropped),
+        (Some("192.168.10.1"), None, secondary, Outcome::Accepted),
+        (Some("203.0.113.10"), None, primary, Outcome::Accepted),
+        (Some("198.18.0.1"), None, primary, Outcome::Diverted),
+    ];
+    for (target, to_port, connection, denied) in cases {
+        for (default, allow) in [
+            ("Deny", false),
+            ("Deny", true),
+            ("Allow", false),
+            ("Allow", true),
+        ] {
+            let name = format!(
+                "{target:?} {to_port:?} {} {default} {allow}",
+                connection.local
+            );
+            let plan = translation_of_port_80(default, allow, target, to_port);
+            compare(&name, &plan);
+            let expected = match denied {
+                Outcome::Unknown | Outcome::Diverted => denied,
+                _ if default == "Allow" || allow => Outcome::Accepted,
+                _ => denied,
+            };
+            assert_eq!(
+                simulate_new_connection(&plan.operations, connection, &host()).outcome,
+                expected,
+                "{name}"
+            );
+        }
+    }
 }
 
 #[test]

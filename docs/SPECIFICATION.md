@@ -918,6 +918,15 @@ chains of `inet manyfw`, and each `dnat` or `redirect` also as the
   not close it. Its scope gets the chain's connection state (FORWARD
   included); under an allow default the INPUT default of IPv4 is planned as
   for FORWARD and OUTPUT rules.
+- **Only translated connections.** `ct status dnat` is set only when the
+  translation changes the connection's address or port (Linux
+  `nf_nat_setup_info`). A redirect or `dnat` that keeps the port of a
+  connection already addressed to its target (for a redirect, the input
+  interface's primary IPv4 address) changes nothing, so the derived accept does
+  not match it: the explicit rules and the default decide. Under an IPv4 INPUT
+  deny default the plan warns (`nat_warnings`), whether or not an explicit
+  allow covers the port; the emitted rules are the same. Read from the kernel
+  source; not yet evidenced on a real kernel.
 - **Refusals.** A dstnat to a Docker container address (an observed
   container address, a published endpoint's or any network attachment's,
   or one in a Docker network's subnets; with Docker's

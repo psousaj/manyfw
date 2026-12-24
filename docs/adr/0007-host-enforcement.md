@@ -1823,3 +1823,34 @@ The repairs have not been audited again.
 
 **Not proven.** No real boot has run this (KVM `docker_source_after_reboot`
 pending).
+
+### 2026-12-24: distribution suffixes in the kernel release (#69)
+
+The runtime gate read the kernel release up to its first `-` only, so Debian
+13's `6.12.48+deb13-cloud-amd64` was malformed and a host that 5.1 names as
+supported was refused. The gate now reads the leading `major.minor.patch`, each
+field its leading digits, and ignores the suffix after the patch digits. A
+release with fewer than three fields, or with a `.` after the third, is still
+refused. The minimum (5.10) is unchanged. Found by reading; no guest has run it.
+
+### 2026-12-24: a translation that changes nothing is not `ct status dnat` (#69)
+
+The management-path simulation (2.3) treated every kept-port `dnat` or
+`redirect` to this host as translated, so it could answer "accepted" through the
+derived accept alone. `nf_nat_setup_info` sets `IPS_DST_NAT` only when the new
+tuple differs from the current one, so a connection already addressed to the
+target keeps its port and address, the accept does not match and a deny default
+drops it.
+
+**Decision.** The simulation counts a derived accept only when the translation
+provably changes the tuple: a `dnat` to another address than the one dialled, or
+a redirect whose target, the input interface's first IPv4 address
+(`nf_nat_redirect_ipv4`), is another one. With the input interface unknown the
+accept is never counted as certain, which under a deny default refuses without
+`--allow-management-change`. The plan adds a `nat_warnings` entry for such an
+entry under an IPv4 INPUT deny default. The emitted rules and the recovery
+semantics are unchanged.
+
+**Not proven.** The kernel behaviour is read from its source; no real kernel has
+run it (KVM `lockout_simulator_redirect_port_kept`, which now requires only that
+the simulation and a real connection agree).

@@ -144,16 +144,22 @@ fn parse_nft_version(version: &str) -> Option<(u32, u32, u32)> {
     })
 }
 
+/// The leading `major.minor.patch` of a kernel release (`uname -r`). Each field
+/// is its leading ASCII digits, and whatever follows the patch digits is the
+/// distribution's suffix (`6.12.48+deb13-cloud-amd64`, `4.19.0+`), unless it
+/// is a `.`: a fourth numeric field, or nothing this reads, is refused.
 fn parse_kernel_version(version: &str) -> Option<(u32, u32, u32)> {
-    let numeric = version.split_once('-').map_or(version, |(first, _)| first);
-    let mut parts = numeric.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
+    fn field(text: &str) -> Option<(u32, &str)> {
+        let end = text
+            .find(|character: char| !character.is_ascii_digit())
+            .unwrap_or(text.len());
+        let (digits, rest) = text.split_at(end);
+        Some((digits.parse().ok()?, rest))
     }
-    Some((major, minor, patch))
+    let (major, rest) = field(version)?;
+    let (minor, rest) = field(rest.strip_prefix('.')?)?;
+    let (patch, rest) = field(rest.strip_prefix('.')?)?;
+    (!rest.starts_with('.')).then_some((major, minor, patch))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -997,9 +1003,11 @@ pub struct DiagnosticPlan {
     /// refusals. Absent from plans without one, so their JSON is unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output_warnings: Vec<OutputCutWarning>,
-    /// Warnings of the plan's NAT entries (#65 stage-4 audit, L4): a srcnat
-    /// entry whose match covers connections this host originates (they
-    /// cross postrouting too). Absent without one, so other plans' JSON is
+    /// Warnings of the plan's NAT entries: a srcnat entry whose match covers
+    /// connections this host originates (they cross postrouting too; #65
+    /// stage-4 audit, L4), and a redirect or dnat whose derived accept cannot
+    /// admit every connection to a port it keeps (see
+    /// [`kept_port_warnings`]). Absent without one, so other plans' JSON is
     /// unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nat_warnings: Vec<String>,
@@ -3223,7 +3231,8 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             .map(|record| record.address)
             .collect::<Vec<_>>(),
     );
-    let nat_warnings = srcnat_host_warnings(&operations, &host_snapshot);
+    let mut nat_warnings = srcnat_host_warnings(&operations, &host_snapshot);
+    nat_warnings.extend(kept_port_warnings(&operations));
     let input_warnings = input_default_warnings(&operations, &host_snapshot);
     // The required hooks that have no observed foreign chain and rest on the
     // adapter's evidence of a bare hook (a hook the planner refused the
@@ -5643,6 +5652,100 @@ pub fn srcnat_host_warnings(
                 ))
             }
             _ => None,
+        })
+        .collect()
+}
+
+/// The `dnat` and `redirect` entries that keep a port open to fewer
+/// connections than their derived INPUT accept suggests, under an IPv4 INPUT
+/// deny or reject default. The kernel sets `ct status dnat` only when a
+/// translation changes the connection's address or port (read from
+/// `nf_nat_setup_info`), so a connection already addressed to the target, with
+/// its port kept, is not matched by the accept. A warning, not a refusal, and
+/// given whether or not an explicit allow covers the port.
+pub fn kept_port_warnings(operations: &[PlanOperation]) -> Vec<String> {
+    let closing = operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PlanOperation::SetManagedDefault {
+                path: PacketPath::Input,
+                family: AddressFamily::Ipv4,
+                action: Action::Deny | Action::Reject,
+                ..
+            }
+        )
+    });
+    if !closing {
+        return Vec::new();
+    }
+    operations
+        .iter()
+        .filter_map(|operation| {
+            let PlanOperation::EnsureTranslationAccept {
+                nat_id,
+                path: PacketPath::Input,
+                original_destinations,
+                original_ports,
+                to_address,
+                redirect_targets,
+                translated_ports,
+                ..
+            } = operation
+            else {
+                return None;
+            };
+            let targets = match to_address {
+                Some(address) => vec![IpAddr::V4(*address)],
+                None => redirect_targets.iter().map(ipnet::IpNet::addr).collect(),
+            };
+            // A destination that cannot be the target is always changed.
+            if !original_destinations.is_empty()
+                && !targets.iter().any(|target| {
+                    original_destinations
+                        .iter()
+                        .any(|network| network.contains(target))
+                })
+            {
+                return None;
+            }
+            // The identity mapping keeps every port; one target port keeps
+            // itself; a shifted range keeps none.
+            let kept = if original_ports == translated_ports {
+                original_ports.clone()
+            } else {
+                match translated_ports.as_slice() {
+                    [one]
+                        if one.start == one.end
+                            && original_ports
+                                .iter()
+                                .any(|range| (range.start..=range.end).contains(&one.start)) =>
+                    {
+                        vec![*one]
+                    }
+                    _ => return None,
+                }
+            };
+            let ports = kept
+                .iter()
+                .map(|range| {
+                    if range.start == range.end {
+                        range.start.to_string()
+                    } else {
+                        format!("{}-{}", range.start, range.end)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let (action, target) = match to_address {
+                Some(address) => ("dnat", address.to_string()),
+                None => (
+                    "redirect",
+                    "the redirect's target, the primary address of its input interface".to_owned(),
+                ),
+            };
+            Some(format!(
+                "NAT entry {nat_id} ({action}) keeps port {ports}: a connection already addressed to {target} is not changed by it, so ct status dnat stays unset, its derived accept does not match, and the IPv4 INPUT default closes it unless an explicit allow covers it"
+            ))
         })
         .collect()
 }
