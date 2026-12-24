@@ -89,7 +89,8 @@ class WorkflowContractTests(unittest.TestCase):
         )
 
     def test_kvm_suites_run_only_on_manual_dispatch_with_read_permissions(self) -> None:
-        for job_name in ("kvm-images", "kvm-suites", "kvm-production-recovery-evidence"):
+        for job_name in ("kvm-images", "kvm-suites", "kvm-production-recovery-evidence",
+                         "kvm-vps-host-evidence"):
             condition = top_level_job_condition("compatibility.yml", job_name)
             self.assertIn("github.event_name == 'workflow_dispatch'", condition, job_name)
             self.assertIn("inputs.kvm_suites != ''", condition, job_name)
@@ -140,6 +141,25 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("self-hosted", gate)
         # The receipt's artifact name cannot match the shard pattern it consumes.
         self.assertIn("name: kvm-receipt-production-recovery-${{ github.sha }}", gate)
+
+    def test_vps_host_runs_as_shards_accepted_only_as_their_union(self) -> None:
+        validate = "\n".join(workflow_job("compatibility.yml", "validate-inputs"))
+        self.assertIn("vps_host: ${{ steps.kvm.outputs.vps_host }}", validate)
+        name = "kvm-vps-host-evidence"
+        gate = "\n".join(workflow_job("compatibility.yml", name))
+        condition = top_level_job_condition("compatibility.yml", name)
+        self.assertTrue(condition.startswith("always() &&"), condition)
+        self.assertIn("needs.validate-inputs.outputs.vps_host == 'true'", condition)
+        self.assertIn("needs: [validate-inputs, kvm-suites]", gate)
+        self.assertIn("pattern: kvm-evidence-vps-host-*-${{ github.sha }}", gate)
+        self.assertIn('--expected-commit "$GITHUB_SHA"', gate)
+        self.assertIn("tests/integration/kvm/evidence/issue69-acceptance.py", gate)
+        self.assertEqual(
+            permission_grants(workflow_job("compatibility.yml", name), indentation=4),
+            [("contents", "read")],
+        )
+        # The receipt's artifact name cannot match the shard pattern it consumes.
+        self.assertIn("name: kvm-receipt-vps-host-${{ github.sha }}", gate)
 
     def test_no_workflow_uses_a_self_hosted_runner_or_is_callable(self) -> None:
         # Privileged evidence comes only from the disposable-KVM suites on

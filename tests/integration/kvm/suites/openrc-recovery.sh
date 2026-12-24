@@ -207,80 +207,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-[[ ! -e "$CURRENT_DIR" ]] || die "guest state exists at $CURRENT_DIR; destroy it with vm-down.sh first"
-mkdir -m 0700 -- "$CURRENT_DIR"
-printf '%s\n' "$run_id" >"$CURRENT_DIR/run-id"
-printf 'ManyFW disposable Alpine/OpenRC guest\n' >"$CURRENT_DIR/.manyfw-owned"
-chmod 0600 "$CURRENT_DIR/run-id" "$CURRENT_DIR/.manyfw-owned"
-mkdir -m 0700 -- "$CURRENT_DIR/ssh"
-ssh-keygen -q -t ed25519 -N '' -C "manyfw-openrc-$run_id" -f "$CURRENT_DIR/ssh/id_ed25519"
-port=$(pick_loopback_port)
-printf '%s\n' "$port" >"$CURRENT_DIR/ssh-port"
-public_key=$(cat "$CURRENT_DIR/ssh/id_ed25519.pub")
-cat >"$CURRENT_DIR/meta-data" <<EOF
-instance-id: $run_id
-local-hostname: manyfw-openrc
-dsmode: local
-public-keys:
-  - $public_key
-EOF
-cat >"$CURRENT_DIR/user-data" <<EOF
-#cloud-config
-users:
-  - name: alpine
-    lock_passwd: false
-    ssh_authorized_keys:
-      - $public_key
-ssh_pwauth: false
-EOF
-
-cat >"$CURRENT_DIR/network-config" <<'EOF'
-version: 1
-config:
-  - type: physical
-    name: eth0
-    subnets:
-      - type: dhcp
-EOF
-
-MANYFW_VM_SSH_PORT=$port
-export MANYFW_VM_SSH_PORT
-PATH="$VM_ROOT/tools/cloud-image-utils/root/usr/bin:$PATH" \
-    cloud-localds --network-config "$CURRENT_DIR/network-config" \
-        "$CURRENT_DIR/seed.iso" "$CURRENT_DIR/user-data" "$CURRENT_DIR/meta-data"
-qemu-img create -f qcow2 -F qcow2 -b "$BASE_IMAGE" \
-    "$CURRENT_DIR/$MANYFW_VM_DISK_NAME" 8G >"$CURRENT_DIR/qemu-img-create.log"
+start_alpine_guest "$run_id"
 cp -- "$CURRENT_DIR/user-data" "$evidence/user-data.yaml"
 cp -- "$CURRENT_DIR/meta-data" "$evidence/meta-data.yaml"
 cp -- "$CURRENT_DIR/seed.iso" "$evidence/seed.iso"
 cp -- "$CURRENT_DIR/network-config" "$evidence/network-config.yaml"
-qemu_args=(
-    qemu-system-x86_64 -machine q35,accel=kvm -cpu max,svm=off
-    -m "${MANYFW_VM_MEMORY_MB:-1024}" -smp "${MANYFW_VM_CPUS:-1}"
-    -drive "file=$CURRENT_DIR/$MANYFW_VM_DISK_NAME,if=virtio,format=qcow2"
-    -drive "file=$CURRENT_DIR/seed.iso,if=virtio,format=raw,readonly=on"
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22"
-    -device virtio-net-pci,netdev=net0 -device virtio-rng-pci
-    -display none -serial "file:$CURRENT_DIR/serial.log"
-    -qmp "unix:$CURRENT_DIR/qmp.sock,server=on,wait=off"
-    -daemonize -pidfile "$CURRENT_DIR/qemu.pid"
-)
-printf '%s\n' "${qemu_args[*]}" >"$CURRENT_DIR/qemu.cmdline"
-run_with_kvm_access "${qemu_args[@]}"
 pid=$(cat "$CURRENT_DIR/qemu.pid")
-vm_pid_matches "$pid" || die 'QEMU guest failed KVM/user-mode-network isolation validation'
-
-# Wait for cloud-init and SSH without opening a host-facing listener.
-guest_ready=no
-for attempt in $(seq 1 60); do
-    if vm_ssh true >/dev/null 2>&1; then
-        guest_ready=yes
-        break
-    fi
-    vm_pid_matches "$pid" || { tail -100 "$CURRENT_DIR/serial.log" >&2; die 'Alpine guest exited during boot'; }
-    sleep 2
-done
-[[ "$guest_ready" == yes ]] || { tail -100 "$CURRENT_DIR/serial.log" >&2; die 'timed out waiting for Alpine/OpenRC cloud-init'; }
 vm_ssh sudo apk add --no-cache openssh bash nftables procps python3
 vm_ssh sudo install -m 0444 /dev/null /etc/manyfw-disposable-vm
 vm_ssh sudo sh -c "printf '%s\\n' '$run_id' > /etc/manyfw-disposable-vm"
@@ -403,18 +335,32 @@ printf '%s\n' "$cli_kill_id" >"$evidence/cli-kill-transaction-id.txt"
 for attempt in 1 2 3; do
     vm_ssh true || die 'SSH connectivity was not stable before the firewall-loss scenario'
 done
+# Guest samples of whether the drop rule is listed, started before Apply, and
+# the guest clock's offset from this host's, so that a failed probe counts as a
+# loss only if it ran while the rule was listed (lib/rule-window.py, #70).
+t0=$(date +%s.%N)
+guest_time=$(vm_ssh python3 -c 'import time; print(time.time())')
+t1=$(date +%s.%N)
+read -r clock_offset clock_error < <(python3 -c 'import sys
+t0, guest, t1 = map(float, sys.argv[1:])
+print(guest - (t0 + t1) / 2, (t1 - t0) / 2)' "$t0" "$guest_time" "$t1")
+vm_scp_to "$KVM_DIR/lib/rule-window.py" /tmp/manyfw-rule-window.py
+vm_ssh sudo sh -c "nohup python3 -I /tmp/manyfw-rule-window.py record --pattern 'saddr ${ssh_source//./\\.} .*drop' --out /var/log/manyfw-issue24/ssh-window.jsonl --seconds 90 >/dev/null 2>&1 </dev/null &"
 vm_ssh sudo sh -c 'nohup /usr/local/sbin/issue24-redacted-apply --allow-management-change /tmp/issue8-openrc-ssh-plan.json 20 /var/tmp/issue8-ssh-apply-result.json >/var/tmp/issue8-ssh-apply-run.log 2>&1 </dev/null &'
 export MANYFW_VM_SSH_CONNECT_TIMEOUT=1
-vm_ssh sudo sh -c 'nohup sh -c '\''for i in $(seq 1 55); do printf "probe=%s time=%s\\n" "$i" "$(date +%s)" >>/var/log/manyfw-issue24/ssh-window-probes.log; /usr/sbin/nft -a list table inet manyfw >>/var/log/manyfw-issue24/ssh-window-rules.log 2>&1 || true; sleep 0.5; done'\'' >/dev/null 2>&1 </dev/null &'
 ssh_lost=no
 consecutive_failures=0
+: >"$evidence/ssh-probes.jsonl"
 for attempt in $(seq 1 35); do
     # Bounded: an attempt that began just before the rule landed would stall
     # until the rollback and read as "reachable" (see vm_ssh_bounded).
+    probe_start=$(date +%s.%N)
     if vm_ssh_bounded 4 true >/dev/null 2>&1; then
+        printf '{"start": %s, "end": %s, "ok": true}\n' "$probe_start" "$(date +%s.%N)" >>"$evidence/ssh-probes.jsonl"
         consecutive_failures=0
         printf 'attempt=%s status=reachable\n' "$attempt" >>"$evidence/ssh-loss-probes.log"
     else
+        printf '{"start": %s, "end": %s, "ok": false}\n' "$probe_start" "$(date +%s.%N)" >>"$evidence/ssh-probes.jsonl"
         consecutive_failures=$((consecutive_failures + 1))
         printf 'attempt=%s status=unreachable consecutive=%s\n' \
             "$attempt" "$consecutive_failures" >>"$evidence/ssh-loss-probes.log"
@@ -426,10 +372,23 @@ done
 printf 'peer=%s\nsource=QEMU user-mode networking\n' "$ssh_source" >"$evidence/ssh-loss-observed.txt"
 ssh_restored=no
 for attempt in $(seq 1 45); do
-    if vm_ssh_bounded 5 true >/dev/null 2>&1; then ssh_restored=yes; break; fi
+    probe_start=$(date +%s.%N)
+    if vm_ssh_bounded 5 true >/dev/null 2>&1; then
+        printf '{"start": %s, "end": %s, "ok": true}\n' "$probe_start" "$(date +%s.%N)" >>"$evidence/ssh-probes.jsonl"
+        ssh_restored=yes
+        break
+    fi
+    # Failures until the rollback are losses too: the first one of the loop
+    # above can predate the first sample that listed the rule.
+    printf '{"start": %s, "end": %s, "ok": false}\n' "$probe_start" "$(date +%s.%N)" >>"$evidence/ssh-probes.jsonl"
     sleep 1
 done
 [[ "$ssh_restored" == yes ]] || die 'OpenRC recovery did not restore SSH management connectivity'
+vm_ssh sudo cat /var/log/manyfw-issue24/ssh-window.jsonl >"$evidence/ssh-window.jsonl"
+python3 -B "$KVM_DIR/lib/rule-window.py" check --window "$evidence/ssh-window.jsonl" \
+    --probes "$evidence/ssh-probes.jsonl" --offset "$clock_offset" --error "$clock_error" \
+    >"$evidence/ssh-loss-window.json" \
+    || die 'the SSH loss was not proven against the listed drop rule'
 apply_result_ready=no
 for attempt in $(seq 1 20); do
     if vm_ssh sudo test -s /var/tmp/issue8-ssh-apply-result.json >/dev/null 2>&1; then

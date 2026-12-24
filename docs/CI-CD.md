@@ -197,7 +197,7 @@ minimum as coverage grows; never lower it to make a change pass.
 
 Dispatch `compatibility.yml` manually with `kvm_suites` set to `all` or a
 comma-separated subset (`docker-discovery`, `apply-confirmation`, `planner`,
-`packet-verdicts`, `production-recovery`, `openrc-recovery`). Each suite runs
+`packet-verdicts`, `production-recovery`, `openrc-recovery`, `vps-host`). Each suite runs
 in its own `ubuntu-24.04` job (pinned: a rolling `ubuntu-latest` image once
 shipped without Ubuntu apt sources) that enables `/dev/kvm`, runs
 `tests/integration/kvm/run-suite.sh <suite> [shard]`, and uploads
@@ -283,6 +283,36 @@ Speed-ups that were measured and adopted or rejected (run 48314833973):
   delayed batch and the `docker:` source scenarios' expiry waits and 70 s
   probe are scenario semantics, not setup; they set the floor of the two
   longest shards.
+
+#### VPS host suite (#69)
+
+`vps-host` is the VPS-like evidence for host enforcement: SSH-only guests on
+which ManyFW is installed and enabled as an operator would. It has never been
+executed, and its duration is unmeasured. It always runs as its six shards
+(`core`, `boot`, `docker`, `ufw`, `firewalld`, `openrc`), one job and one fresh
+guest each, named `KVM vps-host-<shard>`, within the same 60-minute limit; the
+plan is `tests/integration/kvm/lib/vps_host_shards.py`, described in the
+[test matrix](TEST-MATRIX.md#issue-69-vps-like-host-suite-vps-host). Dispatch
+it alone with
+`gh workflow run compatibility.yml --ref <branch> -f kvm_suites=vps-host`.
+
+Each shard uploads `kvm-evidence-vps-host-<shard>-<sha>`. The
+`kvm-vps-host-evidence` job downloads them all and runs
+
+```sh
+python3 tests/integration/kvm/evidence/issue69-acceptance.py \
+  --expected-commit "$GITHUB_SHA" shard-evidence/*/
+```
+
+which fails unless every shard is present once, from the dispatched commit with
+a clean worktree and one binary per target installed in its guest, destroyed
+its guest, and passed every required scenario with unchanged foreign state. It
+runs even when a shard job failed, and keeps `kvm-receipt-vps-host-<sha>`.
+
+Locally, on an authorized KVM runner only,
+`tests/integration/kvm/run-suite.sh vps-host [shard]` runs one shard, or all six
+one after another. It needs the `x86_64-unknown-linux-musl` target for the
+`openrc` shard.
 
 ### KVM runner fallback
 

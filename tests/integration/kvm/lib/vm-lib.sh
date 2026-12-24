@@ -221,6 +221,20 @@ wait_for_guest() {
     die 'timed out waiting for the Ubuntu guest'
 }
 
+# The guest's serial port: written to serial.log, and with
+# MANYFW_VM_SERIAL_SOCKET=1 also readable and writable at serial.sock, the
+# input channel of the console scenario of suites/vps-host.sh.
+serial_args() {
+    if [[ "${MANYFW_VM_SERIAL_SOCKET:-0}" == 1 ]]; then
+        SERIAL_ARGS=(
+            -chardev "socket,id=serial0,path=$CURRENT_DIR/serial.sock,server=on,wait=off,logfile=$CURRENT_DIR/serial.log"
+            -serial chardev:serial0
+        )
+    else
+        SERIAL_ARGS=( -serial "file:$CURRENT_DIR/serial.log" )
+    fi
+}
+
 start_guest() {
     local run_id=$1
     [[ ! -e "$CURRENT_DIR" ]] || die "VM state exists at $CURRENT_DIR; run vm-down.sh first"
@@ -274,9 +288,11 @@ EOF
         -drive "file=$CURRENT_DIR/seed.iso,if=virtio,format=raw,readonly=on"
         -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22"
         -device virtio-net-pci,netdev=net0 -device virtio-rng-pci
-        -display none -serial "file:$CURRENT_DIR/serial.log"
+        -display none
         -daemonize -pidfile "$CURRENT_DIR/qemu.pid"
     )
+    serial_args
+    qemu_args+=( "${SERIAL_ARGS[@]}" )
     if [[ "${MANYFW_VM_QMP:-0}" == 1 ]]; then
         qemu_args+=( -qmp "unix:$CURRENT_DIR/qmp.sock,server=on,wait=off" )
     else
@@ -288,4 +304,76 @@ EOF
     pid=$(cat "$CURRENT_DIR/qemu.pid")
     vm_pid_matches "$pid" || die 'QEMU failed KVM/user-network isolation verification'
     wait_for_guest "$pid"
+}
+
+# An Alpine/OpenRC cloud guest (user alpine, DHCP on its one NIC, QMP), up to
+# the first SSH login; suites/openrc-recovery.sh and suites/vps-host.sh install
+# their packages on it. The caller sets MANYFW_VM_DISK_NAME, MANYFW_GUEST_USER
+# and MANYFW_VM_PRIVILEGE_COMMAND before sourcing this file.
+start_alpine_guest() {
+    local run_id=$1 port public_key pid _ ready=no
+    ensure_alpine_image
+    [[ ! -e "$CURRENT_DIR" ]] || die "guest state exists at $CURRENT_DIR; destroy it with vm-down.sh first"
+    mkdir -m 0700 -- "$CURRENT_DIR"
+    printf '%s\n' "$run_id" >"$CURRENT_DIR/run-id"
+    printf 'ManyFW disposable Alpine/OpenRC guest\n' >"$CURRENT_DIR/.manyfw-owned"
+    chmod 0600 "$CURRENT_DIR/run-id" "$CURRENT_DIR/.manyfw-owned"
+    mkdir -m 0700 -- "$CURRENT_DIR/ssh"
+    ssh-keygen -q -t ed25519 -N '' -C "manyfw-openrc-$run_id" -f "$CURRENT_DIR/ssh/id_ed25519"
+    port=$(pick_loopback_port)
+    printf '%s\n' "$port" >"$CURRENT_DIR/ssh-port"
+    public_key=$(cat "$CURRENT_DIR/ssh/id_ed25519.pub")
+    cat >"$CURRENT_DIR/meta-data" <<EOF
+instance-id: $run_id
+local-hostname: manyfw-openrc
+dsmode: local
+public-keys:
+  - $public_key
+EOF
+    cat >"$CURRENT_DIR/user-data" <<EOF
+#cloud-config
+users:
+  - name: alpine
+    lock_passwd: false
+    ssh_authorized_keys:
+      - $public_key
+ssh_pwauth: false
+EOF
+    cat >"$CURRENT_DIR/network-config" <<'EOF'
+version: 1
+config:
+  - type: physical
+    name: eth0
+    subnets:
+      - type: dhcp
+EOF
+    PATH="$VM_ROOT/tools/cloud-image-utils/root/usr/bin:$PATH" \
+        cloud-localds --network-config "$CURRENT_DIR/network-config" \
+            "$CURRENT_DIR/seed.iso" "$CURRENT_DIR/user-data" "$CURRENT_DIR/meta-data"
+    qemu-img create -f qcow2 -F qcow2 -b "$IMAGES_DIR/$ALPINE_IMAGE" \
+        "$CURRENT_DIR/$MANYFW_VM_DISK_NAME" 8G >"$CURRENT_DIR/qemu-img-create.log"
+    local -a qemu_args=(
+        qemu-system-x86_64 -machine q35,accel=kvm -cpu max,svm=off
+        -m "${MANYFW_VM_MEMORY_MB:-1024}" -smp "${MANYFW_VM_CPUS:-1}"
+        -drive "file=$CURRENT_DIR/$MANYFW_VM_DISK_NAME,if=virtio,format=qcow2"
+        -drive "file=$CURRENT_DIR/seed.iso,if=virtio,format=raw,readonly=on"
+        -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22"
+        -device virtio-net-pci,netdev=net0 -device virtio-rng-pci
+        -display none
+        -qmp "unix:$CURRENT_DIR/qmp.sock,server=on,wait=off"
+        -daemonize -pidfile "$CURRENT_DIR/qemu.pid"
+    )
+    serial_args
+    qemu_args+=( "${SERIAL_ARGS[@]}" )
+    printf '%s\n' "${qemu_args[*]}" >"$CURRENT_DIR/qemu.cmdline"
+    run_with_kvm_access "${qemu_args[@]}"
+    pid=$(cat "$CURRENT_DIR/qemu.pid")
+    vm_pid_matches "$pid" || die 'QEMU guest failed KVM/user-mode-network isolation validation'
+    # Wait for cloud-init and SSH without opening a host-facing listener.
+    for _ in $(seq 1 "$(scaled 60)"); do
+        if vm_ssh true >/dev/null 2>&1; then ready=yes; break; fi
+        vm_pid_matches "$pid" || { tail -100 "$CURRENT_DIR/serial.log" >&2; die 'Alpine guest exited during boot'; }
+        sleep 2
+    done
+    [[ "$ready" == yes ]] || { tail -100 "$CURRENT_DIR/serial.log" >&2; die 'timed out waiting for Alpine/OpenRC cloud-init'; }
 }

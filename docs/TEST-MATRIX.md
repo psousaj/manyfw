@@ -1365,12 +1365,12 @@ No claim of protection rests on the KVM rows.
 | Refusal, override, local hops, confirmation origin; simulator against the emitted v1 and v2 rules; `apply` and `confirm` wiring with a fake host and a real `FileStore` | Passed | `cargo test -p manyfw --locked --offline lockout` |
 | Dry-run refusal before the change artifact, and the listener warning | Passed | `cargo test -p manyfw --locked --offline management` |
 | KVM harness: confirmation over a second SSH connection, `--allow-management-change` in detached applies (offline contract only) | Passed | `python3 -B -m unittest discover -s tests/integration/kvm/evidence -p 'test_*.py'` |
-| Detection over OpenSSH and Dropbear, through `sudo`, IPv4, IPv6, dual-stack, `ssh.socket` | NotApplicable | Pending #69 |
-| Confirm refused from the applying session, a ControlMaster session, `tmux`/`screen` and a local hop; accepted from a new connection; refusal leaves it pending until rollback | NotApplicable | Pending #69 (the Docker packet scenario now asserts the first; not run) |
-| Lockout plan refused with ruleset unchanged and no record; override applies and the old session still cannot confirm | NotApplicable | Pending #69 |
-| `--console` on `ttyS0`, `tty1`, `hvc`; refused over SSH and under `sudo` `use_pty` | NotApplicable | Pending #69 |
-| Snapshot failure rolls back; tampered sidecar refuses | NotApplicable | Pending #69 |
-| Simulator verdicts against real new connections (v1, v2, redirect, dnat, multi-homed), systemd and OpenRC | NotApplicable | Pending #69 |
+| Detection over OpenSSH and Dropbear, through `sudo`, IPv4, IPv6, dual-stack, `ssh.socket` | NotApplicable | #69 suite written, not run: `lockout_management_detected_through_sudo` (records `ssh.socket` activation), `lockout_ipv6_management`, `lockout_dropbear_detection` |
+| Confirm refused from the applying session, a ControlMaster session, `tmux`/`screen` and a local hop; accepted from a new connection; refusal leaves it pending until rollback | NotApplicable | #69 suite written, not run: `lockout_confirm_same_session_refused`, `lockout_confirm_controlmaster_refused`, `lockout_confirm_tmux_refused`, `lockout_confirm_local_hop_refused`, `lockout_confirm_new_connection` (`screen` has no scenario) |
+| Lockout plan refused with ruleset unchanged and no record; override applies and the old session still cannot confirm | NotApplicable | #69 suite written, not run: `lockout_plan_cut_refused`, `lockout_override_old_session_refused` |
+| `--console` on `ttyS0`, `tty1`, `hvc`; refused over SSH and under `sudo` `use_pty` | NotApplicable | #69 suite written, not run: `lockout_console_serial_confirm` (`ttyS0` only), `lockout_console_over_ssh_refused`; no `tty1` or `hvc` scenario |
+| Snapshot failure rolls back; tampered sidecar refuses | NotApplicable | #69 suite written, not run: `lockout_snapshot_failure_rolls_back`, `lockout_tampered_snapshot_refused` |
+| Simulator verdicts against real new connections (v1, v2, redirect, dnat, multi-homed), systemd and OpenRC | NotApplicable | #69 suite written, not run: v2 INPUT only, through the lockout scenarios; no redirect, dnat or multi-homed scenario |
 
 ## Issue #68: boot restore, enable/disable and status (fakes only)
 
@@ -1388,11 +1388,89 @@ evidence.
 | `enable`/`disable` steps, ownership of unit files, symlinks, the lock wait, the owned-table delete | Passed | `cargo test -p manyfw --locked --offline service`; `cargo test -p manyfw --locked --offline host_state` |
 | `status` items and grading, including supervisor, `docker:` re-plan, evidence gaps and a superseded refused boot | Passed | `cargo test -p manyfw --locked --offline status` |
 | Unit and OpenRC script contents and ordering | Passed | `cargo test -p manyfw --locked --offline --test packaging_units` |
-| Reboot restore on Ubuntu 24.04, Debian 13 and Alpine | NotApplicable | Pending, #69 |
-| Ordering against nftables, netfilter-persistent, iptables, UFW and firewalld services at boot | NotApplicable | Pending, #69 |
-| Restore unit capabilities with iptables-nft and iptables-legacy | NotApplicable | Pending, #69 |
-| Reboot with Docker in both firewall modes, `docker:` sources and changed bridge ifindex | NotApplicable | Pending, #69 |
-| Reboot with NAT entries and changed host addresses | NotApplicable | Pending, #69 |
-| Reboot during preflight, checkpoint and a pending confirmation | NotApplicable | Pending, #69 |
-| Boot refusals leave the host as found | NotApplicable | Pending, #69 |
-| `enable`/`disable` lifecycle on systemd and OpenRC; ruleset unchanged across `enable` | NotApplicable | Pending, #69 |
+| Reboot restore on Ubuntu 24.04, Debian 13 and Alpine | NotApplicable | #69 suite written, not run: `boot_restore_after_reboot` (Ubuntu 24.04, Alpine); no Debian 13 guest |
+| Ordering against nftables, netfilter-persistent, iptables, UFW and firewalld services at boot | NotApplicable | #69 suite written, not run: `boot_ordering_no_cycle` (nftables, UFW, firewalld); netfilter-persistent and the iptables services have no scenario |
+| Restore unit capabilities with iptables-nft and iptables-legacy | NotApplicable | #69 suite written, not run: `boot_restore_iptables_capabilities` |
+| Reboot with Docker in both firewall modes, `docker:` sources and changed bridge ifindex | NotApplicable | #69 suite written, not run: `docker_published_allow_after_reboot`, `docker_source_after_reboot` (Docker's iptables mode only) |
+| Reboot with NAT entries and changed host addresses | NotApplicable | `boot_status_after_address_change` (written, not run) grades a changed address without a reboot; no reboot scenario with NAT entries |
+| Reboot during preflight, checkpoint and a pending confirmation | NotApplicable | #69 suite written, not run: `boot_unstarted_apply_does_not_block_restore` (Apply killed before its first change, then reboot), `boot_pending_reboot_recovery` |
+| Boot refusals leave the host as found | NotApplicable | #69 suite written, not run: `boot_refusal_foreign_table`, `boot_refusal_damaged_artifact` |
+| `enable`/`disable` lifecycle on systemd and OpenRC; ruleset unchanged across `enable` | NotApplicable | #69 suite written, not run: `boot_enable_is_read_only`, `boot_disable_removes_only_manyfw` |
+
+## Issue #69: VPS-like host suite (`vps-host`)
+
+**Written, never executed.** No guest has booted for this suite: every row
+below is `NotApplicable`, and its offline tests exercise only the plan, the
+records, the validator and the harness's host-side helpers. The first run on a
+KVM runner also has to confirm the guest assumptions the scripts mark as
+unverified.
+
+Each shard runs on its own fresh guest built from the pinned images with
+cloud-init, one NIC and SSH-only management through a forwarded port. ManyFW is
+installed as `/usr/bin/manyfw` and set up with `manyfw enable`; the harness
+removes its guest marker before the first scenario. The plan is
+`tests/integration/kvm/lib/vps_host_shards.py`.
+
+| Shard | Guest and contents |
+| --- | --- |
+| `core` | Ubuntu 24.04, no foreign manager: remote-management lockout (#67) |
+| `boot` | Ubuntu 24.04, no foreign manager: boot restore, lifecycle, status (#68) |
+| `docker` | Ubuntu 24.04 with Docker Engine: published ports, `docker:` sources, docker-sync |
+| `ufw` | Ubuntu 24.04 with UFW enabled: lifecycle, lockout and reboot beside it |
+| `firewalld` | Ubuntu 24.04 with firewalld: lifecycle, lockout and reboot beside it |
+| `openrc` | Alpine/OpenRC, no foreign manager: lifecycle, lockout and reboot |
+
+Every scenario writes one record, `records/<scenario>.json`, with the checks
+that held and the SHA-256 of the foreign firewall state (everything but
+`inet manyfw`) before and after it. A scenario is `Passed` only with at least
+one check and identical foreign state; across a reboot the order of rules
+within a chain is not compared. `evidence/issue69-acceptance.py` accepts the
+suite only with every shard from one clean commit, one binary per target and
+each guest destroyed. Every scenario is required except
+`lockout_dhcpv6_under_deny`, which is `NotApplicable` when the guest network
+answers no DHCPv6 request even with no ManyFW table.
+
+| Scenario | Shards | Status | Evidence |
+| --- | --- | --- | --- |
+| `boot_disable_removes_only_manyfw` | boot, docker, ufw, firewalld, openrc | NotApplicable | suite written, not yet executed on a KVM runner |
+| `boot_enable_is_read_only` | boot, docker, ufw, firewalld, openrc | NotApplicable | suite written, not yet executed on a KVM runner |
+| `boot_ordering_no_cycle` | boot, ufw, firewalld, openrc | NotApplicable | suite written, not yet executed on a KVM runner |
+| `boot_pending_reboot_recovery` | boot, openrc | NotApplicable | suite written, not yet executed on a KVM runner |
+| `boot_refusal_damaged_artifact` | boot | NotApplicable | suite written, not yet executed on a KVM runner |
+| `boot_refusal_foreign_table` | boot | NotApplicable | suite written, not yet executed on a KVM runner |
+| `boot_restore_after_reboot` | boot, ufw, firewalld, openrc | NotApplicable | suite written, not yet executed on a KVM runner |
+| `boot_restore_iptables_capabilities` | boot | NotApplicable | suite written, not yet executed on a KVM runner |
+| `boot_status_after_address_change` | boot | NotApplicable | suite written, not yet executed on a KVM runner |
+| `boot_status_after_flush` | boot | NotApplicable | suite written, not yet executed on a KVM runner |
+| `boot_unstarted_apply_does_not_block_restore` | boot | NotApplicable | suite written, not yet executed on a KVM runner |
+| `docker_published_allow_after_reboot` | docker | NotApplicable | suite written, not yet executed on a KVM runner |
+| `docker_source_after_reboot` | docker | NotApplicable | suite written, not yet executed on a KVM runner |
+| `docker_sync_busy_collection` | docker | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_confirm_controlmaster_refused` | core | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_confirm_local_hop_refused` | core | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_confirm_new_connection` | core, ufw, firewalld, openrc | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_confirm_same_session_refused` | core, openrc | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_confirm_tmux_refused` | core | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_console_over_ssh_refused` | core | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_console_serial_confirm` | core | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_dhcpv6_under_deny` | core | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_dropbear_detection` | openrc | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_ipv6_management` | core | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_management_detected_through_sudo` | core | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_override_old_session_refused` | core | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_plan_cut_refused` | core, openrc | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_snapshot_failure_rolls_back` | core | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_tampered_snapshot_refused` | core | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_timeout_rollback_restores_ssh` | core, ufw, firewalld, openrc | NotApplicable | suite written, not yet executed on a KVM runner |
+
+Not covered by this suite, and still open:
+
+- A Linux 6.12 or later guest: it needs a new pinned base image in
+  `lib/images.env`, with its official URL and digest reviewed. None is added.
+- Debian 13; the netfilter-persistent and iptables services; Docker's native
+  nftables mode.
+- `confirm --console` on `tty1` or `hvc`, `screen`, and simulator verdicts for
+  redirect, dnat and multi-homed hosts.
+- A reboot with NAT entries.
+- ADR-0007 section 6 items outside #69's list: the nft version gate below
+  1.0.9 and packet evidence for the newer rule shapes.

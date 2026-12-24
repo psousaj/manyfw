@@ -67,7 +67,7 @@ an owner-approved exception).
 - [x] Deny default closes INPUT for IPv4 and IPv6 (DHCPv6 client accepted)
 - [ ] Automatic lockout protection ([#67](https://github.com/psousaj/manyfw/issues/67)): implemented; KVM evidence pending in [#69](https://github.com/psousaj/manyfw/issues/69)
 - [ ] Boot restore, `enable`/`disable`/`status` ([#68](https://github.com/psousaj/manyfw/issues/68)): implemented; KVM evidence pending in [#69](https://github.com/psousaj/manyfw/issues/69)
-- [ ] VPS-like KVM evidence suite ([#69](https://github.com/psousaj/manyfw/issues/69))
+- [ ] VPS-like KVM evidence suite ([#69](https://github.com/psousaj/manyfw/issues/69)): suite written; not yet executed on a KVM runner
 
 ## v0.4.0 — Experimental Guarded Enforcement (published)
 

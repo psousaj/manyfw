@@ -1,0 +1,351 @@
+# shellcheck shell=bash
+# Lifecycle, boot restore and status scenarios of suites/vps-host.sh (#68,
+# ADR-0007 5). Reboots are QMP resets; see lib/vps_host_shards.py for which
+# guest runs each scenario.
+
+unit_state_checks() {
+    if [[ "$platform" == ubuntu ]]; then
+        groot systemctl is-enabled --quiet manyfw-recovery.service manyfw-restore.service \
+            || die 'enable did not enable the recovery and restore units'
+        groot systemctl is-active --quiet manyfw-recovery.service || die 'recovery is not running'
+        ! groot systemctl is-active --quiet manyfw-restore.service \
+            || die 'enable started the boot restore'
+    else
+        groot sh -c 'rc-update show boot | grep -q manyfw-restore && rc-update show default | grep -q manyfw-recovery' \
+            || die 'enable did not add the restore and recovery services to their runlevels'
+        groot rc-service manyfw-recovery status >/dev/null || die 'recovery is not running'
+        ! groot rc-service manyfw-restore status >/dev/null 2>&1 || die 'enable started the boot restore'
+    fi
+}
+
+scenario_boot_enable_is_read_only() {
+    groot sh -c 'rm -f /usr/local/sbin/nft; manyfw disable >/dev/null 2>&1 || true; rm -rf /var/lib/manyfw'
+    foreign_begin
+    ruleset_bytes "$scenario_dir/first-before.nft"
+    enable_manyfw first
+    ruleset_bytes "$scenario_dir/first-after.nft"
+    cmp -s "$scenario_dir/first-before.nft" "$scenario_dir/first-after.nft" \
+        || die 'enable changed the ruleset of a host with no confirmed plan'
+    unit_state_checks
+    ok 'enable installed and enabled the services and left the ruleset byte-identical'
+    policy_allow | stage_policy allow
+    apply_policy apply allow 90
+    confirm_new confirm
+    expect_confirmed confirm
+    ruleset_bytes "$scenario_dir/second-before.nft"
+    enable_manyfw second
+    ruleset_bytes "$scenario_dir/second-after.nft"
+    cmp -s "$scenario_dir/second-before.nft" "$scenario_dir/second-after.nft" \
+        || die 'enable changed the ruleset of a host with a confirmed plan'
+    unit_state_checks
+    ok 'enable after a confirmation left the ruleset byte-identical'
+}
+
+unit_time() {
+    local value
+    value=$(groot systemctl show --value -p "$2" "$1")
+    [[ "$value" =~ ^[1-9][0-9]*$ ]] || die "$1 has no $2 in this boot"
+    printf '%s\n' "$value"
+}
+
+# The restore finished before networking was configured.
+expect_restored_before_network() {
+    local finished started
+    if [[ "$platform" == ubuntu ]]; then
+        finished=$(unit_time manyfw-restore.service ExecMainExitTimestampMonotonic)
+        started=$(unit_time systemd-networkd.service ExecMainStartTimestampMonotonic)
+        note "restore exited at $finished us, systemd-networkd started at $started us"
+        ((finished <= started)) || die 'networking started before the restore finished'
+    else
+        # Unverified until a KVM run: Alpine's networking service and the
+        # rc_logger lines this reads.
+        groot cat /var/log/rc.log >"$scenario_dir/rc.log"
+        python3 -I -c 'import sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+boot = text[text.rindex("rc boot logging started"):]
+restore = boot.find("Restoring the confirmed ManyFW policy")
+network = boot.find("Starting networking")
+assert restore >= 0, "the restore did not run in the boot runlevel"
+assert network >= 0, "no networking start in rc.log"
+assert restore < network, "networking started before the restore"' "$scenario_dir/rc.log" \
+            || die 'the restore is not ordered before networking'
+    fi
+    ok 'the restore ran before networking'
+}
+
+expect_boot_restored() {
+    boot_result "$scenario_dir/boot-restore.json"
+    [[ "$(json_get "$scenario_dir/boot-restore.json" status)" == restored ]] \
+        || die "the boot restore did not restore: $(cat "$scenario_dir/boot-restore.json")"
+}
+
+scenario_boot_restore_after_reboot() {
+    confirm_baseline
+    owned_table "$scenario_dir/owned-before.json"
+    foreign_begin reboot
+    reboot_guest
+    expect_boot_restored
+    [[ "$(json_get "$scenario_dir/boot-restore.json" transaction_id)" == "$BASELINE_ID" ]] \
+        || die 'the restore used another transaction than the confirmed one'
+    owned_table "$scenario_dir/owned-after.json"
+    expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
+    ok 'the reboot restored the confirmed table'
+    expect_restored_before_network
+    expect_healthy restored
+    expect_status boot_restore.state restored
+    ok 'status is healthy and reports the restore'
+}
+
+manager_services() {
+    case "$shard" in
+        boot) echo nftables.service ;;
+        ufw) echo ufw.service ;;
+        firewalld) echo firewalld.service ;;
+    esac
+}
+
+scenario_boot_ordering_no_cycle() {
+    local service restore_start
+    confirm_baseline
+    if [[ "$shard" == boot ]]; then
+        # The distribution's service starts with `flush ruleset`; a restore
+        # ordered before it would lose its table. Its table is loaded here too
+        # so that the foreign state before and after the boot can be compared.
+        groot sh -c 'cp -p /etc/nftables.conf /etc/nftables.conf.vps-orig
+printf "%s\n" "#!/usr/sbin/nft -f" "flush ruleset" "table inet vps_nftables_service {" "  chain preserved {" "    counter" "  }" "}" >/etc/nftables.conf
+systemctl enable nftables.service
+nft add table inet vps_nftables_service
+nft add chain inet vps_nftables_service preserved
+nft add rule inet vps_nftables_service preserved counter'
+    fi
+    foreign_begin reboot
+    reboot_guest
+    expect_boot_restored
+    owned_table "$scenario_dir/owned-after.json"
+    if [[ "$platform" == ubuntu ]]; then
+        groot systemd-analyze verify /etc/systemd/system/manyfw-restore.service \
+            >"$scenario_dir/systemd-analyze-verify.txt" 2>&1 || true
+        groot systemd-analyze critical-chain manyfw-restore.service \
+            >"$scenario_dir/critical-chain.txt" 2>&1 || true
+        groot journalctl -b --no-pager -o short-monotonic >"$scenario_dir/journal.txt"
+        ! grep -qiE 'ordering cycle|dependency cycle' "$scenario_dir/journal.txt" \
+            "$scenario_dir/systemd-analyze-verify.txt" || die 'systemd reports an ordering cycle'
+        ok 'no ordering cycle in the boot journal or systemd-analyze verify'
+        restore_start=$(unit_time manyfw-restore.service ExecMainStartTimestampMonotonic)
+        for service in $(manager_services); do
+            groot systemctl is-active --quiet "$service" || die "$service did not start at boot"
+            (($(unit_time "$service" ActiveEnterTimestampMonotonic) <= restore_start)) \
+                || die "the restore started before $service was active"
+            ok "the restore started after $service"
+        done
+    else
+        expect_restored_before_network
+        ! grep -qiE 'circular|dependency cycle' "$scenario_dir/rc.log" \
+            || die 'OpenRC reports a dependency cycle'
+        ok 'no dependency cycle in rc.log'
+    fi
+    expect_restored_before_network
+    expect_healthy ordering
+    ok 'the restored table survived the other firewall services'
+}
+
+scenario_boot_pending_reboot_recovery() {
+    local pending outcome
+    confirm_baseline
+    owned_table "$scenario_dir/owned-before.json"
+    foreign_begin reboot
+    {
+        policy_allow
+        policy_rule vps-extra any host:self 8081 allow 20
+    } | stage_policy extra
+    apply_policy pending extra 300
+    pending=$APPLY_ID
+    expect_state "$pending" confirmation
+    reboot_guest
+    wait_state rolled_back 90 "$pending"
+    ok 'the transaction pending at the reboot was rolled back by recovery'
+    boot_result "$scenario_dir/boot-restore.json"
+    outcome=$(json_get "$scenario_dir/boot-restore.json" status)
+    # Recovery and the restore start in parallel: the restore either leaves the
+    # pending record to recovery, or runs after recovery finished and finds the
+    # table. It never creates one over a pending transaction.
+    [[ "$outcome" == deferred_to_recovery || "$outcome" == already_present ]] \
+        || die "the boot restore reports '$outcome' with a pending transaction"
+    ok "the boot restore left it to recovery ($outcome)"
+    owned_table "$scenario_dir/owned-after.json"
+    expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
+    ok 'the confirmed table is in force'
+}
+
+scenario_boot_unstarted_apply_does_not_block_restore() {
+    local unstarted state
+    confirm_baseline
+    owned_table "$scenario_dir/owned-before.json"
+    foreign_begin reboot
+    {
+        policy_allow
+        policy_rule vps-extra any host:self 8081 allow 20
+    } | stage_policy extra
+    groot sh -c "install -m 0755 $G/vps-nft-fault.sh /usr/local/sbin/nft
+mkdir -p /run/mfw-vps; rm -f /run/mfw-vps/hung; echo hang-unstarted >/run/mfw-vps/fault
+nohup manyfw apply -f /tmp/vps-extra.toml --experimental --timeout 60 --allow-management-change >/root/vps-unstarted.log 2>&1 </dev/null &"
+    wait_until 90 'Apply to stop before its first change' groot test -f /run/mfw-vps/hung
+    unstarted=$(groot python3 -I -c 'import glob,json
+for path in glob.glob("/var/lib/manyfw/transactions/*.json"):
+    record = json.load(open(path))
+    if record.get("state") in ("preflight", "checkpoint"):
+        print(record["plan"]["transaction_id"])')
+    [[ -n "$unstarted" && "$unstarted" != *$'\n'* ]] || die 'no single unstarted record exists'
+    # Only the boot restore may handle the record in the next boot.
+    groot systemctl disable --now manyfw-recovery.service
+    groot pkill -KILL -f 'manyfw [a]pply'
+    groot rm -f /usr/local/sbin/nft /run/mfw-vps/fault
+    state=$(record_state "$unstarted")
+    [[ "$state" == preflight || "$state" == checkpoint ]] || die "the killed Apply left state '$state'"
+    ok "Apply was killed in $state"
+    reboot_guest
+    expect_boot_restored
+    expect_state "$unstarted" failure
+    ok 'the boot restore failed the unstarted record and restored'
+    owned_table "$scenario_dir/owned-after.json"
+    expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
+    enable_manyfw recovery-again
+}
+
+expect_restore_refused() {
+    local name=$1
+    boot_result "$scenario_dir/$name-boot-restore.json"
+    [[ "$(json_get "$scenario_dir/$name-boot-restore.json" status)" == refused ]] \
+        || die "the boot restore did not refuse: $(cat "$scenario_dir/$name-boot-restore.json")"
+    [[ "$(groot systemctl is-failed manyfw-restore.service)" == failed ]] \
+        || die 'the refusing restore unit is not failed'
+    status "$name"
+    [[ "$STATUS_RC" != 0 ]] || die 'status exits 0 after a refused restore'
+    expect_status boot_restore.state refused
+    ok "$name: the restore refused and status reports it"
+}
+
+scenario_boot_refusal_foreign_table() {
+    confirm_baseline
+    groot sh -c 'cp -p /etc/nftables.conf /etc/nftables.conf.vps-orig
+printf "%s\n" "#!/usr/sbin/nft -f" "table inet manyfw {" "  chain vps_foreign {" "    counter" "  }" "}" >/etc/nftables.conf
+systemctl enable nftables.service'
+    foreign_begin reboot
+    reboot_guest
+    expect_restore_refused foreign-table
+    groot /usr/sbin/nft --json list table inet manyfw >"$scenario_dir/foreign-manyfw.json"
+    python3 -I -c 'import json,sys
+objects = json.load(open(sys.argv[1]))["nftables"]
+assert [o["chain"]["name"] for o in objects if "chain" in o] == ["vps_foreign"], objects
+assert len([o for o in objects if "rule" in o]) == 1, objects
+assert "comment" not in next(o["table"] for o in objects if "table" in o), objects' \
+        "$scenario_dir/foreign-manyfw.json" || die 'the foreign inet manyfw table was not left as found'
+    ok 'the foreign inet manyfw table is as nftables.service loaded it'
+}
+
+scenario_boot_refusal_damaged_artifact() {
+    local artifact
+    confirm_baseline
+    owned_table "$scenario_dir/owned-before.json"
+    foreign_begin reboot
+    artifact="/var/lib/manyfw/transactions/$(python3 -c 'import sys; print(sys.argv[1].encode().hex())' "$BASELINE_ID").artifact.json"
+    groot cp -p "$artifact" /root/vps-artifact
+    groot python3 -I -c 'import json,sys
+path = sys.argv[1]
+artifact = json.load(open(path))
+assert "manyfw-rule-v1-" in artifact["document"]
+artifact["document"] = artifact["document"].replace("manyfw-rule-v1-", "manyfw-rule-v1-x", 1)
+open(path, "w").write(json.dumps(artifact))' "$artifact"
+    reboot_guest
+    expect_restore_refused damaged-artifact
+    expect_no_owned_table
+    ok 'the host was left without a ManyFW table'
+    groot cp -p /root/vps-artifact "$artifact"
+    reboot_guest
+    expect_boot_restored
+    owned_table "$scenario_dir/owned-after.json"
+    expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
+    ok 'with the artifact intact again the next boot restores'
+}
+
+scenario_boot_status_after_flush() {
+    confirm_baseline
+    expect_healthy before
+    ok 'status is healthy before the flush'
+    groot /usr/sbin/nft flush ruleset
+    # The flush is the scenario's own change: what status must not alter.
+    foreign_begin
+    status flushed
+    [[ "$STATUS_RC" != 0 ]] || die 'status exits 0 after a flush'
+    expect_status overall degraded
+    expect_status owned_table.state missing
+    ok 'status reports the missing table as degraded and exits non-zero'
+}
+
+scenario_boot_status_after_address_change() {
+    reset_manyfw
+    {
+        policy_allow
+        printf '[[nat]]\nid = "vps-redirect"\nchain = "dstnat"\naction = "redirect"\nsource = "cidr:198.18.51.0/24"\ndestination = "host:self"\nprotocol = "tcp"\nports = [18202]\nto_port = 18203\npriority = 10\n'
+    } | stage_policy nat
+    apply_policy apply nat 90
+    confirm_new confirm
+    expect_confirmed confirm
+    foreign_begin
+    expect_healthy before
+    expect_status nat_host_addresses.state current
+    groot sh -c 'ip link add mfw-addr type dummy && ip address add 192.0.2.77/32 dev mfw-addr && ip link set mfw-addr up'
+    status changed
+    [[ "$STATUS_RC" != 0 ]] || die 'status exits 0 after an address change'
+    expect_status overall degraded
+    expect_status nat_host_addresses.state changed
+    ok 'a new host address grades status degraded and exits non-zero'
+    groot ip link delete mfw-addr
+    expect_healthy restored
+    ok 'status is healthy again without the address'
+}
+
+scenario_boot_restore_iptables_capabilities() {
+    confirm_baseline
+    owned_table "$scenario_dir/owned-before.json"
+    groot sh -c "mkdir -p /etc/mfw-vps && touch /etc/mfw-vps/iptables && sh $G/vps-boot-state.sh foreign"
+    foreign_begin reboot
+    reboot_guest
+    groot iptables -C INPUT -p tcp --dport 18099 -j ACCEPT || die 'the iptables-nft rule is absent'
+    groot iptables-legacy -C INPUT -p tcp --dport 18098 -j ACCEPT \
+        || die 'the iptables-legacy rule is absent'
+    groot journalctl -b -u manyfw-restore.service --no-pager >"$scenario_dir/restore-journal.txt"
+    expect_boot_restored
+    owned_table "$scenario_dir/owned-after.json"
+    expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
+    ok 'the restore unit read both iptables backends and restored'
+}
+
+# Unit enablement of everything but ManyFW.
+foreign_units() {
+    if [[ "$platform" == ubuntu ]]; then
+        groot sh -c "systemctl list-unit-files --no-legend --no-pager | grep -v '^manyfw-' | awk '{print \$1, \$2}'" >"$1"
+    else
+        groot sh -c "rc-update show -v | grep -v manyfw-; ls /etc/init.d | grep -v manyfw-" >"$1"
+    fi
+}
+
+scenario_boot_disable_removes_only_manyfw() {
+    local directory
+    confirm_baseline
+    foreign_begin
+    foreign_units "$scenario_dir/units-before.txt"
+    groot manyfw disable >"$scenario_dir/disable.json" 2>"$scenario_dir/disable.err" \
+        || die "manyfw disable failed: $(tail -1 "$scenario_dir/disable.err")"
+    directory=/etc/systemd/system
+    [[ "$platform" == ubuntu ]] || directory=/etc/init.d
+    [[ -z "$(groot sh -c "ls -1 $directory | grep '^manyfw-' || true")" ]] \
+        || die 'disable left ManyFW unit files'
+    expect_no_owned_table
+    groot test -d /var/lib/manyfw/transactions || die 'disable removed the transaction history'
+    ok 'disable removed the ManyFW units and table and kept its history'
+    foreign_units "$scenario_dir/units-after.txt"
+    cmp -s "$scenario_dir/units-before.txt" "$scenario_dir/units-after.txt" \
+        || die 'disable changed other services'
+    ok 'other services are unchanged'
+}

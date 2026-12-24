@@ -12,8 +12,9 @@ on:
         description: >-
           Disposable-KVM suites to run on GitHub-hosted runners: "all" or a
           comma-separated subset of docker-discovery, apply-confirmation,
-          planner, packet-verdicts, production-recovery, openrc-recovery.
-          production-recovery always runs as all of its parallel shards.
+          planner, packet-verdicts, production-recovery, openrc-recovery,
+          vps-host. production-recovery and vps-host always run as all of
+          their parallel shards.
         required: false
         type: string
   schedule:
@@ -33,6 +34,7 @@ jobs:
     outputs:
       kvm_matrix: ${{ steps.kvm.outputs.matrix }}
       production_recovery: ${{ steps.kvm.outputs.production_recovery }}
+      vps_host: ${{ steps.kvm.outputs.vps_host }}
     steps:
       # The shard plan of the production recovery suite lives in the repository
       # (tests/integration/kvm/lib/production_recovery_shards.py): the suite, this
@@ -44,7 +46,7 @@ jobs:
           KVM_SUITES: ${{ inputs.kvm_suites }}
         run: |
           set -euo pipefail
-          known=(docker-discovery apply-confirmation planner packet-verdicts production-recovery openrc-recovery)
+          known=(docker-discovery apply-confirmation planner packet-verdicts production-recovery openrc-recovery vps-host)
           requested=()
           if [[ "$KVM_SUITES" == all ]]; then
             requested=("${known[@]}")
@@ -56,13 +58,19 @@ jobs:
               requested+=("$item")
             done
           fi
-          # One matrix entry per suite, and one per shard for production-recovery.
+          # One matrix entry per suite, and one per shard for production-recovery
+          # and vps-host.
           matrix=$(python3 -B tests/integration/kvm/lib/production_recovery_shards.py matrix "${requested[@]}")
           printf 'matrix=%s\n' "$matrix" >>"$GITHUB_OUTPUT"
           if [[ " ${requested[*]:-} " == *" production-recovery "* ]]; then
             echo 'production_recovery=true' >>"$GITHUB_OUTPUT"
           else
             echo 'production_recovery=false' >>"$GITHUB_OUTPUT"
+          fi
+          if [[ " ${requested[*]:-} " == *" vps-host "* ]]; then
+            echo 'vps_host=true' >>"$GITHUB_OUTPUT"
+          else
+            echo 'vps_host=false' >>"$GITHUB_OUTPUT"
           fi
 
   build:
@@ -284,10 +292,10 @@ jobs:
     # ephemeral VMs; every firewall mutation happens inside the nested
     # disposable QEMU/KVM guest each suite creates. Manual dispatch only.
     #
-    # production-recovery is one job per shard (see docs/CI-CD.md): each shard
-    # runs a fixed part of the suite on its own fresh guest, so none repeats
-    # another's scenarios or shares its state, and the gate job below accepts
-    # the suite only when every shard's evidence is present and passed.
+    # production-recovery and vps-host are one job per shard (see
+    # docs/CI-CD.md): each shard runs a fixed part of its suite on its own fresh
+    # guest, sharing no state with another, and the gate jobs below accept a
+    # suite only when every shard's evidence is present and passed.
     name: KVM ${{ matrix.job }}
     needs: [validate-inputs, kvm-images]
     if: github.event_name == 'workflow_dispatch' && inputs.kvm_suites != ''
@@ -382,4 +390,41 @@ jobs:
         with:
           name: kvm-receipt-production-recovery-${{ github.sha }}
           path: production-recovery-receipt.json
+          if-no-files-found: ignore
+
+  kvm-vps-host-evidence:
+    # The VPS host suite (#69) is accepted only as the union of its shards:
+    # every shard's evidence present, from this commit and one binary per
+    # target, each guest destroyed and every required scenario Passed.
+    name: KVM vps-host evidence (all shards)
+    needs: [validate-inputs, kvm-suites]
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.kvm_suites != '' && needs.validate-inputs.outputs.vps_host == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4
+        with:
+          pattern: kvm-evidence-vps-host-*-${{ github.sha }}
+          path: shard-evidence
+      - name: Require the evidence of every shard from this commit
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          shards=(shard-evidence/*/)
+          if (( ${#shards[@]} == 0 )); then
+            echo '::error::no VPS host shard evidence was uploaded'
+            exit 1
+          fi
+          python3 -B tests/integration/kvm/evidence/issue69-acceptance.py \
+            --expected-commit "$GITHUB_SHA" "${shards[@]}" \
+            | tee vps-host-receipt.json
+      - name: Keep the receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+        with:
+          name: kvm-receipt-vps-host-${{ github.sha }}
+          path: vps-host-receipt.json
           if-no-files-found: ignore
