@@ -27,6 +27,19 @@ not_applicable() {
 
 # vm_ssh replaces a leading `sudo` with doas on Alpine.
 groot() { vm_ssh sudo "$@"; }
+systemd_guest() { [[ "$platform" != alpine ]]; }
+# A guest command that must fail. A transport failure (ssh 255, a timeout, a
+# command that could not run) is not the command failing: a bare `! groot ...`
+# would take it for one and pass.
+guest_fails() {
+    local status=0
+    "$@" || status=$?
+    case $status in
+        0) return 1 ;;
+        124 | 126 | 127 | 137 | 255) die "cannot tell whether this failed (status $status): $*" ;;
+    esac
+    return 0
+}
 now() { date +%s.%N; }
 json_get() {
     # json_get FILE KEY[.KEY...]
@@ -39,35 +52,59 @@ print(value if isinstance(value, str) else json.dumps(value))' "$1" "$2"
 
 # --- waiting, always bounded -------------------------------------------------
 
+# Bounds are wall-clock: counting attempts would multiply the time one attempt
+# takes (10 s against a silent guest) by the number of attempts.
 wait_ssh() {
-    local _
-    for _ in $(seq 1 "$(scaled 60)"); do
+    local deadline=$((SECONDS + $(scaled 120)))
+    while :; do
         vm_ssh_bounded 10 true >/dev/null 2>&1 && return 0
+        ((SECONDS < deadline)) || return 1
         sleep 1
     done
-    return 1
+}
+
+# try_until SECONDS COMMAND...: 1 when it never succeeded.
+try_until() {
+    local deadline=$((SECONDS + $(scaled "$1")))
+    shift
+    while :; do
+        "$@" >/dev/null 2>&1 && return 0
+        ((SECONDS < deadline)) || return 1
+        sleep 1
+    done
 }
 
 # wait_until SECONDS DESCRIPTION COMMAND...
 wait_until() {
-    local seconds=$1 what=$2 _
+    local seconds=$1 what=$2
     shift 2
-    for _ in $(seq 1 "$(scaled "$seconds")"); do
-        "$@" >/dev/null 2>&1 && return 0
-        sleep 1
-    done
-    die "timed out waiting for $what"
+    try_until "$seconds" "$@" || die "timed out waiting for $what"
 }
 
 boot_id() { vm_ssh_bounded 10 cat /proc/sys/kernel/random/boot_id; }
 
+systemd_booted() {
+    local state
+    state=$(vm_ssh sh -c "timeout $(scaled 60) systemctl is-system-running --wait; true") || return 1
+    [[ -z "${scenario_dir:-}" ]] || printf '%s\n' "$state" >"$scenario_dir/system-state.txt"
+    [[ "$state" == running || "$state" == degraded ]]
+}
+
+# The default runlevel is current, nothing is starting, and the openrc process
+# that runs it has ended: between two services `starting` is briefly empty.
+openrc_booted() {
+    vm_ssh sh -c '[ "$(cat /run/openrc/softlevel)" = default ] && [ -z "$(ls -A /run/openrc/starting 2>/dev/null)" ] && ! pidof openrc >/dev/null'
+}
+
 # A power-cycle through QMP: guest writes are synced first.
 reboot_guest() {
-    local old new='' _ state
+    local old new='' deadline
     groot sync
-    old=$(boot_id)
-    python3 -B "$KVM_DIR/lib/qmp-reset.py" "$CURRENT_DIR/qmp.sock" >>"$evidence/qmp-reset.log"
-    for _ in $(seq 1 "$(scaled 150)"); do
+    old=$(boot_id) || die 'cannot read the boot ID before the reset'
+    python3 -B "$KVM_DIR/lib/qmp-reset.py" "$CURRENT_DIR/qmp.sock" >>"$evidence/qmp-reset.log" \
+        || die 'QMP refused the reset'
+    deadline=$((SECONDS + $(scaled 150)))
+    while ((SECONDS < deadline)); do
         new=$(boot_id 2>/dev/null || true)
         [[ -n "$new" && "$new" != "$old" ]] && break
         sleep 2
@@ -77,13 +114,10 @@ reboot_guest() {
         die 'the guest did not come back with a new boot ID after the reset'
     fi
     # Wait for the boot to finish: the services under test start during it.
-    if [[ "$platform" == ubuntu ]]; then
-        state=$(vm_ssh sh -c "timeout $(scaled 120) systemctl is-system-running --wait; true")
-        [[ "$state" == running || "$state" == degraded ]] \
-            || die "systemd did not finish booting (state: $state)"
+    if systemd_guest; then
+        wait_until 180 'systemd to finish booting (see system-state.txt)' systemd_booted
     else
-        wait_until 60 'OpenRC to finish the default runlevel' vm_ssh sh -c \
-            '[ "$(cat /run/openrc/softlevel)" = default ] && [ -z "$(ls -A /run/openrc/starting 2>/dev/null)" ]'
+        wait_until 120 'OpenRC to finish the default runlevel' openrc_booted
     fi
     wait_ssh || die 'SSH did not stay reachable after the reboot'
 }
@@ -131,7 +165,7 @@ policy_cut() {
 # stage_policy NAME <<<TEXT: records it and copies it to the guest.
 stage_policy() {
     cat >"$scenario_dir/$1.toml"
-    vm_scp_to "$scenario_dir/$1.toml" "/tmp/vps-$1.toml" >/dev/null
+    vm_scp_to "$scenario_dir/$1.toml" "/var/tmp/vps-$1.toml" >/dev/null
 }
 
 # --- apply and confirm -------------------------------------------------------
@@ -143,7 +177,7 @@ session() {
     if [[ "$mode" != confirm ]]; then
         local policy=$1 timeout=$2
         shift 2
-        set -- "/tmp/vps-$policy.toml" "$timeout" "$@"
+        set -- "/var/tmp/vps-$policy.toml" "$timeout" "$@"
     fi
     groot env "MFW_PRIV=$PRIV" "MFW_USER=$GUEST_USER" "$G/vps-session.sh" "$mode" "$@"
 }
@@ -152,7 +186,7 @@ session() {
 fetch_session() {
     local name=$1 file
     for file in apply.rc apply.json apply.err confirm.rc confirm.out confirm.err \
-        old.rc old.out old.err alternative.log disable.log; do
+        old.rc old.out old.err alternative.log disable.log dry.rc dry.json dry.err; do
         groot cat "$SESSION/$file" >"$scenario_dir/$name-$file" 2>/dev/null \
             || rm -f -- "$scenario_dir/$name-$file"
     done
@@ -240,8 +274,10 @@ expect_state() {
     [[ "$state" == "$2" ]] || die "transaction $1 is '$state', expected '$2'"
 }
 
-# An allow-only policy, applied and confirmed from a new connection.
+# An allow-only policy, applied and confirmed from a new connection. It starts
+# from a clean state, whatever an earlier failed scenario left.
 confirm_baseline() {
+    reset_manyfw
     policy_allow | stage_policy baseline
     apply_policy baseline baseline 90
     confirm_new baseline
@@ -283,8 +319,9 @@ expect_same_owned_table() {
     cmp -s "$1" "$2" || die "the owned table differs: $(diff "$1" "$2" | head -20 | tr '\n' ' ')"
 }
 expect_no_owned_table() {
-    ! groot /usr/sbin/nft list table inet manyfw >/dev/null 2>&1 \
-        || die 'an inet manyfw table is present'
+    local tables
+    tables=$(groot /usr/sbin/nft list tables) || die 'cannot list the nftables tables'
+    ! grep -qx 'table inet manyfw' <<<"$tables" || die 'an inet manyfw table is present'
 }
 
 # The whole ruleset without counters, byte for byte.
@@ -318,4 +355,13 @@ expect_healthy() {
 
 boot_result() {
     groot cat /var/lib/manyfw/boot-restore.json >"$1" || die 'there is no boot restore result'
+}
+
+# --- guest services of a scenario --------------------------------------------
+
+listening() { [[ -n "$(groot ss -Hltn "sport = :$1")" ]]; }
+# A TCP server on PORT answering "ok", until the next boot or the cleanup.
+start_listener() {
+    groot sh -c "nohup python3 -I $G/vps-listen.py $1 >/dev/null 2>&1 </dev/null &"
+    wait_until 30 "the harness listener on port $1" listening "$1"
 }

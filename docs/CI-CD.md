@@ -288,9 +288,11 @@ Speed-ups that were measured and adopted or rejected (run 48314833973):
 
 `vps-host` is the VPS-like evidence for host enforcement: SSH-only guests on
 which ManyFW is installed and enabled as an operator would. It has never been
-executed, and its duration is unmeasured. It always runs as its six shards
-(`core`, `boot`, `docker`, `ufw`, `firewalld`, `openrc`), one job and one fresh
-guest each, named `KVM vps-host-<shard>`, within the same 60-minute limit; the
+executed, and its duration is unmeasured. It always runs as its eleven
+shards (`core`, `boot`, `console`, `nat`, `docker`, `docker-nft`, `debian`, `ufw`, `firewalld`,
+`persistent`, `openrc`), one job and one fresh guest each, named
+`KVM vps-host-<shard>`, within the same 60-minute limit; the image cache key
+covers the Ubuntu, Alpine and Debian pins of `lib/images.env`. The
 plan is `tests/integration/kvm/lib/vps_host_shards.py`, described in the
 [test matrix](TEST-MATRIX.md#issue-69-vps-like-host-suite-vps-host). Dispatch
 it alone with
@@ -310,7 +312,7 @@ its guest, and passed every required scenario with unchanged foreign state. It
 runs even when a shard job failed, and keeps `kvm-receipt-vps-host-<sha>`.
 
 Locally, on an authorized KVM runner only,
-`tests/integration/kvm/run-suite.sh vps-host [shard]` runs one shard, or all six
+`tests/integration/kvm/run-suite.sh vps-host [shard]` runs one shard, or all eleven
 one after another. It needs the `x86_64-unknown-linux-musl` target for the
 `openrc` shard.
 

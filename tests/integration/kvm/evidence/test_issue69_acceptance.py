@@ -131,7 +131,7 @@ class AcceptanceTests(unittest.TestCase):
         self.assert_blocked("gate and record disagree")
 
     def test_not_applicable_blocks_a_required_scenario(self):
-        self.build(core={"scenarios": {
+        self.build(console={"scenarios": {
             "lockout_console_serial_confirm": {"code": 77, "reason": "no console"}}})
         self.assert_blocked("required scenario is NotApplicable: lockout_console_serial_confirm")
 
@@ -141,6 +141,23 @@ class AcceptanceTests(unittest.TestCase):
         receipt = self.receipt()
         self.assertTrue(receipt["evidence_gates_passed"], receipt)
         self.assertEqual(receipt["not_applicable"], ["core/lockout_dhcpv6_under_deny"])
+
+    def test_every_scenario_of_every_shard_is_required_unless_declared_optional(self):
+        for shard, entry in plan.SHARDS.items():
+            for name in entry["scenarios"]:
+                with self.subTest(shard=shard, scenario=name):
+                    base = self.base / f"{shard}-{name}"
+                    root = write_shard(base, shard, scenarios={
+                        name: {"code": 77, "reason": "could not run"}})
+                    if name in plan.OPTIONAL:
+                        self.assertEqual(acceptance.check_shard(root)[1][name], "NotApplicable")
+                    else:
+                        with self.assertRaisesRegex(ValueError, f"NotApplicable: {name}"):
+                            acceptance.check_shard(root)
+                    shutil.rmtree(base)
+
+    def test_only_the_dhcpv6_probe_is_optional(self):
+        self.assertEqual(list(plan.OPTIONAL), ["lockout_dhcpv6_under_deny"])
 
     def test_another_commit_blocks(self):
         self.build()

@@ -24,6 +24,7 @@ def _shard(platform, manager, scenarios):
     return {
         "platform": platform,
         "manager": manager,
+        # Debian runs the same glibc build as Ubuntu.
         "target": ALPINE if platform == "alpine" else UBUNTU,
         "scenarios": tuple(scenarios),
     }
@@ -48,16 +49,17 @@ SHARDS = {
         "lockout_confirm_same_session_refused",
         "lockout_confirm_controlmaster_refused",
         "lockout_confirm_tmux_refused",
+        "lockout_confirm_screen_refused",
         "lockout_confirm_local_hop_refused",
         "lockout_plan_cut_refused",
         "lockout_override_old_session_refused",
-        "lockout_console_over_ssh_refused",
-        "lockout_console_serial_confirm",
         "lockout_timeout_rollback_restores_ssh",
         "lockout_ipv6_management",
         "lockout_dhcpv6_under_deny",
         "lockout_snapshot_failure_rolls_back",
         "lockout_tampered_snapshot_refused",
+        "lockout_nft_older_than_minimum_refused",
+        "lockout_confirm_sigkill_keeps_pending",
     )),
     # Ubuntu 24.04, no foreign manager: boot, lifecycle and status (#68).
     "boot": _shard("ubuntu", "none", (
@@ -73,15 +75,62 @@ SHARDS = {
         "boot_restore_iptables_capabilities",
         "boot_disable_removes_only_manyfw",
     )),
+    # Ubuntu 24.04 with a virtio console added: `confirm --console` on ttyS0,
+    # tty1 and hvc0. Apart from core: long deadlines and the most guest
+    # behaviour no run has confirmed.
+    "console": _shard("ubuntu", "none", (
+        "boot_enable_is_read_only",
+        "lockout_console_over_ssh_refused",
+        "lockout_console_serial_confirm",
+        "lockout_console_tty1_confirm",
+        "lockout_console_hvc_confirm",
+        "boot_disable_removes_only_manyfw",
+    )),
+    # Ubuntu 24.04, no foreign manager: the lockout simulator against real
+    # connections, and NAT entries across reboots.
+    "nat": _shard("ubuntu", "none", (
+        "boot_enable_is_read_only",
+        "lockout_simulator_redirect_port_kept",
+        "lockout_simulator_redirect_port_moved",
+        "lockout_simulator_dnat_local",
+        "lockout_simulator_dnat_diverted",
+        "lockout_simulator_multihomed",
+        "boot_nat_restore_after_reboot",
+        "boot_nat_restore_after_address_change",
+        "boot_disable_removes_only_manyfw",
+    )),
     "docker": _shard("ubuntu", "docker", (
         "boot_enable_is_read_only",
         "docker_published_allow_after_reboot",
-        "docker_source_after_reboot",
+        "docker_source_refilled_after_reboot",
+        "docker_source_replan_after_recreate",
         "docker_sync_busy_collection",
+        "boot_disable_removes_only_manyfw",
+    )),
+    # Docker's native nftables backend instead of the iptables one.
+    "docker-nft": _shard("ubuntu", "docker-nftables", (
+        "boot_enable_is_read_only",
+        "docker_published_allow_after_reboot",
+        "boot_disable_removes_only_manyfw",
+    )),
+    # Debian 13 (kernel 6.12) with Docker Engine: the core lifecycle, and the
+    # `create element` batch of docker-sync.
+    "debian": _shard("debian", "docker", (
+        "boot_enable_is_read_only",
+        "debian_kernel_and_nft_versions",
+        "lockout_confirm_new_connection",
+        "lockout_confirm_same_session_refused",
+        "lockout_plan_cut_refused",
+        "lockout_timeout_rollback_restores_ssh",
+        "boot_restore_after_reboot",
+        "boot_ordering_no_cycle",
+        "debian_docker_source_create_element",
         "boot_disable_removes_only_manyfw",
     )),
     "ufw": _shard("ubuntu", "ufw", MANAGER_SCENARIOS),
     "firewalld": _shard("ubuntu", "firewalld", MANAGER_SCENARIOS),
+    # netfilter-persistent, with stand-ins for iptables/ip6tables.service.
+    "persistent": _shard("ubuntu", "iptables-persistent", MANAGER_SCENARIOS),
     # Alpine/OpenRC, no foreign manager: lifecycle, lockout and reboot.
     "openrc": _shard("alpine", "none", (
         "boot_enable_is_read_only",

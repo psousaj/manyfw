@@ -108,8 +108,15 @@ executed yet; see the
 [test matrix](../../docs/TEST-MATRIX.md#issue-69-vps-like-host-suite-vps-host).
 
 - Shards and scenarios: `kvm/lib/vps_host_shards.py`. Each scenario is a
-  `scenario_<name>` function in `kvm/lib/vps-{lockout,boot,docker}.sh`; add it
-  to both, or the offline contract fails.
+  `scenario_<name>` function in `kvm/lib/vps-{lockout,boot,docker,nat}.sh`; add
+  it to both, or the offline contract fails.
+- Guests: the pinned Ubuntu, Debian 13 and Alpine images of `kvm/lib/images.env`.
+  The `console` guest also has a virtio console (`hvc0`); its `tty1` scenario types
+  on the VM keyboard through QMP (`kvm/lib/qmp-type.py`).
+- A guest command that must fail goes through `guest_fails`, never a bare
+  `! groot ...`, which an SSH failure would satisfy. Bound every wait with
+  `wait_until` or `try_until`. Stage files that must survive a reboot outside
+  `/tmp`.
 - A scenario runs in its own `set -e` subshell, records what held with `ok`,
   and takes the foreign state with `foreign_begin`. A failure does not stop the
   others.

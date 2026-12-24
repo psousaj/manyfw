@@ -4,9 +4,11 @@
 #
 # Usage: vps-session.sh MODE [POLICY TIMEOUT [apply flags...]]
 #   apply     apply only.
+#   dry       `apply --dry-run` only, leaving dry.rc, dry.json and dry.err.
 #   same      apply, then confirm from this same session.
 #   console   apply, then `confirm --console` from this same session.
 #   tmux      apply, then confirm inside a tmux session started from this one.
+#   screen    apply, then confirm inside a screen session started from this one.
 #   hop       apply, then confirm over `ssh localhost` from this session.
 #   override  apply a plan that cuts this session's address, confirm here (old.*),
 #             then confirm and disable over new connections from the netns client.
@@ -44,6 +46,12 @@ timeout=$2
 shift 2
 rm -rf "$dir"
 mkdir -p "$dir"
+if [ "$mode" = dry ]; then
+    manyfw apply -f "$policy" --experimental --dry-run --timeout "$timeout" "$@" \
+        >"$dir/dry.json" 2>"$dir/dry.err"
+    echo $? >"$dir/dry.rc"
+    exit 0
+fi
 manyfw apply -f "$policy" --experimental --timeout "$timeout" "$@" \
     >"$dir/apply.json" 2>"$dir/apply.err"
 rc=$?
@@ -64,20 +72,30 @@ with open(directory + "/apply.json", "w", encoding="utf-8") as sink:
     json.dump(report, sink, indent=2)
 PY
 
+# A command for a detached terminal session, which outlives this script.
+detached="manyfw confirm $(cat "$dir/id") <$dir/token >$dir/confirm.out 2>$dir/confirm.err; echo \$? >$dir/confirm.rc"
+
+await_confirm() {
+    i=0
+    while [ ! -s "$dir/confirm.rc" ] && [ "$i" -lt 600 ]; do
+        i=$((i + 1))
+        sleep 0.2
+    done
+}
+
 case $mode in
     apply) ;;
     same) confirm confirm ;;
     console) confirm confirm --console ;;
     tmux)
         tmux -L mfw-vps kill-server >/dev/null 2>&1
-        tmux -L mfw-vps new-session -d \
-            "manyfw confirm $(cat "$dir/id") <$dir/token >$dir/confirm.out 2>$dir/confirm.err; echo \$? >$dir/confirm.rc" \
-            || exit 1
-        i=0
-        while [ ! -s "$dir/confirm.rc" ] && [ "$i" -lt 150 ]; do
-            i=$((i + 1))
-            sleep 0.2
-        done
+        tmux -L mfw-vps new-session -d "$detached" || exit 1
+        await_confirm
+        ;;
+    screen)
+        screen -S mfw-vps -X quit >/dev/null 2>&1
+        screen -S mfw-vps -dm sh -c "$detached" || exit 1
+        await_confirm
         ;;
     hop)
         ssh -i "/home/$MFW_USER/.ssh/mfw-vps" -o BatchMode=yes -o StrictHostKeyChecking=no \

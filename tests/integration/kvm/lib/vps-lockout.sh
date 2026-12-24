@@ -28,7 +28,7 @@ scenario_lockout_management_detected_through_sudo() {
     reset_manyfw
     foreign_begin
     policy_allow | stage_policy allow
-    connection=$(vm_ssh sh -c 'printf "%s\n" "$SSH_CONNECTION"; "$0" env "MFW_PRIV=$0" "MFW_USER=$1" /usr/local/lib/mfw-vps/vps-session.sh apply /tmp/vps-allow.toml 90' \
+    connection=$(vm_ssh sh -c 'printf "%s\n" "$SSH_CONNECTION"; "$0" env "MFW_PRIV=$0" "MFW_USER=$1" /usr/local/lib/mfw-vps/vps-session.sh apply /var/tmp/vps-allow.toml 90' \
         "$PRIV" "$GUEST_USER")
     expect_applied apply
     client=$(awk 'NR == 1 {print $1 ":" $2}' <<<"$connection")
@@ -84,6 +84,16 @@ scenario_lockout_confirm_tmux_refused() {
     policy_allow | stage_policy allow
     session tmux allow 45
     expect_refused_then_rolled_back tmux 'no connection this command runs over was found'
+}
+
+# screen's server detaches like tmux's: the confirm has no inbound socket
+# among its ancestors.
+scenario_lockout_confirm_screen_refused() {
+    reset_manyfw
+    foreign_begin
+    policy_allow | stage_policy allow
+    session screen allow 45
+    expect_refused_then_rolled_back screen 'no connection this command runs over was found'
 }
 
 scenario_lockout_confirm_local_hop_refused() {
@@ -157,17 +167,10 @@ scenario_lockout_console_over_ssh_refused() {
     ok 'a plain confirm from a new connection was accepted'
 }
 
-# Drives the real serial console (QEMU chardev socket). Unverified until a KVM
-# run: ttyS0 getty, root login once it has a password, and `Defaults use_pty`
-# giving sudo's command a pseudo-terminal.
-scenario_lockout_console_serial_confirm() {
-    local password
-    [[ -S "$CURRENT_DIR/serial.sock" ]] || die 'the guest has no serial input channel'
-    reset_manyfw
-    foreign_begin
-    password=$(python3 -c 'import secrets; print(secrets.token_hex(12))')
-    (umask 077 && printf '%s\n' "$password" >"$CURRENT_DIR/console-password")
-    printf 'root:%s\n' "$password" | groot chpasswd
+# The operator's console session, run as root on a real console device: first
+# `confirm --console` under sudo's use_pty (a pseudo-terminal: refused), then
+# as root directly (accepted). It leaves old.* and confirm.* in the session.
+stage_console_script() {
     groot sh -c 'mkdir -p /run/mfw-vps && cat >/run/mfw-vps/console.sh' <<'GUEST'
 d=/run/mfw-vps/session
 id=$(cat "$d/id")
@@ -182,21 +185,195 @@ rc=$?
 echo "$rc" >"$d/confirm.rc"
 exit "$rc"
 GUEST
-    policy_allow | stage_policy allow
-    apply_policy apply allow 240
-    python3 -B "$KVM_DIR/lib/serial-console.py" "$CURRENT_DIR/serial.sock" \
-        "$CURRENT_DIR/console-password" /run/mfw-vps/console.sh "$(scaled 30)" \
-        >"$scenario_dir/console-transcript.log" || note "console script exit status $?"
+}
+
+# Gives root a random password, kept in the guest state directory only.
+set_console_password() {
+    local password
+    password=$(python3 -c 'import secrets; print(secrets.token_hex(12))')
+    (umask 077 && printf '%s\n' "$password" >"$CURRENT_DIR/console-password")
+    printf 'root:%s\n' "$password" | groot chpasswd
+}
+
+# expect_console_confirmed DEVICE, after the console script ran.
+expect_console_confirmed() {
+    local device=$1
     fetch_session console
     note "console terminal: $(groot cat "$SESSION/console.tty")"
-    [[ "$(groot cat "$SESSION/console.tty")" == /dev/ttyS0 ]] \
-        || die 'the login was not on the serial console'
+    [[ "$(groot cat "$SESSION/console.tty")" == "$device" ]] || die "the login was not on $device"
     expect_refused_confirm console 'controlling terminal that is a console device' old
-    ok 'confirm --console under sudo use_pty on the console was refused'
+    ok "confirm --console under sudo use_pty on $device was refused"
     [[ "$(session_rc console confirm)" == 0 ]] \
-        || die "confirm --console was refused on the serial console: $(tail -1 "$scenario_dir/console-confirm.err")"
+        || die "confirm --console was refused on $device: $(tail -1 "$scenario_dir/console-confirm.err")"
     wait_state confirmed 15 "$APPLY_ID"
-    ok 'confirm --console as root on ttyS0 was accepted'
+    ok "confirm --console as root on $device was accepted"
+}
+
+# serial_console_confirm SOCKET DEVICE: a getty behind a QEMU chardev socket.
+serial_console_confirm() {
+    local socket=$1 device=$2
+    set_console_password
+    stage_console_script
+    policy_allow | stage_policy allow
+    apply_policy apply allow 240
+    python3 -B "$KVM_DIR/lib/serial-console.py" "$socket" \
+        "$CURRENT_DIR/console-password" /run/mfw-vps/console.sh "$(scaled 30)" \
+        >"$scenario_dir/console-transcript.log" || note "console script exit status $?"
+    expect_console_confirmed "$device"
+}
+
+# Drives the real serial console (QEMU chardev socket). Unverified until a KVM
+# run: ttyS0 getty, root login once it has a password, and `Defaults use_pty`
+# giving sudo's command a pseudo-terminal.
+scenario_lockout_console_serial_confirm() {
+    [[ -S "$CURRENT_DIR/serial.sock" ]] || die 'the guest has no serial input channel'
+    reset_manyfw
+    foreign_begin
+    serial_console_confirm "$CURRENT_DIR/serial.sock" /dev/ttyS0
+    ok 'the serial console confirmed'
+}
+
+# The virtio console (/dev/hvc0), which the suite adds to this shard's guest.
+# Unverified until a KVM run: the image's virtio_console driver and a getty
+# started on hvc0.
+scenario_lockout_console_hvc_confirm() {
+    [[ -S "$CURRENT_DIR/hvc.sock" ]] || die 'the guest has no virtio console socket'
+    groot test -c /dev/hvc0 || die 'the guest has no /dev/hvc0: no virtio_console driver or device'
+    reset_manyfw
+    foreign_begin
+    groot systemctl start serial-getty@hvc0.service
+    serial_console_confirm "$CURRENT_DIR/hvc.sock" /dev/hvc0
+    ok 'the virtio console confirmed'
+}
+
+# --- tty1: the VGA console, typed on through the VM's keyboard ---------------
+
+tty1_runs() {
+    local commands
+    commands=$(groot ps -t tty1 -o comm=) || return 1
+    grep -qx "$1" <<<"$commands"
+}
+# The text comes from stdin so that the password is in no argument list.
+type_tty1() { python3 -B "$KVM_DIR/lib/qmp-type.py" "$CURRENT_DIR/qmp.sock"; }
+tty1_diagnostics() {
+    groot ps -t tty1 -o pid,comm,args >"$scenario_dir/tty1-processes.txt" 2>&1 || true
+    python3 -B "$KVM_DIR/lib/qmp-type.py" "$CURRENT_DIR/qmp.sock" \
+        --screendump "$evidence/tty1-screen.ppm" || true
+}
+
+# Logs root in on tty1, paced by the processes seen on the terminal. The
+# prompts themselves cannot be read, so a lost keystroke is retried.
+tty1_login() {
+    local attempt
+    for attempt in 1 2 3; do
+        groot systemctl restart getty@tty1.service
+        groot chvt 1
+        if try_until 30 tty1_runs agetty; then
+            sleep "$(scaled 2)"
+            printf 'root\n' | type_tty1
+            if try_until 30 tty1_runs login; then
+                # login discards what was typed before it asks for the password.
+                sleep "$(scaled 3)"
+                type_tty1 <"$CURRENT_DIR/console-password"
+                try_until 30 tty1_runs bash && return 0
+            fi
+        fi
+        note "tty1 login attempt $attempt did not reach a shell"
+        tty1_diagnostics
+    done
+    die 'no root shell on tty1 after three logins typed through QMP (see tty1-processes.txt and tty1-screen.ppm)'
+}
+
+# Unverified until a KVM run: the PS/2 keyboard of q35 reaching tty1 through
+# QMP send-key, and the image's getty on tty1.
+scenario_lockout_console_tty1_confirm() {
+    reset_manyfw
+    foreign_begin
+    set_console_password
+    stage_console_script
+    policy_allow | stage_policy allow
+    apply_policy apply allow 300
+    tty1_login
+    sleep "$(scaled 2)"
+    printf 'bash /run/mfw-vps/console.sh\n' | type_tty1
+    if ! try_until 60 groot test -s "$SESSION/confirm.rc"; then
+        tty1_diagnostics
+        die 'the script typed on tty1 did not finish'
+    fi
+    expect_console_confirmed /dev/tty1
+    ok 'the VGA console confirmed'
+}
+
+# nft older than the minimum is refused before anything changes. The shim is
+# what the CLI finds first under sudo; the services never see it.
+scenario_lockout_nft_older_than_minimum_refused() {
+    confirm_baseline
+    foreign_begin
+    {
+        policy_allow
+        policy_rule vps-extra any host:self 8081 allow 20
+    } | stage_policy extra
+    ruleset_bytes "$scenario_dir/ruleset-before.nft"
+    records_listing "$scenario_dir/records-before.txt"
+    groot sh -c "install -m 0755 $G/vps-nft-fault.sh /usr/local/sbin/nft
+mkdir -p /run/mfw-vps; echo old-version >/run/mfw-vps/fault"
+    session apply extra 60
+    groot rm -f /usr/local/sbin/nft /run/mfw-vps/fault
+    fetch_session old
+    [[ "$(session_rc old apply)" =~ ^[1-9][0-9]*$ ]] || die 'Apply ran with nft 1.0.8'
+    expect_diagnostic "$scenario_dir/old-apply.err" 'below 1.0.9'
+    ok 'Apply with nft 1.0.8 was refused as below 1.0.9'
+    ruleset_bytes "$scenario_dir/ruleset-after.nft"
+    cmp -s "$scenario_dir/ruleset-before.nft" "$scenario_dir/ruleset-after.nft" \
+        || die 'the refused Apply changed the ruleset'
+    records_listing "$scenario_dir/records-after.txt"
+    cmp -s "$scenario_dir/records-before.txt" "$scenario_dir/records-after.txt" \
+        || die 'the refused Apply left a transaction or arm record'
+    ok 'the ruleset and the records are unchanged'
+}
+
+# SIGKILLs `manyfw confirm` while it takes the ruleset listing it compares,
+# before it records anything.
+kill_confirm_midway() {
+    local name=$1 pid
+    groot sh -c "install -m 0755 $G/vps-nft-fault.sh /usr/local/sbin/nft
+mkdir -p /run/mfw-vps; rm -f /run/mfw-vps/hung; echo hang-confirm >/run/mfw-vps/fault"
+    session confirm </dev/null >"$scenario_dir/$name-killed.log" 2>&1 &
+    pid=$!
+    wait_until 60 'confirm to reach its ruleset listing' groot test -f /run/mfw-vps/hung
+    groot pkill -KILL -f 'manyfw [c]onfirm'
+    groot rm -f /usr/local/sbin/nft /run/mfw-vps/fault /run/mfw-vps/hung
+    wait "$pid" || die 'the confirm session failed'
+    fetch_session "$name"
+    [[ "$(session_rc "$name" confirm)" == 137 ]] \
+        || die "confirm was not killed by SIGKILL ($name): status $(session_rc "$name" confirm)"
+}
+
+scenario_lockout_confirm_sigkill_keeps_pending() {
+    confirm_baseline
+    foreign_begin
+    {
+        policy_allow
+        policy_rule vps-extra any host:self 8081 allow 20
+    } | stage_policy extra
+    apply_policy apply extra 180
+    kill_confirm_midway killed
+    expect_state "$APPLY_ID" confirmation
+    ok 'SIGKILL during confirm left the transaction pending'
+    confirm_new confirm
+    expect_confirmed confirm
+    ok 'a later confirm from a new connection was accepted'
+    owned_table "$scenario_dir/owned-before.json"
+    {
+        policy_allow
+        policy_rule vps-extra2 any host:self 8082 allow 20
+    } | stage_policy extra2
+    apply_policy second extra2 90
+    kill_confirm_midway abandoned
+    wait_state rolled_back 120 "$APPLY_ID"
+    owned_table "$scenario_dir/owned-after.json"
+    expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
+    ok 'a confirm killed and not retried rolled back at the deadline'
 }
 
 # A deny of the harness's own source, applied with the override and left
@@ -264,7 +441,7 @@ scenario_lockout_ipv6_management() {
     reset_manyfw
     foreign_begin
     policy_allow | stage_policy v4only
-    netns6 "$run apply /tmp/vps-v4only.toml 60"
+    netns6 "$run apply /var/tmp/vps-v4only.toml 60"
     fetch_session v4only
     [[ "$(session_rc v4only apply)" =~ ^[1-9][0-9]*$ ]] \
         || die 'an IPv4-only deny policy was applied over an IPv6 management connection'
@@ -275,7 +452,7 @@ scenario_lockout_ipv6_management() {
         policy_allow
         policy_rule vps-management6 cidr:2001:db8:77::2/128 host:self 22 allow 6
     } | stage_policy dual
-    netns6 "$run same /tmp/vps-dual.toml 90"
+    netns6 "$run same /var/tmp/vps-dual.toml 90"
     expect_applied dual
     [[ "$(json_get "$scenario_dir/dual-apply.json" management.check)" == new_connection_accepted ]] \
         || die 'Apply did not judge the IPv6 connection accepted'
@@ -291,9 +468,11 @@ scenario_lockout_ipv6_management() {
     ok 'a new IPv6 connection confirmed'
 }
 
+# 1 means "no reply" to the caller, so a failed lookup must be something else.
 dhcpv6_probe() {
     local interface
-    interface=$(vm_ssh sh -c "ip -o route show default | awk '{print \$5; exit}'")
+    interface=$(primary_interface) || return 3
+    [[ -n "$interface" ]] || return 3
     groot python3 -I "$G/vps-dhcpv6.py" "$interface"
 }
 
@@ -385,7 +564,7 @@ dropbear -R -s -p 10.99.0.1:2222 -P /run/mfw-vps/dropbear.pid'
         policy_allow
         policy_rule vps-dropbear cidr:10.99.0.2/32 host:self 2222 allow 6
     } | stage_policy drop
-    groot "${client[@]}" "$run same /tmp/vps-drop.toml 90"
+    groot "${client[@]}" "$run same /var/tmp/vps-drop.toml 90"
     expect_applied drop
     [[ "$(json_get "$scenario_dir/drop-apply.json" management.connections.0.client)" == 10.99.0.2:* \
         && "$(json_get "$scenario_dir/drop-apply.json" management.connections.0.local)" == 10.99.0.1:2222 ]] \

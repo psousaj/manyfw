@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Run one script as root on the guest's serial console (ttyS0).
+"""Run one script as root on a guest console behind a QEMU chardev socket
+(the serial port ttyS0, or the virtio console hvc0).
 
 Usage: serial-console.py SOCKET PASSWORD_FILE GUEST_SCRIPT TIMEOUT_SECONDS
 
-SOCKET is QEMU's serial chardev (MANYFW_VM_SERIAL_SOCKET=1). Logs in on the
+SOCKET is QEMU's chardev (MANYFW_VM_SERIAL_SOCKET=1 or
+MANYFW_VM_HVC_SOCKET=1). Logs in on the
 getty, runs `bash GUEST_SCRIPT`, logs out, prints what the console showed with
 the password removed, and exits with the script's status. Secrets the script
 needs stay in guest files: nothing but the login password is typed.
 
-Unverified until a KVM run: the cloud image runs a getty on ttyS0, and root
-may log in there once it has a password.
+Unverified until a KVM run: the getty on the console, and root logging in
+there once it has a password.
 """
 import pathlib
 import re

@@ -4,21 +4,23 @@
 # guest runs each scenario.
 
 unit_state_checks() {
-    if [[ "$platform" == ubuntu ]]; then
+    if systemd_guest; then
         groot systemctl is-enabled --quiet manyfw-recovery.service manyfw-restore.service \
             || die 'enable did not enable the recovery and restore units'
         groot systemctl is-active --quiet manyfw-recovery.service || die 'recovery is not running'
-        ! groot systemctl is-active --quiet manyfw-restore.service \
+        guest_fails groot systemctl is-active --quiet manyfw-restore.service \
             || die 'enable started the boot restore'
     else
         groot sh -c 'rc-update show boot | grep -q manyfw-restore && rc-update show default | grep -q manyfw-recovery' \
             || die 'enable did not add the restore and recovery services to their runlevels'
         groot rc-service manyfw-recovery status >/dev/null || die 'recovery is not running'
-        ! groot rc-service manyfw-restore status >/dev/null 2>&1 || die 'enable started the boot restore'
+        guest_fails groot rc-service manyfw-restore status >/dev/null 2>&1 \
+            || die 'enable started the boot restore'
     fi
 }
 
 scenario_boot_enable_is_read_only() {
+    wait_until 120 'the pending transaction of an earlier scenario to end' no_pending_transaction
     groot sh -c 'rm -f /usr/local/sbin/nft; manyfw disable >/dev/null 2>&1 || true; rm -rf /var/lib/manyfw'
     foreign_begin
     ruleset_bytes "$scenario_dir/first-before.nft"
@@ -48,20 +50,36 @@ unit_time() {
     printf '%s\n' "$value"
 }
 
+# The unit that configured the network in this systemd guest: netplan's
+# systemd-networkd on the cloud images, or ifupdown's networking.service.
+network_unit() {
+    local unit
+    for unit in systemd-networkd.service networking.service; do
+        if groot systemctl is-active --quiet "$unit"; then
+            printf '%s\n' "$unit"
+            return 0
+        fi
+    done
+    die 'neither systemd-networkd nor networking.service is active: which unit configures the network is unknown'
+}
+
 # The restore finished before networking was configured.
 expect_restored_before_network() {
-    local finished started
-    if [[ "$platform" == ubuntu ]]; then
+    local finished started network
+    if systemd_guest; then
+        network=$(network_unit)
         finished=$(unit_time manyfw-restore.service ExecMainExitTimestampMonotonic)
-        started=$(unit_time systemd-networkd.service ExecMainStartTimestampMonotonic)
-        note "restore exited at $finished us, systemd-networkd started at $started us"
+        started=$(unit_time "$network" ExecMainStartTimestampMonotonic)
+        note "restore exited at $finished us, $network started at $started us"
         ((finished <= started)) || die 'networking started before the restore finished'
     else
         # Unverified until a KVM run: Alpine's networking service and the
         # rc_logger lines this reads.
-        groot cat /var/log/rc.log >"$scenario_dir/rc.log"
+        groot cat /var/log/rc.log >"$scenario_dir/rc.log" \
+            || die 'there is no /var/log/rc.log: rc_logger is not logging this guest'
         python3 -I -c 'import sys
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+assert "rc boot logging started" in text, "rc.log holds no boot runlevel: " + text[-2000:]
 boot = text[text.rindex("rc boot logging started"):]
 restore = boot.find("Restoring the confirmed ManyFW policy")
 network = boot.find("Starting networking")
@@ -96,18 +114,25 @@ scenario_boot_restore_after_reboot() {
     ok 'status is healthy and reports the restore'
 }
 
+# Shards that also start the distribution's nftables.service.
+loads_nftables_service() { [[ "$shard" == boot || "$shard" == debian ]]; }
+
 manager_services() {
-    case "$shard" in
-        boot) echo nftables.service ;;
+    if loads_nftables_service; then
+        echo nftables.service
+        return
+    fi
+    case "$manager" in
         ufw) echo ufw.service ;;
         firewalld) echo firewalld.service ;;
+        iptables-persistent) echo netfilter-persistent.service iptables.service ip6tables.service ;;
     esac
 }
 
 scenario_boot_ordering_no_cycle() {
     local service restore_start
     confirm_baseline
-    if [[ "$shard" == boot ]]; then
+    if loads_nftables_service; then
         # The distribution's service starts with `flush ruleset`; a restore
         # ordered before it would lose its table. Its table is loaded here too
         # so that the foreign state before and after the boot can be compared.
@@ -122,7 +147,7 @@ nft add rule inet vps_nftables_service preserved counter'
     reboot_guest
     expect_boot_restored
     owned_table "$scenario_dir/owned-after.json"
-    if [[ "$platform" == ubuntu ]]; then
+    if systemd_guest; then
         groot systemd-analyze verify /etc/systemd/system/manyfw-restore.service \
             >"$scenario_dir/systemd-analyze-verify.txt" 2>&1 || true
         groot systemd-analyze critical-chain manyfw-restore.service \
@@ -188,7 +213,7 @@ scenario_boot_unstarted_apply_does_not_block_restore() {
     } | stage_policy extra
     groot sh -c "install -m 0755 $G/vps-nft-fault.sh /usr/local/sbin/nft
 mkdir -p /run/mfw-vps; rm -f /run/mfw-vps/hung; echo hang-unstarted >/run/mfw-vps/fault
-nohup manyfw apply -f /tmp/vps-extra.toml --experimental --timeout 60 --allow-management-change >/root/vps-unstarted.log 2>&1 </dev/null &"
+nohup manyfw apply -f /var/tmp/vps-extra.toml --experimental --timeout 60 --allow-management-change >/root/vps-unstarted.log 2>&1 </dev/null &"
     wait_until 90 'Apply to stop before its first change' groot test -f /run/mfw-vps/hung
     unstarted=$(groot python3 -I -c 'import glob,json
 for path in glob.glob("/var/lib/manyfw/transactions/*.json"):
@@ -323,7 +348,7 @@ scenario_boot_restore_iptables_capabilities() {
 
 # Unit enablement of everything but ManyFW.
 foreign_units() {
-    if [[ "$platform" == ubuntu ]]; then
+    if systemd_guest; then
         groot sh -c "systemctl list-unit-files --no-legend --no-pager | grep -v '^manyfw-' | awk '{print \$1, \$2}'" >"$1"
     else
         groot sh -c "rc-update show -v | grep -v manyfw-; ls /etc/init.d | grep -v manyfw-" >"$1"
@@ -331,16 +356,16 @@ foreign_units() {
 }
 
 scenario_boot_disable_removes_only_manyfw() {
-    local directory
+    local directory left
     confirm_baseline
     foreign_begin
     foreign_units "$scenario_dir/units-before.txt"
     groot manyfw disable >"$scenario_dir/disable.json" 2>"$scenario_dir/disable.err" \
         || die "manyfw disable failed: $(tail -1 "$scenario_dir/disable.err")"
     directory=/etc/systemd/system
-    [[ "$platform" == ubuntu ]] || directory=/etc/init.d
-    [[ -z "$(groot sh -c "ls -1 $directory | grep '^manyfw-' || true")" ]] \
-        || die 'disable left ManyFW unit files'
+    systemd_guest || directory=/etc/init.d
+    left=$(groot ls -1 "$directory") || die "cannot list $directory"
+    ! grep -q '^manyfw-' <<<"$left" || die 'disable left ManyFW unit files'
     expect_no_owned_table
     groot test -d /var/lib/manyfw/transactions || die 'disable removed the transaction history'
     ok 'disable removed the ManyFW units and table and kept its history'

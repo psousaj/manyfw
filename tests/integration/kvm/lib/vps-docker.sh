@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Docker scenarios of suites/vps-host.sh (#69, ADR-0007 4.6 and 5): boot with
 # published ports and `docker:` sources, and docker-sync on a busy host. The
-# guest has Docker Engine (vm-up.sh) and the python:3.12-alpine image.
+# guest has Docker Engine and the python:3.12-alpine image.
 
 VPS_SERVER='import socket
 s = socket.socket()
@@ -34,7 +34,7 @@ vps_container() {
 published_probe() { groot ip netns exec vpsclient python3 -I "$G/vps-connect.py" "$1" 198.18.51.1 18080; }
 expect_published_policy() {
     wait_until 60 "the published port to answer its planned source ($1)" published_probe 198.18.51.2
-    ! published_probe 198.18.51.3 >"$scenario_dir/$1-outside.txt" 2>&1 \
+    guest_fails published_probe 198.18.51.3 >"$scenario_dir/$1-outside.txt" 2>&1 \
         || die "the published port answers a source the policy does not allow ($1)"
     ok "$1: the published port answers the planned source only"
 }
@@ -63,50 +63,217 @@ scenario_docker_published_allow_after_reboot() {
     expect_published_policy rebooted
 }
 
+# Polled right after a boot and against a degraded host, so it never dies: one
+# failed `status` is an attempt that did not match.
 docker_sync_state() {
-    status sync >/dev/null 2>&1
-    [[ "$(json_get "$STATUS_FILE" docker_sync.state)" == "$1" ]]
+    local report="$scenario_dir/sync-status.json"
+    groot manyfw status -F json >"$report" 2>"$scenario_dir/sync-status.err"
+    [[ "$(json_get "$report" docker_sync.state 2>/dev/null)" == "$1" ]]
 }
 
-source_policy() {
+# A deny default, for the busy host: FORWARD is closed and every bridge is
+# exempted by its planned link.
+source_deny_policy() {
     policy_allow
     policy_rule vps-src docker:vps-src host:local-address:172.31.91.1 18101 allow 10
 }
 
-# The documented behaviour after a boot (ADR-0007 stage 8 note): a changed
-# bridge index keeps the source closed until a new plan and Apply. A dummy
-# interface created before Docker at boot forces the change.
-scenario_docker_source_after_reboot() {
-    local before after
+# No FORWARD default deny (`default_action = "allow"`), on purpose: with one,
+# an exempted non-source bridge such as docker0 whose ifindex a reboot changed
+# keeps status degraded until a new plan, and these scenarios judge the source
+# set. The explicit denies close the port to everything the set does not admit.
+source_policy() {
+    printf 'version = 2\ndefault_action = "allow"\n\n'
+    policy_rule vps-management "cidr:$ssh_source/32" host:self 22 allow 5
+    policy_rule vps-src docker:vps-src host:local-address:172.31.91.1 18101 allow 10
+    policy_rule vps-src-others cidr:172.31.91.0/24 host:local-address:172.31.91.1 18101 deny 20
+    policy_rule vps-other cidr:172.31.92.0/24 host:local-address:172.31.91.1 18101 deny 21
+}
+
+# container_connects CONTAINER ADDRESS PORT
+container_connects() {
+    groot docker exec "$1" python3 -c \
+        'import socket,sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5).close()' \
+        "$2" "$3"
+}
+
+# A stopped container could not connect either, which would prove nothing.
+expect_container_denied() {
+    [[ "$(groot docker inspect --format '{{.State.Running}}' "$1")" == true ]] \
+        || die "the container $1 is not running; its refusal would prove nothing"
+    guest_fails container_connects "$@" >"$scenario_dir/denied-$1.txt" 2>&1 \
+        || die "the container $1 reached $2:$3"
+}
+
+# "SET ADDRESS" per element of the owned docker: source sets; fails when the
+# table has no such set, so that an empty answer is never vacuous.
+source_set_elements() {
+    local listing="$scenario_dir/source-sets.json"
+    groot /usr/sbin/nft --json list table inet manyfw >"$listing" || return 1
+    python3 -I -c 'import json,sys
+objects = json.load(open(sys.argv[1]))["nftables"]
+sets = [o["set"] for o in objects if "set" in o and o["set"]["name"].startswith("docker_src_")]
+if not sets:
+    sys.exit("the table has no docker: source set")
+for one in sets:
+    for element in one.get("elem", []):
+        value = element["elem"]["val"] if isinstance(element, dict) else element
+        print(one["name"], value)' "$listing"
+}
+source_sets_hold() {
+    local elements
+    elements=$(source_set_elements) || return 1
+    grep -q " ${1//./\\.}\$" <<<"$elements"
+}
+source_sets_empty() {
+    local elements
+    elements=$(source_set_elements) || return 1
+    [[ -z "$elements" ]]
+}
+
+# vps-src (the planned identity) and vps-other (another network), a host
+# listener on the source network's gateway, and the confirmed source policy
+# with docker-sync covering it. Sets APPLY_ID.
+confirm_source_policy() {
     docker_clean
     reset_manyfw
     vps_network vpssrc 172.31.91.0/24 mfw-vps1
+    vps_network vpsother 172.31.92.0/24 mfw-vps2
     vps_container vps-src vpssrc 172.31.91.10 vps-src python:3.12-alpine sleep 86400
+    vps_container vps-other vpsother 172.31.92.10 vps-other python:3.12-alpine sleep 86400
+    start_listener 18101
+    wait_until 30 'the source container to reach the host before any policy' \
+        container_connects vps-src 172.31.91.1 18101
+    wait_until 30 'the other container to reach the host before any policy' \
+        container_connects vps-other 172.31.91.1 18101
     source_policy | stage_policy source
     apply_policy apply source 90
     confirm_new confirm
     expect_confirmed confirm
     enable_manyfw with-docker-sync
     wait_until 90 'docker-sync to fill the source sets' docker_sync_state healthy
-    ok 'docker-sync covers the confirmed docker: source'
-    before=$(groot cat /sys/class/net/mfw-vps1/ifindex)
+    wait_until 60 'the source set to hold the container address' source_sets_hold 172.31.91.10
+}
+
+# A dummy interface created before Docker at boot shifts the bridge's ifindex.
+# Sets IFINDEX_BEFORE and IFINDEX_AFTER.
+reboot_with_shifted_ifindex() {
+    IFINDEX_BEFORE=$(groot cat /sys/class/net/mfw-vps1/ifindex)
     groot sh -c 'mkdir -p /etc/mfw-vps && touch /etc/mfw-vps/pad'
-    foreign_begin reboot
     reboot_guest
     wait_until 90 'Docker after the reboot' groot docker info
-    after=$(groot cat /sys/class/net/mfw-vps1/ifindex)
-    note "bridge ifindex before $before, after $after"
-    [[ "$before" != "$after" ]] || die 'precondition: the bridge ifindex did not change'
+    wait_until 60 'the source bridge after the reboot' groot test -e /sys/class/net/mfw-vps1
+    IFINDEX_AFTER=$(groot cat /sys/class/net/mfw-vps1/ifindex)
+    note "bridge ifindex before $IFINDEX_BEFORE, after $IFINDEX_AFTER"
+    [[ "$IFINDEX_BEFORE" != "$IFINDEX_AFTER" ]] \
+        || die 'precondition: the bridge ifindex did not change across the reboot'
+}
+
+# Recorded, never a gate: the product documents as unmeasured whether Docker's
+# default bridge network keeps its ID across a daemon restart and a reboot.
+observe_default_bridge() {
+    local id
+    id=$(groot docker network inspect bridge --format '{{.Id}}' 2>/dev/null) || id=unreadable
+    note "default bridge network ID at $1: $id"
+}
+
+# The documented behaviour after a boot with an unchanged network (same ID,
+# name, subnets and bridge): the plan is re-correlated to the new ifindex.
+scenario_docker_source_refilled_after_reboot() {
+    local identity correlation stored
+    observe_default_bridge start
+    groot systemctl restart docker
+    observe_default_bridge 'after a daemon restart'
+    confirm_source_policy
+    identity=$(groot docker network inspect vpssrc --format \
+        '{{.Id}} {{.Name}} {{index .Options "com.docker.network.bridge.name"}} {{range .IPAM.Config}}{{.Subnet}}{{end}}')
+    foreign_begin reboot
+    reboot_with_shifted_ifindex
+    observe_default_bridge 'after a reboot'
+    [[ "$(groot docker network inspect vpssrc --format \
+        '{{.Id}} {{.Name}} {{index .Options "com.docker.network.bridge.name"}} {{range .IPAM.Config}}{{.Subnet}}{{end}}')" == "$identity" ]] \
+        || die 'precondition: the source network is not the one the plan saw'
     expect_boot_restored
+    start_listener 18101
+    # No new plan. Docker may still be bringing bridges up, so this is polled.
+    wait_until 90 'docker-sync to be healthy without a new plan' docker_sync_state healthy
+    ok 'docker-sync is healthy after a changed bridge ifindex, with no new plan'
+    status recorrelated
+    python3 -I -c 'import json,re,sys
+pattern = re.compile(rf"ifindex {sys.argv[2]} -> {sys.argv[3]}(?!\d)")
+details = json.load(open(sys.argv[1]))["docker_sync"].get("details", [])
+sys.exit(0 if any("re-correlated after a reboot" in line and pattern.search(line)
+                  for line in details) else 1)' \
+        "$STATUS_FILE" "$IFINDEX_BEFORE" "$IFINDEX_AFTER" \
+        || die "status names no re-correlation of ifindex $IFINDEX_BEFORE -> $IFINDEX_AFTER: $(cat "$STATUS_FILE")"
+    ok "status reports the re-correlation ifindex $IFINDEX_BEFORE -> $IFINDEX_AFTER"
+    wait_until 60 'the source set to hold the container address again' source_sets_hold 172.31.91.10
+    wait_until 30 'the source container to reach the host again' \
+        container_connects vps-src 172.31.91.1 18101
+    expect_container_denied vps-other 172.31.91.1 18101
+    ok 'the source set admits its container, and another network stays denied'
+    correlation="/var/lib/manyfw/transactions/$(python3 -c 'import sys; print(sys.argv[1].encode().hex())' "$APPLY_ID").correlation"
+    stored=$(groot stat --format='%u %a %F' "$correlation") || die "there is no $correlation"
+    [[ "$stored" == '0 600 regular file' || "$stored" == '0 600 regular empty file' ]] \
+        || die "the correlation record is not a root-owned 0600 regular file: $stored"
+    ok 'the correlation record is root-owned, 0600 and no symlink'
+    expect_healthy refilled
+    ok 'status is healthy'
+}
+
+# The network is closed: no element, no traffic, and status says why.
+expect_source_closed() {
+    local _
     wait_until 60 'status to require a new plan' docker_sync_state docker_source_replan_required
+    wait_until 60 'the leases of the old network to expire' source_sets_empty
+    # Longer than a whole element lease (30 s): nothing is renewed.
+    for _ in 1 2 3 4 5 6 7 8; do
+        sleep 5
+        source_sets_empty || die "the source set of a recreated network was filled ($1)"
+    done
+    status "$1"
+    expect_status docker_sync.state docker_source_replan_required
     expect_status overall degraded
     [[ "$STATUS_RC" != 0 ]] || die 'status exits 0 while the source needs a new plan'
-    ok 'a changed bridge ifindex is reported as docker_source_replan_required'
+    expect_container_denied vps-src 172.31.91.1 18101
+}
+
+# The same name, subnet and bridge, but another network ID: nothing may carry
+# the confirmed plan over to it, before or after a reboot.
+scenario_docker_source_replan_after_recreate() {
+    local old new
+    confirm_source_policy
+    reboot_with_shifted_ifindex
+    expect_boot_restored
+    start_listener 18101
+    wait_until 90 'docker-sync to cover the source after the reboot' docker_sync_state healthy
+    wait_until 60 'the source set to be filled after the reboot' source_sets_hold 172.31.91.10
+    old=$(groot docker network inspect vpssrc --format '{{.Id}}')
+    groot docker rm --force vps-src >/dev/null
+    groot docker network rm vpssrc >/dev/null
+    vps_network vpssrc 172.31.91.0/24 mfw-vps1
+    vps_container vps-src vpssrc 172.31.91.10 vps-src python:3.12-alpine sleep 86400
+    new=$(groot docker network inspect vpssrc --format '{{.Id}}')
+    [[ -n "$new" && "$new" != "$old" ]] || die 'precondition: the network ID did not change'
+    # Docker's own rules for the new network are the scenario's change.
+    foreign_begin reboot
+    expect_source_closed recreated
+    ok 'a recreated network is withheld, denied and reported as replan_required'
+    reboot_guest
+    wait_until 90 'Docker after the second reboot' groot docker info
+    expect_boot_restored
+    start_listener 18101
+    expect_source_closed rebooted
+    ok 'it stays closed after another reboot'
     apply_policy replan source 90
     confirm_new replan-confirm
     expect_confirmed replan-confirm
     wait_until 90 'docker-sync after the new plan' docker_sync_state healthy
-    ok 'a new plan and Apply covers the source again'
+    wait_until 60 'the source set after the new plan' source_sets_hold 172.31.91.10
+    wait_until 30 'the source container after the new plan' \
+        container_connects vps-src 172.31.91.1 18101
+    expect_healthy replanned
+    ok 'a new plan, Apply and confirm from a new connection cover the source again'
 }
 
 collections() {
@@ -129,7 +296,7 @@ scenario_docker_sync_busy_collection() {
         done
     done
     count=$(groot sh -c 'docker ps -q | wc -l')
-    source_policy | stage_policy source
+    source_deny_policy | stage_policy source
     apply_policy apply source 120
     confirm_new confirm
     expect_confirmed confirm
@@ -154,4 +321,50 @@ PY
     ok 'docker-sync collected a busy host within its warning threshold'
     wait_until 60 'docker-sync to cover the source on a busy host' docker_sync_state healthy
     ok 'the docker: source is covered on a busy host'
+}
+
+# Debian 13 (#69): the kernel the `create element` choice is about (from 6.12
+# an `add` of a held element updates its expiry), and whether Apply accepts it.
+scenario_debian_kernel_and_nft_versions() {
+    local release version
+    reset_manyfw
+    foreign_begin
+    release=$(vm_ssh uname -r)
+    version=$(groot /usr/sbin/nft --version)
+    note "uname -r: $release"
+    note "nft --version: $version"
+    python3 -I -c 'import re,sys
+found = re.match(r"(\d+)\.(\d+)", sys.argv[1])
+sys.exit(0 if found and tuple(map(int, found.groups())) >= (6, 12) else 1)' "$release" \
+        || die "the Debian guest runs kernel $release, older than 6.12"
+    ok "kernel $release is 6.12 or newer; $version"
+    policy_allow | stage_policy allow
+    session dry allow 60
+    fetch_session dry
+    [[ "$(session_rc dry dry)" == 0 ]] \
+        || die "Apply's checks refuse this Debian host: $(tail -1 "$scenario_dir/dry-dry.err")"
+    ok 'apply --dry-run accepts this kernel and nft'
+}
+
+# docker-sync's only command is `create element`: on this kernel and nft the
+# journal names the addition, the set holds it, and it admits the container.
+scenario_debian_docker_source_create_element() {
+    confirm_source_policy
+    foreign_begin
+    collections >"$scenario_dir/docker-sync.log"
+    groot journalctl -u manyfw-docker-sync.service -b --no-pager -o cat \
+        >"$scenario_dir/docker-sync-journal.log"
+    grep -qE 'submitted docker_src_[0-9a-f]{16}_v4_[ab]: added 172\.31\.91\.10' \
+        "$scenario_dir/docker-sync-journal.log" \
+        || die 'docker-sync logged no submitted create of the container address'
+    ok 'docker-sync submitted a create element batch for the container address'
+    wait_until 30 'the source container to reach the host' container_connects vps-src 172.31.91.1 18101
+    expect_container_denied vps-other 172.31.91.1 18101
+    ok 'the set admits its container and another network stays denied'
+    # Past one element lease: renewal by create in the twin set keeps it.
+    sleep 40
+    source_sets_hold 172.31.91.10 || die 'the address was not renewed past its lease'
+    wait_until 30 'the source container after a renewal' container_connects vps-src 172.31.91.1 18101
+    expect_healthy renewed
+    ok 'the address is still held and status healthy after more than one lease'
 }

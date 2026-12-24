@@ -6,6 +6,9 @@
 #                   checkpoint, so that the harness can kill Apply there.
 #   block-snapshot  once a record is applying, put a directory where its
 #                   connection snapshot goes, so that writing it fails.
+#   old-version     report nft 1.0.8, below the supported minimum.
+#   hang-confirm    block the ruleset listing `manyfw confirm` takes before it
+#                   records anything, so that the harness can kill it there.
 fault=$(cat /run/mfw-vps/fault 2>/dev/null)
 case $fault in
     hang-unstarted)
@@ -23,6 +26,21 @@ case $fault in
                 mkdir -p "${record%.json}.connections"
             fi
         done
+        ;;
+    old-version)
+        if [ "${1:-}" = --version ]; then
+            echo 'nftables v1.0.8 (Old Doc Yak)'
+            exit 0
+        fi
+        ;;
+    hang-confirm)
+        if [ "$*" = '--json list ruleset' ] \
+            && tr '\0' ' ' <"/proc/$PPID/cmdline" | grep -q 'manyfw confirm '; then
+            : >/run/mfw-vps/hung
+            while [ "$(cat /run/mfw-vps/fault 2>/dev/null)" = hang-confirm ]; do
+                sleep 0.2
+            done
+        fi
         ;;
 esac
 exec /usr/sbin/nft "$@"

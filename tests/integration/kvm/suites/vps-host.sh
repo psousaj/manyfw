@@ -19,7 +19,9 @@ shard=${1:-${MANYFW_VPS_SHARD:-all}}
 
 if [[ "$shard" == all ]]; then
     failed=0
-    for one in $(python3 -B "$PLAN" names); do
+    # Assigned first: a failing substitution in `for` would run nothing and pass.
+    names=$(python3 -B "$PLAN" names)
+    for one in $names; do
         bash "${BASH_SOURCE[0]}" "$one" || failed=1
     done
     exit "$failed"
@@ -29,15 +31,21 @@ platform=$(python3 -B "$PLAN" platform "$shard")
 manager=$(python3 -B "$PLAN" manager "$shard")
 target=$(python3 -B "$PLAN" target "$shard")
 mapfile -t scenarios < <(python3 -B "$PLAN" scenarios "$shard")
+((${#scenarios[@]})) || { echo "error: shard $shard names no scenario" >&2; exit 1; }
 
 # Reboots need QMP; the console scenario needs a serial input channel.
 export MANYFW_VM_QMP=1 MANYFW_VM_SERIAL_SOCKET=1
+[[ " ${scenarios[*]} " != *" lockout_console_hvc_confirm "* ]] || export MANYFW_VM_HVC_SOCKET=1
+# A reset guest must not leave a session hanging for the rest of the job.
+export MANYFW_VM_SSH_ALIVE_INTERVAL=${MANYFW_VM_SSH_ALIVE_INTERVAL:-15}
 PRIV=sudo
 if [[ "$platform" == alpine ]]; then
     export MANYFW_VM_DISK_NAME=alpine-openrc-overlay.qcow2
     export MANYFW_GUEST_USER=alpine
     export MANYFW_VM_PRIVILEGE_COMMAND=doas
     PRIV=doas
+elif [[ "$platform" == debian ]]; then
+    export MANYFW_VM_DISK_NAME=debian-overlay.qcow2
 fi
 # shellcheck source=../lib/vm-lib.sh
 source "$LIB/vm-lib.sh"
@@ -49,11 +57,14 @@ source "$LIB/vps-lockout.sh"
 source "$LIB/vps-boot.sh"
 # shellcheck source=../lib/vps-docker.sh
 source "$LIB/vps-docker.sh"
+# shellcheck source=../lib/vps-nat.sh
+source "$LIB/vps-nat.sh"
 
 export MANYFW_VM_SSH_CONNECT_TIMEOUT=${MANYFW_VM_SSH_CONNECT_TIMEOUT:-$(scaled 5)}
 export TMPDIR=${TMPDIR:-"$VM_ROOT/tmp"}
 mkdir -p -- "$TMPDIR"
 check_host_prerequisites
+[[ "$platform" != alpine ]] || require_command readelf
 [[ ! -e "$CURRENT_DIR" ]] || die "guest state exists at $CURRENT_DIR; run vm-down.sh first"
 for name in "${scenarios[@]}"; do
     declare -F "scenario_$name" >/dev/null || die "the plan names an unknown scenario: $name"
@@ -67,7 +78,8 @@ for name in "${scenarios[@]}"; do
 done
 candidate_commit=$(git -C "$REPO_ROOT" rev-parse HEAD)
 candidate_clean=false
-[[ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]] || candidate_clean=true
+worktree=$(git -C "$REPO_ROOT" status --porcelain)
+[[ -n "$worktree" ]] || candidate_clean=true
 binary_sha=
 
 finish() {
@@ -77,7 +89,10 @@ finish() {
     export MANYFW_VM_SSH_CONNECT_TIMEOUT=5
     if [[ -e "$CURRENT_DIR" ]]; then
         cp -- "$CURRENT_DIR/serial.log" "$evidence/serial.log" 2>/dev/null
-        if [[ "$platform" == ubuntu ]]; then
+        if [[ "$platform" == alpine ]]; then
+            vm_ssh_bounded 60 sudo sh -c 'cat /var/log/rc.log /var/log/messages; dmesg' \
+                >"$evidence/guest-journal.txt" 2>&1
+        else
             vm_ssh_bounded 60 sudo journalctl --no-pager >"$evidence/guest-journal.txt" 2>&1
         fi
         if bash "$KVM_DIR/vm-down.sh" >"$evidence/vm-down.log" 2>&1 \
@@ -85,8 +100,8 @@ finish() {
             teardown=destroyed
         fi
     fi
-    if [[ "$(git -C "$REPO_ROOT" rev-parse HEAD)" != "$candidate_commit" \
-        || -n "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
+    if [[ "$(git -C "$REPO_ROOT" rev-parse HEAD)" != "$candidate_commit" ]] \
+        || ! worktree=$(git -C "$REPO_ROOT" status --porcelain) || [[ -n "$worktree" ]]; then
         candidate_clean=false
     fi
     python3 -B "$EVIDENCE_TOOL" gate "$evidence" "$shard" "$candidate_commit" \
@@ -102,7 +117,10 @@ build_candidate() {
         cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --locked --release \
             --target "$target" -p manyfw
         binary="$REPO_ROOT/target/$target/release/manyfw"
-        ! readelf -l "$binary" | grep -q INTERP || die 'the Alpine binary is not static'
+        # Captured first: in a pipeline, grep -q ending early fails readelf,
+        # and the negation would accept a dynamic binary.
+        headers=$(readelf -l "$binary") || die 'readelf cannot read the Alpine binary'
+        ! grep -q INTERP <<<"$headers" || die 'the Alpine binary is not static'
     else
         cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --locked --release -p manyfw
         binary="$REPO_ROOT/target/release/manyfw"
@@ -111,17 +129,19 @@ build_candidate() {
 }
 
 provision_ubuntu() {
-    if [[ "$manager" == docker ]]; then
-        bash "$KVM_DIR/vm-up.sh"
-    else
-        start_guest "$run_id"
-        vm_apt update
-        vm_apt install -y iproute2 iptables nftables python3 tmux
-    fi
+    case "$manager" in
+        docker | docker-nftables) bash "$KVM_DIR/vm-up.sh" ;;
+        *)
+            start_guest "$run_id"
+            vm_apt update
+            vm_apt install -y iproute2 iptables nftables python3 screen tmux
+            ;;
+    esac
     case "$manager" in
         docker)
             vm_ssh sudo docker pull python:3.12-alpine >"$evidence/docker-pull.log"
             ;;
+        docker-nftables) provision_docker_nftables ;;
         ufw)
             vm_apt install -y ufw
             vm_ssh sudo ufw allow 22/tcp
@@ -132,7 +152,64 @@ provision_ubuntu() {
             vm_ssh sudo firewall-offline-cmd --zone=public --add-service=ssh
             vm_ssh sudo systemctl enable --now firewalld
             ;;
+        iptables-persistent) provision_iptables_persistent ;;
     esac
+}
+
+# Docker's native nftables backend, with the forwarding it requires persisted,
+# and a reboot so that nothing of the iptables backend (its FORWARD DROP
+# policy) stays behind.
+provision_docker_nftables() {
+    local backend
+    vm_ssh sudo docker pull python:3.12-alpine >"$evidence/docker-pull.log"
+    vm_ssh sudo sh -c 'set -e
+printf "%s\n" "{\"firewall-backend\":\"nftables\"}" >/etc/docker/daemon.json
+printf "%s\n" net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 net.ipv6.conf.default.forwarding=1 >/etc/sysctl.d/99-mfw-vps-forwarding.conf
+sysctl -q -p /etc/sysctl.d/99-mfw-vps-forwarding.conf'
+    reboot_guest
+    wait_until 90 'Docker with the nftables backend' groot docker info
+    backend=$(vm_ssh sudo docker info --format '{{.FirewallBackend.Driver}}')
+    [[ "$backend" == nftables ]] || die "Docker did not report the nftables firewall backend: $backend"
+    printf '%s\n' "$backend" >"$evidence/docker-firewall-backend.txt"
+}
+
+# netfilter-persistent with a saved rule. Ubuntu and Debian have no
+# iptables.service or ip6tables.service: harness units of those names stand in
+# for the ones other distributions ship. All three are slow on purpose, so
+# that a restore not ordered after them would finish first.
+provision_iptables_persistent() {
+    vm_apt install -y iptables-persistent
+    vm_ssh sudo sh -c 'set -e
+iptables -A INPUT -p tcp --dport 18097 -j ACCEPT
+netfilter-persistent save
+mkdir -p /etc/systemd/system/netfilter-persistent.service.d
+printf "%s\n" "[Service]" "ExecStartPre=/bin/sleep 3" >/etc/systemd/system/netfilter-persistent.service.d/mfw-vps.conf
+for name in iptables ip6tables; do
+    printf "%s\n" "[Unit]" "Description=Harness stand-in for $name.service" "DefaultDependencies=no" \
+        "After=local-fs.target" "Wants=network-pre.target" "Before=network-pre.target" \
+        "[Service]" "Type=oneshot" "RemainAfterExit=yes" "ExecStartPre=/bin/sleep 3" "ExecStart=/bin/true" \
+        "[Install]" "WantedBy=multi-user.target" >/etc/systemd/system/$name.service
+done
+systemctl daemon-reload
+systemctl enable --now netfilter-persistent.service iptables.service ip6tables.service'
+}
+
+# Debian 13 with Docker Engine from Docker's repository.
+provision_debian() {
+    start_debian_guest "$run_id"
+    vm_apt update
+    vm_apt install -y ca-certificates curl iproute2 iptables nftables procps python3
+    vm_ssh sudo sh -c 'set -e
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL --retry 3 https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+chmod a+r /etc/apt/keyrings/docker.asc
+. /etc/os-release
+printf "deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian %s stable\n" \
+    "$(dpkg --print-architecture)" "$VERSION_CODENAME" >/etc/apt/sources.list.d/docker.list'
+    vm_apt update
+    vm_apt install -y docker-ce docker-ce-cli containerd.io
+    vm_ssh sudo systemctl enable --now docker
+    vm_ssh sudo docker pull python:3.12-alpine >"$evidence/docker-pull.log"
 }
 
 provision_alpine() {
@@ -209,7 +286,10 @@ systemctl enable --now mfw-vps-foreign.service mfw-vps-net.service'
 }
 
 # Undoes what a scenario changed outside ManyFW, so that the next one starts
-# from the provisioned guest. Best effort.
+# from the provisioned guest. Best effort, logged in the scenario's cleanup.log.
+# A stray apply or confirm is killed before the nft shim goes, so that one
+# blocked in it cannot resume; the guest script must not spell either command
+# out, or pkill would match its own shell.
 cleanup_scenario() (
     set +e
     scenario_dir=
@@ -217,10 +297,26 @@ cleanup_scenario() (
     ssh_options
     [[ -S "$CURRENT_DIR/cm" ]] \
         && ssh -o "ControlPath=$CURRENT_DIR/cm" "${SSH_OPTIONS[@]}" -O exit "$GUEST_USER@127.0.0.1"
-    wait_ssh || return 0
-    groot sh -c 'rm -f /usr/local/sbin/nft /run/mfw-vps/fault /etc/mfw-vps/pad /etc/sudoers.d/mfw-vps-use-pty
+    rm -f -- "$CURRENT_DIR/cm" "$CURRENT_DIR/console-password"
+    wait_ssh || { echo 'cleanup: the guest is unreachable; nothing was cleaned'; return 0; }
+    groot sh -c 'pkill -KILL -f "manyfw [a]pply"
+pkill -KILL -f "manyfw [c]onfirm"
+rm -f /usr/local/sbin/nft /run/mfw-vps/fault /run/mfw-vps/hung /etc/mfw-vps/pad /etc/sudoers.d/mfw-vps-use-pty
+tmux -L mfw-vps kill-server >/dev/null 2>&1
+screen -S mfw-vps -X quit >/dev/null 2>&1
+pkill -f "vps-listen[.]py"
 ip link delete mfw-addr 2>/dev/null
 ip link delete mfw-pad 2>/dev/null
+if [ -e /etc/sysctl.d/99-mfw-vps-nat.conf ]; then
+    rm -f /etc/sysctl.d/99-mfw-vps-nat.conf
+    sysctl -qw net.ipv4.ip_forward=0
+fi
+if [ -e /run/mfw-vps/console.sh ]; then
+    rm -f /run/mfw-vps/console.sh
+    passwd -l root >/dev/null
+    systemctl restart getty@tty1.service
+    systemctl stop serial-getty@hvc0.service
+fi
 if [ -e /etc/mfw-vps/iptables ]; then
     rm -f /etc/mfw-vps/iptables
     iptables -D INPUT -p tcp --dport 18099 -j ACCEPT
@@ -265,11 +361,15 @@ run_scenario() {
 
 build_candidate
 "provision_$platform"
+# vm_ssh quotes a multi-line argument as $'...', which the guest's login shell
+# must decode; the guest scripts would otherwise arrive garbled.
+[[ "$(vm_ssh printf %s $'a\nb')" == $'a\nb' ]] \
+    || die "the guest's login shell does not decode the quoting vm_ssh uses for multi-line arguments"
 install_candidate
 install_boot_state
 # The product needs no guest marker: remove the harness's own.
 groot rm -f /etc/manyfw-disposable-vm
-! groot test -e /etc/manyfw-disposable-vm || die 'the guest marker is still present'
+groot sh -c '[ ! -e /etc/manyfw-disposable-vm ]' || die 'the guest marker is still present'
 ssh_source=$(vm_ssh sh -c 'printf "%s\n" "$SSH_CONNECTION"' | awk 'NR == 1 {print $1}')
 [[ -n "$ssh_source" ]] || die 'cannot determine the SSH peer of the guest'
 {
