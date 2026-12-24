@@ -599,6 +599,38 @@ fn deadline_passing_during_backend_revalidation_refuses_before_mutation() {
     assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 1);
 }
 
+/// A notice that blocks (a paused terminal, a stalled SSH channel) must not
+/// hand the batch over after the deadline: the deadline is checked after it.
+#[test]
+fn deadline_passing_during_the_before_submit_notice_refuses_before_mutation() {
+    let clock = SharedClock::at(100);
+    let backend = Backend::new();
+    let store = Arc::new(MemoryStore::default());
+    let stall = Arc::new(std::sync::atomic::AtomicU64::new(11));
+    let notice_clock = clock.clone();
+    let notice_stall = stall.clone();
+    let runner = TransactionRunner::new(backend.clone(), store.clone(), clock, TestTokens)
+        .with_before_submit(Box::new(move || {
+            // Blocked writing the review, modelled as time passing.
+            notice_clock.advance(notice_stall.load(Ordering::Relaxed));
+            Ok(())
+        }));
+    let mut short = plan("stalled-notice");
+    short.deadline_seconds = 10;
+    assert_eq!(runner.start(short), Err(TransactionError::Expired));
+    let record = store.load("stalled-notice").unwrap().unwrap();
+    assert_eq!(record.state, TransactionState::Failure);
+    assert_eq!(record.post_apply_fingerprint, None);
+    assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 0);
+    // A notice that returns inside the deadline still applies.
+    stall.store(3, Ordering::Relaxed);
+    let mut in_time = plan("prompt-notice");
+    in_time.deadline_seconds = 10;
+    runner.start(in_time).unwrap();
+    assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 1);
+}
+
 #[test]
 fn backend_apply_error_of_unknown_extent_is_still_recovered() {
     // Contrast: an ordinary apply error may have changed something, so it
@@ -1803,6 +1835,20 @@ fn the_before_submit_notice_runs_once_at_the_last_guard_and_never_for_a_refusal(
     let mut invalid = plan("invalid");
     invalid.ownership_fingerprint.clear();
     assert!(runner.start(invalid).is_err());
+    assert_eq!(notices.load(Ordering::Relaxed), 0);
+
+    // A deadline already gone when the backend reaches its last guard: a
+    // refusal like the others, so no notice.
+    let clock = SharedClock::at(100);
+    let mut backend = Backend::new();
+    backend.revalidation_advances = Some(clock.clone());
+    backend.revalidation_seconds.store(11, Ordering::Relaxed);
+    let runner =
+        TransactionRunner::new(backend, Arc::new(MemoryStore::default()), clock, TestTokens)
+            .with_before_submit(notice(&notices));
+    let mut short = plan("expired-before-notice");
+    short.deadline_seconds = 10;
+    assert_eq!(runner.start(short), Err(TransactionError::Expired));
     assert_eq!(notices.load(Ordering::Relaxed), 0);
 
     // The notice failing (a review that cannot be written) refuses before any

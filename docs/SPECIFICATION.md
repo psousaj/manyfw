@@ -1668,7 +1668,10 @@ there is no repository-relative default policy path.
   and `review: confirm: ...`, where to confirm from) is printed only after
   every pre-mutation check has passed, at the transaction runner's last guard,
   immediately before the batch is submitted: a refused bundle Apply prints no
-  review, only the diagnostic.
+  review, only the diagnostic. The one exception: the confirmation deadline is
+  checked again after the review is written, so an Apply whose review write
+  stalls past it is refused with nothing applied, and stderr ends with the
+  review and then the diagnostic.
 - `manyfw bind --file <planner-bundle.json> [--output <path>]` is read-only. It
   checks that the bundle is current with its input, reads the ManyFW-owned
   `inet manyfw` table (verifying its marker), and records its canonical

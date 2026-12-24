@@ -1554,10 +1554,12 @@ where
 
     /// A notice that runs at the backend's last guard: after the persisted
     /// record, the checkpoint, the arming, the ownership recheck, the
-    /// backend's own admission and revalidation and the confirmation
-    /// deadline check have all passed, immediately before the first change is
-    /// submitted (never for an Apply refused earlier). An error refuses the
-    /// transaction before any mutation, like the deadline guard.
+    /// backend's own admission and revalidation and a confirmation deadline
+    /// check have all passed (never for an Apply refused earlier). The
+    /// deadline is then checked again, as the last guard before the first
+    /// change is submitted, so a notice that blocks past it refuses the
+    /// transaction after the notice ran. A notice error also refuses it.
+    /// Both refusals happen before any mutation.
     #[must_use]
     pub fn with_before_submit(mut self, notice: BeforeSubmit) -> Self {
         self.before_submit = Some(notice);
@@ -1758,10 +1760,13 @@ where
         let report = match self
             .backend
             .apply_record(&record, persisted_artifact.as_ref(), &|| {
+                // An Apply that has already expired gets no notice.
                 self.require_unexpired_deadline(&record)?;
-                self.before_submit
-                    .as_ref()
-                    .map_or(Ok(()), |notice| notice())
+                if let Some(notice) = &self.before_submit {
+                    notice()?;
+                }
+                // The last guard: the notice can block for any time.
+                self.require_unexpired_deadline(&record)
             }) {
             Ok(report) => report,
             // Nothing was changed: fail like any other pre-mutation refusal
