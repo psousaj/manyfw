@@ -133,7 +133,10 @@ SHARDS = {
         "boot_disable_removes_only_manyfw",
     )),
     "ufw": _shard("ubuntu", "ufw", MANAGER_SCENARIOS),
-    "firewalld": _shard("ubuntu", "firewalld", MANAGER_SCENARIOS),
+    # Disables cloud-init for a boot without the stock image's ordering cycle;
+    # the last scenario enables it again and takes that boot as it is.
+    "firewalld": _shard("ubuntu", "firewalld",
+                        MANAGER_SCENARIOS + ("manager_stock_image_foreign_cycle",)),
     # netfilter-persistent with a saved INPUT rule, and stand-ins in place of
     # its iptables/ip6tables.service aliases.
     "persistent": _shard("ubuntu", "iptables-persistent", MANAGER_SCENARIOS),

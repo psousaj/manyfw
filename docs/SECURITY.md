@@ -623,13 +623,26 @@ apply.
 
 Residual risks, stated plainly:
 
-- **No real boot has been tested.** The ordering, the confinement of the unit
-  and the early-boot observations are covered by fakes only; KVM evidence is
+- **No accepted evidence from a real boot.** Hosted KVM runs have booted guests,
+  but none passed its gate, so the ordering, the confinement of the unit and the
+  early-boot observations have no receipt; KVM evidence is
   [#69](https://github.com/psousaj/manyfw/issues/69). #67 and #68 each had one
   independent audit and one independent re-audit of its repairs at d86cef5
   (source review only); the fixes made after that re-audit are not audited.
 - **A refusal at boot leaves the host without ManyFW's policy**, including its
   deny defaults. Nothing retries it. Run `manyfw status` after a boot.
+- **An ordering cycle of the host's own can keep the restore from running.**
+  Where a boot already has a cycle through `network-pre.target` (observed: the
+  stock Ubuntu 24.04 cloud image with firewalld and cloud-init), systemd breaks
+  it by deleting a job of its choosing: `manyfw-restore`, firewalld or another
+  unit, not the same one at every boot (runs 51624455707 and 51630276585; in the
+  latter, one boot after `enable` ran neither the restore nor firewalld). The
+  cycle is there without ManyFW, the restore's ordering puts it on it too, and
+  ManyFW cannot repair it. After `enable` and a reboot, check
+  `journalctl -b | grep 'ordering cycle'` and `manyfw status`:
+  `boot_restore: not_run_this_boot` says the restore did not run. With a
+  confirmed policy that is `degraded`; with none, the overall line stays
+  `no confirmed plan`.
 - **The restore checks less than Apply.** The network and Docker are not up, so
   routes to targets, forwarding, Docker identities and bridges, and the
   base-chain prerequisites of a new Apply are not checked; a plan gone stale
@@ -719,20 +732,25 @@ network, and Docker's answers are believed:
 - the ports enslaved to the bridge are not inspected (nor are they at planning);
 - the digest is unkeyed. A writer with root, in the trusted base, can forge the
   record, or delete it so that the current boot is proven again;
-- nothing here has run across a real reboot (below).
+- a real reboot has run this only in hosted KVM runs whose gate failed, so
+  there is no accepted receipt.
 
 **Still needs a new plan:** a recreated network (other ID), changed subnets or
 bridge name, a bridge without the gateway, any ambiguity, a transaction
 confirmed by an earlier build (no recorded boot: apply and confirm once), and an
-altered correlation record. Docker gives its default `bridge` network a new ID
-when it recreates it, which a daemon start can do (not measured here); ManyFW
+altered correlation record. Docker's default `bridge` network got a new ID at a
+daemon restart and again at a reboot (KVM run 51630276585, Ubuntu 24.04 guest,
+iptables backend): expect a new one at every daemon restart and reboot. ManyFW
 does not special-case it, so a source on it is then refused.
 
 A schema v2 FORWARD default also exempts container bridges that are not
 `docker:` source networks (usually `docker0`). Nothing in the plan identifies
 those beyond name and ifindex, so if their index changed across a boot,
 `forward-check` still reports drift and `status` is `degraded` until a new plan,
-even though the source sets are filled again.
+even though the source sets are filled again. For `docker0` that proof cannot be
+extended: it needs the network ID, which is new at every boot. `status` then
+reports `docker_publications: drifted` (seen on the Debian 13 guest in the same
+run, ifindex 3 to 5).
 
 ## Apply/rollback design gate
 

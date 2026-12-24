@@ -109,11 +109,16 @@ class PlanTests(unittest.TestCase):
                                                  "firewalld", "iptables-persistent"))
                 # `core` is the lockout shard; every other one runs the lifecycle.
                 if name in MANAGER_SHARDS:
+                    # The stock-image scenario is last: it undoes what made the
+                    # firewalld guest a sound bed for the others.
+                    extra = (("manager_stock_image_foreign_cycle",)
+                             if name == "firewalld" else ())
                     self.assertEqual(entry["scenarios"], (
                         "manager_enable_without_policy",
                         "manager_apply_refused_foreign_input",
                         "manager_boot_ordering_without_policy",
                         "manager_disable_without_policy",
+                        *extra,
                     ))
                 elif name != "core":
                     self.assertIn("boot_enable_is_read_only", entry["scenarios"])
@@ -808,7 +813,7 @@ scenario_manager_apply_refused_foreign_input
                                      ("restored", "now", False)):
             with tempfile.TemporaryDirectory() as directory:
                 result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
-scenario_dir={directory}
+scenario_dir={directory} manager=ufw
 remove_manyfw() {{ :; }}; foreign_begin() {{ :; }}; enable_manyfw() {{ :; }}
 record_ordering_baseline() {{ :; }}
 reboot_guest() {{ :; }}; expect_boot_order() {{ echo ordered; }}; expect_no_owned_table() {{ :; }}
@@ -829,6 +834,231 @@ scenario_manager_boot_ordering_without_policy
         self.assertLess(body.index("remove_manyfw"), body.index("record_ordering_baseline"))
         self.assertLess(body.index("record_ordering_baseline"), body.index("foreign_begin reboot"))
         self.assertLess(body.index("foreign_begin reboot"), body.index("enable_manyfw"))
+
+
+CYCLE_LINE = ("[   5.1] manyfw-kvm systemd[1]: sysinit.target: Found ordering cycle on "
+              "cloud-init.service/start")
+DELETED_RESTORE = ("[   5.1] manyfw-kvm systemd[1]: network-pre.target: Job "
+                   "manyfw-restore.service/start deleted to break ordering cycle starting with "
+                   "network-pre.target/start")
+QUIET_LINE = "[   5.1] manyfw-kvm systemd[1]: Reached target network.target - Network."
+
+
+class FirewalldBootTests(unittest.TestCase):
+    """The stock image's foreign cycle: kept out of one bed, observed on the other."""
+
+    def provision(self, journal, active="true"):
+        with tempfile.TemporaryDirectory() as directory:
+            pathlib.Path(directory, "journal").write_text(journal + "\n")
+            result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
+evidence={directory}
+{shell_function(SUITE_PATH, 'provision_firewalld')}
+vm_apt() {{ :; }}; vm_ssh() {{ :; }}
+reboot_guest() {{ echo REBOOT >&2; }}
+groot() {{
+    case $1 in
+        journalctl) cat {directory}/journal ;;
+        touch) echo "TOUCH $2" >&2 ;;
+        systemctl) {active} ;;
+    esac
+}}
+provision_firewalld
+""")
+        return result.returncode == 0, result.stderr
+
+    def test_provisioning_disables_cloud_init_before_the_reboot(self):
+        passed, log = self.provision(QUIET_LINE)
+        self.assertTrue(passed, log)
+        self.assertLess(log.index("TOUCH /etc/cloud/cloud-init.disabled"), log.index("REBOOT"))
+
+    def test_provisioning_fails_with_the_lines_of_any_cycle(self):
+        passed, log = self.provision(f"{QUIET_LINE}\n{CYCLE_LINE}")
+        self.assertFalse(passed)
+        self.assertIn(CYCLE_LINE, log)
+
+    def test_an_unreadable_journal_or_a_stopped_firewalld_fails_it(self):
+        for journal, active in (("", "true"), ("-- No entries --", "true"), (QUIET_LINE, "false")):
+            with self.subTest(journal=journal, active=active):
+                self.assertFalse(self.provision(journal, active)[0])
+
+    def test_the_ordering_scenario_refuses_a_baseline_with_a_cycle(self):
+        for manager, line, passes in (("firewalld", QUIET_LINE, True),
+                                      ("firewalld", CYCLE_LINE, False),
+                                      ("ufw", CYCLE_LINE, True)):
+            with tempfile.TemporaryDirectory() as directory:
+                result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
+scenario_dir={directory} manager={manager}
+remove_manyfw() {{ :; }}; foreign_begin() {{ echo BEGIN; }}; enable_manyfw() {{ exit 0; }}
+record_ordering_baseline() {{ echo '{line}' >{directory}/baseline-journal.txt; }}
+scenario_manager_boot_ordering_without_policy
+""")
+            self.assertEqual(result.returncode == 0, passes, (manager, line, result.stderr))
+            self.assertEqual("BEGIN" in result.stdout, passes)
+
+    def stock(self, journal, record, state, boot_ids=("enabled", "after"), rc=1,
+              overall="no_confirmed_plan"):
+        """One run of the stock-image scenario against a scripted guest."""
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            (base / "journal").write_text(journal + "\n")
+            (base / "record").write_text(json.dumps(
+                {"status": record[0], "boot_id": record[1]}))
+            (base / "report").write_text(json.dumps(
+                {"overall": overall, "boot_restore": {"state": state},
+                 "owned_table": {"state": "none"}}))
+            (base / "boots").write_text("\n".join((boot_ids[0], boot_ids[1], boot_ids[1])) + "\n")
+            result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
+scenario_dir={directory}
+remove_manyfw() {{ :; }}; foreign_begin() {{ :; }}; enable_manyfw() {{ :; }}
+reboot_guest() {{ :; }}; expect_no_owned_table() {{ :; }}
+boot_id() {{ head -n 1 {directory}/boots; sed -i 1d {directory}/boots; }}
+boot_result() {{ cp {directory}/record "$1"; }}
+status() {{ STATUS_FILE={directory}/report; STATUS_RC={rc}; }}
+groot() {{
+    case "$1 ${{2:-}}" in
+        "journalctl "*) cat {directory}/journal ;;
+        "systemctl is-active") echo inactive; return 3 ;;
+    esac
+}}
+scenario_manager_stock_image_foreign_cycle
+""")
+            details = (base / "details.txt").read_text() if (base / "details.txt").exists() else ""
+        return result.returncode == 0, details + result.stderr
+
+    def test_both_outcomes_of_the_foreign_cycle_pass_and_are_recorded(self):
+        passed, log = self.stock(f"{CYCLE_LINE}\n{DELETED_RESTORE}",
+                                 ("pending_next_boot", "enabled"), "not_run_this_boot")
+        self.assertTrue(passed, log)
+        self.assertIn("restore branch: systemd deleted manyfw-restore.service", log)
+        self.assertIn("firewalld.service after the reboot: inactive", log)
+        passed, log = self.stock(CYCLE_LINE, ("no_confirmed_plan", "after"), "no_confirmed_plan")
+        self.assertTrue(passed, log)
+        self.assertIn("restore branch: the restore ran", log)
+
+    def test_a_status_that_hides_a_deleted_restore_fails(self):
+        dropped = DELETED_RESTORE
+        for why, arguments in (
+            ("status says it ran", (dropped, ("pending_next_boot", "enabled"),
+                                    "no_confirmed_plan")),
+            ("the record says it ran", (dropped, ("no_confirmed_plan", "after"),
+                                        "not_run_this_boot")),
+            ("did not run, and nothing deleted it", (QUIET_LINE, ("pending_next_boot", "enabled"),
+                                                     "not_run_this_boot")),
+            ("a result of an earlier boot", (QUIET_LINE, ("no_confirmed_plan", "enabled"),
+                                             "no_confirmed_plan")),
+        ):
+            with self.subTest(why):
+                self.assertFalse(self.stock(*arguments)[0])
+        arguments = (dropped, ("pending_next_boot", "enabled"), "not_run_this_boot")
+        self.assertFalse(self.stock(*arguments, overall="healthy")[0])
+        self.assertFalse(self.stock(*arguments, rc=0)[0])
+
+
+# `manyfw status` on the Debian guest after its reboot in run 51630276585.
+DOCKER0_DRIFT = {
+    "version": 1, "overall": "degraded",
+    "confirmed_plan": {
+        "state": "confirmed", "transaction_id": "mfw-e655f421f7974912fe8161ec",
+        "confirmed_at_unix": 1798132040,
+        "summary": {"input_rules": 1, "forward_rules": 0, "output_rules": 0, "nat_entries": 0,
+                    "defaults": ["forward ipv4: deny", "forward ipv6: deny", "input ipv4: deny",
+                                 "input ipv6: deny"], "docker_sources": []}},
+    "pending_transaction": {"state": "none"}, "owned_table": {"state": "in_sync"},
+    "recovery_supervisor": {"state": "running"},
+    "boot_restore": {"state": "restored", "details": [
+        "last recorded: restored mfw-e655f421f7974912fe8161ec: recreated inet manyfw from the "
+        "confirmed policy"]},
+    "restore_blocker": {"state": "none"}, "docker_sync": {"state": "not_needed"},
+    "nat_host_addresses": {"state": "none"}, "conflicts": {"state": "clear"},
+    "docker_publications": {"status": "drifted", "details": [
+        "Docker's container bridges or their links changed since planning (planned docker0 "
+        "(ifindex 3), live docker0 (ifindex 5)); a FORWARD default would cut the containers of a "
+        "bridge it does not exempt, or exempt a replaced link. Rediscover, re-plan, bind, and "
+        "Apply"]},
+}
+
+
+class RebootStatusTests(unittest.TestCase):
+    """`boot_restore_after_reboot`: healthy, or only the documented docker0 limit."""
+
+    def reboot(self, report, manager="docker", ifindexes=("3", "5"), probe="print-timeout",
+               remedy="healthy"):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            (base / "report").write_text(json.dumps(report))
+            (base / "boot").write_text(json.dumps(
+                {"status": "restored", "transaction_id": "mfw-e655f421f7974912fe8161ec"}))
+            (base / "indexes").write_text("\n".join(ifindexes) + "\n")
+            client = {"print-timeout": "echo timed out; return 1", "answers": "return 0",
+                      "unreachable": "echo No route to host; return 1"}[probe]
+            functions = "\n".join(
+                shell_function(KVM / "lib" / "vps-boot.sh", name)
+                for name in ("docker_guest", "expect_only_renumbered_docker0",
+                             "scenario_boot_restore_after_reboot", "expect_boot_restored"))
+            result = bash(f"""scenario_dir={directory} manager={manager} G=/g
+{functions}
+bridge_ifindex() {{ head -n 1 {directory}/indexes; sed -i 1d {directory}/indexes; }}
+confirm_baseline() {{ BASELINE_ID=mfw-e655f421f7974912fe8161ec; APPLY_ID=$BASELINE_ID; }}
+owned_table() {{ echo table >"$1"; }}; foreign_begin() {{ :; }}; reboot_guest() {{ :; }}
+boot_result() {{ cp {directory}/boot "$1"; }}
+expect_restored_before_network() {{ :; }}; start_listener() {{ :; }}; vm_ssh() {{ :; }}
+status() {{ STATUS_FILE={directory}/report
+    STATUS_RC=$([[ "$(json_get "$STATUS_FILE" overall)" == healthy ]] && echo 0 || echo 1); }}
+groot() {{ if [[ "$1 ${{2:-}}" == "ip netns" ]]; then {client}; fi; }}
+apply_policy() {{ echo REPLAN; }}; confirm_new() {{ :; }}; expect_confirmed() {{ :; }}
+expect_healthy() {{ [[ {remedy} == healthy ]] || die 'still degraded'; }}
+scenario_boot_restore_after_reboot
+""")
+            details = (base / "details.txt").read_text() if (base / "details.txt").exists() else ""
+        return result.returncode == 0, result.stdout + details + result.stderr
+
+    @staticmethod
+    def changed(**items):
+        return {**json.loads(json.dumps(DOCKER0_DRIFT)), **items}
+
+    def test_the_real_report_of_the_debian_guest_takes_the_docker0_branch(self):
+        passed, log = self.reboot(DOCKER0_DRIFT)
+        self.assertTrue(passed, log)
+        self.assertIn("REPLAN", log)
+        self.assertIn("docker0 ifindex planned 3, live 5", log)
+        self.assertIn("status branch: degraded only by the renumbered docker0", log)
+
+    def test_a_healthy_report_needs_no_new_plan(self):
+        healthy = self.changed(overall="healthy",
+                               docker_publications={"status": "no_forward_rules", "details": []})
+        for manager, ifindexes in (("docker", ("3", "3")), ("none", ())):
+            with self.subTest(manager):
+                passed, log = self.reboot(healthy, manager=manager, ifindexes=ifindexes)
+                self.assertTrue(passed, log)
+                self.assertNotIn("REPLAN", log)
+                self.assertIn("status branch: healthy", log)
+
+    def test_the_limit_is_accepted_only_when_it_is_all_that_is_wrong(self):
+        summary = json.loads(json.dumps(DOCKER0_DRIFT["confirmed_plan"]))
+        summary["summary"]["defaults"] = ["input ipv4: deny"]
+        detail = DOCKER0_DRIFT["docker_publications"]["details"][0]
+        for why, report, arguments in (
+            ("no Docker in the guest", DOCKER0_DRIFT, {"manager": "none"}),
+            ("docker0 kept its ifindex", DOCKER0_DRIFT, {"ifindexes": ("3", "3")}),
+            ("other indexes than the guest's", DOCKER0_DRIFT, {"ifindexes": ("3", "7")}),
+            ("another bridge", self.changed(docker_publications={
+                "status": "drifted", "details": [detail.replace("docker0", "br-1")]}), {}),
+            ("a second detail", self.changed(docker_publications={
+                "status": "drifted", "details": [detail, "more"]}), {}),
+            ("unknown publications", self.changed(docker_publications={
+                "status": "unknown", "details": [detail]}), {}),
+            ("another bad item", self.changed(conflicts={"state": "refused"}), {}),
+            ("an item this check does not know", self.changed(novel={"state": "bad"}), {}),
+            ("no FORWARD default deny", self.changed(confirmed_plan=summary), {}),
+            ("another transaction", self.changed(confirmed_plan={
+                **DOCKER0_DRIFT["confirmed_plan"], "transaction_id": "mfw-other"}), {}),
+            ("the client is admitted", DOCKER0_DRIFT, {"probe": "answers"}),
+            ("the client path is down", DOCKER0_DRIFT, {"probe": "unreachable"}),
+            ("the new plan does not help", DOCKER0_DRIFT, {"remedy": "degraded"}),
+        ):
+            with self.subTest(why):
+                passed, log = self.reboot(report, **arguments)
+                self.assertFalse(passed, log)
 
 
 class OrderingCycleTests(unittest.TestCase):

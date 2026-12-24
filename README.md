@@ -201,8 +201,8 @@ containers is denied until you plan and apply again ([what is
 proven](docs/SECURITY.md#docker-source-bridges-after-a-reboot)). A transaction
 confirmed by an earlier build needs that once. Without `enable`, re-apply after every
 boot. This
-boot path is tested against fakes only so far: no real reboot has been run
-(see [#69](https://github.com/psousaj/manyfw/issues/69)).
+boot path has no accepted KVM evidence yet: the hosted runs that booted it did
+not pass their gate (see [#69](https://github.com/psousaj/manyfw/issues/69)).
 
 `sudo manyfw status` (read-only) reports the confirmed plan, a pending
 transaction, the last boot restore, docker-sync health, the host addresses the

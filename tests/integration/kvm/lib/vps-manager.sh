@@ -15,6 +15,35 @@ manager_input_refusal() {
     esac
 }
 
+# The stock Ubuntu 24.04 cloud image with firewalld has an ordering cycle of
+# its own through network-pre.target: cloud-init.service is before
+# sysinit.target and after the network, firewalld is before network-pre.target
+# and after it. systemd breaks it by deleting a job, which one varies by boot
+# (runs 51624455707 and 51630276585: networkd-wait-online, cloud-init.service,
+# or manyfw-restore and then firewalld). Cloud-init has configured the guest by
+# then, netplan keeps the network, so the shard disables it the documented way
+# to have a boot without that cycle; the last scenario enables it again.
+disable_cloud_init() {
+    groot touch /etc/cloud/cloud-init.disabled || die 'cannot disable cloud-init'
+}
+
+# The cycle reports of the systemd boot journal FILE, one per line.
+ordering_cycle_lines() {
+    grep -iE 'systemd\[[0-9]+\]: .*(ordering cycle|dependency cycle)' "$1" || true
+}
+
+boot_journal() {
+    groot journalctl -b --no-pager -o short-monotonic >"$1" || die 'cannot read the boot journal'
+    grep -qE 'systemd\[[0-9]+\]: ' "$1" || die "$1 holds no systemd message: it is not a boot journal"
+}
+
+expect_no_ordering_cycle() {
+    local lines
+    lines=$(ordering_cycle_lines "$1")
+    [[ -z "$lines" ]] \
+        || die "this boot has an ordering cycle with cloud-init disabled, so the guest cannot show ManyFW's ordering: $lines"
+}
+
 scenario_manager_enable_without_policy() {
     remove_manyfw
     foreign_begin
@@ -80,6 +109,7 @@ scenario_manager_apply_refused_foreign_input() {
 scenario_manager_boot_ordering_without_policy() {
     remove_manyfw
     record_ordering_baseline
+    [[ "$manager" != firewalld ]] || expect_no_ordering_cycle "$scenario_dir/baseline-journal.txt"
     foreign_begin reboot
     enable_manyfw enable
     reboot_guest
@@ -107,4 +137,56 @@ scenario_manager_disable_without_policy() {
     cmp -s "$scenario_dir/ruleset-before.nft" "$scenario_dir/ruleset-after.nft" \
         || die "disable changed the manager's ruleset"
     ok "the manager's ruleset is byte-identical"
+}
+
+# The stock image as a user has it, foreign cycle included. Which job systemd
+# deletes is not ManyFW's to choose, so either outcome passes: the restore ran
+# and had nothing to restore, or it was deleted and status says it did not run.
+# Last in its shard: on such a boot firewalld itself may not start.
+scenario_manager_stock_image_foreign_cycle() {
+    local enabled_in restored_in recorded firewalld cycles
+    remove_manyfw
+    groot rm -f /etc/cloud/cloud-init.disabled || die 'cannot enable cloud-init again'
+    reboot_guest
+    boot_journal "$scenario_dir/pre-enable-journal.txt"
+    cycles=$(ordering_cycle_lines "$scenario_dir/pre-enable-journal.txt")
+    note "ordering cycle lines before enable: ${cycles:-none}"
+    # systemd may have deleted it on that boot; the comparison needs its rules.
+    groot systemctl start firewalld.service || die 'cannot start firewalld'
+    foreign_begin reboot
+    enable_manyfw enable
+    enabled_in=$(boot_id) || die 'cannot read the boot ID'
+    reboot_guest
+    boot_journal "$scenario_dir/journal.txt"
+    cycles=$(ordering_cycle_lines "$scenario_dir/journal.txt")
+    note "ordering cycle lines after enable: ${cycles:-none}"
+    firewalld=$(groot systemctl is-active firewalld.service || true)
+    note "firewalld.service after the reboot: ${firewalld:-unknown}"
+    boot_result "$scenario_dir/boot-restore.json"
+    recorded=$(json_get "$scenario_dir/boot-restore.json" boot_id)
+    restored_in=$(boot_id) || die 'cannot read the boot ID'
+    status stock
+    # With no confirmed policy the overall grade ignores the items: only
+    # boot_restore tells a restore that did not run.
+    [[ "$STATUS_RC" != 0 ]] || die 'status exits 0 with no confirmed policy'
+    expect_status overall no_confirmed_plan
+    expect_status owned_table.state none
+    expect_no_owned_table
+    if grep -qE 'systemd\[[0-9]+\]: .*Job manyfw-restore\.service/start deleted to break ordering cycle' \
+        "$scenario_dir/journal.txt"; then
+        note 'restore branch: systemd deleted manyfw-restore.service'
+        [[ "$(json_get "$scenario_dir/boot-restore.json" status)" == pending_next_boot \
+            && "$recorded" == "$enabled_in" ]] \
+            || die "a deleted restore left another result: $(cat "$scenario_dir/boot-restore.json")"
+        expect_status boot_restore.state not_run_this_boot
+        ok 'systemd deleted the restore job, and status reports that it did not run this boot'
+    else
+        note 'restore branch: the restore ran'
+        [[ "$(json_get "$scenario_dir/boot-restore.json" status)" == no_confirmed_plan \
+            && "$recorded" == "$restored_in" ]] \
+            || die "the restore neither ran nor was deleted: $(cat "$scenario_dir/boot-restore.json")"
+        expect_status boot_restore.state no_confirmed_plan
+        ok 'the restore ran in this boot and had nothing to restore'
+    fi
+    groot systemctl start firewalld.service || die 'cannot start firewalld'
 }

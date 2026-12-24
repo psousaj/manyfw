@@ -149,13 +149,23 @@ provision_ubuntu() {
             vm_ssh sudo ufw allow 22/tcp
             vm_ssh sudo ufw --force enable
             ;;
-        firewalld)
-            vm_apt install -y firewalld
-            vm_ssh sudo firewall-offline-cmd --zone=public --add-service=ssh
-            vm_ssh sudo systemctl enable --now firewalld
-            ;;
+        firewalld) provision_firewalld ;;
         iptables-persistent) provision_iptables_persistent ;;
     esac
+}
+
+# firewalld, then a boot without the stock image's ordering cycle (see
+# disable_cloud_init), which fails provisioning if one is left.
+provision_firewalld() {
+    vm_apt install -y firewalld
+    vm_ssh sudo firewall-offline-cmd --zone=public --add-service=ssh
+    vm_ssh sudo systemctl enable --now firewalld
+    disable_cloud_init
+    reboot_guest
+    boot_journal "$evidence/settled-boot-journal.txt"
+    expect_no_ordering_cycle "$evidence/settled-boot-journal.txt"
+    groot systemctl is-active --quiet firewalld.service \
+        || die 'firewalld did not start on the boot with cloud-init disabled'
 }
 
 # Docker's native nftables backend, with the forwarding it requires persisted,

@@ -97,8 +97,68 @@ expect_boot_restored() {
         || die "the boot restore did not restore: $(cat "$scenario_dir/boot-restore.json")"
 }
 
+docker_guest() {
+    [[ "$manager" == docker || "$manager" == docker-nftables ]]
+}
+bridge_ifindex() { groot cat "/sys/class/net/$1/ifindex"; }
+
+# The documented limit (SECURITY, `docker:` source bridges after a reboot):
+# under a FORWARD default, an exempted bridge that is no `docker:` source
+# (docker0) keeps status degraded until a new plan when a reboot changed its
+# ifindex. Docker's default network has a new ID at every boot (run
+# 51630276585), so nothing can re-correlate it. Accepted only when that is all
+# that is wrong; then the remedy must work. PLANNED and LIVE are docker0's
+# ifindex when the confirmed plan was made and after the reboot.
+expect_only_renumbered_docker0() {
+    local planned=$1 live=$2
+    [[ "$planned" != "$live" ]] \
+        || die "docker0 kept its ifindex, yet status is not healthy: $(cat "$STATUS_FILE")"
+    [[ "$STATUS_RC" != 0 ]] || die 'a degraded status exited 0'
+    python3 -I -c 'import json,sys
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+planned, live, transaction = sys.argv[2:]
+items = {"confirmed_plan": "confirmed", "pending_transaction": "none", "owned_table": "in_sync",
+         "recovery_supervisor": "running", "boot_restore": "restored", "restore_blocker": "none",
+         "docker_sync": "not_needed", "nat_host_addresses": "none", "conflicts": "clear"}
+assert set(report) == {"version", "overall", "docker_publications", *items}, sorted(report)
+assert report["overall"] == "degraded", report["overall"]
+for name, state in items.items():
+    assert report[name]["state"] == state, (name, report[name])
+assert report["confirmed_plan"]["transaction_id"] == transaction, report["confirmed_plan"]
+defaults = report["confirmed_plan"]["summary"]["defaults"]
+assert "forward ipv4: deny" in defaults, defaults
+drift = report["docker_publications"]
+named = f"(planned docker0 (ifindex {planned}), live docker0 (ifindex {live}))"
+assert drift["status"] == "drifted" and len(drift["details"]) == 1, drift
+assert named in drift["details"][0], (named, drift)' \
+        "$STATUS_FILE" "$planned" "$live" "$BASELINE_ID" \
+        || die "status is degraded by more than the renumbered docker0: $(cat "$STATUS_FILE")"
+    note 'status branch: degraded only by the renumbered docker0 (docker_publications drifted)'
+    ok 'every other status item is good, and the drift names docker0 and both ifindexes'
+    start_listener 18210
+    wait_until 30 'the listener from this host' \
+        groot python3 -I "$G/vps-connect.py" 198.18.51.1 198.18.51.1 18210
+    guest_fails groot ip netns exec vpsclient python3 -I "$G/vps-connect.py" \
+        198.18.51.2 198.18.51.1 18210 >"$scenario_dir/denied-client.txt" 2>&1 \
+        || die 'the deny default admits a client no rule allows'
+    # A dropped SYN times out; a client path that is down fails another way.
+    grep -q 'timed out' "$scenario_dir/denied-client.txt" \
+        || die "the client was not refused by a drop: $(cat "$scenario_dir/denied-client.txt")"
+    vm_ssh true || die 'the allowed SSH source cannot open a new connection'
+    ok 'a new SSH connection is accepted and a client no rule allows is dropped'
+    apply_policy replan baseline 90
+    confirm_new replan-confirm
+    expect_confirmed replan-confirm
+    expect_healthy replanned
+    ok 'a new plan, Apply and confirm from a new connection return status to healthy'
+}
+
 scenario_boot_restore_after_reboot() {
+    local planned='' live=''
     confirm_baseline
+    if docker_guest; then
+        planned=$(bridge_ifindex docker0) || die 'cannot read the planned ifindex of docker0'
+    fi
     owned_table "$scenario_dir/owned-before.json"
     foreign_begin reboot
     reboot_guest
@@ -109,8 +169,20 @@ scenario_boot_restore_after_reboot() {
     expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
     ok 'the reboot restored the confirmed table'
     expect_restored_before_network
-    expect_healthy restored
+    if docker_guest; then
+        wait_until 90 'Docker after the reboot' groot docker info
+        live=$(bridge_ifindex docker0) || die 'cannot read the live ifindex of docker0'
+        note "docker0 ifindex planned $planned, live $live"
+    fi
+    status restored
+    if docker_guest && [[ "$(json_get "$STATUS_FILE" overall)" != healthy ]]; then
+        expect_only_renumbered_docker0 "$planned" "$live"
+        return
+    fi
+    expect_status overall healthy
+    [[ "$STATUS_RC" == 0 ]] || die "a healthy status exited $STATUS_RC"
     expect_status boot_restore.state restored
+    note 'status branch: healthy'
     ok 'status is healthy and reports the restore'
 }
 

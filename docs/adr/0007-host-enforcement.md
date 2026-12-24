@@ -1921,3 +1921,22 @@ destination alone.
 **Not proven.** The kernel behaviour is read from its source and the rule is
 tested on hand-built messages; no KVM run has it.
 
+
+### 2026-12-24: two facts about boot from the third hosted run (#69)
+
+Run 51630276585 (c2ef7d9) failed its gate on one scenario each of two shards.
+Neither needs a product change to be recorded; both are limits.
+
+- **A foreign ordering cycle.** The stock Ubuntu 24.04 cloud image with
+  firewalld has a cycle through `network-pre.target` by way of cloud-init,
+  present before `manyfw enable`. On a boot after it, systemd deleted
+  `manyfw-restore.service` and then `firewalld.service` to break it. The restore
+  lies on that cycle through `Before=network-pre.target` and
+  `After=firewalld.service`; on other boots systemd deleted other jobs.
+- **Docker's default `bridge` network changes its ID** at a daemon restart and
+  at a reboot (measured in the `docker` shard). So the `docker0` exemption of a
+  FORWARD default cannot be re-correlated across boots, and `status` reports
+  `docker_publications: drifted` when its ifindex changed, until a new plan.
+
+The [security model](../SECURITY.md#services-boot-restore-and-status) states
+both. No decision above changes.

@@ -1416,11 +1416,12 @@ evidence.
 
 ## Issue #69: VPS-like host suite (`vps-host`)
 
-**No accepted receipt.** Both runs so far
-([51608494230](#run-51608494230-611b47c-gate-failed) and
-[51624455707](#run-51624455707-82b23b4-gate-failed)) failed the gate. A
+**No accepted receipt.** The three runs so far
+([51608494230](#run-51608494230-611b47c-gate-failed),
+[51624455707](#run-51624455707-82b23b4-gate-failed) and
+[51630276585](#run-51630276585-c2ef7d9-gate-failed)) failed the gate. A
 `Passed` row below is a scenario of a shard whose job succeeded in run
-51624455707 and whose scenario code has not changed since; it is not release
+51630276585 and whose scenario code has not changed since; it is not release
 evidence. The offline tests exercise only the plan, the records, the validator
 and the harness's helpers against stand-ins, and the repairs made after that run
 have not booted a guest.
@@ -1445,7 +1446,7 @@ its pinned SHA-512 before every use.
 | `docker-nft` | Ubuntu 24.04 with Docker Engine's native nftables backend: published port and FORWARD default deny across a reboot, `docker:` sources, `enable`/`disable` |
 | `debian` | Debian 13 with Docker Engine: core lifecycle, kernel and nft versions, an IPv6 default route through a nexthop object, docker-sync's `create element` |
 | `ufw` | Ubuntu 24.04 with UFW enabled: the refusal of the one-step Apply, and lifecycle and boot ordering with no confirmed policy |
-| `firewalld` | Ubuntu 24.04 with firewalld: the same |
+| `firewalld` | Ubuntu 24.04 with firewalld, cloud-init disabled for later boots: the same; then the stock image, cloud-init enabled again, with its own ordering cycle |
 | `persistent` | Ubuntu 24.04 with netfilter-persistent, a saved INPUT rule and stand-in `iptables.service`/`ip6tables.service`: the same |
 | `openrc` | Alpine/OpenRC, no foreign manager and no iptables frontend (asserted): lifecycle, lockout (the v1 simulator pair included) and reboot |
 
@@ -1470,9 +1471,9 @@ as documented refusals of the one-step path**: no confirm, rollback or boot
 restore of a ManyFW policy beside these managers is evidence of this suite.
 `manager_apply_refused_foreign_input` requires the dry run and Apply to refuse
 with that reason, no transaction or arm record, no `inet manyfw` table, a
-byte-identical ruleset and SSH over an open and a new connection. The other
-three `manager_*` scenarios apply nothing: `enable` leaves the ruleset
-byte-identical; after a reboot the restore runs after the manager, finds no
+byte-identical ruleset and SSH over an open and a new connection. Three other
+`manager_*` scenarios, shared by the three shards, apply nothing: `enable`
+leaves the ruleset byte-identical; after a reboot the restore runs after the manager, finds no
 confirmed plan (`status` says `no_confirmed_plan`) and leaves the ruleset as it
 was before `enable`; `disable` removes only ManyFW's units.
 
@@ -1484,6 +1485,33 @@ differ from every cycle of the earlier boot (`lib/ordering-cycles.py`). A cycle
 that was there before is recorded in the scenario's details. Any cycle that
 `systemd-analyze verify` reports fails as before. OpenRC has no such comparison:
 any dependency cycle in `rc.log` fails.
+
+The stock Ubuntu 24.04 cloud image with firewalld has an ordering cycle of its
+own, broken by deleting a job that varies by boot. The `firewalld` shard
+therefore disables cloud-init after provisioning (`/etc/cloud/cloud-init.disabled`),
+reboots, and fails provisioning if that boot logs any cycle or does not start
+firewalld; `manager_boot_ordering_without_policy` requires the same of its
+earlier boot. The last scenario, `manager_stock_image_foreign_cycle`, enables
+cloud-init again and reboots after `enable`: if systemd deleted
+`manyfw-restore.service`, `status` must say `boot_restore: not_run_this_boot`;
+otherwise the restore must have run and found nothing. It records the cycle
+lines, which branch ran and whether firewalld started. With no confirmed policy
+the overall status is `no_confirmed_plan` in both branches, so only the
+`boot_restore` item tells them apart.
+
+`boot_restore_after_reboot` requires a `healthy` status after the reboot. One
+exception, in a Docker guest: `docker0` has another ifindex than when the plan
+was made, and the only item not good is `docker_publications: drifted`, naming
+`docker0` and both indexes, with a FORWARD default deny. The scenario then also
+requires real probes (a new SSH connection accepted, another client dropped)
+and that a new plan, Apply and confirm return `status` to `healthy`, and records
+which branch ran. The Ubuntu Docker shards do not meet this limit in run
+51630276585 for want of an assertion, not of the condition:
+`docker_forward_default_after_reboot` reads no `status` after its reboot, the
+`docker_source_*` policies have no FORWARD default, and those shards do not run
+`boot_restore_after_reboot`. `boot_ordering_no_cycle` on `debian` asserts
+`healthy` under a FORWARD default and passed: its plan is made on a boot that
+already gave `docker0` the index every later boot gives it.
 
 `debian_kernel_and_nft_versions` also fails unless the IPv6 default route
 carries a nexthop ID (`nhid`), so the shard keeps covering that host shape. The
@@ -1512,73 +1540,65 @@ dialled address must be accepted and confirm the transaction.
 
 The worst-case sum of confirmation deadlines (every Apply's `--timeout`) stays
 under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
-`boot` 24, `nat` 24, `openrc` 23.75, `console` 17.5, `debian` 14.25, `docker`
+`boot` 24, `nat` 24, `openrc` 23.75, `console` 17.5, `debian` 15.75, `docker`
 12.5, `docker-nft` 7.5, and 1 each for `ufw`, `firewalld` and `persistent`,
 whose only Apply is refused.
 
 | Scenario | Shards | Status | Evidence |
 | --- | --- | --- | --- |
-| `boot_disable_removes_only_manyfw` | boot, console, nat, docker, docker-nft | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `boot_disable_removes_only_manyfw` | debian, openrc | Failed | [run 51624455707](#run-51624455707-82b23b4-gate-failed); `debian`: Apply refused the route with `RTA_NH_ID`; `openrc`: OpenRC status line on `manyfw apply`'s stdout |
-| `boot_enable_is_read_only` | boot, console, nat, docker, docker-nft | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `boot_enable_is_read_only` | debian, openrc | Failed | [run 51624455707](#run-51624455707-82b23b4-gate-failed); `debian`: Apply refused the route with `RTA_NH_ID`; `openrc`: OpenRC status line on `manyfw apply`'s stdout |
-| `boot_input_destination_cidr_after_reboot` | boot | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `boot_nat_restore_after_address_change` | nat | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `boot_nat_restore_after_reboot` | nat | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `boot_ordering_no_cycle` | boot, debian, openrc | NotApplicable | changed after run 51624455707, not yet executed on a KVM runner; passed in `boot` before the change, failed in `debian` and `openrc` |
-| `boot_pending_reboot_recovery` | boot | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `boot_pending_reboot_recovery` | openrc | Failed | [run 51624455707](#run-51624455707-82b23b4-gate-failed); `openrc`: OpenRC status line on `manyfw apply`'s stdout |
-| `boot_refusal_damaged_artifact` | boot | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `boot_refusal_foreign_table` | boot | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `boot_restore_after_reboot` | boot | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `boot_restore_after_reboot` | debian, openrc | Failed | [run 51624455707](#run-51624455707-82b23b4-gate-failed); `debian`: Apply refused the route with `RTA_NH_ID`; `openrc`: OpenRC status line on `manyfw apply`'s stdout |
-| `boot_restore_iptables_capabilities` | boot | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `boot_status_after_address_change` | boot | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `boot_status_after_flush` | boot | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `boot_unstarted_apply_does_not_block_restore` | boot | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `debian_docker_source_create_element` | debian | Failed | [run 51624455707](#run-51624455707-82b23b4-gate-failed); `debian`: Apply refused the route with `RTA_NH_ID` |
-| `debian_kernel_and_nft_versions` | debian | NotApplicable | changed after run 51624455707, not yet executed on a KVM runner; failed before the change |
-| `docker_forward_default_after_reboot` | docker, docker-nft | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `docker_published_allow_after_reboot` | docker, docker-nft | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `docker_source_refilled_after_reboot` | docker, docker-nft | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `docker_source_replan_after_recreate` | docker | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `docker_sync_busy_collection` | docker | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_confirm_controlmaster_refused` | core | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_confirm_local_hop_refused` | core | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_confirm_new_connection` | core | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_confirm_new_connection` | debian, openrc | Failed | [run 51624455707](#run-51624455707-82b23b4-gate-failed); `debian`: Apply refused the route with `RTA_NH_ID`; `openrc`: OpenRC status line on `manyfw apply`'s stdout |
-| `lockout_confirm_same_session_refused` | core | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_confirm_same_session_refused` | debian, openrc | Failed | [run 51624455707](#run-51624455707-82b23b4-gate-failed); `debian`: Apply refused the route with `RTA_NH_ID`; `openrc`: OpenRC status line on `manyfw apply`'s stdout |
-| `lockout_confirm_screen_refused` | core | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_confirm_sigkill_keeps_pending` | core | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_confirm_tmux_refused` | core | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_console_hvc_confirm` | console | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_console_over_ssh_refused` | console | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_console_serial_confirm` | console | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_console_tty1_confirm` | console | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_dhcpv6_under_deny` | core | NotApplicable | [run 51624455707](#run-51624455707-82b23b4-gate-failed): the `core` job succeeded, which allows this `NotApplicable`; no accepted receipt |
-| `lockout_dropbear_detection` | openrc | Failed | [run 51624455707](#run-51624455707-82b23b4-gate-failed); `openrc`: OpenRC status line on `manyfw apply`'s stdout |
-| `lockout_ipv6_management` | core | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_management_detected_through_sudo` | core | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_nft_older_than_minimum_refused` | core | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_override_old_session_refused` | core | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_plan_cut_refused` | core | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_plan_cut_refused` | debian, openrc | Failed | [run 51624455707](#run-51624455707-82b23b4-gate-failed); `debian`: Apply refused the route with `RTA_NH_ID`; `openrc`: OpenRC status line on `manyfw apply`'s stdout |
-| `lockout_simulator_dnat_diverted` | nat | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_simulator_dnat_local` | nat | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_simulator_multihomed` | nat | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_simulator_redirect_port_kept` | nat | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_simulator_redirect_port_moved` | nat | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_simulator_v1_pair` | nat | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_simulator_v1_pair` | openrc | Failed | [run 51624455707](#run-51624455707-82b23b4-gate-failed); `openrc`: OpenRC status line on `manyfw apply`'s stdout |
-| `lockout_snapshot_failure_rolls_back` | core | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_tampered_snapshot_refused` | core | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_timeout_rollback_restores_ssh` | core | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded |
-| `lockout_timeout_rollback_restores_ssh` | debian, openrc | Failed | [run 51624455707](#run-51624455707-82b23b4-gate-failed); `debian`: Apply refused the route with `RTA_NH_ID`; `openrc`: OpenRC status line on `manyfw apply`'s stdout |
-| `manager_apply_refused_foreign_input` | ufw, persistent | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded; the failed `firewalld` job recorded it `Passed` too, which is not counted here |
-| `manager_boot_ordering_without_policy` | ufw, firewalld, persistent | NotApplicable | changed after run 51624455707, not yet executed on a KVM runner; passed in `ufw` and `persistent` before the change, failed in `firewalld` |
-| `manager_disable_without_policy` | ufw, persistent | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded; the failed `firewalld` job recorded it `Passed` too, which is not counted here |
-| `manager_enable_without_policy` | ufw, persistent | Passed | [run 51624455707](#run-51624455707-82b23b4-gate-failed): shard job succeeded; the failed `firewalld` job recorded it `Passed` too, which is not counted here |
+| `boot_disable_removes_only_manyfw` | boot, console, nat, docker, docker-nft, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `debian` job recorded it `Passed` too, which is not counted here |
+| `boot_enable_is_read_only` | boot, console, nat, docker, docker-nft, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `debian` job recorded it `Passed` too, which is not counted here |
+| `boot_input_destination_cidr_after_reboot` | boot | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `boot_nat_restore_after_address_change` | nat | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `boot_nat_restore_after_reboot` | nat | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `boot_ordering_no_cycle` | boot, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `debian` job recorded it `Passed` too, which is not counted here |
+| `boot_pending_reboot_recovery` | boot, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `boot_refusal_damaged_artifact` | boot | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `boot_refusal_foreign_table` | boot | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `boot_restore_after_reboot` | boot, debian, openrc | NotApplicable | changed after run 51630276585, not yet executed on a KVM runner; before the change it passed in the `boot` and `openrc` jobs and failed in `debian` |
+| `boot_restore_iptables_capabilities` | boot | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `boot_status_after_address_change` | boot | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `boot_status_after_flush` | boot | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `boot_unstarted_apply_does_not_block_restore` | boot | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `debian_docker_source_create_element` | debian | NotApplicable | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): recorded `Passed`, but the `debian` job failed, so it is not counted |
+| `debian_kernel_and_nft_versions` | debian | NotApplicable | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): recorded `Passed`, but the `debian` job failed, so it is not counted |
+| `docker_forward_default_after_reboot` | docker, docker-nft | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `docker_published_allow_after_reboot` | docker, docker-nft | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `docker_source_refilled_after_reboot` | docker, docker-nft | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `docker_source_replan_after_recreate` | docker | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `docker_sync_busy_collection` | docker | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_confirm_controlmaster_refused` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_confirm_local_hop_refused` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_confirm_new_connection` | core, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `debian` job recorded it `Passed` too, which is not counted here |
+| `lockout_confirm_same_session_refused` | core, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `debian` job recorded it `Passed` too, which is not counted here |
+| `lockout_confirm_screen_refused` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_confirm_sigkill_keeps_pending` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_confirm_tmux_refused` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_console_hvc_confirm` | console | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_console_over_ssh_refused` | console | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_console_serial_confirm` | console | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_console_tty1_confirm` | console | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_dhcpv6_under_deny` | core | NotApplicable | [run 51624455707](#run-51624455707-82b23b4-gate-failed): the `core` job succeeded, which allows this `NotApplicable`; the `core` job succeeded again in run 51630276585 (its record was not reviewed); no accepted receipt |
+| `lockout_dropbear_detection` | openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_ipv6_management` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_management_detected_through_sudo` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_nft_older_than_minimum_refused` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_override_old_session_refused` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_plan_cut_refused` | core, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `debian` job recorded it `Passed` too, which is not counted here |
+| `lockout_simulator_dnat_diverted` | nat | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_simulator_dnat_local` | nat | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_simulator_multihomed` | nat | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_simulator_redirect_port_kept` | nat | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_simulator_redirect_port_moved` | nat | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_simulator_v1_pair` | nat, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_snapshot_failure_rolls_back` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_tampered_snapshot_refused` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
+| `lockout_timeout_rollback_restores_ssh` | core, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `debian` job recorded it `Passed` too, which is not counted here |
+| `manager_apply_refused_foreign_input` | ufw, persistent | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `firewalld` job recorded it `Passed` too, which is not counted here |
+| `manager_boot_ordering_without_policy` | ufw, firewalld, persistent | NotApplicable | changed after run 51630276585, not yet executed on a KVM runner; before the change it passed in the `ufw` and `persistent` jobs and failed in `firewalld` |
+| `manager_disable_without_policy` | ufw, persistent | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `firewalld` job recorded it `Passed` too, which is not counted here |
+| `manager_enable_without_policy` | ufw, persistent | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `firewalld` job recorded it `Passed` too, which is not counted here |
+| `manager_stock_image_foreign_cycle` | firewalld | NotApplicable | new after run 51630276585, not yet executed on a KVM runner |
 
 Not covered by this suite, and still open:
 
@@ -1673,6 +1693,36 @@ After the run the suite gained the two checks above, the nexthop assertion and
 the stdout check of the guest session, which only changes how a failing Apply or
 dry run is reported. None of this has booted a guest.
 
+### Run 51630276585 (c2ef7d9): gate failed
+
+The third run, on hosted KVM runners, from commit `c2ef7d9`. Every
+pre-existing suite passed. The jobs of `core`, `boot`, `console`, `nat`,
+`docker`, `docker-nft`, `ufw`, `persistent` and `openrc` succeeded, so every
+required scenario of those shards passed, `openrc`'s eleven for the first time.
+The `vps-host` gate failed on `debian` and `firewalld`, one scenario each, so
+**this is no release evidence**. Only the `debian`, `firewalld` and `docker`
+artifacts were reviewed here.
+
+| Shard | Failed scenario | Cause |
+| --- | --- | --- |
+| `debian` | `boot_restore_after_reboot` | `status` was `degraded` by one item: `docker_publications: drifted`, `docker0` planned at ifindex 3 and live at 5. The restore, the table, the conflicts and the other items were good. This is the documented limit; the scenario wrongly required `healthy` of a Docker guest |
+| `firewalld` | `manager_boot_ordering_without_policy` | the recorded boot result was still `enable`'s `pending_next_boot`: systemd deleted `manyfw-restore.service`, and then `firewalld.service`, to break an ordering cycle through `network-pre.target` |
+
+- **The cycle is the image's.** The boot of that guest before `enable` already
+  had it, through `cloud-init.service`, which systemd deleted then. The restore
+  lies on it after `enable` through `Before=network-pre.target` and
+  `After=firewalld.service`, and systemd chose other jobs to delete.
+- **Docker's default `bridge` network** had ID `45187464…` at the start of the
+  `docker` shard's source scenario, `9e5eb7d1…` after a daemon restart and
+  `d55ae2ad…` after a reboot.
+- Every `debian` scenario but the failed one was recorded `Passed`, those on
+  the nexthop-object default route included; the failed job makes none of them
+  accepted evidence.
+
+After the run the `debian` cause changed `boot_restore_after_reboot`, and the
+`firewalld` cause the shard's provisioning, the ordering scenario and a new
+last scenario, described above. None of this has booted a guest.
+
 ## Issue #69: product defects found while writing the suite
 
 Found by reading the code against the KVM scenarios; unit and fixture evidence
@@ -1711,4 +1761,4 @@ Unit evidence only, with hand-built route messages; no guest has run this.
 | `RTA_NH_ID` without `RTA_OIF` (compat mode off) is partial and says the next hop is not stated | Passed | `cargo test -p manyfw-linux --locked --offline states_no_next_hop` |
 | With `RTA_NH_ID`, a group (`RTA_MULTIPATH`), encapsulation and `RTA_VIA` stay partial | Passed | `cargo test -p manyfw-linux --locked --offline keeps_every_other_gap` |
 | A blackhole, unreachable, prohibit or throw route with `RTA_NH_ID` reads as without it | Passed | `cargo test -p manyfw-linux --locked --offline discarding_route` |
-| The Debian 13 guest (systemd-networkd RA default route through a nexthop object) is complete and plannable | NotApplicable | no KVM run yet |
+| The Debian 13 guest (systemd-networkd RA default route through a nexthop object) is complete and plannable | NotApplicable | run 51630276585: `debian_kernel_and_nft_versions` recorded `Passed`, but the `debian` job failed; no accepted receipt |
