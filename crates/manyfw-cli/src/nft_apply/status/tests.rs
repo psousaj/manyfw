@@ -520,6 +520,10 @@ fn evidence_gaps_turn_a_refusal_into_unknown() {
     unknown
         .unknown
         .push((AddressFamily::Ipv4, "the address dump failed".into()));
+    let encapsulated = LocalSources {
+        unresolved: vec!["198.51.100.0/24".parse().unwrap()],
+        ..Default::default()
+    };
     let docker = |outcome| {
         let mut docker = crate::nft_apply::docker_sync::tests::docker(Vec::new());
         docker.outcome = outcome;
@@ -527,10 +531,13 @@ fn evidence_gaps_turn_a_refusal_into_unknown() {
     };
     use manyfw_core::docker::CollectionOutcome::{Complete, Unavailable};
     assert!(admission_evidence_gaps(&[], &known, None, None).is_empty());
+    let named = admission_evidence_gaps(&[], &encapsulated, None, None);
+    assert!(named[0].contains("nexthop_compat_mode=0"), "{named:?}");
     assert!(admission_evidence_gaps(&[], &known, Some(&docker(Complete)), None).is_empty());
     for gaps in [
         admission_evidence_gaps(&["unreadable".into()], &known, None, None),
         admission_evidence_gaps(&[], &unknown, None, None),
+        admission_evidence_gaps(&[], &encapsulated, None, None),
         admission_evidence_gaps(&[], &known, Some(&docker(Unavailable)), None),
         admission_evidence_gaps(&[], &known, None, Some(&Err("link dump failed".into()))),
     ] {

@@ -26,6 +26,20 @@ fn link_admin_and_operational_states_remain_distinct() {
     assert_eq!(records[0].operational_state, InterfaceState::Down);
 }
 
+/// The lockout check gates on this kind.
+#[test]
+fn a_vrf_link_has_the_kind_vrf() {
+    use netlink_packet_route::link::{InfoKind, LinkInfo};
+    let mut message = LinkMessage::default();
+    message.header.index = 7;
+    message.attributes = vec![
+        LinkAttribute::IfName("vrf-red".into()),
+        LinkAttribute::LinkInfo(vec![LinkInfo::Kind(InfoKind::Vrf)]),
+    ];
+    let (records, _) = map_links(vec![message]).unwrap();
+    assert_eq!(records[0].kind.as_deref(), Some("vrf"));
+}
+
 #[test]
 fn address_mapping_preserves_family_prefix_scope_and_interface() {
     let mut ipv4 = AddressMessage::default();
@@ -121,6 +135,28 @@ fn socket_diagnostics_distinguish_tcp_listeners_and_udp_bound_sockets() {
     assert_eq!(udp.family, IpFamily::Ipv6);
     assert!(udp.wildcard);
     assert_eq!(udp.port, 53);
+}
+
+/// `INET_DIAG_SKV6ONLY` and the bound interface index of a TCP socket.
+#[test]
+fn tcp_socket_mapping_reads_v6only_and_the_bound_device() {
+    use netlink_packet_sock_diag::inet::{InetResponse, nlas::Nla};
+    let response = |v6_only: Option<bool>, interface_id| {
+        let mut header = inet_header(AF_INET6, TCP_LISTEN, IpAddr::V6(Ipv6Addr::UNSPECIFIED), 22);
+        header.socket_id.interface_id = interface_id;
+        let mut response = InetResponse {
+            header,
+            nlas: Default::default(),
+        };
+        response.nlas.extend(v6_only.map(Nla::SkV6Only));
+        map_tcp_socket(response)
+    };
+    let plain = response(None, 0);
+    assert!(plain.listening && !plain.device_bound);
+    assert_eq!(plain.v6_only, None);
+    assert_eq!(response(Some(false), 0).v6_only, Some(false));
+    assert_eq!(response(Some(true), 0).v6_only, Some(true));
+    assert!(response(None, 3).device_bound);
 }
 
 #[test]
@@ -552,4 +588,93 @@ fn a_dump_receive_that_times_out_is_an_interrupted_dump() {
         receive_dump(&socket).err(),
         Some(HostSourceError::Interrupted)
     );
+}
+
+/// Each receive waits for the per-receive bound or what is left of the dump's
+/// deadline, the less of the two, and never for zero, which `SO_RCVTIMEO`
+/// reads as no timeout.
+#[test]
+fn a_dump_deadline_bounds_every_receive() {
+    use std::time::Duration;
+    assert_eq!(receive_wait(DUMP_DEADLINE), Some(DUMP_RECEIVE_TIMEOUT));
+    assert_eq!(
+        receive_wait(Duration::from_millis(1500)),
+        Some(Duration::from_millis(1500))
+    );
+    assert_eq!(
+        receive_wait(Duration::from_millis(1)),
+        Some(Duration::from_millis(1))
+    );
+    assert_eq!(receive_wait(Duration::from_micros(999)), None);
+    assert_eq!(receive_wait(Duration::ZERO), None);
+}
+
+/// A spent deadline is an interrupted dump, never a complete one.
+#[test]
+fn a_spent_dump_deadline_is_an_interrupted_dump() {
+    let mut socket = Socket::new(NETLINK_ROUTE).unwrap();
+    socket.bind_auto().unwrap();
+    assert_eq!(
+        bound_receive(&socket, std::time::Instant::now()),
+        Err(HostSourceError::Interrupted)
+    );
+}
+
+/// The socket diagnostic dump ends the same way. Nothing is sent: the socket
+/// only waits.
+#[test]
+fn a_socket_dump_receive_that_times_out_is_an_interrupted_dump() {
+    let mut socket = Socket::new(NETLINK_SOCK_DIAG).unwrap();
+    socket.bind_auto().unwrap();
+    let mut buffer = vec![0; 64];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
+    for _ in 0..2 {
+        assert_eq!(
+            receive_sockets(&socket, &mut buffer, deadline),
+            Err(HostSourceError::Interrupted)
+        );
+    }
+}
+
+/// A route that may hand its packets to this host by encapsulation says so,
+/// whatever its type: seg6local, ILA, or a nexthop (of a group, or of an
+/// object the record does not expand) that may carry one.
+#[test]
+fn a_local_route_fact_says_when_the_route_may_be_encapsulated() {
+    use netlink_packet_route::route::{RouteLwEnCapType, RouteNextHop};
+    let encapsulated = |kind, attributes| {
+        let mut message = default_route(false, attributes);
+        message.header.kind = kind;
+        local_route_fact(&message).unwrap().encapsulated
+    };
+    let unicast = KernelRouteType::Unicast;
+    assert!(!encapsulated(unicast, next_hop(false)));
+    for attribute in [
+        RouteAttribute::EncapType(RouteLwEnCapType::Seg6Local),
+        RouteAttribute::Encap(Vec::new()),
+    ] {
+        let mut attributes = next_hop(false);
+        attributes.push(attribute.clone());
+        assert!(encapsulated(unicast, attributes));
+        let mut hop = RouteNextHop::default();
+        hop.attributes = vec![attribute];
+        let group = vec![RouteAttribute::MultiPath(vec![
+            RouteNextHop::default(),
+            hop,
+        ])];
+        assert!(encapsulated(unicast, group));
+    }
+    let plain_group = vec![RouteAttribute::MultiPath(vec![RouteNextHop::default()])];
+    assert!(!encapsulated(unicast, plain_group));
+    // A nexthop object: expanded (compat mode on) it states its
+    // encapsulation; not expanded, the record cannot rule one out. A route
+    // that discards needs no next hop.
+    let mut expanded = next_hop(false);
+    expanded.push(RouteAttribute::NhId(7));
+    assert!(!encapsulated(unicast, expanded));
+    assert!(encapsulated(unicast, vec![RouteAttribute::NhId(7)]));
+    assert!(!encapsulated(
+        KernelRouteType::BlackHole,
+        vec![RouteAttribute::NhId(7)]
+    ));
 }

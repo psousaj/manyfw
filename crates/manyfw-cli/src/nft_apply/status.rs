@@ -98,6 +98,17 @@ pub(super) fn admission_evidence_gaps(
                 .join("; ")
         ));
     }
+    if !delivery.unresolved.is_empty() {
+        gaps.push(format!(
+            "whether this host delivers these prefixes to itself cannot be told (encapsulated routes, or nexthop objects not expanded with `net.ipv4.nexthop_compat_mode=0`): {}",
+            delivery
+                .unresolved
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     if docker
         .is_some_and(|docker| docker.outcome != manyfw_core::docker::CollectionOutcome::Complete)
     {

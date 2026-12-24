@@ -16,7 +16,10 @@ use netlink_packet_route::{
 use netlink_packet_sock_diag::{
     SockDiagMessage,
     constants::{AF_INET, AF_INET6, IPPROTO_TCP, IPPROTO_UDP, TCP_LISTEN},
-    inet::{ExtensionFlags, InetRequest, InetResponseHeader, SocketId, StateFlags},
+    inet::{
+        ExtensionFlags, InetRequest, InetResponse, InetResponseHeader, SocketId, StateFlags,
+        nlas::Nla,
+    },
 };
 use netlink_sys::{
     Socket, SocketAddr,
@@ -28,7 +31,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::fd::AsRawFd as _,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::management::TcpSocket;
@@ -219,6 +222,9 @@ pub(crate) struct LocalRouteFact {
     /// `broadcast`, `anycast`, `multicast`, or a type this reader does not
     /// name (counted as delivering, which only widens local delivery).
     pub(crate) delivers_locally: bool,
+    /// Whether the route encapsulates, or may: then its type does not say
+    /// whether this host consumes its packets.
+    pub(crate) encapsulated: bool,
 }
 
 /// One family's routes for the local sources, or why they are unknown.
@@ -255,14 +261,11 @@ pub(crate) fn local_routes() -> Result<[LocalRouteDump; 2], HostSourceError> {
 /// marks) selects a path or a source among local addresses and never makes a
 /// prefix local.
 ///
-/// Encapsulation is not read either, although seg6local or ILA can make this
-/// host consume a packet of a route that is not of type local. The route
-/// observation (`map_route`) marks such a record partial, so no plan is made
-/// over it; this dump stays complete, so a route added after planning is
-/// judged by its type and destination alone. Counting every encapsulated
-/// prefix as local is not done: the lockout check refuses a client under a
-/// local prefix as a local hop, so an encapsulated default route would refuse
-/// every remote session.
+/// Encapsulation (seg6local, ILA) can make this host consume a packet of a
+/// route that is not of type local, so it is reported: the delivery of such a
+/// prefix is unresolved, neither local nor not (see
+/// [`may_be_encapsulated`]). The route observation (`map_route`) marks the
+/// same record partial, so no plan is made over it.
 pub(crate) fn local_route_fact(
     message: &netlink_packet_route::route::RouteMessage,
 ) -> Result<LocalRouteFact, String> {
@@ -310,6 +313,49 @@ pub(crate) fn local_route_fact(
         table,
         may_be_local,
         delivers_locally,
+        encapsulated: may_be_encapsulated(message),
+    })
+}
+
+/// The route or one of its next hops carries encapsulation, or it goes through
+/// a nexthop object the record does not expand (`nexthop_compat_mode` off), so
+/// that none can be ruled out.
+fn may_be_encapsulated(message: &netlink_packet_route::route::RouteMessage) -> bool {
+    let encapsulates = |attribute: &RouteAttribute| {
+        matches!(
+            attribute,
+            RouteAttribute::EncapType(_) | RouteAttribute::Encap(_)
+        )
+    };
+    let attributes = &message.attributes;
+    attributes.iter().any(|attribute| match attribute {
+        RouteAttribute::MultiPath(hops) => hops
+            .iter()
+            .any(|hop| hop.attributes.iter().any(encapsulates)),
+        other => encapsulates(other),
+    }) || (attributes
+        .iter()
+        .any(|attribute| matches!(attribute, RouteAttribute::NhId(_)))
+        && !next_hop_stated_or_unused(message))
+}
+
+/// A route through a nexthop object states its next hop itself only while
+/// `net.ipv4.nexthop_compat_mode` expands it into the record: `RTA_OIF` (with
+/// the gateway and encapsulation) for one next hop, `RTA_MULTIPATH` for a
+/// group, which is partial by its own name. A route that discards or passes on
+/// needs none.
+fn next_hop_stated_or_unused(message: &netlink_packet_route::route::RouteMessage) -> bool {
+    matches!(
+        message.header.kind,
+        KernelRouteType::BlackHole
+            | KernelRouteType::Unreachable
+            | KernelRouteType::Prohibit
+            | KernelRouteType::Throw
+    ) || message.attributes.iter().any(|attribute| {
+        matches!(
+            attribute,
+            RouteAttribute::Oif(1..) | RouteAttribute::MultiPath(_)
+        )
     })
 }
 
@@ -336,8 +382,8 @@ pub(crate) fn listeners() -> Result<SourceDump<SocketListener>, HostSourceError>
         (AF_INET, IPPROTO_UDP, StateFlags::all()),
         (AF_INET6, IPPROTO_UDP, StateFlags::all()),
     ] {
-        match dump_sockets(family, protocol, state_filter, |header| {
-            map_socket_response(header, family, protocol)
+        match dump_sockets(family, protocol, state_filter, |response| {
+            map_socket_response(response.header, family, protocol)
         }) {
             Ok(mut sockets) => {
                 completed_queries += 1;
@@ -406,10 +452,15 @@ const DUMP_ATTEMPTS: u32 = 3;
 /// replies are read with their headers. A dump still interrupted on the last
 /// attempt is a failure.
 fn dump(request: RouteNetlinkMessage) -> Result<Vec<RouteNetlinkMessage>, HostSourceError> {
+    let deadline = Instant::now() + DUMP_DEADLINE;
     let mut attempt = 1;
     loop {
-        match dump_once(request.clone()).and_then(dump_replies) {
-            Err(HostSourceError::Interrupted) if attempt < DUMP_ATTEMPTS => attempt += 1,
+        match dump_once(request.clone(), deadline).and_then(dump_replies) {
+            Err(HostSourceError::Interrupted)
+                if attempt < DUMP_ATTEMPTS && Instant::now() < deadline =>
+            {
+                attempt += 1;
+            }
             result => return result,
         }
     }
@@ -417,6 +468,35 @@ fn dump(request: RouteNetlinkMessage) -> Result<Vec<RouteNetlinkMessage>, HostSo
 
 /// How long one receive of a dump may wait for the kernel.
 const DUMP_RECEIVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long one dump may take, its attempts together. A healthy one takes well
+/// under a second; this is two unanswered receives, and Apply and the boot
+/// restore read dumps with the transaction lock held.
+const DUMP_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long the next receive of a dump with `left` of its deadline may wait;
+/// `None` once it is spent. Never zero, which `SO_RCVTIMEO` reads as none.
+fn receive_wait(left: Duration) -> Option<Duration> {
+    (left >= Duration::from_millis(1)).then(|| left.min(DUMP_RECEIVE_TIMEOUT))
+}
+
+/// Bounds the next receive on `socket`; past the deadline the dump is an
+/// interrupted one.
+fn bound_receive(socket: &Socket, deadline: Instant) -> Result<(), HostSourceError> {
+    let wait = receive_wait(deadline.saturating_duration_since(Instant::now()))
+        .ok_or(HostSourceError::Interrupted)?;
+    set_receive_timeout(socket, wait)
+}
+
+/// A dump that lost messages (`ENOBUFS`) or whose next part did not come in
+/// time (`EAGAIN`) is an interrupted one.
+fn map_receive_error(error: io::Error) -> HostSourceError {
+    if error.raw_os_error() == Some(libc::ENOBUFS) || error.kind() == io::ErrorKind::WouldBlock {
+        HostSourceError::Interrupted
+    } else {
+        map_io_error(error)
+    }
+}
 
 fn set_receive_timeout(socket: &Socket, timeout: Duration) -> Result<(), HostSourceError> {
     let value = libc::timeval {
@@ -441,19 +521,11 @@ fn set_receive_timeout(socket: &Socket, timeout: Duration) -> Result<(), HostSou
     }
 }
 
-/// One whole datagram of a dump. A dump that lost messages (`ENOBUFS`) or
-/// whose next part does not come within the receive timeout (`EAGAIN`) is an
-/// interrupted one: read again, then a failure.
+/// One whole datagram of an rtnetlink dump. An interrupted dump is read
+/// again, then is a failure.
 fn receive_dump(socket: &Socket) -> Result<(Vec<u8>, SocketAddr), HostSourceError> {
     // Sized from a peek, so a long datagram is never cut short.
-    socket.recv_from_full().map_err(|error| {
-        if error.raw_os_error() == Some(libc::ENOBUFS) || error.kind() == io::ErrorKind::WouldBlock
-        {
-            HostSourceError::Interrupted
-        } else {
-            map_io_error(error)
-        }
-    })
+    socket.recv_from_full().map_err(map_receive_error)
 }
 
 /// One dump's replies off a socket of this process. It does not go through
@@ -462,6 +534,7 @@ fn receive_dump(socket: &Socket) -> Result<(Vec<u8>, SocketAddr), HostSourceErro
 /// link would then read as a complete dump.
 fn dump_once(
     request: RouteNetlinkMessage,
+    deadline: Instant,
 ) -> Result<Vec<route_netlink::NetlinkMessage<RouteNetlinkMessage>>, HostSourceError> {
     const SEQUENCE: u32 = 1;
     let mut socket = Socket::new(NETLINK_ROUTE).map_err(map_io_error)?;
@@ -469,7 +542,6 @@ fn dump_once(
     socket
         .connect(&SocketAddr::new(0, 0))
         .map_err(map_io_error)?;
-    set_receive_timeout(&socket, DUMP_RECEIVE_TIMEOUT)?;
     let mut message = route_netlink::NetlinkMessage::from(request);
     message.header.flags = route_netlink::NLM_F_REQUEST | route_netlink::NLM_F_DUMP;
     message.header.sequence_number = SEQUENCE;
@@ -480,6 +552,7 @@ fn dump_once(
 
     let mut replies = Vec::new();
     loop {
+        bound_receive(&socket, deadline)?;
         let (datagram, sender) = receive_dump(&socket)?;
         // Only the kernel answers a dump.
         if sender.port_number() != 0 {
@@ -744,23 +817,7 @@ pub(crate) fn map_route(
             message.header.source_prefix_length
         ));
     }
-    // A route through a nexthop object states its next hop itself only while
-    // `net.ipv4.nexthop_compat_mode` expands it into the record: `RTA_OIF`
-    // (with the gateway and encapsulation) for one next hop, `RTA_MULTIPATH`
-    // for a group, which is partial by its own name. A route that discards or
-    // passes on needs none.
-    let next_hop_stated_or_unused = matches!(
-        message.header.kind,
-        KernelRouteType::BlackHole
-            | KernelRouteType::Unreachable
-            | KernelRouteType::Prohibit
-            | KernelRouteType::Throw
-    ) || message.attributes.iter().any(|attribute| {
-        matches!(
-            attribute,
-            RouteAttribute::Oif(1..) | RouteAttribute::MultiPath(_)
-        )
-    });
+    let next_hop_stated_or_unused = next_hop_stated_or_unused(&message);
     for attribute in message.attributes {
         match attribute {
             RouteAttribute::Destination(value) => {
@@ -814,9 +871,8 @@ pub(crate) fn map_route(
             // selector, a realm, multicast-forwarding statistics, or unknown:
             // the record is kept and its dimension marked partial, so no plan
             // is made over it. None of them is on an ordinary route's dump.
-            // Encapsulation stays here for a further reason: it can make this
-            // host consume a packet of a route that is not of type local
-            // (seg6local, ILA), which `local_route_fact` does not read.
+            // Encapsulation also leaves the live local delivery of the prefix
+            // unresolved (`local_route_fact`).
             other => gaps.push(format!(
                 "attribute {} ({})",
                 route_attribute_name(other.kind()),
@@ -933,27 +989,45 @@ pub(crate) fn tcp_sockets() -> Result<Vec<TcpSocket>, HostSourceError> {
             family,
             IPPROTO_TCP,
             StateFlags::all(),
-            |header| Ok(Some(map_tcp_socket(header))),
+            |response| Ok(Some(map_tcp_socket(response))),
         )?);
     }
     Ok(sockets)
 }
 
-fn map_tcp_socket(response: InetResponseHeader) -> TcpSocket {
-    let id = response.socket_id;
+fn map_tcp_socket(response: InetResponse) -> TcpSocket {
+    let id = response.header.socket_id;
     TcpSocket {
         local: std::net::SocketAddr::new(id.source_address, id.source_port),
         peer: std::net::SocketAddr::new(id.destination_address, id.destination_port),
-        listening: response.state == TCP_LISTEN,
-        inode: response.inode,
+        listening: response.header.state == TCP_LISTEN,
+        inode: response.header.inode,
+        v6_only: response.nlas.iter().find_map(|nla| match nla {
+            Nla::SkV6Only(v6_only) => Some(*v6_only),
+            _ => None,
+        }),
+        // `idiag_if` is the socket's bound device.
+        device_bound: id.interface_id != 0,
     }
+}
+
+/// One datagram of a socket diagnostic dump, within its deadline.
+fn receive_sockets(
+    socket: &Socket,
+    buffer: &mut [u8],
+    deadline: Instant,
+) -> Result<usize, HostSourceError> {
+    bound_receive(socket, deadline)?;
+    socket
+        .recv(&mut &mut buffer[..], 0)
+        .map_err(map_receive_error)
 }
 
 fn dump_sockets<T>(
     family: u8,
     protocol: u8,
     states: StateFlags,
-    map: impl Fn(InetResponseHeader) -> Result<Option<T>, HostSourceError>,
+    map: impl Fn(InetResponse) -> Result<Option<T>, HostSourceError>,
 ) -> Result<Vec<T>, HostSourceError> {
     let mut socket = Socket::new(NETLINK_SOCK_DIAG).map_err(map_io_error)?;
     socket.bind_auto().map_err(map_io_error)?;
@@ -983,10 +1057,9 @@ fn dump_sockets<T>(
 
     let mut listeners = Vec::new();
     let mut receive_buffer = vec![0; 65536];
+    let deadline = Instant::now() + DUMP_DEADLINE;
     loop {
-        let size = socket
-            .recv(&mut &mut receive_buffer[..], 0)
-            .map_err(map_io_error)?;
+        let size = receive_sockets(&socket, &mut receive_buffer, deadline)?;
         if size == 0 {
             return Err(HostSourceError::Interrupted);
         }
@@ -1017,8 +1090,7 @@ fn dump_sockets<T>(
                     ));
                 }
                 NetlinkPayload::InnerMessage(SockDiagMessage::InetResponse(response)) => {
-                    let response = *response;
-                    if let Some(listener) = map(response.header)? {
+                    if let Some(listener) = map(*response)? {
                         listeners.push(listener);
                     }
                 }

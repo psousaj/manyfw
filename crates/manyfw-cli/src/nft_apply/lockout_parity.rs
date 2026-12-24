@@ -7,7 +7,9 @@
 use super::build_apply_document;
 use crate::observe::tests::{Fake, captured_listing};
 use manyfw_core::backend::{DiagnosticPlan, PlanOperation};
-use manyfw_core::lockout::{HeldAddress, NewConnection, Outcome, simulate_new_connection};
+use manyfw_core::lockout::{
+    HeldAddress, ListeningSocket, NewConnection, Outcome, simulate_new_connection,
+};
 use manyfw_core::transaction::TransactionPlan;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -229,10 +231,52 @@ fn filtered(rules: &Rules, packet: &Packet, held: &[HeldAddress], members: &[&st
     }
 }
 
+/// What the stack answers an accepted connection dialled at `dialled` and
+/// delivered to `address`, another one: accepted only if one wildcard socket,
+/// bound to no device, is all that could answer either; a reset when nothing
+/// listens on `address`; unknown otherwise, or without the sockets.
+fn answered(
+    listeners: Option<&[ListeningSocket]>,
+    dialled: IpAddr,
+    address: IpAddr,
+    port: u16,
+) -> Outcome {
+    let Some(listeners) = listeners else {
+        return Outcome::Unknown;
+    };
+    let wildcard = |one: &ListeningSocket, at: IpAddr| {
+        (one.address == ip("0.0.0.0") && at.is_ipv4())
+            || (one.address == ip("::") && (at.is_ipv6() || one.v6_only == Some(false)))
+    };
+    let serves = |one: &ListeningSocket, at: IpAddr| {
+        one.port == port && (one.address == at || wildcard(one, at))
+    };
+    let new = listeners
+        .iter()
+        .filter(|one| serves(one, address))
+        .collect::<Vec<_>>();
+    let either = listeners
+        .iter()
+        .filter(|one| serves(one, address) || serves(one, dialled))
+        .collect::<Vec<_>>();
+    if new.is_empty() {
+        Outcome::Rejected
+    } else if either.len() == 1 && wildcard(either[0], address) && !either[0].device_bound {
+        Outcome::Accepted
+    } else {
+        Outcome::Unknown
+    }
+}
+
 /// Every outcome the connection could have, over set memberships and the
 /// address a redirect picks. Rules that accept it at another address than the
-/// one dialled still leave it unknown: what listens there is not known.
-fn interpret(rules: &Rules, packet: &Packet, held: &[HeldAddress]) -> BTreeSet<Outcome> {
+/// one dialled leave the answer to what listens there.
+fn interpret(
+    rules: &Rules,
+    packet: &Packet,
+    held: &[HeldAddress],
+    listeners: Option<&[ListeningSocket]>,
+) -> BTreeSet<Outcome> {
     let mut outcomes = BTreeSet::new();
     for chosen in 0..(1_u32 << rules.sets.len()) {
         let members = rules
@@ -284,7 +328,9 @@ fn interpret(rules: &Rules, packet: &Packet, held: &[HeldAddress]) -> BTreeSet<O
             ..packet.clone()
         };
         outcomes.insert(match filtered(rules, &translated, held, &members) {
-            Outcome::Accepted if translated.dnat => Outcome::Unknown,
+            Outcome::Accepted if translated.dnat => {
+                answered(listeners, packet.destination, destination, packet.port)
+            }
             outcome => outcome,
         });
     }
@@ -372,7 +418,11 @@ fn tuples(rules: &Rules, held: &[HeldAddress]) -> Vec<(NewConnection, String)> {
 }
 
 /// Compares both over every tuple and returns the outcomes seen.
-fn compare(name: &str, plan: &DiagnosticPlan) -> BTreeSet<Outcome> {
+fn compare(
+    name: &str,
+    plan: &DiagnosticPlan,
+    listeners: Option<&[ListeningSocket]>,
+) -> BTreeSet<Outcome> {
     let transaction = TransactionPlan::from_diagnostic_plan(
         plan,
         "mfw-parity".into(),
@@ -396,8 +446,9 @@ fn compare(name: &str, plan: &DiagnosticPlan) -> BTreeSet<Outcome> {
             interface,
             dnat: false,
         };
-        let kernel = interpret(&rules, &packet, &held);
-        let simulated = simulate_new_connection(&plan.operations, connection, &held).outcome;
+        let kernel = interpret(&rules, &packet, &held, listeners);
+        let simulated =
+            simulate_new_connection(&plan.operations, connection, &held, listeners).outcome;
         let agrees = if kernel == BTreeSet::from([Outcome::Accepted]) {
             simulated == Outcome::Accepted
         } else if kernel.contains(&Outcome::Unknown)
@@ -414,6 +465,44 @@ fn compare(name: &str, plan: &DiagnosticPlan) -> BTreeSet<Outcome> {
         seen.insert(simulated);
     }
     seen
+}
+
+/// The socket sets the translations are judged against: not read, none, the
+/// wildcards, one address only, an IPv6 wildcard of either kind, and only
+/// device-bound ones.
+fn listener_sets(rules: &[u16]) -> Vec<Option<Vec<ListeningSocket>>> {
+    let on = |address: &str, v6_only, device_bound| {
+        rules
+            .iter()
+            .map(|&port| ListeningSocket {
+                address: ip(address),
+                port,
+                v6_only,
+                device_bound,
+            })
+            .collect::<Vec<_>>()
+    };
+    vec![
+        None,
+        Some(Vec::new()),
+        Some(on("0.0.0.0", None, false)),
+        Some(on("192.168.10.1", None, false)),
+        Some(on("203.0.113.10", None, false)),
+        Some(on("::", Some(false), false)),
+        Some(on("::", Some(true), false)),
+        Some(on("0.0.0.0", None, true)),
+        Some([on("0.0.0.0", None, false), on("192.168.10.1", None, false)].concat()),
+        Some([on("0.0.0.0", None, false), on("203.0.113.10", None, false)].concat()),
+        Some([on("0.0.0.0", None, false), on("0.0.0.0", None, true)].concat()),
+    ]
+}
+
+/// [`compare`] against every socket set, returning every outcome seen.
+fn compare_with_listeners(name: &str, plan: &DiagnosticPlan) -> BTreeSet<Outcome> {
+    listener_sets(&[22, 80])
+        .iter()
+        .flat_map(|listeners| compare(name, plan, listeners.as_deref()))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -619,14 +708,14 @@ fn the_simulator_and_the_emitted_rules_agree_on_ct_status_dnat() {
                 connection.local
             );
             let plan = translation_of_port_80(default, allow, target, to_port);
-            compare(&name, &plan);
+            compare_with_listeners(&name, &plan);
             let expected = match denied {
                 Outcome::Unknown | Outcome::Diverted => denied,
                 _ if default == "Allow" || allow => Outcome::Accepted,
                 _ => denied,
             };
             assert_eq!(
-                simulate_new_connection(&plan.operations, connection, &host()).outcome,
+                simulate_new_connection(&plan.operations, connection, &host(), None).outcome,
                 expected,
                 "{name}"
             );
@@ -679,7 +768,7 @@ fn the_simulator_agrees_with_the_emitted_rules_of_both_layouts() {
                 .any(|operation| !matches!(operation, PlanOperation::Diagnostic { .. })),
             "{name}"
         );
-        seen.extend(compare(name, &plan));
+        seen.extend(compare_with_listeners(name, &plan));
     }
     // Not vacuous: every verdict is exercised.
     assert_eq!(

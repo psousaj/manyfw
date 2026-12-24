@@ -185,7 +185,7 @@ IPv6, preference and cache information: all represented or ignored above.
 | --- | --- |
 | `RTA_MULTIPATH`, `RTA_NH_ID` | the gateways, interfaces or a blackhole are outside the record (`RTA_NH_ID`: see below) |
 | `RTA_VIA` | the gateway is of another family |
-| `RTA_ENCAP`, `RTA_ENCAP_TYPE` | encapsulation can make this host consume or rewrite a packet of a route that is not `local` (seg6local, ILA) |
+| `RTA_ENCAP`, `RTA_ENCAP_TYPE` | encapsulation can make this host consume or rewrite a packet of a route that is not `local` (seg6local, ILA); the live local-delivery reads also leave such a prefix unresolved ([security model](../SECURITY.md)) |
 | `RTA_NEWDST` | it rewrites the destination label |
 | `RTA_SRC`, `RTA_IIF`, `RTA_MARK`, `RTA_UID`, `RTA_IP_PROTO`, `RTA_SPORT`, `RTA_DPORT`, `RTA_FLOWLABEL` | selectors, or a route lookup's echo of its request; not on a dumped route |
 | `RTA_FLOW` (realm) | a classification tag that does not change delivery, but never on a route unless configured, and foreign rules can match it |

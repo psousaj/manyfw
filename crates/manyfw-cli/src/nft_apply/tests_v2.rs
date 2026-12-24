@@ -1082,13 +1082,16 @@ fn apply_refuses_a_plan_whose_input_derivation_is_stale() {
     let error = refuse_stale_input_derivation(&forward_only, &delivered).unwrap_err();
     assert!(error.to_string().contains("stale"), "{error}");
     let unknown = manyfw_core::backend::LocalSources {
-        networks: Vec::new(),
         unknown: vec![
             (AddressFamily::Ipv4, "no local table".into()),
             (AddressFamily::Ipv6, "no local table".into()),
         ],
+        ..Default::default()
     };
     assert!(refuse_stale_input_derivation(&forward_only, &unknown).is_err());
+    let mut encapsulated = remote.clone();
+    encapsulated.unresolved = vec!["203.0.113.0/25".parse().unwrap()];
+    assert!(refuse_stale_input_derivation(&forward_only, &encapsulated).is_err());
     // With the INPUT operation for the same rule, family, and destination
     // the plan is current whatever the live routes say.
     let mut with_input = forward_only.clone();

@@ -3660,6 +3660,7 @@ fn a_host_self_allow_passes_dockers_per_container_raw_drops_on_the_real_captures
                 manyfw_core::backend::AddressFamily::Ipv4,
                 "the host route observation is incomplete".into(),
             )],
+            ..Default::default()
         };
         assert!(may_conflict(&run(&pristine, Some(unknown))), "{name}");
         // The container address equals a host address, or a local route

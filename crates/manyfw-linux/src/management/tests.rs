@@ -1,8 +1,9 @@
 use super::{
     Connection, ProcessError, ProcessSource, ProcessStat, Procfs, SocketSource, TcpSocket,
-    console_terminal, is_console_name, management_connections, open_connections,
+    console_terminal, is_console_name, listening_sockets, management_connections, open_connections,
     remote_access_listeners,
 };
+use manyfw_core::lockout::ListeningSocket;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
@@ -88,6 +89,8 @@ fn listening(local: &str, inode: u32) -> TcpSocket {
         peer: any,
         listening: true,
         inode,
+        v6_only: None,
+        device_bound: false,
     }
 }
 
@@ -97,6 +100,8 @@ fn connected(local: &str, peer: &str, inode: u32) -> TcpSocket {
         peer: address(peer),
         listening: false,
         inode,
+        v6_only: None,
+        device_bound: false,
     }
 }
 
@@ -362,4 +367,40 @@ fn procfs_reads_the_parent_terminal_and_socket_descriptors() {
         Err(ProcessError::Gone(_))
     ));
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Whatever process holds them, a service manager's for socket activation
+/// included, with what decides which connections they answer.
+#[test]
+fn listening_sockets_are_every_listener_with_its_restrictions() {
+    let sockets = Sockets(Ok(vec![
+        TcpSocket {
+            v6_only: Some(false),
+            ..listening("[::]:22", 11)
+        },
+        TcpSocket {
+            device_bound: true,
+            ..listening("0.0.0.0:80", 12)
+        },
+        connected("10.0.0.1:22", "10.0.0.2:50000", 13),
+    ]));
+    assert_eq!(
+        listening_sockets(&sockets).unwrap(),
+        [
+            ListeningSocket {
+                address: "::".parse().unwrap(),
+                port: 22,
+                v6_only: Some(false),
+                device_bound: false,
+            },
+            ListeningSocket {
+                address: "0.0.0.0".parse().unwrap(),
+                port: 80,
+                v6_only: None,
+                device_bound: true,
+            },
+        ]
+    );
+    let failed = Sockets(Err("the dump failed".into()));
+    assert!(listening_sockets(&failed).is_err());
 }

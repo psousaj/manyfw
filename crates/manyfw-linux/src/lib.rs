@@ -393,7 +393,9 @@ impl From<LinuxHostSources> for HostSources {
 /// analysis, read-only, per family: its addresses and the prefixes of routes
 /// that may deliver locally (AnyIP) through rtnetlink. A family is unknown
 /// (every source, with the reason) when the address dump fails or is
-/// partial, its route dump fails or shows no local table, or its
+/// partial, its route dump fails or shows no local table, a route of it is
+/// or may be encapsulated (the planner's route observation is partial then),
+/// or its
 /// `ip_nonlocal_bind` sysctl is not `0` or cannot be read: any process may
 /// then send from an address this host does not hold.
 pub fn local_addresses() -> manyfw_core::backend::LocalSources {
@@ -447,6 +449,17 @@ fn local_sources(
                 if !routes.iter().any(|route| route.table == RT_TABLE_LOCAL) {
                     reasons.push("the route dump shows no local table".into());
                 }
+                reasons.extend(
+                    routes
+                        .iter()
+                        .find(|route| route.encapsulated && !route.may_be_local)
+                        .map(|route| {
+                            format!(
+                                "a route to {} that is encapsulated, or goes through a nexthop object the kernel does not expand (`net.ipv4.nexthop_compat_mode=0`), leaves what this host holds undecided",
+                                route.destination.trunc()
+                            )
+                        }),
+                );
                 networks.extend(
                     routes
                         .iter()
@@ -489,7 +502,9 @@ pub fn link_dumps() -> Result<(Vec<NetworkInterface>, Vec<InterfaceAddress>), St
 /// of routes that may deliver locally in any table, multicast, and (IPv4)
 /// the limited broadcast. A family is unknown (every destination may be
 /// local, with the reason) when the address dump fails or is partial, or
-/// its route dump fails or shows no local table.
+/// its route dump fails or shows no local table. A known family's prefixes
+/// of routes that are or may be encapsulated are unresolved: neither local nor
+/// known not to be.
 pub fn local_delivery() -> manyfw_core::backend::LocalSources {
     let routes = netlink::local_routes().unwrap_or_else(|error| {
         let reason = format!("the route dumps failed: {error:?}");
@@ -532,6 +547,12 @@ fn local_delivery_from(
                         .filter(|route| route.delivers_locally)
                         .map(|route| route.destination.trunc()),
                 );
+                delivery.unresolved.extend(
+                    routes
+                        .iter()
+                        .filter(|route| route.encapsulated && !route.delivers_locally)
+                        .map(|route| route.destination.trunc()),
+                );
             }
             Err(reason) => reasons.push(reason),
         }
@@ -543,6 +564,8 @@ fn local_delivery_from(
     }
     delivery.networks.sort();
     delivery.networks.dedup();
+    delivery.unresolved.sort();
+    delivery.unresolved.dedup();
     delivery
 }
 

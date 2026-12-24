@@ -1940,6 +1940,8 @@ encapsulation stay partial. Without `RTA_OIF` any other type stays partial.
 The sysctl is not read: each record says what it states. No consumer reads
 the ID, and the local sources and local delivery come from type, table and
 destination alone.
+Note (2026-12-24, bab0e91): no longer alone; see
+[the audit of 431d4dc..71b8388](#2026-12-24-the-audit-of-431d4dc71b8388-67-68).
 
 **Not proven.** The kernel behaviour is read from its source and the rule is
 tested on hand-built messages; no KVM run has it.
@@ -2221,3 +2223,55 @@ Restoring at boot with a loud warning when the **only** obstacle is a shadowed
 allow would always leave the host tighter than not restoring. Unread rulesets,
 early chains and forwarding diversions would still refuse. **Not implemented;
 pending the owner's decision.**
+
+### 2026-12-24: the listening sockets answer a changed destination address (#67)
+
+Since the amendment above, a `dnat` or redirect that keeps the port and changes
+the destination address was always undecided, so moving SSH to another address
+needed `--allow-management-change` even with `sshd` on the wildcard.
+
+**Decision.** Dry run and Apply read the listening TCP sockets through the same
+socket-diagnostic source as the management detection. An accepted connection
+dialled at D:P and translated to address A, port P, is accepted only if one
+listening socket serves both: a wildcard of the family on P (`[::]` covers IPv4
+only with `IPV6_V6ONLY` read as off), bound to no device, with no other socket
+bound to D, A or the wildcard. A socket list without one on A:P is a cut; a
+different or device-bound socket, an unreadable list, and a host with a VRF
+device stay undecided. A moved port and a redirect with no known input
+interface stay undecided.
+
+**Why the same socket.** The socket that answered the management connection on
+D:P is the one that will answer on A:P, so nothing has to be proven about which
+process owns it, and socket activation (Ubuntu 24.04 `ssh.socket`, held by
+`systemd`) works. Accepting any listener on A:P would accept another service
+there, and confirmation does not catch that: it proves reachability over
+whatever path the operator dials, not that the translated path reaches `sshd`.
+**Rejected:** matching the socket owner to the daemon or its service manager.
+
+The sockets are plan-time evidence: the `.connections` sidecar and the
+transaction record are unchanged, so a transaction pending across an upgrade
+confirms as before. No real kernel has run this.
+
+### 2026-12-24: the audit of 431d4dc..71b8388 (#67, #68)
+
+One independent source-review audit of `431d4dc..71b8388` found no critical or
+high defect. Its findings M1–M3 and L1–L5 are repaired. The repairs are **not
+re-audited**, and neither the range nor the repairs has KVM evidence.
+
+**Encapsulated routes (the rule of bab0e91).** The live reads of local
+addresses and delivery now also read encapsulation: a prefix of an encapsulated
+route, or of a nexthop object the record does not expand, is neither local nor
+known not to be, and its family's local sources are unknown.
+
+**Decisions.** A changed destination address is not judged on a host with a VRF
+device (a held address need not be delivered to from the input interface), and
+needs one socket serving both addresses (the note above). `enable` counts a
+boot transaction as computed only with systemd's enqueued job and no `Failed to
+create <unit>/start`; a signal, cut output or a run that does not end is "could
+not run". A cycle through `manyfw-docker-sync` alone is a note, not a blocker:
+skipped, it costs `docker:` sources their admission, which fails closed.
+
+**Known limit.** Nexthop objects are not resolved, so under
+`net.ipv4.nexthop_compat_mode=0` routes through them stay unresolved, a default
+route making every remote client undecided. Reading them with
+`RTM_GETNEXTHOP` would lift it; it is not implemented.

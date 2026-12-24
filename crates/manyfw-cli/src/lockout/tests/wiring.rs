@@ -344,6 +344,12 @@ impl Surroundings for Blocking {
     fn local_delivery(&self) -> manyfw_core::backend::LocalSources {
         self.surroundings.local_delivery()
     }
+    fn listening_sockets(&self) -> Result<Vec<manyfw_core::lockout::ListeningSocket>, String> {
+        self.surroundings.listening_sockets()
+    }
+    fn vrf_devices(&self) -> Result<Vec<String>, String> {
+        self.surroundings.vrf_devices()
+    }
     fn console_terminal(&self) -> Result<Option<String>, String> {
         self.surroundings.console_terminal()
     }

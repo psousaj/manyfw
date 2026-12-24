@@ -6,7 +6,8 @@
 use manyfw_core::backend::{AddressFamily, LocalSources, PlanOperation};
 use manyfw_core::host::{InterfaceAddress, NetworkInterface};
 use manyfw_core::lockout::{
-    HeldAddress, Listener, NewConnection, Outcome, cut_listeners, simulate_new_connection,
+    HeldAddress, Listener, ListeningSocket, NewConnection, Outcome, cut_listeners,
+    simulate_new_connection,
 };
 use manyfw_linux::management::{self, Connection, Procfs, SockDiag};
 use serde::{Deserialize, Serialize};
@@ -44,10 +45,23 @@ fn is_local_hop(
     if let Some((_, reason)) = delivery.unknown.iter().find(|(gap, _)| *gap == family) {
         return Err(format!("cannot read this host's local routes: {reason}"));
     }
-    Ok(delivery
+    if delivery
         .networks
         .iter()
-        .any(|network| network.contains(&client)))
+        .any(|network| network.contains(&client))
+    {
+        return Ok(true);
+    }
+    match delivery
+        .unresolved
+        .iter()
+        .find(|network| network.contains(&client))
+    {
+        Some(network) => Err(format!(
+            "it cannot be told whether this host delivers {client} to itself: a route to {network} that is encapsulated, or goes through a nexthop object the kernel does not expand (`net.ipv4.nexthop_compat_mode=0`), covers it (only the physical or serial console, with `--console`, proves the path)"
+        )),
+        None => Ok(false),
+    }
 }
 
 /// What this command can read about the connection it runs over.
@@ -58,6 +72,10 @@ pub(crate) trait Surroundings {
     fn held_addresses(&self) -> Result<Vec<HeldAddress>, String>;
     /// What this host delivers to its own sockets, by address and local route.
     fn local_delivery(&self) -> LocalSources;
+    /// Every listening TCP socket, whatever process holds it.
+    fn listening_sockets(&self) -> Result<Vec<ListeningSocket>, String>;
+    /// The names of the VRF devices; an error when the links are not all read.
+    fn vrf_devices(&self) -> Result<Vec<String>, String>;
     /// The controlling terminal's name when it is a console device.
     fn console_terminal(&self) -> Result<Option<String>, String>;
 }
@@ -87,9 +105,46 @@ impl Surroundings for Host {
         manyfw_linux::local_delivery()
     }
 
+    fn listening_sockets(&self) -> Result<Vec<ListeningSocket>, String> {
+        management::listening_sockets(&SockDiag)
+    }
+
+    fn vrf_devices(&self) -> Result<Vec<String>, String> {
+        let (links, _) = manyfw_linux::link_dumps()?;
+        Ok(vrf_names(&links))
+    }
+
     fn console_terminal(&self) -> Result<Option<String>, String> {
         management::console_terminal(std::process::id(), &Procfs::new())
     }
+}
+
+/// An interface can only be enslaved to a VRF that is itself a link of this
+/// namespace.
+fn vrf_names(links: &[NetworkInterface]) -> Vec<String> {
+    links
+        .iter()
+        .filter(|link| link.kind.as_deref() == Some("vrf"))
+        .map(|link| link.name.clone())
+        .collect()
+}
+
+/// The sockets that judge a changed destination address, or why nothing
+/// does. With a VRF, an address this host holds is not thereby delivered to
+/// from the input interface, and which socket answers is not judged.
+fn listener_evidence(surroundings: &dyn Surroundings) -> Result<Vec<ListeningSocket>, String> {
+    let vrfs = surroundings
+        .vrf_devices()
+        .map_err(|error| format!("whether a VRF device is present cannot be read: {error}"))?;
+    if !vrfs.is_empty() {
+        return Err(format!(
+            "this host has a VRF device ({}), so whether a translated address is delivered to this host is not judged: VRF is outside the model",
+            vrfs.join(", ")
+        ));
+    }
+    surroundings
+        .listening_sockets()
+        .map_err(|error| format!("the listening sockets cannot be read: {error}"))
 }
 
 /// The dumped addresses under their interfaces' names, in the dump's order:
@@ -192,6 +247,8 @@ pub(crate) fn check_management_path(
         }
         Ok(addresses) => {
             let delivery = surroundings.local_delivery();
+            // Plan-time evidence only; nothing of it is stored.
+            let listeners = listener_evidence(surroundings);
             for connection in &connections {
                 // The path behind a local hop is unknown, whatever `lo` accepts.
                 let local_hop = match is_local_hop(connection, &addresses, &delivery) {
@@ -224,6 +281,7 @@ pub(crate) fn check_management_path(
                         local_port: connection.local.port(),
                     },
                     &addresses,
+                    listeners.as_deref().ok(),
                 );
                 if assessment.outcome == Outcome::Accepted {
                     continue;
@@ -233,10 +291,14 @@ pub(crate) fn check_management_path(
                     Outcome::Unknown => "it cannot be told whether the planned policy accepts",
                     _ => "the planned policy would cut",
                 };
+                let unread = match &listeners {
+                    Err(why) if assessment.outcome == Outcome::Unknown => format!("; {why}"),
+                    _ => String::new(),
+                };
                 refuse(
                     &mut warnings,
                     format!(
-                        "{verdict} a new connection from {} to {} ({})",
+                        "{verdict} a new connection from {} to {} ({}{unread})",
                         connection.client.ip(),
                         connection.local,
                         assessment.detail

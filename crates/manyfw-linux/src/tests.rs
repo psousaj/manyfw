@@ -710,6 +710,73 @@ mod issue55_local_sources {
         assert_eq!(delivery.unknown.len(), 2);
     }
 
+    /// An encapsulated route (seg6local here) leaves the delivery of its
+    /// prefix, and of nothing else, unresolved, and counts it as no local
+    /// prefix; the local sources of its family are unknown, as the planner's
+    /// are over the partial route observation.
+    #[test]
+    fn an_encapsulated_route_is_unresolved_never_local_or_complete() {
+        use netlink_packet_route::route::RouteLwEnCapType;
+        let mut ipv4 = ubuntu_ipv4_routes();
+        ipv4.push(route(
+            RouteType::Unicast,
+            MAIN,
+            "203.0.113.0",
+            24,
+            vec![RouteAttribute::EncapType(RouteLwEnCapType::Seg6Local)],
+        ));
+        // An encapsulated default route, the same.
+        ipv4.push(route(
+            RouteType::Unicast,
+            MAIN,
+            "0.0.0.0",
+            0,
+            vec![RouteAttribute::Encap(Vec::new())],
+        ));
+        let delivery = local_delivery_from(
+            addresses(),
+            [facts(ipv4.clone()), facts(ubuntu_ipv6_routes())],
+        );
+        assert_eq!(delivery.unknown, Vec::new());
+        assert_eq!(
+            delivery.unresolved,
+            networks(&["0.0.0.0/0", "203.0.113.0/24"])
+        );
+        assert!(
+            delivery
+                .networks
+                .iter()
+                .all(|network| !delivery.unresolved.contains(network))
+        );
+
+        let sources = local_sources(
+            addresses(),
+            [facts(ipv4), facts(ubuntu_ipv6_routes())],
+            &sysctls(Ok("0"), Ok("0")),
+        );
+        assert_eq!(sources.unknown.len(), 1, "{:?}", sources.unknown);
+        assert_eq!(sources.unknown[0].0, AddressFamily::Ipv4);
+        // The reason names the first such route of the dump.
+        assert!(
+            sources.unknown[0]
+                .1
+                .contains("route to 203.0.113.0/24 that is encapsulated"),
+            "{}",
+            sources.unknown[0].1
+        );
+        assert!(
+            sources.unknown[0].1.contains("nexthop_compat_mode=0"),
+            "{}",
+            sources.unknown[0].1
+        );
+        assert!(
+            sources
+                .networks
+                .iter()
+                .all(|network| network.addr().is_ipv6())
+        );
+    }
+
     #[test]
     fn anyip_and_unnamed_route_types_are_local_sources_in_any_table() {
         let mut ipv4 = ubuntu_ipv4_routes();

@@ -4,6 +4,7 @@
 //! input is an error, never "no connection"; the one thing tolerated is a
 //! process that exits while the listener scan walks all of them.
 
+use manyfw_core::lockout::ListeningSocket;
 use std::collections::{BTreeSet, HashSet};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -21,6 +22,10 @@ pub struct TcpSocket {
     /// `0` for a socket no process holds yet (a pending handshake) or any
     /// more.
     pub inode: u32,
+    /// `IPV6_V6ONLY`, which the kernel reports for a listening IPv6 socket.
+    pub v6_only: Option<bool>,
+    /// Bound to a network device.
+    pub device_bound: bool,
 }
 
 /// The 4-tuple of a non-listening TCP socket, IPv4-mapped addresses as IPv4.
@@ -138,6 +143,22 @@ pub fn open_connections(sockets: &dyn SocketSource) -> Result<Vec<Connection>, S
         .map(connection)
         .collect::<BTreeSet<_>>()
         .into_iter()
+        .collect())
+}
+
+/// Every listening TCP socket of this network namespace, whatever process
+/// holds it (a socket-activated server's is the service manager's).
+pub fn listening_sockets(sockets: &dyn SocketSource) -> Result<Vec<ListeningSocket>, String> {
+    Ok(sockets
+        .tcp_sockets()?
+        .iter()
+        .filter(|socket| socket.listening)
+        .map(|socket| ListeningSocket {
+            address: socket.local.ip(),
+            port: socket.local.port(),
+            v6_only: socket.v6_only,
+            device_bound: socket.device_bound,
+        })
         .collect())
 }
 

@@ -175,6 +175,7 @@ fn an_output_allow_meets_drops_on_output_and_postrouting_only() {
     unknown.local_sources = Some(LocalSources {
         networks: Vec::new(),
         unknown: vec![(AddressFamily::Ipv4, "test reason".into())],
+        ..Default::default()
     });
     let found = analyze_allows(&[output_allow()], &unknown);
     assert_eq!(codes(&found), BTreeSet::from(["foreign_drop_conflict"]));

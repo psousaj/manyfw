@@ -17,7 +17,9 @@
 //! yet evidenced on a real kernel.
 //!
 //! A translation to another address of this host is delivered there, where
-//! nothing may listen, so the connection is never `Accepted`.
+//! nothing or another service may listen: an accepted connection stays
+//! `Accepted` only when one wildcard socket serves both addresses
+//! ([`ListeningSocket`]), and never without the sockets.
 
 use crate::backend::{AddressFamily, PacketPath, PlanOperation, translation_rules};
 use crate::{
@@ -55,6 +57,73 @@ pub struct Listener {
     pub port: u16,
 }
 
+/// A listening TCP socket of this host, of any process: what answers a
+/// connection translated to another local address. A socket-activated server's
+/// is held by the service manager, so none is told apart by its owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListeningSocket {
+    pub address: IpAddr,
+    pub port: u16,
+    /// `IPV6_V6ONLY` of an IPv6 socket, when read; a `[::]` socket serves
+    /// IPv4 only when it is known to be off.
+    pub v6_only: Option<bool>,
+    /// Bound to a network device (`SO_BINDTODEVICE`): which connections it
+    /// answers is not judged.
+    pub device_bound: bool,
+}
+
+/// Which socket answers a connection dialled at one address and delivered to
+/// another.
+enum Answer {
+    /// The one that answers the dialled address.
+    Same,
+    /// None listens there: a reset.
+    Nothing,
+    /// Only sockets bound to a network device listen there.
+    DeviceBound,
+    /// One that may not be the one serving the dialled address.
+    Other,
+}
+
+impl ListeningSocket {
+    /// Whether it is bound to `address`:`port` or the family's wildcard.
+    fn serves(&self, address: IpAddr, port: u16) -> bool {
+        let bound = self.address.to_canonical();
+        self.port == port
+            && (bound == address
+                || (bound.is_unspecified()
+                    && (bound.is_ipv4() == address.is_ipv4()
+                        || (bound.is_ipv6() && self.v6_only == Some(false)))))
+    }
+}
+
+/// `Same` only when a single wildcard socket is all that could answer either
+/// address: then whatever answered `dialled` answers `address`, whichever
+/// process holds it. A socket bound to one of them, or a second one
+/// (`SO_REUSEPORT`), takes precedence or shares the port.
+fn answered(listeners: &[ListeningSocket], dialled: IpAddr, address: IpAddr, port: u16) -> Answer {
+    let mut new = listeners
+        .iter()
+        .filter(|listener| listener.serves(address, port))
+        .peekable();
+    if new.peek().is_none() {
+        return Answer::Nothing;
+    }
+    if new.all(|listener| listener.device_bound) {
+        return Answer::DeviceBound;
+    }
+    let either = listeners
+        .iter()
+        .filter(|listener| listener.serves(address, port) || listener.serves(dialled, port))
+        .collect::<Vec<_>>();
+    match either.as_slice() {
+        [only] if only.address.to_canonical().is_unspecified() && !only.device_bound => {
+            Answer::Same
+        }
+        _ => Answer::Other,
+    }
+}
+
 /// What the planned owned chains would do to the connection. Every outcome
 /// but `Accepted` is a lockout risk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -76,10 +145,13 @@ pub struct Assessment {
 }
 
 /// Simulates the first packet of `connection` against `operations`.
+/// `listeners` are this host's listening TCP sockets as a successful dump
+/// listed them (one that changes while it is read is not marked), or `None`.
 pub fn simulate_new_connection<'a>(
     operations: impl IntoIterator<Item = &'a PlanOperation>,
     connection: NewConnection,
     addresses: &[HeldAddress],
+    listeners: Option<&[ListeningSocket]>,
 ) -> Assessment {
     let operations = operations.into_iter().collect::<Vec<_>>();
     let packet = Packet {
@@ -89,9 +161,9 @@ pub fn simulate_new_connection<'a>(
         destinations: vec![connection.local],
         port: connection.local_port,
         translated: Match::No,
-        undecided: None,
+        instead: None,
     };
-    decide(possibilities(&operations, packet, addresses))
+    decide(possibilities(&operations, packet, addresses, listeners))
 }
 
 /// A listener, and one family of its connections that the planned owned
@@ -124,9 +196,9 @@ pub fn cut_listeners<'a>(
                     destinations: vec![address],
                     port: listener.port,
                     translated: Match::No,
-                    undecided: None,
+                    instead: None,
                 };
-                possibilities(&operations, packet, addresses)
+                possibilities(&operations, packet, addresses, None)
                     .iter()
                     .all(|possible| {
                         matches!(
@@ -198,8 +270,9 @@ struct Packet {
     port: u16,
     /// Whether a translation changed the tuple: what `ct status dnat` reads.
     translated: Match,
-    /// Why the chains accepting it would still not decide the connection.
-    undecided: Option<String>,
+    /// What the chains accepting it would amount to, if not an accepted
+    /// connection.
+    instead: Option<Assessment>,
 }
 
 /// Whether a rule matches: ordered so that a conjunction is the minimum.
@@ -250,6 +323,7 @@ fn possibilities(
     operations: &[&PlanOperation],
     packet: Packet,
     addresses: &[HeldAddress],
+    listeners: Option<&[ListeningSocket]>,
 ) -> Vec<Assessment> {
     if operations
         .iter()
@@ -261,14 +335,12 @@ fn possibilities(
         )];
     }
     let mut results = Vec::new();
-    for state in translate(operations, packet, addresses) {
+    for state in translate(operations, packet, addresses, listeners) {
         match state {
             Ok(packet) => {
                 results.extend(filter(operations, &packet).into_iter().map(|one| {
-                    match &packet.undecided {
-                        Some(reason) if one.outcome == Outcome::Accepted => {
-                            assessment(Outcome::Unknown, reason.clone())
-                        }
+                    match &packet.instead {
+                        Some(instead) if one.outcome == Outcome::Accepted => instead.clone(),
                         _ => one,
                     }
                 }));
@@ -285,6 +357,7 @@ fn translate(
     operations: &[&PlanOperation],
     packet: Packet,
     addresses: &[HeldAddress],
+    listeners: Option<&[ListeningSocket]>,
 ) -> Vec<Result<Packet, Assessment>> {
     let mut states = Vec::new();
     if packet.ingress != Ingress::Loopback && packet.original.is_ipv4() {
@@ -335,6 +408,7 @@ fn translate(
                     emitted.to_port,
                     &packet,
                     addresses,
+                    listeners,
                 ));
                 if matched == Match::Yes {
                     return states;
@@ -353,6 +427,7 @@ fn translated(
     to_port: Option<u16>,
     packet: &Packet,
     addresses: &[HeldAddress],
+    listeners: Option<&[ListeningSocket]>,
 ) -> Result<Packet, Assessment> {
     if let Some(port) = to_port.filter(|port| *port != packet.port) {
         return Err(assessment(
@@ -397,24 +472,57 @@ fn translated(
     } else {
         Match::Maybe
     };
-    let undecided = if action == NatAction::Redirect && packet.ingress == Ingress::Unknown {
-        Some(format!(
-            "nat `{nat_id}` redirects it and its input interface is not known: a redirect drops a packet arriving on one without an IPv4 address"
+    let instead = if action == NatAction::Redirect && packet.ingress == Ingress::Unknown {
+        Some(assessment(
+            Outcome::Unknown,
+            format!(
+                "nat `{nat_id}` redirects it and its input interface is not known: a redirect drops a packet arriving on one without an IPv4 address"
+            ),
         ))
     } else {
+        // Only an unknown input interface gives several addresses.
         destinations
             .iter()
             .find(|address| **address != packet.original)
-            .map(|address| {
-                format!(
-                    "nat `{nat_id}` delivers it to {address}, and what listens there is not known"
-                )
+            .and_then(|address| {
+                match listeners
+                    .map(|listeners| answered(listeners, packet.original, *address, packet.port))
+                {
+                    Some(Answer::Same) => None,
+                    Some(Answer::Nothing) => Some(assessment(
+                        Outcome::Rejected,
+                        format!(
+                            "nat `{nat_id}` delivers it to {address}, and nothing listens on {address}:{}",
+                            packet.port
+                        ),
+                    )),
+                    Some(Answer::DeviceBound) => Some(assessment(
+                        Outcome::Unknown,
+                        format!(
+                            "nat `{nat_id}` delivers it to {address}, where only a socket bound to a network device listens"
+                        ),
+                    )),
+                    Some(Answer::Other) => Some(assessment(
+                        Outcome::Unknown,
+                        format!(
+                            "nat `{nat_id}` delivers it to {address}, where a different listening socket than the one serving {}:{port} may answer on {address}:{port}: it cannot be told whether that is the management service",
+                            packet.original,
+                            port = packet.port
+                        ),
+                    )),
+                    None => Some(assessment(
+                        Outcome::Unknown,
+                        format!(
+                            "nat `{nat_id}` delivers it to {address}, and what listens there is not known"
+                        ),
+                    )),
+                }
             })
     };
     Ok(Packet {
         destinations,
         translated,
-        undecided,
+        instead,
         ..packet.clone()
     })
 }

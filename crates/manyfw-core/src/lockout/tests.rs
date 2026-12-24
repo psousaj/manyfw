@@ -1,5 +1,5 @@
 use super::{
-    CutListener, HeldAddress, Listener, NewConnection, Outcome, cut_listeners,
+    CutListener, HeldAddress, Listener, ListeningSocket, NewConnection, Outcome, cut_listeners,
     simulate_new_connection,
 };
 use crate::backend::{AddressFamily, PacketPath, PlanOperation};
@@ -185,7 +185,7 @@ fn derived_accept(port: u16, to_address: &str) -> PlanOperation {
 }
 
 fn outcome(operations: &[PlanOperation], new: NewConnection, addresses: &[HeldAddress]) -> Outcome {
-    simulate_new_connection(operations, new, addresses).outcome
+    simulate_new_connection(operations, new, addresses, None).outcome
 }
 
 fn ssh() -> NewConnection {
@@ -225,7 +225,7 @@ fn the_deny_default_drops_an_unmatched_connection_and_names_itself() {
         }),
         default(AddressFamily::Ipv4, Action::Deny),
     ];
-    let assessment = simulate_new_connection(&operations, ssh(), &host());
+    let assessment = simulate_new_connection(&operations, ssh(), &host(), None);
     assert_eq!(assessment.outcome, Outcome::Dropped);
     assert!(
         assessment.detail.contains("IPv4 INPUT default"),
@@ -242,7 +242,7 @@ fn the_first_match_decides_and_the_rule_is_named() {
         ..RuleSpec::default()
     });
     let allow = rule(RuleSpec::default());
-    let dropped = simulate_new_connection(&[deny.clone(), allow.clone()], ssh(), &host());
+    let dropped = simulate_new_connection(&[deny.clone(), allow.clone()], ssh(), &host(), None);
     assert_eq!(dropped.outcome, Outcome::Dropped);
     assert!(dropped.detail.contains("block"), "{}", dropped.detail);
     assert_eq!(outcome(&[allow, deny], ssh(), &host()), Outcome::Accepted);
@@ -413,7 +413,7 @@ fn a_redirect_that_leaves_the_tuple_unchanged_is_not_admitted_by_its_derived_acc
     for to_port in [None, Some(22)] {
         let nat = dstnat(NatAction::Redirect, 22, None, to_port);
         let denied = under(Action::Deny, nat.clone(), redirect_accept(22));
-        let assessment = simulate_new_connection(&denied, ssh(), &with_secondary());
+        let assessment = simulate_new_connection(&denied, ssh(), &with_secondary(), None);
         assert_eq!(
             assessment.outcome,
             Outcome::Dropped,
@@ -432,7 +432,7 @@ fn a_redirect_that_leaves_the_tuple_unchanged_is_not_admitted_by_its_derived_acc
         // An explicit allow of the port admits it, translated or not.
         let mut allowed = denied.to_vec();
         allowed.insert(1, rule(RuleSpec::default()));
-        let assessment = simulate_new_connection(&allowed, ssh(), &host());
+        let assessment = simulate_new_connection(&allowed, ssh(), &host(), None);
         assert_eq!(assessment.outcome, Outcome::Accepted);
         assert_eq!(assessment.detail, "accepted by rule `rule`");
     }
@@ -443,7 +443,7 @@ fn a_redirect_of_a_secondary_address_changes_it_to_the_primary_one() {
     let nat = dstnat(NatAction::Redirect, 22, None, None);
     let denied = under(Action::Deny, nat.clone(), redirect_accept(22));
     let secondary = connection("203.0.113.5", "192.0.2.11", 22);
-    let assessment = simulate_new_connection(&denied, secondary, &with_secondary());
+    let assessment = simulate_new_connection(&denied, secondary, &with_secondary(), None);
     assert_eq!(
         assessment.outcome,
         Outcome::Unknown,
@@ -476,9 +476,10 @@ fn a_redirect_of_a_secondary_address_changes_it_to_the_primary_one() {
 }
 
 /// A kept-port translation that changes the address: the management listener
-/// may be bound to the dialled address only.
+/// may be bound to the dialled address only, so without the listening sockets
+/// it is never accepted.
 #[test]
-fn a_changed_destination_address_is_never_accepted() {
+fn a_changed_destination_address_is_never_accepted_without_the_listeners() {
     for nat in [
         dstnat(NatAction::Dnat, 22, Some("198.51.100.10"), None),
         dstnat(NatAction::Dnat, 22, Some("198.51.100.10"), Some(22)),
@@ -630,4 +631,203 @@ fn any_remote_source_listeners_are_reported_only_when_every_source_is_cut() {
         ..RuleSpec::default()
     })];
     assert!(cut_listeners(&partial, &listeners, &host()).is_empty());
+}
+
+fn listening(address: &str, port: u16) -> ListeningSocket {
+    ListeningSocket {
+        address: ip(address),
+        port,
+        v6_only: ip(address).is_ipv6().then_some(true),
+        device_bound: false,
+    }
+}
+
+/// `dnat` of SSH to another address this host holds.
+fn moved_to_local(default: Action) -> [PlanOperation; 4] {
+    under(
+        default,
+        dstnat(NatAction::Dnat, 22, Some("198.51.100.10"), None),
+        derived_accept(22, "198.51.100.10"),
+    )
+}
+
+/// The one socket that answered on the dialled address answers on the new one.
+#[test]
+fn one_wildcard_socket_serving_both_addresses_answers_it() {
+    let dual = ListeningSocket {
+        v6_only: Some(false),
+        ..listening("::", 22)
+    };
+    for listeners in [
+        vec![listening("0.0.0.0", 22)],
+        vec![listening("::ffff:0.0.0.0", 22)],
+        vec![dual],
+        // Sockets that can answer neither address do not matter.
+        vec![
+            listening("0.0.0.0", 22),
+            listening("127.0.0.1", 22),
+            listening("::", 22),
+            listening("198.51.100.10", 2222),
+        ],
+    ] {
+        for default in [Action::Allow, Action::Deny] {
+            let assessment =
+                simulate_new_connection(&moved_to_local(default), ssh(), &host(), Some(&listeners));
+            assert_eq!(assessment.outcome, Outcome::Accepted, "{listeners:?}");
+        }
+        // The rest of the chain still decides.
+        let mut denied = moved_to_local(Action::Allow).to_vec();
+        denied.insert(
+            1,
+            rule(RuleSpec {
+                action: Action::Deny,
+                ..RuleSpec::default()
+            }),
+        );
+        assert_eq!(
+            simulate_new_connection(&denied, ssh(), &host(), Some(&listeners)).outcome,
+            Outcome::Dropped
+        );
+    }
+}
+
+/// Another socket on the new address may be another service, which only
+/// confirming over the translated path would show.
+#[test]
+fn a_different_socket_on_the_new_address_is_never_accepted() {
+    let wildcard = listening("0.0.0.0", 22);
+    let dialled = listening("192.0.2.10", 22);
+    let translated = listening("198.51.100.10", 22);
+    let device = ListeningSocket {
+        device_bound: true,
+        ..wildcard
+    };
+    let dual = ListeningSocket {
+        v6_only: Some(false),
+        ..listening("::", 22)
+    };
+    for listeners in [
+        vec![translated],
+        vec![listening("::ffff:198.51.100.10", 22)],
+        vec![dialled, translated],
+        // SO_REUSEPORT lets these coexist.
+        vec![wildcard, translated],
+        vec![wildcard, dialled],
+        vec![wildcard, wildcard],
+        vec![wildcard, dual],
+        vec![wildcard, device],
+    ] {
+        let assessment = simulate_new_connection(
+            &moved_to_local(Action::Allow),
+            ssh(),
+            &host(),
+            Some(&listeners),
+        );
+        assert_eq!(assessment.outcome, Outcome::Unknown, "{listeners:?}");
+        assert!(
+            assessment.detail.contains(
+                "a different listening socket than the one serving 192.0.2.10:22 may answer on 198.51.100.10:22"
+            ),
+            "{}",
+            assessment.detail
+        );
+    }
+}
+
+#[test]
+fn a_complete_read_without_a_matching_listener_is_a_cut() {
+    let unknown_v6_only = ListeningSocket {
+        v6_only: None,
+        ..listening("::", 22)
+    };
+    for listeners in [
+        vec![],
+        // Bound to the dialled address only.
+        vec![listening("192.0.2.10", 22)],
+        vec![listening("::", 22)],
+        vec![unknown_v6_only],
+        vec![listening("0.0.0.0", 2222)],
+    ] {
+        let assessment = simulate_new_connection(
+            &moved_to_local(Action::Allow),
+            ssh(),
+            &host(),
+            Some(&listeners),
+        );
+        assert_eq!(assessment.outcome, Outcome::Rejected, "{listeners:?}");
+        assert!(
+            assessment
+                .detail
+                .contains("nothing listens on 198.51.100.10:22"),
+            "{}",
+            assessment.detail
+        );
+    }
+}
+
+#[test]
+fn a_listener_bound_to_a_device_proves_nothing() {
+    for address in ["0.0.0.0", "198.51.100.10"] {
+        let bound = ListeningSocket {
+            device_bound: true,
+            ..listening(address, 22)
+        };
+        let assessment = simulate_new_connection(
+            &moved_to_local(Action::Allow),
+            ssh(),
+            &host(),
+            Some(&[bound]),
+        );
+        assert_eq!(assessment.outcome, Outcome::Unknown);
+        assert!(assessment.detail.contains("network device"));
+    }
+}
+
+/// The listeners settle only a changed address: a moved port and a redirect
+/// with no known input interface stay unknown, and an unchanged tuple is
+/// judged as without them.
+#[test]
+fn listeners_change_no_other_verdict() {
+    let everywhere = [listening("0.0.0.0", 22), listening("0.0.0.0", 2222)];
+    let judged = |operations: &[PlanOperation], addresses: &[HeldAddress], listeners| {
+        simulate_new_connection(operations, ssh(), addresses, listeners).outcome
+    };
+    let moved_port = under(
+        Action::Allow,
+        dstnat(NatAction::Redirect, 22, None, Some(2222)),
+        redirect_accept(22),
+    );
+    assert_eq!(
+        judged(&moved_port, &host(), Some(&everywhere[..])),
+        Outcome::Unknown
+    );
+    let unknown_ingress = under(
+        Action::Allow,
+        dstnat(NatAction::Redirect, 22, None, None),
+        redirect_accept(22),
+    );
+    assert_eq!(
+        judged(&unknown_ingress, &[], Some(&everywhere[..])),
+        Outcome::Unknown
+    );
+    // Nothing listens, and nothing was translated.
+    let unchanged = under(
+        Action::Deny,
+        dstnat(NatAction::Dnat, 22, Some("192.0.2.10"), None),
+        derived_accept(22, "192.0.2.10"),
+    );
+    assert_eq!(judged(&unchanged, &host(), Some(&[][..])), Outcome::Dropped);
+    // A redirect from a secondary address to the primary one.
+    let secondary = connection("203.0.113.5", "192.0.2.11", 22);
+    let redirect = under(
+        Action::Deny,
+        dstnat(NatAction::Redirect, 22, None, None),
+        redirect_accept(22),
+    );
+    let answer = |listeners: &[ListeningSocket]| {
+        simulate_new_connection(&redirect, secondary, &with_secondary(), Some(listeners)).outcome
+    };
+    assert_eq!(answer(&everywhere), Outcome::Accepted);
+    assert_eq!(answer(&[listening("192.0.2.11", 22)]), Outcome::Rejected);
+    assert_eq!(answer(&[listening("192.0.2.10", 22)]), Outcome::Unknown);
 }

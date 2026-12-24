@@ -1850,7 +1850,34 @@ there is no repository-relative default policy path.
   says only that the stored records are usable: the boot restore still judges
   the host. The host gates of the restore (nft and kernel
   versions, the live table, admission) are not judged. It holds the transaction
-  lock from the pending check to the end.
+  lock from the pending check to the last service change.
+
+  Under systemd it then runs, starting no unit and without the lock,
+  `systemd-analyze verify --man=no default.target` (debug logging, so that the
+  computed boot transaction is named; 30 s for all runs together) and reads only
+  the ordering-cycle lines, in the form of systemd 255 and of later releases.
+  A cycle whose members or deleted jobs include `manyfw-restore.service` or
+  `manyfw-recovery.service` makes the report
+  `"status":"enabled_restore_blocked"` with
+  `"restore_ordering_cycle":{"state":"restore_ordering_cycle",
+  "cycles":[{"members":["<unit>/<job>",...],"deleted_jobs":["<unit>/<job>",...]}],
+  "details":[reported,note]}` (only the cycles naming a ManyFW unit), a line
+  `ERROR: restore_ordering_cycle: ...` on stderr and exit 1, the units installed
+  and enabled. It is a field of its own: `restore_blocker` may be set beside it,
+  and `status` does not judge it. Such a cycle counts even from a run that then
+  fails. Other cycles block nothing; the run is then repeated up to eight times
+  in all, since systemd reports one cycle at a time and deletes a job of its
+  choosing. A note then says that a cycle runs through
+  `manyfw-docker-sync.service` (`docker:` sources stay unadmitted if the boot
+  skips it), or else that it is between other units and no ManyFW unit was
+  named. The transaction counts as computed only when systemd logs the enqueued
+  start job and no `Failed to create <unit>/start`. When `systemd-analyze` is
+  missing, is ended by a signal, writes more than 32 MiB, does not finish in
+  time or does not show a computed transaction, a note says that the check could
+  not run; the status and exit code do not change (the check is advisory, and a
+  failure none of these shows reads as an answer). The command starts no unit
+  but runs the host's systemd environment generators, as root. OpenRC has no
+  such check: it resolves dependency loops itself, deleting no service.
 - `manyfw disable` (#68, root) stops and disables ManyFW's services, deletes
   only the verified marked `inet manyfw` table by kernel handle under the
   transaction lock, removes the marked unit files, and keeps `/var/lib/manyfw`.
@@ -2234,12 +2261,16 @@ management connection whose client is loopback or an address this host holds
 (IPv4-mapped included), is undecided whatever the rules say: it does not prove
 the remote path. The refusal reason
 starts `management path:` and names the client, the local address and port and
-the deciding rule or default:
+the deciding rule or default. A translation that keeps the port and changes the
+destination address is accepted only if one listening TCP socket, of any
+process, serves both addresses (a wildcard of the family, not bound to a
+device, with no other socket on either); none listed on the new address gives
+the `would cut` reason (`nothing listens on <address>:<port>`):
 
 | Reason | Meaning |
 | --- | --- |
 | `the planned policy would cut a new connection ...` | a drop or reject, or ManyFW's `dstnat` forwards it to another host |
-| `it cannot be told whether the planned policy accepts a new connection ...` | the plan does not decide it: an ambiguous input interface, a `docker:` source set, a translation to another port or address |
+| `it cannot be told whether the planned policy accepts a new connection ...` | the plan does not decide it: an ambiguous input interface, a `docker:` source set, a translation to another port, or to another address where a different or device-bound socket may answer, the sockets cannot be read, or the host has a VRF device |
 | `it cannot be told whether the planned policy accepts a new remote connection ...` | the management connection is a local hop |
 | `cannot determine the connection this command runs over ...` / `cannot read this host's addresses ...` | detection failed |
 

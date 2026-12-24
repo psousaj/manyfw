@@ -108,6 +108,22 @@ links are read off the adapter's own socket, since netlink-proto would drop the
 message and report the dump complete).
 No plan derives a packet path from routes, and policy-routing rules remain
 unobserved (`PolicyRoutingIncomplete`).
+The live reads of Apply's repeat, the lockout check, `confirm`, the boot
+restore, `status` and `forward-check` use only route types and destinations,
+and an encapsulated route (seg6local, ILA) can make this host consume packets
+of a prefix that is not `local`. Such a prefix (of a route, of one of its next
+hops, or of a nexthop object the record does not expand) is neither local nor
+known not to be: a client, `dnat` target or destination network it covers is
+undecided, a foreign drop requiring an address in it stays a possible
+conflict, and its family's local sources are unknown, as they are to the
+planner. **Limit:** an encapsulated default route covers every address. The
+planner already refuses every plan there except a verified Docker NAT FORWARD
+drop; that one now also needs `--allow-management-change` and `confirm
+--console` at the console. The same applies without any encapsulation under
+`net.ipv4.nexthop_compat_mode=0`: a route through a nexthop object is then not
+expanded and its prefix is unresolved, so with such a default route every
+remote client is undecided and no SSH connection can confirm. Nexthop objects
+are not resolved.
 What remains: a packet is judged within one traversal of the hooks and the
 destination route type comes from the local routing table, so re-injection
 (veth pairs between VRFs), VRF devices, and local delivery through routes
@@ -343,8 +359,8 @@ read-only checks close the lockout:
   chains (ManyFW's `dstnat` first, then INPUT: first match, then the family
   default). A drop, reject, forward to another host, or anything the plan does
   not decide (an ambiguous input interface it matches on, a `docker:` source
-  set, a translation to another port or address) refuses, and nothing is
-  changed. A
+  set, a translation to another port, or to another address unless one socket
+  serves both, below) refuses, and nothing is changed. A
   management connection that is a **local hop** (below) is undecided too.
   `--allow-management-change` skips this check only. With no management
   connection, a plan that drops new connections from every source to an SSH
@@ -404,6 +420,13 @@ What this does **not** cover:
   times in a row included), Apply treats the connection as undecided and `confirm`
   refuses. A `local` route in any table counts, so a TPROXY setup with
   `local default` makes every client of that family a local hop.
+- **A kernel that does not answer a dump.** Each rtnetlink or socket-diagnostic
+  dump waits at most 5 s for a reply and 10 s in all, its attempts together,
+  then is a failure, never a partial result reported complete; a command that
+  reads several dumps can wait for each in turn, with the transaction lock held
+  in Apply and the boot restore. A table too large to read in 10 s fails the
+  same way. **Limit:** the bound is on waiting for a reply; a system call
+  blocked inside the kernel is not interrupted.
 - **Translated ports and addresses.** The simulation dials the address and port
   the socket has on this host, which are those after any translation on the way
   in; the ones the client dialled are not recovered (conntrack is not read). A
@@ -411,15 +434,31 @@ What this does **not** cover:
   address is judged on the translated one. So a plan that **removes or changes
   the translation the running connection came through** can pass the check
   while a new connection to the dialled address or port no longer reaches
-  `sshd`. Only confirming from a new connection catches that: it cannot be
-  opened, and the change rolls back at the deadline.
+  `sshd`. Only confirming from a new connection to that dialled address and
+  port catches that: it cannot be opened, and the change rolls back at the
+  deadline.
 - **What NAT translates.** The derived accept of a `dnat` or `redirect` matches
   `ct status dnat`, which the kernel sets only when the translation changes the
   tuple (`nf_nat_setup_info`). The simulation counts the accept only then: a
   kept-port translation of a connection already addressed to its target is
-  judged by the explicit rules and the default. A translation that changes the
-  destination address is never counted as accepted, whatever the rules say:
-  which addresses the listener is bound to is not read. A redirect's target is
+  judged by the explicit rules and the default. A translation that keeps the
+  port and changes the destination address is counted as accepted only if, as
+  well, **one listening socket serves both addresses**: a wildcard socket of
+  that family on the port (`[::]` serves IPv4 only with `IPV6_V6ONLY` read as
+  off), not bound to a network device, with no other socket bound to either
+  address or to the wildcard. Whatever answers the connection now then answers
+  the translated one, whichever process holds it (a socket-activated `sshd`'s
+  is held by `systemd`). A socket of its own on the new address may be another
+  service, so it is undecided, as are an unreadable socket dump and only
+  device-bound sockets on the new address; none listed there is a cut. This
+  matters because confirming proves only the path the operator dials, not that
+  the translated path reaches `sshd`. The sockets are read at dry run and
+  Apply, not stored or checked again; a socket dump that changes while it is
+  read is not marked, and steering by `sk_lookup`, `TPROXY` or a `SO_REUSEPORT`
+  program is not read. On a host with a VRF device, or whose links are not all read,
+  a changed address is never counted as accepted: an address held in another
+  VRF is not delivered to from the input interface, and VRF is outside the
+  model. A redirect's target is
   taken to be the first IPv4 address the netlink dump lists for the input
   interface (`nf_nat_redirect_ipv4`), which drops the packet when that
   interface has none; with the interface unknown, a redirected connection is
@@ -459,7 +498,11 @@ What this does **not** cover:
   the re-correlation repairs then had one independent audit, which found no
   fail-open path. The repairs made from that one (per-family subnet
   comparison, unrecorded and refused re-correlations, recovery arm read errors)
-  are **not re-audited** and have no KVM evidence.
+  are **not re-audited** and have no KVM evidence. One independent audit of
+  431d4dc..71b8388 (the ordering-cycle check, encapsulated routes, listening
+  sockets and dump deadlines) found no critical or high defect; its findings
+  M1–M3 and L1–L5 are repaired. Those repairs are **not re-audited**, and
+  neither that range nor its repairs has KVM evidence.
 
 ## Host enforcement on real hosts
 
@@ -586,7 +629,8 @@ replaces or deletes `inet manyfw`**: starting the restore would load a stored
 plan into a running host with no confirmation deadline and no rollback, which is
 the lockout the deadline exists to prevent. Any failure is reported and nothing
 is claimed enabled. `enable` holds the transaction lock from its pending check
-to the end; the supervisor it restarts takes that lock without waiting and tries
+until its services are verified, releasing it before the read-only
+ordering-cycle check; the supervisor it restarts takes that lock without waiting and tries
 again later, and whatever does wait for it (`confirm`, Apply's start, `enable`,
 `disable`, the boot restore) gives up after a bounded time, so none of them can
 deadlock on it. Neither service manager gives up restarting that supervisor,
@@ -729,7 +773,19 @@ Residual risks, stated plainly:
   `journalctl -b | grep 'ordering cycle'` and `manyfw status`:
   `boot_restore: not_run_this_boot` says the restore did not run. With a
   confirmed policy that is `degraded`; with none, the overall line stays
-  `no confirmed plan`.
+  `no confirmed plan`. Under systemd `enable` looks for such a cycle with
+  `systemd-analyze verify default.target` and, when one names `manyfw-restore`
+  or `manyfw-recovery`, reports `restore_ordering_cycle` and exits 1
+  ([contract](SPECIFICATION.md#cli-contract)). That check is advisory and a
+  prediction: systemd reports one cycle at a time in a random order, so it runs
+  up to eight times and may still miss ManyFW's; it sees the units and generated
+  files of the running boot, not what the next one generates; a check that
+  cannot run is only a note; and `status` does not run it. A failure of
+  `systemd-analyze` that neither its output, a signal nor the output's size
+  shows reads as an answer. **What this executes:** `systemd-analyze verify`
+  starts no unit, but runs the host's systemd environment generators with
+  `enable`'s root privileges. OpenRC deletes no job to break a dependency loop,
+  so there is no check there.
 - **The restore checks less than Apply.** The network and Docker are not up, so
   routes to targets, forwarding, Docker identities and bridges, and the
   base-chain prerequisites of a new Apply are not checked; a plan gone stale

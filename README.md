@@ -199,6 +199,11 @@ upgrading. It exits 1 with `enabled_restore_blocked` when its storage already
 shows that the next boot's restore will refuse (confirmation order unknown,
 other recovery semantics, a damaged record or artifact, a bad recovery arm):
 `restore_blocker` names the cause and the remedy, and `status` reports it too.
+Under systemd it also exits 1, with `restore_ordering_cycle`, when
+`systemd-analyze verify` shows an ordering cycle through a ManyFW unit: systemd
+breaks such a cycle at boot by deleting a job of its choosing, which may be the
+restore. The check is advisory and can miss one, so run `sudo manyfw status`
+after a reboot.
 At boot, before the network is configured,
 `manyfw-restore` recreates `inet manyfw` from the latest confirmed transaction,
 or refuses and leaves the host as it found it (then ManyFW does not protect it:

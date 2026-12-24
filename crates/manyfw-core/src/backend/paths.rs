@@ -114,6 +114,11 @@ pub struct LocalSources {
     /// Families whose local sources are unknown, each with the reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown: Vec<(AddressFamily, String)>,
+    /// Local delivery only: prefixes of a known family for which whether this
+    /// host delivers them to itself cannot be told (an encapsulated route).
+    /// Not in `networks`; a reader that must not miss a delivery counts them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<ipnet::IpNet>,
 }
 
 impl From<Vec<ipnet::IpNet>> for LocalSources {
@@ -121,7 +126,7 @@ impl From<Vec<ipnet::IpNet>> for LocalSources {
     fn from(networks: Vec<ipnet::IpNet>) -> Self {
         Self {
             networks,
-            unknown: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -151,6 +156,14 @@ impl LocalSources {
             .copied()
             .filter(|network| network_family(network) == family)
             .collect())
+    }
+
+    /// One family's [`unresolved`](Self::unresolved) prefixes.
+    pub fn unresolved(&self, family: AddressFamily) -> impl Iterator<Item = ipnet::IpNet> + '_ {
+        self.unresolved
+            .iter()
+            .copied()
+            .filter(move |network| network_family(network) == family)
     }
 }
 
@@ -361,15 +374,18 @@ pub fn destination_needs_input(
     delivery: &LocalSources,
 ) -> bool {
     match delivery.of(family) {
-        Ok(local) => local.iter().any(|delivered| {
-            destination_subnets
-                .iter()
-                .filter(|destination| network_family(destination) == family)
-                .any(|destination| {
-                    destination.contains(&delivered.network())
-                        || delivered.contains(&destination.network())
-                })
-        }),
+        Ok(local) => local
+            .into_iter()
+            .chain(delivery.unresolved(family))
+            .any(|delivered| {
+                destination_subnets
+                    .iter()
+                    .filter(|destination| network_family(destination) == family)
+                    .any(|destination| {
+                        destination.contains(&delivered.network())
+                            || delivered.contains(&destination.network())
+                    })
+            }),
         Err(_) => true,
     }
 }
@@ -3243,13 +3259,12 @@ fn analyze_allow(
         && !allow.destination_known
         && path == PacketPath::Input
     {
-        if let Some(Ok(delivery)) = ruleset
-            .local_delivery
-            .as_ref()
-            .map(|delivery| delivery.of(allow.family))
-        {
-            if !delivery.is_empty() {
-                allow.initial.daddr = normalize_networks(delivery);
+        if let Some(delivery) = ruleset.local_delivery.as_ref() {
+            if let Ok(mut reachable) = delivery.of(allow.family) {
+                if !reachable.is_empty() {
+                    reachable.extend(delivery.unresolved(allow.family));
+                    allow.initial.daddr = normalize_networks(reachable);
+                }
             }
         }
     }

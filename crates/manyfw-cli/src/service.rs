@@ -4,12 +4,15 @@
 //! service-manager, filesystem, and ManyFW-state access goes through
 //! [`System`], which tests replace.
 
+mod cycle;
+
 use crate::nft_apply::{self, RestoreRefusal};
 use serde::Serialize;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// The one executable the packaged units run.
 const INSTALLED_EXECUTABLE: &str = "/usr/bin/manyfw";
@@ -18,7 +21,9 @@ const UNIT_MARKER: &str = "# manyfw-unit-v1";
 /// A just-restarted service is looked at this many more times, this far
 /// apart: a `Type=simple` worker that crashes on start is active for a moment.
 const SETTLE_CHECKS: u32 = 4;
-const SETTLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+const SETTLE_INTERVAL: Duration = Duration::from_millis(500);
+/// How much of an inspection command's output is read.
+const INSPECTION_LIMIT: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ServiceManager {
@@ -158,6 +163,16 @@ pub(crate) trait System {
     fn run(&self, program: &str, arguments: &[&str]) -> Result<(), String>;
     /// Whether a query command exits zero; an error when it cannot run.
     fn succeeds(&self, program: &str, arguments: &[&str]) -> Result<bool, String>;
+    /// Runs a query command for what it writes to stderr, whatever its exit
+    /// code; an error when it cannot run, is ended by a signal, writes more
+    /// than the read limit, or takes longer than `timeout`.
+    fn inspect(
+        &self,
+        program: &str,
+        arguments: &[&str],
+        environment: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<String, String>;
     /// Creates ManyFW's private recovery storage, so that the boot restore
     /// can record its result from the first run.
     fn prepare_storage(&self) -> Result<(), String>;
@@ -196,27 +211,42 @@ pub(crate) struct RestoreBlocker {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct ServiceReport {
-    /// `enabled`, `enabled_restore_blocked`, or `disabled`.
+    /// `enabled`, `enabled_restore_blocked` (either of the two fields below),
+    /// or `disabled`.
     pub(crate) status: &'static str,
     pub(crate) service_manager: &'static str,
     pub(crate) services: Vec<ServiceState>,
     /// Only `enable` sets it, and then exits non-zero.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) restore_blocker: Option<RestoreBlocker>,
+    /// Only `enable` sets it, and then exits non-zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) restore_ordering_cycle: Option<cycle::OrderingCycleBlocker>,
     pub(crate) notes: Vec<String>,
 }
 
 /// Prints what `enable` did and, when the next boot's restore is known to
-/// refuse, ends the process with status 1: the services are enabled, but the
-/// policy will not come back.
+/// refuse or systemd may skip it, ends the process with status 1: the services
+/// are enabled, but the policy may not come back.
 pub(crate) fn finish_enable(report: &ServiceReport) -> Result<(), serde_json::Error> {
     println!("{}", serde_json::to_string(report)?);
-    if let Some(blocker) = &report.restore_blocker {
+    let refusal = report
+        .restore_blocker
+        .as_ref()
+        .map(|blocker| (blocker.state, &blocker.details));
+    let cycle = report
+        .restore_ordering_cycle
+        .as_ref()
+        .map(|blocker| (blocker.state, &blocker.details));
+    let mut blocked = false;
+    for (state, details) in refusal.into_iter().chain(cycle) {
         eprintln!(
-            "ERROR: {}: {}",
-            blocker.state,
-            crate::escape_terminal_text(&blocker.details.join("; "))
+            "ERROR: {state}: {}",
+            crate::escape_terminal_text(&details.join("; "))
         );
+        blocked = true;
+    }
+    if blocked {
         std::process::exit(1);
     }
     Ok(())
@@ -245,10 +275,12 @@ fn refuse_pending(pending: &[String]) -> Result<(), String> {
 /// manyfw-docker-sync, and enables manyfw-restore for the next boot without
 /// starting it: `enable` never creates, replaces, or deletes `inet manyfw`.
 /// Any step that fails makes the command fail, naming every service's state.
-/// A boot restore known to refuse is reported in `restore_blocker`, with the
-/// units installed and enabled all the same.
+/// A boot restore known to refuse is reported in `restore_blocker`, and under
+/// systemd an ordering cycle through ManyFW's units in
+/// `restore_ordering_cycle`, with the units installed and enabled all the same.
 ///
-/// The transaction lock is held from the pending check to the end, so no Apply
+/// The transaction lock is held from the pending check to the last service
+/// change (the read-only cycle check runs without it), so no Apply
 /// starts while the recovery supervisor is being restarted. Nothing waits for
 /// it: every holder takes it without blocking, and the supervisor's start only
 /// takes it for records that stopped before mutating, skipping them when held.
@@ -265,7 +297,7 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
     // failed here too, because the supervisor that would fail it may be what
     // this command is about to start.
     system.fail_unstarted()?;
-    let _lock = system.lock_transactions().map_err(|error| {
+    let lock = system.lock_transactions().map_err(|error| {
         format!(
             "cannot take the transaction lock ({error}): an Apply or recovery step is running; wait for it and run this again; nothing was changed"
         )
@@ -368,8 +400,28 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
             failures.join("; ")
         ));
     }
+    // Read-only and possibly slow: docker-sync and the supervisor, just
+    // started, must not wait for it.
+    drop(lock);
+    // After the units are enabled, so that they are in the boot transaction.
+    // Only systemd: OpenRC deletes no job to break a dependency loop.
+    let ordering = if manager == ServiceManager::Systemd {
+        cycle::check(system)
+    } else {
+        cycle::Finding::Clear
+    };
+    let ordering_cycle = match ordering {
+        cycle::Finding::Clear => None,
+        cycle::Finding::Note(note) => {
+            notes.push(note);
+            None
+        }
+        cycle::Finding::Involved(found) => Some(found),
+    };
     let next_boot = if blocker.is_some() {
         "the units are installed and enabled, but the restore at the next boot will REFUSE and leave this host without ManyFW's policy (see restore_blocker)"
+    } else if ordering_cycle.is_some() {
+        "the units are installed and enabled, but an ordering cycle runs through a ManyFW unit: systemd may skip the restore at the next boot, or another unit (see restore_ordering_cycle)"
     } else if confirmed {
         "the stored records of the latest confirmed policy are usable; the restore at the next boot still checks this host (nft and kernel versions, the live table, foreign rules), and `manyfw status` after the boot shows the result"
     } else {
@@ -379,7 +431,7 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
         "{next_boot}; `enable` did not change inet manyfw, and the live policy is changed only by `manyfw apply`, with its confirmation deadline"
     ));
     Ok(ServiceReport {
-        status: if blocker.is_none() {
+        status: if blocker.is_none() && ordering_cycle.is_none() {
             "enabled"
         } else {
             "enabled_restore_blocked"
@@ -390,6 +442,7 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
             state: kind.state(),
             details: vec![reason, kind.remedy().into()],
         }),
+        restore_ordering_cycle: ordering_cycle,
         notes,
     })
 }
@@ -592,6 +645,7 @@ pub(crate) fn disable<S: System>(system: &S) -> Result<ServiceReport, String> {
         service_manager: manager.name(),
         services,
         restore_blocker: None,
+        restore_ordering_cycle: None,
         notes,
     })
 }
@@ -612,6 +666,75 @@ pub(crate) fn detect_manager(
 
 /// This host.
 pub(crate) struct LiveSystem;
+
+/// [`System::inspect`] on this host, with at most `limit` bytes of stderr.
+fn inspect_limited(
+    program: &str,
+    arguments: &[&str],
+    environment: &[(&str, &str)],
+    timeout: Duration,
+    limit: u64,
+) -> Result<String, String> {
+    let cannot = |error: std::io::Error| format!("cannot run {program}: {error}");
+    let unfinished = || format!("`{program}` did not finish within {timeout:?}");
+    let deadline = Instant::now() + timeout;
+    let mut child = Command::new(program)
+        .args(arguments)
+        .envs(environment.iter().copied())
+        // The units of this host, from no directory of the caller's.
+        .env_remove("SYSTEMD_UNIT_PATH")
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(cannot)?;
+    let pipe = child.stderr.take();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = pipe.map_or(Ok(0), |pipe| {
+            // One byte past the limit tells a cut output from a whole one.
+            pipe.take(limit.saturating_add(1)).read_to_end(&mut bytes)
+        });
+        // The receiver is gone after a timeout.
+        let _ = sender.send(read.map(|_| bytes));
+    });
+    let kill = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let Ok(read) = receiver.recv_timeout(timeout) else {
+        kill(&mut child);
+        return Err(unfinished());
+    };
+    let bytes = match read {
+        Ok(bytes) if bytes.len() as u64 <= limit => bytes,
+        Ok(_) => {
+            kill(&mut child);
+            return Err(format!("`{program}` wrote more than {limit} bytes"));
+        }
+        Err(error) => {
+            kill(&mut child);
+            return Err(cannot(error));
+        }
+    };
+    // It may have closed stderr and go on running.
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(cannot)? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            kill(&mut child);
+            return Err(unfinished());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    if status.code().is_none() {
+        return Err(format!("`{program}` was ended by a signal"));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
 
 impl System for LiveSystem {
     fn require_privileged(&self) -> Result<(), String> {
@@ -698,6 +821,16 @@ impl System for LiveSystem {
             .output()
             .map(|output| output.status.success())
             .map_err(|error| format!("cannot run {program}: {error}"))
+    }
+
+    fn inspect(
+        &self,
+        program: &str,
+        arguments: &[&str],
+        environment: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<String, String> {
+        inspect_limited(program, arguments, environment, timeout, INSPECTION_LIMIT)
     }
 
     fn prepare_storage(&self) -> Result<(), String> {

@@ -4,8 +4,12 @@
 use super::*;
 use crate::nft_apply::{RestoreBlock, RestoreRefusal};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
+use std::time::Duration;
+
+/// The environment and time limit of one inspection.
+type Inspected = (Vec<(String, String)>, Duration);
 
 struct Host {
     privileged: bool,
@@ -31,6 +35,10 @@ struct Host {
     lock_held_elsewhere: bool,
     /// Whether each pending check ran under the lock.
     checked_locked: RefCell<Vec<bool>>,
+    /// What each run of the inspection command answers, in order; a run past
+    /// the end finds no cycle.
+    inspections: RefCell<VecDeque<Result<String, String>>>,
+    inspected: RefCell<Vec<Inspected>>,
 }
 
 struct Lock(Rc<RefCell<Vec<String>>>);
@@ -61,6 +69,8 @@ impl Host {
             active_answers: std::cell::Cell::new(usize::MAX),
             lock_held_elsewhere: false,
             checked_locked: RefCell::default(),
+            inspections: RefCell::default(),
+            inspected: RefCell::default(),
         }
     }
 
@@ -163,6 +173,27 @@ impl System for Host {
     fn succeeds(&self, program: &str, arguments: &[&str]) -> Result<bool, String> {
         let command = format!("{program} {}", arguments.join(" "));
         Ok(!self.failing.contains(&command.as_str()))
+    }
+
+    fn inspect(
+        &self,
+        program: &str,
+        arguments: &[&str],
+        environment: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<String, String> {
+        self.log(format!("{program} {}", arguments.join(" ")));
+        self.inspected.borrow_mut().push((
+            environment
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            timeout,
+        ));
+        self.inspections
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| Ok(analysis("")))
     }
 
     fn prepare_storage(&self) -> Result<(), String> {
@@ -286,6 +317,9 @@ fn enable_installs_the_embedded_systemd_units_and_only_enables_the_restore() {
     }
     expected.push("record restore pending".into());
     expected.push("unlock".into());
+    // Read-only and last: after the units are enabled, so that they are part
+    // of the boot transaction, and without the transaction lock.
+    expected.push(VERIFY.into());
     assert_eq!(host.entries(), expected);
 }
 
@@ -715,10 +749,13 @@ fn a_blocked_enable_ends_the_process_with_status_one() {
             kind: RestoreBlock::ConfirmedArtifactUnusable,
             reason: "why".into(),
         });
+        if mode == "cycle" {
+            host.inspections = RefCell::new([Ok(analysis(CYCLE_255))].into());
+        }
         finish_enable(&enable(&host).unwrap()).unwrap();
         return;
     }
-    for (mode, code) in [("blocked", 1), ("clear", 0)] {
+    for (mode, code) in [("blocked", 1), ("cycle", 1), ("clear", 0)] {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
             .env(CHILD, mode)
@@ -729,6 +766,11 @@ fn a_blocked_enable_ends_the_process_with_status_one() {
         assert_eq!(
             stderr.contains("ERROR: confirmed_artifact_unusable: why"),
             mode == "blocked",
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.contains("ERROR: restore_ordering_cycle: "),
+            mode == "cycle",
             "{stderr}"
         );
     }
@@ -776,7 +818,8 @@ fn enable_holds_the_transaction_lock_from_the_pending_check_to_the_end() {
     assert_eq!(*host.checked_locked.borrow(), [true]);
     let entries = host.entries();
     assert_eq!(entries.first().map(String::as_str), Some("lock"));
-    assert_eq!(entries.last().map(String::as_str), Some("unlock"));
+    // Only the read-only cycle check follows the unlock.
+    assert_eq!(&entries[entries.len() - 2..], ["unlock", VERIFY]);
     assert_eq!(entries.iter().filter(|entry| *entry == "unlock").count(), 1);
 
     let mut host = Host::new(ServiceManager::Systemd);
@@ -856,4 +899,347 @@ fn enable_says_what_the_next_boot_can_restore() {
     for note in [none, stored] {
         assert!(note.contains("only by `manyfw apply`"), "{note}");
     }
+}
+
+const VERIFY: &str = "systemd-analyze verify --man=no default.target";
+
+/// The job `systemd-analyze verify` is about to create, logged before it tries.
+const CREATING: &str = "graphical.target: Creating graphical.target/start job\n";
+
+/// What `systemd-analyze verify` writes to stderr with debug logging when it
+/// computes the transaction: whatever it has to say, then the enqueued job.
+fn analysis(lines: &str) -> String {
+    format!("{CREATING}{lines}graphical.target: Enqueued job graphical.target/start as 1\n")
+}
+
+/// The same when it cannot: systemd 255 and 259 log
+/// `Failed to create %s/start: %s`.
+fn failed_analysis(lines: &str, reason: &str) -> String {
+    format!(
+        "{CREATING}{lines}graphical.target: Failed to create graphical.target/start: {reason}\n"
+    )
+}
+
+/// systemd 255's form, one line per member. The first and the last line are
+/// the ones KVM run 51630276585 logged; the chain between them is a
+/// reconstruction of the stock image's own cycle.
+const CYCLE_255: &str = "\
+network-pre.target: Found ordering cycle on manyfw-restore.service/start
+network-pre.target: Found dependency on firewalld.service/start
+network-pre.target: Found dependency on sysinit.target/start
+network-pre.target: Found dependency on cloud-init.service/start
+network-pre.target: Found dependency on network-pre.target/start
+network-pre.target: Job manyfw-restore.service/start deleted to break ordering cycle starting with network-pre.target/start
+";
+
+/// The same stock image's cycle where systemd names no ManyFW unit.
+const CYCLE_FOREIGN: &str = "\
+network-pre.target: Found ordering cycle on firewalld.service/start
+network-pre.target: Found dependency on sysinit.target/start
+network-pre.target: Found dependency on cloud-init.service/start
+network-pre.target: Found dependency on network-pre.target/start
+network-pre.target: Job firewalld.service/start deleted to break ordering cycle starting with network-pre.target/start
+";
+
+/// systemd 259's form, one line per cycle, as it printed for test units.
+const CYCLE_259: &str = "\
+c.service: Found ordering cycle: a.service/start after manyfw-recovery.service/start after c.service/start - after a.service
+c.service: Job a.service/start deleted to break ordering cycle starting with c.service/start
+";
+
+fn inspecting(inspections: impl IntoIterator<Item = Result<String, String>>) -> Host {
+    let mut host = Host::new(ServiceManager::Systemd);
+    host.inspections = RefCell::new(inspections.into_iter().collect());
+    host
+}
+
+fn runs(host: &Host) -> usize {
+    host.entries().iter().filter(|e| *e == VERIFY).count()
+}
+
+#[test]
+fn enable_reports_a_boot_ordering_cycle_through_the_restore() {
+    let host = inspecting([Ok(analysis(CYCLE_255))]);
+
+    let report = enable(&host).unwrap();
+
+    assert_eq!(report.status, "enabled_restore_blocked");
+    assert!(report.restore_blocker.is_none(), "the storage is fine");
+    let json = serde_json::to_value(&report).unwrap();
+    let found = &json["restore_ordering_cycle"];
+    assert_eq!(found["state"], "restore_ordering_cycle");
+    assert_eq!(
+        found["cycles"],
+        serde_json::json!([{
+            "members": [
+                "manyfw-restore.service/start",
+                "firewalld.service/start",
+                "sysinit.target/start",
+                "cloud-init.service/start",
+                "network-pre.target/start",
+            ],
+            "deleted_jobs": ["manyfw-restore.service/start"],
+        }])
+    );
+    let details = &report.restore_ordering_cycle.as_ref().unwrap().details;
+    assert!(details[0].contains("deleted jobs: manyfw-restore.service/start"));
+    for words in [
+        "may skip the boot restore or another unit",
+        "cannot fix a cycle between other units",
+        "journalctl -b | grep 'ordering cycle'",
+        "not_run_this_boot",
+    ] {
+        assert!(details[1].contains(words), "{words}: {}", details[1]);
+    }
+    // Installed and enabled all the same.
+    assert_eq!(
+        states(&report)[1],
+        ("manyfw-restore", "enabled_for_next_boot")
+    );
+    assert!(host.file(RESTORE_SERVICE).is_some());
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("may skip the restore at the next boot"))
+    );
+    assert_eq!(runs(&host), 1);
+    let (environment, timeout) = host.inspected.borrow()[0].clone();
+    assert!(environment.contains(&("SYSTEMD_LOG_LEVEL".into(), "debug".into())));
+    assert!(environment.contains(&("SYSTEMD_LOG_TARGET".into(), "console".into())));
+    assert!(timeout > Duration::ZERO && timeout <= Duration::from_secs(30));
+}
+
+/// Both formats, the recovery supervisor, and a storage refusal beside it.
+#[test]
+fn enable_reports_a_cycle_through_the_recovery_supervisor_beside_a_blocker() {
+    let mut host = inspecting([Ok(analysis(CYCLE_259))]);
+    host.restore_blocker = Some(RestoreRefusal {
+        kind: RestoreBlock::RecoveryArmInvalid,
+        reason: "why".into(),
+    });
+
+    let report = enable(&host).unwrap();
+
+    assert_eq!(
+        report.restore_blocker.as_ref().unwrap().state,
+        "recovery_arm_invalid"
+    );
+    let cycle = &report.restore_ordering_cycle.as_ref().unwrap().cycles[0];
+    assert_eq!(
+        cycle.members,
+        [
+            "a.service/start",
+            "manyfw-recovery.service/start",
+            "c.service/start"
+        ]
+    );
+    assert_eq!(cycle.deleted_jobs, ["a.service/start"]);
+    assert!(report.notes.iter().any(|note| note.contains("will REFUSE")));
+}
+
+/// systemd reports one cycle at a time and picks which job to delete at
+/// random: one run naming only other units does not clear ManyFW's.
+#[test]
+fn enable_looks_again_when_only_other_units_cycles_were_reported() {
+    let host = inspecting([
+        Ok(analysis(CYCLE_FOREIGN)),
+        Ok(analysis(CYCLE_FOREIGN)),
+        Ok(analysis(CYCLE_255)),
+    ]);
+    let report = enable(&host).unwrap();
+    assert_eq!(report.status, "enabled_restore_blocked");
+    assert_eq!(report.restore_ordering_cycle.unwrap().cycles.len(), 1);
+    assert_eq!(runs(&host), 3);
+}
+
+#[test]
+fn a_cycle_between_other_units_is_noted_and_blocks_nothing() {
+    let host = inspecting(std::iter::repeat_with(|| Ok(analysis(CYCLE_FOREIGN))).take(20));
+
+    let report = enable(&host).unwrap();
+
+    assert_eq!(report.status, "enabled");
+    assert!(report.restore_ordering_cycle.is_none());
+    assert_eq!(runs(&host), 8, "bounded");
+    let note = report
+        .notes
+        .iter()
+        .find(|note| note.contains("ordering cycle between other units"))
+        .unwrap();
+    assert!(note.contains("firewalld.service/start"), "{note}");
+    assert!(note.contains("does not prove"), "{note}");
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(json.get("restore_ordering_cycle").is_none());
+}
+
+#[test]
+fn a_boot_without_a_cycle_is_clean_after_one_run() {
+    // Unrelated warnings are not cycles.
+    let warnings = analysis("foo.service: Command /nonexistent is not executable\n");
+    for answer in [analysis(""), warnings] {
+        let host = inspecting([Ok(answer)]);
+        let report = enable(&host).unwrap();
+        assert_eq!(report.status, "enabled");
+        assert!(report.restore_ordering_cycle.is_none());
+        assert!(report.notes.iter().all(|note| !note.contains("cycle")));
+        assert_eq!(runs(&host), 1);
+    }
+}
+
+#[test]
+fn a_cycle_check_that_cannot_run_is_only_a_note() {
+    let masked = failed_analysis(
+        "graphical.target: Cannot add dependency job to transaction, deleting job graphical.target/start again: Unit a.service is masked.\n",
+        "Unit a.service is masked.",
+    );
+    // Another unit's cycle does not hide that the computation failed.
+    let cyclic = failed_analysis(
+        "b.service: Found ordering cycle: a.service/start after b.service/start - after a.service\nb.service: Unable to break cycle starting with b.service/start\n",
+        "Transaction order is cyclic. See system logs for details.",
+    );
+    for answer in [
+        Err("cannot run systemd-analyze: No such file or directory".to_owned()),
+        Err("`systemd-analyze` did not finish within 30s".to_owned()),
+        Ok("\u{0}\u{1}not systemd".to_owned()),
+        Ok(String::new()),
+        Err("`systemd-analyze` was ended by a signal".to_owned()),
+        Ok(masked),
+        Ok(cyclic),
+        // It stopped before it could enqueue the job.
+        Ok(CREATING.to_owned()),
+        // A success line beside a failure one is not a success.
+        Ok(analysis(
+            "graphical.target: Failed to create graphical.target/start: Unit a.service is masked.\n",
+        )),
+    ] {
+        let host = inspecting([answer.clone()]);
+        let report = enable(&host).unwrap();
+        assert_eq!(report.status, "enabled", "{answer:?}");
+        assert!(report.restore_ordering_cycle.is_none());
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("ordering cycle check could not run")),
+            "{answer:?}: {:?}",
+            report.notes
+        );
+        assert_eq!(runs(&host), 1);
+    }
+}
+
+/// A cycle systemd cannot break fails the computation and still names the
+/// restore.
+#[test]
+fn an_unbreakable_cycle_through_the_restore_is_reported() {
+    let log = failed_analysis(
+        "network-pre.target: Found ordering cycle: firewalld.service/start after manyfw-restore.service/start - after firewalld.service\nnetwork-pre.target: Unable to break cycle starting with network-pre.target/start\n",
+        "Transaction order is cyclic. See system logs for details.",
+    );
+    let report = enable(&inspecting([Ok(log)])).unwrap();
+    assert_eq!(report.status, "enabled_restore_blocked");
+}
+
+const CYCLE_DOCKER_SYNC: &str = "\
+manyfw-docker-sync.service: Found ordering cycle: docker.service/start after manyfw-docker-sync.service/start - after docker.service
+manyfw-docker-sync.service: Job docker.service/start deleted to break ordering cycle starting with manyfw-docker-sync.service/start
+";
+
+/// docker-sync skipped at boot leaves `docker:` sources unadmitted; the
+/// restore is not in that cycle, so nothing is blocked.
+#[test]
+fn a_cycle_through_docker_sync_alone_has_its_own_note() {
+    let host = inspecting(std::iter::repeat_with(|| Ok(analysis(CYCLE_DOCKER_SYNC))).take(20));
+    let report = enable(&host).unwrap();
+    assert_eq!(report.status, "enabled");
+    assert!(report.restore_ordering_cycle.is_none());
+    assert_eq!(runs(&host), 8, "the restore may be in another cycle");
+    let note = report
+        .notes
+        .iter()
+        .find(|note| note.contains("ordering cycle through manyfw-docker-sync.service"))
+        .unwrap();
+    assert!(note.contains("docker.service/start"), "{note}");
+    assert!(note.contains("`docker:` sources"), "{note}");
+    assert!(
+        report
+            .notes
+            .iter()
+            .all(|note| !note.contains("between other units")),
+        "{:?}",
+        report.notes
+    );
+
+    // A later run naming the restore blocks, with every ManyFW cycle of it.
+    let both = format!("{CYCLE_DOCKER_SYNC}{CYCLE_255}");
+    let host = inspecting([Ok(analysis(CYCLE_DOCKER_SYNC)), Ok(analysis(&both))]);
+    let report = enable(&host).unwrap();
+    assert_eq!(report.status, "enabled_restore_blocked");
+    assert_eq!(report.restore_ordering_cycle.unwrap().cycles.len(), 2);
+}
+
+/// A later run that fails does not undo what an earlier one showed.
+#[test]
+fn a_failed_later_run_keeps_the_foreign_cycle_note() {
+    let host = inspecting([Ok(analysis(CYCLE_FOREIGN)), Err("boom".into())]);
+    let report = enable(&host).unwrap();
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("ordering cycle between other units"))
+    );
+    assert_eq!(runs(&host), 2);
+}
+
+#[test]
+fn openrc_has_no_cycle_check() {
+    let host = Host::new(ServiceManager::OpenRc);
+    enable(&host).unwrap();
+    assert!(host.inspected.borrow().is_empty());
+}
+
+#[test]
+fn the_live_inspection_is_bounded() {
+    let limit = Duration::from_secs(5);
+    // The exit status is not judged: stderr is returned either way.
+    let log = LiveSystem
+        .inspect(
+            "sh",
+            &["-c", "echo \"$A\" >&2; exit 3"],
+            &[("A", "seen")],
+            limit,
+        )
+        .unwrap();
+    assert_eq!(log, "seen\n");
+    let error = LiveSystem
+        .inspect("sleep", &["30"], &[], Duration::from_millis(100))
+        .unwrap_err();
+    assert!(error.contains("did not finish"), "{error}");
+    let error = LiveSystem
+        .inspect("manyfw-no-such-program", &[], &[], limit)
+        .unwrap_err();
+    assert!(error.contains("cannot run"), "{error}");
+    // Closing stderr does not end the wait.
+    let error = LiveSystem
+        .inspect(
+            "sh",
+            &["-c", "exec 2>&-; exec sleep 30"],
+            &[],
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+    assert!(error.contains("did not finish"), "{error}");
+    let error = LiveSystem
+        .inspect("sh", &["-c", "echo begun >&2; kill -KILL $$"], &[], limit)
+        .unwrap_err();
+    assert!(error.contains("ended by a signal"), "{error}");
+    let print = ["-c", "printf 12345 >&2"];
+    assert_eq!(
+        inspect_limited("sh", &print, &[], limit, 5).unwrap(),
+        "12345"
+    );
+    let error = inspect_limited("sh", &print, &[], limit, 4).unwrap_err();
+    assert!(error.contains("more than 4 bytes"), "{error}");
 }

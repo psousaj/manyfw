@@ -1454,16 +1454,24 @@ fn refuse_stale_translations(
         else {
             continue;
         };
+        let target = std::net::IpAddr::V4(*address);
         let local = match live_delivery.of(AddressFamily::Ipv4) {
-            Ok(networks) => networks
-                .iter()
-                .any(|network| network.contains(&std::net::IpAddr::V4(*address))),
+            Ok(networks) => networks.iter().any(|network| network.contains(&target)),
             Err(reason) => {
                 return Err(backend_error(&format!(
                     "NAT entry {nat_id}: whether this host delivers its dnat target {address} locally cannot be read live ({reason}); refusing before any change"
                 )));
             }
         };
+        // As for a local hop: what is known to be held needs no route.
+        if let Some(network) = live_delivery
+            .unresolved(AddressFamily::Ipv4)
+            .find(|network| !local && network.contains(&target))
+        {
+            return Err(backend_error(&format!(
+                "NAT entry {nat_id}: whether this host delivers its dnat target {address} locally cannot be told: a route to {network} that is encapsulated, or goes through a nexthop object the kernel does not expand (`net.ipv4.nexthop_compat_mode=0`), covers it; refusing before any change"
+            )));
+        }
         let expected = if local {
             PacketPath::Input
         } else {
