@@ -148,7 +148,7 @@ fn inspect_recovery_directory(
 /// Lists durable transaction records with the same filters and safety checks
 /// as the transaction store, but reports permissions Apply would tighten
 /// instead of changing them.
-fn read_transaction_records(
+pub(super) fn read_transaction_records(
     directory: &std::path::Path,
     expected_uid: u32,
     warnings: &mut Vec<String>,

@@ -428,12 +428,10 @@ may care about:
   transaction until it rolls back (the deadline, at most 300 s) or, once
   confirmed, until you remove it. Keep console access for remote hosts and do not
   stop the recovery supervisor while a transaction is pending.
-- **There is no boot restore** (stage 8, not implemented): a confirmed policy
-  lives in the kernel only and **disappears at reboot**; ManyFW writes nothing
-  that reloads it. Until boot restore exists, re-apply the policy after every
-  boot (the host is not protected by ManyFW from boot until then). A reboot
-  while a transaction is pending restores the checkpoint (the state before
-  Apply), as documented under recovery.
+- **A confirmed policy lives in the kernel only and disappears at reboot.** It
+  returns only through the `manyfw-restore` service that `manyfw enable`
+  installs (below). A reboot while a transaction is pending restores the
+  checkpoint (the state before Apply), as documented under recovery.
 - The conflict analysis refuses what it cannot prove safe, but it assumes one
   traversal of the hooks and local delivery through the local routing table; it
   does not model VRF, re-injected traffic, cloud security groups or upstream
@@ -455,6 +453,102 @@ may care about:
 - Agents and this repository's tests never run Apply, `plan --observe`,
   `docker-sync` or any firewall or Docker command on a development or WSL
   host; operators run them on their own hosts.
+
+
+## Services, boot restore and status
+
+`manyfw enable` is the only command that installs services. It needs root, the
+root-owned executable at `/usr/bin/manyfw` (the path the units run), a running
+systemd or OpenRC, and no pending transaction. It writes the unit files built
+into the binary, overwriting only files that carry ManyFW's marker line or are
+ManyFW's earlier hand-installed units. It enables, restarts and verifies
+`manyfw-recovery` and, when needed, `manyfw-docker-sync` (looking again over
+the following two seconds, so that a worker that crashes on start is not
+reported active); `manyfw-restore` it only enables, and verifies that it is
+enabled. **`enable` never creates,
+replaces or deletes `inet manyfw`**: starting the restore would load a stored
+plan into a running host with no confirmation deadline and no rollback, which is
+the lockout the deadline exists to prevent. Any failure is reported and nothing
+is claimed enabled. `manyfw disable` refuses
+while a transaction is pending or in `rollback_failure`, holds the transaction
+lock (waiting about ten seconds for it), stops and disables ManyFW's services, deletes only the verified marked
+`inet manyfw` table by its kernel handle, and removes only marked unit files. It
+keeps `/var/lib/manyfw`. There is no `--experimental` on either: the opt-in was
+Apply's, and both act only on a policy an operator already confirmed.
+
+**Transactions that never mutated.** `Preflight` and `Checkpoint` are recorded
+before the recovery request is armed, and nothing is submitted to nft before
+`Applying` is recorded. A live Apply holds the transaction lock throughout, so a
+record in one of those two states whose lock is free belongs to a dead Apply:
+the recovery supervisor, the boot restore, `enable` and `disable` record it as
+`failure` ("recovered before mutation") and it blocks nothing. Every later state
+may have mutated and stays on the recovery path.
+
+**Which policy is "latest confirmed".** `confirm`, under the transaction lock,
+stamps the record with the next confirmation sequence number, bound to its ID,
+checkpoint and post-Apply fingerprint; no clock or file time takes part, so a
+stepped clock or a restored backup changes nothing. Records confirmed by earlier
+builds have no number. One such record alone is usable; a numbered confirmation
+is newer than the unnumbered ones that existed when it was made. Anything else
+(several unnumbered records and nothing newer, an unnumbered one that appeared
+afterwards, as after a downgrade, a repeated or altered number) is refused by the
+boot restore, `status` and `forward-check`, until a policy is applied and
+confirmed again. The digest detects corruption and editing mistakes, not a
+writer with root: deleting the newest record makes the previous one current.
+
+**Boot restore** (`manyfw recover --boot-restore`, run by `manyfw-restore`
+before `network-pre.target`, OpenRC `before net`) submits one atomic batch that
+exclusively creates `inet manyfw`; it deletes and flushes nothing. Its gates are
+root, the root-owned executable, the private root-owned recovery storage, the
+transaction lock (waiting about ten seconds for it) and the nft runtime check.
+It refuses, leaving the host as
+found and the unit failed, when the confirmed record or artifact is missing,
+unreadable or does not match its integrity binding, when the artifact is not
+what this build generates for the plan, when the record's recovery semantics are
+another build's, when a table of that name exists that is not the confirmed
+one, and when the foreign ruleset now loaded would make Apply refuse the plan
+(forwarding bypasses and the conflict analysis). While any transaction is
+pending or in `rollback_failure` it changes nothing and leaves it to the
+recovery supervisor.
+
+Residual risks, stated plainly:
+
+- **No real boot has been tested.** The ordering, the confinement of the unit
+  and the early-boot observations are covered by fakes only; KVM evidence is
+  [#69](https://github.com/psousaj/manyfw/issues/69). The candidate has had no
+  independent audit.
+- **A refusal at boot leaves the host without ManyFW's policy**, including its
+  deny defaults. Nothing retries it. Run `manyfw status` after a boot.
+- **The restore checks less than Apply.** The network and Docker are not up, so
+  routes to targets, forwarding, Docker identities and bridges, and the
+  base-chain prerequisites of a new Apply are not checked; a plan gone stale
+  there is restored as confirmed. The conflict analysis does run, but with the
+  addresses and routes this host has before its network is configured, usually
+  little more than loopback: a foreign rule that only matters for an address or
+  route that appears later is not found, so the restore can admit what Apply
+  would refuse once the host is up. `manyfw status` checks the running host.
+- **No confirmation deadline.** The restore brings back a policy an operator
+  confirmed. If the host's addresses changed since, it can lock you out: keep
+  console access. The same holds in the running system if an operator starts
+  `manyfw-restore` by hand or runs `recover --boot-restore`; starting or
+  isolating `multi-user.target` on a running systemd host, or re-entering an
+  OpenRC runlevel, may start it too.
+- **Another manager can still remove it.** `flush ruleset` removes the table. The
+  restore is ordered after nftables, netfilter-persistent, iptables/ip6tables,
+  UFW and firewalld,
+  but restarting `nftables.service` later removes it. OpenRC orders services
+  only within a runlevel, so an `nftables` service in the `default` runlevel
+  starts after the restore and removes the table: keep it in `boot` (`enable`
+  warns).
+- **A policy with `docker:` sources may need a new plan and Apply after a
+  reboot.** Their sets come back empty. docker-sync fills them only while each
+  planned Docker network is exactly the planned one, down to its bridge's
+  ifindex, which a reboot can change. When it changed, `status` reports
+  `docker_source_replan_required`, and traffic allowed only from those
+  containers is denied until a new plan is applied and confirmed. ManyFW's rules
+  match bridges by name, so the other rules still apply. Allows to a published
+  service name container addresses, which a restart can also change:
+  `forward-check` reports it.
 
 ## Apply/rollback design gate
 

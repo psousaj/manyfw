@@ -1,0 +1,176 @@
+//! What `enable`, `disable`, and `status` (#68) read of ManyFW's own state,
+//! and the one change `disable` makes to the firewall: deleting ManyFW's
+//! verified table by its kernel handle.
+
+use super::boot_restore::{is_pending, trusted_storage};
+use super::{
+    NftBackend, OWNERSHIP_DOMAIN, OwnedTable, STORE, TransactionError, TxResult, admission,
+    delete_owned_table_command,
+    forward_check::{latest_confirmed_record, read_records_unrepaired},
+    recovery_arm_path, require_trusted_executable, run_nft_json,
+};
+use manyfw_core::transaction::{
+    FileStore, TransactionRecord, TransactionState, TransactionStore, fail_unstarted,
+    latest_confirmed,
+};
+use std::path::Path;
+
+/// Root, and an executable other users cannot replace.
+pub(crate) fn require_trusted_root() -> TxResult<()> {
+    NftBackend::require_privileged()?;
+    require_trusted_executable()
+}
+
+/// The latest confirmed transaction under `root`, `None` when there is none;
+/// an error when the recovery storage cannot be trusted or read.
+pub(super) fn confirmed_record_at(root: &Path, uid: u32) -> TxResult<Option<TransactionRecord>> {
+    if !trusted_storage(root, uid)? {
+        return Ok(None);
+    }
+    latest_confirmed_record(root, uid)
+}
+
+/// The IDs of the transactions the recovery supervisor still has work on.
+pub(super) fn pending_at(root: &Path, uid: u32) -> TxResult<Vec<String>> {
+    if !trusted_storage(root, uid)? {
+        return Ok(Vec::new());
+    }
+    Ok(
+        admission::read_transaction_records(&root.join("transactions"), uid, &mut Vec::new())?
+            .into_iter()
+            .filter(is_pending)
+            .map(|record| record.plan.transaction_id)
+            .collect(),
+    )
+}
+
+pub(crate) fn pending_transactions() -> TxResult<Vec<String>> {
+    pending_at(Path::new(STORE), 0)
+}
+
+/// Removes the recovery arms of transactions just failed as unstarted: there
+/// is nothing left to recover.
+pub(super) fn remove_arms(root: &Path, ids: &[String]) {
+    for id in ids {
+        if let Some(path) = recovery_arm_path(&root.join("arm"), id) {
+            let _ = std::fs::remove_file(path.with_extension("armed"));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Fails the transactions under `root` that stopped before they could have
+/// changed anything and whose lock is free.
+pub(super) fn fail_unstarted_at(root: &Path, uid: u32) -> TxResult<Vec<String>> {
+    if !trusted_storage(root, uid)? {
+        return Ok(Vec::new());
+    }
+    let failed = fail_unstarted(&FileStore::new(root.join("transactions")))?;
+    remove_arms(root, &failed);
+    Ok(failed)
+}
+
+pub(crate) fn fail_unstarted_transactions() -> TxResult<Vec<String>> {
+    fail_unstarted_at(Path::new(STORE), 0)
+}
+
+/// Whether the confirmed policy has `docker:` sources, which only docker-sync
+/// fills, and why the latest confirmation cannot be told (the boot restore
+/// then refuses). With an unknown order, any confirmed policy that has them
+/// counts.
+pub(super) fn confirmed_needs_at(root: &Path, uid: u32) -> TxResult<(bool, Option<String>)> {
+    if !trusted_storage(root, uid)? {
+        return Ok((false, None));
+    }
+    let records = read_records_unrepaired(root, uid)?;
+    let has_sources = |record: &TransactionRecord| super::plan_has_docker_sources(&record.plan);
+    Ok(match latest_confirmed(&records) {
+        Ok(record) => (record.is_some_and(has_sources), None),
+        Err(reason) => (
+            records
+                .iter()
+                .filter(|record| record.state == TransactionState::Confirmed)
+                .any(has_sources),
+            Some(reason),
+        ),
+    })
+}
+
+pub(crate) fn confirmed_needs() -> TxResult<(bool, Option<String>)> {
+    confirmed_needs_at(Path::new(STORE), 0)
+}
+
+pub(super) const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+/// About ten seconds of a held lock.
+const LOCK_ATTEMPTS: u32 = 100;
+
+/// Takes the exclusive transaction lock for `owner`, waiting briefly while
+/// another holder (the recovery supervisor's pass, an Apply ending) has it.
+pub(super) fn acquire_retrying(
+    store: &FileStore,
+    owner: &str,
+    mut pause: impl FnMut(),
+) -> TxResult<()> {
+    for _ in 1..LOCK_ATTEMPTS {
+        match store.acquire_domain_exclusive(OWNERSHIP_DOMAIN, owner) {
+            Err(TransactionError::Busy) => pause(),
+            other => return other,
+        }
+    }
+    store.acquire_domain_exclusive(OWNERSHIP_DOMAIN, owner)
+}
+
+const LOCK_OWNER: &str = "disable";
+
+/// The transaction lock, held so that no transaction can start meanwhile.
+pub(crate) struct TransactionLock(FileStore);
+
+impl Drop for TransactionLock {
+    fn drop(&mut self) {
+        self.0.release_domain(OWNERSHIP_DOMAIN, LOCK_OWNER);
+    }
+}
+
+pub(super) fn lock_at(root: &Path, pause: impl FnMut()) -> TxResult<TransactionLock> {
+    let store = FileStore::new(root.join("transactions"));
+    acquire_retrying(&store, LOCK_OWNER, pause)?;
+    Ok(TransactionLock(store))
+}
+
+pub(crate) fn lock_transactions() -> TxResult<TransactionLock> {
+    NftBackend::prepare_recovery_storage()?;
+    lock_at(Path::new(STORE), || std::thread::sleep(LOCK_RETRY))
+}
+
+pub(super) fn remove_owned_table_with(
+    inspect: impl FnOnce() -> TxResult<Option<OwnedTable>>,
+    submit: impl FnOnce(&str) -> TxResult<()>,
+) -> TxResult<bool> {
+    let table = inspect().map_err(|error| match error {
+        TransactionError::OwnershipChanged => super::backend_error(
+            "an inet manyfw table exists that ManyFW does not own or cannot verify; it was left in place",
+        ),
+        other => other,
+    })?;
+    let Some(table) = table else {
+        return Ok(false);
+    };
+    let command = delete_owned_table_command(table.handle)?;
+    submit(&serde_json::json!({"nftables":[command]}).to_string())?;
+    Ok(true)
+}
+
+/// Deletes ManyFW's verified `inet manyfw` table by kernel handle, under the
+/// transaction lock the caller holds (without it nft is never started).
+/// `false` when there is no such table; an error, deleting nothing, when a
+/// table of that name is not verifiably ManyFW's.
+pub(crate) fn remove_owned_table() -> TxResult<bool> {
+    NftBackend::require_ready()?;
+    remove_owned_table_with(
+        || NftBackend.inspect_owned_table(),
+        |document| run_nft_json(document, OWNERSHIP_DOMAIN),
+    )
+}
+
+#[cfg(test)]
+mod tests;

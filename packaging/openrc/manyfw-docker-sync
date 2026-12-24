@@ -1,4 +1,5 @@
 #!/sbin/openrc-run
+# manyfw-unit-v1: installed by `manyfw enable`, which overwrites it; `manyfw disable` removes it.
 
 description="ManyFW experimental docker: source set synchronizer"
 # Follows Docker's events and keeps ManyFW's owned docker_src_* set pairs
@@ -12,8 +13,8 @@ description="ManyFW experimental docker: source set synchronizer"
 # failed service leaves nothing admitted for longer than that, and nothing
 # docker-sync does can remove or shorten an element of a table that is not
 # ManyFW's after all. supervise-daemon respawns a crashed watcher after
-# respawn_delay and never gives up (respawn_max=0). Installed by the KVM
-# harness until `manyfw enable` installs it (#65 stage 8).
+# respawn_delay and never gives up (respawn_max=0). `manyfw enable` installs
+# it when the confirmed policy has `docker:` sources.
 #
 # Upgrade handoff: stop this service (rc-service stop; the elements expire on
 # their own), install the new binary, start it. A watcher whose executable

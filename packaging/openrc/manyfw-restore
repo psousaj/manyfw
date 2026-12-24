@@ -1,0 +1,27 @@
+#!/sbin/openrc-run
+# manyfw-unit-v1: installed by `manyfw enable`, which overwrites it; `manyfw disable` removes it.
+
+description="ManyFW experimental restore of the confirmed firewall policy at boot"
+# Runs once, before the network is configured (boot runlevel): `manyfw recover
+# --boot-restore` submits one exclusive create of ManyFW's own inet manyfw table
+# from the latest CONFIRMED transaction, deletes and flushes nothing, leaves a
+# pending transaction to manyfw-recovery, and fails (the host is left as found)
+# when anything cannot be proven. `manyfw status` reports the result.
+# Stopping the service changes nothing: there is no stop hook. `manyfw enable`
+# only adds it to the boot runlevel, so it first runs at the next boot.
+
+depend() {
+	need localmount
+	# Ordering only. nftables must come first: its rules file normally starts
+	# with `flush ruleset`, which would remove the restored table.
+	after modules sysctl nftables iptables ip6tables ufw firewalld
+	before net
+}
+
+start() {
+	ebegin "Restoring the confirmed ManyFW policy"
+	# Helpers (nft, iptables-save) come only from distribution-managed
+	# directories.
+	env PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/manyfw recover --boot-restore
+	eend $? "ManyFW did not restore its policy; see manyfw status"
+}

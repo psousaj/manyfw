@@ -121,8 +121,8 @@ What it does:
 - every change needs confirmation within a deadline, otherwise an independent
   supervisor rolls it back (also after a crash, lost SSH, or a reboot while the
   change is still unconfirmed). Confirmation must come from a **new connection**
-  or the console (see below); a confirmed policy is **not restored at boot**:
-  re-apply it after every reboot until boot restore exists.
+  or the console (see below); a confirmed policy is restored at boot only after
+  `sudo manyfw enable` (below).
 
 ```sh
 manyfw plan --input planner-input.json --bind > bundle.json  # review this
@@ -148,8 +148,9 @@ an IPv6 rule for SSH first (for example `source = "cidr:2001:db8::/32"`,
 `destination = "host:self"`, `ports = [22]`); `plan --observe` and Apply warn
 when the policy has no IPv6 INPUT allow and the host has IPv6 addresses.
 
-Install the recovery supervisor first (the systemd or OpenRC unit in
-[`packaging/`](packaging/); Apply refuses without it), keep a second way in
+Install the services first with `sudo manyfw enable` (it installs the systemd or
+OpenRC units of [`packaging/`](packaging/) built into the binary; Apply refuses
+without the recovery supervisor), keep a second way in
 (console access) when you change a remote host, and confirm within the
 deadline (`-t`, default 60 s, at most 300 s): an unconfirmed change rolls back
 on its own (deadline, crash, lost SSH, or a reboot while it is pending).
@@ -175,9 +176,29 @@ container, a jump host) is not detected. These checks are tested on injected
 data only, not yet on a real kernel: see the
 [security model](docs/SECURITY.md#remote-management-lockout-protection).
 
-**A confirmed policy does not survive a reboot.** There is no boot restore yet:
-ManyFW writes nothing that reloads the table, so re-apply the policy after every
-boot until it exists (the host is unprotected by ManyFW from boot until then).
+**Surviving a reboot needs `sudo manyfw enable`.** It installs ManyFW's units,
+enables and starts `manyfw-recovery` and, when the confirmed policy has
+`docker:` sources, `manyfw-docker-sync`, and enables `manyfw-restore` for the
+next boot without starting it, so `enable` never loads a stored policy into the
+running host. Run it again after confirming a `docker:` policy and after
+upgrading. At boot, before the network is configured,
+`manyfw-restore` recreates `inet manyfw` from the latest confirmed transaction,
+or refuses and leaves the host as it found it (then ManyFW does not protect it:
+check `sudo manyfw status`). A policy with `docker:` sources may need a new
+plan and Apply after a reboot: if a Docker network or its bridge changed,
+`status` says `docker_source_replan_required` and the traffic allowed only from
+those containers is denied until then. Without `enable`, re-apply after every
+boot. This
+boot path is tested against fakes only so far: no real reboot has been run
+(see [#69](https://github.com/psousaj/manyfw/issues/69)).
+
+`sudo manyfw status` (read-only) reports the confirmed plan, a pending
+transaction, the last boot restore, docker-sync health, the host addresses the
+NAT entries froze, whether Apply would still admit the confirmed plan, and
+Docker publication drift; it exits 0 only when all of it is healthy.
+`sudo manyfw disable` stops and removes ManyFW's services and deletes only
+`inet manyfw`, which opens the host to whatever the other managers allow. Run it
+before uninstalling the binary.
 
 The IPv6 baseline of a deny default accepts established/related, loopback,
 ICMPv6 neighbour discovery and DHCPv6 server replies (link-local source, UDP
@@ -205,7 +226,9 @@ Current limits:
   address; `manyfw forward-check` reports when the publication itself moves or
   disappears, and then you re-plan. The [specification](docs/SPECIFICATION.md)
   lists what each rule can express and what is refused;
-- no boot restore, no `status`/enable/disable yet (stage 8): re-apply after boot;
+- boot restore has no real-reboot evidence yet, and `manyfw-restore` runs before
+  the network and Docker are up, so it does not re-check addresses, routes or
+  Docker; `manyfw status` does;
 - no interface gets its own validation: Tailscale, WireGuard, veth or any
   other interface is treated like the rest, and its manager's rules like any
   other foreign rules; there is no interface-specific support claim;

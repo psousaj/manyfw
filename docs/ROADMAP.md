@@ -66,7 +66,7 @@ an owner-approved exception).
 - [x] Apply on real hosts behind `--experimental` (owner decision, 2026-12-09)
 - [x] Deny default closes INPUT for IPv4 and IPv6 (DHCPv6 client accepted)
 - [ ] Automatic lockout protection ([#67](https://github.com/psousaj/manyfw/issues/67)): implemented; KVM evidence pending in [#69](https://github.com/psousaj/manyfw/issues/69)
-- [ ] Boot restore, `enable`/`disable`/`status` ([#68](https://github.com/psousaj/manyfw/issues/68))
+- [ ] Boot restore, `enable`/`disable`/`status` ([#68](https://github.com/psousaj/manyfw/issues/68)): implemented; KVM evidence pending in [#69](https://github.com/psousaj/manyfw/issues/69)
 - [ ] VPS-like KVM evidence suite ([#69](https://github.com/psousaj/manyfw/issues/69))
 
 ## v0.4.0 — Experimental Guarded Enforcement (published)
@@ -157,9 +157,11 @@ Keep Apply experimental and opt-in (`--experimental`). By owner decision of
 2026-12-09 it may run on a real host (ADR-0007); that is not a production claim.
 Still open (ADR-0007): real-kernel evidence for stage 7, the automatic refusal
 of plans and confirmations that cut the management connection (implemented,
-[#67](https://github.com/psousaj/manyfw/issues/67); KVM evidence in #69), and
-stage 8, host authorization, boot restore (a confirmed policy does not survive
-a reboot) and `status`.
+[#67](https://github.com/psousaj/manyfw/issues/67)), and for stage 8: boot
+restore, `enable`/`disable` and `status` are implemented
+([#68](https://github.com/psousaj/manyfw/issues/68); host authorization was
+dropped by the owner), but no real boot has been tested. The KVM evidence for
+both is tracked in [#69](https://github.com/psousaj/manyfw/issues/69).
 
 ## Later
 - [ ] Daemon watching Docker events; reconciliation after container changes

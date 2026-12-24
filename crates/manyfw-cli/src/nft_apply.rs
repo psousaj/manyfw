@@ -14,11 +14,20 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod admission;
+mod boot_restore;
 mod docker_sync;
 mod forward_check;
+mod host_state;
 mod layout_v2;
+mod status;
+pub(crate) use boot_restore::{record_restore_pending, run_boot_restore};
 pub(crate) use docker_sync::run_watch as run_docker_sync_watch;
 pub(crate) use forward_check::forward_check;
+pub(crate) use host_state::{
+    confirmed_needs, fail_unstarted_transactions, lock_transactions, pending_transactions,
+    remove_owned_table, require_trusted_root,
+};
+pub(crate) use status::run_status;
 
 const TABLE: &str = "manyfw";
 const TABLE_MARKER: &str = "manyfw-owner-v1";

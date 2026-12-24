@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod boot;
+
 fn fresh_test_directory(label: &str) -> PathBuf {
     for attempt in 0..100 {
         let candidate = std::env::temp_dir().join(format!(

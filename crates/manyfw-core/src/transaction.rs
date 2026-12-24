@@ -18,6 +18,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs::File, os::fd::AsRawFd};
 
+mod confirmation;
+mod unstarted;
+pub use confirmation::{
+    confirmation_sequence, latest_confirmed, newest_confirmation_sequence, save_confirmed,
+};
+pub use unstarted::{fail_if_unstarted, fail_unstarted};
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub type Result<T> = std::result::Result<T, TransactionError>;
@@ -2169,10 +2176,7 @@ where
         }
         record.state = TransactionState::Confirmed;
         record.confirmation_token_hash = None;
-        if let Err(error) = self
-            .store
-            .save_if_state(&record, TransactionState::Confirmation)
-        {
+        if let Err(error) = confirmation::save_confirmed(&self.store, &mut record) {
             self.store
                 .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
             release_lock(&self.locks, &record);

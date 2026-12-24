@@ -1,0 +1,727 @@
+//! Boot restore (#68) against a real transaction store in a temporary
+//! directory and a fake host: nothing here reads or changes a firewall.
+
+use super::super::tests_v2::listed;
+use super::super::{RECOVERY_SEMANTICS_PRECONDITION_PREFIX, fingerprint};
+use super::*;
+use manyfw_core::backend::DiagnosticPlan;
+use manyfw_core::transaction::{ChangeArtifact, Checkpoint, ConfirmationDeadline};
+use serde_json::json;
+use std::cell::{Cell, RefCell};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+const CIDR_GOLDEN: &str =
+    include_str!("../../../../manyfw-core/tests/golden/planner/v2-forward-cidr-deny-default.json");
+
+fn plan(id: &str) -> TransactionPlan {
+    let mut plan: DiagnosticPlan = serde_json::from_str(CIDR_GOLDEN).unwrap();
+    plan.unknowns.clear();
+    plan.local_source_advisories.clear();
+    let mut plan = TransactionPlan::from_diagnostic_plan(
+        &plan,
+        id.into(),
+        OWNERSHIP_DOMAIN.into(),
+        "fingerprint".into(),
+        60,
+    )
+    .unwrap();
+    plan.preconditions.push(format!(
+        "{RECOVERY_SEMANTICS_PRECONDITION_PREFIX}{RECOVERY_SEMANTICS}"
+    ));
+    plan
+}
+
+/// A temporary recovery storage, removed on drop.
+struct Storage(PathBuf);
+
+impl Storage {
+    fn absent() -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        Self(std::env::temp_dir().join(format!(
+            "manyfw-boot-restore-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )))
+    }
+
+    fn new() -> Self {
+        let storage = Self::absent();
+        for directory in [
+            storage.0.clone(),
+            storage.0.join("arm"),
+            storage.0.join("transactions"),
+        ] {
+            std::fs::create_dir_all(&directory).unwrap();
+            chmod(&directory, 0o700);
+        }
+        storage
+    }
+
+    fn store(&self) -> FileStore {
+        FileStore::new(self.0.join("transactions"))
+    }
+
+    /// Saves `record` with the artifact Apply stored for it: the batch that
+    /// replaced a table by handle, bound by the checkpoint.
+    fn save(&self, record: &TransactionRecord) -> String {
+        let document = build_apply_document(&record.plan, Some(12)).unwrap();
+        self.save_artifact(record, &document);
+        document
+    }
+
+    fn save_artifact(&self, record: &TransactionRecord, document: &str) {
+        let store = self.store();
+        store.save(record).unwrap();
+        store
+            .save_change_artifact(
+                &record.plan.transaction_id,
+                &ChangeArtifact {
+                    format: "nftables-json".into(),
+                    version: 1,
+                    document: document.into(),
+                },
+            )
+            .unwrap();
+    }
+
+    fn result(&self) -> Option<BootResult> {
+        std::fs::read(self.0.join(RESULT_FILE))
+            .ok()
+            .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn file_of(&self, id: &str, suffix: &str) -> PathBuf {
+        let hex = id
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        self.0.join("transactions").join(format!("{hex}{suffix}"))
+    }
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn chmod(path: &std::path::Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn uid() -> u32 {
+    // SAFETY: geteuid reads the calling process' effective UID.
+    unsafe { libc::geteuid() }
+}
+
+fn checkpoint(plan: &TransactionPlan, document: &str) -> Checkpoint {
+    Checkpoint::new(
+        Default::default(),
+        [format!("change-artifact-v1:{}", fingerprint(document))].into(),
+        plan.ownership_fingerprint.clone(),
+    )
+}
+
+/// The record Apply and `confirm` leave behind.
+fn record(id: &str, state: TransactionState) -> TransactionRecord {
+    let plan = plan(id);
+    let document = build_apply_document(&plan, Some(12)).unwrap();
+    let checkpoint = checkpoint(&plan, &document);
+    TransactionRecord {
+        plan,
+        state,
+        checkpoint: Some(checkpoint),
+        confirmation_token_hash: None,
+        confirmed_deadline: None::<ConfirmationDeadline>,
+        post_apply_fingerprint: Some("after".into()),
+        progress: vec!["apply_started".into()],
+        diagnostics: vec![],
+    }
+}
+
+fn confirmed(id: &str) -> TransactionRecord {
+    record(id, TransactionState::Confirmed)
+}
+
+struct Host {
+    privileged: bool,
+    nft: bool,
+    admission: Option<&'static str>,
+    /// What the live `inet manyfw` is: `None` absent, `Err` not ManyFW's.
+    table: RefCell<Result<Option<Value>, ()>>,
+    /// The listing the next accepted batch produces.
+    produces: RefCell<Option<Value>>,
+    submit_fails: bool,
+    submitted: RefCell<Vec<Value>>,
+    listings: Cell<usize>,
+    pauses: Cell<usize>,
+    /// Another lock holder, which lets go at the first pause.
+    holder: RefCell<Option<FileStore>>,
+}
+
+impl Host {
+    /// A host without `inet manyfw`, on which the restore of `id` works.
+    fn booted(id: &str) -> Self {
+        Self {
+            privileged: true,
+            nft: true,
+            admission: None,
+            table: RefCell::new(Ok(None)),
+            produces: RefCell::new(Some(listed(&plan(id)))),
+            submit_fails: false,
+            submitted: RefCell::default(),
+            listings: Cell::new(0),
+            pauses: Cell::new(0),
+            holder: RefCell::default(),
+        }
+    }
+
+    fn submissions(&self) -> usize {
+        self.submitted.borrow().len()
+    }
+}
+
+impl BootHost for Host {
+    fn require_privileged(&self) -> TxResult<()> {
+        if self.privileged {
+            Ok(())
+        } else {
+            Err(backend_error("requires root"))
+        }
+    }
+
+    fn require_nft(&self) -> TxResult<()> {
+        if self.nft {
+            Ok(())
+        } else {
+            Err(backend_error("nft is too old"))
+        }
+    }
+
+    fn owned_listing(&self) -> TxResult<Option<Value>> {
+        self.listings.set(self.listings.get() + 1);
+        self.table
+            .borrow()
+            .clone()
+            .map_err(|()| TransactionError::OwnershipChanged)
+    }
+
+    fn admit(&self, _plan: &TransactionPlan) -> TxResult<()> {
+        self.admission
+            .map_or(Ok(()), |reason| Err(backend_error(reason)))
+    }
+
+    fn submit(&self, document: &str) -> TxResult<()> {
+        self.submitted
+            .borrow_mut()
+            .push(serde_json::from_str(document).unwrap());
+        if self.submit_fails {
+            return Err(backend_error("nft JSON batch failed"));
+        }
+        *self.table.borrow_mut() = Ok(self.produces.borrow().clone());
+        Ok(())
+    }
+
+    fn boot_id(&self) -> String {
+        "boot-2".into()
+    }
+
+    fn pause(&self) {
+        self.pauses.set(self.pauses.get() + 1);
+        if let Some(held) = self.holder.borrow_mut().take() {
+            held.release_domain(OWNERSHIP_DOMAIN, "other");
+        }
+    }
+}
+
+fn run(host: &Host, storage: &Storage) -> TxResult<BootResult> {
+    boot_restore(host, &storage.0, uid())
+}
+
+/// The refusal's reason, proven to have submitted nothing and to be what the
+/// result file records.
+fn refused(host: &Host, storage: &Storage) -> String {
+    let error = run(host, storage).expect_err("must refuse").to_string();
+    assert_eq!(host.submissions(), 0, "a refusal must not mutate: {error}");
+    let recorded = storage.result().expect("the refusal is recorded");
+    assert_eq!(recorded.status, BootOutcome::Refused);
+    assert_eq!(recorded.detail, error);
+    error
+}
+
+#[test]
+fn restores_the_confirmed_plan_with_an_exclusive_create_and_deletes_nothing() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    let host = Host::booted("mfw-1");
+
+    let result = run(&host, &storage).unwrap();
+
+    assert_eq!(result.status, BootOutcome::Restored);
+    assert_eq!(result.transaction_id.as_deref(), Some("mfw-1"));
+    assert_eq!(result.boot_id, "boot-2");
+    let submitted = host.submitted.borrow();
+    let expected: Value =
+        serde_json::from_str(&build_apply_document(&plan("mfw-1"), None).unwrap()).unwrap();
+    assert_eq!(*submitted, vec![expected]);
+    let commands = submitted[0]["nftables"].as_array().unwrap();
+    assert!(
+        commands
+            .iter()
+            .all(|command| command.get("delete").is_none() && command.get("flush").is_none())
+    );
+    assert_eq!(commands[0]["create"]["table"]["name"], "manyfw");
+    assert_eq!(storage.result(), Some(result));
+    let mode = std::fs::metadata(storage.0.join(RESULT_FILE))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn a_second_run_finds_the_policy_present_and_changes_nothing() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    let host = Host::booted("mfw-1");
+    run(&host, &storage).unwrap();
+
+    let again = run(&host, &storage).unwrap();
+
+    assert_eq!(again.status, BootOutcome::AlreadyPresent);
+    assert_eq!(host.submissions(), 1);
+    assert_eq!(storage.result(), Some(again));
+}
+
+#[test]
+fn without_a_confirmed_transaction_it_succeeds_and_creates_nothing() {
+    let storage = Storage::absent();
+    let host = Host::booted("mfw-1");
+    let result = run(&host, &storage).unwrap();
+    assert_eq!(result.status, BootOutcome::NoConfirmedPlan);
+    assert!(!storage.0.exists(), "no storage is created");
+    assert_eq!(host.submissions(), 0);
+    assert_eq!(host.listings.get(), 0);
+
+    let storage = Storage::new();
+    storage.save(&record("mfw-2", TransactionState::RolledBack));
+    let result = run(&host, &storage).unwrap();
+    assert_eq!(result.status, BootOutcome::NoConfirmedPlan);
+    assert_eq!(host.submissions(), 0);
+}
+
+#[test]
+fn a_pending_transaction_is_left_to_the_recovery_supervisor() {
+    // Every state that may have mutated; the two earlier ones are failed (#68).
+    for state in [
+        TransactionState::Applying,
+        TransactionState::Verifying,
+        TransactionState::Confirmation,
+        TransactionState::Rollback,
+        TransactionState::RollbackFailure,
+    ] {
+        let storage = Storage::new();
+        storage.save(&confirmed("mfw-1"));
+        storage.save(&record("mfw-2", state));
+        let host = Host::booted("mfw-1");
+
+        let result = run(&host, &storage).unwrap();
+
+        assert_eq!(result.status, BootOutcome::DeferredToRecovery, "{state:?}");
+        assert_eq!(result.transaction_id.as_deref(), Some("mfw-2"));
+        assert_eq!(host.submissions(), 0);
+        assert_eq!(host.listings.get(), 0);
+        // The pending record is untouched.
+        assert_eq!(
+            storage.store().load("mfw-2").unwrap().unwrap(),
+            record("mfw-2", state)
+        );
+    }
+}
+
+#[test]
+fn a_missing_or_unreadable_artifact_refuses() {
+    let storage = Storage::new();
+    storage.store().save(&confirmed("mfw-1")).unwrap();
+    let host = Host::booted("mfw-1");
+    assert!(refused(&host, &storage).contains("artifact is missing"));
+
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    std::fs::write(storage.file_of("mfw-1", ".artifact.json"), b"{not json").unwrap();
+    assert!(refused(&host, &storage).contains("artifact is unreadable"));
+}
+
+#[test]
+fn a_corrupt_record_refuses() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    std::fs::write(storage.file_of("mfw-1", ".json"), b"{not json").unwrap();
+    let host = Host::booted("mfw-1");
+    refused(&host, &storage);
+}
+
+#[test]
+fn an_integrity_mismatch_refuses() {
+    let host = Host::booted("mfw-1");
+
+    // The stored batch was altered after the checkpoint bound it.
+    let storage = Storage::new();
+    let document = storage.save(&confirmed("mfw-1"));
+    storage.save_artifact(&confirmed("mfw-1"), &document.replace("accept", "drop"));
+    assert!(refused(&host, &storage).contains("integrity binding"));
+
+    // The checkpoint itself was altered.
+    let storage = Storage::new();
+    let mut altered = confirmed("mfw-1");
+    altered.checkpoint.as_mut().unwrap().owner_fingerprint = "other".into();
+    storage.save(&altered);
+    assert!(refused(&host, &storage).contains("integrity binding"));
+
+    // A batch rebound consistently, but not this plan's: it also deletes
+    // another table.
+    let storage = Storage::new();
+    let mut rebound = confirmed("mfw-1");
+    let mut other: Value =
+        serde_json::from_str(&build_apply_document(&rebound.plan, None).unwrap()).unwrap();
+    other["nftables"].as_array_mut().unwrap().insert(
+        0,
+        json!({"delete":{"table":{"family":"ip","name":"filter"}}}),
+    );
+    let other = other.to_string();
+    rebound.checkpoint = Some(checkpoint(&rebound.plan, &other));
+    storage.save_artifact(&rebound, &other);
+    assert!(refused(&host, &storage).contains("not what this build generates"));
+}
+
+#[test]
+fn other_recovery_semantics_refuse() {
+    let storage = Storage::new();
+    let mut old = confirmed("mfw-1");
+    old.plan.preconditions.pop();
+    old.plan.preconditions.push(format!(
+        "{RECOVERY_SEMANTICS_PRECONDITION_PREFIX}publication-v1+fence-v1+chains-v11"
+    ));
+    storage.save(&old);
+    let host = Host::booted("mfw-1");
+    assert!(refused(&host, &storage).contains("recovery semantics"));
+}
+
+#[test]
+fn a_table_that_is_not_the_confirmed_one_refuses_without_mutation() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+
+    // Not ManyFW's at all.
+    let host = Host::booted("mfw-1");
+    *host.table.borrow_mut() = Err(());
+    assert!(refused(&host, &storage).contains("does not own"));
+
+    // ManyFW's marker, but another policy.
+    let host = Host::booted("mfw-1");
+    let mut other = listed(&plan("mfw-1"));
+    other["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|object| object.get("rule").is_none());
+    *host.table.borrow_mut() = Ok(Some(other));
+    assert!(refused(&host, &storage).contains("already exists"));
+}
+
+#[test]
+fn a_host_that_no_longer_admits_the_plan_refuses() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    let mut host = Host::booted("mfw-1");
+    host.admission = Some("a foreign rule drops the allowed traffic");
+    assert!(refused(&host, &storage).contains("a foreign rule drops"));
+    assert_eq!(
+        storage.result().unwrap().transaction_id.as_deref(),
+        Some("mfw-1")
+    );
+}
+
+#[test]
+fn a_failing_nft_gate_refuses_before_reading_the_table() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    let mut host = Host::booted("mfw-1");
+    host.nft = false;
+    assert!(refused(&host, &storage).contains("nft is too old"));
+    assert_eq!(host.listings.get(), 0);
+}
+
+#[test]
+fn an_unprivileged_caller_is_refused_before_storage_is_touched() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    let mut host = Host::booted("mfw-1");
+    host.privileged = false;
+    let error = run(&host, &storage).unwrap_err().to_string();
+    assert!(error.contains("requires root"), "{error}");
+    assert_eq!(host.submissions(), 0);
+    assert_eq!(storage.result(), None);
+    let lock_created = std::fs::read_dir(storage.0.join("transactions"))
+        .unwrap()
+        .any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|e| e == "lock")
+        });
+    assert!(!lock_created, "no lock is taken");
+}
+
+#[test]
+fn untrusted_recovery_storage_refuses_and_is_not_written() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    chmod(&storage.0, 0o755);
+    let host = Host::booted("mfw-1");
+    let error = run(&host, &storage).unwrap_err().to_string();
+    assert!(error.contains("0700"), "{error}");
+    assert_eq!(host.submissions(), 0);
+    assert_eq!(storage.result(), None);
+
+    let owned_by_another = boot_restore(&host, &storage.0, uid() + 1);
+    assert!(owned_by_another.is_err());
+}
+
+#[test]
+fn an_orphaned_recovery_arm_refuses() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    std::fs::write(storage.0.join("arm/mfw-gone.json"), b"{}").unwrap();
+    let host = Host::booted("mfw-1");
+    assert!(refused(&host, &storage).contains("orphaned recovery arm"));
+}
+
+#[test]
+fn a_held_transaction_lock_refuses() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    let other = storage.store();
+    other
+        .acquire_domain_exclusive(OWNERSHIP_DOMAIN, "mfw-2")
+        .unwrap();
+    let host = Host::booted("mfw-1");
+    assert!(refused(&host, &storage).contains("another operation"));
+}
+
+#[test]
+fn a_rejected_batch_is_a_refusal_and_an_unverified_table_a_failure() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    let mut host = Host::booted("mfw-1");
+    host.submit_fails = true;
+    assert!(run(&host, &storage).is_err());
+    assert_eq!(storage.result().unwrap().status, BootOutcome::Refused);
+
+    let host = Host::booted("mfw-1");
+    *host.produces.borrow_mut() = None;
+    let error = run(&host, &storage).unwrap_err().to_string();
+    assert!(error.contains("does not verify"), "{error}");
+    assert_eq!(storage.result().unwrap().status, BootOutcome::Failed);
+    // The lock is released after every outcome.
+    storage
+        .store()
+        .acquire_domain_exclusive(OWNERSHIP_DOMAIN, "mfw-3")
+        .unwrap();
+}
+
+fn admit(plan: &TransactionPlan, ruleset: &Value) -> TxResult<()> {
+    let sources = manyfw_core::backend::LocalSources::from(vec![
+        "127.0.0.0/8".parse().unwrap(),
+        "::1/128".parse().unwrap(),
+    ]);
+    admit_ruleset(
+        plan,
+        ruleset,
+        &manyfw_linux::LegacyFirewallObservation::default(),
+        &manyfw_linux::IptablesNftDumps::default(),
+        sources.clone(),
+        sources,
+        &[],
+    )
+}
+
+/// Boot admission runs Apply's foreign-state checks on the listing.
+#[test]
+fn boot_admission_refuses_a_host_whose_foreign_state_invalidates_the_plan() {
+    let plan = plan("mfw-1");
+    admit(&plan, &json!({"nftables":[]})).expect("an empty ruleset admits the plan");
+
+    // A foreign table loaded before the restore drops what the plan allows.
+    let foreign = json!({"nftables":[
+        {"table":{"family":"inet","name":"other"}},
+        {"chain":{"family":"inet","table":"other","name":"forward","type":"filter",
+            "hook":"forward","prio":0,"policy":"drop"}},
+    ]});
+    admit(&plan, &foreign).expect_err("a foreign default drop refuses");
+
+    // Own base chains without the owned table: something else uses the name.
+    let own_hook = json!({"nftables":[
+        {"chain":{"family":"inet","table":"manyfw","name":"input","type":"filter",
+            "hook":"input","prio":-300,"policy":"accept"}},
+    ]});
+    admit(&plan, &own_hook).expect_err("ownership is refused");
+}
+
+/// What `enable` records when it newly enables the restore without running
+/// it, so that `status` does not call that boot unrestored.
+#[test]
+fn a_newly_enabled_restore_is_recorded_as_pending_without_hiding_a_result() {
+    let storage = Storage::new();
+    record_pending_next_boot_at(&storage.0, uid(), "boot-1").unwrap();
+    let pending = storage.result().unwrap();
+    assert_eq!(pending.status, BootOutcome::PendingNextBoot);
+    assert_eq!(pending.boot_id, "boot-1");
+
+    // The next boot's restore replaces it.
+    storage.save(&confirmed("mfw-1"));
+    run(&Host::booted("mfw-1"), &storage).unwrap();
+    let restored = storage.result().unwrap();
+    assert_eq!(restored.status, BootOutcome::Restored);
+
+    // A result of the current boot (here "boot-2") is kept.
+    record_pending_next_boot_at(&storage.0, uid(), "boot-2").unwrap();
+    assert_eq!(storage.result(), Some(restored));
+}
+
+/// Confirms `id` as `confirm` does, then gives its record file `mtime`.
+fn confirm_in_order(storage: &Storage, id: &str, mtime: std::time::SystemTime) {
+    let mut record = record(id, TransactionState::Confirmation);
+    storage.save(&record);
+    record.state = TransactionState::Confirmed;
+    manyfw_core::transaction::save_confirmed(&storage.store(), &mut record).unwrap();
+    std::fs::File::open(storage.file_of(id, ".json"))
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+}
+
+#[test]
+fn the_last_confirmation_is_restored_whatever_the_file_times_say() {
+    let now = std::time::SystemTime::now();
+    let hour = std::time::Duration::from_secs(3600);
+    // A clock stepped back, a backup restore that reset the times, and equal
+    // times.
+    for (first, second) in [(now, now - hour), (now + hour, now), (now, now)] {
+        let storage = Storage::new();
+        confirm_in_order(&storage, "mfw-9", first);
+        confirm_in_order(&storage, "mfw-1", second);
+        let result = run(&Host::booted("mfw-1"), &storage).unwrap();
+        assert_eq!(result.status, BootOutcome::Restored);
+        assert_eq!(result.transaction_id.as_deref(), Some("mfw-1"));
+        assert_eq!(result.confirmation_head, Some(2));
+    }
+}
+
+#[test]
+fn several_records_without_an_order_refuse_the_restore() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    storage.save(&confirmed("mfw-2"));
+    let host = Host::booted("mfw-2");
+    let error = refused(&host, &storage);
+    assert!(error.contains("apply and confirm"), "{error}");
+    assert_eq!(storage.result().unwrap().confirmation_head, Some(0));
+}
+
+/// An Apply killed before it armed anything: nothing was mutated, so the
+/// record is failed and the confirmed policy restored.
+#[test]
+fn a_transaction_interrupted_before_arming_is_failed_and_the_policy_restored() {
+    for state in [TransactionState::Preflight, TransactionState::Checkpoint] {
+        for armed in [false, true] {
+            let storage = Storage::new();
+            storage.save(&confirmed("mfw-1"));
+            let mut cut = record("mfw-2", state);
+            cut.post_apply_fingerprint = None;
+            cut.progress.clear();
+            if state == TransactionState::Preflight {
+                cut.checkpoint = None;
+            } else {
+                cut.confirmed_deadline = Some(ConfirmationDeadline {
+                    wall_clock_deadline_seconds: 160,
+                    monotonic_deadline_seconds: 160,
+                    boot_id: "boot-1".into(),
+                });
+            }
+            storage.store().save(&cut).unwrap();
+            let arm = storage.0.join("arm/mfw-2.json");
+            if armed {
+                let request = match (&cut.checkpoint, &cut.confirmed_deadline) {
+                    (Some(checkpoint), Some(deadline)) => json!({
+                        "transaction_id":"mfw-2",
+                        "ownership_domain":OWNERSHIP_DOMAIN,
+                        "deadline_seconds":cut.plan.deadline_seconds,
+                        "deadline_wall":deadline.wall_clock_deadline_seconds,
+                        "checkpoint_digest":checkpoint.integrity,
+                        "boot_id":"boot-1",
+                    }),
+                    _ => json!({}),
+                };
+                std::fs::write(&arm, request.to_string()).unwrap();
+            }
+
+            let result = run(&Host::booted("mfw-1"), &storage).unwrap();
+
+            assert_eq!(result.status, BootOutcome::Restored, "{state:?} {armed}");
+            assert_eq!(result.transaction_id.as_deref(), Some("mfw-1"));
+            let cut = storage.store().load("mfw-2").unwrap().unwrap();
+            assert_eq!(cut.state, TransactionState::Failure);
+            assert!(!arm.exists(), "its arm has nothing left to do");
+        }
+    }
+}
+
+#[test]
+fn an_unstarted_record_is_not_touched_while_its_apply_holds_the_lock() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    storage
+        .store()
+        .save(&record("mfw-2", TransactionState::Preflight))
+        .unwrap();
+    let apply = storage.store();
+    apply.acquire_domain(OWNERSHIP_DOMAIN, "mfw-2").unwrap();
+    let host = Host::booted("mfw-1");
+
+    let error = run(&host, &storage).unwrap_err();
+
+    assert_eq!(error, TransactionError::Busy);
+    assert_eq!(host.submissions(), 0);
+    assert!(host.pauses.get() > 1 && host.pauses.get() < 1000);
+    assert_eq!(
+        storage.store().load("mfw-2").unwrap().unwrap().state,
+        TransactionState::Preflight
+    );
+}
+
+#[test]
+fn a_briefly_held_lock_is_waited_for() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    let other = storage.store();
+    other.acquire_domain(OWNERSHIP_DOMAIN, "other").unwrap();
+    let host = Host::booted("mfw-1");
+    *host.holder.borrow_mut() = Some(other);
+
+    let result = run(&host, &storage).unwrap();
+
+    assert_eq!(result.status, BootOutcome::Restored);
+    assert_eq!(host.pauses.get(), 1);
+}
+
+#[test]
+fn a_policy_with_docker_sources_does_not_promise_their_elements() {
+    let detail = restored_detail(false);
+    assert!(!detail.contains("docker"), "{detail}");
+    let detail = restored_detail(true);
+    assert!(detail.contains("plan and apply again"), "{detail}");
+    assert!(detail.contains("docker_source_replan_required"), "{detail}");
+    assert!(!detail.contains("docker-sync fills them"), "{detail}");
+}

@@ -5,7 +5,7 @@ use super::{
     plan_has_forward_rules, recovery_directory_metadata, verify_forward_nat,
 };
 use manyfw_core::transaction::{
-    TransactionError, TransactionPlan, TransactionRecord, TransactionState,
+    TransactionError, TransactionPlan, TransactionRecord, latest_confirmed,
 };
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -38,6 +38,20 @@ impl Report {
             status: Status::Unknown,
             details: vec![error.to_string()],
         }
+    }
+}
+
+/// A report with the `status` serialized as `name`, for `status` tests.
+#[cfg(test)]
+pub(super) fn forward_report_for_tests(name: &str) -> Report {
+    Report {
+        status: match name {
+            "in_sync" => Status::InSync,
+            "drifted" => Status::Drifted,
+            "no_forward_rules" => Status::NoForwardRules,
+            _ => Status::Unknown,
+        },
+        details: Vec::new(),
     }
 }
 
@@ -132,6 +146,39 @@ pub(super) enum SetHealth {
     /// caught up, or cannot admit anybody. Never reported as in sync;
     /// docker-sync's own health is `manyfw status`'s (#65 stage 8).
     Unsynced(String),
+}
+
+/// Why a planned `docker:` source network no longer stands as planned (its
+/// ID, bridge name or ifindex, or subnets), `None` when all do; an error when
+/// that cannot be observed. Such a plan admits no container of that source:
+/// docker-sync withholds its sets until a new plan.
+pub(super) fn stale_source_networks(
+    plan: &TransactionPlan,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    links: &LiveLinks,
+) -> TxResult<Option<String>> {
+    let operations = plan
+        .operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.clone())
+        .collect::<Vec<_>>();
+    let (interfaces, addresses) = links.as_ref().map_err(|reason| {
+        backend_error(&format!("this namespace's links cannot be read: {reason}"))
+    })?;
+    if docker
+        .networks
+        .as_ref()
+        .is_none_or(|networks| networks.outcome != manyfw_core::docker::CollectionOutcome::Complete)
+    {
+        return Err(backend_error("live Docker networks cannot be observed"));
+    }
+    Ok(manyfw_core::backend::docker_source_sets(&operations)
+        .iter()
+        .find_map(|set| {
+            manyfw_core::backend::check_docker_source_networks(set, docker, interfaces, addresses)
+                .err()
+                .map(|reason| format!("docker: source {}: {reason}", set.identity))
+        }))
 }
 
 /// Compares the live elements of the confirmed plan's owned `docker:`
@@ -320,7 +367,34 @@ fn store_error(error: impl std::fmt::Display) -> TransactionError {
     TransactionError::Store(error.to_string())
 }
 
-fn latest_confirmed_record(root: &Path, expected_uid: u32) -> TxResult<Option<TransactionRecord>> {
+/// The transaction confirmed last (by confirmation order, never by a clock
+/// or a file time), `None` when none is confirmed; an error when the storage
+/// cannot be trusted or the order cannot be told.
+pub(super) fn latest_confirmed_record(
+    root: &Path,
+    expected_uid: u32,
+) -> TxResult<Option<TransactionRecord>> {
+    let records = read_records_unrepaired(root, expected_uid)?;
+    let Some(record) = latest_confirmed(&records).map_err(store_error)?.cloned() else {
+        return Ok(None);
+    };
+    if record
+        .post_apply_fingerprint
+        .as_deref()
+        .is_none_or(str::is_empty)
+    {
+        return Err(backend_error(
+            "confirmed transaction lacks a post-Apply fingerprint",
+        ));
+    }
+    Ok(Some(record))
+}
+
+/// Every transaction record under `root`, refusing unsafe files.
+pub(super) fn read_records_unrepaired(
+    root: &Path,
+    expected_uid: u32,
+) -> TxResult<Vec<TransactionRecord>> {
     let directory = root.join("transactions");
     for path in [root, directory.as_path()] {
         if recovery_directory_metadata(path, expected_uid)?.mode() & 0o7777 != 0o700 {
@@ -328,7 +402,7 @@ fn latest_confirmed_record(root: &Path, expected_uid: u32) -> TxResult<Option<Tr
         }
     }
 
-    let mut confirmed = Vec::new();
+    let mut records = Vec::new();
     for entry in fs::read_dir(directory).map_err(store_error)? {
         let path = entry.map_err(store_error)?.path();
         if path.extension().is_none_or(|ext| ext != "json")
@@ -365,34 +439,9 @@ fn latest_confirmed_record(root: &Path, expected_uid: u32) -> TxResult<Option<Tr
                 "transaction record identity does not match its filename",
             ));
         }
-        if record.state == TransactionState::Confirmed {
-            // Confirmation atomically replaces the record. IDs are random and
-            // the stored deadline is not a confirmation timestamp.
-            confirmed.push((metadata.modified().map_err(store_error)?, record));
-        }
+        records.push(record);
     }
-    confirmed.sort_unstable_by_key(|(modified, _)| *modified);
-    let Some((latest, record)) = confirmed.pop() else {
-        return Ok(None);
-    };
-    if confirmed
-        .last()
-        .is_some_and(|(modified, _)| *modified == latest)
-    {
-        return Err(store_error(
-            "cannot determine the latest confirmed transaction",
-        ));
-    }
-    if record
-        .post_apply_fingerprint
-        .as_deref()
-        .is_none_or(str::is_empty)
-    {
-        return Err(backend_error(
-            "confirmed transaction lacks a post-Apply fingerprint",
-        ));
-    }
-    Ok(Some(record))
+    Ok(records)
 }
 
 #[cfg(test)]

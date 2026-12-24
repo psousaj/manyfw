@@ -1371,3 +1371,28 @@ No claim of protection rests on the KVM rows.
 | `--console` on `ttyS0`, `tty1`, `hvc`; refused over SSH and under `sudo` `use_pty` | NotApplicable | Pending #69 |
 | Snapshot failure rolls back; tampered sidecar refuses | NotApplicable | Pending #69 |
 | Simulator verdicts against real new connections (v1, v2, redirect, dnat, multi-homed), systemd and OpenRC | NotApplicable | Pending #69 |
+
+## Issue #68: boot restore, enable/disable and status (fakes only)
+
+No reboot, service manager or live firewall was exercised: the unit results
+below come from fakes, a temporary directory and the embedded unit files. Every
+case that needs a booted guest is pending under
+[#69](https://github.com/psousaj/manyfw/issues/69), so none of this is release
+evidence.
+
+| Scenario | Status | Evidence |
+| --- | --- | --- |
+| Boot restore: exclusive create of the confirmed table, refusals, pending transaction left to recovery, Apply that never mutated failed first, held lock | Passed | `cargo test -p manyfw --locked --offline boot_restore` |
+| Confirmation order whatever the clock and file times say, earlier builds' records, altered or repeated numbers | Passed | `cargo test -p manyfw-core --locked --offline transaction::tests::boot` |
+| Interrupted `Preflight`/`Checkpoint` records: failed only with the lock free; later states untouched | Passed | `cargo test -p manyfw-core --locked --offline transaction::tests::boot` |
+| `enable`/`disable` steps, ownership of unit files, symlinks, the lock wait, the owned-table delete | Passed | `cargo test -p manyfw --locked --offline service`; `cargo test -p manyfw --locked --offline host_state` |
+| `status` items and grading, including supervisor, `docker:` re-plan, evidence gaps and a superseded refused boot | Passed | `cargo test -p manyfw --locked --offline status` |
+| Unit and OpenRC script contents and ordering | Passed | `cargo test -p manyfw --locked --offline --test packaging_units` |
+| Reboot restore on Ubuntu 24.04, Debian 13 and Alpine | NotApplicable | Pending, #69 |
+| Ordering against nftables, netfilter-persistent, iptables, UFW and firewalld services at boot | NotApplicable | Pending, #69 |
+| Restore unit capabilities with iptables-nft and iptables-legacy | NotApplicable | Pending, #69 |
+| Reboot with Docker in both firewall modes, `docker:` sources and changed bridge ifindex | NotApplicable | Pending, #69 |
+| Reboot with NAT entries and changed host addresses | NotApplicable | Pending, #69 |
+| Reboot during preflight, checkpoint and a pending confirmation | NotApplicable | Pending, #69 |
+| Boot refusals leave the host as found | NotApplicable | Pending, #69 |
+| `enable`/`disable` lifecycle on systemd and OpenRC; ruleset unchanged across `enable` | NotApplicable | Pending, #69 |

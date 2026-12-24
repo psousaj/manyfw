@@ -1,0 +1,38 @@
+# manyfw-unit-v1: installed by `manyfw enable`, which overwrites it; `manyfw disable` removes it.
+[Unit]
+Description=ManyFW experimental restore of the confirmed firewall policy at boot
+# Runs once, before the network is configured: `manyfw recover --boot-restore`
+# submits one exclusive create of ManyFW's own inet manyfw table from the
+# latest CONFIRMED transaction, deletes and flushes nothing, leaves a pending
+# transaction to manyfw-recovery, and exits 1 (the unit fails, the host is left
+# as found) when anything cannot be proven. `manyfw status` reports the result.
+# `manyfw enable` only enables it, so it first runs at the next boot.
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+# Ordering only (none of these is pulled in). nftables.service must come first:
+# its configuration normally starts with `flush ruleset`, which would remove
+# the restored table. The others load foreign rules the restore analyses.
+After=local-fs.target systemd-modules-load.service systemd-sysctl.service nftables.service netfilter-persistent.service iptables.service ip6tables.service ufw.service firewalld.service
+RequiresMountsFor=/var/lib/manyfw
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/manyfw recover --boot-restore
+# Helpers (nft, iptables-save) come only from distribution-managed directories;
+# an administrator's /usr/local copy never runs during the restore.
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+User=root
+Group=root
+UMask=0077
+NoNewPrivileges=true
+# CAP_NET_ADMIN lists and creates the table. CAP_NET_RAW is used only to read
+# active iptables-legacy rules (iptables-legacy-save opens a raw socket): the
+# conflict analysis refuses when it cannot read them.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target

@@ -1,4 +1,5 @@
 #!/sbin/openrc-run
+# manyfw-unit-v1: installed by `manyfw enable`, which overwrites it; `manyfw disable` removes it.
 
 description="ManyFW experimental firewall recovery supervisor"
 command="/usr/bin/manyfw"

@@ -703,7 +703,7 @@ neither). Apply and `apply --dry-run`:
 `forward-check` verifies the same bindings on a confirmed plan (exempted
 links, allow bridges and targets, the INPUT derivation on live routes, the
 publications; not yet a NAT entry's live target delivery and forwarding,
-which Apply checks and `status`, #65 stage 8, will) and reports `drifted`, or `unknown` when one cannot be read;
+which Apply checks, and which `status` reports under `conflicts`) and reports `drifted`, or `unknown` when one cannot be read;
 it never reports `in_sync` for one it did not check. Owned tables in this
 layout are a new recovery semantics (`publication-v1+fence-v1+chains-v12`;
 `chains-v2` was the stage-2 build before its audit, `chains-v3` the build
@@ -1114,8 +1114,8 @@ listing verification compares every chain in order, which enforces the same
 adjacency, and docker-sync's validator holds the checkpoint's rule.
 
 **`manyfw docker-sync --watch`** (a service: `packaging/systemd/manyfw-docker-sync.service`,
-`packaging/openrc/manyfw-docker-sync`; installed by the KVM harness until
-`manyfw enable` installs it, #65 stage 8) requires root in the same
+`packaging/openrc/manyfw-docker-sync`; installed by `manyfw enable`, #68)
+requires root in the same
 environment gate as Apply and a working nft; it is the only mode (`--watch`
 is required, and there is no `--flush`). It subscribes to Docker's container
 and network events on the local socket, looks at the sets at once, then on
@@ -1729,6 +1729,72 @@ there is no repository-relative default policy path.
   `unknown`. Replace it by re-planning, binding, and Applying a new bundle
   (`manyfw plan --input <planner-input> --bind`, review, then Apply), which
   replaces the owned table.
+- `manyfw enable` (#68, root) installs the unit files built into the binary
+  (`/etc/systemd/system/*.service`, or `/etc/init.d/*` for OpenRC), then
+  enables, restarts and verifies `manyfw-recovery` and, only when the latest
+  confirmed plan has a `docker:` source (or, with no known latest one, any
+  confirmed plan has), `manyfw-docker-sync`, looking four more times, half a
+  second apart, before calling a service active. It enables
+  `manyfw-restore` (OpenRC: `boot` runlevel) and verifies that it is enabled,
+  but never starts or restarts it: `enable` does not create, replace or delete
+  `inet manyfw`, and the confirmed policy is restored at the next boot. It
+  refuses, changing nothing, without root and a
+  root-owned executable, without a running systemd or OpenRC, when the
+  executable is not `/usr/bin/manyfw`, while a transaction is pending or in
+  `rollback_failure`, when the confirmed plan cannot be read, and over a unit
+  file that is neither marked `# manyfw-unit-v1` nor a ManyFW unit of an earlier
+  release. Success prints `{"status":"enabled","service_manager",
+  "services":[{"name","state":"enabled_and_active"|"enabled_for_next_boot"}],
+  "notes":[...]}` and exits 0; `enabled_for_next_boot` is `manyfw-restore`'s. Any step that fails exits 1 with a structured error (`stage: enable`)
+  naming each service's state.
+- `manyfw disable` (#68, root) stops and disables ManyFW's services, deletes
+  only the verified marked `inet manyfw` table by kernel handle under the
+  transaction lock, removes the marked unit files, and keeps `/var/lib/manyfw`.
+  It refuses without root or a supported service manager and while a
+  transaction is pending or in `rollback_failure`. Success prints
+  `{"status":"disabled","service_manager","services":[{"name","state":
+  "removed"|"disabled"|"not_installed"}],"notes":[...]}`; anything not undone
+  exits 1 (`stage: disable`). After a later `enable`, the next boot restores the
+  latest confirmed policy. Both commands first record as `failure` any
+  transaction that stopped in `Preflight` or `Checkpoint` and whose lock is
+  free ([security model](SECURITY.md#services-boot-restore-and-status)).
+- "Latest confirmed" is the confirmation order written by `confirm`, never a
+  clock or a file time; `status`, `forward-check` and the boot restore refuse
+  when it cannot be told ([security
+  model](SECURITY.md#services-boot-restore-and-status)).
+- `manyfw recover --boot-restore` (#68, root; run by `manyfw-restore`) recreates
+  an absent `inet manyfw` from the latest confirmed transaction with one
+  exclusive-create batch, after the integrity checks and the boot-time subset of
+  Apply's admission ([security model](SECURITY.md#services-boot-restore-and-status)).
+  It prints `{"status","transaction_id","detail","boot_id","unix_time",
+  "confirmation_head"}` (the newest confirmation sequence then, 0 when none) and
+  exits 0 for `restored`, `already_present`, `no_confirmed_plan` and
+  `deferred_to_recovery`. A refusal (nothing changed) or a failed verification
+  exits 1 (`stage: apply_or_recovery`). Every outcome is also recorded in
+  `/var/lib/manyfw/boot-restore.json` (`refused` and `failed` included) when the
+  storage exists and is trusted.
+- `manyfw status [-F|--format auto|human|json]` (#68, root, read-only) reports,
+  as `{"version":1,"overall",...}`: `confirmed_plan` (state, transaction,
+  `confirmed_at_unix` from the record file's time, for information only,
+  summary), `pending_transaction`, `owned_table` (`in_sync`, `differs`,
+  `missing`, `unconfirmed`, `none`, `unknown`), `recovery_supervisor`
+  (`running`, `not_running`, `unknown`), `boot_restore` (this boot's outcome,
+  `pending_next_boot` when `enable` enabled it in this boot and it has not run,
+  `superseded_by_later_confirmation` when it was `refused` or `failed` and a
+  policy confirmed afterwards is `in_sync`, `never_run`, `not_run_this_boot`,
+  `not_enabled`, `unknown`), `docker_sync` (`healthy`, `not_needed`,
+  `not_running`, `unsynced`, `drifted`, `docker_source_replan_required` when a
+  planned `docker:` source network has another ID, bridge, ifindex or subnets,
+  which only a new plan and Apply ends, `unknown`), `nat_host_addresses`
+  (`none`, `current`, `changed`, `unknown`), `conflicts` (Apply's admission of
+  the confirmed plan now: `clear`, `refused` with the reason, `unknown` when it
+  refuses while evidence is missing, such as Docker unreachable or unreadable
+  legacy tables, addresses or links, `not_checked`) and `docker_publications`
+  (the `forward-check` report, which `forward-check` still prints alone). Each
+  item carries `details`. `overall` is `healthy`, `degraded`, `unknown` or
+  `no_confirmed_plan`; anything that cannot be observed is `unknown`, never
+  healthy, and a recovery supervisor that is not running is never healthy. It
+  exits 0 only for `healthy`; without root it exits 1 with `stage: status`.
 - `manyfw apply --file <planner-bundle.json> --experimental --dry-run [-t|--timeout N]`
   runs every Apply admission check below without mutating anything: the
   experimental opt-in and timeout bounds, root with a root-owned
@@ -1876,10 +1942,11 @@ there is no repository-relative default policy path.
   arguments or command history. The transaction ID is the `transaction_id`
   Apply printed. It is refused from a connection that was already open when the
   change was applied ([below](#management-path-protection-67)).
-  `manyfw recover` requires exactly one of `--watch` or `--rollback`.
+  `manyfw recover` requires exactly one of `--watch`, `--rollback`, or
+  `--boot-restore`.
   `manyfw recover --watch` runs the separately supervised worker under the
   packaged systemd unit or OpenRC service; operators
-  must install/enable it explicitly. If an automatic rollback
+  install it explicitly, with `manyfw enable`. If an automatic rollback
   attempt fails, the worker retains the durable critical record and matching
   recovery arm, then retries at a throttled interval only while the arm and
   transaction identity still match. Each retry uses the same checkpoint and
@@ -1967,7 +2034,9 @@ there is no repository-relative default policy path.
   worker reports it as critical, naming the likely holder, and keeps
   waiting. The worker starts with only the root check, so it can
   expire (abort) waiters that never mutated even while its nft does not
-  run; it handles an expired request before, and independently of, the
+  run; on each pass it also records as `failure` a `Preflight` or `Checkpoint`
+  transaction whose lock is free (its Apply died before it could change
+  anything); it handles an expired request before, and independently of, the
   readiness check (nft runs, build identity known) that gates a new
   acknowledgement, and samples the deadline again right before writing one.
   A refusal raised by Apply's last read-only revalidation, before the nft
@@ -2107,14 +2176,16 @@ snapshot.
 - General-purpose enforcement. The experimental nftables `apply`, `confirm`,
   rollback, and recovery path is opt-in (`--experimental`) and, by owner
   decision of 2026-12-09, may run on a real host (ADR-0007); it is not claimed
-  production-ready, a confirmed policy is not restored at boot, and the lockout
+  production-ready, a confirmed policy is restored at boot only after `manyfw
+  enable` (no real-boot evidence yet), and the lockout
   protection (the confirmation deadline and the
   [management-path checks](#management-path-protection-67)) is limited as the
   security model says.
 - Reachability proofs or claims that a policy protects a host.
-- The remaining #65 stages: host authorization and boot restore and `status`
-  (stage 8). Stage 7, the lockout protection, is implemented (#67; no KVM
-  evidence yet, #69).
+- KVM evidence for the remaining #65 stages (#69): the lockout protection
+  (stage 7, #67) and boot restore, `enable`/`disable` and `status` (stage 8,
+  #68) are implemented but have no real-kernel or real-boot evidence yet. Host
+  authorization was dropped by the owner on 2026-12-09.
   Stage 2 (INPUT and FORWARD derivation, FORWARD allows and default,
   connection state), stage 3 (OUTPUT), stage 4 (NAT), stage 5 (`docker:`
   sources and docker-sync) and stage 6 (live observation and the one-step

@@ -8,6 +8,7 @@ mod dry_run;
 mod lockout;
 mod nft_apply;
 mod observe;
+mod service;
 
 #[derive(Parser)]
 #[command(
@@ -207,12 +208,52 @@ There is no --flush: nothing deletes these elements."
         #[arg(long, required = true)]
         watch: bool,
     },
-    /// Run the recovery supervisor (--watch) or retry one rollback (--rollback).
+    /// Install and enable ManyFW's systemd or OpenRC services (root).
+    #[command(
+        after_help = "Installs the unit files built into this executable; enables, starts, and \
+verifies manyfw-recovery and, only when the confirmed policy has docker: sources, \
+manyfw-docker-sync; and enables manyfw-restore without starting it, so the latest confirmed \
+policy is restored at the next boot. It does not change inet manyfw: the live policy is changed \
+only by `manyfw apply`, with its confirmation deadline. Run it again after confirming a policy \
+with docker: sources, and after upgrading ManyFW. Refuses while a transaction is pending, without \
+a running systemd or OpenRC, when this executable is not /usr/bin/manyfw, and over a unit file \
+that is not ManyFW's. Exits 0 only when every service is in that state; 1 otherwise, naming each \
+one's."
+    )]
+    Enable,
+    /// Stop and remove ManyFW's services and delete only ManyFW's own table (root).
+    #[command(
+        after_help = "Stops and disables ManyFW's services, deletes only the verified inet manyfw \
+table by its kernel handle, and removes the unit files `enable` installed. Other managers' rules \
+and services, hand-installed unit files, and /var/lib/manyfw are left alone. This opens the host \
+to whatever the other firewall managers allow. Refuses while a transaction is pending or in \
+rollback_failure."
+    )]
+    Disable,
+    /// Report the confirmed policy and whether this host still matches it (read-only, root).
+    #[command(
+        after_help = "Reports the latest confirmed transaction, any pending one, whether inet manyfw \
+still is that plan's table, the last boot restore, docker-sync health, the host addresses its NAT \
+entries froze, Apply's admission of the confirmed plan against the live host (foreign conflicts \
+included), and the forward-check report. It changes nothing. Anything that cannot be observed is \
+unknown, never healthy. Exits 0 only when the overall state is healthy; 1 otherwise (degraded, \
+unknown, or no confirmed plan), and 1 with a diagnostic on stderr without root."
+    )]
+    Status {
+        /// Output format; auto is human in a terminal and JSON otherwise.
+        #[arg(short = 'F', long, value_enum, default_value_t = OutputFormat::Auto)]
+        format: OutputFormat,
+    },
+    /// Run the recovery supervisor (--watch), retry one rollback (--rollback), or restore the confirmed policy at boot (--boot-restore).
     #[command(
         after_help = "--watch runs continuously as the independent recovery worker, normally started by the \
 packaged systemd or OpenRC service. --rollback retries a recorded ownership-scoped \
-rollback after operator remediation. Exactly one is required.",
-        group(ArgGroup::new("mode").required(true).args(["watch", "rollback"]))
+rollback after operator remediation. --boot-restore recreates inet manyfw from the latest \
+CONFIRMED transaction, once, normally started by the packaged manyfw-restore service before the \
+network is up; it needs root and the root-owned executable, submits only an exclusive create of \
+ManyFW's own table, leaves a pending transaction to --watch, and exits 1 with the reason when it \
+refuses. Exactly one is required.",
+        group(ArgGroup::new("mode").required(true).args(["watch", "rollback", "boot_restore"]))
     )]
     Recover {
         /// Run continuously as the recovery supervisor (systemd or OpenRC service).
@@ -221,6 +262,9 @@ rollback after operator remediation. Exactly one is required.",
         /// Retry a recorded ownership-scoped rollback after operator remediation.
         #[arg(long, value_name = "TRANSACTION_ID")]
         rollback: Option<String>,
+        /// Restore the latest confirmed policy once (the manyfw-restore boot service).
+        #[arg(long)]
+        boot_restore: bool,
     },
 }
 
@@ -257,6 +301,9 @@ fn main() {
             Some("apply_or_recovery")
         }
         Command::DockerSync { .. } => Some("docker_sync"),
+        Command::Enable => Some("enable"),
+        Command::Disable => Some("disable"),
+        Command::Status { .. } => Some("status"),
         _ => None,
     };
     if let Err(e) = run(cli) {
@@ -310,7 +357,42 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => {
             return run_confirm(transaction_id, *console);
         }
-        Command::Recover { watch, rollback } => {
+        Command::Status { format } => {
+            nft_apply::warn_if_untrusted_executable();
+            let report = nft_apply::run_status()?;
+            match resolve_output_format(*format, std::io::stdout().is_terminal()) {
+                OutputFormat::Human => {
+                    for line in report.human().lines() {
+                        println!("{}", escape_terminal_text(line));
+                    }
+                }
+                _ => println!("{}", serde_json::to_string(&report)?),
+            }
+            if !report.is_healthy() {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        Command::Enable => {
+            let report = service::enable(&service::LiveSystem)?;
+            println!("{}", serde_json::to_string(&report)?);
+            return Ok(());
+        }
+        Command::Disable => {
+            let report = service::disable(&service::LiveSystem)?;
+            println!("{}", serde_json::to_string(&report)?);
+            return Ok(());
+        }
+        Command::Recover {
+            boot_restore: true, ..
+        } => {
+            let result = nft_apply::run_boot_restore()?;
+            println!("{}", serde_json::to_string(&result)?);
+            return Ok(());
+        }
+        Command::Recover {
+            watch, rollback, ..
+        } => {
             return run_recovery_worker(*watch, rollback.as_deref());
         }
         Command::DockerSync { .. } => {
@@ -373,7 +455,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::Confirm { .. }
         | Command::ForwardCheck
         | Command::DockerSync { .. }
-        | Command::Recover { .. } => unreachable!(),
+        | Command::Recover { .. }
+        | Command::Enable
+        | Command::Disable
+        | Command::Status { .. } => unreachable!(),
         Command::Discover { .. } => unreachable!("discovery is handled before policy loading"),
     };
     let input = std::fs::read_to_string(file)?;
@@ -525,7 +610,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::Confirm { .. }
         | Command::ForwardCheck
         | Command::DockerSync { .. }
-        | Command::Recover { .. } => unreachable!(),
+        | Command::Recover { .. }
+        | Command::Enable
+        | Command::Disable
+        | Command::Status { .. } => unreachable!(),
     }
     Ok(())
 }
@@ -1901,6 +1989,19 @@ fn run_recovery_worker(
     let mut rollback_retry_after = std::collections::BTreeMap::new();
     let mut busy_alarms = BusyAlarms::default();
     loop {
+        // An Apply that stopped before it armed anything mutated nothing, and
+        // nothing else would ever end its transaction. A live one holds its
+        // lock and is left alone.
+        match manyfw_core::transaction::fail_unstarted(&store) {
+            Ok(failed) => {
+                for id in failed {
+                    eprintln!(
+                        "INFO: transaction {id} stopped before it changed anything; recorded as failed"
+                    );
+                }
+            }
+            Err(error) => eprintln!("cannot end transactions that never mutated: {error}"),
+        }
         let records = match store.list() {
             Ok(records) => records,
             Err(error) => {

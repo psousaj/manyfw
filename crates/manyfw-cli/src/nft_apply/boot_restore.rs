@@ -1,0 +1,510 @@
+//! `manyfw recover --boot-restore` (#68, ADR-0007 5.3): at boot, recreate
+//! `inet manyfw` from the latest CONFIRMED transaction.
+//!
+//! The only change this ever submits is one exclusive `create table` batch of
+//! ManyFW's own table, built from the confirmed plan and proven equal to the
+//! artifact that transaction stored. It deletes and flushes nothing, and it
+//! refuses, leaving the host as found, whenever something cannot be proven.
+//! A pending transaction is left to the recovery supervisor.
+
+use super::{
+    NftBackend, OWNERSHIP_DOMAIN, RECOVERY_SEMANTICS, STORE, TransactionError, TxResult,
+    allow_nat_mappings, backend_error, build_apply_document, capture, capture_error,
+    delete_owned_table_command,
+    forward_check::{latest_confirmed_record, read_records_unrepaired},
+    host_state::{acquire_retrying, remove_arms},
+    nft_runtime_ready, record_has_current_recovery_semantics, recovery_directory_metadata,
+    refuse_forward_bypass_chains, refuse_legacy_forward_diversion, refuse_unordered_foreign_chains,
+    require_trusted_executable, run_nft_json, validate_foreign_rules_with_delivery,
+    validate_plan_structure_against, verified_allow_dnat, verify_change_artifact_binding,
+    verify_recovery_arms, with_unverified_reasons, write_atomic,
+};
+use manyfw_core::transaction::{
+    Clock, FileStore, LinuxClock, TransactionPlan, TransactionRecord, TransactionState,
+    TransactionStore, fail_if_unstarted, newest_confirmation_sequence,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+/// Where the last boot restore is recorded, for `manyfw status`.
+pub(super) const RESULT_FILE: &str = "boot-restore.json";
+const LOCK_OWNER: &str = "boot-restore";
+
+/// The host side of a boot restore. Everything read from recovery storage is
+/// verified by [`boot_restore`] itself; tests replace only this.
+pub(super) trait BootHost {
+    /// Root, and an executable other users cannot replace.
+    fn require_privileged(&self) -> TxResult<()>;
+    /// The nft runtime gate Apply has.
+    fn require_nft(&self) -> TxResult<()>;
+    /// The live `inet manyfw` listing, `None` when there is no such table, an
+    /// error when one exists that is not verifiably ManyFW's.
+    fn owned_listing(&self) -> TxResult<Option<Value>>;
+    /// The live admission checks of `plan` that hold before the network and
+    /// Docker are up.
+    fn admit(&self, plan: &TransactionPlan) -> TxResult<()>;
+    /// Submits one atomic nft batch, under the transaction lock.
+    fn submit(&self, document: &str) -> TxResult<()>;
+    fn boot_id(&self) -> String;
+    /// Waits briefly before trying a held lock again.
+    fn pause(&self);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BootOutcome {
+    Restored,
+    AlreadyPresent,
+    NoConfirmedPlan,
+    DeferredToRecovery,
+    /// Not a restore: `enable` enabled the service, which runs at the next
+    /// boot.
+    PendingNextBoot,
+    /// Nothing was changed.
+    Refused,
+    /// The batch was accepted by nft, but the table then did not verify.
+    Failed,
+}
+
+/// What one boot restore did, printed and recorded in [`RESULT_FILE`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BootResult {
+    pub(crate) status: BootOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) transaction_id: Option<String>,
+    pub(crate) detail: String,
+    pub(crate) boot_id: String,
+    pub(crate) unix_time: u64,
+    /// The newest confirmation that existed then; a higher one is later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) confirmation_head: Option<u64>,
+}
+
+struct Attempt {
+    status: BootOutcome,
+    transaction_id: Option<String>,
+    detail: String,
+}
+
+impl Attempt {
+    fn new(status: BootOutcome, transaction_id: Option<&str>, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            transaction_id: transaction_id.map(str::to_owned),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// `recover --boot-restore` on this host.
+pub(crate) fn run_boot_restore() -> TxResult<BootResult> {
+    boot_restore(&NftBackend, Path::new(STORE), 0)
+}
+
+/// Records on this host that the restore was enabled without running it.
+pub(crate) fn record_restore_pending() -> TxResult<()> {
+    record_pending_next_boot_at(Path::new(STORE), 0, &NftBackend.boot_id())
+}
+
+/// The same against the recovery storage under `root`, owned by `uid`. A
+/// result already recorded in this boot is kept.
+pub(super) fn record_pending_next_boot_at(root: &Path, uid: u32, boot_id: &str) -> TxResult<()> {
+    if !trusted_storage(root, uid)? {
+        return Err(TransactionError::Store("no recovery storage".into()));
+    }
+    let recorded = std::fs::read(root.join(RESULT_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<BootResult>(&bytes).ok());
+    if recorded.is_some_and(|result| result.boot_id == boot_id) {
+        return Ok(());
+    }
+    write_result(
+        root,
+        &BootResult {
+            status: BootOutcome::PendingNextBoot,
+            transaction_id: None,
+            detail: "manyfw-restore was enabled by `manyfw enable` and runs at the next boot"
+                .into(),
+            boot_id: boot_id.into(),
+            unix_time: unix_time(),
+            confirmation_head: None,
+        },
+    )
+}
+
+/// Runs one boot restore against the recovery storage under `root`, owned by
+/// `uid`. `Ok` covers every outcome that needs no operator; a refusal or a
+/// failure is an error. Both are recorded in [`RESULT_FILE`] when the storage
+/// exists and is trusted.
+pub(super) fn boot_restore<H: BootHost>(host: &H, root: &Path, uid: u32) -> TxResult<BootResult> {
+    host.require_privileged()?;
+    let finish = |attempt: Attempt, confirmation_head: Option<u64>| BootResult {
+        status: attempt.status,
+        transaction_id: attempt.transaction_id,
+        detail: attempt.detail,
+        boot_id: host.boot_id(),
+        unix_time: unix_time(),
+        confirmation_head,
+    };
+    if !trusted_storage(root, uid)? {
+        return Ok(finish(
+            Attempt::new(
+                BootOutcome::NoConfirmedPlan,
+                None,
+                "no ManyFW transaction has been recorded; nothing to restore",
+            ),
+            None,
+        ));
+    }
+    let mut transaction_id = None;
+    // Best-effort before the lock, so that a refusal for a held lock records
+    // it too; read again under the lock.
+    let mut head = confirmation_head(root, uid);
+    match attempt(host, root, uid, &mut transaction_id, &mut head) {
+        Ok(done) => {
+            let failed = done.status == BootOutcome::Failed;
+            let result = finish(done, head);
+            record(root, &result);
+            if failed {
+                return Err(backend_error(&result.detail));
+            }
+            Ok(result)
+        }
+        Err(error) => {
+            record(
+                root,
+                &finish(
+                    Attempt::new(
+                        BootOutcome::Refused,
+                        transaction_id.as_deref(),
+                        error.to_string(),
+                    ),
+                    head,
+                ),
+            );
+            Err(error)
+        }
+    }
+}
+
+/// `false` when no transaction was ever recorded; an error when the storage
+/// is not the private, `uid`-owned directories ManyFW creates.
+pub(super) fn trusted_storage(root: &Path, uid: u32) -> TxResult<bool> {
+    let transactions = root.join("transactions");
+    for directory in [root, transactions.as_path()] {
+        match std::fs::symlink_metadata(directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(TransactionError::Store(error.to_string())),
+            Ok(_) => {}
+        }
+        if recovery_directory_metadata(directory, uid)?.mode() & 0o7777 != 0o700 {
+            return Err(TransactionError::Store(
+                "recovery-state directory must have mode 0700".into(),
+            ));
+        }
+    }
+    Ok(true)
+}
+
+fn unix_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+fn record(root: &Path, result: &BootResult) {
+    if let Err(error) = write_result(root, result) {
+        eprintln!("WARNING: cannot record the boot-restore result: {error}");
+    }
+}
+
+fn write_result(root: &Path, result: &BootResult) -> TxResult<()> {
+    let bytes = serde_json::to_vec_pretty(result)
+        .map_err(|error| TransactionError::Store(error.to_string()))?;
+    let path = root.join(RESULT_FILE);
+    let path = path
+        .to_str()
+        .ok_or_else(|| TransactionError::Store("unusable result path".into()))?;
+    write_atomic(path, bytes)
+}
+
+fn confirmation_head(root: &Path, uid: u32) -> Option<u64> {
+    read_records_unrepaired(root, uid)
+        .ok()
+        .map(|records| newest_confirmation_sequence(&records))
+}
+
+/// Releases the transaction lock when the attempt ends, however it ends.
+struct Locked<'a>(&'a FileStore);
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        self.0.release_domain(OWNERSHIP_DOMAIN, LOCK_OWNER);
+    }
+}
+
+fn attempt<H: BootHost>(
+    host: &H,
+    root: &Path,
+    uid: u32,
+    transaction_id: &mut Option<String>,
+    head: &mut Option<u64>,
+) -> TxResult<Attempt> {
+    let transactions = root.join("transactions");
+    let store = FileStore::new(&transactions);
+    acquire_retrying(&store, LOCK_OWNER, || host.pause())?;
+    let _locked = Locked(&store);
+    *head = confirmation_head(root, uid);
+    let read = || super::admission::read_transaction_records(&transactions, uid, &mut Vec::new());
+    let mut records = read()?;
+    // An Apply that stopped before it could change anything would otherwise
+    // defer every boot: under the lock no Apply is alive.
+    let mut failed = Vec::new();
+    for record in &records {
+        let id = &record.plan.transaction_id;
+        if record.plan.ownership_domain == OWNERSHIP_DOMAIN && fail_if_unstarted(&store, id)? {
+            failed.push(id.clone());
+        }
+    }
+    if !failed.is_empty() {
+        remove_arms(root, &failed);
+        records = read()?;
+    }
+    let arm_dir = root.join("arm");
+    if arm_dir.is_dir() {
+        verify_recovery_arms(&arm_dir, &records)?;
+    }
+    let pending = records
+        .iter()
+        .filter(|record| is_pending(record))
+        .map(|record| record.plan.transaction_id.as_str())
+        .collect::<Vec<_>>();
+    if !pending.is_empty() {
+        return Ok(Attempt::new(
+            BootOutcome::DeferredToRecovery,
+            pending.first().copied(),
+            format!(
+                "transaction {} is pending: the recovery supervisor handles it, and nothing was changed",
+                pending.join(", ")
+            ),
+        ));
+    }
+    let Some(record) = latest_confirmed_record(root, uid)? else {
+        return Ok(Attempt::new(
+            BootOutcome::NoConfirmedPlan,
+            None,
+            "no confirmed ManyFW transaction; nothing to restore",
+        ));
+    };
+    let id = record.plan.transaction_id.clone();
+    *transaction_id = Some(id.clone());
+    let document = confirmed_restore_document(&store, &record)?;
+    host.require_nft()?;
+    let listing = host.owned_listing().map_err(|error| {
+        backend_error(&format!(
+            "an inet manyfw table exists that ManyFW does not own or cannot verify ({error}); leaving it as found"
+        ))
+    })?;
+    if let Some(listing) = listing {
+        NftBackend::verify_interrupted_plan(&record.plan, &listing).map_err(|error| {
+            backend_error(&format!(
+                "inet manyfw already exists and is not the table of confirmed transaction {id} ({error}); leaving it as found"
+            ))
+        })?;
+        return Ok(Attempt::new(
+            BootOutcome::AlreadyPresent,
+            Some(&id),
+            "inet manyfw already is the confirmed policy; nothing was changed",
+        ));
+    }
+    host.admit(&record.plan)?;
+    host.submit(&document)?;
+    let verified = host.owned_listing().and_then(|listing| {
+        let listing = listing.ok_or_else(|| backend_error("the table is missing"))?;
+        NftBackend::verify_interrupted_plan(&record.plan, &listing)
+    });
+    Ok(match verified {
+        Ok(()) => Attempt::new(
+            BootOutcome::Restored,
+            Some(&id),
+            restored_detail(super::plan_has_docker_sources(&record.plan)),
+        ),
+        Err(error) => Attempt::new(
+            BootOutcome::Failed,
+            Some(&id),
+            format!(
+                "nft accepted the restore batch of transaction {id} but inet manyfw does not verify ({error}); inspect the table"
+            ),
+        ),
+    })
+}
+
+/// What a successful restore says. It promises nothing about `docker:` source
+/// elements: a network or bridge that changed across the reboot needs a new
+/// plan.
+fn restored_detail(docker_sources: bool) -> String {
+    let mut detail = "recreated inet manyfw from the confirmed policy".to_owned();
+    if docker_sources {
+        detail.push_str(
+            "; its docker: source sets start empty, and docker-sync can admit containers only while their Docker networks are the planned ones: if a network or bridge changed (`manyfw status` reports docker_source_replan_required), plan and apply again, and until then traffic allowed only from those containers is denied",
+        );
+    }
+    detail
+}
+
+/// A record the recovery supervisor still has work on.
+pub(super) fn is_pending(record: &TransactionRecord) -> bool {
+    !record.state.is_terminal() || record.state == TransactionState::RollbackFailure
+}
+
+/// The exclusive-create batch of a confirmed transaction, after its
+/// integrity checks: this build's recovery semantics, an intact checkpoint
+/// bound to the stored artifact, and an artifact that is exactly what this
+/// build generates for the recorded plan (apart from the delete-by-handle of
+/// the table it replaced, whose handle means nothing after a reboot).
+fn confirmed_restore_document(store: &FileStore, record: &TransactionRecord) -> TxResult<String> {
+    let id = &record.plan.transaction_id;
+    let refuse = |reason: &str| {
+        backend_error(&format!(
+            "cannot restore confirmed transaction {id}: {reason}"
+        ))
+    };
+    if !record_has_current_recovery_semantics(record) {
+        return Err(refuse(&format!(
+            "it was recorded under other recovery semantics than this build's ({RECOVERY_SEMANTICS}); apply and confirm the policy again with this build"
+        )));
+    }
+    if record.plan.ownership_domain != OWNERSHIP_DOMAIN {
+        return Err(refuse("it names another ownership domain"));
+    }
+    record.plan.validate_for_execution()?;
+    let checkpoint = record
+        .checkpoint
+        .as_ref()
+        .ok_or_else(|| refuse("it has no checkpoint"))?;
+    let artifact = store
+        .load_change_artifact(id)
+        .map_err(|error| refuse(&format!("its stored artifact is unreadable ({error})")))?
+        .ok_or_else(|| refuse("its stored nftables artifact is missing"))?;
+    if artifact.format != "nftables-json" || artifact.version != 1 {
+        return Err(refuse("unsupported nftables artifact format"));
+    }
+    verify_change_artifact_binding(checkpoint, &record.plan, &artifact).map_err(|_| {
+        refuse("its stored artifact or checkpoint does not match the integrity binding")
+    })?;
+    let mut stored: Value = serde_json::from_str(&artifact.document)
+        .map_err(|_| refuse("its stored artifact is not JSON"))?;
+    if let Some(commands) = stored["nftables"].as_array_mut() {
+        let replaced = commands
+            .first()
+            .and_then(|command| command["delete"]["table"]["handle"].as_u64());
+        if replaced.is_some_and(|handle| {
+            delete_owned_table_command(Some(handle))
+                .is_ok_and(|delete| commands.first() == Some(&delete))
+        }) {
+            commands.remove(0);
+        }
+    }
+    let document = build_apply_document(&record.plan, None)?;
+    let expected: Value =
+        serde_json::from_str(&document).map_err(|_| refuse("this build's batch is not JSON"))?;
+    if stored != expected {
+        return Err(refuse(
+            "its stored artifact is not what this build generates for its plan",
+        ));
+    }
+    Ok(document)
+}
+
+/// Apply's admission of the foreign state, without the checks that need the
+/// network or Docker, which are not up this early: live addresses, routes,
+/// forwarding, Docker identities and bridges, and the base-chain
+/// prerequisites of a NEW Apply (which the changed-boot restore never runs
+/// either). `manyfw status` re-checks those once the host is up.
+fn admit_ruleset(
+    plan: &TransactionPlan,
+    ruleset: &Value,
+    legacy: &manyfw_linux::LegacyFirewallObservation,
+    dumps: &manyfw_linux::IptablesNftDumps,
+    local_sources: manyfw_core::backend::LocalSources,
+    local_delivery: manyfw_core::backend::LocalSources,
+    verified_dnat: &[manyfw_core::backend::VerifiedDnat],
+) -> TxResult<()> {
+    let operations = validate_plan_structure_against(plan, ruleset, false)?;
+    refuse_forward_bypass_chains(plan, ruleset)?;
+    refuse_legacy_forward_diversion(plan, legacy)?;
+    refuse_unordered_foreign_chains(plan, ruleset, dumps, legacy)?;
+    validate_foreign_rules_with_delivery(
+        ruleset,
+        &operations,
+        legacy,
+        dumps,
+        Some(local_sources),
+        Some(local_delivery),
+        verified_dnat,
+    )
+}
+
+impl BootHost for NftBackend {
+    fn require_privileged(&self) -> TxResult<()> {
+        NftBackend::require_privileged()?;
+        require_trusted_executable()
+    }
+
+    fn require_nft(&self) -> TxResult<()> {
+        nft_runtime_ready().map_err(|reason| backend_error(&reason))
+    }
+
+    fn owned_listing(&self) -> TxResult<Option<Value>> {
+        NftBackend::owned_listing(self)
+    }
+
+    fn admit(&self, plan: &TransactionPlan) -> TxResult<()> {
+        let operations = plan
+            .operations
+            .iter()
+            .filter_map(|operation| operation.planned_operation.clone())
+            .collect::<Vec<_>>();
+        let mappings = allow_nat_mappings(&operations);
+        let captured = capture(manyfw_linux::CaptureScope {
+            nat: !mappings.is_empty(),
+            observation: false,
+        })?;
+        let ruleset = captured.listing().map_err(capture_error)?;
+        // Docker's DNAT is normally absent at boot; when it is present (a
+        // later manual run) only a verified one is excused, as in Apply.
+        let (verified, unverified) = verified_allow_dnat(&mappings, |mapping| {
+            manyfw_linux::verify_docker_nat_captured(mapping, &captured)
+        })?;
+        admit_ruleset(
+            plan,
+            &ruleset,
+            &captured.legacy(),
+            &captured.dumps(),
+            manyfw_linux::local_addresses(),
+            manyfw_linux::local_delivery(),
+            &verified,
+        )
+        .map_err(|error| with_unverified_reasons(error, &unverified))
+    }
+
+    fn submit(&self, document: &str) -> TxResult<()> {
+        run_nft_json(document, OWNERSHIP_DOMAIN)
+    }
+
+    fn pause(&self) {
+        std::thread::sleep(super::host_state::LOCK_RETRY);
+    }
+
+    fn boot_id(&self) -> String {
+        LinuxClock
+            .now()
+            .map(|reading| reading.boot_id)
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests;

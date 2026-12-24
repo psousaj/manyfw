@@ -1719,3 +1719,55 @@ as the final gate) was not clean; the owner decided:
   authorization. Nothing now checks that ManyFW runs in the host's initial
   network namespace: run inside a container or another namespace, it would
   observe and write that namespace's tables only.
+
+## Stage 8 note: boot restore, enable/disable and status (2026-12-23, #68)
+
+Sections 1.4, 5.2 and 5.3 are implemented **without host authorization**, per
+the owner decision of 2026-12-09: there is no authorization file, marker or
+acknowledgement flag, and the unit files have no environment condition. The
+gates are root, the root-owned executable, and the trusted recovery storage.
+Unproven: **no real boot has been tested** (KVM evidence is #69), and the change
+has had no independent audit.
+
+**Deviation from 5.2 (coordinator decision, 2026-12-23):** `enable` enables,
+starts and verifies `manyfw-recovery` and, when needed, `manyfw-docker-sync`,
+but only **enables** `manyfw-restore` for the next boot; it never starts or
+restarts it. Starting it would change the firewall at once from a stored plan,
+with no confirmation deadline and no rollback: the lockout class the product
+otherwise guards with a deadline. 5.2's literal "starts" predates that
+analysis. Nothing in `enable` creates, replaces or deletes `inet manyfw`. So
+that `status` does not report the boot of the `enable` as unrestored, `enable`
+records `pending_next_boot` when it newly enables the service.
+
+Decided while implementing, where this ADR was silent (coordinator or
+implementer, open to the owner):
+
+- The restore rebuilds the batch from the confirmed plan and requires the stored
+  artifact to equal it apart from the delete-by-handle of the table it replaced,
+  because a kernel handle means nothing after a reboot.
+- At boot it runs the structure and ownership checks, the forwarding-bypass
+  refusals and the foreign conflict analysis. It does not run the checks that
+  need the network or Docker, nor the base-chain prerequisites of a new Apply.
+- Any pending or `rollback_failure` record that may have changed something
+  defers the restore. One in `Preflight` or `Checkpoint` whose lock is free
+  never mutated: the restore, the recovery supervisor, `enable` and `disable`
+  record it as `failure`.
+- "Latest confirmed" is a sequence number `confirm` writes under the
+  transaction lock; records of earlier builds are used only when their order
+  is unambiguous.
+- A `docker:` source whose network or bridge ifindex changed across a boot
+  stays refused (fail closed) until a new plan: `status` names it
+  `docker_source_replan_required`. Correlating it again without a re-plan is
+  not implemented.
+- A confirmed table that is already present is a success without a change.
+- `manyfw-restore` holds `CAP_NET_ADMIN` and `CAP_NET_RAW` (the latter for
+  iptables-legacy), and is ordered after the managers that load before the
+  network, since `nftables.service` flushes the ruleset when it starts.
+- Unit ownership is a `# manyfw-unit-v1` marker line. `enable` also replaces a
+  unit of an earlier release installed by hand; `disable` stops it and leaves
+  the file.
+- `enable` requires the executable to be `/usr/bin/manyfw`, the path the units
+  run, and refuses while a transaction is pending, since it restarts the
+  recovery supervisor.
+- `disable` deletes the table by kernel handle and keeps `/var/lib/manyfw`, so
+  after a later `enable` the next boot restores the confirmed policy.
