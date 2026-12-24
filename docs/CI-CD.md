@@ -287,8 +287,10 @@ Speed-ups that were measured and adopted or rejected (run 48314833973):
 #### VPS host suite (#69)
 
 `vps-host` is the VPS-like evidence for host enforcement: SSH-only guests on
-which ManyFW is installed and enabled as an operator would. It has never been
-executed, and its duration is unmeasured. It always runs as its eleven
+which ManyFW is installed and enabled as an operator would. It has no accepted
+receipt: its first run (51608494230) failed the gate, and the
+[test matrix](TEST-MATRIX.md#run-51608494230-611b47c-gate-failed) says what
+passed in it. It always runs as its eleven
 shards (`core`, `boot`, `console`, `nat`, `docker`, `docker-nft`, `debian`, `ufw`, `firewalld`,
 `persistent`, `openrc`), one job and one fresh guest each, named
 `KVM vps-host-<shard>`, within the same 60-minute limit; the image cache key
@@ -297,6 +299,9 @@ plan is `tests/integration/kvm/lib/vps_host_shards.py`, described in the
 [test matrix](TEST-MATRIX.md#issue-69-vps-like-host-suite-vps-host). Dispatch
 it alone with
 `gh workflow run compatibility.yml --ref <branch> -f kvm_suites=vps-host`.
+
+The `ufw`, `firewalld` and `persistent` shards require the documented refusal of
+the one-step Apply beside another manager's INPUT chain, not a successful one.
 
 Each shard uploads `kvm-evidence-vps-host-<shard>-<sha>`. The
 `kvm-vps-host-evidence` job downloads them all and runs

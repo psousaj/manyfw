@@ -59,6 +59,8 @@ source "$LIB/vps-boot.sh"
 source "$LIB/vps-docker.sh"
 # shellcheck source=../lib/vps-nat.sh
 source "$LIB/vps-nat.sh"
+# shellcheck source=../lib/vps-manager.sh
+source "$LIB/vps-manager.sh"
 
 export MANYFW_VM_SSH_CONNECT_TIMEOUT=${MANYFW_VM_SSH_CONNECT_TIMEOUT:-$(scaled 5)}
 export TMPDIR=${TMPDIR:-"$VM_ROOT/tmp"}
@@ -173,10 +175,14 @@ sysctl -q -p /etc/sysctl.d/99-mfw-vps-forwarding.conf'
     printf '%s\n' "$backend" >"$evidence/docker-firewall-backend.txt"
 }
 
-# netfilter-persistent with a saved rule. Ubuntu and Debian have no
-# iptables.service or ip6tables.service: harness units of those names stand in
-# for the ones other distributions ship. All three are slow on purpose, so
-# that a restore not ordered after them would finish first.
+# netfilter-persistent with a saved rule. Its package makes iptables.service
+# and ip6tables.service aliases of its own unit (symlinks in
+# /etc/systemd/system), so the three names the restore is ordered after would
+# be one unit. Harness units replace the two aliases, as distributions that
+# ship them as units of their own would: each is timed by itself. The symlinks
+# are removed first, since writing through one overwrites the packaged unit.
+# All three are slow on purpose, so that a restore not ordered after them
+# would finish first.
 provision_iptables_persistent() {
     vm_apt install -y iptables-persistent
     vm_ssh sudo sh -c 'set -e
@@ -185,13 +191,22 @@ netfilter-persistent save
 mkdir -p /etc/systemd/system/netfilter-persistent.service.d
 printf "%s\n" "[Service]" "ExecStartPre=/bin/sleep 3" >/etc/systemd/system/netfilter-persistent.service.d/mfw-vps.conf
 for name in iptables ip6tables; do
+    unit=/etc/systemd/system/$name.service
+    [ ! -L "$unit" ] || rm "$unit"
     printf "%s\n" "[Unit]" "Description=Harness stand-in for $name.service" "DefaultDependencies=no" \
         "After=local-fs.target" "Wants=network-pre.target" "Before=network-pre.target" \
         "[Service]" "Type=oneshot" "RemainAfterExit=yes" "ExecStartPre=/bin/sleep 3" "ExecStart=/bin/true" \
-        "[Install]" "WantedBy=multi-user.target" >/etc/systemd/system/$name.service
+        "[Install]" "WantedBy=multi-user.target" >"$unit"
 done
 systemctl daemon-reload
-systemctl enable --now netfilter-persistent.service iptables.service ip6tables.service'
+systemctl enable --now iptables.service ip6tables.service
+# Enabled by its package, and enabling it again would recreate the aliases.
+# Restarted, it loads the saved rules as a boot does.
+systemctl restart netfilter-persistent.service
+if grep -q "Harness stand-in" /usr/lib/systemd/system/netfilter-persistent.service; then exit 1; fi
+for name in netfilter-persistent iptables ip6tables; do
+    systemctl is-active --quiet $name.service
+done'
 }
 
 # Debian 13 with Docker Engine from Docker's repository.
@@ -216,6 +231,14 @@ provision_alpine() {
     start_alpine_guest "$run_id"
     vm_ssh sudo apk add --no-cache bash dropbear iproute2 nftables openssh procps python3 tmux
     vm_ssh sudo sh -c 'printf "%s\n" "rc_logger=\"YES\"" >>/etc/rc.conf'
+    # Nft-only on purpose (ADR-0007 D9: a frontend that is not installed limits
+    # nothing): the shard proves ManyFW works with no iptables at all.
+    vm_ssh sh -c 'PATH=/usr/sbin:/usr/bin:/sbin:/bin
+for tool in iptables-save ip6tables-save; do
+    if command -v "$tool" >/dev/null; then echo "$tool: present"; exit 1; fi
+    echo "$tool: absent"
+done' >"$evidence/iptables-frontends.txt" \
+        || die 'the Alpine guest has an iptables frontend, so the shard would not exercise the nft-only case'
 }
 
 # The binary as an operator installs it, the harness helpers, the second SSH
@@ -305,7 +328,7 @@ rm -f /usr/local/sbin/nft /run/mfw-vps/fault /run/mfw-vps/hung /etc/mfw-vps/pad 
 tmux -L mfw-vps kill-server >/dev/null 2>&1
 screen -S mfw-vps -X quit >/dev/null 2>&1
 pkill -f "vps-listen[.]py"
-ip link delete mfw-addr 2>/dev/null
+[ -e /etc/mfw-vps/dnat-address ] || ip link delete mfw-addr 2>/dev/null
 ip netns delete vpsv1 2>/dev/null
 ip link delete mfw-v1 2>/dev/null
 ip link delete mfw-pad 2>/dev/null
@@ -318,11 +341,6 @@ if [ -e /run/mfw-vps/console.sh ]; then
     passwd -l root >/dev/null
     systemctl restart getty@tty1.service
     systemctl stop serial-getty@hvc0.service
-fi
-if [ -e /etc/mfw-vps/iptables ]; then
-    rm -f /etc/mfw-vps/iptables
-    iptables -D INPUT -p tcp --dport 18099 -j ACCEPT
-    iptables-legacy -D INPUT -p tcp --dport 18098 -j ACCEPT
 fi
 if [ -e /etc/nftables.conf.vps-orig ]; then
     systemctl disable nftables.service
@@ -337,6 +355,13 @@ ip netns list 2>/dev/null | grep -q "^vpsdrop" && {
     ip link delete mfw-drop 2>/dev/null
 }
 sh /usr/local/lib/mfw-vps/vps-boot-state.sh foreign'
+    # Status 3: the guest is not clean, and no later scenario can be trusted.
+    if groot test -e /etc/mfw-vps/dnat-address; then
+        release_dnat_address || exit 3
+    fi
+    if groot test -e /etc/mfw-vps/iptables; then
+        remove_harness_xtables || exit 3
+    fi
 )
 
 run_scenario() {
@@ -358,7 +383,15 @@ run_scenario() {
     result=$(python3 -B "$EVIDENCE_TOOL" finish "$evidence" "$name" "$status")
     printf 'scenario %s: %s\n' "$name" "$result"
     [[ "$result" == Passed ]] || tail -n 40 "$directory/scenario.log"
-    cleanup_scenario >"$directory/cleanup.log" 2>&1 || true
+    # Before the cleanup changes the network.
+    [[ "$result" != Failed ]] \
+        || capture_network "$directory/network" >"$directory/network-capture.log" 2>&1 || true
+    status=0
+    cleanup_scenario >"$directory/cleanup.log" 2>&1 || status=$?
+    if ((status == 3)); then
+        tail -n 40 "$directory/cleanup.log"
+        die "the guest is not clean after $name (see its cleanup.log); the remaining scenarios did not run"
+    fi
 }
 
 build_candidate
@@ -369,6 +402,7 @@ build_candidate
     || die "the guest's login shell does not decode the quoting vm_ssh uses for multi-line arguments"
 install_candidate
 install_boot_state
+capture_network "$evidence/network-provisioned" || true
 # The product needs no guest marker: remove the harness's own.
 groot rm -f /etc/manyfw-disposable-vm
 groot sh -c '[ ! -e /etc/manyfw-disposable-vm ]' || die 'the guest marker is still present'

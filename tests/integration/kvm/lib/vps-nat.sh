@@ -142,7 +142,10 @@ scenario_lockout_simulator_redirect_port_moved() {
 # "accepted" for one, so the plan needs the override, and a real new connection
 # then shows that it works.
 scenario_lockout_simulator_dnat_local() {
-    groot sh -c 'ip link add mfw-addr type dummy && ip address add 192.0.2.77/32 dev mfw-addr && ip link set mfw-addr up'
+    # The confirmed dnat stays past this scenario, until release_dnat_address
+    # in the cleanup. The marker has vps-boot-state.sh recreate the address at
+    # every boot, so that a reset cannot leave SSH translated to nowhere.
+    groot sh -c "mkdir -p /etc/mfw-vps && touch /etc/mfw-vps/dnat-address && sh $G/vps-boot-state.sh net"
     confirm_baseline
     foreign_begin
     dnat_ssh_policy 192.0.2.77 | stage_policy local
@@ -158,6 +161,25 @@ scenario_lockout_simulator_dnat_local() {
     expect_applied local
     expect_confirmed local
     ok 'that new path confirmed the transaction'
+}
+
+# The confirmed dnat of the scenario above translates the harness's SSH to an
+# address on mfw-addr: the policy goes first, then the address. `disable`
+# refuses while a transaction is pending, so one is waited out (recovery rolls
+# an unconfirmed one back at its deadline). Removing the last nat chain ends
+# the translation of the connection that carries the command, so `disable` runs
+# detached and its outcome is read over new connections. Whatever fails leaves
+# the address, and with it the harness's way in.
+release_dnat_address() {
+    try_until 120 no_pending_transaction \
+        || { echo 'cleanup: a transaction is still pending; the dnat and its address stay'; return 1; }
+    groot sh -c 'mkdir -p /run/mfw-vps; rm -f /run/mfw-vps/disable.rc
+nohup sh -c "manyfw disable >/run/mfw-vps/disable.log 2>&1; echo \$? >/run/mfw-vps/disable.rc" >/dev/null 2>&1 </dev/null &' \
+        || true
+    try_until 90 groot test -s /run/mfw-vps/disable.rc
+    groot sh -c 'cat /run/mfw-vps/disable.log; [ "$(cat /run/mfw-vps/disable.rc)" = 0 ]' \
+        || { echo 'cleanup: manyfw disable did not succeed; the address stays'; return 1; }
+    groot sh -c 'rm -f /etc/mfw-vps/dnat-address && ip link delete mfw-addr'
 }
 
 # Forwarding persisted as an operator must have it; the cleanup removes it.

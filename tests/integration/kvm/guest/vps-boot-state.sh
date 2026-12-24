@@ -5,6 +5,8 @@
 #            remote address, IPv4 and IPv6); before Docker, so that a published
 #            address on it exists when containers start. /etc/mfw-vps/pad adds
 #            an interface first, which shifts later interface indexes.
+#            /etc/mfw-vps/dnat-address holds 192.0.2.77 on mfw-addr, which a
+#            confirmed dnat of the harness's SSH needs at every boot.
 #   foreign  a foreign nftables table that ManyFW must preserve, and, with
 #            /etc/mfw-vps/iptables, one iptables-nft and one iptables-legacy
 #            rule present when the boot restore runs.
@@ -14,6 +16,11 @@ case $1 in
     net)
         if [ -e /etc/mfw-vps/pad ]; then
             ip link show mfw-pad >/dev/null 2>&1 || ip link add mfw-pad type dummy
+        fi
+        if [ -e /etc/mfw-vps/dnat-address ] && ! ip link show mfw-addr >/dev/null 2>&1; then
+            ip link add mfw-addr type dummy
+            ip address add 192.0.2.77/32 dev mfw-addr
+            ip link set mfw-addr up
         fi
         ip netns list | grep -q '^vpsclient' && exit 0
         sysctl -qw net.ipv6.conf.all.forwarding=1 net.ipv6.conf.default.forwarding=1

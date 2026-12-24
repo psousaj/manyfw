@@ -30,14 +30,14 @@ def _shard(platform, manager, scenarios):
     }
 
 
-# The lifecycle every variant with a foreign manager repeats beside it.
+# Every variant with a foreign manager. Its INPUT base chain makes the one-step
+# Apply path refuse, so these prove that refusal, and the lifecycle and boot
+# ordering of a host with no confirmed policy.
 MANAGER_SCENARIOS = (
-    "boot_enable_is_read_only",
-    "lockout_confirm_new_connection",
-    "lockout_timeout_rollback_restores_ssh",
-    "boot_restore_after_reboot",
-    "boot_ordering_no_cycle",
-    "boot_disable_removes_only_manyfw",
+    "manager_enable_without_policy",
+    "manager_apply_refused_foreign_input",
+    "manager_boot_ordering_without_policy",
+    "manager_disable_without_policy",
 )
 
 SHARDS = {
@@ -134,7 +134,8 @@ SHARDS = {
     )),
     "ufw": _shard("ubuntu", "ufw", MANAGER_SCENARIOS),
     "firewalld": _shard("ubuntu", "firewalld", MANAGER_SCENARIOS),
-    # netfilter-persistent, with stand-ins for iptables/ip6tables.service.
+    # netfilter-persistent with a saved INPUT rule, and stand-ins in place of
+    # its iptables/ip6tables.service aliases.
     "persistent": _shard("ubuntu", "iptables-persistent", MANAGER_SCENARIOS),
     # Alpine/OpenRC, no foreign manager: lifecycle, lockout and reboot.
     "openrc": _shard("alpine", "none", (

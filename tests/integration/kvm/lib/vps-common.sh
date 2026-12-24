@@ -133,14 +133,18 @@ no_pending_transaction() {
     groot sh -c '! grep -Eqs "\"state\": *\"(applying|verifying|confirmation|rollback)\"" /var/lib/manyfw/transactions/*.json'
 }
 
-# Harness cleanup between scenarios, not a product path: every scenario starts
-# enabled, with no ManyFW table and no transaction history.
-reset_manyfw() {
+# Harness cleanup between scenarios, not a product path: no ManyFW unit, table
+# or transaction history.
+remove_manyfw() {
     wait_until 120 'the pending transaction of an earlier scenario to end' no_pending_transaction
     groot sh -c 'rm -f /usr/local/sbin/nft /run/mfw-vps/fault /run/mfw-vps/hung
 manyfw disable >/dev/null 2>&1 || true
 rm -rf /var/lib/manyfw /run/mfw-vps/session
 /usr/sbin/nft delete table inet manyfw 2>/dev/null || true'
+}
+# Every scenario that applies starts enabled and otherwise clean.
+reset_manyfw() {
+    remove_manyfw
     enable_manyfw reset
 }
 
@@ -355,6 +359,32 @@ expect_healthy() {
 
 boot_result() {
     groot cat /var/lib/manyfw/boot-restore.json >"$1" || die 'there is no boot restore result'
+}
+
+# --- diagnostics -------------------------------------------------------------
+
+# capture_network DIR: what the guest's network is and what ManyFW discovers of
+# it, so that a refusal can be diagnosed from the evidence. Read-only, bounded
+# and best effort: it never fails a scenario, and a command the guest lacks
+# (nexthop objects) leaves only its error.
+capture_network() {
+    local directory=$1 name command
+    mkdir -p -- "$directory" || return 0
+    vm_ssh_bounded 10 true >/dev/null 2>&1 </dev/null \
+        || { echo 'capture_network: the guest is unreachable'; return 0; }
+    while read -r name command; do
+        # Split into words on purpose.
+        # shellcheck disable=SC2086
+        vm_ssh_bounded 60 sudo $command >"$directory/$name" 2>"$directory/$name.err" </dev/null || true
+    done <<'COMMANDS'
+route4.json ip -d -j -4 route show table all
+route6.json ip -d -j -6 route show table all
+nexthop.txt ip -d nexthop
+rule4.txt ip rule
+rule6.txt ip -6 rule
+address.json ip -d -j addr
+discover.json manyfw discover -F json
+COMMANDS
 }
 
 # --- guest services of a scenario --------------------------------------------

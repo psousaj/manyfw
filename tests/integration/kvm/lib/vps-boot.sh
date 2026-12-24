@@ -129,24 +129,10 @@ manager_services() {
     esac
 }
 
-scenario_boot_ordering_no_cycle() {
+# After a boot: no ordering cycle, and the restore after every service of
+# manager_services and before the network.
+expect_boot_order() {
     local service restore_start
-    confirm_baseline
-    if loads_nftables_service; then
-        # The distribution's service starts with `flush ruleset`; a restore
-        # ordered before it would lose its table. Its table is loaded here too
-        # so that the foreign state before and after the boot can be compared.
-        groot sh -c 'cp -p /etc/nftables.conf /etc/nftables.conf.vps-orig
-printf "%s\n" "#!/usr/sbin/nft -f" "flush ruleset" "table inet vps_nftables_service {" "  chain preserved {" "    counter" "  }" "}" >/etc/nftables.conf
-systemctl enable nftables.service
-nft add table inet vps_nftables_service
-nft add chain inet vps_nftables_service preserved
-nft add rule inet vps_nftables_service preserved counter'
-    fi
-    foreign_begin reboot
-    reboot_guest
-    expect_boot_restored
-    owned_table "$scenario_dir/owned-after.json"
     if systemd_guest; then
         groot systemd-analyze verify /etc/systemd/system/manyfw-restore.service \
             >"$scenario_dir/systemd-analyze-verify.txt" 2>&1 || true
@@ -170,6 +156,26 @@ nft add rule inet vps_nftables_service preserved counter'
         ok 'no dependency cycle in rc.log'
     fi
     expect_restored_before_network
+}
+
+scenario_boot_ordering_no_cycle() {
+    confirm_baseline
+    if loads_nftables_service; then
+        # The distribution's service starts with `flush ruleset`; a restore
+        # ordered before it would lose its table. Its table is loaded here too
+        # so that the foreign state before and after the boot can be compared.
+        groot sh -c 'cp -p /etc/nftables.conf /etc/nftables.conf.vps-orig
+printf "%s\n" "#!/usr/sbin/nft -f" "flush ruleset" "table inet vps_nftables_service {" "  chain preserved {" "    counter" "  }" "}" >/etc/nftables.conf
+systemctl enable nftables.service
+nft add table inet vps_nftables_service
+nft add chain inet vps_nftables_service preserved
+nft add rule inet vps_nftables_service preserved counter'
+    fi
+    foreign_begin reboot
+    reboot_guest
+    expect_boot_restored
+    owned_table "$scenario_dir/owned-after.json"
+    expect_boot_order
     expect_healthy ordering
     ok 'the restored table survived the other firewall services'
 }
@@ -346,6 +352,20 @@ scenario_boot_restore_iptables_capabilities() {
     ok 'the restore unit read both iptables backends and restored'
 }
 
+# The scenario above leaves an iptables-nft `ip filter` table and a legacy
+# `filter` table, whose base chains the planner rightly takes for foreign ones
+# (run 51608494230: MissingHook Forward and Ownership filter/INPUT in the next
+# two scenarios). A legacy table goes only with its module, so the guest, which
+# had neither table before, is rebooted: nothing is flushed or deleted.
+remove_harness_xtables() {
+    groot rm -f /etc/mfw-vps/iptables || return 1
+    (reboot_guest) || return 1
+    groot sh -c 'tables=$(/usr/sbin/nft list tables) || exit 1
+if printf "%s\n" "$tables" | grep -qx "table ip filter"; then exit 1; fi
+if grep -qsx filter /proc/net/ip_tables_names; then exit 1; fi' \
+        || { echo 'cleanup: an xtables filter table survived the reboot'; return 1; }
+}
+
 # --- a destination-CIDR allow on INPUT ---------------------------------------
 
 # Two more addresses of this host, inside and outside 198.18.52.0/24, and the
@@ -404,19 +424,21 @@ scenario_boot_input_destination_cidr_after_reboot() {
     expect_cidr_policy rebooted
 }
 
-# Unit enablement of everything but ManyFW.
+# Unit enablement of everything but ManyFW. A `transient` unit (a login
+# session's scope, a container's) has no enablement and is not listed: the
+# harness's own sessions come and go between the two listings.
 foreign_units() {
     if systemd_guest; then
-        groot sh -c "systemctl list-unit-files --no-legend --no-pager | grep -v '^manyfw-' | awk '{print \$1, \$2}'" >"$1"
+        groot sh -c "systemctl list-unit-files --no-legend --no-pager | grep -v '^manyfw-' | awk '\$2 != \"transient\" {print \$1, \$2}'" >"$1"
     else
         groot sh -c "rc-update show -v | grep -v manyfw-; ls /etc/init.d | grep -v manyfw-" >"$1"
     fi
 }
 
-scenario_boot_disable_removes_only_manyfw() {
+# `disable` removes ManyFW's units and table, keeps its history and changes no
+# other service.
+expect_disable_removes_only_manyfw() {
     local directory left
-    confirm_baseline
-    foreign_begin
     foreign_units "$scenario_dir/units-before.txt"
     groot manyfw disable >"$scenario_dir/disable.json" 2>"$scenario_dir/disable.err" \
         || die "manyfw disable failed: $(tail -1 "$scenario_dir/disable.err")"
@@ -431,4 +453,10 @@ scenario_boot_disable_removes_only_manyfw() {
     cmp -s "$scenario_dir/units-before.txt" "$scenario_dir/units-after.txt" \
         || die 'disable changed other services'
     ok 'other services are unchanged'
+}
+
+scenario_boot_disable_removes_only_manyfw() {
+    confirm_baseline
+    foreign_begin
+    expect_disable_removes_only_manyfw
 }

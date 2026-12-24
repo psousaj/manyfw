@@ -9,6 +9,7 @@ import importlib.util
 import json
 import pathlib
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -34,6 +35,34 @@ shards = load("production_recovery_shards", KVM / "lib" / "production_recovery_s
 window = load("rule_window", KVM / "lib" / "rule-window.py")
 
 
+# Shards whose manager owns an INPUT base chain: Apply refuses there.
+MANAGER_SHARDS = ("ufw", "firewalld", "persistent")
+
+
+def shell_function(path, name):
+    """The text of one shell function, to run it against stand-ins."""
+    text = path.read_text(encoding="utf-8")
+    # The closer of the opener: a guest script inside may end a line with `}`.
+    match = (re.search(rf"(?ms)^{name}\(\) \{{\n.*?^\}}\n", text)
+             or re.search(rf"(?ms)^{name}\(\) \(\n.*?^\)\n", text))
+    if match is None:
+        raise AssertionError(f"{path.name} has no function {name}")
+    return match.group(0)
+
+
+def stub_path(directory, stubs, real=()):
+    """A PATH holding only stand-ins (shell scripts) and the named real tools."""
+    bin_directory = pathlib.Path(directory) / "bin"
+    bin_directory.mkdir()
+    for name, body in stubs.items():
+        stub = bin_directory / name
+        stub.write_text(f"#!/bin/sh\n{body}\n")
+        stub.chmod(0o755)
+    for name in real:
+        (bin_directory / name).symlink_to(shutil.which(name))
+    return str(bin_directory)
+
+
 def scenario_bodies():
     """Every `scenario_<name>` function of the suite's libraries."""
     bodies = {}
@@ -55,7 +84,8 @@ class PlanTests(unittest.TestCase):
 
     def test_every_scenario_records_foreign_state_and_a_check(self):
         helpers = ("ok ", "expect_refused_then_rolled_back", "expect_restored_before_network",
-                   "expect_restore_refused", "expect_published_policy")
+                   "expect_restore_refused", "expect_published_policy",
+                   "expect_disable_removes_only_manyfw")
         for name, body in scenario_bodies().items():
             with self.subTest(name):
                 self.assertIn("foreign_begin", body)
@@ -77,7 +107,14 @@ class PlanTests(unittest.TestCase):
                 self.assertIn(entry["manager"], ("none", "docker", "docker-nftables", "ufw",
                                                  "firewalld", "iptables-persistent"))
                 # `core` is the lockout shard; every other one runs the lifecycle.
-                if name != "core":
+                if name in MANAGER_SHARDS:
+                    self.assertEqual(entry["scenarios"], (
+                        "manager_enable_without_policy",
+                        "manager_apply_refused_foreign_input",
+                        "manager_boot_ordering_without_policy",
+                        "manager_disable_without_policy",
+                    ))
+                elif name != "core":
                     self.assertIn("boot_enable_is_read_only", entry["scenarios"])
                     self.assertIn("boot_disable_removes_only_manyfw", entry["scenarios"])
 
@@ -427,6 +464,368 @@ true
         self.assertIn("manyfw [c]onfirm", guest)
         self.assertIsNone(re.search(r"manyfw (apply|confirm)", guest))
         self.assertLess(guest.index("pkill -KILL"), guest.index("rm -f /usr/local/sbin/nft"))
+
+
+class ForeignUnitTests(unittest.TestCase):
+    """What `disable changed other services` compares."""
+
+    def listing(self, units):
+        with tempfile.TemporaryDirectory() as directory:
+            units_file = pathlib.Path(directory) / "units"
+            units_file.write_text("".join(f"{name} {state} enabled\n" for name, state in units))
+            path = stub_path(directory, {"systemctl": f"cat {units_file}"},
+                             real=("sh", "cat", "grep", "awk"))
+            result = bash(f"""{shell_function(KVM / 'lib' / 'vps-boot.sh', 'foreign_units')}
+systemd_guest() {{ :; }}
+groot() {{ PATH={path} "$@"; }}
+foreign_units {directory}/out
+""")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return (pathlib.Path(directory) / "out").read_text()
+
+    def test_a_changed_session_scope_is_no_change(self):
+        before = self.listing([("ssh.service", "enabled"), ("session-61.scope", "transient")])
+        after = self.listing([("ssh.service", "enabled"), ("session-66.scope", "transient")])
+        self.assertEqual(before, after)
+        self.assertIn("ssh.service enabled", before)
+
+    def test_every_persistent_foreign_unit_is_still_compared(self):
+        for state in ("enabled", "disabled", "static", "masked", "generated",
+                      "enabled-runtime", "alias", "indirect"):
+            with self.subTest(state):
+                self.assertIn(f"ufw.service {state}", self.listing([("ufw.service", state)]))
+        self.assertNotEqual(self.listing([("ufw.service", "enabled")]),
+                            self.listing([("ufw.service", "disabled")]))
+        self.assertNotIn("manyfw-restore", self.listing([("manyfw-restore.service", "enabled")]))
+
+
+class DnatCleanupTests(unittest.TestCase):
+    """A confirmed dnat translates the harness's SSH to an address on mfw-addr."""
+
+    def release(self, disable_status=0, pending=False):
+        result = bash(f"""{shell_function(KVM / 'lib' / 'vps-nat.sh', 'release_dnat_address')}
+try_until() {{ shift; "$@"; }}
+no_pending_transaction() {{ {'false' if pending else 'true'}; }}
+groot() {{
+    printf 'CALL %s\\n' "$(printf '%s ' "$@" | tr '\\n' ' ')" >&2
+    case "$*" in *'"$(cat /run/mfw-vps/disable.rc)" = 0'*) return {disable_status} ;; esac
+}}
+release_dnat_address
+""")
+        calls = [line for line in result.stderr.splitlines() if line.startswith("CALL ")]
+        return result.returncode, calls
+
+    def test_the_policy_is_removed_before_the_address_in_separate_guest_calls(self):
+        status, calls = self.release()
+        self.assertEqual(status, 0, calls)
+        removal = [i for i, call in enumerate(calls) if "manyfw disable" in call]
+        deletion = [i for i, call in enumerate(calls) if "ip link delete mfw-addr" in call]
+        self.assertEqual((len(removal), len(deletion)), (1, 1), calls)
+        self.assertLess(removal[0], deletion[0], calls)
+        # The removal ends the translation of the connection that carries it.
+        self.assertIn("nohup", calls[removal[0]])
+        self.assertTrue(any("test -s /run/mfw-vps/disable.rc" in call
+                            for call in calls[removal[0]:deletion[0]]), calls)
+
+    def test_the_address_stays_while_the_policy_may(self):
+        for arguments in ({"disable_status": 1}, {"pending": True}):
+            with self.subTest(arguments):
+                status, calls = self.release(**arguments)
+                self.assertNotEqual(status, 0, calls)
+                self.assertFalse([c for c in calls if "ip link delete" in c], calls)
+
+    def test_the_cleanup_leaves_the_address_to_the_release(self):
+        body = shell_function(SUITE_PATH, "cleanup_scenario")
+        self.assertIn("[ -e /etc/mfw-vps/dnat-address ] || ip link delete mfw-addr", body)
+        self.assertIn("release_dnat_address || exit 3", body)
+
+    def test_the_address_returns_at_boot_while_the_scenario_needs_it(self):
+        scenario = scenario_bodies()["lockout_simulator_dnat_local"]
+        self.assertLess(scenario.index("/etc/mfw-vps/dnat-address"),
+                        scenario.index("confirm_baseline"))
+        script = (KVM / "guest" / "vps-boot-state.sh").read_text(encoding="utf-8")
+        for marked in (True, False):
+            with self.subTest(marked), tempfile.TemporaryDirectory() as directory:
+                marker = pathlib.Path(directory) / "dnat-address"
+                if marked:
+                    marker.touch()
+                log = pathlib.Path(directory) / "log"
+                # `ip netns list` names the client namespace: the state after
+                # the first boot, where the rest of `net` does nothing.
+                path = stub_path(directory, {
+                    "ip": f'echo "$*" >>{log}\ncase "$*" in "netns list") echo vpsclient ;; '
+                          '"link show mfw-addr") exit 1 ;; esac',
+                }, real=("grep",))
+                copy = pathlib.Path(directory) / "state.sh"
+                copy.write_text(re.sub(r"(?m)^PATH=.*$", f"PATH={path}", script)
+                                .replace("/etc/mfw-vps/dnat-address", str(marker)))
+                result = subprocess.run(["/bin/sh", str(copy), "net"], capture_output=True,
+                                        text=True, check=False, env={"PATH": path})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual("address add 192.0.2.77/32 dev mfw-addr" in log.read_text(),
+                                 marked, log.read_text())
+
+
+class XtablesCleanupTests(unittest.TestCase):
+    """The iptables rules of one boot scenario must leave no table behind."""
+
+    def remove(self, tables="table inet vps_foreign", legacy=""):
+        with tempfile.TemporaryDirectory() as directory:
+            names = pathlib.Path(directory) / "ip_tables_names"
+            names.write_text(legacy)
+            path = stub_path(directory, {"nft": f"echo '{tables}'"}, real=("grep",))
+            result = bash(f"""{shell_function(KVM / 'lib' / 'vps-boot.sh', 'remove_harness_xtables')}
+reboot_guest() {{ echo REBOOT >&2; }}
+groot() {{
+    echo "CALL $1 $2 $3" >&2
+    [[ $1 == sh ]] || return 0
+    local script=${{3//\/usr\/sbin\/nft/nft}}
+    PATH={path} /bin/sh -c "${{script//\/proc\/net\/ip_tables_names/{names}}}"
+}}
+remove_harness_xtables
+""")
+        return result.returncode, result.stderr
+
+    def test_the_marker_goes_then_a_reboot_drops_both_tables(self):
+        status, log = self.remove()
+        self.assertEqual(status, 0, log)
+        self.assertLess(log.index("CALL rm -f /etc/mfw-vps/iptables"), log.index("REBOOT"))
+        self.assertLess(log.index("REBOOT"), log.index("CALL sh -c"))
+
+    def test_a_surviving_table_is_reported(self):
+        for arguments in ({"tables": "table ip filter"}, {"legacy": "filter\n"}):
+            with self.subTest(arguments):
+                status, log = self.remove(**arguments)
+                self.assertNotEqual(status, 0, log)
+
+    def test_the_cleanup_deletes_no_rule_and_an_unclean_guest_stops_the_shard(self):
+        body = shell_function(SUITE_PATH, "cleanup_scenario")
+        self.assertIn("remove_harness_xtables || exit 3", body)
+        self.assertNotRegex(body, r"iptables(-legacy)? -[DFX]")
+        runner = shell_function(SUITE_PATH, "run_scenario")
+        self.assertRegex(runner, r"== 3")
+
+
+def guest_scripts(function):
+    """The multi-line scripts a provisioning function sends to the guest."""
+    with tempfile.TemporaryDirectory() as directory:
+        out = pathlib.Path(directory) / "script"
+        result = bash(f"""{shell_function(SUITE_PATH, function)}
+evidence={directory}
+run_id=test
+vm_apt() {{ :; }}
+start_alpine_guest() {{ :; }}
+vm_ssh() {{
+    local argument
+    for argument; do [[ $argument != *$'\\n'* ]] || printf '%s\\n' "$argument" >>{out}; done
+}}
+{function}
+""")
+        if result.returncode:
+            raise AssertionError(result.stderr)
+        return out.read_text() if out.exists() else ""
+
+
+class ProvisioningTests(unittest.TestCase):
+    def test_persistent_keeps_the_packaged_unit_behind_its_aliases(self):
+        script = guest_scripts("provision_iptables_persistent")
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            etc, usr, log = base / "etc", base / "usr", base / "log"
+            etc.mkdir()
+            usr.mkdir()
+            packaged = usr / "netfilter-persistent.service"
+            packaged.write_text("the packaged unit\n")
+            for name in ("iptables", "ip6tables"):
+                (etc / f"{name}.service").symlink_to(packaged)
+            path = stub_path(directory, {
+                "iptables": "exit 0",
+                "netfilter-persistent": "exit 0",
+                # systemd refuses to enable an alias name.
+                "systemctl": f'echo "$*" >>{log}\ncase "$1" in enable) for unit; do '
+                             f'[ ! -L "{etc}/$unit" ] || exit 1; done ;; esac',
+            }, real=("mkdir", "rm", "grep"))
+            result = subprocess.run(
+                ["/bin/sh", "-c", script.replace("/etc/systemd/system", str(etc))
+                 .replace("/usr/lib/systemd/system", str(usr))],
+                capture_output=True, text=True, check=False, env={"PATH": path})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(packaged.read_text(), "the packaged unit\n")
+            for name in ("iptables", "ip6tables"):
+                unit = etc / f"{name}.service"
+                self.assertFalse(unit.is_symlink(), name)
+                self.assertIn(f"Harness stand-in for {name}.service", unit.read_text())
+            calls = log.read_text().splitlines()
+        self.assertIn("enable --now iptables.service ip6tables.service", calls)
+        self.assertIn("restart netfilter-persistent.service", calls)
+        self.assertFalse([c for c in calls
+                          if c.startswith(("enable", "reenable")) and "netfilter" in c], calls)
+
+class AlpineProvisioningTests(unittest.TestCase):
+    def test_alpine_is_proven_to_have_no_iptables_frontend(self):
+        script = guest_scripts("provision_alpine")
+        body = shell_function(SUITE_PATH, "provision_alpine")
+        self.assertNotRegex(body, r"apk add[^\n]*iptables")
+        script = script[script.index("PATH="):]
+        for present in ((), ("iptables-save",), ("ip6tables-save",)):
+            with self.subTest(present), tempfile.TemporaryDirectory() as directory:
+                path = stub_path(directory, {name: "exit 0" for name in present})
+                result = subprocess.run(
+                    ["/bin/sh", "-c", re.sub(r"(?m)^PATH=\S+", f"PATH={path}", script)],
+                    capture_output=True, text=True, check=False, env={"PATH": path})
+                self.assertEqual(result.returncode == 0, not present, result.stdout)
+                self.assertIn(f"{present[0]}: present" if present else "iptables-save: absent",
+                              result.stdout)
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def test_the_network_capture_is_read_only_bounded_and_best_effort(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = bash(f"""vm_ssh_bounded() {{
+    local bound=$1
+    shift
+    echo "$bound $*" >>{directory}/calls
+    cat >/dev/null
+    [[ "$*" != *nexthop* ]] || return 1
+    echo captured
+}}
+capture_network {directory}/network
+echo survived
+""")
+            self.assertIn("survived", result.stdout, result.stderr)
+            calls = (pathlib.Path(directory) / "calls").read_text().splitlines()
+            files = sorted(p.name for p in (pathlib.Path(directory) / "network").iterdir()
+                           if not p.name.endswith(".err"))
+        self.assertEqual([call.split(" ", 1)[1] for call in calls], [
+            "true",
+            "sudo ip -d -j -4 route show table all",
+            "sudo ip -d -j -6 route show table all",
+            "sudo ip -d nexthop",
+            "sudo ip rule",
+            "sudo ip -6 rule",
+            "sudo ip -d -j addr",
+            "sudo manyfw discover -F json",
+        ])
+        self.assertEqual(files, ["address.json", "discover.json", "nexthop.txt", "route4.json",
+                                 "route6.json", "rule4.txt", "rule6.txt"])
+
+    def test_it_runs_after_provisioning_and_on_each_failure(self):
+        suite = SUITE_PATH.read_text(encoding="utf-8")
+        self.assertLess(suite.index("\ninstall_boot_state\n"),
+                        suite.index('capture_network "$evidence/network-provisioned"'))
+        with tempfile.TemporaryDirectory() as directory:
+            result = bash(f"""EVIDENCE_TOOL={KVM / 'lib' / 'vps_evidence.py'}
+evidence={directory}
+foreign_end() {{ :; }}
+cleanup_scenario() {{ return "${{CLEANUP:-0}}"; }}
+capture_network() {{ echo "$1" >>{directory}/captured; return 1; }}
+{shell_function(SUITE_PATH, 'run_scenario')}
+scenario_broken() {{ die no; }}
+scenario_absent() {{ not_applicable 'nothing to test'; }}
+run_scenario broken
+run_scenario absent
+CLEANUP=1 run_scenario absent
+echo between
+CLEANUP=3 run_scenario absent
+echo after
+""")
+            captured = (pathlib.Path(directory) / "captured").read_text().split()
+        self.assertEqual(captured, [f"{directory}/scenarios/broken/network"])
+        self.assertIn("between", result.stdout, result.stderr)
+        self.assertNotIn("after", result.stdout.split())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not clean", result.stderr)
+
+
+class ManagerScenarioTests(unittest.TestCase):
+    """The refusal contract of the shards where a manager owns INPUT."""
+
+    UFW = 'Ownership { resource: "filter/INPUT", owner: Unknown }'
+    FIREWALLD = 'Ownership { resource: "firewalld/filter_INPUT", owner: Unknown }'
+
+    PLAIN = "one-step Apply is not supported beside another manager's INPUT chain"
+
+    def refused(self, manager="ufw", diagnostic=None, rc=1, records=("a", "a"), ruleset=("r", "r"),
+                tables="table inet other", pending=False, plain=True):
+        diagnostic = diagnostic or (self.FIREWALLD if manager == "firewalld" else self.UFW)
+        if plain:
+            diagnostic = f"{diagnostic}; {self.PLAIN}"
+        report = json.dumps({"status": "error", "diagnostic": f"planner refused: {diagnostic}"})
+        with tempfile.TemporaryDirectory() as directory:
+            pathlib.Path(directory, "report").write_text(report + "\n")
+            pathlib.Path(directory, "cm").mkdir()
+            result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
+scenario_dir={directory} manager={manager} CURRENT_DIR={directory}/cm GUEST_USER=mfw ssh_source=10.0.2.2
+SSH_OPTIONS=()
+ssh_options() {{ :; }}; ssh() {{ echo '10.0.2.2 1 10.0.2.15 22'; }}; vm_ssh() {{ :; }}
+reset_manyfw() {{ :; }}; foreign_begin() {{ :; }}; stage_policy() {{ cat >/dev/null; }}
+n=0
+ruleset_bytes() {{ case $1 in *before*) echo {ruleset[0]} ;; *) echo {ruleset[1]} ;; esac >"$1"; }}
+records_listing() {{ case $1 in *before*) echo {records[0]} ;; *) echo {records[1]} ;; esac >"$1"; }}
+session() {{ :; }}
+fetch_session() {{ cp {directory}/report "$scenario_dir/$1-$1.err"; echo {rc} >"$scenario_dir/$1-$1.rc"; }}
+no_pending_transaction() {{ {'false' if pending else 'true'}; }}
+groot() {{ echo '{tables}'; }}
+scenario_manager_apply_refused_foreign_input
+""")
+        return result.returncode == 0, result.stderr
+
+    def test_the_exact_refusal_of_each_manager_passes(self):
+        for manager in ("ufw", "iptables-persistent", "firewalld"):
+            with self.subTest(manager):
+                passed, log = self.refused(manager)
+                self.assertTrue(passed, log)
+
+    def test_anything_else_fails(self):
+        for why, arguments in (
+            ("applied", {"rc": 0}),
+            ("another refusal", {"diagnostic": "management path: cut"}),
+            ("no plain-words reason", {"plain": False}),
+            ("another manager's chain", {"manager": "firewalld", "diagnostic": self.UFW}),
+            ("a record", {"records": ("a", "b")}),
+            ("a pending transaction", {"pending": True}),
+            ("a ruleset change", {"ruleset": ("r", "s")}),
+            ("an owned table", {"tables": "table inet manyfw"}),
+            ("an unknown manager", {"manager": "none"}),
+        ):
+            with self.subTest(why):
+                passed, log = self.refused(**arguments)
+                self.assertFalse(passed, log)
+
+    def test_no_manager_scenario_needs_a_successful_apply(self):
+        bodies = scenario_bodies()
+        for name in plan.SHARDS["ufw"]["scenarios"]:
+            with self.subTest(name):
+                for helper in ("confirm_baseline", "apply_policy", "confirm_new",
+                               "confirm_nat_policy"):
+                    self.assertNotIn(helper, bodies[name])
+
+    def test_ordering_requires_a_boot_restore_with_nothing_to_restore(self):
+        for status, boot, passes in (("no_confirmed_plan", "now", True),
+                                     ("no_confirmed_plan", "earlier", False),
+                                     ("pending_next_boot", "now", False),
+                                     ("restored", "now", False)):
+            with tempfile.TemporaryDirectory() as directory:
+                result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
+scenario_dir={directory}
+remove_manyfw() {{ :; }}; foreign_begin() {{ :; }}; enable_manyfw() {{ :; }}
+reboot_guest() {{ :; }}; expect_boot_order() {{ echo ordered; }}; expect_no_owned_table() {{ :; }}
+boot_result() {{ echo '{{"status": "{status}", "boot_id": "{boot}"}}' >"$1"; }}
+boot_id() {{ echo now; }}
+status() {{ :; }}
+expect_status() {{ echo "$1=$2"; }}
+scenario_manager_boot_ordering_without_policy
+""")
+            self.assertEqual(result.returncode == 0, passes, (status, boot, result.stderr))
+            if passes:
+                for line in ("ordered", "boot_restore.state=no_confirmed_plan",
+                             "overall=no_confirmed_plan", "owned_table.state=none"):
+                    self.assertIn(line, result.stdout.split())
+
+    def test_the_pre_enable_state_is_what_the_reboot_is_compared_with(self):
+        body = scenario_bodies()["manager_boot_ordering_without_policy"]
+        self.assertLess(body.index("remove_manyfw"), body.index("foreign_begin reboot"))
+        self.assertLess(body.index("foreign_begin reboot"), body.index("enable_manyfw"))
 
 
 class GuestHelperTests(unittest.TestCase):

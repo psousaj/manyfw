@@ -103,13 +103,13 @@ networking state; this is isolated to the disposable guest.
 `kvm/run-suite.sh vps-host [shard]` creates SSH-only guests from the pinned
 images, installs ManyFW as `/usr/bin/manyfw`, removes the harness's guest
 marker and drives apply, confirm, `enable`, reboots and `disable` as an
-operator does. It changes firewalls inside those guests only. It has not been
-executed yet; see the
+operator does. It changes firewalls inside those guests only. It has no
+accepted receipt yet; see the
 [test matrix](../../docs/TEST-MATRIX.md#issue-69-vps-like-host-suite-vps-host).
 
 - Shards and scenarios: `kvm/lib/vps_host_shards.py`. Each scenario is a
-  `scenario_<name>` function in `kvm/lib/vps-{lockout,boot,docker,nat}.sh`; add
-  it to both, or the offline contract fails.
+  `scenario_<name>` function in `kvm/lib/vps-{lockout,boot,docker,nat,manager}.sh`;
+  add it to both, or the offline contract fails.
 - Guests: the pinned Ubuntu, Debian 13 and Alpine images of `kvm/lib/images.env`.
   The `console` guest also has a virtio console (`hvc0`); its `tty1` scenario types
   on the VM keyboard through QMP (`kvm/lib/qmp-type.py`).
