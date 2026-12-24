@@ -418,8 +418,12 @@ What this does **not** cover:
   taken to be the first IPv4 address the netlink dump lists for the input
   interface (`nf_nat_redirect_ipv4`), which drops the packet when that
   interface has none; with the interface unknown, a redirected connection is
-  never counted as accepted. All of this comes from reading the kernel source,
-  **not** from a run on a real kernel.
+  never counted as accepted. These rules come from reading the kernel source.
+  In KVM run [51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d` the `nat` scenarios compared the
+  simulation with real new connections (redirects that keep and move the port,
+  `dnat` to another address, a multi-homed guest, a schema v1 pair); an input
+  interface without an IPv4 address and an unknown input interface have not run
+  on a real kernel.
 - **Paths without an inbound TCP socket** (mosh, a cloud provider's session
   agent, Tailscale SSH) and commands run from `tmux`, `screen`, `nohup`, a
   service or automation that no longer descends from the connection: there is
@@ -436,11 +440,18 @@ What this does **not** cover:
   connection that works proves the path for that client only.
 - Root can rewrite the record and its sidecar; this protects an operator from
   a mistake, not the host from root.
-- Tests run on injected `/proc`, `sock_diag` and terminal data. There is **no
-  real-kernel evidence** yet ([#69](https://github.com/psousaj/manyfw/issues/69))
-  An independent audit of the first implementation found no critical or high
-  defect, and an independent re-audit of the repairs reviewed d86cef5 (source
-  review only). The fixes made after that re-audit have not been audited.
+- Unit tests run on injected `/proc`, `sock_diag` and terminal data. Real-kernel
+  evidence is KVM run [51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d`
+  ([#69](https://github.com/psousaj/manyfw/issues/69)), in disposable guests
+  only, not on a real host.
+- **Audit history** (independent reviews of source only). #67, #68 and the
+  Docker re-correlation each had an audit; the one of #67 found no critical or
+  high defect in the first implementation. The repairs were re-audited: those
+  of #67 and #68 at d86cef5, then 32d9f95, 7009706 and 8f0795a (no re-audit of
+  the re-correlation repairs is recorded). 6c9a100,
+  ce51cc5 and 382ba02 had a final audit that found no fail-open path. The
+  repairs of that final audit (c95d87d) are **not re-audited**; they ran in the
+  accepted KVM run.
 
 ## Host enforcement on real hosts
 
@@ -499,14 +510,16 @@ may care about:
   traversal of the hooks and local delivery through the local routing table; it
   does not model VRF, re-injected traffic, cloud security groups or upstream
   NAT, and an allow is only as good as the other managers let it be.
-- Evidence is from disposable KVM guests: the stage-6 observed-apply scenarios
-  (bare host, Docker in nftables and iptables modes, the IPv6 drop of an
-  IPv4-only policy) and all six production-recovery shards passed in run
-  48424360921 (b06c1a2); the changes made after it (DHCPv6 baseline, confirm
-  guidance) need a re-run. Real hosts differ (other distributions, managers,
+- Evidence is from disposable KVM guests, not from a real VPS or provider host.
+  KVM run [51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d` passed every suite, all six
+  production-recovery shards and all eleven `vps-host` shards (#67, #68, #69).
+  It does not show a DHCPv6 reply accepted under a deny default
+  (`lockout_dhcpv6_under_deny` was `NotApplicable`: the guest network answered
+  no DHCPv6 request), nor an Apply beside UFW, firewalld or netfilter-persistent
+  rules (only the refusal). Real hosts differ (other distributions, managers,
   kernels, Docker versions). v0.5.0 published host enforcement; the lockout
   protection (#67), boot restore with `enable`/`disable`/`status` (#68) and the
-  VPS-like suite (#69) came after it and have no KVM run.
+  VPS-like suite (#69) came after it.
 - The refusals of ADR-0007 §1.1 for a Docker container or a non-initial network
   namespace went away with host authorization: ManyFW assumes it runs in the
   host's initial network namespace, as root, on the host it observes. Run inside a
@@ -644,12 +657,14 @@ apply.
 
 Residual risks, stated plainly:
 
-- **No accepted evidence from a real boot.** Hosted KVM runs have booted guests,
-  but none passed its gate, so the ordering, the confinement of the unit and the
-  early-boot observations have no receipt; KVM evidence is
-  [#69](https://github.com/psousaj/manyfw/issues/69). #67 and #68 each had one
-  independent audit and one independent re-audit of its repairs at d86cef5
-  (source review only); the fixes made after that re-audit are not audited.
+- **Boot evidence is from KVM guests only.** KVM run
+  [51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d` accepted the reboot scenarios on
+  Ubuntu 24.04, Debian 13 and Alpine guests
+  ([#69](https://github.com/psousaj/manyfw/issues/69)). No real VPS or provider
+  host has run them, nor other kernels or images. Real `iptables.service` units
+  were stand-ins, and beside UFW, firewalld and netfilter-persistent the boot
+  ran with no confirmed policy. For the audits, see the
+  [audit history](#remote-management-lockout-protection).
 - **A refusal at boot leaves the host without ManyFW's policy**, including its
   deny defaults. Nothing retries it. Run `manyfw status` after a boot.
 - **An ordering cycle of the host's own can keep the restore from running.**
@@ -657,7 +672,8 @@ Residual risks, stated plainly:
   stock Ubuntu 24.04 cloud image with firewalld and cloud-init), systemd breaks
   it by deleting a job of its choosing: `manyfw-restore`, firewalld or another
   unit, not the same one at every boot (runs 51624455707 and 51630276585; in the
-  latter, one boot after `enable` ran neither the restore nor firewalld). The
+  latter, one boot after `enable` ran neither the restore nor firewalld; in run
+  51643647738 systemd deleted cloud-init's job, and both ran). The
   cycle is there without ManyFW, the restore's ordering puts it on it too, and
   ManyFW cannot repair it. After `enable` and a reboot, check
   `journalctl -b | grep 'ordering cycle'` and `manyfw status`:
@@ -753,8 +769,9 @@ network, and Docker's answers are believed:
 - the ports enslaved to the bridge are not inspected (nor are they at planning);
 - the digest is unkeyed. A writer with root, in the trusted base, can forge the
   record, or delete it so that the current boot is proven again;
-- a real reboot has run this only in hosted KVM runs whose gate failed, so
-  there is no accepted receipt.
+- reboots have run this only in KVM guests, never on a real host: run
+  [51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) re-correlated a source network after a reboot
+  in both Docker modes on Ubuntu 24.04 (`docker_source_refilled_after_reboot`).
 
 **Still needs a new plan:** a recreated network (other ID), changed subnets or
 bridge name, a bridge without the gateway, any ambiguity, a transaction
@@ -771,7 +788,8 @@ those beyond name and ifindex, so if their index changed across a boot,
 even though the source sets are filled again. For `docker0` that proof cannot be
 extended: it needs the network ID, which is new at every boot. `status` then
 reports `docker_publications: drifted` (seen on the Debian 13 guest in the same
-run, ifindex 3 to 5).
+run and again in run 51643647738, ifindex 3 to 5; there a new plan, Apply and
+confirm returned `status` to healthy).
 
 ## Apply/rollback design gate
 

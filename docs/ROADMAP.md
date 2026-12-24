@@ -65,9 +65,9 @@ an owner-approved exception).
 - [x] One-step `plan -f POLICY --observe` and `apply -f POLICY` with `--dry-run`
 - [x] Apply on real hosts behind `--experimental` (owner decision, 2026-12-09)
 - [x] Deny default closes INPUT for IPv4 and IPv6 (DHCPv6 client accepted)
-- [ ] Automatic lockout protection ([#67](https://github.com/psousaj/manyfw/issues/67)): implemented; KVM evidence pending in [#69](https://github.com/psousaj/manyfw/issues/69)
-- [ ] Boot restore, `enable`/`disable`/`status` ([#68](https://github.com/psousaj/manyfw/issues/68)): implemented; KVM evidence pending in [#69](https://github.com/psousaj/manyfw/issues/69)
-- [ ] VPS-like KVM evidence suite ([#69](https://github.com/psousaj/manyfw/issues/69)): suite written; not yet executed on a KVM runner
+- [ ] Automatic lockout protection ([#67](https://github.com/psousaj/manyfw/issues/67)): implemented; KVM guest evidence in [run 51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d`
+- [ ] Boot restore, `enable`/`disable`/`status` ([#68](https://github.com/psousaj/manyfw/issues/68)): implemented; KVM guest evidence in [run 51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d`
+- [ ] VPS-like KVM evidence suite ([#69](https://github.com/psousaj/manyfw/issues/69)): suite written; its gate passed in [run 51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d`
 
 ## v0.4.0 — Experimental Guarded Enforcement (published)
 
@@ -155,13 +155,14 @@ with ufw-like quick rules ([#54](https://github.com/psousaj/manyfw/issues/54)).
 Implementation contract: [nftables-by-default spec](specs/nftables-by-default.md).
 Keep Apply experimental and opt-in (`--experimental`). By owner decision of
 2026-12-09 it may run on a real host (ADR-0007); that is not a production claim.
-Still open (ADR-0007): real-kernel evidence for stage 7, the automatic refusal
-of plans and confirmations that cut the management connection (implemented,
-[#67](https://github.com/psousaj/manyfw/issues/67)), and for stage 8: boot
-restore, `enable`/`disable` and `status` are implemented
+ADR-0007 stage 7, the automatic refusal of plans and confirmations that cut the
+management connection ([#67](https://github.com/psousaj/manyfw/issues/67)), and
+stage 8, boot restore with `enable`/`disable` and `status`
 ([#68](https://github.com/psousaj/manyfw/issues/68); host authorization was
-dropped by the owner), but no real boot has been tested. The KVM evidence for
-both is tracked in [#69](https://github.com/psousaj/manyfw/issues/69).
+dropped by the owner), are implemented. Their KVM evidence
+([#69](https://github.com/psousaj/manyfw/issues/69)) is
+[run 51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d`: disposable
+guests only, no real host.
 
 ## Later
 - [ ] Daemon watching Docker events; reconciliation after container changes

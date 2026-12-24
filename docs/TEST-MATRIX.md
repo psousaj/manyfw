@@ -626,7 +626,9 @@ captures lack) and `crates/manyfw-core/src/backend/paths/tests.rs`.
 (run [47832348314](https://github.com/psousaj/manyfw/actions/runs/47832348314)),
 including every scenario below in both Docker modes. `869b873` changed only
 the analysis (unit-tested), and stage 3 bumped the recovery semantics to
-`chains-v5`, so acceptance still needs the final candidate run.
+`chains-v5`, so acceptance still needed the final candidate run (since done:
+run 48446287139 on `1d0ee88`, recorded in ADR-0007, and
+[run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`).
 
 ADR-0007 requires candidate-bound KVM evidence for every stage. Stage 2
 (chain derivation, FORWARD allows and default, connection state) adds the
@@ -636,7 +638,8 @@ the contract labels stay `issue24-linux-packets-v5`/`-v4`, and a report
 without them fails acceptance). They passed with the later stages in KVM run
 48420781855 (12856be) and run 48424360921 (b06c1a2), all suites and all six
 production-recovery shards; an earlier candidate's pass does not satisfy
-acceptance, and the changes after b06c1a2 (below) need a re-run.
+acceptance. The changes after b06c1a2 (below) have run since: 48446287139 on
+`1d0ee88` and [run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`.
 
 | Scenario | Suite | Proves | Status |
 | --- | --- | --- | --- |
@@ -797,14 +800,16 @@ the suite's test baseline (policy ACCEPT) is in place.
 (run [47859579428](https://github.com/psousaj/manyfw/actions/runs/47859579428)),
 including the three v2 OUTPUT marks and the stage-2 scenarios under
 `chains-v5`. Later commits change recovery semantics again, so acceptance
-still needs the final candidate run.
+still needed the final candidate run (since done: 48446287139 on `1d0ee88` and
+[run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`).
 
 Stage 3 (`host:` sources and `any` destinations on OUTPUT, the owned output
 chain at -180, the 4.8 warnings) adds the scenarios below. They are
 registered (`issue24-acceptance.py`: `V2_OUTPUT_RECOVERY`; critical in
 `production-recovery.sh`; marked by `lib/v2-output.sh`, which the suite
 sources and runs after the iptables-mode v2 FORWARD scenarios). No candidate
-has evidence for them yet.
+had evidence for them then; they passed since, latest in [run 51643647738](#run-51643647738-c95d87d-passed) on
+`c95d87d`.
 
 KVM run 47845070654 (7399e14) passed every scenario up to and including
 `v2_wildcard_docker_allow_iptables`, then failed at the first OUTPUT Apply
@@ -835,7 +840,7 @@ the bundle binding were not involved.
 
 | Scenario | Suite | Proves | Status |
 | --- | --- | --- | --- |
-| `v2_output_timeout_rollback` | production-recovery | `output-deny-bundle` plans a v2 policy (allow default) whose one rule denies `host:self` -> `cidr:198.18.51.2/32` TCP 53 and 18090: the plan is applicable, plans the deny on OUTPUT only (no OUTPUT default) and warns that it may cut DNS (the guest's resolver is the local stub); an unconfirmed Apply reports the warning (typed and in its warnings, with the recovery note), installs the output chain at -180 in its emitted layout, makes the guest's connection to 198.18.51.2:18090 time out at its connect stage while 198.18.51.2:18091, 198.18.51.3:18090 (connected, answered), and a new SSH connection keep working; at the deadline the checkpoint (the confirmed v1 baseline) is restored exactly and egress to 198.18.51.2:18090 works again | Failed on 7399e14 (run 47845070654, verification of nft's listed form; fixed); pending |
+| `v2_output_timeout_rollback` | production-recovery | `output-deny-bundle` plans a v2 policy (allow default) whose one rule denies `host:self` -> `cidr:198.18.51.2/32` TCP 53 and 18090: the plan is applicable, plans the deny on OUTPUT only (no OUTPUT default) and warns that it may cut DNS (the guest's resolver is the local stub); an unconfirmed Apply reports the warning (typed and in its warnings, with the recovery note), installs the output chain at -180 in its emitted layout, makes the guest's connection to 198.18.51.2:18090 time out at its connect stage while 198.18.51.2:18091, 198.18.51.3:18090 (connected, answered), and a new SSH connection keep working; at the deadline the checkpoint (the confirmed v1 baseline) is restored exactly and egress to 198.18.51.2:18090 works again | Failed on 7399e14 (run 47845070654, verification of nft's listed form; fixed); Passed (KVM run 51643647738 on c95d87d) |
 | `v2_output_deny_with_warning` | production-recovery | The same plan applied again reports the warning, is in force before and after a confirmation over a new SSH connection with the same egress verdicts, and leaves foreign nftables state unchanged | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
 | `v2_output_checkpoint_rollback` | production-recovery | With that deny confirmed (the checkpoint now holds the output chain), a replacement (the suite's v1 baseline plan, no output chain) left unconfirmed lifts it while pending (no output chain listed, egress to 198.18.51.2:18090 answered); at its deadline the confirmed table, output chain included, is restored exactly, keeps the emitted layout, and the deny is in force again (connect-stage timeout); the suite then returns to its v1 baseline and egress is open again | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
 
@@ -892,7 +897,8 @@ Owned tables with an output chain are recovery semantics
 `publication-v1+fence-v1+chains-v5`; `chains-v4` records (869b873, the
 stage-2 head) are not recovered automatically by this build
 (`recovery_semantics_mark_the_stage_two_audit_boundary`), and the stage-2
-scenarios above must run again on this candidate.
+scenarios above must run again on this candidate (they have since:
+[run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d` ran the whole `production-recovery` suite).
 
 ## Issue #65 stage 4: schema v2 NAT (KVM evidence: runs 48420781855 and 48424360921)
 
@@ -997,7 +1003,8 @@ Owned tables with nat chains are recovery semantics
 stage-4 audit, whose records are not recovered automatically either);
 `chains-v5` records (eeacc74, the
 stage-3 head) are not recovered automatically by this build, and the stage
-2 and 3 scenarios above must run again on this candidate.
+2 and 3 scenarios above must run again on this candidate (they have since:
+[run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d` ran the whole `production-recovery` suite).
 
 ## Issue #65 stage 5: schema v2 `docker:` sources (KVM evidence: runs 48420781855 and 48424360921)
 
@@ -1057,7 +1064,9 @@ the suite's cleanup) so the containers survive the daemon stop.
 | `observed_apply_docker_published_allow_iptables` / `_nftables` | production-recovery (`observed-apply`; the nftables one in Docker's native bracket) | A `docker run -p` labelled service allowed by a v2 rule through `apply -f POLICY` (no bundle builder), beside an UNLABELLED publishing container: the plan lists it as `container:<id>` closed, the allowed port is reachable from the planned source only, the unlabelled one from nobody (positive controls first), Docker's iptables and foreign nftables state unchanged | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
 | `host:self` beside Docker's per-container raw drops (local-delivery rule) | cargo | KVM run 48409859852 on the real Docker captures: `a_host_self_allow_passes_dockers_per_container_raw_drops_on_the_real_captures` (both Docker captures pass with the host's local delivery; refused without it, with an incomplete observation, when the container address equals a host address or an AnyIP route covers it, and for a drop with no destination restriction), `derived_docker_raw_drop_is_disjoint_from_allows_without_a_destination`, `v2_docker_sources_on_the_real_captures` (`docker:` to `host:self`), and at the planner/analysis `a_host_self_allow_is_planned_beside_dockers_per_container_raw_drops`, `a_host_self_allow_is_disjoint_from_a_drop_of_addresses_this_host_does_not_deliver`, `a_host_self_allow_still_meets_a_drop_that_can_reach_this_host`, `the_host_delivery_set_never_narrows_a_forward_allow`, `a_nat_derived_accept_is_never_narrowed_by_the_hosts_local_delivery` (redirect and local-target dnat, destination `any`, beside a raw drop, a notrack and an unknown statement), `the_unspecified_ipv4_address_is_always_delivered_locally`; both-family deny default (owner decision 2026-12-09): `an_ipv4_only_deny_policy_closes_ipv6_input_with_the_whole_baseline`, `an_ipv6_rule_does_not_change_the_both_families_default`, `an_allow_default_plans_no_input_default_for_either_family`, `a_family_the_host_cannot_enforce_is_refused_not_skipped`, `the_ipv6_closed_warning_is_given_only_when_it_can_matter`, `a_schema_v1_ipv4_only_deny_policy_closes_ipv6_input_too`, `apply_repeats_the_plans_ipv6_input_closed_warning`, `a_bundle_planned_before_the_ipv6_input_default_is_refused_as_stale`; no guest requirement: `no_guest_marker_is_needed_only_the_opt_in_and_root`, `the_product_and_its_packaging_have_no_guest_gate` |
 
-Stage-6 final audit (after b06c1a2; **needs a KVM re-run**, not yet run): the IPv6
+Stage-6 final audit (after b06c1a2; the KVM re-run it needed has happened:
+48446287139 on `1d0ee88` and [run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`; neither shows a
+DHCPv6 reply accepted under a deny default): the IPv6
 INPUT baseline's DHCPv6 accept (`chains-v12`, M1): `managed_default_deny_exceptions_precede_family_drops`,
 `dhcpv6_client_expression_verification_rejects_every_widening`,
 `reboot_checkpoint_accepts_the_dhcpv6_exception_only_as_emitted`,
@@ -1069,7 +1078,8 @@ validator); confirm from a new connection (H1): `the_operator_is_told_where_to_c
 (`confirm --help`, both reviews, the report's `confirm_instructions`, the bundle's IPv6 warning before the start, L1),
 the apply-report golden, and in `test_observed_plan.py` the review and report checks; `watch_refuses_an_executable_other_users_could_replace` (L2).
 
-KVM run 48438977300 (907be98) follow-up (needs a KVM re-run, not yet run): a bundle Apply's review is
+KVM run 48438977300 (907be98) follow-up (the KVM re-run it needed has happened: 48446287139 on
+`1d0ee88` and [run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`): a bundle Apply's review is
 printed at the runner's last guard, never ahead of a refusal
 (`the_before_submit_notice_runs_once_at_the_last_guard_and_never_for_a_refusal`,
 `a_bundle_review_is_written_only_at_the_last_guard_and_a_policy_review_before_the_start`,
@@ -1348,14 +1358,15 @@ source), `chains-v9` records (the sets without
 `flags timeout`), `chains-v8` records (1573ec9 and
 09db78d, before the output-interface exclusion) and `chains-v7` records
 (1664ae5, the stage-4 head) are not recovered automatically by this build,
-and the stage 2 to 4 scenarios above must run again on this candidate.
+and the stage 2 to 4 scenarios above must run again on this candidate (they
+have since: [run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`).
 
 ## Issue #67: remote-management lockout protection (ADR-0007 section 2)
 
-Unit and fixture tests on injected `/proc`, sock_diag, terminal and backend
-data. **No real-kernel scenario has run**: every KVM case below is
-`NotApplicable`, pending [#69](https://github.com/psousaj/manyfw/issues/69).
-No claim of protection rests on the KVM rows.
+The `cargo` and `python3` rows are unit and fixture tests on injected `/proc`,
+sock_diag, terminal and backend data. The rows that name `vps-host` scenarios
+([#69](https://github.com/psousaj/manyfw/issues/69)) passed in [run 51643647738](#run-51643647738-c95d87d-passed)
+on `c95d87d`, in disposable KVM guests only, not on a real host.
 
 | Scenario | Status | Evidence |
 | --- | --- | --- |
@@ -1370,20 +1381,20 @@ No claim of protection rests on the KVM rows.
 | A netlink dump marked interrupted, or without its `Done`, is not accepted | Passed | `cargo test -p manyfw-linux --locked --offline marked_interrupted` |
 | Dry-run refusal before the change artifact, and the listener warning | Passed | `cargo test -p manyfw --locked --offline management` |
 | KVM harness: confirmation over a second SSH connection, `--allow-management-change` in detached applies (offline contract only) | Passed | `python3 -B -m unittest discover -s tests/integration/kvm/evidence -p 'test_*.py'` |
-| Detection over OpenSSH and Dropbear, through `sudo`, IPv4, IPv6, dual-stack, `ssh.socket` | NotApplicable | #69 suite, no accepted receipt: `lockout_management_detected_through_sudo` (records `ssh.socket` activation), `lockout_ipv6_management`, `lockout_dropbear_detection` |
-| Confirm refused from the applying session, a ControlMaster session, `tmux`/`screen` and a local hop; accepted from a new connection; refusal leaves it pending until rollback | NotApplicable | #69 suite, no accepted receipt: `lockout_confirm_same_session_refused`, `lockout_confirm_controlmaster_refused`, `lockout_confirm_tmux_refused`, `lockout_confirm_screen_refused`, `lockout_confirm_local_hop_refused`, `lockout_confirm_new_connection` |
-| Lockout plan refused with ruleset unchanged and no record; override applies and the old session still cannot confirm | NotApplicable | #69 suite, no accepted receipt: `lockout_plan_cut_refused`, `lockout_override_old_session_refused` |
-| `--console` on `ttyS0`, `tty1`, `hvc`; refused over SSH and under `sudo` `use_pty` | NotApplicable | #69 suite, no accepted receipt: `lockout_console_serial_confirm`, `lockout_console_tty1_confirm`, `lockout_console_hvc_confirm`, `lockout_console_over_ssh_refused` |
-| Snapshot failure rolls back; tampered sidecar refuses | NotApplicable | #69 suite, no accepted receipt: `lockout_snapshot_failure_rolls_back`, `lockout_tampered_snapshot_refused` |
-| Simulator verdicts against real new connections (v1, v2, redirect, dnat, multi-homed), systemd and OpenRC | NotApplicable | #69 suite, no accepted receipt: `lockout_simulator_redirect_port_kept`, `lockout_simulator_redirect_port_moved`, `lockout_simulator_dnat_local`, `lockout_simulator_dnat_diverted`, `lockout_simulator_multihomed` (Ubuntu, v2), `lockout_simulator_v1_pair` (v1, Ubuntu and OpenRC) |
+| Detection over OpenSSH and Dropbear, through `sudo`, IPv4, IPv6, dual-stack, `ssh.socket` | Passed | KVM run 51643647738: `lockout_management_detected_through_sudo` (recorded `ssh.socket` and `ssh.service` active), `lockout_ipv6_management`, `lockout_dropbear_detection` |
+| Confirm refused from the applying session, a ControlMaster session, `tmux`/`screen` and a local hop; accepted from a new connection; refusal leaves it pending until rollback | Passed | KVM run 51643647738: `lockout_confirm_same_session_refused`, `lockout_confirm_controlmaster_refused`, `lockout_confirm_tmux_refused`, `lockout_confirm_screen_refused`, `lockout_confirm_local_hop_refused`, `lockout_confirm_new_connection` |
+| Lockout plan refused with ruleset unchanged and no record; override applies and the old session still cannot confirm | Passed | KVM run 51643647738: `lockout_plan_cut_refused`, `lockout_override_old_session_refused` |
+| `--console` on `ttyS0`, `tty1`, `hvc`; refused over SSH and under `sudo` `use_pty` | Passed | KVM run 51643647738 (`console` job): `lockout_console_serial_confirm`, `lockout_console_tty1_confirm`, `lockout_console_hvc_confirm`, `lockout_console_over_ssh_refused` |
+| Snapshot failure rolls back; tampered sidecar refuses | Passed | KVM run 51643647738: `lockout_snapshot_failure_rolls_back`, `lockout_tampered_snapshot_refused` |
+| Simulator verdicts against real new connections (v1, v2, redirect, dnat, multi-homed), systemd and OpenRC | Passed | KVM run 51643647738: `lockout_simulator_redirect_port_kept`, `lockout_simulator_redirect_port_moved`, `lockout_simulator_dnat_local`, `lockout_simulator_dnat_diverted`, `lockout_simulator_multihomed` (Ubuntu, v2), `lockout_simulator_v1_pair` (v1, Ubuntu and OpenRC). On OpenRC only the v1 pair runs |
 
-## Issue #68: boot restore, enable/disable and status (fakes only)
+## Issue #68: boot restore, enable/disable and status (unit fakes; KVM run 51643647738)
 
-No reboot, service manager or live firewall was exercised: the unit results
-below come from fakes, a temporary directory and the embedded unit files. Every
-case that needs a booted guest is pending under
-[#69](https://github.com/psousaj/manyfw/issues/69), so none of this is release
-evidence.
+The `cargo` rows exercise no reboot, service manager or live firewall: they come
+from fakes, a temporary directory and the embedded unit files. The cases that
+need a booted guest are `vps-host` scenarios
+([#69](https://github.com/psousaj/manyfw/issues/69)); they passed in [run 51643647738](#run-51643647738-c95d87d-passed)
+on `c95d87d`, in disposable KVM guests only, not on a real host.
 
 | Scenario | Status | Evidence |
 | --- | --- | --- |
@@ -1411,26 +1422,26 @@ evidence.
 | Boot of the Apply recorded by `confirm`; correlation record digest, ownership, mode, hard link and symlink refusals | Passed | `cargo test -p manyfw-core --locked --offline transaction` |
 | docker-sync refills after a reboot and records first, idempotent; same-boot change, record of an earlier build, pending Apply, doubt, empty boot ID, unwritable or tampered record, entry disagreeing with the plan, damaged newer confirmation admit nothing; a deleted record keeps the accepted link while the watcher runs (a restarted one proves anew); a second network proven later | Passed | `cargo test -p manyfw --locked --offline docker_sync` |
 | `forward-check` exemption and source networks under the same rule; unreadable evidence `unknown`, mismatch drift; `status` grading and detail | Passed | `cargo test -p manyfw --locked --offline reboot`; `cargo test -p manyfw --locked --offline status` |
-| Reboot restore on Ubuntu 24.04, Debian 13 and Alpine | NotApplicable | #69 suite, no accepted receipt: `boot_restore_after_reboot` (Ubuntu 24.04, Debian 13, Alpine), `boot_input_destination_cidr_after_reboot` (Ubuntu 24.04) |
-| Ordering against nftables, netfilter-persistent, iptables, UFW and firewalld services at boot | NotApplicable | #69 suite, no accepted receipt: `boot_ordering_no_cycle` (nftables) and `manager_boot_ordering_without_policy` (netfilter-persistent, UFW, firewalld, with no confirmed policy; harness stand-in units in place of the `iptables.service` and `ip6tables.service` aliases that Ubuntu's netfilter-persistent package creates) |
-| Restore unit capabilities with iptables-nft and iptables-legacy | NotApplicable | #69 suite, no accepted receipt: `boot_restore_iptables_capabilities` |
-| Reboot with Docker in both firewall modes, `docker:` sources and changed bridge ifindex | NotApplicable | #69 suite, no accepted receipt: `docker_published_allow_after_reboot` and `docker_source_refilled_after_reboot` (iptables and nftables modes), `docker_forward_default_after_reboot` (iptables and nftables modes), `docker_source_replan_after_recreate` (iptables mode only) |
-| Reboot with NAT entries and changed host addresses | NotApplicable | #69 suite, no accepted receipt: `boot_nat_restore_after_reboot`, `boot_nat_restore_after_address_change`; `boot_status_after_address_change` grades a changed address without a reboot |
-| Reboot during preflight, checkpoint and a pending confirmation | NotApplicable | #69 suite, no accepted receipt: `boot_unstarted_apply_does_not_block_restore` (Apply killed before its first change, then reboot), `boot_pending_reboot_recovery` |
-| Boot refusals leave the host as found | NotApplicable | #69 suite, no accepted receipt: `boot_refusal_foreign_table`, `boot_refusal_damaged_artifact` |
-| `enable`/`disable` lifecycle on systemd and OpenRC; ruleset unchanged across `enable` | NotApplicable | #69 suite, no accepted receipt: `boot_enable_is_read_only`, `boot_disable_removes_only_manyfw` |
+| Reboot restore on Ubuntu 24.04, Debian 13 and Alpine | Passed | KVM run 51643647738: `boot_restore_after_reboot` (Ubuntu 24.04, Debian 13, Alpine; Debian 13 by the documented `docker0` branch), `boot_input_destination_cidr_after_reboot` (Ubuntu 24.04) |
+| Ordering against nftables, netfilter-persistent, iptables, UFW and firewalld services at boot | Passed | KVM run 51643647738: `boot_ordering_no_cycle` (nftables) and `manager_boot_ordering_without_policy` (netfilter-persistent, UFW, firewalld, with no confirmed policy; harness stand-in units in place of the `iptables.service` and `ip6tables.service` aliases that Ubuntu's netfilter-persistent package creates, so real units of those names are not covered) |
+| Restore unit capabilities with iptables-nft and iptables-legacy | Passed | KVM run 51643647738: `boot_restore_iptables_capabilities` |
+| Reboot with Docker in both firewall modes, `docker:` sources and changed bridge ifindex | Passed | KVM run 51643647738: `docker_published_allow_after_reboot` and `docker_source_refilled_after_reboot` (iptables and nftables modes), `docker_forward_default_after_reboot` (iptables and nftables modes), `docker_source_replan_after_recreate` (iptables mode only) |
+| Reboot with NAT entries and changed host addresses | Passed | KVM run 51643647738: `boot_nat_restore_after_reboot`, `boot_nat_restore_after_address_change`; `boot_status_after_address_change` grades a changed address without a reboot |
+| Reboot during preflight, checkpoint and a pending confirmation | Passed | KVM run 51643647738: `boot_unstarted_apply_does_not_block_restore` (Apply killed before its first change, then reboot), `boot_pending_reboot_recovery` |
+| Boot refusals leave the host as found | Passed | KVM run 51643647738: `boot_refusal_foreign_table`, `boot_refusal_damaged_artifact` |
+| `enable`/`disable` lifecycle on systemd and OpenRC; ruleset unchanged across `enable` | Passed | KVM run 51643647738: `boot_enable_is_read_only`, `boot_disable_removes_only_manyfw` |
 
 ## Issue #69: VPS-like host suite (`vps-host`)
 
-**No accepted receipt.** The three runs so far
-([51608494230](#run-51608494230-611b47c-gate-failed),
+**Accepted receipt: [run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`.** A
+`Passed` row below is a scenario that run executed and its gate accepted; it
+covers that commit only, in KVM guests only. Earlier runs
+[51608494230](#run-51608494230-611b47c-gate-failed),
 [51624455707](#run-51624455707-82b23b4-gate-failed) and
-[51630276585](#run-51630276585-c2ef7d9-gate-failed)) failed the gate. A
-`Passed` row below is a scenario of a shard whose job succeeded in run
-51630276585 and whose scenario code has not changed since; it is not release
-evidence. The offline tests exercise only the plan, the records, the validator
-and the harness's helpers against stand-ins, and the repairs made after that run
-have not booted a guest.
+[51630276585](#run-51630276585-c2ef7d9-gate-failed) failed the gate;
+51635156964 (`1925010`) was the first green one, and the product changed after
+it (`c95d87d`). The offline tests exercise only the plan, the records, the
+validator and the harness's helpers against stand-ins.
 
 Each shard runs on its own fresh guest built from a pinned image with
 cloud-init, one NIC and SSH-only management through a forwarded port. ManyFW is
@@ -1511,8 +1522,8 @@ was made, and the only item not good is `docker_publications: drifted`, naming
 `docker0` and both indexes, with a FORWARD default deny. The scenario then also
 requires real probes (a new SSH connection accepted, another client dropped)
 and that a new plan, Apply and confirm return `status` to `healthy`, and records
-which branch ran. The Ubuntu Docker shards do not meet this limit in run
-51630276585 for want of an assertion, not of the condition:
+which branch ran. The Ubuntu Docker shards do not observe this limit, for want
+of an assertion, not of the condition:
 `docker_forward_default_after_reboot` reads no `status` after its reboot, the
 `docker_source_*` policies have no FORWARD default, and those shards do not run
 `boot_restore_after_reboot`. `boot_ordering_no_cycle` on `debian` asserts
@@ -1552,59 +1563,59 @@ whose only Apply is refused.
 
 | Scenario | Shards | Status | Evidence |
 | --- | --- | --- | --- |
-| `boot_disable_removes_only_manyfw` | boot, console, nat, docker, docker-nft, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `debian` job recorded it `Passed` too, which is not counted here |
-| `boot_enable_is_read_only` | boot, console, nat, docker, docker-nft, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `debian` job recorded it `Passed` too, which is not counted here |
-| `boot_input_destination_cidr_after_reboot` | boot | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `boot_nat_restore_after_address_change` | nat | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `boot_nat_restore_after_reboot` | nat | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `boot_ordering_no_cycle` | boot, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `debian` job recorded it `Passed` too, which is not counted here |
-| `boot_pending_reboot_recovery` | boot, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `boot_refusal_damaged_artifact` | boot | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `boot_refusal_foreign_table` | boot | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `boot_restore_after_reboot` | boot, debian, openrc | NotApplicable | changed after run 51630276585, not yet executed on a KVM runner; before the change it passed in the `boot` and `openrc` jobs and failed in `debian` |
-| `boot_restore_iptables_capabilities` | boot | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `boot_status_after_address_change` | boot | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `boot_status_after_flush` | boot | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `boot_unstarted_apply_does_not_block_restore` | boot | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `debian_docker_source_create_element` | debian | NotApplicable | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): recorded `Passed`, but the `debian` job failed, so it is not counted |
-| `debian_kernel_and_nft_versions` | debian | NotApplicable | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): recorded `Passed`, but the `debian` job failed, so it is not counted |
-| `docker_forward_default_after_reboot` | docker, docker-nft | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `docker_published_allow_after_reboot` | docker, docker-nft | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `docker_source_refilled_after_reboot` | docker, docker-nft | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `docker_source_replan_after_recreate` | docker | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `docker_sync_busy_collection` | docker | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_confirm_controlmaster_refused` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_confirm_local_hop_refused` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_confirm_new_connection` | core, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `debian` job recorded it `Passed` too, which is not counted here |
-| `lockout_confirm_same_session_refused` | core, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `debian` job recorded it `Passed` too, which is not counted here |
-| `lockout_confirm_screen_refused` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_confirm_sigkill_keeps_pending` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_confirm_tmux_refused` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_console_hvc_confirm` | console | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_console_over_ssh_refused` | console | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_console_serial_confirm` | console | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_console_tty1_confirm` | console | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_dhcpv6_under_deny` | core | NotApplicable | [run 51624455707](#run-51624455707-82b23b4-gate-failed): the `core` job succeeded, which allows this `NotApplicable`; the `core` job succeeded again in run 51630276585 (its record was not reviewed); no accepted receipt |
-| `lockout_dropbear_detection` | openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_ipv6_management` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_management_detected_through_sudo` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_nft_older_than_minimum_refused` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_override_old_session_refused` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_plan_cut_refused` | core, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `debian` job recorded it `Passed` too, which is not counted here |
-| `lockout_simulator_dnat_diverted` | nat | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_simulator_dnat_local` | nat | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_simulator_multihomed` | nat | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_simulator_redirect_port_kept` | nat | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_simulator_redirect_port_moved` | nat | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_simulator_v1_pair` | nat, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_snapshot_failure_rolls_back` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_tampered_snapshot_refused` | core | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded |
-| `lockout_timeout_rollback_restores_ssh` | core, openrc | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `debian` job recorded it `Passed` too, which is not counted here |
-| `manager_apply_refused_foreign_input` | ufw, persistent | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `firewalld` job recorded it `Passed` too, which is not counted here |
-| `manager_boot_ordering_without_policy` | ufw, firewalld, persistent | NotApplicable | changed after run 51630276585, not yet executed on a KVM runner; before the change it passed in the `ufw` and `persistent` jobs and failed in `firewalld` |
-| `manager_disable_without_policy` | ufw, persistent | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `firewalld` job recorded it `Passed` too, which is not counted here |
-| `manager_enable_without_policy` | ufw, persistent | Passed | [run 51630276585](#run-51630276585-c2ef7d9-gate-failed): shard job succeeded; the failed `firewalld` job recorded it `Passed` too, which is not counted here |
-| `manager_stock_image_foreign_cycle` | firewalld | NotApplicable | new after run 51630276585, not yet executed on a KVM runner |
+| `boot_disable_removes_only_manyfw` | boot, console, nat, docker, docker-nft, debian, openrc | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `boot_enable_is_read_only` | boot, console, nat, docker, docker-nft, debian, openrc | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `boot_input_destination_cidr_after_reboot` | boot | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `boot_nat_restore_after_address_change` | nat | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `boot_nat_restore_after_reboot` | nat | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `boot_ordering_no_cycle` | boot, debian, openrc | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `boot_pending_reboot_recovery` | boot, openrc | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `boot_refusal_damaged_artifact` | boot | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `boot_refusal_foreign_table` | boot | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `boot_restore_after_reboot` | boot, debian, openrc | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): passed in every listed shard; on `debian` by the `docker_publications: drifted` branch (`docker0` ifindex 3 planned, 5 live), then a new plan back to `healthy` |
+| `boot_restore_iptables_capabilities` | boot | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `boot_status_after_address_change` | boot | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `boot_status_after_flush` | boot | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `boot_unstarted_apply_does_not_block_restore` | boot | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `debian_docker_source_create_element` | debian | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `debian_kernel_and_nft_versions` | debian | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `docker_forward_default_after_reboot` | docker, docker-nft | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `docker_published_allow_after_reboot` | docker, docker-nft | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `docker_source_refilled_after_reboot` | docker, docker-nft | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `docker_source_replan_after_recreate` | docker | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `docker_sync_busy_collection` | docker | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_confirm_controlmaster_refused` | core | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_confirm_local_hop_refused` | core | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_confirm_new_connection` | core, debian, openrc | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `lockout_confirm_same_session_refused` | core, debian, openrc | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `lockout_confirm_screen_refused` | core | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_confirm_sigkill_keeps_pending` | core | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_confirm_tmux_refused` | core | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_console_hvc_confirm` | console | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_console_over_ssh_refused` | console | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_console_serial_confirm` | console | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_console_tty1_confirm` | console | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_dhcpv6_under_deny` | core | NotApplicable | [run 51643647738](#run-51643647738-c95d87d-passed): the guest network answered no DHCPv6 Information-Request with no ManyFW table, so there is no DHCPv6 coverage |
+| `lockout_dropbear_detection` | openrc | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_ipv6_management` | core | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_management_detected_through_sudo` | core | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): record `Passed`; `ssh.socket` and `ssh.service` active |
+| `lockout_nft_older_than_minimum_refused` | core | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_override_old_session_refused` | core | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_plan_cut_refused` | core, debian, openrc | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `lockout_simulator_dnat_diverted` | nat | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_simulator_dnat_local` | nat | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_simulator_multihomed` | nat | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_simulator_redirect_port_kept` | nat | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_simulator_redirect_port_moved` | nat | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_simulator_v1_pair` | nat, openrc | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `lockout_snapshot_failure_rolls_back` | core | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_tampered_snapshot_refused` | core | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): shard job succeeded |
+| `lockout_timeout_rollback_restores_ssh` | core, debian, openrc | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `manager_apply_refused_foreign_input` | ufw, firewalld, persistent | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `manager_boot_ordering_without_policy` | ufw, firewalld, persistent | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `manager_disable_without_policy` | ufw, firewalld, persistent | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `manager_enable_without_policy` | ufw, firewalld, persistent | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): every listed shard's job succeeded |
+| `manager_stock_image_foreign_cycle` | firewalld | Passed | [run 51643647738](#run-51643647738-c95d87d-passed): record `Passed`: systemd deleted `cloud-init.service`'s job, the restore ran, `firewalld.service` active |
 
 Not covered by this suite, and still open:
 
@@ -1623,6 +1634,57 @@ Not covered by this suite, and still open:
 - ADR-0007 section 6 refusals without authorization, with another machine-id,
   in a container or in a non-initial namespace: dropped with host authorization
   by the owner decision of 2026-12-09.
+- A DHCPv6 reply under a deny default (`lockout_dhcpv6_under_deny` is
+  `NotApplicable`: the guest network answers no DHCPv6 request).
+- Any real VPS or provider host: every run is in KVM guests.
+- Kernels other than the guests' (Ubuntu 24.04's, Debian 13's 6.12 and
+  Alpine's).
+
+### Run 51643647738 (c95d87d): passed
+
+Candidate `c95d87d4acaf6d8327e209244bdfeb49bf44cf3c`, manually dispatched
+`compatibility.yml`, hosted-runner run [51643647738](https://github.com/psousaj/manyfw/actions/runs/51643647738)
+(`kvm_suites=all`). Every firewall mutation happened inside a disposable KVM
+guest. This is the acceptance evidence for #67, #68, #69 and the #70 harness
+timing; it is not production authorization.
+
+| Suite | Result |
+| --- | --- |
+| `docker-discovery` | Passed |
+| `apply-confirmation` | Passed |
+| `planner` | Passed |
+| `packet-verdicts` | Passed |
+| `openrc-recovery` | Passed; its firewall-loss probe counts a failed connection only while the drop rule is listed (`lib/rule-window.py`, #70) |
+| `production-recovery` | Passed, all six shards and the union gate: `recovery_evidence_gates_passed: true`, no blockers |
+| `vps-host` | Passed, all eleven shards and the `KVM vps-host evidence (all shards)` gate: contract `issue69-vps-v1`, `evidence_gates_passed: true`, no blockers, `not_applicable: ["core/lockout_dhcpv6_under_deny"]` |
+
+The `vps-host` receipt names the binaries: `x86_64-unknown-linux-gnu`
+`86d1d3ee1d1819329a8633a06d49b43c330a94a92b25304e3ded1f1a3684ef72`,
+`x86_64-unknown-linux-musl`
+`89d3916042207a99323ae352e750a239651075dcee6b77d57732dd58b2f05ded`.
+Reviewed here: the two receipts and the evidence of the `core`, `debian` and
+`firewalld` shards. For the other eight `vps-host` shards only the job results
+and the receipt were read: every required scenario of each passed
+(`vps_host_shards.py` lists them).
+
+- **`debian`** (kernel `6.12.122+deb13-cloud-amd64`, nftables 1.1.3).
+  `boot_restore_after_reboot` took the documented `docker_publications:
+  drifted` branch: `docker0` was planned at ifindex 3 and live at 5, the
+  restore ran before networking, every other `status` item was good, a new SSH
+  connection was accepted and a client no rule allows was dropped, and a new
+  plan, Apply and confirm returned `status` to `healthy`. The IPv6 default
+  route carried a nexthop ID and the shard applied, so neither the partial-route
+  refusal nor the `raw PREROUTING` conflicts of run 51624455707 recurred.
+- **`firewalld`.** The boot with cloud-init disabled after provisioning, and
+  the boots before and after `enable` in
+  `manager_boot_ordering_without_policy`, logged no ordering cycle and started
+  firewalld. In `manager_stock_image_foreign_cycle`, with cloud-init enabled
+  again, the boots before and after `enable` each had a cycle and systemd
+  deleted the start job of `cloud-init.service`: `manyfw-restore` was not
+  dropped, it ran and found nothing to restore, and `firewalld.service` was
+  active. Run 51630276585 shows that another boot can choose otherwise.
+- **`core`.** `lockout_dhcpv6_under_deny` is `NotApplicable`: the guest network
+  answered no DHCPv6 Information-Request with no ManyFW table.
 
 ### Run 51608494230 (611b47c): gate failed
 
@@ -1678,12 +1740,13 @@ their records:
   run of
   `lockout_simulator_v1_pair` shows the line followed by a `would_apply` report
   with every check passed. The harness skips nothing on stdout; the product now
-  captures the probe's output, with no guest run of that fix yet.
+  captures the probe's output. The `openrc` shard passed with that fix in run
+  51630276585 and in [run 51643647738](#run-51643647738-c95d87d-passed).
 - **Debian.** systemd-networkd installs the route-advertisement default route
   through a nexthop object (`nhid` in the guest's `ip -j -6 route`). The later
   refusals also list Docker's `raw PREROUTING` drops as possible conflicts
-  "because the host route observation is incomplete"; that they disappear with
-  complete routes is **to be confirmed** by a run with the product fix.
+  "because the host route observation is incomplete". That they disappear with
+  complete routes is shown by [run 51643647738](#run-51643647738-c95d87d-passed): the `debian` shard applied.
 - **firewalld with cloud-init.** The boot after `enable` logged the cycle
   `cloud-init.service`, `systemd-networkd-wait-online.service`,
   `systemd-networkd.service`, `network-pre.target`, `firewalld.service`,
@@ -1693,11 +1756,12 @@ their records:
   Ubuntu 24.04 cloud image with firewalld, not an effect of ManyFW. This run has
   no boot of that guest with firewalld and without ManyFW (firewalld was
   installed without a reboot), so **the run itself does not show that**: the
-  scenario now takes that boot and requires the same cycle on it.
+  scenario was then changed to take that boot and require the same cycle on it
+  (changed again after run 51630276585, as above).
 
 After the run the suite gained the two checks above, the nexthop assertion and
 the stdout check of the guest session, which only changes how a failing Apply or
-dry run is reported. None of this has booted a guest.
+dry run is reported. Later runs booted all of this; see [run 51643647738](#run-51643647738-c95d87d-passed).
 
 ### Run 51630276585 (c2ef7d9): gate failed
 
@@ -1727,12 +1791,14 @@ artifacts were reviewed here.
 
 After the run the `debian` cause changed `boot_restore_after_reboot`, and the
 `firewalld` cause the shard's provisioning, the ordering scenario and a new
-last scenario, described above. None of this has booted a guest.
+last scenario, described above. All of it ran in [run 51643647738](#run-51643647738-c95d87d-passed).
 
 ## Issue #69: product defects found while writing the suite
 
-Found by reading the code against the KVM scenarios; unit and fixture evidence
-only, with no accepted guest receipt for either fix.
+Found by reading the code against the KVM scenarios. The `cargo` rows are unit
+and fixture evidence; guest evidence for the fixes is
+[run 51643647738](#run-51643647738-c95d87d-passed) (the `debian` kernel release passed the runtime gate; four
+numeric fields are unit-tested only).
 
 | Scenario | Status | Evidence |
 | --- | --- | --- |
@@ -1741,11 +1807,13 @@ only, with no accepted guest receipt for either fix.
 | The simulation counts a derived accept only when the translation changes the tuple: redirect to the primary or a secondary address, `dnat` to the dialled or another address, unknown interface, explicit allow, both defaults | Passed | `cargo test -p manyfw-core --locked --offline lockout` |
 | The same cases against an interpretation of the emitted batch that sets `ct status dnat` only on a changed tuple | Passed | `cargo test -p manyfw --locked --offline lockout_parity` |
 | Plan warning for a kept-port translation under an IPv4 INPUT deny default | Passed | `cargo test -p manyfw-core --locked --offline kept_port` |
-| A real kernel leaves `ct status dnat` unset for a translation that changes nothing | NotApplicable | read from the kernel source; KVM `lockout_simulator_redirect_port_kept` agreed with it in run 51608494230, whose gate failed |
+| A real kernel leaves `ct status dnat` unset for a translation that changes nothing | Passed | KVM run 51643647738: `lockout_simulator_redirect_port_kept` (`nat` job succeeded; the scenario requires the simulation and a real connection to agree, and its record was not reviewed). Both said refused in run 51608494230, whose gate failed |
 
 ## First hosted `vps-host` run (51608494230, 611b47c): product fixes
 
-Unit and fixture evidence only; no guest has run these fixes.
+The `cargo` rows are unit and fixture evidence. In guests, the Alpine `openrc`
+shard, which asserts no iptables frontend, passed in [run 51643647738](#run-51643647738-c95d87d-passed); the
+undecodable-message and partial-route diagnostics were not provoked in a guest.
 
 | Scenario | Status | Evidence |
 | --- | --- | --- |
@@ -1755,11 +1823,12 @@ Unit and fixture evidence only; no guest has run these fixes.
 | The planner's incomplete-dimension refusal names each limitation kind and the trigger, bounded | Passed | `cargo test -p manyfw-core --locked --offline names_the_kind` |
 | The Debian 13 guest's partial-route trigger | NotApplicable | named by run 51624455707: `RTA_NH_ID` (see the next section) |
 | A foreign INPUT base chain keeps refusing, with the `Ownership` reason and the plain-words reason naming ufw, firewalld, iptables or an unrecognized manager (hand-made and real captures) | Passed | `cargo test -p manyfw-core --locked --offline names_the_manager`; `cargo test -p manyfw --locked --offline plain_words` |
-| The same refusal on the UFW and firewalld guests | Passed | run 51624455707: `manager_apply_refused_foreign_input`, which requires the `Ownership` reason and the new text; the `ufw` job succeeded, and the failed `firewalld` job recorded the scenario `Passed` |
+| The same refusal on the UFW and firewalld guests | Passed | run 51624455707: `manager_apply_refused_foreign_input`, which requires the `Ownership` reason and the new text; the `ufw` job succeeded, and the failed `firewalld` job recorded the scenario `Passed`. Both shards passed in KVM run 51643647738 |
 
 ## Second hosted KVM run (51624455707, 82b23b4): next-hop object routes
 
-Unit evidence only, with hand-built route messages; no guest has run this.
+The `cargo` rows are unit evidence with hand-built route messages; the last row
+is guest evidence.
 
 | Scenario | Status | Evidence |
 | --- | --- | --- |
@@ -1767,4 +1836,4 @@ Unit evidence only, with hand-built route messages; no guest has run this.
 | `RTA_NH_ID` without `RTA_OIF` (compat mode off) is partial and says the next hop is not stated | Passed | `cargo test -p manyfw-linux --locked --offline states_no_next_hop` |
 | With `RTA_NH_ID`, a group (`RTA_MULTIPATH`), encapsulation and `RTA_VIA` stay partial | Passed | `cargo test -p manyfw-linux --locked --offline keeps_every_other_gap` |
 | A blackhole, unreachable, prohibit or throw route with `RTA_NH_ID` reads as without it | Passed | `cargo test -p manyfw-linux --locked --offline discarding_route` |
-| The Debian 13 guest (systemd-networkd RA default route through a nexthop object) is complete and plannable | NotApplicable | run 51630276585: `debian_kernel_and_nft_versions` recorded `Passed`, but the `debian` job failed; no accepted receipt |
+| The Debian 13 guest (systemd-networkd RA default route through a nexthop object) is complete and plannable | Passed | KVM run 51643647738: `debian_kernel_and_nft_versions` (the IPv6 default route has an `nhid`; `apply --dry-run` accepted) and the `debian` shard applied. Groups, encapsulation, `RTA_VIA` and compat mode off stay unit evidence |

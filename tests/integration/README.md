@@ -103,8 +103,8 @@ networking state; this is isolated to the disposable guest.
 `kvm/run-suite.sh vps-host [shard]` creates SSH-only guests from the pinned
 images, installs ManyFW as `/usr/bin/manyfw`, removes the harness's guest
 marker and drives apply, confirm, `enable`, reboots and `disable` as an
-operator does. It changes firewalls inside those guests only. It has no
-accepted receipt yet; see the
+operator does. It changes firewalls inside those guests only. Its accepted
+receipt is run 51643647738 on `c95d87d`, and covers that commit only; see the
 [test matrix](../../docs/TEST-MATRIX.md#issue-69-vps-like-host-suite-vps-host).
 
 - Shards and scenarios: `kvm/lib/vps_host_shards.py`. Each scenario is a

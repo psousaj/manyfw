@@ -2258,14 +2258,15 @@ exits 0: the transaction is confirmed.
   rollback, and recovery path is opt-in (`--experimental`) and, by owner
   decision of 2026-12-09, may run on a real host (ADR-0007); it is not claimed
   production-ready, a confirmed policy is restored at boot only after `manyfw
-  enable` (no real-boot evidence yet), and the lockout
+  enable` (evidenced on KVM guests only, see docs/TEST-MATRIX.md), and the lockout
   protection (the confirmation deadline and the
   [management-path checks](#management-path-protection-67)) is limited as the
   security model says.
 - Reachability proofs or claims that a policy protects a host.
 - KVM evidence for the remaining #65 stages (#69): the lockout protection
   (stage 7, #67) and boot restore, `enable`/`disable` and `status` (stage 8,
-  #68) are implemented but have no real-kernel or real-boot evidence yet. Host
+  #68) are implemented and evidenced by the `vps-host` suite on disposable KVM
+  guests (run 51643647738, see docs/TEST-MATRIX.md), not on a real VPS. Host
   authorization was dropped by the owner on 2026-12-09.
   Stage 2 (INPUT and FORWARD derivation, FORWARD allows and default,
   connection state), stage 3 (OUTPUT), stage 4 (NAT), stage 5 (`docker:`

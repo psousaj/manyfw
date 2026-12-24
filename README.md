@@ -177,7 +177,8 @@ about the remote path: it cannot confirm. **If you reach SSH only through a
 tunnel agent on the host, confirm at the console** with `--console`, after
 applying with `--allow-management-change`. A relay with an address of its own (a
 container, a jump host) is not detected. These checks are tested on injected
-data only, not yet on a real kernel: see the
+data and in disposable KVM guests ([KVM run 51643647738](docs/TEST-MATRIX.md#run-51643647738-c95d87d-passed) on
+`c95d87d`), not on a real host: see the
 [security model](docs/SECURITY.md#remote-management-lockout-protection).
 
 **Surviving a reboot needs `sudo manyfw enable`.** It installs ManyFW's units,
@@ -200,9 +201,10 @@ index). If it cannot, for example because a network was recreated, `status` says
 containers is denied until you plan and apply again ([what is
 proven](docs/SECURITY.md#docker-source-bridges-after-a-reboot)). A transaction
 confirmed by an earlier build needs that once. Without `enable`, re-apply after every
-boot. This
-boot path has no accepted KVM evidence yet: the hosted runs that booted it did
-not pass their gate (see [#69](https://github.com/psousaj/manyfw/issues/69)).
+boot. The
+evidence for this boot path is from disposable KVM guests only
+([KVM run 51643647738](docs/TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d`: Ubuntu 24.04, Debian 13 and Alpine), none
+from a real host.
 
 `sudo manyfw status` (read-only) reports the confirmed plan, a pending
 transaction, the last boot restore, docker-sync health, the host addresses the
@@ -238,7 +240,8 @@ Current limits:
   address; `manyfw forward-check` reports when the publication itself moves or
   disappears, and then you re-plan. The [specification](docs/SPECIFICATION.md)
   lists what each rule can express and what is refused;
-- boot restore has no real-reboot evidence yet, and `manyfw-restore` runs before
+- boot restore has reboot evidence from KVM guests only, none from a real host,
+  and `manyfw-restore` runs before
   the network and Docker are up, so it does not re-check addresses, routes or
   Docker; `manyfw status` does;
 - no interface gets its own validation: Tailscale, WireGuard, veth or any

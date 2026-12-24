@@ -15,6 +15,8 @@ the #69 suite (written, never executed) and the deadline check (#70) have been
 implemented. #67 and #68 each had one independent audit and one independent
 re-audit of its repairs at d86cef5 (source review only); the fixes made after
 that re-audit are not audited, and no KVM evidence exists for #67, #68 or #69.
+Note (2026-12-24, accepted run): the KVM and later audit statements above are
+superseded; see [the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
 Once accepted, this ADR replaces the guest-only *scope* of
 [ADR-0005](0005-scoped-experimental-nftables-apply.md). It keeps every
 transaction, recovery, ownership and conflict mechanism of ADR-0004, ADR-0005
@@ -148,6 +150,8 @@ On a marked guest, nothing changes.
 
 **Implemented (2026-12-23, #67).** It was deferred from the stage-6 branch (owner decision, 2026-12-09; see the final-audit decisions at the end of this ADR). Unproven: there is no real-kernel KVM evidence (#69); an independent audit of the first implementation found no critical or high defect, and the repairs made after it have not been audited; the tests run on injected `/proc`, sock_diag and terminal data.
 Note (2026-12-24): those repairs were re-audited at d86cef5 (source review only); the fixes made after that re-audit are not audited.
+Note (2026-12-24, accepted run): real-kernel evidence exists now, and the audit
+history went further; see [the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
 
 Choices made at implementation, where this section is silent or narrower than
 the code:
@@ -673,6 +677,7 @@ sysctl) are implemented as written; these readings were needed beyond them:
   set up) is proved by KVM scenario `v2_nat_first_mapping_wins` (pending: a
   foreign -100 dnat of the same port, effective alone, translates nothing
   while ManyFW's -110 dnat is in force).
+  Note (2026-12-24, accepted run): no longer pending; see [the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
 - Recovery semantics `chains-v6`: owned tables may carry the nat chains and
   derived accepts; `chains-v5` records are not this build's to recover
   automatically.
@@ -1678,6 +1683,7 @@ their INPUT default, is unchanged).
   policy). These scenarios passed in KVM run 48424360921 (b06c1a2), and stages
   2 to 6 in run 48420781855 (12856be); the changes of the final-audit round
   below (DHCPv6 baseline, confirm guidance) need a re-run.
+  Note (2026-12-24, accepted run): that re-run happened; see [the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
 
 ## Owner decisions, 2026-12-09: the stage-6 final audit
 
@@ -1763,6 +1769,8 @@ of an unreadable arm and its unlimited restart, the `enable` notes, the record
 mode rule shared by `status` and the boot restore, the supervisor probe's
 stderr, the further iptables binary names, the netlink receive timeout, and the
 documentation corrections that go with them.
+Note (2026-12-24, accepted run): guests have booted this and KVM evidence exists;
+see [the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
 
 **Deviation from 5.2 (coordinator decision, 2026-12-23):** `enable` enables,
 starts and verifies `manyfw-recovery` and, when needed, `manyfw-docker-sync`,
@@ -1842,6 +1850,8 @@ The repairs have not been audited again.
 
 **Not proven.** No real boot has run this (KVM `docker_source_after_reboot`
 pending).
+Note (2026-12-24, accepted run): a KVM guest has rebooted it since; see
+[the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
 
 ### 2026-12-24: distribution suffixes in the kernel release (#69)
 
@@ -1853,6 +1863,8 @@ further numeric fields included (`6.18.58.1-microsoft-standard-WSL2`, some
 stable and vendor releases). A release with fewer than three fields is still
 refused. The minimum (5.10) is unchanged. Reading a release says nothing about
 WSL being a supported enforcement host. Found by reading; no guest has run it.
+Note (2026-12-24, accepted run): a Debian 13 guest has run it since; see
+[the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
 
 ### 2026-12-24: a translation that changes nothing is not `ct status dnat` (#69)
 
@@ -1879,6 +1891,8 @@ semantics are unchanged.
 **Not proven.** The kernel behaviour is read from its source; no real kernel has
 run it (KVM `lockout_simulator_redirect_port_kept`, which now requires only that
 the simulation and a real connection agree).
+Note (2026-12-24, accepted run): that scenario passed; see
+[the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
 
 ### 2026-12-24: the one-step path refuses UFW and firewalld hosts (#69)
 
@@ -1928,6 +1942,8 @@ destination alone.
 
 **Not proven.** The kernel behaviour is read from its source and the rule is
 tested on hand-built messages; no KVM run has it.
+Note (2026-12-24, accepted run): a KVM run has it since; see
+[the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
 
 
 ### 2026-12-24: two facts about boot from the third hosted run (#69)
@@ -1948,3 +1964,44 @@ Neither needs a product change to be recorded; both are limits.
 
 The [security model](../SECURITY.md#services-boot-restore-and-status) states
 both. No decision above changes.
+
+### 2026-12-24: the accepted KVM run (#67, #68, #69, #70)
+
+The manually dispatched `compatibility.yml` run [51643647738](https://github.com/psousaj/manyfw/actions/runs/51643647738)
+(`kvm_suites=all`) on `c95d87d` passed every suite, all six production-recovery
+shards and their gate, and all eleven `vps-host` shards and their gate
+(`issue69-vps-v1`, no blockers). The
+[test matrix](../TEST-MATRIX.md#run-51643647738-c95d87d-passed) records it. It
+supersedes the statements above that #67, #68 and #69 have no KVM evidence or
+that no guest has booted or run these changes:
+
+- **boot restore and lockout protection:** the `vps-host` reboot and lockout
+  scenarios on Ubuntu 24.04, Debian 13 (6.12) and Alpine guests;
+- **`docker:` re-correlation:** `docker_source_refilled_after_reboot` (the
+  scenario called `docker_source_after_reboot` above), both Docker modes on
+  Ubuntu 24.04;
+- **kernel release:** the Debian 13 guest's `6.12.122+deb13-cloud-amd64`; four
+  numeric fields stay unit-tested only;
+- **kept-port translation:** `lockout_simulator_redirect_port_kept`;
+- **nexthop object:** the Debian 13 guest's IPv6 default route; groups,
+  encapsulation, `RTA_VIA` and compat mode off stay unit-tested only;
+- **`docker0` limit:** the Debian 13 guest took it (ifindex 3 to 5) and a new
+  plan returned `status` to healthy;
+- **4.7 and the stage-6 final audit:** `v2_nat_first_mapping_wins` and the re-run
+  for the DHCPv6 baseline and confirm guidance (also in run 48446287139).
+
+Still not shown: a DHCPv6 reply under a deny default
+(`lockout_dhcpv6_under_deny` is `NotApplicable`: the guest network answers no
+DHCPv6 request); one-step Apply beside UFW, firewalld or netfilter-persistent,
+covered only as the documented refusal; `docker:` sources after a recreate, a
+readdress or a daemon stop in Docker's native nftables mode, and that mode on
+Debian; real `iptables.service` units (stand-ins); the simulator on OpenRC beyond
+the v1 pair; any real VPS or provider host; kernels other than the guests'.
+
+Audit state (independent source reviews): #67, #68 and the Docker
+re-correlation each had an audit; repairs were re-audited (d86cef5, then
+32d9f95, 7009706 and 8f0795a; no re-audit of the re-correlation repairs is
+recorded); 6c9a100, ce51cc5 and 382ba02 had a final audit
+that found no fail-open path. The repairs of that final audit (`c95d87d`) are
+**not re-audited**; they ran in this KVM run. Enforcement stays experimental and
+opt-in; no decision above changes.
