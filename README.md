@@ -185,10 +185,14 @@ upgrading. It exits 1 with `enabled_restore_blocked` when the next boot could
 not tell which policy to restore (see the upgrade steps below). At boot, before the network is configured,
 `manyfw-restore` recreates `inet manyfw` from the latest confirmed transaction,
 or refuses and leaves the host as it found it (then ManyFW does not protect it:
-check `sudo manyfw status`). A policy with `docker:` sources may need a new
-plan and Apply after a reboot: if a Docker network or its bridge changed,
-`status` says `docker_source_replan_required` and the traffic allowed only from
-those containers is denied until then. Without `enable`, re-apply after every
+check `sudo manyfw status`). With `docker:` sources, docker-sync fills the sets
+again after a reboot when it can prove each Docker network is the planned one
+(same ID, driver, bridge, subnets and gateways, even with a new interface
+index). If it cannot, for example because a network was recreated, `status` says
+`docker_source_replan_required` and the traffic allowed only from those
+containers is denied until you plan and apply again ([what is
+proven](docs/SECURITY.md#docker-source-bridges-after-a-reboot)). A transaction
+confirmed by an earlier build needs that once. Without `enable`, re-apply after every
 boot. This
 boot path is tested against fakes only so far: no real reboot has been run
 (see [#69](https://github.com/psousaj/manyfw/issues/69)).

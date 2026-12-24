@@ -90,6 +90,7 @@ struct Probe {
     addresses: Result<Vec<ipnet::IpNet>, String>,
     admission: Result<(), AdmissionFailure>,
     networks: Result<Option<String>, String>,
+    recorrelated: Vec<String>,
     supervisor: Result<bool, String>,
     supervisor_enabled: Result<bool, String>,
     order: Result<RestoreOrder, String>,
@@ -109,6 +110,7 @@ impl Probe {
             addresses: Ok(vec!["192.0.2.1/32".parse().unwrap()]),
             admission: Ok(()),
             networks: Ok(None),
+            recorrelated: Vec::new(),
             supervisor: Ok(true),
             supervisor_enabled: Ok(true),
             order: Ok(RestoreOrder::default()),
@@ -150,6 +152,9 @@ impl StatusProbe for Probe {
     }
     fn source_networks(&self, _plan: &TransactionPlan) -> Result<Option<String>, String> {
         self.networks.clone()
+    }
+    fn recorrelated_networks(&self, _plan: &TransactionPlan) -> Vec<String> {
+        self.recorrelated.clone()
     }
     fn recovery_running(&self) -> Result<bool, String> {
         self.supervisor.clone()
@@ -463,6 +468,37 @@ fn a_changed_docker_source_network_asks_for_a_new_plan() {
         assert_eq!(report.conflicts.state, "clear");
         assert_eq!(report.overall, Overall::Degraded);
     }
+}
+
+#[test]
+fn a_re_correlated_network_is_healthy_and_says_so() {
+    let mut probe = Probe::healthy(docker_source_plan());
+    probe.recorrelated = vec!["web_net: ifindex 101 -> 7".into()];
+    let report = status(&probe);
+    assert_eq!(report.docker_sync.state, "healthy");
+    assert_eq!(report.overall, Overall::Healthy);
+    assert_eq!(report.docker_sync.details, ["web_net: ifindex 101 -> 7"]);
+    assert!(report.human().contains("ifindex 101 -> 7"));
+    // Not running or out of sync keeps its grade, with the same detail.
+    probe.sync_running = Ok(false);
+    let report = status(&probe);
+    assert_eq!(report.docker_sync.state, "not_running");
+    assert_eq!(report.overall, Overall::Degraded);
+    assert_eq!(report.docker_sync.details.len(), 2);
+}
+
+#[test]
+fn a_source_network_that_cannot_be_judged_is_unknown_not_replan() {
+    let mut probe = Probe::healthy(docker_source_plan());
+    probe.networks = Err("the kernel's boot ID cannot be read".into());
+    probe.sets = Ok(SetHealth::Unsynced("not renewing".into()));
+    let report = status(&probe);
+    assert_eq!(report.docker_sync.state, "unknown");
+    assert!(report.docker_sync.details[0].contains("boot ID"));
+    assert_eq!(report.overall, Overall::Unknown);
+    // A stopped worker is known whatever the networks are.
+    probe.sync_running = Ok(false);
+    assert_eq!(status(&probe).docker_sync.state, "not_running");
 }
 
 #[test]

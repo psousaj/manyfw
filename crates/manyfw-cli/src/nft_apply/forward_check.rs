@@ -1,9 +1,11 @@
 use super::{
     ForwardDrift, LiveLinks, NftBackend, STORE, SourceSetCheck, TxResult, backend_error,
-    check_allow_bridges, check_forward_docker_targets_with, check_forward_exemptions,
-    check_source_set_networks, discover_live_docker, plan_has_docker_sources,
-    plan_has_forward_rules, recovery_directory_metadata, verify_forward_nat,
+    check_allow_bridges, check_forward_docker_targets_with, check_forward_exemptions_in,
+    check_source_set_networks_in, discover_live_docker, plan_has_docker_sources,
+    plan_has_forward_rules, recovery_directory_metadata, source_links::live_source_links,
+    verify_forward_nat,
 };
+use manyfw_core::backend::{SourceLinks, Unproven};
 use manyfw_core::transaction::{
     TransactionError, TransactionPlan, TransactionRecord, latest_confirmed,
 };
@@ -56,22 +58,36 @@ pub(super) fn forward_report_for_tests(name: &str) -> Report {
 }
 
 pub(crate) fn forward_check() -> Report {
+    let confirmed =
+        NftBackend::require_ready().and_then(|()| latest_confirmed_record(Path::new(STORE), 0));
+    // The same record decides which ifindexes this boot's source bridges
+    // have (#68).
+    let record = confirmed.as_ref().ok().and_then(Clone::clone);
+    let source = |observation: &super::docker_sync::Observation| {
+        record.as_ref().map_or_else(SourceLinks::default, |record| {
+            live_source_links(record, observation)
+        })
+    };
     check_confirmed_plan_and_sets(
-        NftBackend::require_ready().and_then(|()| latest_confirmed_record(Path::new(STORE), 0)),
+        confirmed,
         |plan| NftBackend.verify_owned_rules(plan),
         |plan| {
-            check_source_sets(
+            let observation = (discover_live_docker(), manyfw_linux::link_dumps());
+            check_source_sets_in(
                 plan,
-                &discover_live_docker(),
-                &manyfw_linux::link_dumps(),
+                &source(&observation),
+                &observation.0,
+                &observation.1,
                 NftBackend.owned_listing(),
             )
         },
         |plan| {
+            let observation = (discover_live_docker(), manyfw_linux::link_dumps());
             check_forward_bindings(
                 plan,
-                &discover_live_docker(),
-                &manyfw_linux::link_dumps(),
+                &source(&observation),
+                &observation.0,
+                &observation.1,
                 &manyfw_linux::local_delivery(),
                 |docker| {
                     // One capture for every publication's verification and
@@ -100,12 +116,13 @@ pub(crate) fn forward_check() -> Report {
 /// Docker publications (and, for allows, their translated targets).
 fn check_forward_bindings(
     plan: &TransactionPlan,
+    source: &SourceLinks,
     docker: &manyfw_core::docker::DockerDiscoveryResult,
     links: &LiveLinks,
     delivery: &manyfw_core::backend::LocalSources,
     publications: impl FnOnce(&manyfw_core::docker::DockerDiscoveryResult) -> TxResult<Option<String>>,
 ) -> TxResult<Option<String>> {
-    if let Some(detail) = check_forward_exemptions(plan, docker, links)? {
+    if let Some(detail) = check_forward_exemptions_in(plan, source, docker, links)? {
         return Ok(Some(detail));
     }
     if let Some(detail) = check_allow_bridges(plan, docker, links)? {
@@ -129,7 +146,14 @@ pub(super) fn check_forward_bindings_for_tests(
     links: &LiveLinks,
     delivery: &manyfw_core::backend::LocalSources,
 ) -> TxResult<Option<String>> {
-    check_forward_bindings(plan, docker, links, delivery, |_| Ok(None))
+    check_forward_bindings(
+        plan,
+        &SourceLinks::AsPlanned,
+        docker,
+        links,
+        delivery,
+        |_| Ok(None),
+    )
 }
 
 /// What the owned `docker:` source sets of a confirmed plan hold (#65
@@ -148,12 +172,23 @@ pub(super) enum SetHealth {
     Unsynced(String),
 }
 
-/// Why a planned `docker:` source network no longer stands as planned (its
-/// ID, bridge name or ifindex, or subnets), `None` when all do; an error when
-/// that cannot be observed. Such a plan admits no container of that source:
-/// docker-sync withholds its sets until a new plan.
+/// [`stale_source_networks_in`] in the boot of the Apply.
+#[cfg(test)]
 pub(super) fn stale_source_networks(
     plan: &TransactionPlan,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    links: &LiveLinks,
+) -> TxResult<Option<String>> {
+    stale_source_networks_in(plan, &SourceLinks::AsPlanned, docker, links)
+}
+
+/// Why a planned `docker:` source network no longer stands as planned (its
+/// ID, bridge name or ifindex, or subnets), `None` when all do; an error when
+/// that cannot be observed or read. Such a plan admits no container of that
+/// source: docker-sync withholds its sets.
+pub(super) fn stale_source_networks_in(
+    plan: &TransactionPlan,
+    source: &SourceLinks,
     docker: &manyfw_core::docker::DockerDiscoveryResult,
     links: &LiveLinks,
 ) -> TxResult<Option<String>> {
@@ -172,26 +207,49 @@ pub(super) fn stale_source_networks(
     {
         return Err(backend_error("live Docker networks cannot be observed"));
     }
-    Ok(manyfw_core::backend::docker_source_sets(&operations)
-        .iter()
-        .find_map(|set| {
-            manyfw_core::backend::check_docker_source_networks(set, docker, interfaces, addresses)
-                .err()
-                .map(|reason| format!("docker: source {}: {reason}", set.identity))
-        }))
+    // Any proven mismatch first; unreadable evidence only without one.
+    let mut unreadable = None;
+    for set in &manyfw_core::backend::docker_source_sets(&operations) {
+        let named = |reason| format!("docker: source {}: {reason}", set.identity);
+        match manyfw_core::backend::check_docker_source_networks_in(
+            set, source, docker, interfaces, addresses,
+        ) {
+            Ok(()) => {}
+            Err(Unproven::Mismatch(reason)) => return Ok(Some(named(reason))),
+            Err(Unproven::EvidenceGap(reason)) => {
+                unreadable.get_or_insert_with(|| named(reason));
+            }
+        }
+    }
+    match unreadable {
+        Some(reason) => Err(backend_error(&reason)),
+        None => Ok(None),
+    }
 }
 
-/// Compares the live elements of the confirmed plan's owned `docker:`
-/// source sets with what docker-sync would write for the live Docker
-/// observation (the same decision, `docker_sync::desired_elements`).
+/// [`check_source_sets_in`] in the boot of the Apply.
+#[cfg(test)]
 pub(super) fn check_source_sets(
     plan: &TransactionPlan,
     docker: &manyfw_core::docker::DockerDiscoveryResult,
     links: &LiveLinks,
     listing: TxResult<Option<serde_json::Value>>,
 ) -> TxResult<SetHealth> {
+    check_source_sets_in(plan, &SourceLinks::AsPlanned, docker, links, listing)
+}
+
+/// Compares the live elements of the confirmed plan's owned `docker:`
+/// source sets with what docker-sync would write for the live Docker
+/// observation (the same decision, `docker_sync::desired_elements`).
+pub(super) fn check_source_sets_in(
+    plan: &TransactionPlan,
+    source: &SourceLinks,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    links: &LiveLinks,
+    listing: TxResult<Option<serde_json::Value>>,
+) -> TxResult<SetHealth> {
     // Proven drift is drift; evidence Docker could not give is `unknown`.
-    match check_source_set_networks(plan, docker, links)? {
+    match check_source_set_networks_in(plan, source, docker, links)? {
         SourceSetCheck::Holds => {}
         SourceSetCheck::Drift(detail) => return Ok(SetHealth::Drift(detail)),
         SourceSetCheck::EvidenceGap(detail) => return Ok(SetHealth::Unsynced(detail)),
@@ -226,8 +284,12 @@ pub(super) fn check_source_sets(
             )
         })
         .collect::<std::collections::BTreeMap<_, _>>();
-    let (desired, notes) =
-        super::docker_sync::desired_elements(&pairs, Some(plan), &(docker.clone(), links.clone()));
+    let (desired, notes) = super::docker_sync::desired_elements(
+        &pairs,
+        Some(plan),
+        source,
+        &(docker.clone(), links.clone()),
+    );
     // An address a set holds that Docker does not justify (a container that
     // died or was readdressed, a flushed decision) is a stale admission, not
     // an availability gap: drift. Only when Docker's inspection can tell

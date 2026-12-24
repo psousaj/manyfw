@@ -19,10 +19,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs::File, os::fd::AsRawFd};
 
 mod confirmation;
+mod correlation;
 mod unstarted;
 pub use confirmation::{
     confirmation_sequence, latest_confirmed, newest_confirmation_sequence, save_confirmed,
     superseded_damaged_confirmations,
+};
+pub use correlation::{
+    CORRELATION_REPAIR, CorrelatedNetwork, LinkCorrelation, apply_boot, read_link_correlation,
 };
 pub use unstarted::{fail_if_unstarted, fail_unstarted};
 

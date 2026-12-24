@@ -4,9 +4,11 @@
 
 use super::boot_restore::{BootOutcome, BootResult, RESULT_FILE, trusted_storage};
 use super::forward_check::{
-    Report as ForwardReport, SetHealth, check_source_sets, forward_check, stale_source_networks,
+    Report as ForwardReport, SetHealth, check_source_sets_in, forward_check,
+    stale_source_networks_in,
 };
 use super::host_state::RestoreOrder;
+use super::source_links;
 use super::{
     NftBackend, STORE, TransactionError, TxResult, admission, discover_live_docker, host_state,
     plan_has_docker_sources,
@@ -42,8 +44,11 @@ pub(super) trait StatusProbe {
     /// Apply's admission of the confirmed plan against the live host.
     fn admission(&self, plan: &TransactionPlan) -> Result<(), AdmissionFailure>;
     /// Why a planned `docker:` source network no longer stands as planned,
-    /// `None` when all do.
+    /// `None` when all do; an `Err` when that cannot be told.
     fn source_networks(&self, plan: &TransactionPlan) -> Result<Option<String>, String>;
+    /// The source networks re-correlated in this boot after a reboot (#68),
+    /// one line each.
+    fn recorrelated_networks(&self, plan: &TransactionPlan) -> Vec<String>;
     /// Whether the recovery supervisor is running.
     fn recovery_running(&self) -> Result<bool, String>;
     /// Whether it is enabled, as Apply requires too.
@@ -588,7 +593,8 @@ fn docker_sync_item<P: StatusProbe>(probe: &P, plan: &TransactionPlan) -> Item {
     }
     // Named on its own, running or not: only a new plan ends it. Its rules
     // match interface names, so it is not an admission conflict.
-    if let Ok(Some(reason)) = probe.source_networks(plan) {
+    let networks = probe.source_networks(plan);
+    if let Ok(Some(reason)) = &networks {
         return Item::with(
             "docker_source_replan_required",
             format!(
@@ -597,11 +603,21 @@ fn docker_sync_item<P: StatusProbe>(probe: &P, plan: &TransactionPlan) -> Item {
         );
     }
     let running = probe.docker_sync_running();
+    let correlated = probe.recorrelated_networks(plan);
+    let with_correlation = |mut item: Item| {
+        item.details.extend(correlated.iter().cloned());
+        item
+    };
     if running == Ok(false) {
-        return Item::with(
+        return with_correlation(Item::with(
             "not_running",
             "manyfw-docker-sync is not running, so no docker: source is admitted (run `manyfw enable`)",
-        );
+        ));
+    }
+    // Networks that cannot be judged are neither as planned nor proven
+    // changed.
+    if let Err(reason) = networks {
+        return with_correlation(Item::with("unknown", reason));
     }
     let health = match probe.source_sets(plan) {
         Ok(SetHealth::Synced) => Item::new("healthy"),
@@ -609,10 +625,10 @@ fn docker_sync_item<P: StatusProbe>(probe: &P, plan: &TransactionPlan) -> Item {
         Ok(SetHealth::Unsynced(detail)) => Item::with("unsynced", detail),
         Err(error) => Item::with("unknown", error),
     };
-    match running {
+    with_correlation(match running {
         Err(error) if health.state == "healthy" => Item::with("unknown", error),
         _ => health,
-    }
+    })
 }
 
 /// The host addresses the plan's derived NAT accepts name, frozen at
@@ -734,6 +750,26 @@ fn text<T>(result: TxResult<T>) -> Result<T, String> {
     result.map_err(|error| error.to_string())
 }
 
+impl LiveProbe<'_> {
+    /// The confirmed record of `plan`.
+    fn record(&self, plan: &TransactionPlan) -> Result<TransactionRecord, String> {
+        text(host_state::confirmed_record_at(self.root, self.uid))?
+            .filter(|record| record.plan.transaction_id == plan.transaction_id)
+            .ok_or_else(|| "the confirmed transaction changed".to_owned())
+    }
+
+    fn source_links(
+        &self,
+        plan: &TransactionPlan,
+        observation: &super::docker_sync::Observation,
+    ) -> Result<manyfw_core::backend::SourceLinks, String> {
+        Ok(source_links::live_source_links(
+            &self.record(plan)?,
+            observation,
+        ))
+    }
+}
+
 impl StatusProbe for LiveProbe<'_> {
     fn confirmed(&self) -> Result<Option<(TransactionRecord, Option<u64>)>, String> {
         let record = text(host_state::confirmed_record_at(self.root, self.uid))?;
@@ -832,10 +868,13 @@ impl StatusProbe for LiveProbe<'_> {
     }
 
     fn source_sets(&self, plan: &TransactionPlan) -> Result<SetHealth, String> {
-        text(check_source_sets(
+        let observation = (discover_live_docker(), manyfw_linux::link_dumps());
+        let source = self.source_links(plan, &observation)?;
+        text(check_source_sets_in(
             plan,
-            &discover_live_docker(),
-            &manyfw_linux::link_dumps(),
+            &source,
+            &observation.0,
+            &observation.1,
             NftBackend.owned_listing(),
         ))
     }
@@ -880,11 +919,20 @@ impl StatusProbe for LiveProbe<'_> {
     }
 
     fn source_networks(&self, plan: &TransactionPlan) -> Result<Option<String>, String> {
-        text(stale_source_networks(
+        let observation = (discover_live_docker(), manyfw_linux::link_dumps());
+        let source = self.source_links(plan, &observation)?;
+        text(stale_source_networks_in(
             plan,
-            &discover_live_docker(),
-            &manyfw_linux::link_dumps(),
+            &source,
+            &observation.0,
+            &observation.1,
         ))
+    }
+
+    fn recorrelated_networks(&self, plan: &TransactionPlan) -> Vec<String> {
+        self.record(plan)
+            .map(|record| source_links::recorded_lines(&record))
+            .unwrap_or_default()
     }
 
     fn recovery_running(&self) -> Result<bool, String> {

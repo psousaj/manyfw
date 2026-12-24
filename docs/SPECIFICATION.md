@@ -1483,6 +1483,19 @@ planned network is bound into the plan (and the set's name): a network
 recreated under the same name, subnets, bridge name, and link is refused by
 Apply, stops the renewal, and is `drifted`.
 
+**After a reboot** (#68) the planned bridge ifindex no longer applies. When the
+kernel's boot ID differs from the one `confirm` recorded, docker-sync accepts a
+planned network only if its ID, `bridge` driver, bridge name, full subnet set
+(both families), single `bridge` link holding every reported gateway, and the
+absence of any other holder or claimant all agree with the plan ([security
+model](SECURITY.md#docker-source-bridges-after-a-reboot)). It records the new
+ifindex in `<hex of the transaction ID>.correlation`, beside the record, before
+admitting by it, and that index is then required for the rest of the boot (a
+running docker-sync also holds it in memory, should the file disappear).
+`forward-check` and `status` use the same rule without writing. A mismatch is
+`drifted`; evidence that cannot be read is `unknown`; both withhold. Set names
+and rules do not change.
+
 `forward-check` on a confirmed plan with `docker:` sources reports
 `drifted` when a planned network changed or a set holds an address Docker
 does not justify (a stale admission), and `unknown` (never `in_sync`) while
@@ -1793,8 +1806,14 @@ there is no repository-relative default policy path.
   policy confirmed afterwards is `in_sync`, `never_run`, `not_run_this_boot`,
   `not_enabled`, `unknown`), `docker_sync` (`healthy`, `not_needed`,
   `not_running`, `unsynced`, `drifted`, `docker_source_replan_required` when a
-  planned `docker:` source network has another ID, bridge, ifindex or subnets,
-  which only a new plan and Apply ends, `unknown`), `nat_host_addresses`
+  planned `docker:` source network has another ID, bridge or subnets, another
+  ifindex within one boot, or cannot be proven to be the planned one after a
+  reboot, which only a new plan and Apply ends, `unknown`, also when what would
+  tell whether a source network is the planned one cannot be read; its `details` also
+  hold one line per network re-correlated in this boot, `Docker network <name>
+  re-correlated after a reboot: bridge <bridge> ifindex <planned> -> <now> (boot
+  <boot ID>, by <writer>, at unix time <seconds>)`, and a re-correlated source
+  that is in sync is `healthy`), `nat_host_addresses`
   (`none`, `current`, `changed`, `unknown`), `conflicts` (Apply's admission of
   the confirmed plan now: `clear`, `refused` with the reason, `unknown` when it
   refuses while evidence is missing, such as Docker unreachable or unreadable

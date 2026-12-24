@@ -208,6 +208,9 @@ pub fn save_confirmed<S: TransactionStore + ?Sized>(
         digest,
     })
     .map_err(|error| TransactionError::Store(error.to_string()))?;
+    // The boot of the Apply (confirmation is refused in any other): in a
+    // later one, the link indexes the plan bound prove nothing.
+    super::correlation::bind_apply_boot(record)?;
     record.progress.push(format!("{PREFIX}{stamp}"));
     store.save_if_state(record, TransactionState::Confirmation)
 }

@@ -517,7 +517,9 @@ or doubled): they were confirmed before it, so it supersedes them, and `status`
 and the boot restore report the damaged ones. A damaged record that no valid
 stamp names could be the newest and is still refused. A record file that cannot
 be read or parsed at all is not covered: it refuses everything, `confirm`
-included, until it is moved out of the recovery storage. When the confirmed
+included, until it is moved out of the recovery storage. docker-sync selects
+the same way (an unfinished Apply of the live table aside) and renews nothing
+when the order cannot be told. When the confirmed
 record is in place but syncing it to disk fails, `confirm` reports
 `confirmed_durability_uncertain`: it is confirmed and nothing rolls it back now,
 but a crash or power loss could bring back the pending record, which recovery
@@ -584,15 +586,88 @@ Residual risks, stated plainly:
   only within a runlevel, so an `nftables` service in the `default` runlevel
   starts after the restore and removes the table: keep it in `boot` (`enable`
   warns).
-- **A policy with `docker:` sources may need a new plan and Apply after a
-  reboot.** Their sets come back empty. docker-sync fills them only while each
-  planned Docker network is exactly the planned one, down to its bridge's
-  ifindex, which a reboot can change. When it changed, `status` reports
+- **A policy with `docker:` sources needs a new plan and Apply after a reboot
+  when a source network cannot be proven to be the planned one** (next
+  section). Their sets come back empty; `status` reports
   `docker_source_replan_required`, and traffic allowed only from those
   containers is denied until a new plan is applied and confirmed. ManyFW's rules
   match bridges by name, so the other rules still apply. Allows to a published
   service name container addresses, which a restart can also change:
   `forward-check` reports it.
+
+## `docker:` source bridges after a reboot
+
+A plan binds each `docker:` source network's bridge by name **and ifindex**.
+The ifindex is there for one threat: within a boot, a link deleted and another
+created under the same name (by Docker or by anyone with `CAP_NET_ADMIN`) has a
+new index, while ManyFW's rules, which match the name, would accept it. The
+kernel assigns indexes anew at every boot, so across a reboot the planned one
+says nothing either way.
+
+**Rule.** Within the boot of the Apply the planned ifindex stays authoritative,
+exactly as before. `confirm` records that boot (the kernel's boot ID) in the
+transaction. In a later boot, a planned network is accepted only when all of
+this holds; anything missing, ambiguous or unobservable withholds its sets:
+
+- Docker's networks are observed completely and hold the name exactly once;
+- the network ID, the `bridge` driver and the bridge name are the planned ones;
+- its subnets are exactly the planned ones, IPv4 and IPv6 together;
+- exactly one link has that name, it is of kind `bridge`, and it holds every
+  gateway address Docker reports, with its subnet's prefix (at least one);
+- no other link holds one of those gateways, and no other Docker network names
+  that bridge.
+
+docker-sync writes the accepted ifindex to
+`/var/lib/manyfw/transactions/<hex of the transaction ID>.correlation` (who,
+when, which boot, planned and new ifindex) **before** it admits anything by it;
+if it cannot write it, it admits nothing. For the rest of that boot the accepted
+index is authoritative: another change is withheld. The file is mode 0600,
+written atomically and fsynced, read only as a single-link regular file of root
+without following symlinks, and bound by a digest to the transaction and its
+checkpoint; an altered or unreadable one withholds every source network of that
+transaction. **Do not delete it to clear that: plan and apply again.** A running
+docker-sync also keeps what it accepted in memory, so it refuses another link
+even if the file disappears, and writes the file again for the accepted one. A
+restarted docker-sync (crash, upgrade, service restart), `forward-check` and
+`status` have only the file: without it they prove the current link anew.
+
+docker-sync, `forward-check` (including the FORWARD default's exemption of a
+source network's bridge) and `status` apply this one rule; only docker-sync
+writes. What differs is reported as drift or `docker_source_replan_required`;
+what cannot be read (boot ID, the file, links, Docker's networks or a network's
+ID, or a proof that cannot be written) withholds the same way but is `unknown`,
+never drift and never healthy. Set names, rules and the plan are unchanged.
+
+**What it proves, and what it does not.** It repeats the correlation planning
+made and adds Docker's network ID. No kernel attribute ties a link to a Docker
+network, and Docker's answers are believed:
+
+- **the first proof in each boot trusts the link that is there then.** The
+  window runs from the reboot until docker-sync first succeeds, however long
+  that takes (service not enabled or failing, Docker down, the proof or its
+  record refused). Only after it does the ifindex catch a replaced link;
+- **for a custom bridge name, only the gateway addresses tie the link to the
+  network.** A bridge of that name holding them, made by anyone with
+  `CAP_NET_ADMIN` or by the host's own network configuration (for example one
+  that also enslaves a LAN port), is accepted as Docker's, and hosts on it can
+  then send from the admitted addresses;
+- the ports enslaved to the bridge are not inspected (nor are they at planning);
+- the digest is unkeyed. A writer with root, in the trusted base, can forge the
+  record, or delete it so that the current boot is proven again;
+- nothing here has run across a real reboot (below).
+
+**Still needs a new plan:** a recreated network (other ID), changed subnets or
+bridge name, a bridge without the gateway, any ambiguity, a transaction
+confirmed by an earlier build (no recorded boot: apply and confirm once), and an
+altered correlation record. Docker gives its default `bridge` network a new ID
+when it recreates it, which a daemon start can do (not measured here); ManyFW
+does not special-case it, so a source on it is then refused.
+
+A schema v2 FORWARD default also exempts container bridges that are not
+`docker:` source networks (usually `docker0`). Nothing in the plan identifies
+those beyond name and ifindex, so if their index changed across a boot,
+`forward-check` still reports drift and `status` is `degraded` until a new plan,
+even though the source sets are filled again.
 
 ## Apply/rollback design gate
 

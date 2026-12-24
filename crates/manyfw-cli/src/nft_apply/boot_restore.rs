@@ -356,7 +356,7 @@ fn restored_detail(docker_sources: bool) -> String {
     let mut detail = "recreated inet manyfw from the confirmed policy".to_owned();
     if docker_sources {
         detail.push_str(
-            "; its docker: source sets start empty, and docker-sync can admit containers only while their Docker networks are the planned ones: if a network or bridge changed (`manyfw status` reports docker_source_replan_required), plan and apply again, and until then traffic allowed only from those containers is denied",
+            "; its docker: source sets start empty, and docker-sync admits containers only once each planned Docker network is proven unchanged (ID, driver, bridge, subnets, gateways): if one is not (`manyfw status` reports docker_source_replan_required), plan and apply again, and until then traffic allowed only from those containers is denied",
         );
     }
     detail

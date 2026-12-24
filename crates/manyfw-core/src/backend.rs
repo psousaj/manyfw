@@ -16,11 +16,12 @@ mod docker_source;
 pub use docker_source::{
     DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS, DOCKER_SOURCE_MAX_OBSERVATION_AGE_SECS,
     DOCKER_SOURCE_RENEW_THRESHOLD_SECS, DOCKER_SOURCE_SET_PREFIX, DOCKER_SOURCE_STEP_SECS,
-    DockerSourceNetwork, DockerSourceSet, ForwardOutputBound, SetElements, SetSlot,
-    check_docker_source_networks, desired_set_elements, docker_source_base_family,
-    docker_source_identity, docker_source_set_family, docker_source_set_name,
-    docker_source_slot_name, docker_source_split_name, forward_bound_violations,
-    namespace_evidence_gap, plan_docker_source_sets, proven_shared_namespace_conflicts,
+    DockerSourceNetwork, DockerSourceSet, ForwardOutputBound, SetElements, SetSlot, SourceLinks,
+    Unproven, check_docker_source_networks, check_docker_source_networks_in, desired_set_elements,
+    desired_set_elements_in, docker_source_base_family, docker_source_identity,
+    docker_source_set_family, docker_source_set_name, docker_source_slot_name,
+    docker_source_split_name, forward_bound_violations, namespace_evidence_gap,
+    plan_docker_source_sets, prove_docker_source_link, proven_shared_namespace_conflicts,
     shared_namespace_conflicts, shared_namespace_gap, unlisted_docker_bridges,
 };
 mod paths;

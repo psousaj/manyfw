@@ -1,6 +1,7 @@
 //! Fail-closed nftables transaction backend for the isolated experimental Apply path.
 
 use manyfw_core::backend::{AddressFamily, PlanOperation};
+use manyfw_core::backend::{SourceLinks, Unproven};
 use manyfw_core::transaction::{
     ApplyReport, ChangeArtifact, Checkpoint, FileStore, Result as TxResult, TransactionBackend,
     TransactionError, TransactionPlan, TransactionRecord, TransactionStore,
@@ -19,6 +20,7 @@ mod docker_sync;
 mod forward_check;
 mod host_state;
 mod layout_v2;
+mod source_links;
 mod status;
 pub(crate) use boot_restore::{record_restore_pending, run_boot_restore};
 pub(crate) use docker_sync::run_watch as run_docker_sync_watch;
@@ -2193,6 +2195,17 @@ pub(crate) fn check_source_set_networks(
     docker: &manyfw_core::docker::DockerDiscoveryResult,
     links: &LiveLinks,
 ) -> TxResult<SourceSetCheck> {
+    check_source_set_networks_in(plan, &SourceLinks::AsPlanned, docker, links)
+}
+
+/// [`check_source_set_networks`] with the source bridge ifindexes that are
+/// authoritative in this boot.
+pub(crate) fn check_source_set_networks_in(
+    plan: &TransactionPlan,
+    source: &SourceLinks,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    links: &LiveLinks,
+) -> TxResult<SourceSetCheck> {
     let operations = plan
         .operations
         .iter()
@@ -2217,14 +2230,25 @@ pub(crate) fn check_source_set_networks(
         ));
     }
     let bounds = manyfw_core::backend::docker_source_forward_bounds(&operations);
+    // Evidence that could not be read: reported only if nothing is proven wrong.
+    let mut unreadable = None;
     for set in &sets {
-        if let Err(reason) =
-            manyfw_core::backend::check_docker_source_networks(set, docker, interfaces, addresses)
-        {
-            return Ok(SourceSetCheck::Drift(format!(
+        let refused = |reason: String| {
+            format!(
                 "docker: source {} (set {}): {reason}; rediscover, re-plan, bind, and Apply",
                 set.identity, set.name
-            )));
+            )
+        };
+        match manyfw_core::backend::check_docker_source_networks_in(
+            set, source, docker, interfaces, addresses,
+        ) {
+            Ok(()) => {}
+            Err(Unproven::Mismatch(reason)) => {
+                return Ok(SourceSetCheck::Drift(refused(reason)));
+            }
+            Err(Unproven::EvidenceGap(reason)) => {
+                unreadable.get_or_insert_with(|| refused(reason));
+            }
         }
         // Each FORWARD allow's output bound must still hold: a negative
         // allow's frozen `oifname != { ... }` must list every Docker bridge
@@ -2264,10 +2288,13 @@ pub(crate) fn check_source_set_networks(
             )));
         }
     }
-    // Only now, with nothing proven wrong: a check that rests on evidence
-    // Docker could not give. A container Docker could not observe may share
+    // Only now, with nothing proven wrong: what rests on evidence that could
+    // not be read, or that Docker could not give. A container Docker could not observe may share
     // the namespace of an admitted one, and a running sharer whose target
     // names no observed container may be sharing one of ours.
+    if let Some(detail) = unreadable {
+        return Ok(SourceSetCheck::EvidenceGap(detail));
+    }
     for set in &sets {
         if let Some(reason) = manyfw_core::backend::namespace_evidence_gap(docker)
             .or_else(|| manyfw_core::backend::shared_namespace_gap(&set.identity, docker))
@@ -2320,6 +2347,18 @@ pub(crate) fn check_forward_exemptions(
     docker: &manyfw_core::docker::DockerDiscoveryResult,
     links: &LiveLinks,
 ) -> TxResult<Option<String>> {
+    check_forward_exemptions_in(plan, &SourceLinks::AsPlanned, docker, links)
+}
+
+/// [`check_forward_exemptions`] in a later boot: the exempted bridge of a
+/// `docker:` source network has the ifindex `source` proved for it; every
+/// other exempted bridge keeps its planned one (nothing identifies it).
+pub(crate) fn check_forward_exemptions_in(
+    plan: &TransactionPlan,
+    source: &SourceLinks,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    links: &LiveLinks,
+) -> TxResult<Option<String>> {
     use manyfw_core::backend::BridgeLink;
     let planned = plan
         .operations
@@ -2351,6 +2390,38 @@ pub(crate) fn check_forward_exemptions(
             "the planned FORWARD exemptions differ between families",
         ));
     }
+    let operations = plan
+        .operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.clone())
+        .collect::<Vec<_>>();
+    let sources = manyfw_core::backend::docker_source_sets(&operations)
+        .into_iter()
+        .flat_map(|set| set.networks)
+        .collect::<Vec<_>>();
+    // Exempted bridges whose ifindex cannot be told in this boot.
+    let mut unreadable = BTreeMap::new();
+    let mut expected_links = BTreeSet::new();
+    for link in first_links {
+        let mut ifindex = link.ifindex;
+        if let Some(network) = sources.iter().find(|network| network.bridge == *link) {
+            match source.ifindex(network) {
+                Ok(proven) => ifindex = proven,
+                Err(Unproven::Mismatch(reason)) => {
+                    return Ok(Some(format!(
+                        "{reason}; the FORWARD default's exemption cannot be shown to name its bridge. Rediscover, re-plan, bind, and Apply"
+                    )));
+                }
+                Err(Unproven::EvidenceGap(reason)) => {
+                    unreadable.insert(link.name.clone(), reason);
+                }
+            }
+        }
+        expected_links.insert(BridgeLink {
+            name: link.name.clone(),
+            ifindex,
+        });
+    }
     let render = |links: &BTreeSet<BridgeLink>| {
         if links.is_empty() {
             "none".to_owned()
@@ -2379,11 +2450,28 @@ pub(crate) fn check_forward_exemptions(
                     )));
                 }
             };
-            if &live != first_links {
+            // A bridge with no index to compare is compared by name only:
+            // drift elsewhere is still drift.
+            let comparable = |links: &BTreeSet<BridgeLink>| {
+                links
+                    .iter()
+                    .map(|link| {
+                        let ifindex =
+                            (!unreadable.contains_key(&link.name)).then_some(link.ifindex);
+                        (link.name.clone(), ifindex)
+                    })
+                    .collect::<BTreeSet<_>>()
+            };
+            if comparable(&live) != comparable(&expected_links) {
                 return Ok(Some(format!(
                     "Docker's container bridges or their links changed since planning (planned {}, live {}); a FORWARD default would cut the containers of a bridge it does not exempt, or exempt a replaced link. Rediscover, re-plan, bind, and Apply",
-                    render(first_links),
+                    render(&expected_links),
                     render(&live)
+                )));
+            }
+            if let Some(reason) = unreadable.into_values().next() {
+                return Err(backend_error(&format!(
+                    "the FORWARD default's container-bridge exemption cannot be revalidated: {reason}"
                 )));
             }
             Ok(None)

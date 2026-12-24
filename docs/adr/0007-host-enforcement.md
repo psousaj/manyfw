@@ -1774,7 +1774,7 @@ implementer, open to the owner):
 - A `docker:` source whose network or bridge ifindex changed across a boot
   stays refused (fail closed) until a new plan: `status` names it
   `docker_source_replan_required`. Correlating it again without a re-plan is
-  not implemented.
+  not implemented. (Superseded by the note of 2026-12-24 below.)
 - A confirmed table that is already present is a success without a change.
 - `manyfw-restore` holds `CAP_NET_ADMIN` and `CAP_NET_RAW` (the latter for
   iptables-legacy), and is ordered after the managers that load before the
@@ -1787,3 +1787,39 @@ implementer, open to the owner):
   recovery supervisor.
 - `disable` deletes the table by kernel handle and keeps `/var/lib/manyfw`, so
   after a later `enable` the next boot restores the confirmed policy.
+
+### 2026-12-24: re-correlating `docker:` source bridges after a reboot (#68)
+
+The ifindex in a planned bridge detects a link replaced under the same name
+within a boot. A reboot renumbers every link, so a changed index alone forced a
+re-plan after boot with nothing else changed.
+
+**Decision.** Within the boot of the Apply nothing changes. In a later boot
+(boot ID against the one `confirm` now records, digest-bound, as an
+`apply-boot-v1:` entry) a network is accepted when its Docker ID, driver,
+bridge name, full subnet set and live gateway-holding bridge link all match and
+nothing else claims the bridge or its gateways. docker-sync records the new
+ifindex beside the transaction before using it; it is authoritative for that
+boot. The rule, its limits and the record are in the
+[security model](../SECURITY.md#docker-source-bridges-after-a-reboot). Planned
+set names and rules are kept: the rules match bridges by name.
+
+**Rejected.** Ignoring the ifindex after a boot, or matching name and subnets
+only (a recreated network would be accepted); rewriting the plan or the set
+names (the confirmed artifact and the boot restore depend on them); trusting a
+record's `confirmed_deadline.boot_id` directly (nothing binds it to the
+record); special-casing the default `bridge` network by name; extending the
+new index to exempted bridges that are no source network (nothing identifies
+them).
+
+No recovery-semantics change: earlier builds ignore the new entry and file and
+keep refusing. Records confirmed by earlier builds are not re-correlated.
+
+**Audit.** An independent audit of the first version found no critical or high
+defect. Repaired from it: docker-sync no longer falls back to an older record
+when the confirmation order is damaged; unreadable evidence is `unknown`, not
+drift; a running docker-sync keeps what it accepted even if the file is deleted.
+The repairs have not been audited again.
+
+**Not proven.** No real boot has run this (KVM `docker_source_after_reboot`
+pending).

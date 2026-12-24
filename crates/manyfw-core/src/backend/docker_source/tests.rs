@@ -1436,3 +1436,492 @@ fn a_restarting_sharer_with_a_removed_target_blocks_nobody_until_it_runs() {
     ]);
     assert_eq!(admitted(&elsewhere), 1);
 }
+
+// Re-correlation across a reboot (#68): the kernel gives the bridge a new
+// ifindex, so the planned one proves nothing any more and the network's
+// identity is proven again from everything else the plan bound.
+
+/// `web_net` as after a reboot: the same network, its bridge at ifindex 7.
+fn rebooted() -> (
+    docker::DockerDiscoveryResult,
+    Vec<NetworkInterface>,
+    Vec<InterfaceAddress>,
+) {
+    let docker = observed(vec![container(
+        Some("docker:web"),
+        "c-web",
+        &[("web_net", "172.21.0.5")],
+    )]);
+    let (interfaces, addresses) = links(7);
+    (docker, interfaces, addresses)
+}
+
+fn prove(
+    set: &DockerSourceSet,
+    docker: &docker::DockerDiscoveryResult,
+    interfaces: &[NetworkInterface],
+    addresses: &[InterfaceAddress],
+) -> Result<u32, String> {
+    prove_docker_source_link(
+        std::slice::from_ref(set),
+        "web_net",
+        docker,
+        interfaces,
+        addresses,
+    )
+    .map_err(Unproven::into_reason)
+}
+
+/// What docker-sync would write after a reboot with whatever the proof said.
+fn desired_after_reboot(
+    set: &DockerSourceSet,
+    docker: &docker::DockerDiscoveryResult,
+    interfaces: &[NetworkInterface],
+    addresses: &[InterfaceAddress],
+) -> SetElements {
+    let proof = prove(set, docker, interfaces, addresses);
+    let proof = proof.map_err(Unproven::Mismatch);
+    let links = SourceLinks::Rebooted([("web_net".to_owned(), proof)].into());
+    desired_set_elements_in(set, &links, docker, interfaces, addresses, &[])
+}
+
+fn assert_withheld(result: SetElements, expected: &str) {
+    match result {
+        SetElements::Withhold { reason } => assert!(reason.contains(expected), "{reason}"),
+        other => panic!("{expected}: {other:?}"),
+    }
+}
+
+#[test]
+fn the_same_network_after_a_reboot_is_proven_and_refilled() {
+    let set = planned();
+    let (docker, interfaces, addresses) = rebooted();
+    // Without a proof the planned ifindex stands: withheld, as within a boot.
+    assert_withheld(
+        desired_set_elements(&set, &docker, &interfaces, &addresses, &[]),
+        "the network or its bridge was recreated",
+    );
+    assert_eq!(prove(&set, &docker, &interfaces, &addresses), Ok(7));
+    assert_eq!(
+        desired_after_reboot(&set, &docker, &interfaces, &addresses),
+        admitted(&["172.21.0.5"])
+    );
+    // The set keeps its planned name: it is what the restored rules name.
+    assert_eq!(set.networks[0].bridge.ifindex, 101);
+    assert!(set.is_well_formed());
+}
+
+#[test]
+fn after_a_reboot_a_network_that_is_not_the_planned_one_is_never_proven() {
+    type Change = fn(&mut docker::NetworkObservation);
+    let cases: [(&str, Change, &str); 6] = [
+        (
+            "the bridge name reused by another network",
+            |network| network.id = Some("other-id".into()),
+            "has ID other-id now",
+        ),
+        (
+            "no ID observed",
+            |network| network.id = None,
+            "was not observed",
+        ),
+        (
+            "another driver",
+            |network| network.driver = "overlay".into(),
+            "driver",
+        ),
+        (
+            "another bridge name",
+            |network| network.bridge = docker::NetworkBridge::Interface("br-other".into()),
+            "br-other",
+        ),
+        (
+            "the same ID, another subnet",
+            |network| {
+                network.subnets = vec!["172.21.0.0/24".parse().unwrap()];
+            },
+            "subnets",
+        ),
+        (
+            "the same ID, an added IPv6 subnet",
+            |network| network.subnets.push("fd00:21::/64".parse().unwrap()),
+            "subnets",
+        ),
+    ];
+    for (label, change, expected) in cases {
+        let set = planned();
+        let (mut docker, mut interfaces, mut addresses) = rebooted();
+        change(&mut docker.networks.as_mut().unwrap().networks[0]);
+        // The links of whatever the network now says stay correlatable, so
+        // only the change under test decides.
+        interfaces.push(link("br-other", 8));
+        addresses.push(address(8, "br-other", "172.29.0.1", 16));
+        if label == "another bridge name" {
+            addresses = vec![address(8, "br-other", "172.21.0.1", 16)];
+        }
+        if label == "the same ID, another subnet" {
+            addresses = vec![address(7, BRIDGE, "172.21.0.1", 24)];
+        }
+        let reason = prove(&set, &docker, &interfaces, &addresses).expect_err(label);
+        assert!(reason.contains(expected), "{label}: {reason}");
+        assert_withheld(
+            desired_after_reboot(&set, &docker, &interfaces, &addresses),
+            "",
+        );
+    }
+}
+
+#[test]
+fn after_a_reboot_the_live_link_must_be_that_network_s_bridge() {
+    let set = planned();
+    let (docker, interfaces, addresses) = rebooted();
+    let refused = |interfaces: &[NetworkInterface], addresses: &[InterfaceAddress], expected| {
+        let reason = prove(&set, &docker, interfaces, addresses).expect_err(expected);
+        assert!(reason.contains(expected), "{reason}");
+        assert_withheld(
+            desired_after_reboot(&set, &docker, interfaces, addresses),
+            expected,
+        );
+    };
+    let mut dummy = interfaces.clone();
+    dummy[0].kind = Some("dummy".into());
+    refused(&dummy, &addresses, "is not a bridge link");
+    let mut kindless = interfaces.clone();
+    kindless[0].kind = None;
+    refused(&kindless, &addresses, "is not a bridge link");
+    refused(&[], &addresses, "not one link");
+    refused(&interfaces, &[], "does not hold gateway");
+    refused(
+        &interfaces,
+        &[address(7, BRIDGE, "172.21.0.2", 16)],
+        "does not hold gateway",
+    );
+    // Ambiguous: another link holds the gateway too.
+    let mut two_links = interfaces.clone();
+    two_links.push(link("br-second", 8));
+    let mut two_holders = addresses.clone();
+    two_holders.push(address(8, "br-second", "172.21.0.1", 16));
+    refused(&two_links, &two_holders, "another link");
+}
+
+#[test]
+fn after_a_reboot_an_ambiguous_or_incomplete_observation_proves_nothing() {
+    let set = planned();
+    let (docker, interfaces, addresses) = rebooted();
+    let refused = |docker: &docker::DockerDiscoveryResult, expected: &str| {
+        let reason = prove(&set, docker, &interfaces, &addresses).expect_err(expected);
+        assert!(reason.contains(expected), "{reason}");
+    };
+    let mut twice = docker.clone();
+    twice.networks.as_mut().unwrap().networks.push(network(
+        "other_net",
+        BRIDGE,
+        "172.29.0.0/16",
+        "172.29.0.1",
+    ));
+    refused(&twice, "other_net");
+    let mut no_gateway = docker.clone();
+    no_gateway.networks.as_mut().unwrap().networks[0]
+        .gateways
+        .clear();
+    refused(&no_gateway, "reports no gateway");
+    let mut partial = docker.clone();
+    partial.networks.as_mut().unwrap().outcome = docker::CollectionOutcome::Partial;
+    refused(&partial, "Partial");
+    let mut unobserved = docker.clone();
+    unobserved.networks = None;
+    refused(&unobserved, "not observed");
+    let mut gone = docker.clone();
+    gone.networks.as_mut().unwrap().networks.clear();
+    refused(&gone, "not observed exactly once");
+    // A network the plan never named cannot be proven.
+    let reason = prove_docker_source_link(
+        std::slice::from_ref(&set),
+        "other_net",
+        &docker,
+        &interfaces,
+        &addresses,
+    )
+    .unwrap_err()
+    .into_reason();
+    assert!(reason.contains("not planned"), "{reason}");
+}
+
+/// The default `bridge` network is recreated, with another ID, when the
+/// Docker daemon starts: it is refused by its ID like any recreated network,
+/// never accepted by its name or `docker0`.
+#[test]
+fn a_default_bridge_network_with_another_id_after_a_reboot_is_refused() {
+    let default_bridge = |id: &str| {
+        let mut observation = observed(vec![container(
+            Some("docker:web"),
+            "c-web",
+            &[("bridge", "172.17.0.5")],
+        )]);
+        let mut network = network("bridge", "docker0", "172.17.0.0/16", "172.17.0.1");
+        network.id = Some(id.into());
+        observation.networks.as_mut().unwrap().networks = vec![network];
+        observation
+    };
+    let at = |index| {
+        (
+            vec![link("docker0", index)],
+            vec![address(index, "docker0", "172.17.0.1", 16)],
+        )
+    };
+    let (interfaces, addresses) = at(3);
+    let sets = plan_docker_source_sets("web", &default_bridge("boot-one"), &interfaces, &addresses)
+        .unwrap();
+    let (interfaces, addresses) = at(4);
+    let reason = prove_docker_source_link(
+        &sets,
+        "bridge",
+        &default_bridge("boot-two"),
+        &interfaces,
+        &addresses,
+    )
+    .unwrap_err()
+    .into_reason();
+    assert!(reason.contains("has ID boot-two now"), "{reason}");
+    // With an unchanged ID (a daemon that kept it) the same proof holds.
+    assert_eq!(
+        prove_docker_source_link(
+            &sets,
+            "bridge",
+            &default_bridge("boot-one"),
+            &interfaces,
+            &addresses
+        ),
+        Ok(4)
+    );
+}
+
+#[test]
+fn a_dual_stack_network_is_proven_only_with_all_its_subnets_and_gateways() {
+    let dual = || {
+        let mut observation = observed(vec![container(
+            Some("docker:web"),
+            "c-web",
+            &[("web_net", "172.21.0.5"), ("web_net", "fd00:21::5")],
+        )]);
+        let network = &mut observation.networks.as_mut().unwrap().networks[0];
+        network.subnets.push("fd00:21::/64".parse().unwrap());
+        network.gateways.push("fd00:21::1".parse().unwrap());
+        observation
+    };
+    let at = |index| {
+        let (interfaces, mut addresses) = links(index);
+        addresses.push(address(index, BRIDGE, "fd00:21::1", 64));
+        (interfaces, addresses)
+    };
+    let (interfaces, addresses) = at(101);
+    let sets = plan_docker_source_sets("web", &dual(), &interfaces, &addresses).unwrap();
+    assert_eq!(sets.len(), 2, "{sets:?}");
+    let (interfaces, addresses) = at(7);
+    let proof = prove_docker_source_link(&sets, "web_net", &dual(), &interfaces, &addresses);
+    assert_eq!(proof, Ok(7));
+    let source = SourceLinks::Rebooted([("web_net".to_owned(), proof)].into());
+    for set in &sets {
+        let expected = match set.family {
+            AddressFamily::Ipv4 => "172.21.0.5",
+            AddressFamily::Ipv6 => "fd00:21::5",
+        };
+        assert_eq!(
+            desired_set_elements_in(set, &source, &dual(), &interfaces, &addresses, &[]),
+            admitted(&[expected])
+        );
+    }
+    // The IPv6 subnet gone (Docker reports IPv4 only), or changed, refuses
+    // the whole network, IPv4 included.
+    for change in [None, Some("fd00:22::/64")] {
+        let mut other = dual();
+        let network = &mut other.networks.as_mut().unwrap().networks[0];
+        network.subnets.truncate(1);
+        network.gateways.truncate(1);
+        if let Some(subnet) = change {
+            network.subnets.push(subnet.parse().unwrap());
+        }
+        let reason = prove_docker_source_link(&sets, "web_net", &other, &interfaces, &addresses)
+            .unwrap_err()
+            .into_reason();
+        assert!(reason.contains("subnets"), "{reason}");
+    }
+    // The IPv6 gateway not on the bridge.
+    let (interfaces, addresses) = links(7);
+    let reason = prove_docker_source_link(&sets, "web_net", &dual(), &interfaces, &addresses)
+        .unwrap_err()
+        .into_reason();
+    assert!(reason.contains("fd00:21::1"), "{reason}");
+}
+
+/// Once proven, the new ifindex is as authoritative as the planned one was:
+/// another change in the same boot is withheld, and so is a refused or
+/// unmentioned network even when the planned ifindex happens to match.
+#[test]
+fn a_correlated_ifindex_is_authoritative_and_an_unproven_network_is_withheld() {
+    let set = planned();
+    let (docker, _, _) = rebooted();
+    let recorded = SourceLinks::Rebooted([("web_net".to_owned(), Ok(7))].into());
+    let at = |index| links(index);
+    let (interfaces, addresses) = at(7);
+    assert_eq!(
+        desired_set_elements_in(&set, &recorded, &docker, &interfaces, &addresses, &[]),
+        admitted(&["172.21.0.5"])
+    );
+    for index in [8, 101] {
+        let (interfaces, addresses) = at(index);
+        assert_withheld(
+            desired_set_elements_in(&set, &recorded, &docker, &interfaces, &addresses, &[]),
+            "the network or its bridge was recreated",
+        );
+    }
+    for source in [
+        SourceLinks::Rebooted(Default::default()),
+        SourceLinks::Rebooted(
+            [(
+                "web_net".to_owned(),
+                Err(Unproven::Mismatch("not proven".to_owned())),
+            )]
+            .into(),
+        ),
+    ] {
+        let (interfaces, addresses) = at(101);
+        assert_withheld(
+            desired_set_elements_in(&set, &source, &docker, &interfaces, &addresses, &[]),
+            "rebooted",
+        );
+    }
+    let (interfaces, addresses) = at(101);
+    assert_eq!(
+        check_docker_source_networks_in(
+            &set,
+            &SourceLinks::AsPlanned,
+            &docker,
+            &interfaces,
+            &addresses
+        ),
+        Ok(())
+    );
+}
+
+fn kind(
+    set: &DockerSourceSet,
+    docker: &docker::DockerDiscoveryResult,
+    interfaces: &[NetworkInterface],
+    addresses: &[InterfaceAddress],
+) -> &'static str {
+    match prove_docker_source_link(
+        std::slice::from_ref(set),
+        "web_net",
+        docker,
+        interfaces,
+        addresses,
+    ) {
+        Ok(_) => "proven",
+        Err(Unproven::Mismatch(_)) => "mismatch",
+        Err(Unproven::EvidenceGap(_)) => "gap",
+    }
+}
+
+/// What could not be observed is not proof that anything differs.
+#[test]
+fn a_proof_tells_missing_evidence_from_a_mismatch() {
+    let set = planned();
+    let (docker, interfaces, addresses) = rebooted();
+    let with = |change: fn(&mut docker::DockerDiscoveryResult)| {
+        let mut changed = docker.clone();
+        change(&mut changed);
+        kind(&set, &changed, &interfaces, &addresses)
+    };
+    assert_eq!(with(|_| {}), "proven");
+    assert_eq!(
+        with(|docker| docker.outcome = docker::CollectionOutcome::Unavailable),
+        "gap"
+    );
+    assert_eq!(with(|docker| docker.networks = None), "gap");
+    assert_eq!(
+        with(|docker| {
+            docker.networks.as_mut().unwrap().outcome = docker::CollectionOutcome::Partial
+        }),
+        "gap"
+    );
+    assert_eq!(
+        with(|docker| docker.networks.as_mut().unwrap().networks[0].id = None),
+        "gap"
+    );
+    assert_eq!(
+        with(|docker| {
+            docker.networks.as_mut().unwrap().networks[0].id = Some("other-id".into())
+        }),
+        "mismatch"
+    );
+    assert_eq!(
+        with(|docker| docker.networks.as_mut().unwrap().networks.clear()),
+        "mismatch"
+    );
+    assert_eq!(kind(&set, &docker, &[], &addresses), "mismatch");
+}
+
+#[test]
+fn a_missing_ifindex_never_hides_a_mismatch() {
+    let set = planned();
+    let (docker, interfaces, addresses) = rebooted();
+    let gap = SourceLinks::Rebooted(
+        [(
+            "web_net".to_owned(),
+            Err(Unproven::EvidenceGap("no boot ID".to_owned())),
+        )]
+        .into(),
+    );
+    let check = |docker: &docker::DockerDiscoveryResult| {
+        check_docker_source_networks_in(&set, &gap, docker, &interfaces, &addresses)
+    };
+    assert!(matches!(check(&docker), Err(Unproven::EvidenceGap(_))));
+    let mut changed = docker.clone();
+    changed.networks.as_mut().unwrap().networks[0].subnets = vec![
+        "172.21.0.0/16".parse().unwrap(),
+        "172.22.0.0/16".parse().unwrap(),
+    ];
+    assert!(matches!(check(&changed), Err(Unproven::Mismatch(_))));
+}
+
+#[test]
+fn an_ipv6_only_network_is_proven_at_a_new_ifindex() {
+    let observation = || {
+        let mut observation = observed(vec![container(
+            Some("docker:web"),
+            "c-web",
+            &[("web_net", "fd00:21::5")],
+        )]);
+        let network = &mut observation.networks.as_mut().unwrap().networks[0];
+        network.subnets = vec!["fd00:21::/64".parse().unwrap()];
+        network.gateways = vec!["fd00:21::1".parse().unwrap()];
+        observation
+    };
+    let at = |index| {
+        (
+            vec![link(BRIDGE, index)],
+            vec![address(index, BRIDGE, "fd00:21::1", 64)],
+        )
+    };
+    let (interfaces, addresses) = at(101);
+    let sets = plan_docker_source_sets("web", &observation(), &interfaces, &addresses).unwrap();
+    let [set] = sets.as_slice() else {
+        panic!("{sets:?}");
+    };
+    assert_eq!(set.family, AddressFamily::Ipv6);
+    let (interfaces, addresses) = at(7);
+    let proof = prove_docker_source_link(&sets, "web_net", &observation(), &interfaces, &addresses);
+    assert_eq!(proof, Ok(7));
+    assert_eq!(
+        desired_set_elements_in(
+            set,
+            &SourceLinks::Rebooted([("web_net".to_owned(), proof)].into()),
+            &observation(),
+            &interfaces,
+            &addresses,
+            &[]
+        ),
+        admitted(&["fd00:21::5"])
+    );
+}
