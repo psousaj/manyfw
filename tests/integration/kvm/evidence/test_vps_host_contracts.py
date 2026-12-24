@@ -430,21 +430,25 @@ scenario_lockout_simulator_dnat_local
             if passes:
                 self.assertEqual(result.stdout.split("\n")[:2], ["apply local 60", "confirm"])
 
-    def test_the_no_listener_dnat_needs_the_refusal_and_the_flip(self):
-        def run(verdicts, rc=1, ruleset=("r", "r"), listening="", diagnostic=None):
-            diagnostic = diagnostic or "nothing listens on 10.0.2.15:2200"
-            report = json.dumps({"status": "error",
-                                 "diagnostic": f"management path: x ({diagnostic})"})
+    def test_the_no_listener_dnat_needs_all_three_listener_verdicts(self):
+        nothing = "nothing listens on 10.0.2.15:2200"
+        other = ("a different listening socket than the one serving 198.18.51.1:2200 may "
+                 "answer on 10.0.2.15:2200")
+
+        def run(verdicts="accepted refused refused accepted", rc=1, ruleset=("r", "r"),
+                listening="", said=(nothing, other)):
             with tempfile.TemporaryDirectory() as directory:
-                pathlib.Path(directory, "report").write_text(report + "\n")
-                for name in ("nolistener-dry-dry.err", "nolistener-apply-apply.err"):
-                    pathlib.Path(directory, name).write_text(report + "\n")
+                for name, text in (("nolistener-dry-dry", said[0]),
+                                   ("nolistener-apply-apply", said[0]),
+                                   ("other-socket-dry-dry", said[1])):
+                    pathlib.Path(directory, f"{name}.err").write_text(json.dumps(
+                        {"status": "error", "diagnostic": f"management path: x ({text})"}) + "\n")
                 result = bash(f"""source {KVM / 'lib' / 'vps-nat.sh'}
 scenario_dir={directory} ssh_source=10.0.2.2 GUEST_USER=mfw PRIV=sudo G=/g
 primary_interface() {{ echo eth0; }}; primary_address() {{ echo 10.0.2.15; }}
-reset_manyfw() {{ :; }}; foreign_begin() {{ :; }}; alt_sshd_start() {{ :; }}; alt_peer() {{ :; }}
-wait_until() {{ :; }}; listens_on() {{ [[ -n "{listening}" ]]; }}
-stage_policy() {{ cat >/dev/null; }}; groot() {{ :; }}
+reset_manyfw() {{ :; }}; foreign_begin() {{ :; }}; alt_sshd_start() {{ echo "sshd $1"; }}
+alt_peer() {{ :; }}; wait_until() {{ :; }}; not_listening_on() {{ [[ -z "{listening}" ]]; }}
+stage_policy() {{ cat >{directory}/$1.toml; }}; groot() {{ :; }}
 verdicts=({verdicts}); asked=0
 dry_verdict() {{ VERDICT=${{verdicts[asked]}}; asked=$((asked + 1)); }}
 alt_session() {{ :; }}
@@ -454,20 +458,28 @@ records_listing() {{ echo same >"$1"; }}
 no_pending_transaction() {{ :; }}; expect_no_owned_table() {{ :; }}
 scenario_lockout_simulator_dnat_no_listener
 """)
-            return result.returncode == 0, result.stderr
+                policies = [pathlib.Path(directory, f"{name}.toml") for name in ("altplain", "nolistener")]
+                policies = [path.read_text() if path.exists() else "" for path in policies]
+            return result.returncode == 0, result.stdout + result.stderr, policies
 
-        passed, log = run("accepted refused accepted")
+        passed, log, (plain, natted) = run()
         self.assertTrue(passed, log)
+        self.assertEqual([line for line in log.split("\n") if line.startswith("sshd ")],
+                         ["sshd 198.18.51.1", "sshd 0.0.0.0"])
+        # The planner refuses an allow of host:self beside its own dnat.
+        self.assertIn('id = "vps-alt"', plain)
+        self.assertNotIn('id = "vps-alt"', natted)
+        self.assertIn('to_address = "10.0.2.15"', natted)
         for why, arguments in (
-            ("the control refused", {"verdicts": "refused refused accepted"}),
-            ("accepted with nothing listening", {"verdicts": "accepted accepted accepted"}),
-            ("still refused with a listener", {"verdicts": "accepted refused refused"}),
-            ("applied", {"verdicts": "accepted refused accepted", "rc": 0}),
-            ("a ruleset change", {"verdicts": "accepted refused accepted", "ruleset": ("r", "s")}),
-            ("something already listening", {"verdicts": "accepted refused accepted",
-                                             "listening": "x"}),
-            ("another reason", {"verdicts": "accepted refused accepted",
-                                "diagnostic": "what listens there is not known"}),
+            ("the control refused", {"verdicts": "refused refused refused accepted"}),
+            ("accepted with nothing listening", {"verdicts": "accepted accepted refused accepted"}),
+            ("accepted on another socket", {"verdicts": "accepted refused accepted accepted"}),
+            ("refused on the wildcard", {"verdicts": "accepted refused refused refused"}),
+            ("applied", {"rc": 0}),
+            ("a ruleset change", {"ruleset": ("r", "s")}),
+            ("something already listening", {"listening": "x"}),
+            ("another reason", {"said": ("what listens there is not known", other)}),
+            ("another reason on the other socket", {"said": (nothing, nothing)}),
         ):
             with self.subTest(why):
                 self.assertFalse(run(**arguments)[0])
@@ -956,6 +968,15 @@ DELETED_RESTORE = ("[   5.1] manyfw-kvm systemd[1]: network-pre.target: Job "
                    "manyfw-restore.service/start deleted to break ordering cycle starting with "
                    "network-pre.target/start")
 QUIET_LINE = "[   5.1] manyfw-kvm systemd[1]: Reached target network.target - Network."
+# The cycle of the boot after `enable` in run 51683574382, shortened.
+OURS_CYCLE = "\n".join(f"[   4.9] manyfw-kvm systemd[1]: manyfw-restore.service: {text}" for text in (
+    "Found ordering cycle on firewalld.service/start",
+    "Found dependency on cloud-init.service/start",
+    "Found dependency on manyfw-restore.service/start",
+    "Job firewalld.service/start deleted to break ordering cycle starting with "
+    "manyfw-restore.service/start"))
+OTHER_NOTE = ("`systemd-analyze verify default.target` reports an ordering cycle between other "
+              "units (deleted jobs: cloud-init.service/start)")
 
 
 def reported_cycle(*units):
@@ -1035,7 +1056,7 @@ scenario_manager_boot_ordering_without_policy
             (base / "enabled").write_text(json.dumps(
                 {"status": "enabled", "notes": []} if enable is None else enable))
             result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
-scenario_dir={directory}
+scenario_dir={directory} KVM_DIR={KVM}
 remove_manyfw() {{ :; }}; foreign_begin() {{ :; }}; unit_state_checks() {{ :; }}
 reboot_guest() {{ :; }}; expect_no_owned_table() {{ :; }}
 boot_id() {{ head -n 1 {directory}/boots; sed -i 1d {directory}/boots; }}
@@ -1089,38 +1110,58 @@ scenario_manager_stock_image_foreign_cycle
         self.assertFalse(self.stock(*arguments, overall="healthy", **reported)[0])
         self.assertFalse(self.stock(*arguments, rc=0, **reported)[0])
 
-    def test_enable_must_fit_the_boots(self):
-        other = {"status": "enabled", "notes": [
-            "`systemd-analyze verify default.target` reports an ordering cycle between other "
-            "units (deleted jobs: cloud-init.service/start)"]}
+    def test_a_cycle_through_manyfw_in_the_boot_must_be_reported(self):
         silent = {"status": "enabled", "notes": []}
-        ran = ("no_confirmed_plan", "after")
-        restore_gone = (f"{CYCLE_LINE}\n{DELETED_RESTORE}", ("pending_next_boot", "enabled"),
-                        "not_run_this_boot")
-        for why, journal, record, state, arguments, passes, finding in (
-            ("another cycle, noted", CYCLE_LINE, ran, "no_confirmed_plan", {"enable": other},
-             True, "enable reported a cycle between other units"),
-            ("a missed cycle", CYCLE_LINE, ran, "no_confirmed_plan", {"enable": silent},
-             True, "enable_missed_cycle"),
-            ("no cycle at all", QUIET_LINE, ran, "no_confirmed_plan", {"enable": silent},
-             True, "no foreign cycle on either boot"),
-            ("the restore dropped unsaid", *restore_gone, {"enable": silent}, False, None),
-            ("the restore dropped, other units named", *restore_gone, {"enable": other},
-             True, "yet systemd dropped manyfw-restore"),
-            ("an exit status without a report", CYCLE_LINE, ran, "no_confirmed_plan",
-             {"enable": silent, "enable_rc": 1}, False, None),
-            ("a report without the status", CYCLE_LINE, ran, "no_confirmed_plan",
-             {"enable": REPORTED_CYCLE, "enable_rc": 0}, False, None),
-            ("the cycle does not name the restore", CYCLE_LINE, ran, "no_confirmed_plan",
-             {"enable": reported_cycle("manyfw-recovery.service"), "enable_rc": 1}, False, None),
-            ("no foreign unit of the journal", QUIET_LINE, ran, "no_confirmed_plan",
-             {"enable": REPORTED_CYCLE, "enable_rc": 1}, False, None),
+        other = {"status": "enabled", "notes": [OTHER_NOTE]}
+        unchecked = {"status": "enabled", "notes": [
+            "the boot ordering cycle check could not run (no systemd-analyze)"]}
+        ran = (("no_confirmed_plan", "after"), "no_confirmed_plan")
+        dropped = (("pending_next_boot", "enabled"), "not_run_this_boot")
+        # Run 51683574382: the cycle through the restore, firewalld's job deleted.
+        missed = OURS_CYCLE
+        recovery = OURS_CYCLE.replace("manyfw-restore", "manyfw-recovery")
+        reported = {"enable": REPORTED_CYCLE, "enable_rc": 1}
+        for why, journal, state, arguments, passes, said in (
+            ("reported", missed, ran, reported, True, "restore_ordering_cycle reported:"),
+            ("silent", missed, ran, {"enable": silent}, False, "enable_missed_cycle: enable said nothing"),
+            ("only the other-units note", missed, ran, {"enable": other}, False,
+             "said only a cycle between other units"),
+            ("the check could not run", missed, ran, {"enable": unchecked}, True,
+             "the boot had a cycle through ManyFW's units"),
+            ("the supervisor, silent", recovery, ran, {"enable": silent}, False,
+             "enable_missed_cycle"),
+            ("the restore only the deleted job", f"{CYCLE_LINE}\n{DELETED_RESTORE}", dropped,
+             {"enable": other}, False, "enable_missed_cycle"),
+            ("another ManyFW unit than the boot's", recovery, ran, reported, False,
+             "is not the boot's"),
+            ("another foreign unit than the boot's", missed, ran,
+             {"enable": reported_cycle("manyfw-restore.service", "x.service"), "enable_rc": 1},
+             False, "is not the boot's"),
+            ("reported, the boot had none", QUIET_LINE, ran, reported, True,
+             "enable_reported_cycle_boot_had_none"),
+            ("reported, the boot's is foreign", CYCLE_LINE, ran, reported, True,
+             "enable_reported_cycle_boot_had_none"),
+            ("a foreign cycle, noted", CYCLE_LINE, ran, {"enable": other}, True,
+             "enable reported a cycle between other units"),
+            ("a foreign cycle, silent", CYCLE_LINE, ran, {"enable": silent}, True,
+             "enable gave no `between other units` note (recorded)"),
+            ("no cycle at all", QUIET_LINE, ran, {"enable": silent}, True,
+             "no cycle through ManyFW's units"),
+            ("an exit status without a report", QUIET_LINE, ran,
+             {"enable": silent, "enable_rc": 1}, False, "without reporting a cycle"),
+            ("a report with exit 0", missed, ran, {"enable": REPORTED_CYCLE}, False,
+             "left exit status 0"),
+            ("no ManyFW member", QUIET_LINE, ran,
+             {"enable": reported_cycle("cloud-init.service"), "enable_rc": 1}, False,
+             "does not name a ManyFW unit"),
+            ("no foreign member", QUIET_LINE, ran,
+             {"enable": reported_cycle("manyfw-restore.service"), "enable_rc": 1}, False,
+             "does not name a ManyFW unit and another"),
         ):
             with self.subTest(why):
-                passed, log = self.stock(journal, record, state, **arguments)
+                passed, log = self.stock(journal, *state, **arguments)
                 self.assertEqual(passed, passes, log)
-                if finding:
-                    self.assertIn(finding, log)
+                self.assertIn(said, log)
 
 
 class EnableReportTests(unittest.TestCase):
@@ -1135,11 +1176,93 @@ expect_no_enable_cycle {directory}/report
 
     def test_a_guest_without_a_foreign_cycle_must_report_none(self):
         self.assertEqual(self.check({"status": "enabled", "notes": ["x"]}), (True, ""))
-        passed, details = self.check({"status": "enabled", "notes": [
-            "the boot ordering cycle check could not run (no systemd-analyze)"]})
-        self.assertTrue(passed)
-        self.assertIn("could not run", details)
+        for note in ("the boot ordering cycle check could not run (no systemd-analyze)", OTHER_NOTE):
+            with self.subTest(note):
+                passed, details = self.check({"status": "enabled", "notes": [note]})
+                self.assertTrue(passed)
+                self.assertIn(note, details)
         self.assertFalse(self.check(REPORTED_CYCLE)[0])
+
+
+class Dhcpv6ProbeTests(unittest.TestCase):
+    def run_probes(self, mode):
+        """`udp_probes` after an exchange whose client script flushed mfw-dh0."""
+        with tempfile.TemporaryDirectory() as directory:
+            pathlib.Path(directory, "addresses").write_text("fe80::c\n")
+            result = bash(f"""source {KVM / 'lib' / 'vps-lockout.sh'}
+scenario_dir={directory} G=/g SERVER=fe80::5 CLIENT=fe80::c
+held={directory}/addresses
+try_until() {{ shift; "$@"; }}
+groot() {{
+    case "$*" in
+        "ip -6 -o addr show dev mfw-dh0") sed 's|.*|1: mfw-dh0 inet6 &/64 scope global|' $held ;;
+        "ip -6 address flush dev mfw-dh0 scope global") sed -i '/^2001:/d' $held ;;
+        "ip -6 address add "*) echo "${{5%/64}}" >>$held ;;
+        "ip -n vpsdhcp -6 neigh flush dev mfw-dh1") ;;
+        "ip -n vpsdhcp -6 neigh show"*)
+            [[ {mode} == unresolved ]] && echo FAILED || echo lladdr aa:bb REACHABLE ;;
+        "sh -c "*" recv "*)
+            local address=${{3#*recv }}
+            address=${{address%% *}}
+            if [[ {mode} != dead-receiver ]] && grep -qx "$address" $held; then
+                [[ {mode} == dropped ]] && printf 'ready\\nnothing\\n' >{directory}/udp.out \
+                    || printf 'ready\\nreceived fe80::5 547\\n' >{directory}/udp.out
+            else
+                echo 'OSError: [Errno 99] Cannot assign requested address' >{directory}/udp.out
+            fi ;;
+        "cat /run/mfw-vps/udp.out") cat {directory}/udp.out ;;
+        "ip netns exec vpsdhcp python3 "*) ;;
+        *) echo "unexpected: $*" >&2; return 1 ;;
+    esac
+}}
+udp_probes without-table received received received received
+""")
+            left = pathlib.Path(directory, "addresses").read_text()
+        return result.returncode == 0, result.stderr, left
+
+    def test_the_global_destination_is_set_for_the_probes_and_removed(self):
+        passed, log, left = self.run_probes("delivered")
+        self.assertTrue(passed, log)
+        self.assertEqual(left, "fe80::c\n")
+
+    def test_a_broken_bed_is_not_a_verdict(self):
+        for mode, said in (("dead-receiver", "test bed: the receiver of the without-table-reply "
+                                             "probe did not start: OSError"),
+                           ("unresolved", "test bed: the namespace did not resolve")):
+            with self.subTest(mode):
+                passed, log, _left = self.run_probes(mode)
+                self.assertFalse(passed)
+                self.assertIn(said, log)
+        passed, log, _left = self.run_probes("dropped")
+        self.assertFalse(passed)
+        self.assertNotIn("test bed", log)
+        self.assertIn("ended", log)
+
+
+class DockerSyncJournalTests(unittest.TestCase):
+    def test_only_this_scenarios_journal_is_measured(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = pathlib.Path(directory, "journal")
+            journal.write_text("docker-sync: collected Docker in 3002 ms\n")
+            result = bash(f"""source {KVM / 'lib' / 'vps-docker.sh'}
+groot() {{
+    case "$*" in
+        "journalctl -n 1 --show-cursor"*)
+            printf 'x\\n-- cursor: s=1;i=%s\\n' "$(wc -l <{journal})" ;;
+        "journalctl -u manyfw-docker-sync.service --after-cursor=s=1;i="*)
+            local at=${{4##*i=}}
+            tail -n "+$((at + 1))" {journal} ;;
+        *) return 1 ;;
+    esac
+}}
+mark_docker_sync_journal
+echo 'docker-sync: collected Docker in 20 ms' >>{journal}
+collections
+""")
+        self.assertEqual((result.returncode, result.stdout),
+                         (0, "docker-sync: collected Docker in 20 ms\n"), result.stderr)
+        source = (KVM / "lib" / "vps-docker.sh").read_text()
+        self.assertNotIn("manyfw-docker-sync.service -b", source)
 
 
 # `manyfw status` on the Debian guest after its reboot in run 51630276585.
@@ -1571,7 +1694,7 @@ class UnreadRuleTests(unittest.TestCase):
 
     def stubs(self, directory, remove_works=True):
         state = pathlib.Path(directory) / "rule"
-        add = f"echo '-A x -p tcp -m tcp --dport 2222 -m recent --set' >{state}"
+        add = f"echo '-A x -p tcp -m tcp --dport 2222 -m recent --set --name mfw-vps' >{state}"
         drop = f"rm -f {state}" if remove_works else ":"
         calls = pathlib.Path(directory) / "calls"
         stub_path(directory, {
@@ -1580,9 +1703,11 @@ class UnreadRuleTests(unittest.TestCase):
             "ufw": f'echo "ufw $*" >>{calls}; case $1 in limit) {add} ;; delete) {drop} ;; esac',
             "firewall-cmd": f'echo "firewall-cmd $*" >>{calls}; case " $* " in '
                             f'*" --add-rule "*) {add} ;; *" --remove-rule "*) {drop} ;; esac',
-            "iptables": f'echo "iptables $*" >>{calls}; case $1 in -A) {add} ;; -D) {drop} ;; esac',
+            "iptables": f'echo "iptables $*" >>{calls}; case $1 in -A) {add} ;; -D) {drop} ;; '
+                        f'-S) echo "-P INPUT ACCEPT"; cat {state} 2>/dev/null | sed "s/-A x/-A INPUT/"; true ;; esac',
+            "ip6tables": "true",
             "netfilter-persistent": f'echo "netfilter-persistent $*" >>{calls}',
-        }, real=("mkdir", "rm", "cat", "grep"))
+        }, real=("mkdir", "rm", "cat", "grep", "cut", "sort", "sed"))
         return calls
 
     def test_each_manager_adds_and_removes_its_rule_persistently(self):
@@ -1590,7 +1715,8 @@ class UnreadRuleTests(unittest.TestCase):
             ("ufw", ("ufw limit 2222/tcp", "ufw delete limit 2222/tcp")),
             ("firewalld", ("--permanent --direct --add-rule", "--permanent --direct --remove-rule",
                            "firewall-cmd --reload")),
-            ("iptables-persistent", ("-A INPUT", "-D INPUT", "netfilter-persistent save")),
+            ("iptables-persistent", ("-A INPUT", "iptables -D INPUT 1\n",
+                                     "netfilter-persistent save")),
         ):
             with self.subTest(manager), tempfile.TemporaryDirectory() as directory:
                 calls = self.stubs(directory)
@@ -1611,6 +1737,31 @@ class UnreadRuleTests(unittest.TestCase):
             self.assertEqual(self.run_script(directory, "add", "ufw").returncode, 0)
             self.assertNotEqual(self.run_script(directory, "remove").returncode, 0)
             self.assertTrue((pathlib.Path(directory) / "mfw" / "unread-rule").exists())
+
+    def test_every_copy_is_deleted_by_position_in_both_families(self):
+        others = ("-A INPUT -p tcp -m tcp --dport 18080 -j ACCEPT",
+                  "-A INPUT -p tcp -m tcp --dport 18081 -j DROP")
+        ours = ("-A INPUT -p tcp -m tcp --dport 2222 -m recent --set --name mfw-vps "
+                "--mask 255.255.255.255 --rsource")
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            # As the reloaded rule of run 51683574382: only a position deletes it.
+            family = (f'table={directory}/{{0}}; case $1 in -S) echo "-P INPUT ACCEPT"; cat "$table" ;; '
+                      '-D) case $3 in *[!0-9]*) exit 1 ;; esac; sed -i "$3d" "$table" ;; esac')
+            (base / "iptables").write_text("\n".join((others[0], ours, others[1], ours)) + "\n")
+            (base / "ip6tables").write_text(ours + "\n")
+            (base / "mfw").mkdir()
+            (base / "mfw" / "unread-rule").write_text("iptables-persistent\n")
+            stub_path(directory, {
+                "iptables": family.format("iptables"), "ip6tables": family.format("ip6tables"),
+                "iptables-save": f"cat {directory}/iptables",
+                "ip6tables-save": f"cat {directory}/ip6tables",
+                "netfilter-persistent": "true",
+            }, real=("rm", "cat", "grep", "cut", "sort", "sed"))
+            removed = self.run_script(directory, "remove")
+            self.assertEqual(removed.returncode, 0, removed.stderr)
+            self.assertEqual((base / "iptables").read_text().split("\n")[:-1], list(others))
+            self.assertEqual((base / "ip6tables").read_text(), "")
 
     def test_the_cleanup_removes_it(self):
         body = shell_function(SUITE_PATH, "cleanup_scenario")

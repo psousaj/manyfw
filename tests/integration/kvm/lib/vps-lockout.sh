@@ -473,7 +473,8 @@ scenario_lockout_ipv6_management() {
 # stateful DHCPv6 there and isc-dhclient runs the exchange on the host end,
 # mfw-dh0, so that replies reach this host from a link-local address, udp/547 to
 # udp/546. Nothing comes from the outer network. The server's and the client's
-# files are where the distribution's AppArmor profiles allow them.
+# files are where the distribution's AppArmor profiles allow them. A failure of
+# the bed itself says `test bed`, never that the product dropped something.
 
 DHCP6_PREFIX=2001:db8:d6:
 DHCP6_LEASES=/var/lib/dhcp/dhclient6-mfw.leases
@@ -489,8 +490,7 @@ ip netns exec vpsdhcp sysctl -qw net.ipv6.conf.mfw-dh1.accept_dad=0
 ip link set mfw-dh0 up
 ip -n vpsdhcp link set lo up
 ip -n vpsdhcp link set mfw-dh1 up
-ip -n vpsdhcp address add 2001:db8:d6::1/64 dev mfw-dh1 nodad
-ip address add 2001:db8:d6::2/64 dev mfw-dh0 nodad'
+ip -n vpsdhcp address add 2001:db8:d6::1/64 dev mfw-dh1 nodad'
 }
 
 # Removes the bed and says whether anything of it is left.
@@ -552,33 +552,61 @@ echo \$? >/run/mfw-vps/dhclient.rc"
     return "$lease"
 }
 
+# Whether mfw-dh0 holds ADDRESS, ready to be bound.
+dhcpv6_has_address() {
+    groot ip -6 -o addr show dev mfw-dh0 \
+        | awk -v want="$1" '!/tentative|dadfailed/ && index($4, want "/") == 1 {found = 1} END {exit !found}'
+}
+dhcpv6_drop_global() {
+    groot ip -6 address flush dev mfw-dh0 scope global || die 'test bed: cannot flush the global addresses'
+}
+
 dhcpv6_probe_output() { groot cat /run/mfw-vps/udp.out; }
 dhcpv6_probe_ready() { dhcpv6_probe_output | grep -qx ready; }
 dhcpv6_probe_judged() { dhcpv6_probe_output | grep -qE '^(received .+|nothing)$'; }
 
 # udp_probe NAME SOURCE SPORT DESTINATION DPORT EXPECTED: one datagram from the
-# namespace to this host; EXPECTED is `received` or `nothing`.
+# namespace to this host; EXPECTED is `received` or `nothing`. The namespace
+# resolves DESTINATION anew, so a `nothing` is of datagrams that reached this
+# host's link and not of an address that was never there.
 udp_probe() {
-    local name=$1 source=$2 sport=$3 destination=$4 dport=$5 expected=$6 output
+    local name=$1 source=$2 sport=$3 destination=$4 dport=$5 expected=$6 output neighbour
+    dhcpv6_has_address "$destination" \
+        || die "test bed: mfw-dh0 has no usable $destination for the $name probe"
+    groot ip -n vpsdhcp -6 neigh flush dev mfw-dh1 || die 'test bed: cannot flush the neighbours'
     groot sh -c "rm -f /run/mfw-vps/udp.out
 nohup python3 -I $G/vps-udp.py recv $destination mfw-dh0 $dport 8 >/run/mfw-vps/udp.out 2>&1 </dev/null &"
-    wait_until 30 "the receiver of the $name probe" dhcpv6_probe_ready
+    try_until 30 dhcpv6_probe_ready \
+        || die "test bed: the receiver of the $name probe did not start: $(dhcpv6_probe_output | tail -n 1)"
     groot ip netns exec vpsdhcp python3 -I "$G/vps-udp.py" send "$source" "$sport" "$destination" "$dport" mfw-dh1 \
-        || die "cannot send the $name probe"
-    wait_until 30 "the verdict of the $name probe" dhcpv6_probe_judged
+        || die "test bed: cannot send the $name probe"
+    try_until 30 dhcpv6_probe_judged \
+        || die "test bed: no verdict for the $name probe: $(dhcpv6_probe_output | tail -n 1)"
     output=$(dhcpv6_probe_output)
     printf '%s\n' "$output" >"$scenario_dir/$name.txt"
+    neighbour=$(groot ip -n vpsdhcp -6 neigh show to "$destination" dev mfw-dh1) \
+        || die 'test bed: cannot read the neighbours'
+    [[ "$neighbour" == *lladdr* ]] \
+        || die "test bed: the namespace did not resolve $destination, so the $name probe never reached this host"
     [[ "$(grep -E '^(received|nothing)' <<<"$output" | awk '{print $1}')" == "$expected" ]] \
         || die "the $name probe (udp $source:$sport to $destination:$dport) ended '$output', expected $expected"
 }
 
 # udp_probes PHASE REPLY OTHER-PORT OTHER-SOURCE-PORT GLOBAL-SOURCE, each
 # `received` or `nothing`. SERVER and CLIENT are the link-local addresses.
+# The global destination is set here and removed after: dhclient's script
+# flushes the permanent global addresses of its interface before an exchange,
+# and no leased address is left to expire while a plan is applied.
 udp_probes() {
+    local global=${DHCP6_PREFIX}:2
+    dhcpv6_drop_global
+    groot ip -6 address add "$global/64" dev mfw-dh0 nodad \
+        || die "test bed: cannot add $global to mfw-dh0"
     udp_probe "$1-reply" "$SERVER" 547 "$CLIENT" 546 "$2"
     udp_probe "$1-other-port" "$SERVER" 547 "$CLIENT" 5546 "$3"
     udp_probe "$1-other-source-port" "$SERVER" 5547 "$CLIENT" 546 "$4"
-    udp_probe "$1-global-source" 2001:db8:d6::1 547 2001:db8:d6::2 546 "$5"
+    udp_probe "$1-global-source" "${DHCP6_PREFIX}:1" 547 "$global" 546 "$5"
+    dhcpv6_drop_global
 }
 
 # The one DHCPv6 rule of the confirmed table: `ip6 saddr fe80::/10 udp sport 547

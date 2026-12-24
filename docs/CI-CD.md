@@ -290,7 +290,9 @@ Speed-ups that were measured and adopted or rejected (run 48314833973):
 which ManyFW is installed and enabled as an operator would. Its accepted receipt
 is run 51643647738 on `c95d87d`, and covers that commit only; the
 [test matrix](TEST-MATRIX.md#run-51643647738-c95d87d-passed) says what it ran and
-lists the earlier runs. It always runs as its eleven
+lists the earlier runs, and run
+51683574382 on `4380d0b`, the first of the scenarios added since, which failed.
+It always runs as its eleven
 shards (`core`, `boot`, `console`, `nat`, `docker`, `docker-nft`, `debian`, `ufw`, `firewalld`,
 `persistent`, `openrc`), one job and one fresh guest each, named
 `KVM vps-host-<shard>`, within the same 60-minute limit; the image cache key

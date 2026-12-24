@@ -237,6 +237,19 @@ source_sets_empty() {
     [[ -z "$elements" ]]
 }
 
+# The journal is of the whole boot: what earlier scenarios, and their cleanup
+# restarting Docker, made docker-sync log is not this scenario's. Marked while
+# no docker-sync of this scenario runs yet.
+mark_docker_sync_journal() {
+    DOCKER_SYNC_CURSOR=$(groot journalctl -n 1 --show-cursor --no-pager -o cat | sed -n 's/^-- cursor: //p') \
+        || die 'cannot read the journal cursor'
+    [[ -n "$DOCKER_SYNC_CURSOR" ]] || die 'the journal named no cursor'
+}
+# What docker-sync logged since the mark.
+docker_sync_journal() {
+    groot journalctl -u manyfw-docker-sync.service --after-cursor="$DOCKER_SYNC_CURSOR" --no-pager -o cat
+}
+
 # vps-src (the planned identity) and vps-other (another network), a host
 # listener on the source network's gateway, and the confirmed source policy
 # with docker-sync covering it. Sets APPLY_ID.
@@ -253,6 +266,7 @@ confirm_source_policy() {
     wait_until 30 'the other container to reach the host before any policy' \
         container_connects vps-other 172.31.91.1 18101
     source_policy | stage_policy source
+    mark_docker_sync_journal
     apply_policy apply source 90
     confirm_new confirm
     expect_confirmed confirm
@@ -466,8 +480,8 @@ scenario_docker_source_daemon_stop() {
     grep -q 'timed out' "$scenario_dir/denied-daemon-down.txt" \
         || die "the refusal is not a drop: $(cat "$scenario_dir/denied-daemon-down.txt")"
     ok 'the still running source container is denied'
-    groot journalctl -u manyfw-docker-sync.service -b --no-pager -o cat \
-        >"$scenario_dir/docker-sync-daemon-down.log" || die 'cannot read the docker-sync journal'
+    docker_sync_journal >"$scenario_dir/docker-sync-daemon-down.log" \
+        || die 'cannot read the docker-sync journal'
     snapshot_foreign "$scenario_dir/daemon-down-after.json" ordered
     cmp -s "$scenario_dir/daemon-down-before.json" "$scenario_dir/daemon-down-after.json" \
         || die 'foreign firewall state changed while Docker was stopped'
@@ -485,9 +499,7 @@ scenario_docker_source_daemon_stop() {
     ok 'Docker back: the sets are filled, the container admitted and status healthy'
 }
 
-collections() {
-    groot sh -c "journalctl -u manyfw-docker-sync.service -b --no-pager -o cat | grep 'docker-sync: ' || true"
-}
+collections() { docker_sync_journal | grep 'docker-sync: ' || true; }
 five_collections() { (($(collections | grep -c 'collected Docker in') >= 5)); }
 
 scenario_docker_sync_busy_collection() {
@@ -506,6 +518,7 @@ scenario_docker_sync_busy_collection() {
     done
     count=$(groot sh -c 'docker ps -q | wc -l')
     source_deny_policy | stage_policy source
+    mark_docker_sync_journal
     apply_policy apply source 120
     confirm_new confirm
     expect_confirmed confirm
@@ -590,8 +603,8 @@ scenario_debian_docker_source_create_element() {
     confirm_source_policy
     foreign_begin
     collections >"$scenario_dir/docker-sync.log"
-    groot journalctl -u manyfw-docker-sync.service -b --no-pager -o cat \
-        >"$scenario_dir/docker-sync-journal.log"
+    docker_sync_journal >"$scenario_dir/docker-sync-journal.log" \
+        || die 'cannot read the docker-sync journal'
     grep -qE 'submitted docker_src_[0-9a-f]{16}_v4_[ab]: added 172\.31\.91\.10' \
         "$scenario_dir/docker-sync-journal.log" \
         || die 'docker-sync logged no submitted create of the container address'

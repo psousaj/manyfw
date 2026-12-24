@@ -173,12 +173,13 @@ assert "not known" not in json.dumps(management), management' "$scenario_dir/loc
 # other address of this host has a listener on that port. The system's sshd and
 # ssh.socket, and so the harness's SSH, are not touched.
 ALT_SSH_PORT=2200
+# alt_sshd_start LISTEN-ADDRESS: it and no other.
 alt_sshd_start() {
     groot sh -c 'set -e
 mkdir -p /run/mfw-vps /run/sshd
-printf "%s\n" "Port 2200" "ListenAddress 198.18.51.1" "PidFile /run/mfw-vps/sshd.pid" \
+printf "%s\n" "Port 2200" "ListenAddress $1" "PidFile /run/mfw-vps/sshd.pid" \
     "UsePAM yes" "PasswordAuthentication no" >/run/mfw-vps/sshd_config
-/usr/sbin/sshd -f /run/mfw-vps/sshd_config'
+/usr/sbin/sshd -f /run/mfw-vps/sshd_config' alt-sshd "$1"
 }
 # alt_peer COMMAND: a new SSH connection from 198.18.51.2 to that server.
 alt_peer() {
@@ -187,29 +188,41 @@ alt_peer() {
         "$GUEST_USER@198.18.51.1" "$1"
 }
 alt_session() { remote_session alt_peer "$@"; }
+# A listener bound to ADDRESS itself (`0.0.0.0` for the wildcard).
 listens_on() { [[ -n "$(groot ss -Hltn "src $1:$ALT_SSH_PORT")" ]]; }
+not_listening_on() {
+    local listening
+    listening=$(groot ss -Hltn "src $1:$ALT_SSH_PORT") && [[ -z "$listening" ]]
+}
 
-# The harness's SSH and, on the second server, the namespace client's; with an
-# address, that client's connections are dnatted to it.
+# alt_policy [ADDRESS]: the harness's SSH and the namespace client's to the
+# second server. With ADDRESS the client's connections are dnatted to it, and,
+# as in dnat_local, no allow names them: the NAT entry's derived accept does.
+# An allow for host:self beside the dnat is refused by the planner as
+# conflicting with it.
 alt_policy() {
     policy_header
     policy_rule vps-management "cidr:$ssh_source/32" host:self 22 allow 5
-    policy_rule vps-alt cidr:198.18.51.2/32 host:self "$ALT_SSH_PORT" allow 6
-    [[ -z "${1:-}" ]] \
-        || nat_entry vps-alt-dnat dnat cidr:198.18.51.2/32 host:self tcp "$ALT_SSH_PORT" to_address "\"$1\""
+    if [[ -z "${1:-}" ]]; then
+        policy_rule vps-alt cidr:198.18.51.2/32 host:self "$ALT_SSH_PORT" allow 6
+    else
+        nat_entry vps-alt-dnat dnat cidr:198.18.51.2/32 host:self tcp "$ALT_SSH_PORT" to_address "\"$1\""
+    fi
 }
 
-# The address the client's connections are dnatted to holds no listener, so the
-# plan cuts them; with one there, the same plan is accepted.
+# The client's connections are dnatted to another address of this host. The
+# verdict turns on what listens there: nothing, the plan cuts them; a socket of
+# its own, it cannot be told whether that is the management service; the one
+# wildcard socket that also serves the dialled address, they are accepted.
 scenario_lockout_simulator_dnat_no_listener() {
-    local address
+    local address dialled=198.18.51.1
     address=$(primary_address "$(primary_interface)")
-    [[ -n "$address" && "$address" != 198.18.51.1 ]] || die "no primary address: '$address'"
+    [[ -n "$address" && "$address" != "$dialled" ]] || die "no primary address: '$address'"
     reset_manyfw
     foreign_begin
-    alt_sshd_start
+    alt_sshd_start "$dialled"
     wait_until 30 'the second SSH server to accept the client' alt_peer true
-    ! listens_on "$address" || die "something already listens on $address:$ALT_SSH_PORT"
+    not_listening_on "$address" || die "test bed: something already listens on $address:$ALT_SSH_PORT"
     alt_policy | stage_policy altplain
     dry_verdict control-dry altplain alt_session
     [[ "$VERDICT" == accepted ]] || die 'the control without nat is not judged accepted'
@@ -237,10 +250,23 @@ scenario_lockout_simulator_dnat_no_listener() {
     ok 'Apply without the override refused it and changed nothing'
     groot sh -c "nohup python3 -I $G/vps-listen.py $ALT_SSH_PORT $address >/dev/null 2>&1 </dev/null &"
     wait_until 30 "the harness listener on $address:$ALT_SSH_PORT" listens_on "$address"
-    dry_verdict listening-dry nolistener alt_session
+    dry_verdict other-socket-dry nolistener alt_session
+    [[ "$VERDICT" == refused ]] \
+        || die 'the simulator accepts a dnat to an address that another socket serves'
+    expect_diagnostic "$scenario_dir/other-socket-dry-dry.err" \
+        "a different listening socket than the one serving $dialled:$ALT_SSH_PORT may answer on $address:$ALT_SSH_PORT"
+    ok 'a socket of its own on that address: refused, it may not be the management service'
+    # The same server again, now on one wildcard socket serving both addresses.
+    groot pkill -f "vps-listen[.]py $ALT_SSH_PORT" || die 'test bed: cannot stop the harness listener'
+    groot sh -c 'kill "$(cat /run/mfw-vps/sshd.pid)"' || die 'test bed: cannot stop the second SSH server'
+    wait_until 30 'the harness listener to stop' not_listening_on "$address"
+    wait_until 30 'the second SSH server to stop' not_listening_on "$dialled"
+    alt_sshd_start 0.0.0.0
+    wait_until 30 'the second SSH server to accept the client again' alt_peer true
+    dry_verdict wildcard-dry nolistener alt_session
     [[ "$VERDICT" == accepted ]] \
-        || die 'with a listener on the new address the simulator still refuses the same plan'
-    ok 'with a listener on that address the same plan is judged accepted'
+        || die 'the simulator refuses a dnat that the same wildcard socket answers'
+    ok 'the one wildcard socket serving both addresses: the same plan is judged accepted'
 }
 
 # The confirmed dnat of the scenario above translates the harness's SSH to an

@@ -225,7 +225,8 @@ expect_no_manyfw_ordering_cycle() {
 }
 
 # After a boot: no ordering cycle of ManyFW's, and the restore after every
-# service of manager_services and before the network.
+# service of manager_services and before the network. Unit order only: a
+# Type=dbus unit (firewalld) is active before its rules are loaded.
 expect_boot_order() {
     local service restore_start
     if systemd_guest; then

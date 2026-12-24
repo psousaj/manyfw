@@ -68,9 +68,25 @@ scenario_manager_enable_without_policy() {
     ok 'enable, twice, installed and enabled the services and left the ruleset byte-identical'
 }
 
+# What systemd orders is units. ufw.service and netfilter-persistent are
+# oneshot: active means their rules are loaded. firewalld.service is Type=dbus
+# and is active once it has its bus name, which it takes before it loads its
+# rules (run 51683574382, where the restore validated a host without them). So
+# the journals of the restore and the manager of this boot are kept, as NAME's
+# evidence of what came first; nothing is judged from them.
+record_restore_order() {
+    local service
+    local -a units=(-u manyfw-restore.service)
+    for service in $(manager_services); do units+=(-u "$service"); done
+    groot journalctl -b --no-pager -o short-monotonic "${units[@]}" >"$scenario_dir/$1-restore-order.txt" \
+        || die 'cannot read the journal of the restore and the manager'
+}
+
 # The foreign state is taken before `enable`, so the manager's ruleset after the
 # reboot must equal the one ManyFW was never enabled beside. The ordering cycles
-# of the guest are recorded on a boot of that state too.
+# of the guest are recorded on a boot of that state too. The order asserted is of
+# the units, which for firewalld is not the order of its rules; with no
+# confirmed policy the restore validates nothing that would tell.
 scenario_manager_boot_ordering_without_policy() {
     remove_manyfw
     record_ordering_baseline
@@ -249,6 +265,16 @@ scenario_manager_apply_beside_manager() {
     ok 'status is healthy beside the manager'
 }
 
+# Beside firewalld the restore must have waited for firewalld's own report
+# that its rules are loaded (#68): the unit is started before they are.
+expect_manager_wait() {
+    [[ "$manager" == firewalld ]] || return 0
+    [[ "$(json_get "$1" waited_for.0.manager)" == firewalld \
+        && "$(json_get "$1" waited_for.0.state)" == RUNNING ]] \
+        || die "the boot restore did not wait for firewalld to report RUNNING: $(cat "$1")"
+    note "the restore waited $(json_get "$1" waited_for.0.waited_ms) ms for firewalld to report RUNNING"
+}
+
 # The restore runs after the manager, on the rules it has loaded again.
 scenario_manager_coexistence_survives_reboot() {
     remove_manyfw
@@ -261,9 +287,11 @@ scenario_manager_coexistence_survives_reboot() {
     owned_table "$scenario_dir/owned-before.json"
     foreign_begin reboot
     reboot_guest
+    record_restore_order rebooted
     expect_boot_restored
     [[ "$(json_get "$scenario_dir/boot-restore.json" transaction_id)" == "$APPLY_ID" ]] \
         || die 'the restore used another transaction than the confirmed one'
+    expect_manager_wait "$scenario_dir/boot-restore.json"
     owned_table "$scenario_dir/owned-after.json"
     expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
     ok 'the reboot restored the confirmed table beside the manager'
@@ -322,7 +350,10 @@ scenario_manager_changed_after_apply() {
     ok 'status reports conflicts refused for the unread statement, and is degraded'
     snapshot_foreign "$scenario_dir/reboot-manager-before.json" reboot
     reboot_guest
+    # The refusal is what shows that the restore saw the manager's whole ruleset.
+    record_restore_order changed
     expect_restore_refused changed
+    expect_manager_wait "$scenario_dir/changed-boot-restore.json"
     detail=$(json_get "$scenario_dir/changed-boot-restore.json" detail)
     [[ "$detail" == *'statements this analysis cannot read'* ]] \
         || die "the boot restore does not say why: $detail"
@@ -394,52 +425,16 @@ scenario_manager_disable_after_coexistence() {
     expect_manager_port_open disabled
 }
 
-# enable_cycle_finding RC REPORT PRE_JOURNAL BOOT_JOURNAL: what `enable` said
-# about the boot's ordering, held against the boot before it (PRE_JOURNAL) and
-# the boot after it. Prints one finding, or fails. systemd reports cycles in a
-# varying order, so detection is sampled: a cycle `enable` did not see is
-# recorded, unless systemd then dropped the restore.
-enable_cycle_finding() {
-    python3 -I -c 'import json,re,sys
-rc, report_path, pre_path, boot_path = int(sys.argv[1]), *sys.argv[2:]
-CYCLE = re.compile(r"systemd\[\d+\]: .*(ordering cycle|dependency cycle|found dependency on|break cycle)", re.I)
-def cycle_lines(path):
-    return [line for line in open(path, encoding="utf-8", errors="replace") if CYCLE.search(line)]
-pre, boot = cycle_lines(pre_path), cycle_lines(boot_path)
-report = json.load(open(report_path, encoding="utf-8"))
-blocker = report.get("restore_ordering_cycle")
-other = any("ordering cycle between other units" in text for text in report.get("notes", []))
-dropped = any("Job manyfw-restore.service/start deleted to break ordering cycle" in line for line in boot)
-if blocker is not None:
-    assert rc == 1, f"a reported cycle left exit status {rc}"
-    assert report["status"] == "enabled_restore_blocked", report["status"]
-    assert blocker["state"] == "restore_ordering_cycle", blocker["state"]
-    members = {job.split("/")[0] for cycle in blocker["cycles"] for job in cycle["members"]}
-    assert "manyfw-restore.service" in members, members
-    foreign = {unit for unit in ("cloud-init.service", "firewalld.service", "network-pre.target",
-                                 "sysinit.target") if any(unit in line for line in pre + boot)}
-    assert members & foreign, (sorted(members), sorted(foreign))
-    print("restore_ordering_cycle reported: " + ", ".join(sorted(members)))
-else:
-    assert rc == 0, f"enable exited {rc} without reporting a cycle"
-    assert not dropped or other, "systemd dropped manyfw-restore and enable said nothing of a cycle"
-    if other:
-        print("enable reported a cycle between other units" + (", yet systemd dropped manyfw-restore" if dropped else ""))
-    elif boot:
-        print("enable_missed_cycle: enable reported no cycle and the next boot has one")
-    else:
-        assert not pre, "the boot before enable had a cycle, yet enable reported none and the next boot has none"
-        print("no foreign cycle on either boot")' "$@"
-}
-
 # The stock image as a user has it, foreign cycle included. Which job systemd
 # deletes is not ManyFW's to choose, so either outcome passes: the restore ran
 # and had nothing to restore, or it was deleted and status says it did not run.
-# `enable` either reports the cycle through ManyFW's units or not, and both
-# journals must agree with it (enable_cycle_finding).
+# What `enable` said must fit the boot after it: a cycle through ManyFW's units
+# there is one it had to report, or say it could not check
+# (lib/ordering-cycles.py enable). It exits 1 when it reports one, so it is not
+# run through enable_manyfw.
 # Last in its shard: on such a boot firewalld itself may not start.
 scenario_manager_stock_image_foreign_cycle() {
-    local enabled_in restored_in recorded firewalld cycles enable_rc=0 finding
+    local enabled_in restored_in recorded firewalld cycles enable_rc=0 finding findings
     remove_manyfw
     groot rm -f /etc/cloud/cloud-init.disabled || die 'cannot enable cloud-init again'
     reboot_guest
@@ -457,16 +452,18 @@ scenario_manager_stock_image_foreign_cycle() {
     boot_journal "$scenario_dir/journal.txt"
     cycles=$(ordering_cycle_lines "$scenario_dir/journal.txt")
     note "ordering cycle lines after enable: ${cycles:-none}"
-    finding=$(enable_cycle_finding "$enable_rc" "$scenario_dir/enable.json" \
-        "$scenario_dir/pre-enable-journal.txt" "$scenario_dir/journal.txt") \
-        || die 'what enable said does not fit the boots (see scenario.log)'
-    note "$finding"
-    [[ "$enable_rc" == 0 ]] || grep -q '^ERROR: restore_ordering_cycle:' "$scenario_dir/enable.err" \
-        || die "enable exited $enable_rc without its error line: $(cat "$scenario_dir/enable.err")"
-    ok "enable installed and enabled the units; $finding"
     firewalld=$(groot systemctl is-active firewalld.service || true)
     note "firewalld.service after the reboot: ${firewalld:-unknown}"
+    # Kept before the verdict, so that a failing one leaves the boot's outcome.
     boot_result "$scenario_dir/boot-restore.json"
+    note "boot restore: $(cat "$scenario_dir/boot-restore.json")"
+    findings=$(python3 -I "$KVM_DIR/lib/ordering-cycles.py" enable "$enable_rc" "$scenario_dir/enable.json" \
+        "$scenario_dir/pre-enable-journal.txt" "$scenario_dir/journal.txt" 2>"$scenario_dir/enable-cycle.err") \
+        || die "what enable said does not fit the boots: $(cat "$scenario_dir/enable-cycle.err")"
+    while IFS= read -r finding; do note "$finding"; done <<<"$findings"
+    [[ "$enable_rc" == 0 ]] || grep -q '^ERROR: restore_ordering_cycle:' "$scenario_dir/enable.err" \
+        || die "enable exited $enable_rc without its error line: $(cat "$scenario_dir/enable.err")"
+    ok "enable installed and enabled the units; ${findings%%$'\n'*}"
     recorded=$(json_get "$scenario_dir/boot-restore.json" boot_id)
     restored_in=$(boot_id) || die 'cannot read the boot ID'
     status stock
