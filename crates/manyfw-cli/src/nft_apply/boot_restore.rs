@@ -7,6 +7,10 @@
 //! refuses, leaving the host as found, whenever something cannot be proven.
 //! A pending transaction is left to the recovery supervisor.
 
+mod firewalld;
+
+pub(crate) use firewalld::ManagerWait;
+
 use super::{
     NftBackend, OWNERSHIP_DOMAIN, RECOVERY_SEMANTICS, STORE, TransactionError, TxResult,
     allow_nat_mappings, backend_error, build_apply_document, capture, capture_error,
@@ -19,6 +23,7 @@ use super::{
     validate_plan_structure_against, verified_allow_dnat, verify_change_artifact_binding,
     verify_recovery_arms_except_finished, with_unverified_reasons, write_atomic,
 };
+use crate::service::{self, Ran, ServiceManager, System as _};
 use manyfw_core::transaction::{
     ChangeArtifact, Clock, FileStore, LinuxClock, TransactionPlan, TransactionRecord,
     TransactionState, TransactionStore, fail_if_unstarted, latest_confirmed,
@@ -28,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::Duration;
 
 /// Where the last boot restore is recorded, for `manyfw status`.
 pub(super) const RESULT_FILE: &str = "boot-restore.json";
@@ -49,8 +55,20 @@ pub(super) trait BootHost {
     /// Submits one atomic nft batch, under the transaction lock.
     fn submit(&self, document: &str) -> TxResult<()>;
     fn boot_id(&self) -> String;
-    /// Waits briefly before trying a held lock again.
+    /// Waits briefly before trying a held lock, or firewalld, again.
     fn pause(&self);
+    /// The running service manager, `None` when it is neither supported one.
+    fn service_manager(&self) -> Option<ServiceManager>;
+    /// Runs a read-only query command, killing it after `timeout`; an error
+    /// when it cannot run.
+    fn run_bounded(
+        &self,
+        program: &str,
+        arguments: &[&str],
+        timeout: Duration,
+    ) -> Result<Ran, String>;
+    /// A monotonic reading, from an arbitrary start.
+    fn monotonic(&self) -> Duration;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +99,10 @@ pub(crate) struct BootResult {
     /// The newest confirmation that existed then; a higher one is later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) confirmation_head: Option<u64>,
+    /// The managers asked whether their rules were loaded, before the
+    /// confirmed policy was validated beside them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) waited_for: Vec<ManagerWait>,
 }
 
 struct Attempt {
@@ -131,6 +153,7 @@ pub(super) fn record_pending_next_boot_at(root: &Path, uid: u32, boot_id: &str) 
             boot_id: boot_id.into(),
             unix_time: unix_time(),
             confirmation_head: None,
+            waited_for: Vec::new(),
         },
     )
 }
@@ -141,14 +164,22 @@ pub(super) fn record_pending_next_boot_at(root: &Path, uid: u32, boot_id: &str) 
 /// exists and is trusted.
 pub(super) fn boot_restore<H: BootHost>(host: &H, root: &Path, uid: u32) -> TxResult<BootResult> {
     host.require_privileged()?;
-    let finish = |attempt: Attempt, confirmation_head: Option<u64>| BootResult {
-        status: attempt.status,
-        transaction_id: attempt.transaction_id,
-        detail: attempt.detail,
-        boot_id: host.boot_id(),
-        unix_time: unix_time(),
-        confirmation_head,
-    };
+    let finish =
+        |attempt: Attempt, confirmation_head: Option<u64>, waited_for: Vec<ManagerWait>| {
+            let detail = match firewalld::failed_note(&waited_for) {
+                Some(note) => format!("{}; {note}", attempt.detail),
+                None => attempt.detail,
+            };
+            BootResult {
+                status: attempt.status,
+                transaction_id: attempt.transaction_id,
+                detail,
+                boot_id: host.boot_id(),
+                unix_time: unix_time(),
+                confirmation_head,
+                waited_for,
+            }
+        };
     if !trusted_storage(root, uid)? {
         return Ok(finish(
             Attempt::new(
@@ -157,16 +188,19 @@ pub(super) fn boot_restore<H: BootHost>(host: &H, root: &Path, uid: u32) -> TxRe
                 "no ManyFW transaction has been recorded; nothing to restore",
             ),
             None,
+            Vec::new(),
         ));
     }
     let mut transaction_id = None;
+    let mut waited = Vec::new();
     // Best-effort before the lock, so that a refusal for a held lock records
     // it too; read again under the lock.
     let mut head = confirmation_head(root, uid);
-    match attempt(host, root, uid, &mut transaction_id, &mut head) {
+    let attempted = attempt(host, root, uid, &mut transaction_id, &mut head, &mut waited);
+    match attempted {
         Ok(done) => {
             let failed = done.status == BootOutcome::Failed;
-            let result = finish(done, head);
+            let result = finish(done, head, waited);
             record(root, &result);
             if failed {
                 return Err(backend_error(&result.detail));
@@ -183,6 +217,7 @@ pub(super) fn boot_restore<H: BootHost>(host: &H, root: &Path, uid: u32) -> TxRe
                         error.to_string(),
                     ),
                     head,
+                    waited,
                 ),
             );
             Err(error)
@@ -252,6 +287,7 @@ fn attempt<H: BootHost>(
     uid: u32,
     transaction_id: &mut Option<String>,
     head: &mut Option<u64>,
+    waited: &mut Vec<ManagerWait>,
 ) -> TxResult<Attempt> {
     let transactions = root.join("transactions");
     let store = FileStore::new(&transactions);
@@ -325,6 +361,9 @@ fn attempt<H: BootHost>(
             "inet manyfw already is the confirmed policy; nothing was changed",
         ));
     }
+    // Only here: recovery of an interrupted transaction was decided above and
+    // never waits for another manager.
+    firewalld::wait(host, waited)?;
     host.admit(&record.plan)?;
     host.submit(&document)?;
     let verified = host.owned_listing().and_then(|listing| {
@@ -701,6 +740,24 @@ impl BootHost for NftBackend {
 
     fn pause(&self) {
         std::thread::sleep(super::host_state::LOCK_RETRY);
+    }
+
+    fn service_manager(&self) -> Option<ServiceManager> {
+        service::LiveSystem.manager()
+    }
+
+    fn run_bounded(
+        &self,
+        program: &str,
+        arguments: &[&str],
+        timeout: Duration,
+    ) -> Result<Ran, String> {
+        service::run_bounded(program, arguments, timeout)
+    }
+
+    fn monotonic(&self) -> Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
     }
 
     fn boot_id(&self) -> String {

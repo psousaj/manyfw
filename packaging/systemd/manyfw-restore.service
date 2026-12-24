@@ -14,6 +14,8 @@ Conflicts=shutdown.target
 # Ordering only (none of these is pulled in). nftables.service must come first:
 # its configuration normally starts with `flush ruleset`, which would remove
 # the restored table. The others load foreign rules the restore analyses.
+# firewalld.service is started before its rules are loaded, so the restore
+# also waits for firewalld's D-Bus state (at most 30 s), and refuses without it.
 After=local-fs.target systemd-modules-load.service systemd-sysctl.service nftables.service netfilter-persistent.service iptables.service ip6tables.service ufw.service firewalld.service
 RequiresMountsFor=/var/lib/manyfw
 

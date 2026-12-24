@@ -13,7 +13,8 @@ description="ManyFW experimental restore of the confirmed firewall policy at boo
 depend() {
 	need localmount
 	# Ordering only. nftables must come first: its rules file normally starts
-	# with `flush ruleset`, which would remove the restored table.
+	# with `flush ruleset`, which would remove the restored table. firewalld
+	# is not waited for until it has loaded its rules: run `manyfw status`.
 	after modules sysctl nftables iptables ip6tables ufw firewalld
 	before net
 }

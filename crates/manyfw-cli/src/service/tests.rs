@@ -6,7 +6,7 @@ use crate::nft_apply::{RestoreBlock, RestoreRefusal};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The environment and time limit of one inspection.
 type Inspected = (Vec<(String, String)>, Duration);
@@ -1347,4 +1347,40 @@ fn the_live_inspection_is_bounded() {
     );
     let error = inspect_limited("sh", &print, &[], limit, 4).unwrap_err();
     assert!(error.contains("more than 4 bytes"), "{error}");
+}
+
+/// The bounded query of the boot restore: both streams and the exit status,
+/// and a child killed at the timeout.
+#[test]
+fn a_bounded_query_reports_its_streams_and_is_killed_at_the_timeout() {
+    let long = Duration::from_secs(10);
+    let script = ["-c", "printf out; printf err >&2; exit 3"];
+    assert_eq!(
+        run_bounded("sh", &script, long).unwrap(),
+        Ran::Exited {
+            success: false,
+            stdout: "out".into(),
+            stderr: "err".into()
+        }
+    );
+    assert!(matches!(
+        run_bounded("sh", &["-c", "printf out"], long),
+        Ok(Ran::Exited { success: true, .. })
+    ));
+    let started = Instant::now();
+    // A grandchild holding the pipes open does not outlast the timeout either.
+    for script in [
+        "exec sleep 30",
+        "sleep 30 & exit 0",
+        "exec >&- 2>&-; exec sleep 30",
+    ] {
+        let timed_out = run_bounded("sh", &["-c", script], Duration::from_millis(200));
+        assert_eq!(timed_out, Ok(Ran::TimedOut), "{script}");
+    }
+    assert!(started.elapsed() < long);
+    let missing = run_bounded("manyfw-no-such-program", &[], long).unwrap_err();
+    assert!(
+        missing.starts_with("cannot run manyfw-no-such-program"),
+        "{missing}"
+    );
 }

@@ -1903,6 +1903,15 @@ there is no repository-relative default policy path.
   an absent `inet manyfw` from the latest confirmed transaction with one
   exclusive-create batch, after the integrity checks and the boot-time subset of
   Apply's admission ([security model](SECURITY.md#services-boot-restore-and-status)).
+  Under systemd, when `firewalld.service` is active or activating, it first
+  waits up to 30 s for firewalld's D-Bus property `state` to be `RUNNING` or
+  `FAILED` and otherwise refuses (`firewalld has not reported that its rules
+  are loaded (...)`, or `cannot tell whether firewalld.service is part of this
+  boot (...)`); with a pending transaction, no confirmed one, the table already
+  present, firewalld not running, or OpenRC, it does not wait. A wait adds
+  `"waited_for":[{"manager":"firewalld","state":"RUNNING","waited_ms":N}]` to
+  the result (`state`: `RUNNING`, `FAILED`, or `unreported` with a refusal);
+  the field is absent otherwise, and records without it stay valid.
   It prints `{"status","transaction_id","detail","boot_id","unix_time",
   "confirmation_head"}` (the newest confirmation sequence then, 0 when none) and
   exits 0 for `restored`, `already_present`, `no_confirmed_plan` and

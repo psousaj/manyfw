@@ -726,11 +726,31 @@ INPUT or FORWARD chains, that the ruleset is fully read and they run after
 ManyFW's). One allow shadowed by one foreign rule refuses the whole restore.
 It judges the rules loaded when it runs: it is ordered after the nftables,
 netfilter-persistent, iptables, UFW and firewalld units, and rules another
-service loads later are not judged at boot. While any transaction is
+service loads later are not judged at boot. Unit ordering is all that list
+claims, and for firewalld it is not enough: `firewalld.service` is `Type=dbus`
+and firewalld takes its bus name before it loads its rules, so systemd calls it
+started too early. Under systemd, when `firewalld.service` is active or
+activating, the restore therefore also asks firewalld for its D-Bus `state`
+(`busctl`, without auto-activation; it starts and changes nothing) before it
+validates, for at most 30 seconds altogether. `RUNNING` proceeds. `FAILED`
+(firewalld could not load its rules) is validated beside what is loaded, and the
+result says so. Anything else refuses the restore with `firewalld has not
+reported that its rules are loaded (...)`: no answer in time, no `busctl`,
+unreadable output, a D-Bus error from an active unit, or a unit that stops
+while being waited for. A unit state `systemctl` cannot tell refuses too. That
+refusal, like every other, leaves the host without ManyFW's policy that boot;
+validating beside a half-loaded manager is the unknown that is not treated as
+safe. The network comes up that much later on such a boot. Only firewalld is
+waited for: oneshot units finish after loading, and a daemon such as fail2ban
+adds bans at any time, which `status` detects. **OpenRC does not wait for
+firewalld**: the restore can validate before firewalld's rules are loaded and
+restore where it should refuse; `status` then reports `conflicts: refused`
+after boot, so run it. While any transaction is
 pending or in `rollback_failure` it changes nothing and leaves it to the
 recovery supervisor. A malformed or mismatched recovery arm left by a finished
 transaction is only warned about; an orphaned one, one that cannot be read, or
-one of an unfinished transaction, refuses.
+one of an unfinished transaction, refuses. The recovery of a pending
+transaction never waits for firewalld.
 
 ### Upgrading from v0.5.0
 

@@ -24,6 +24,8 @@ const SETTLE_CHECKS: u32 = 4;
 const SETTLE_INTERVAL: Duration = Duration::from_millis(500);
 /// How much of an inspection command's output is read.
 const INSPECTION_LIMIT: u64 = 32 * 1024 * 1024;
+/// How much of each stream of a bounded query is read.
+const QUERY_LIMIT: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ServiceManager {
@@ -662,6 +664,92 @@ pub(crate) fn detect_manager(
     } else {
         None
     }
+}
+
+/// How a bounded query ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Ran {
+    Exited {
+        success: bool,
+        stdout: String,
+        stderr: String,
+    },
+    /// Still running at the timeout, and killed.
+    TimedOut,
+}
+
+/// Runs a read-only query command for what it writes, killing it after
+/// `timeout`; an error when it cannot run or a stream cannot be read. Each
+/// stream is cut at [`QUERY_LIMIT`] bytes.
+pub(crate) fn run_bounded(
+    program: &str,
+    arguments: &[&str],
+    timeout: Duration,
+) -> Result<Ran, String> {
+    let cannot = |error: std::io::Error| format!("cannot run {program}: {error}");
+    let deadline = Instant::now() + timeout;
+    let mut child = Command::new(program)
+        .args(arguments)
+        // The system bus of this host, whatever the caller's environment says.
+        .env_remove("DBUS_SYSTEM_BUS_ADDRESS")
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(cannot)?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let kill = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let mut streams = Vec::new();
+    for stream in [stdout, stderr] {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match stream.recv_timeout(left) {
+            Ok(Ok(bytes)) => streams.push(String::from_utf8_lossy(&bytes).into_owned()),
+            Ok(Err(error)) => {
+                kill(&mut child);
+                return Err(cannot(error));
+            }
+            Err(_) => {
+                kill(&mut child);
+                return Ok(Ran::TimedOut);
+            }
+        }
+    }
+    // It may have closed both and go on running.
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(cannot)? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            kill(&mut child);
+            return Ok(Ran::TimedOut);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stderr = streams.pop().unwrap_or_default();
+    Ok(Ran::Exited {
+        success: status.success(),
+        stdout: streams.pop().unwrap_or_default(),
+        stderr,
+    })
+}
+
+/// Reads `pipe` to its end, or to [`QUERY_LIMIT`], on its own thread.
+fn drain(
+    pipe: Option<impl std::io::Read + Send + 'static>,
+) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = pipe.map_or(Ok(0), |pipe| pipe.take(QUERY_LIMIT).read_to_end(&mut bytes));
+        // The receiver is gone after a timeout.
+        let _ = sender.send(read.map(|_| bytes));
+    });
+    receiver
 }
 
 /// This host.

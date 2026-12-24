@@ -207,7 +207,9 @@ after a reboot.
 At boot, before the network is configured,
 `manyfw-restore` recreates `inet manyfw` from the latest confirmed transaction,
 or refuses and leaves the host as it found it (then ManyFW does not protect it:
-check `sudo manyfw status`). With `docker:` sources, docker-sync fills the sets
+check `sudo manyfw status`). Where firewalld runs under systemd, the restore
+first waits up to 30 seconds for it to report its rules loaded, and refuses if
+it does not; under OpenRC it does not wait. With `docker:` sources, docker-sync fills the sets
 again after a reboot when it can prove each Docker network is the planned one
 (same ID, driver, bridge, subnets and gateways, even with a new interface
 index). If it cannot, for example because a network was recreated, `status` says

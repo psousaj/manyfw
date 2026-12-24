@@ -4,13 +4,16 @@
 use super::super::tests_v2::listed;
 use super::super::{RECOVERY_SEMANTICS_PRECONDITION_PREFIX, fingerprint};
 use super::*;
+use crate::service::{Ran, ServiceManager};
 use manyfw_core::backend::DiagnosticPlan;
 use manyfw_core::transaction::{ChangeArtifact, Checkpoint, ConfirmationDeadline};
 use serde_json::json;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 const CIDR_GOLDEN: &str =
     include_str!("../../../../manyfw-core/tests/golden/planner/v2-forward-cidr-deny-default.json");
@@ -159,6 +162,16 @@ struct Host {
     pauses: Cell<usize>,
     /// Another lock holder, which lets go at the first pause.
     holder: RefCell<Option<FileStore>>,
+    service_manager: Option<ServiceManager>,
+    /// `systemctl`'s answers about firewalld.service; `inactive` once empty.
+    unit: RefCell<VecDeque<Result<Ran, String>>>,
+    /// `busctl`'s answers and how long each took; the last one repeats.
+    bus: RefCell<VecDeque<(Duration, Result<Ran, String>)>>,
+    clock: Cell<Duration>,
+    /// Every query, with the timeout it was given.
+    queries: RefCell<Vec<(Vec<String>, Duration)>>,
+    /// The order of the queries, the admission and the submission.
+    order: RefCell<Vec<&'static str>>,
 }
 
 impl Host {
@@ -175,6 +188,12 @@ impl Host {
             listings: Cell::new(0),
             pauses: Cell::new(0),
             holder: RefCell::default(),
+            service_manager: Some(ServiceManager::Systemd),
+            unit: RefCell::default(),
+            bus: RefCell::default(),
+            clock: Cell::default(),
+            queries: RefCell::default(),
+            order: RefCell::default(),
         }
     }
 
@@ -209,11 +228,13 @@ impl BootHost for Host {
     }
 
     fn admit(&self, _plan: &TransactionPlan) -> TxResult<()> {
+        self.order.borrow_mut().push("admit");
         self.admission
             .map_or(Ok(()), |reason| Err(backend_error(reason)))
     }
 
     fn submit(&self, document: &str) -> TxResult<()> {
+        self.order.borrow_mut().push("submit");
         self.submitted
             .borrow_mut()
             .push(serde_json::from_str(document).unwrap());
@@ -228,12 +249,109 @@ impl BootHost for Host {
         "boot-2".into()
     }
 
+    fn service_manager(&self) -> Option<ServiceManager> {
+        self.service_manager
+    }
+
+    fn run_bounded(
+        &self,
+        program: &str,
+        arguments: &[&str],
+        timeout: Duration,
+    ) -> Result<Ran, String> {
+        assert!(!timeout.is_zero(), "no query gets an empty budget");
+        let command = std::iter::once(program)
+            .chain(arguments.iter().copied())
+            .map(str::to_owned)
+            .collect();
+        self.queries.borrow_mut().push((command, timeout));
+        match program {
+            "systemctl" => {
+                self.order.borrow_mut().push("systemctl");
+                self.unit
+                    .borrow_mut()
+                    .pop_front()
+                    .unwrap_or_else(|| says("inactive\n"))
+            }
+            "busctl" => {
+                self.order.borrow_mut().push("busctl");
+                let mut bus = self.bus.borrow_mut();
+                let (took, answer) = if bus.len() > 1 {
+                    bus.pop_front().unwrap()
+                } else {
+                    bus.front().cloned().expect("a scripted busctl answer")
+                };
+                if took >= timeout {
+                    self.clock.set(self.clock.get() + timeout);
+                    return Ok(Ran::TimedOut);
+                }
+                self.clock.set(self.clock.get() + took);
+                answer
+            }
+            other => panic!("unexpected program {other}"),
+        }
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.clock.get()
+    }
+
     fn pause(&self) {
+        self.clock
+            .set(self.clock.get() + Duration::from_millis(100));
         self.pauses.set(self.pauses.get() + 1);
         if let Some(held) = self.holder.borrow_mut().take() {
             held.release_domain(OWNERSHIP_DOMAIN, "other");
         }
     }
+}
+
+fn says(stdout: &str) -> Result<Ran, String> {
+    Ok(Ran::Exited {
+        success: true,
+        stdout: stdout.into(),
+        stderr: String::new(),
+    })
+}
+
+fn fails(stderr: &str) -> Result<Ran, String> {
+    Ok(Ran::Exited {
+        success: false,
+        stdout: String::new(),
+        stderr: stderr.into(),
+    })
+}
+
+/// firewalld answering with `state`, at once.
+fn reports(state: &str) -> (Duration, Result<Ran, String>) {
+    (Duration::ZERO, says(&format!("v s \"{state}\"\n")))
+}
+
+/// A booted host whose firewalld.service is `states`, one per look (the last
+/// repeats), and whose bus answers `answers`.
+fn beside_firewalld(states: &[&str], answers: &[(Duration, Result<Ran, String>)]) -> Host {
+    let host = Host::booted("mfw-1");
+    let looks = (0..1000).map(|look| {
+        let state = states.get(look).or(states.last()).unwrap();
+        says(&format!("{state}\n"))
+    });
+    *host.unit.borrow_mut() = looks.collect();
+    *host.bus.borrow_mut() = answers.iter().cloned().collect();
+    host
+}
+
+fn confirmed_storage() -> Storage {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    storage
+}
+
+fn busctl_calls(host: &Host) -> usize {
+    host.order
+        .borrow()
+        .iter()
+        .filter(|step| **step == "busctl")
+        .count()
 }
 
 fn run(host: &Host, storage: &Storage) -> TxResult<BootResult> {
@@ -1244,4 +1362,374 @@ fn a_record_writable_by_others_is_refused_by_the_verdict_and_the_restore() {
         let kept = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(kept & 0o777, mode, "{state:?}");
     }
+}
+
+fn waited(result: &BootResult) -> (&str, u64) {
+    let [wait] = result.waited_for.as_slice() else {
+        panic!("one wait: {:?}", result.waited_for);
+    };
+    assert_eq!(wait.manager, "firewalld");
+    (&wait.state, wait.waited_ms)
+}
+
+#[test]
+fn firewalld_that_is_not_running_is_not_waited_for() {
+    for state in ["inactive", "failed", "deactivating"] {
+        let storage = confirmed_storage();
+        let host = beside_firewalld(&[state], &[]);
+
+        let result = run(&host, &storage).unwrap();
+
+        assert_eq!(result.status, BootOutcome::Restored, "{state}");
+        assert!(result.waited_for.is_empty());
+        assert_eq!(*host.order.borrow(), ["systemctl", "admit", "submit"]);
+        assert_eq!(
+            host.queries.borrow()[0].0,
+            [
+                "systemctl",
+                "show",
+                "--property=ActiveState",
+                "--value",
+                "firewalld.service"
+            ]
+        );
+        let json = std::fs::read_to_string(storage.0.join(RESULT_FILE)).unwrap();
+        assert!(!json.contains("waited_for"), "{json}");
+    }
+}
+
+#[test]
+fn without_systemd_nothing_is_asked() {
+    for manager in [Some(ServiceManager::OpenRc), None] {
+        let storage = confirmed_storage();
+        let mut host = Host::booted("mfw-1");
+        host.service_manager = manager;
+
+        let result = run(&host, &storage).unwrap();
+
+        assert_eq!(result.status, BootOutcome::Restored);
+        assert!(result.waited_for.is_empty());
+        assert!(host.queries.borrow().is_empty());
+    }
+}
+
+#[test]
+fn a_running_firewalld_is_asked_before_the_admission_and_recorded() {
+    for state in ["active", "reloading", "refreshing", "activating"] {
+        let storage = confirmed_storage();
+        let answer = (Duration::from_millis(2000), reports("RUNNING").1);
+        let host = beside_firewalld(&[state], &[answer]);
+
+        let result = run(&host, &storage).unwrap();
+
+        assert_eq!(result.status, BootOutcome::Restored, "{state}");
+        assert_eq!(
+            *host.order.borrow(),
+            ["systemctl", "busctl", "admit", "submit"]
+        );
+        assert_eq!(waited(&result), ("RUNNING", 2000));
+        assert!(!result.detail.contains("firewalld"), "{}", result.detail);
+        let (command, timeout) = host.queries.borrow()[1].clone();
+        assert_eq!(timeout, Duration::from_secs(30));
+        assert_eq!(
+            command,
+            [
+                "busctl",
+                "--system",
+                "--auto-start=no",
+                "--timeout=31",
+                "call",
+                "org.fedoraproject.FirewallD1",
+                "/org/fedoraproject/FirewallD1",
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                "ss",
+                "org.fedoraproject.FirewallD1",
+                "state"
+            ]
+        );
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            json["waited_for"],
+            json!([{"manager":"firewalld","state":"RUNNING","waited_ms":2000}])
+        );
+        assert_eq!(storage.result(), Some(result));
+    }
+}
+
+#[test]
+fn a_firewalld_still_initialising_is_asked_again() {
+    let storage = confirmed_storage();
+    let host = beside_firewalld(
+        &["active"],
+        &[reports("INIT"), reports("INIT"), reports("RUNNING")],
+    );
+
+    let result = run(&host, &storage).unwrap();
+
+    assert_eq!(result.status, BootOutcome::Restored);
+    assert_eq!(busctl_calls(&host), 3);
+    assert_eq!(waited(&result), ("RUNNING", 200));
+}
+
+#[test]
+fn while_the_unit_is_activating_a_bus_error_is_retried() {
+    let storage = confirmed_storage();
+    let no_name = (Duration::ZERO, fails("Call failed: Unit not found.\n"));
+    let host = beside_firewalld(
+        &["activating", "activating", "active"],
+        &[no_name.clone(), no_name, reports("RUNNING")],
+    );
+
+    let result = run(&host, &storage).unwrap();
+
+    assert_eq!(result.status, BootOutcome::Restored);
+    assert_eq!(busctl_calls(&host), 3);
+    assert_eq!(waited(&result).0, "RUNNING");
+}
+
+const FAILED_NOTE: &str = "firewalld reports that it failed to load its rules (state FAILED): the boot restore validated beside the rules that are loaded";
+
+#[test]
+fn a_failed_firewalld_is_validated_beside_and_named() {
+    let storage = confirmed_storage();
+    let host = beside_firewalld(&["active"], &[reports("FAILED")]);
+
+    let result = run(&host, &storage).unwrap();
+
+    assert_eq!(result.status, BootOutcome::Restored);
+    assert_eq!(
+        *host.order.borrow(),
+        ["systemctl", "busctl", "admit", "submit"]
+    );
+    assert_eq!(waited(&result).0, "FAILED");
+    assert!(result.detail.ends_with(FAILED_NOTE), "{}", result.detail);
+
+    // Admission still refuses what it refuses, and the record names both.
+    let storage = confirmed_storage();
+    let mut host = beside_firewalld(&["active"], &[reports("FAILED")]);
+    host.admission = Some("a foreign rule drops the allowed traffic");
+    let error = run(&host, &storage).unwrap_err().to_string();
+    assert_eq!(host.submissions(), 0);
+    let recorded = storage.result().unwrap();
+    assert_eq!(recorded.status, BootOutcome::Refused);
+    assert_eq!(recorded.detail, format!("{error}; {FAILED_NOTE}"));
+}
+
+/// The refusal of a firewalld that could not be shown to be loaded: nothing
+/// read for admission, nothing submitted, the lock released.
+fn unreported(host: &Host, storage: &Storage, what: &str) {
+    let error = refused(host, storage);
+    assert_eq!(
+        error,
+        format!(
+            "backend: firewalld has not reported that its rules are loaded ({what}); the boot restore validates beside its rules and will not guess"
+        )
+    );
+    assert!(!host.order.borrow().contains(&"admit"));
+    let recorded = storage.result().unwrap();
+    assert_eq!(recorded.transaction_id.as_deref(), Some("mfw-1"));
+    assert_eq!(waited(&recorded).0, "unreported");
+    storage
+        .store()
+        .acquire_domain_exclusive(OWNERSHIP_DOMAIN, "mfw-3")
+        .unwrap();
+}
+
+#[test]
+fn a_firewalld_that_never_answers_refuses_at_the_deadline() {
+    let storage = confirmed_storage();
+    let never = (Duration::MAX, reports("RUNNING").1);
+    let host = beside_firewalld(&["active"], &[never]);
+
+    unreported(&host, &storage, "it did not answer within 30 s");
+
+    assert_eq!(host.clock.get(), Duration::from_secs(30));
+    assert_eq!(waited(&storage.result().unwrap()).1, 30_000);
+}
+
+#[test]
+fn one_deadline_covers_every_query() {
+    let storage = confirmed_storage();
+    let slow = (Duration::from_secs(7), reports("INIT").1);
+    let host = beside_firewalld(&["active"], &[slow]);
+
+    unreported(&host, &storage, "it still reported INIT after 30 s");
+
+    assert_eq!(host.clock.get(), Duration::from_secs(30));
+    let timeouts = host
+        .queries
+        .borrow()
+        .iter()
+        .map(|(_, timeout)| *timeout)
+        .collect::<Vec<_>>();
+    assert!(
+        timeouts.windows(2).all(|pair| pair[1] <= pair[0]),
+        "{timeouts:?}"
+    );
+    assert_eq!(timeouts.last(), Some(&Duration::from_millis(1600)));
+
+    // The deadline passes during the pause: no query gets an empty budget.
+    let storage = confirmed_storage();
+    let late = (Duration::from_millis(29_950), reports("INIT").1);
+    let host = beside_firewalld(&["active"], &[late]);
+    unreported(&host, &storage, "it still reported INIT after 30 s");
+    assert_eq!(host.queries.borrow().len(), 2);
+}
+
+#[test]
+fn a_bus_error_from_an_active_firewalld_refuses_at_once() {
+    let storage = confirmed_storage();
+    let error = fails("x\nCall failed: Access denied\n");
+    let host = beside_firewalld(&["active"], &[(Duration::ZERO, error)]);
+
+    unreported(&host, &storage, "busctl failed: Call failed: Access denied");
+
+    assert_eq!(busctl_calls(&host), 1);
+}
+
+#[test]
+fn a_bus_error_while_activating_refuses_only_at_the_deadline() {
+    let storage = confirmed_storage();
+    let error = fails("Call failed: no such name\n");
+    let host = beside_firewalld(&["activating"], &[(Duration::ZERO, error)]);
+
+    unreported(
+        &host,
+        &storage,
+        "busctl failed: Call failed: no such name after 30 s",
+    );
+
+    assert!(busctl_calls(&host) > 100);
+    assert_eq!(host.clock.get(), Duration::from_secs(30));
+}
+
+#[test]
+fn a_busctl_that_cannot_run_refuses() {
+    let storage = confirmed_storage();
+    let missing = Err("cannot run busctl: not found".into());
+    let host = beside_firewalld(&["active"], &[(Duration::ZERO, missing)]);
+    unreported(&host, &storage, "cannot run busctl: not found");
+}
+
+#[test]
+fn only_busctls_exact_answer_is_believed() {
+    for output in [
+        "",
+        "v s RUNNING\n",
+        "s \"RUNNING\"\n",
+        "v s \"running\"\n",
+        "v s \"RUNNING\" \"x\"\n",
+        "v s \"RUNNING\"\nv s \"RUNNING\"\n",
+    ] {
+        let storage = confirmed_storage();
+        let host = beside_firewalld(&["active"], &[(Duration::ZERO, says(output))]);
+        unreported(
+            &host,
+            &storage,
+            &format!("unexpected busctl output {:?}", output.trim_end()),
+        );
+    }
+}
+
+#[test]
+fn a_firewalld_that_stops_while_waited_for_refuses() {
+    for state in ["failed", "inactive"] {
+        let storage = confirmed_storage();
+        let host = beside_firewalld(&["activating", state], &[reports("INIT")]);
+        unreported(
+            &host,
+            &storage,
+            "firewalld.service stopped running while it was waited for",
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_unit_state_refuses_without_asking_firewalld() {
+    let cases = [
+        (
+            Err("cannot run systemctl: not found".to_owned()),
+            "cannot run systemctl: not found",
+        ),
+        (Ok(Ran::TimedOut), "systemctl did not answer within 30 s"),
+        (
+            fails("Failed to connect to bus\n"),
+            "systemctl failed: Failed to connect to bus",
+        ),
+        (says(""), "unexpected systemctl output \"\""),
+        (says("odd\n"), "unexpected systemctl output \"odd\""),
+    ];
+    for (answer, what) in cases {
+        let storage = confirmed_storage();
+        let host = Host::booted("mfw-1");
+        host.unit.borrow_mut().push_back(answer);
+
+        let error = refused(&host, &storage);
+
+        assert_eq!(
+            error,
+            format!(
+                "backend: cannot tell whether firewalld.service is part of this boot ({what}); the boot restore validates beside a running manager's rules and will not guess"
+            )
+        );
+        assert_eq!(*host.order.borrow(), ["systemctl"]);
+        assert!(storage.result().unwrap().waited_for.is_empty());
+    }
+}
+
+/// Recovery comes first: nothing that does not validate the confirmed policy
+/// beside foreign rules asks about firewalld, however hung it is.
+#[test]
+fn recovery_and_the_paths_that_validate_nothing_never_wait() {
+    let hung = || beside_firewalld(&["activating"], &[(Duration::MAX, says(""))]);
+
+    for state in [
+        TransactionState::Applying,
+        TransactionState::Confirmation,
+        TransactionState::Rollback,
+        TransactionState::RollbackFailure,
+    ] {
+        let storage = confirmed_storage();
+        storage.save(&record("mfw-2", state));
+        let host = hung();
+        let result = run(&host, &storage).unwrap();
+        assert_eq!(result.status, BootOutcome::DeferredToRecovery, "{state:?}");
+        assert!(host.queries.borrow().is_empty());
+        assert!(result.waited_for.is_empty());
+    }
+
+    let host = hung();
+    let result = run(&host, &Storage::new()).unwrap();
+    assert_eq!(result.status, BootOutcome::NoConfirmedPlan);
+    assert!(host.queries.borrow().is_empty());
+
+    let storage = confirmed_storage();
+    let host = hung();
+    *host.table.borrow_mut() = Ok(Some(listed(&plan("mfw-1"))));
+    let result = run(&host, &storage).unwrap();
+    assert_eq!(result.status, BootOutcome::AlreadyPresent);
+    assert!(host.queries.borrow().is_empty());
+
+    // An Apply that never mutated is failed before the wait, so a refusal for
+    // firewalld leaves nothing of it pending.
+    let storage = confirmed_storage();
+    storage
+        .store()
+        .save(&record("mfw-2", TransactionState::Preflight))
+        .unwrap();
+    run(&hung(), &storage).unwrap_err();
+    assert_eq!(
+        storage.store().load("mfw-2").unwrap().unwrap().state,
+        TransactionState::Failure
+    );
+}
+
+/// A result recorded before `waited_for` existed stays readable.
+#[test]
+fn a_result_without_waited_for_is_still_read() {
+    let old = r#"{"status":"restored","transaction_id":"mfw-1","detail":"d","boot_id":"b","unix_time":1,"confirmation_head":1}"#;
+    let result: BootResult = serde_json::from_str(old).unwrap();
+    assert!(result.waited_for.is_empty());
+    assert_eq!(serde_json::to_string(&result).unwrap(), old);
 }

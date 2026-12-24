@@ -2275,3 +2275,30 @@ skipped, it costs `docker:` sources their admission, which fails closed.
 `net.ipv4.nexthop_compat_mode=0` routes through them stay unresolved, a default
 route making every remote client undecided. Reading them with
 `RTM_GETNEXTHOP` would lift it; it is not implemented.
+
+### 2026-12-24: the boot restore did not wait for firewalld's rules (#68, #69)
+
+**Defect.** KVM run 51683574382, `firewalld` shard,
+`manager_changed_after_apply`: with a confirmed policy and a permanent firewalld
+direct rule the analysis cannot read, `status` refused it before the reboot, but
+at boot `Started firewalld.service`, `Starting manyfw-restore.service` and
+`restored` were logged within one second. The restore had validated a host on
+which firewalld's rules did not exist yet. Section 5's
+`After=firewalld.service` alone was insufficient: the unit is `Type=dbus`, and
+firewalld v2.1.1 `src/firewall/server/server.py` takes its bus name before
+`FirewallD()` (`firewalld.py`) runs `fw.start()`, with the main loop starting
+only afterwards.
+
+**Fix.** Under systemd, with `firewalld.service` active or activating, the boot
+restore reads firewalld's D-Bus `state` before admission, for at most 30 s; a
+call made while the rules load is answered after them. No `RUNNING` or `FAILED`
+refuses the restore ([contract](../SPECIFICATION.md#cli-contract),
+[security model](../SECURITY.md#services-boot-restore-and-status)). `busctl
+call ... Properties.Get` rather than `get-property`, because busctl documents
+`--timeout` and `--auto-start` for `call` only. Recovery of a pending
+transaction is decided before the wait and never waits. OpenRC does not wait.
+Not changed: the recovery supervisor's boot rollback (no conflict analysis;
+unit not ordered after firewalld), docker-sync (reads no foreign rules) and
+`enable` (operator-run; judges recovery storage only).
+
+**Not audited, and no KVM evidence yet.**

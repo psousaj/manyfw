@@ -76,6 +76,7 @@ fn boot_result(status: BootOutcome, boot: &str) -> BootResult {
         boot_id: boot.into(),
         unix_time: 1,
         confirmation_head: None,
+        waited_for: Vec::new(),
     }
 }
 
@@ -756,4 +757,26 @@ fn a_re_correlation_docker_sync_has_not_recorded_is_unknown_never_healthy() {
     );
     let (report, _) = judged(Some(recorded));
     assert_eq!(report.docker_sync.state, "healthy");
+}
+
+/// A restore refused because firewalld never reported its rules loaded grades
+/// like every other refusal.
+#[test]
+fn a_restore_refused_for_an_unreported_firewalld_degrades_the_host() {
+    let reason = "backend: firewalld has not reported that its rules are loaded (it did not answer within 30 s); the boot restore validates beside its rules and will not guess";
+    let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+    let mut result = boot_result(BootOutcome::Refused, "boot-1");
+    result.detail = reason.into();
+    result.waited_for = vec![crate::nft_apply::boot_restore::ManagerWait {
+        manager: "firewalld".into(),
+        state: "unreported".into(),
+        waited_ms: 30_000,
+    }];
+    probe.boot_result = Ok(Some(result));
+
+    let report = status(&probe);
+
+    assert_eq!(report.boot_restore.state, "refused");
+    assert!(report.boot_restore.details[0].ends_with(reason));
+    assert_eq!(report.overall, Overall::Degraded);
 }
