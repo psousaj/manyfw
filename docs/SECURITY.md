@@ -86,9 +86,15 @@ represented or one that no consumer's decision depends on (preferred
 source, router preference, cache information, expiry, metrics; owner
 decision 2026-12-04, argued per attribute in
 [issue-4-host-discovery.md](specs/issue-4-host-discovery.md#route-record-completeness)).
-Path-selecting attributes (multipath and next-hop objects, encapsulation,
-source-specific or TOS routes) and unclassified route types still mark them
-partial, which blocks every plan except a verified Docker NAT FORWARD drop.
+A route through a nexthop object (`RTA_NH_ID`) is accepted only when the
+record states the next hop itself (`RTA_OIF`, the kernel's
+`net.ipv4.nexthop_compat_mode` expansion) or its type discards or passes on
+(`blackhole`, `unreachable`, `prohibit`, `throw`); with compat mode off any
+other such route stays partial.
+Path-selecting attributes (multipath next hops, nexthop groups included,
+encapsulation, source-specific or TOS routes) and unclassified route types
+still mark them partial, which blocks every plan except a verified Docker NAT
+FORWARD drop.
 The refusal names the limitation and the route or dump behind it. An rtnetlink
 message that cannot be decoded fails its whole dump (routes, addresses and
 links are read off the adapter's own socket, since netlink-proto would drop the

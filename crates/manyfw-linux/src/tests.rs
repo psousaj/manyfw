@@ -581,11 +581,10 @@ mod issue55_local_sources {
         };
         let with =
             |extra: Vec<RouteAttribute>| route(RouteType::Unicast, MAIN, "198.51.100.0", 24, extra);
-        // Multipath next hops, a next-hop object, a gateway of the other
-        // family, encapsulation, a source prefix.
+        // Multipath next hops, a gateway of the other family, encapsulation,
+        // a source prefix.
         for extra in [
             vec![RouteAttribute::MultiPath(vec![hop.clone(), hop])],
-            vec![RouteAttribute::NhId(7)],
             vec![RouteAttribute::Via(RouteVia::Inet6(
                 "fe80::1".parse().unwrap(),
             ))],
@@ -596,6 +595,12 @@ mod issue55_local_sources {
         ] {
             assert!(partial(with(extra.clone())), "{extra:?}");
         }
+        // A next-hop object whose next hop the record does not state.
+        let mut message = with(vec![RouteAttribute::NhId(7)]);
+        message
+            .attributes
+            .retain(|attribute| !matches!(attribute, RouteAttribute::Oif(_)));
+        assert!(partial(message));
         // A TOS selector or a source prefix in the header.
         let mut message = with(Vec::new());
         message.header.tos = 0x10;

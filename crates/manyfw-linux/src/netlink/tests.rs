@@ -364,7 +364,6 @@ fn a_route_the_record_cannot_state_says_why() {
         (RouteAttribute::IpProto(6), "RTA_IP_PROTO (27)"),
         (RouteAttribute::Sport(1), "RTA_SPORT (28)"),
         (RouteAttribute::Dport(1), "RTA_DPORT (29)"),
-        (RouteAttribute::NhId(7), "RTA_NH_ID (30)"),
         (RouteAttribute::Flowlabel(1), "RTA_FLOWLABEL (31)"),
     ] {
         assert_eq!(attribute(value), [format!("attribute {name}")]);
@@ -399,18 +398,139 @@ fn a_route_the_record_cannot_state_says_why() {
     );
 }
 
+/// A default route of `family` through an RA-style next hop, as systemd-networkd
+/// installs it, with `attributes` after the destination.
+fn default_route(ipv6: bool, attributes: Vec<RouteAttribute>) -> RouteMessage {
+    let mut message = route_message(Vec::new());
+    message.header.destination_prefix_length = 0;
+    if ipv6 {
+        message.header.address_family = AddressFamily::Inet6;
+    }
+    message.attributes = attributes;
+    message
+}
+
+fn next_hop(ipv6: bool) -> Vec<RouteAttribute> {
+    let gateway = if ipv6 {
+        RouteAddress::Inet6("fe80::2".parse().unwrap())
+    } else {
+        RouteAddress::Inet(Ipv4Addr::new(192, 0, 2, 1))
+    };
+    vec![RouteAttribute::Gateway(gateway), RouteAttribute::Oif(2)]
+}
+
+/// With `net.ipv4.nexthop_compat_mode` on, a route through a single nexthop
+/// object states its next hop itself and reads like any other route.
+#[test]
+fn a_nexthop_object_route_that_states_its_next_hop_is_complete() {
+    let names = BTreeMap::from([(2, "enp0s2".to_owned())]);
+    for ipv6 in [false, true] {
+        let plain = map_route(default_route(ipv6, next_hop(ipv6)), &names).unwrap();
+        let mut attributes = vec![RouteAttribute::NhId(1_690_221_460)];
+        attributes.extend(next_hop(ipv6));
+        let through_object = map_route(default_route(ipv6, attributes.clone()), &names).unwrap();
+        assert_eq!(through_object, plain);
+        assert!(through_object.1.is_empty(), "{:?}", through_object.1);
+        assert_eq!(through_object.0.interface_name.as_deref(), Some("enp0s2"));
+        assert!(through_object.0.gateway.is_some());
+
+        let local = |attributes| local_route_fact(&default_route(ipv6, attributes)).unwrap();
+        assert_eq!(local(attributes), local(next_hop(ipv6)));
+    }
+}
+
+/// Without `RTA_OIF` (compat mode off) the record does not state where the
+/// packet goes.
+#[test]
+fn a_nexthop_object_route_that_states_no_next_hop_is_partial() {
+    const UNSTATED: &str = "attribute RTA_NH_ID (30) without RTA_OIF: the next hop is not \
+                            stated in the record (see net.ipv4.nexthop_compat_mode)";
+    for ipv6 in [false, true] {
+        let gaps = |attributes| {
+            map_route(default_route(ipv6, attributes), &Default::default())
+                .unwrap()
+                .1
+        };
+        assert_eq!(gaps(vec![RouteAttribute::NhId(7)]), [UNSTATED]);
+        assert_eq!(
+            gaps(vec![RouteAttribute::NhId(7), RouteAttribute::Oif(0)]),
+            [UNSTATED, "output interface index 0"]
+        );
+    }
+}
+
+/// The compat expansion of a group or of a next hop the record cannot state
+/// stays partial by its own attribute.
+#[test]
+fn a_nexthop_object_route_keeps_every_other_gap() {
+    use netlink_packet_route::route::{RouteLwEnCapType, RouteNextHop, RouteVia};
+    let gaps = |attributes| {
+        map_route(route_message(attributes), &Default::default())
+            .unwrap()
+            .1
+    };
+    // A group: `RTA_MULTIPATH` and no top-level `RTA_OIF`.
+    assert_eq!(
+        gaps(vec![
+            RouteAttribute::NhId(7),
+            RouteAttribute::MultiPath(vec![RouteNextHop::default()]),
+        ]),
+        ["attribute RTA_MULTIPATH (9)"]
+    );
+    assert_eq!(
+        gaps(vec![
+            RouteAttribute::NhId(7),
+            RouteAttribute::Oif(2),
+            RouteAttribute::EncapType(RouteLwEnCapType::Seg6Local),
+            RouteAttribute::Encap(Vec::new()),
+        ]),
+        ["attribute RTA_ENCAP_TYPE (21)", "attribute RTA_ENCAP (22)"]
+    );
+    assert_eq!(
+        gaps(vec![
+            RouteAttribute::NhId(7),
+            RouteAttribute::Via(RouteVia::Inet6("fe80::1".parse().unwrap())),
+            RouteAttribute::Oif(2),
+        ]),
+        ["attribute RTA_VIA (18)"]
+    );
+}
+
+/// A route type that discards or passes on needs no next hop: the kernel
+/// types a blackhole nexthop's route as blackhole.
+#[test]
+fn a_discarding_route_through_a_nexthop_object_reads_as_without_it() {
+    for kind in [
+        KernelRouteType::BlackHole,
+        KernelRouteType::Unreachable,
+        KernelRouteType::Prohibit,
+        KernelRouteType::Throw,
+    ] {
+        for ipv6 in [false, true] {
+            let mapped = |attributes| {
+                let mut message = default_route(ipv6, attributes);
+                message.header.kind = kind;
+                map_route(message, &Default::default()).unwrap()
+            };
+            let through_object = mapped(vec![RouteAttribute::NhId(7)]);
+            assert!(through_object.1.is_empty(), "{:?}", through_object.1);
+            assert_eq!(through_object, mapped(Vec::new()));
+        }
+    }
+}
+
 /// The dump's details name each partial route by what identifies it, and
 /// stay bounded.
 #[test]
 fn route_details_name_the_route_and_are_bounded() {
     let mapped = |message| map_route(message, &Default::default()).unwrap();
     let (route, gaps) = mapped(route_message(vec![
-        RouteAttribute::NhId(7),
+        RouteAttribute::Mark(1),
         RouteAttribute::Table(1000),
     ]));
     assert_eq!(
         route_detail(&route, &gaps),
-        "route 198.51.100.0/24 table 1000 type Unicast (IPv4): attribute RTA_NH_ID (30)"
+        "route 198.51.100.0/24 table 1000 type Unicast (IPv4): attribute RTA_MARK (16)"
     );
     let mut details = (0..30).map(|index| format!("route {index}")).collect();
     bound_details(&mut details);

@@ -5176,11 +5176,11 @@ fn an_incomplete_host_dimension_refusal_names_the_kind_and_trigger() {
         refusal(
             Limitation::UnsupportedDimension,
             &[
-                "route 198.51.100.0/24 table 254 type Unicast (IPv4): attribute RTA_NH_ID (30)"
+                "route 198.51.100.0/24 table 254 type Unicast (IPv4): attribute RTA_MARK (16)"
                     .into()
             ]
         ),
-        "host routes observation is incomplete or unavailable (limitations: UnsupportedDimension; route 198.51.100.0/24 table 254 type Unicast (IPv4): attribute RTA_NH_ID (30))"
+        "host routes observation is incomplete or unavailable (limitations: UnsupportedDimension; route 198.51.100.0/24 table 254 type Unicast (IPv4): attribute RTA_MARK (16))"
     );
     let long = (0..40)
         .map(|index| format!("route {index} {}", "y".repeat(200)))

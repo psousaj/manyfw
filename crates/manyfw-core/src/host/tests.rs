@@ -602,7 +602,7 @@ fn partial_source_details_and_divergence_name_the_record() {
     let mut routes = data(vec![route]).unwrap();
     routes.partial = true;
     routes.details = vec![
-        "route 203.0.113.0/24: attribute RTA_NH_ID (30)".into(),
+        "route 203.0.113.0/24: attribute RTA_MARK (16)".into(),
         "x".repeat(1000),
     ];
     let sources = (
@@ -633,7 +633,7 @@ fn partial_source_details_and_divergence_name_the_record() {
         .map(|diagnostic| diagnostic.message.as_str())
         .collect::<Vec<_>>();
     assert!(
-        messages.contains(&"route 203.0.113.0/24: attribute RTA_NH_ID (30)"),
+        messages.contains(&"route 203.0.113.0/24: attribute RTA_MARK (16)"),
         "{messages:?}"
     );
     assert!(messages.iter().all(|message| message.len() <= 256));

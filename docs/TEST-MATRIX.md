@@ -1625,7 +1625,18 @@ Unit and fixture evidence only; no guest has run these fixes.
 | An rtnetlink message that cannot be decoded (short, overrunning attribute, bad length, foreign sequence number) fails its dump | Passed | `cargo test -p manyfw-linux --locked --offline undecodable` |
 | Every condition that marks a route partial names itself; details are bounded and become host diagnostics, as does an absent interface | Passed | `cargo test -p manyfw-linux --locked --offline says_why`; `... route_details`; `cargo test -p manyfw-core --locked --offline partial_source_details` |
 | The planner's incomplete-dimension refusal names each limitation kind and the trigger, bounded | Passed | `cargo test -p manyfw-core --locked --offline names_the_kind` |
-| The Debian 13 guest's partial-route trigger | NotApplicable | unknown; the next hosted run names it |
+| The Debian 13 guest's partial-route trigger | NotApplicable | named by run 51624455707: `RTA_NH_ID` (see the next section) |
 | A foreign INPUT base chain keeps refusing, with the `Ownership` reason and the plain-words reason naming ufw, firewalld, iptables or an unrecognized manager (hand-made and real captures) | Passed | `cargo test -p manyfw-core --locked --offline names_the_manager`; `cargo test -p manyfw --locked --offline plain_words` |
 | The same refusal on the UFW and firewalld guests | NotApplicable | run 51608494230 showed the `Ownership` reasons; the new text has no KVM run |
 
+## Second hosted KVM run (51624455707, 82b23b4): next-hop object routes
+
+Unit evidence only, with hand-built route messages; no guest has run this.
+
+| Scenario | Status | Evidence |
+| --- | --- | --- |
+| An IPv4 or IPv6 default route with `RTA_NH_ID`, gateway and output interface is complete and reads as the same route without the ID | Passed | `cargo test -p manyfw-linux --locked --offline states_its_next_hop` |
+| `RTA_NH_ID` without `RTA_OIF` (compat mode off) is partial and says the next hop is not stated | Passed | `cargo test -p manyfw-linux --locked --offline states_no_next_hop` |
+| With `RTA_NH_ID`, a group (`RTA_MULTIPATH`), encapsulation and `RTA_VIA` stay partial | Passed | `cargo test -p manyfw-linux --locked --offline keeps_every_other_gap` |
+| A blackhole, unreachable, prohibit or throw route with `RTA_NH_ID` reads as without it | Passed | `cargo test -p manyfw-linux --locked --offline discarding_route` |
+| The Debian 13 guest (systemd-networkd RA default route through a nexthop object) is complete and plannable | NotApplicable | no KVM run yet |

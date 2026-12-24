@@ -1896,3 +1896,28 @@ alone, including its modelled limits, on the path that decides whether the host
 stays reachable. It needs a separate reviewed change. Until then section 6's
 UFW and firewalld apply scenarios can only assert the refusal.
 
+### 2026-12-24: a route through a nexthop object that states its next hop (#67, #69)
+
+The second hosted KVM run (51624455707, 82b23b4) named why every Apply on the
+Debian 13 guest refused: `route ::/0 table 254 type Unicast (IPv6): attribute
+RTA_NH_ID (30)`. systemd-networkd installs the router-advertisement default
+route through a nexthop object, the normal case on current systemd hosts.
+
+In Linux v6.12 (`rt6_fill_node` in `net/ipv6/route.c`; `fib_dump_info` and
+`fib_nexthop_info` in `net/ipv4/fib_semantics.c`) such a record carries
+`RTA_NH_ID`, typed `blackhole` for a blackhole nexthop, and only while
+`net.ipv4.nexthop_compat_mode` is on (the default) also the next hop:
+`RTA_GATEWAY` or `RTA_VIA`, `RTA_OIF` and any encapsulation for one next hop,
+`RTA_MULTIPATH` for a group.
+
+**Decision.** `RTA_NH_ID` does not mark a route partial when the record has
+`RTA_OIF` with a non-zero index, or its type discards or passes on. Every
+other attribute keeps its treatment, so groups, gateways of another family and
+encapsulation stay partial. Without `RTA_OIF` any other type stays partial.
+The sysctl is not read: each record says what it states. No consumer reads
+the ID, and the local sources and local delivery come from type, table and
+destination alone.
+
+**Not proven.** The kernel behaviour is read from its source and the rule is
+tested on hand-built messages; no KVM run has it.
+

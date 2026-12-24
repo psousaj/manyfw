@@ -6556,11 +6556,15 @@ fn select_recovery_supervisor(
     }
 }
 
+/// The child's output is captured and dropped: `rc-service <name> status`
+/// prints a status line, which must not reach this command's own stdout,
+/// where the report is JSON.
 fn command_succeeds(program: &str, args: &[&str]) -> bool {
     Command::new(program)
         .args(args)
-        .status()
-        .is_ok_and(|status| status.success())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 fn recovery_supervisor_ready() -> bool {

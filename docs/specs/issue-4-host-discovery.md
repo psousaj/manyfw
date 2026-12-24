@@ -138,8 +138,9 @@ it:
 
 Still partial (the record is kept and the dimension marked partial), since a
 record cannot state the path and the CLI would show it as `direct` or
-misplace it: multipath next hops (`RTA_MULTIPATH`), next-hop objects
-(`RTA_NH_ID`), a gateway of another family (`RTA_VIA`), lightweight-tunnel
+misplace it: multipath next hops (`RTA_MULTIPATH`), a next-hop object
+whose next hop the record does not state (`RTA_NH_ID` without `RTA_OIF`, see
+[below](#next-hop-objects-after-the-second-hosted-run-2026-12-24)), a gateway of another family (`RTA_VIA`), lightweight-tunnel
 encapsulation, MPLS destinations, a source prefix (`RTA_SRC` or a non-zero
 source prefix length), a TOS selector, route-get selectors (input
 interface, mark, UID, ports, protocol, flow label), realms,
@@ -182,7 +183,7 @@ IPv6, preference and cache information: all represented or ignored above.
 
 | Attribute | Decision: partial because |
 | --- | --- |
-| `RTA_MULTIPATH`, `RTA_NH_ID` | the gateways, interfaces or a blackhole are outside the record |
+| `RTA_MULTIPATH`, `RTA_NH_ID` | the gateways, interfaces or a blackhole are outside the record (`RTA_NH_ID`: see below) |
 | `RTA_VIA` | the gateway is of another family |
 | `RTA_ENCAP`, `RTA_ENCAP_TYPE` | encapsulation can make this host consume or rewrite a packet of a route that is not `local` (seg6local, ILA) |
 | `RTA_NEWDST` | it rewrites the destination label |
@@ -190,6 +191,16 @@ IPv6, preference and cache information: all represented or ignored above.
 | `RTA_FLOW` (realm) | a classification tag that does not change delivery, but never on a route unless configured, and foreign rules can match it |
 | `RTA_TTL_PROPAGATE`, `RTA_MFC_STATS`, `RTA_PAD` | MPLS, multicast forwarding and padding: not on these dumps |
 | anything else | unknown |
+
+### Next-hop objects, after the second hosted run (2026-12-24)
+
+`RTA_NH_ID` no longer marks a route partial by itself when the record states
+its next hop (`RTA_OIF` with a non-zero index), or when the route type is
+`blackhole`, `unreachable`, `prohibit` or `throw`, which need none. The
+record's other attributes are judged as on any route, so `RTA_MULTIPATH` (a
+group), `RTA_VIA` and `RTA_ENCAP*` stay partial. `NetworkRoute` does not carry
+the ID and no consumer reads it. See
+[ADR-0007](../adr/0007-host-enforcement.md).
 
 ## Testing Decisions
 

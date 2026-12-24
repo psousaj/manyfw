@@ -698,6 +698,23 @@ pub(crate) fn map_route(
             message.header.source_prefix_length
         ));
     }
+    // A route through a nexthop object states its next hop itself only while
+    // `net.ipv4.nexthop_compat_mode` expands it into the record: `RTA_OIF`
+    // (with the gateway and encapsulation) for one next hop, `RTA_MULTIPATH`
+    // for a group, which is partial by its own name. A route that discards or
+    // passes on needs none.
+    let next_hop_stated_or_unused = matches!(
+        message.header.kind,
+        KernelRouteType::BlackHole
+            | KernelRouteType::Unreachable
+            | KernelRouteType::Prohibit
+            | KernelRouteType::Throw
+    ) || message.attributes.iter().any(|attribute| {
+        matches!(
+            attribute,
+            RouteAttribute::Oif(1..) | RouteAttribute::MultiPath(_)
+        )
+    });
     for attribute in message.attributes {
         match attribute {
             RouteAttribute::Destination(value) => {
@@ -723,6 +740,13 @@ pub(crate) fn map_route(
             }
             RouteAttribute::Table(value) => table = Some(value),
             RouteAttribute::Priority(value) => metric = Some(value),
+            // The ID names no path of its own and no consumer reads it.
+            RouteAttribute::NhId(_) if next_hop_stated_or_unused => {}
+            RouteAttribute::NhId(_) => gaps.push(format!(
+                "attribute RTA_NH_ID ({}) without RTA_OIF: the next hop is not stated in the \
+                 record (see net.ipv4.nexthop_compat_mode)",
+                attribute.kind()
+            )),
             // Never change the destination, table, type, gateway, output
             // interface or metric the record states, so no consumer's
             // decision depends on them (the soundness argument per attribute
@@ -739,7 +763,7 @@ pub(crate) fn map_route(
             | RouteAttribute::MulticastExpires(_)
             | RouteAttribute::Metrics(_) => {}
             // Every other attribute selects a path the record cannot state
-            // (multipath next hops, next-hop objects, a gateway of another
+            // (multipath next hops, a gateway of another
             // family, encapsulation, MPLS, a source prefix) or is a route-get
             // selector, a realm, multicast-forwarding statistics, or unknown:
             // the record is kept and its dimension marked partial. None of
