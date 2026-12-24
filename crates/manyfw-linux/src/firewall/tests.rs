@@ -4503,3 +4503,82 @@ fn a_capture_records_that_the_xtables_tools_are_absent() {
         CapabilityState::Unknown
     );
 }
+
+/// UFW's `rt` drop and `hl` accepts are read (ADR-0007, owner decision
+/// 2026-12-24) as undecided matches: the ruleset is fully read, and no rule of
+/// theirs counts as unconditional or as not matching, options or not.
+/// `recent` keeps being unread.
+#[test]
+fn rt_and_hl_are_undecided_matches_and_recent_stays_unread() {
+    use manyfw_core::backend::{Condition, ForeignRuleset, RuleItem, Statement};
+    let ruleset = |rules: &str| ForeignRuleset {
+        statements_observed: true,
+        chains: structured::legacy_chains(
+            &format!("*filter\n:INPUT ACCEPT [0:0]\n{rules}COMMIT\n"),
+            manyfw_core::backend::AddressFamily::Ipv6,
+        )
+        .expect("the dump parses"),
+        ..ForeignRuleset::default()
+    };
+    let read = ruleset(
+        "-A INPUT -m rt --rt-type 0 -j DROP\n-A INPUT -p ipv6-icmp -m hl --hl-eq 255 -j ACCEPT\n-A INPUT -m rt -j ACCEPT\n-A INPUT -m hl ! --hl-eq 1 -j DROP\n",
+    );
+    assert!(read.fully_read(), "{:?}", read.unreadable_statements());
+    let rules = &read.chains[0].rules;
+    assert_eq!(rules.len(), 4);
+    for (rule, verdict) in rules.iter().zip([
+        Statement::Drop,
+        Statement::Accept,
+        Statement::Accept,
+        Statement::Drop,
+    ]) {
+        assert!(
+            rule.items.iter().any(|item| matches!(
+                item,
+                RuleItem::Match(Condition::Opaque { detail })
+                    if detail.starts_with("xt match rt") || detail.starts_with("xt match hl")
+            )),
+            "{rule:?}"
+        );
+        assert_eq!(rule.items.last(), Some(&RuleItem::Statement(verdict)));
+    }
+    assert!(!ruleset("-A INPUT -m recent --set --name DEFAULT --rsource\n").fully_read());
+}
+
+/// A `set` or `map` statement may end rule evaluation (its embedded limit is
+/// exceeded, or the element cannot be added), so what follows it in the rule
+/// is conditional: read as an undecided match, never as a no-op (audit M1).
+#[test]
+fn set_and_map_statements_are_undecided_matches() {
+    use manyfw_core::backend::{Condition, RuleItem, Statement};
+    use serde_json::json;
+    let limit = json!([{"limit": {"rate": 3, "burst": 5, "per": "minute"}}]);
+    for statement in [
+        json!({"set": {"op": "add", "elem": {"payload": {"protocol": "ip", "field": "saddr"}}, "set": "@ssh", "stmt": limit}}),
+        json!({"set": {"op": "update", "elem": {"payload": {"protocol": "ip", "field": "saddr"}}, "set": "@ssh"}}),
+        json!({"set": {"op": "delete", "elem": {"payload": {"protocol": "ip", "field": "saddr"}}, "set": "@ssh"}}),
+        json!({"map": {"op": "add", "elem": {"payload": {"protocol": "ip", "field": "saddr"}}, "data": 1, "map": "@seen"}}),
+    ] {
+        let listing = json!({"nftables": [
+            {"table": {"family": "inet", "name": "site"}},
+            {"chain": {"family": "inet", "table": "site", "name": "input", "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}},
+            {"rule": {"family": "inet", "table": "site", "chain": "input", "handle": 2, "expr": [statement, {"accept": null}]}}
+        ]});
+        let ruleset = nft_foreign_ruleset(&listing, &IptablesNftDumps::default());
+        assert!(
+            ruleset.fully_read(),
+            "{:?}",
+            ruleset.unreadable_statements()
+        );
+        let items = &ruleset.chains[0].rules[0].items;
+        assert!(
+            matches!(&items[0], RuleItem::Match(Condition::Opaque { detail }) if detail.starts_with("nft ")),
+            "{statement}: {items:?}"
+        );
+        assert_eq!(
+            items[1],
+            RuleItem::Statement(Statement::Accept),
+            "{statement}"
+        );
+    }
+}

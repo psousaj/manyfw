@@ -1633,6 +1633,35 @@ fn validate_foreign_rules_with_delivery(
     if let Some(refusal) = conflicts.refusal() {
         return Err(backend_error(&refusal));
     }
+    // The planner's decision on foreign FORWARD chains before ManyFW's.
+    if let Some(obstacle) =
+        manyfw_core::backend::foreign_forward_obstacle(planned_operations, &structured)
+    {
+        return Err(backend_error(&format!(
+            "{obstacle}; resolve it in its owning tool, then rediscover, re-plan, bind, and Apply"
+        )));
+    }
+    // The planner's decision on this host's foreign INPUT chains, repeated on
+    // the live listing (ADR-0007, owner decision 2026-12-24). Schema v2 plans
+    // only (they carry INPUT connection state): schema v1 is planned beside
+    // none, and its live admission is unchanged.
+    let v2_input = planned_operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PlanOperation::ConnectionState {
+                path: manyfw_core::backend::PacketPath::Input,
+                ..
+            }
+        )
+    });
+    if let Some(obstacle) = v2_input
+        .then(|| manyfw_core::backend::foreign_input_obstacle(&structured))
+        .flatten()
+    {
+        return Err(backend_error(&format!(
+            "another manager's INPUT chain cannot stand beside ManyFW's: {obstacle}; resolve it in its owning tool, then rediscover, re-plan, bind, and Apply"
+        )));
+    }
     Ok(())
 }
 
@@ -6736,6 +6765,8 @@ fn reject_forward_allow(operation: &PlanOperation) -> TxResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod coexistence_tests;
 #[cfg(test)]
 mod conflict_fixtures;
 #[cfg(test)]

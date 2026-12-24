@@ -25,8 +25,8 @@ macro_rules! file {
     };
 }
 
-pub(super) struct Shape {
-    pub(super) name: &'static str,
+pub(crate) struct Shape {
+    pub(crate) name: &'static str,
     ruleset: &'static str,
     save_v4: &'static str,
     save_v6: &'static str,
@@ -57,7 +57,7 @@ macro_rules! shape {
     };
 }
 
-pub(super) const SHAPES: [Shape; 6] = [
+pub(crate) const SHAPES: [Shape; 6] = [
     shape!("docker-iptables-published"),
     shape!("docker-nftables-published"),
     shape!("firewalld-with-docker-iptables"),
@@ -68,7 +68,7 @@ pub(super) const SHAPES: [Shape; 6] = [
 
 /// The capture a `capture_firewall` of that host reads, as the harness
 /// producers' own tests assemble it.
-pub(super) fn captured_shape(shape: &Shape) -> CapturedFirewall {
+pub(crate) fn captured_shape(shape: &Shape) -> CapturedFirewall {
     let version = |program: &str| {
         shape
             .versions
@@ -172,6 +172,7 @@ pub(crate) struct Fake {
     pub(super) captured: Result<CapturedFirewall, ObserveError>,
     pub(super) probe: Result<(), ObserveError>,
     pub(crate) docker: manyfw_core::docker::DockerDiscoveryResult,
+    pub(crate) host: manyfw_core::host::HostNetworkObservation,
 }
 
 impl Fake {
@@ -189,6 +190,7 @@ impl Fake {
             captured: Ok(captured),
             probe: Ok(()),
             docker: manyfw_core::fixtures::docker_result(),
+            host: manyfw_core::fixtures::host_observation(),
         }
     }
 
@@ -231,7 +233,7 @@ impl ObserveSources for Fake {
 
     fn host(&self) -> manyfw_core::host::HostNetworkObservation {
         self.call("host");
-        manyfw_core::fixtures::host_observation()
+        self.host.clone()
     }
 }
 

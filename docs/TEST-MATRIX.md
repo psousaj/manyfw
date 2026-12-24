@@ -1826,8 +1826,8 @@ undecodable-message and partial-route diagnostics were not provoked in a guest.
 | Every condition that marks a route partial names itself; details are bounded and become host diagnostics, as does an absent interface | Passed | `cargo test -p manyfw-linux --locked --offline says_why`; `... route_details`; `cargo test -p manyfw-core --locked --offline partial_source_details` |
 | The planner's incomplete-dimension refusal names each limitation kind and the trigger, bounded | Passed | `cargo test -p manyfw-core --locked --offline names_the_kind` |
 | The Debian 13 guest's partial-route trigger | NotApplicable | named by run 51624455707: `RTA_NH_ID` (see the next section) |
-| A foreign INPUT base chain keeps refusing, with the `Ownership` reason and the plain-words reason naming ufw, firewalld, iptables or an unrecognized manager (hand-made and real captures) | Passed | `cargo test -p manyfw-core --locked --offline names_the_manager`; `cargo test -p manyfw --locked --offline plain_words` |
-| The same refusal on the UFW and firewalld guests | Passed | run 51624455707: `manager_apply_refused_foreign_input`, which requires the `Ownership` reason and the new text; the `ufw` job succeeded, and the failed `firewalld` job recorded the scenario `Passed`. Both shards passed in KVM run 51643647738 |
+| Where a foreign INPUT base chain still refuses, the reasons name ufw, firewalld, iptables or an unrecognized manager and why. The unconditional refusal this row recorded was lifted on 2026-12-24 ([below](#one-step-apply-beside-another-managers-input-chain-adr-0007-2026-12-24)) | Passed | `cargo test -p manyfw-core --locked --offline names_the_manager` |
+| The unconditional refusal on the UFW and firewalld guests (behavior before 2026-12-24) | Passed | run 51624455707: `manager_apply_refused_foreign_input`, which requires the `Ownership` reason and the new text; the `ufw` job succeeded, and the failed `firewalld` job recorded the scenario `Passed`. Both shards passed in KVM run 51643647738 |
 
 ## Second hosted KVM run (51624455707, 82b23b4): next-hop object routes
 
@@ -1841,3 +1841,30 @@ is guest evidence.
 | With `RTA_NH_ID`, a group (`RTA_MULTIPATH`), encapsulation and `RTA_VIA` stay partial | Passed | `cargo test -p manyfw-linux --locked --offline keeps_every_other_gap` |
 | A blackhole, unreachable, prohibit or throw route with `RTA_NH_ID` reads as without it | Passed | `cargo test -p manyfw-linux --locked --offline discarding_route` |
 | The Debian 13 guest (systemd-networkd RA default route through a nexthop object) is complete and plannable | Passed | KVM run 51643647738: `debian_kernel_and_nft_versions` (the IPv6 default route has an `nhid`; `apply --dry-run` accepted) and the `debian` shard applied. Groups, encapsulation, `RTA_VIA` and compat mode off stay unit evidence |
+
+## One-step Apply beside another manager's INPUT chain (ADR-0007, 2026-12-24)
+
+Unit and fixture evidence only. **No KVM scenario has run.** One independent
+source-review audit of `431d4dc..7931709` found no fail-open path in the
+exemption; its findings are repaired or recorded
+([ADR-0007](adr/0007-host-enforcement.md)), and the repairs are not re-audited.
+The `manager_apply_refused_foreign_input` scenario of the `vps-host` suite
+still asserts the lifted refusal.
+
+| Scenario | Status | Evidence |
+| --- | --- | --- |
+| An IPv4 SSH allow with a deny default plans, passes the live admission and names the manager: captured UFW and firewalld listings (with and without ManyFW's table), built iptables-nft and hand-written listings | Passed | `cargo test -p manyfw --locked --offline coexistence` |
+| Refused: a shadowed allow, an IPv6 allow on UFW and on firewalld, an unread statement, a chain at or before -300, schema v1 | Passed | `cargo test -p manyfw --locked --offline coexistence` |
+| Refused: no owned-table scope, statements not observed, unanalysable listing objects, an unknown priority | Passed | `cargo test -p manyfw-core --locked --offline stood_beside` |
+| The live admission refuses a foreign ruleset changed to conflict, to unread, or to a chain before ManyFW's | Passed | `cargo test -p manyfw --locked --offline live_admission_refuses` |
+| The boot-restore admission accepts the unchanged UFW host and refuses once UFW no longer accepts the allowed port | Passed | `cargo test -p manyfw --locked --offline boot_admission_beside` |
+| `rt` and `hl` are read as undecided; `recent` stays unread | Passed | `cargo test -p manyfw-linux --locked --offline rt_and_hl` |
+| A `set` or `map` update is undecided: the accept behind it is a possible conflict, and a redirect behind it is still seen by a FORWARD deny | Passed | `cargo test -p manyfw-linux --locked --offline set_and_map`; `cargo test -p manyfw --locked --offline behind_a_set_update` |
+| A foreign redirect or local DNAT into an allowed port warns (firewalld forward-port hand-made on the captured listing); one to a closed port does not; the notice wording | Passed | `cargo test -p manyfw --locked --offline warned_about`; `... claims_no_more` |
+| One deny ahead of UFW's accept, and fail2ban's table with or without a ban, refuse the whole boot restore; a deny behind the accept does not | Passed | `cargo test -p manyfw --locked --offline narrow_foreign_deny` |
+| FORWARD allow and deny, OUTPUT deny, srcnat, redirect and dnat on the captured UFW and firewalld hosts | Passed | `cargo test -p manyfw --locked --offline forward_output_and_nat` |
+| A foreign FORWARD chain at or before -300 refuses a v2 FORWARD deny or deny default, at planning and live | Passed | `cargo test -p manyfw --locked --offline foreign_forward_chain` |
+| iptables-legacy INPUT rules are named; a `ufw limit` ruleset (hand-made from ufw's output) is refused; `mangle` and `nat` INPUT chains; `inet` input at -310; netfilter-persistent with both families | Passed | `cargo test -p manyfw --locked --offline coexistence` |
+| Apply, confirm and a new SSH connection beside UFW, firewalld and netfilter-persistent | NotRun | not yet executed (KVM) |
+| Refusal of a shadowed allow and of an unread rule on those guests | NotRun | not yet executed (KVM) |
+| Boot restore, `status` and `disable` beside those managers, the manager's ruleset unchanged | NotRun | not yet executed (KVM) |

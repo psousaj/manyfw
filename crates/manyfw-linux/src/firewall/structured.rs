@@ -32,7 +32,10 @@ pub struct IptablesNftDumps {
 /// `addrtype`, `conntrack`, `state`, `comment`, `limit`, and `mark` never set
 /// hotdrop; `tcp`, `udp`, `icmp`, `icmp6`, and `multiport` set it only for a
 /// truncated or malformed transport header, which conntrack classifies as
-/// invalid (outside the analysed connection states).
+/// invalid (outside the analysed connection states). `rt` likewise sets it
+/// only for a malformed or truncated IPv6 extension header, and `hl` never
+/// (ADR-0007, owner decision 2026-12-24: UFW's default IPv6 rules use both).
+/// Each is undecided, never "does not match".
 const READ_ONLY_XT_MATCHES: &[&str] = &[
     "tcp",
     "udp",
@@ -45,6 +48,8 @@ const READ_ONLY_XT_MATCHES: &[&str] = &[
     "comment",
     "limit",
     "mark",
+    "rt",
+    "hl",
 ];
 
 /// Tables the iptables-nft frontend creates.
@@ -274,9 +279,16 @@ fn nft_rule_items(
                 items.extend(nft_match(value));
                 continue;
             }
-            // Counting, logging, and set or map updates leave the packet,
-            // its verdict, and evaluation order as they are.
-            "counter" | "log" | "set" | "map" => continue,
+            // Counting and logging leave the packet, its verdict, and
+            // evaluation order as they are.
+            "counter" | "log" => continue,
+            // A set or map update may end the rule here (its embedded limit
+            // is exceeded, or the element cannot be added), so what follows
+            // it is conditional: undecided, never a no-op.
+            "set" | "map" => {
+                items.push(opaque(format!("nft {key} statement")));
+                continue;
+            }
             "limit" | "quota" | "meter" | "connlimit" => {
                 items.push(opaque(key));
                 continue;
@@ -990,7 +1002,8 @@ fn save_rule_items(
                     items.push(unknown(format!("xt match {extension}")));
                     return Some((chain?, items));
                 }
-                if matches!(extension, "limit" | "mark") {
+                // Undecided as a whole, options or not.
+                if matches!(extension, "limit" | "mark" | "rt" | "hl") {
                     module_items.push(opaque(format!("xt match {extension}")));
                 }
                 module = Some(extension.to_owned());
@@ -1008,7 +1021,7 @@ fn save_rule_items(
         }
         if let Some(extension) = module.as_deref() {
             let item = match (extension, name) {
-                ("comment", "--comment") | ("limit" | "mark", _) => None,
+                ("comment", "--comment") | ("limit" | "mark" | "rt" | "hl", _) => None,
                 ("tcp" | "udp", "--dport" | "--destination-port")
                 | ("multiport", "--dports" | "--destination-ports") => {
                     Some(RuleItem::Match(Condition::DestinationPort {

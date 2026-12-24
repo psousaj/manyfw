@@ -570,6 +570,176 @@ fn boot_admission_refuses_a_host_whose_foreign_state_invalidates_the_plan() {
     admit(&plan, &own_hook).expect_err("ownership is refused");
 }
 
+/// Beside another manager's INPUT chain the boot restore admits what Apply
+/// admitted, and refuses once that manager's rules shadow an allow (ADR-0007,
+/// owner decision 2026-12-24).
+#[test]
+fn boot_admission_beside_a_foreign_input_chain_follows_the_live_ruleset() {
+    use super::super::coexistence_tests::shape;
+    use crate::observe::tests::Fake;
+    let host = || shape("ufw-with-docker-iptables");
+    let policy = |port: u16| {
+        manyfw_core::parse_and_normalize(&format!(
+            "version = 2\ndefault_action = \"deny\"\n\n[[rules]]\nid = \"ssh\"\nsource = \"cidr:0.0.0.0/0\"\ndestination = \"host:self\"\nprotocol = \"tcp\"\nports = [{port}]\naction = \"allow\"\npriority = 10\n"
+        ))
+        .unwrap()
+        .policy
+    };
+    let mut fake = Fake::new(host());
+    fake.docker.networks = Some(manyfw_core::docker::NetworkDiscovery {
+        outcome: manyfw_core::docker::CollectionOutcome::Complete,
+        networks: Vec::new(),
+    });
+    let bytes = crate::policy_bundle_bytes(&fake, policy(22)).unwrap();
+    let (bundle, binding) = crate::parse_apply_bundle(&bytes).unwrap();
+    let plan =
+        crate::bound_transaction_plan(&bundle, &binding, "mfw-co".into(), "fp".into(), 60).unwrap();
+    let admit = |plan: &TransactionPlan, captured: &manyfw_linux::CapturedFirewall| {
+        let sources = manyfw_core::backend::LocalSources::from(vec![
+            "127.0.0.0/8".parse().unwrap(),
+            "::1/128".parse().unwrap(),
+        ]);
+        admit_ruleset(
+            plan,
+            &captured.listing().unwrap(),
+            &captured.legacy(),
+            &captured.dumps(),
+            sources.clone(),
+            sources,
+            &[],
+        )
+    };
+    admit(&plan, &host()).expect("the unchanged host is restored");
+    // UFW no longer accepts port 22.
+    let mut changed = host();
+    for key in ["iptables-save", "nft"] {
+        let text = String::from_utf8(changed.outputs[key].clone()).unwrap();
+        let replaced = if key == "nft" {
+            let mut listing: Value = serde_json::from_str(&text).unwrap();
+            let rules = listing["nftables"].as_array_mut().unwrap();
+            let before = rules.len();
+            rules.retain(|entry| entry["rule"]["chain"] != json!("ufw-user-input"));
+            assert!(rules.len() < before);
+            serde_json::to_string(&listing).unwrap()
+        } else {
+            text.lines()
+                .filter(|line| !line.contains("-A ufw-user-input "))
+                .flat_map(|line| [line, "\n"])
+                .collect::<String>()
+        };
+        changed.outputs.insert(key.into(), replaced.into_bytes());
+    }
+    let refused = admit(&plan, &changed).unwrap_err().to_string();
+    assert!(
+        refused.contains("allow rule ssh conflicts with"),
+        "{refused}"
+    );
+}
+
+/// Audit M3, today's behaviour, pinned so that a change is deliberate: one
+/// narrow foreign deny inside an allow's source range, ahead of UFW's accept
+/// (`ufw insert 1 deny from 203.0.113.9`, or `ufw prepend`), refuses the
+/// whole boot restore. The same deny appended behind the accept
+/// (`ufw deny from`) never sees the allowed port and changes nothing.
+/// fail2ban's nftables table refuses too.
+#[test]
+fn a_narrow_foreign_deny_ahead_of_the_accept_refuses_the_whole_boot_restore() {
+    use super::super::coexistence_tests::{accepted, live, shape, ssh};
+    let host = || shape("ufw-with-docker-iptables");
+    let (_, plan) = accepted(host(), &ssh(22));
+    let banned = |first: bool| {
+        let mut captured = host();
+        let mut listing: Value = serde_json::from_slice(&captured.outputs["nft"]).unwrap();
+        let entries = listing["nftables"].as_array_mut().unwrap();
+        let chain = entries
+            .iter()
+            .position(|entry| {
+                entry["rule"]["family"] == json!("ip")
+                    && entry["rule"]["chain"] == json!("ufw-user-input")
+            })
+            .unwrap();
+        entries.insert(
+            if first { chain } else { chain + 1 },
+            json!({"rule": {"family": "ip", "table": "filter", "chain": "ufw-user-input",
+            "handle": 901, "expr": [
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}},
+                           "right": "203.0.113.9"}},
+                {"counter": {"packets": 0, "bytes": 0}},
+                {"drop": null}
+            ]}}),
+        );
+        captured
+            .outputs
+            .insert("nft".into(), serde_json::to_vec(&listing).unwrap());
+        let save = String::from_utf8(captured.outputs["iptables-save"].clone()).unwrap();
+        let accept = "[4:176] -A ufw-user-input -p tcp -m tcp --dport 22 -j ACCEPT\n";
+        let deny = "[0:0] -A ufw-user-input -s 203.0.113.9/32 -j DROP\n";
+        assert!(save.contains(accept));
+        let ordered = if first {
+            format!("{deny}{accept}")
+        } else {
+            format!("{accept}{deny}")
+        };
+        captured.outputs.insert(
+            "iptables-save".into(),
+            save.replace(accept, &ordered).into_bytes(),
+        );
+        captured
+    };
+    // fail2ban's nftables action: its own table ahead of priority 0, a
+    // reject of a named set that holds the banned addresses.
+    let fail2ban = |elements: &[&str]| {
+        let mut captured = host();
+        let mut listing: Value = serde_json::from_slice(&captured.outputs["nft"]).unwrap();
+        listing["nftables"].as_array_mut().unwrap().extend([
+            json!({"table": {"family": "inet", "name": "f2b-table"}}),
+            json!({"set": {"family": "inet", "table": "f2b-table", "name": "addr-set-sshd",
+                "type": "ipv4_addr", "elem": elements}}),
+            json!({"chain": {"family": "inet", "table": "f2b-table", "name": "f2b-chain",
+                "type": "filter", "hook": "input", "prio": -1, "policy": "accept"}}),
+            json!({"rule": {"family": "inet", "table": "f2b-table", "chain": "f2b-chain",
+            "handle": 3, "expr": [
+                {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}},
+                           "right": 22}},
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}},
+                           "right": "@addr-set-sshd"}},
+                {"reject": {"type": "icmp", "expr": "port-unreachable"}}
+            ]}}),
+        ]);
+        captured
+            .outputs
+            .insert("nft".into(), serde_json::to_vec(&listing).unwrap());
+        captured
+    };
+    let admit = |captured: &manyfw_linux::CapturedFirewall| {
+        let sources = manyfw_core::backend::LocalSources::from(vec![
+            "127.0.0.0/8".parse().unwrap(),
+            "::1/128".parse().unwrap(),
+        ]);
+        admit_ruleset(
+            &plan,
+            &captured.listing().unwrap(),
+            &captured.legacy(),
+            &captured.dumps(),
+            sources.clone(),
+            sources,
+            &[],
+        )
+    };
+    // The set is not read element by element: once fail2ban's table exists,
+    // with a ban or after it expired, the reject stays a possible conflict.
+    for captured in [banned(true), fail2ban(&["203.0.113.9"]), fail2ban(&[])] {
+        let refused = admit(&captured).unwrap_err().to_string();
+        assert!(
+            refused.contains("allow rule ssh") && refused.contains("conflict"),
+            "{refused}"
+        );
+        // Apply's and `status`' admission reads it the same way.
+        live(&plan, &captured).unwrap_err();
+    }
+    admit(&banned(false)).expect("a deny behind the accept leaves port 22 open");
+}
+
 /// What `enable` records when it newly enables the restore without running
 /// it, so that `status` does not call that boot unrestored.
 #[test]

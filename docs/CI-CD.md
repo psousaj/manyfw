@@ -300,8 +300,11 @@ plan is `tests/integration/kvm/lib/vps_host_shards.py`, described in the
 it alone with
 `gh workflow run compatibility.yml --ref <branch> -f kvm_suites=vps-host`.
 
-The `ufw`, `firewalld` and `persistent` shards require the documented refusal of
-the one-step Apply beside another manager's INPUT chain, not a successful one.
+The `ufw`, `firewalld` and `persistent` shards require the refusal of the
+one-step Apply beside another manager's INPUT chain that was lifted on
+2026-12-24 ([ADR-0007](adr/0007-host-enforcement.md)). Their
+`manager_apply_refused_foreign_input` scenario is out of date until it is
+replaced, and is expected to fail.
 
 Each shard uploads `kvm-evidence-vps-host-<shard>-<sha>`. The
 `kvm-vps-host-evidence` job downloads them all and runs

@@ -112,10 +112,10 @@ What remains: a packet is judged within one traversal of the hooks and the
 destination route type comes from the local routing table, so re-injection
 (veth pairs between VRFs), VRF devices, and local delivery through routes
 outside the local table are outside the model; undecided matches (`ct
-status`, `fib` reverse-path checks, marks, set lookups, output interfaces)
-and unverified extensions (`rt`, `hl`, `recent`, `hashlimit`) leave a drop behind
-them a possible conflict, which refuses every IPv6 allow on a default UFW or
-firewalld host; without a correlating iptables-nft dump xtables rules are
+status`, `fib` reverse-path checks, marks, set lookups, output interfaces,
+and the xtables `rt` and `hl` matches) and unread extensions (`recent`,
+`hashlimit`) leave a drop behind them a possible conflict, which refuses every
+IPv6 allow on a default UFW or firewalld host; without a correlating iptables-nft dump xtables rules are
 unknown; an allow that names no destination address (`host:self`) is delivered to this
 host, so a foreign drop that requires a destination address outside this
 host's deliverable set (its addresses, local, broadcast, anycast and AnyIP
@@ -259,7 +259,7 @@ above relaxes it for no other rule than the ones that never read identities).
 - Restrict Tailscale traffic using verified ingress interface (and optional peer identity in a future integration), not solely the shared CGNAT range `100.64.0.0/10`.
 - IPv4 and IPv6, host-network containers, routed traffic, NAT and proxies must be accounted for.
 - An audit finding describes observable policy and potential exposure, not a guaranteed internet reachability test.
-- Named limit (pre-existing): an INPUT deny (schema v1, or v2 to a `cidr:` destination this host delivers locally) is decided after PREROUTING, so a foreign `redirect` (or `dnat` to a local address) of the denied traffic to another local port can deliver it to that port's listener. Only schema v2 FORWARD denies to `cidr:`/`zone:` destinations are analysed for, and refused under, such translations; resolve them in their owning tool.
+- Named limit (pre-existing): an INPUT deny (schema v1, or v2 to a `cidr:` destination this host delivers locally) **and the INPUT deny default** are decided after PREROUTING, on the rewritten connection. A foreign `redirect` (or `dnat` to a local address) of denied traffic to another local port can deliver it to that port's listener, and one to a port the policy allows keeps the original port reachable, from the sources that port is allowed from. A plan warns (`redirected traffic reaches an allowed port: ...`) when a readable one reaches an INPUT allow; it does not refuse. Only schema v2 FORWARD denies to `cidr:`/`zone:` destinations are analysed for, and refused under, such translations; resolve them in their owning tool.
 - OUTPUT rules (schema v2) match the destination a local process addressed: traffic this host delivers to itself leaves through `lo` and is never decided by them (a published container port reached on a local address included), a translation after ManyFW's output chain changes where a packet goes but not what a rule matched, and a new deny does not cut established connections (ManyFW never flushes conntrack). An OUTPUT deny that may cut DNS, NTP, or package pulls is a warning, never a refusal; recovery needs no network.
 - ManyFW's NAT (schema v2) does not cut existing connections: a rollback or a later Apply removes a translation for new connections only, and a connection already translated keeps its conntrack mapping until it ends (ManyFW never flushes conntrack). A srcnat entry whose match covers this host's own connections (no input interface named; a source of `any` or holding a host address) rewrites their source too, management connections included: a typed plan warning, never a refusal.
 - ManyFW's NAT (schema v2) runs first: a foreign translation of the same connection added after Apply in a later chain is shadowed by it (the kernel keeps a connection's first NAT mapping; KVM scenario `v2_nat_first_mapping_wins`); a foreign nat chain added after Apply at or before ManyFW's priority (-110, 90) would take or race the mapping instead. Apply refuses both shapes, but once added later only a later plan or `status` reports them. A derived accept admits only connections ManyFW's dstnat chain translated; NAT of locally generated traffic is out of scope. Overlapping own dstnat entries are refused, because the earlier one diverts part of the later one's traffic.
@@ -381,6 +381,11 @@ deadline.
 
 What this does **not** cover:
 
+- **Another manager's rules.** The simulation judges ManyFW's own chains. Beside
+  another manager's INPUT chain it says nothing about that manager's verdict: a
+  drop there is refused by the conflict analysis only for traffic the policy
+  allows. The backstop is the confirmation over a new connection and the
+  deadline rollback.
 - **Relays with their own address.** The check sees the socket an ancestor
   process holds, not the path behind it. A relay in a container or another
   network namespace on this host, or on another machine (a jump host, a VPN
@@ -495,12 +500,41 @@ may care about:
 - **Lockout protection is narrow.** It judges the connection this command runs
   over and ManyFW's own chains, nothing else; its limits are listed in
   [Remote-management lockout protection](#remote-management-lockout-protection).
-- **No one-step Apply beside another INPUT filter.** On a host where UFW,
-  firewalld, iptables-nft or your own ruleset has an nftables base chain on the
-  INPUT hook, the plan is blocked and nothing is changed
-  ([preconditions](SPECIFICATION.md#cli-contract)). Relaxing this would rest
-  INPUT safety on the conflict analysis and its live repeat alone; it is an
-  open owner decision (ADR-0007, note of 2026-12-24).
+- **One-step Apply beside another manager's INPUT chain** (UFW, firewalld,
+  iptables-nft or your own ruleset; owner decision, 2026-12-24, ADR-0007). This
+  has **no KVM evidence yet**. One independent source-review audit of
+  `431d4dc..7931709` found no fail-open path in the exemption; its findings are
+  repaired or recorded in ADR-0007, and the repairs are not re-audited. ManyFW
+  writes only its own table: that manager's rules stay, both sets apply, and a
+  ManyFW deny default closes the ports the manager allows and the policy does
+  not, except those the manager redirects to an allowed port (named limit,
+  above). The plan says so and names the manager (a hint read from table and
+  chain names, never an ownership decision). Such a plan applies only when all
+  of these hold, and is refused with nothing changed otherwise
+  ([preconditions](SPECIFICATION.md#cli-contract)):
+  - the policy is `version = 2` and ManyFW's own table is established;
+  - every statement of the whole foreign ruleset is read, in every family and
+    hook (`ufw limit`, which uses `recent`, is not, nor are `queue`, `tproxy`
+    or `synproxy`; an nftables `set` or `map` update is undecided, so what
+    follows it in a rule is never assumed to run);
+  - every foreign base chain on INPUT runs after ManyFW's priority (-300), and,
+    for a FORWARD deny or deny default, every one on FORWARD too;
+  - the conflict analysis proves every allow past those chains. On a default
+    UFW or firewalld host no IPv6 allow can be proven: use an IPv4-only policy,
+    whose deny default also closes IPv6 INPUT, SSH over IPv6 included.
+
+  Safety there rests on that analysis and its repeat on the live ruleset at
+  Apply, the confirmation over a new connection, and the deadline rollback.
+- **That manager's rules can change after Apply, and nothing watches them.**
+  `manyfw status` (`conflicts`), the next Apply and the next boot restore
+  re-run the checks above, so run `manyfw status` after changing that manager.
+  **One narrow change can make the boot restore refuse the whole policy**: a
+  deny ahead of the manager's accept of an allowed port (`ufw insert 1 deny
+  from <address>`, `ufw prepend`), or fail2ban (its nftables table counts even
+  after its bans expire). The host then has the manager's rules only: ports it
+  allows that ManyFW closed are open again, as are Docker-published ports only
+  ManyFW's FORWARD default closed. Restarting an `nftables.service` whose
+  configuration starts with `flush ruleset` deletes ManyFW's table.
 - A plan that drops your management path is in force from the start of the
   transaction until it rolls back (the deadline, at most 300 s) or, once
   confirmed, until you remove it. Keep console access for remote hosts and do not
@@ -519,7 +553,8 @@ may care about:
   It does not show a DHCPv6 reply accepted under a deny default
   (`lockout_dhcpv6_under_deny` was `NotApplicable`: the guest network answered
   no DHCPv6 request), nor an Apply beside UFW, firewalld or netfilter-persistent
-  rules (only the refusal). Real hosts differ (other distributions, managers,
+  rules (that run showed the refusal that was lifted on 2026-12-24, not the
+  Apply that replaced it). Real hosts differ (other distributions, managers,
   kernels, Docker versions). v0.5.0 published host enforcement; the lockout
   protection (#67), boot restore with `enable`/`disable`/`status` (#68) and the
   VPS-like suite (#69) came after it.
@@ -642,7 +677,12 @@ unreadable or does not match its integrity binding, when the artifact is not
 what this build generates for the plan, when the record's recovery semantics are
 another build's, when a table of that name exists that is not the confirmed
 one, and when the foreign ruleset now loaded would make Apply refuse the plan
-(forwarding bypasses and the conflict analysis). While any transaction is
+(forwarding bypasses, the conflict analysis, and, beside another manager's
+INPUT or FORWARD chains, that the ruleset is fully read and they run after
+ManyFW's). One allow shadowed by one foreign rule refuses the whole restore.
+It judges the rules loaded when it runs: it is ordered after the nftables,
+netfilter-persistent, iptables, UFW and firewalld units, and rules another
+service loads later are not judged at boot. While any transaction is
 pending or in `rollback_failure` it changes nothing and leaves it to the
 recovery supervisor. A malformed or mismatched recovery arm left by a finished
 transaction is only warned about; an orphaned one, one that cannot be read, or

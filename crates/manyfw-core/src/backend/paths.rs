@@ -384,6 +384,114 @@ pub fn destination_needs_input(
 /// `false` to analyse every allowed source there.
 pub const LOCAL_ORIGIN_SOURCES_ONLY_LOCAL: bool = true;
 
+/// Why another manager's INPUT base chain may not stand beside ManyFW's own
+/// INPUT chain (ADR-0007, owner decision 2026-12-24); `None` when it may, or
+/// when the nftables listing holds none. One decision of the planner and of
+/// the live admission that Apply, the dry run, `status`, and the boot restore
+/// share.
+///
+/// It may only where no verdict of ManyFW's chain can depend on the order of
+/// the hook: every statement of the foreign ruleset is read (an unread rule is
+/// never "no conflict"), and every foreign base chain on INPUT runs strictly
+/// after ManyFW's, so none changes what its rules read. Whether an allow gets
+/// past those chains is the conflict analysis's question, not this one.
+pub fn foreign_input_obstacle(ruleset: &ForeignRuleset) -> Option<String> {
+    let on_input = |chain: &&ForeignChain| {
+        matches!(chain.family.as_str(), "ip" | "ip6" | "inet")
+            && chain
+                .base
+                .as_ref()
+                .is_some_and(|base| base.hook == Hook::Input)
+    };
+    if !ruleset
+        .chains
+        .iter()
+        .filter(on_input)
+        .any(|chain| chain.source == "nftables")
+    {
+        return None;
+    }
+    if !ruleset.statements_observed {
+        return Some("the foreign rules' statements were not observed".into());
+    }
+    if !ruleset.fully_read() {
+        let mut unread = ruleset.unreadable_statements();
+        unread.extend(ruleset.unanalysable.iter().cloned());
+        let more = match unread.len().saturating_sub(3) {
+            0 => String::new(),
+            count => format!("; and {count} more"),
+        };
+        unread.truncate(3);
+        return Some(format!(
+            "the foreign ruleset holds statements this analysis cannot read ({}{more})",
+            unread.join("; ")
+        ));
+    }
+    ruleset.chains.iter().filter(on_input).find_map(|chain| {
+        let priority = chain.base.as_ref().and_then(|base| base.priority);
+        if priority.is_some_and(|priority| priority > MANAGED_INPUT_CHAIN_PRIORITY) {
+            return None;
+        }
+        let priority = priority.map_or_else(
+            || "an unknown priority".to_owned(),
+            |priority| format!("priority {priority}"),
+        );
+        Some(format!(
+            "chain {} {} {} runs on INPUT at {priority}, not after ManyFW's chain ({MANAGED_INPUT_CHAIN_PRIORITY})",
+            chain.family, chain.table, chain.name
+        ))
+    })
+}
+
+/// Why the foreign FORWARD base chains may not stand beside a plan's FORWARD
+/// denies; `None` when they may. A schema v2 FORWARD deny or deny default is
+/// analysed against PREROUTING only, so no foreign chain on FORWARD may run
+/// at or before ManyFW's priority, where it could rewrite what the deny
+/// matches. One decision of the planner and of the live admission.
+pub fn foreign_forward_obstacle(
+    operations: &[PlanOperation],
+    ruleset: &ForeignRuleset,
+) -> Option<String> {
+    let v2 = operations
+        .iter()
+        .any(|operation| matches!(operation, PlanOperation::ConnectionState { .. }));
+    let denies = operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PlanOperation::EnsureRule {
+                path: PacketPath::Forward,
+                action: Action::Deny | Action::Reject,
+                ..
+            } | PlanOperation::SetManagedDefault {
+                path: PacketPath::Forward,
+                action: Action::Deny,
+                ..
+            }
+        )
+    });
+    if !(v2 && denies && ruleset.statements_observed) {
+        return None;
+    }
+    ruleset.chains.iter().find_map(|chain| {
+        let base = chain.base.as_ref().filter(|base| base.hook == Hook::Forward)?;
+        if !matches!(chain.family.as_str(), "ip" | "ip6" | "inet") {
+            return None;
+        }
+        let managed = managed_priority(Stage::Forward);
+        if base.priority.is_some_and(|priority| priority > managed) {
+            return None;
+        }
+        let priority = base.priority.map_or_else(
+            || "an unknown priority".to_owned(),
+            |priority| format!("priority {priority}"),
+        );
+        Some(format!(
+            "a foreign FORWARD chain must run after ManyFW's: chain {} {} {} runs on FORWARD at {priority}, not after ManyFW's chain ({managed})",
+            chain.family, chain.table, chain.name
+        ))
+    })
+}
+
 /// One chain. A base chain carries its hook; a regular chain runs only when
 /// a rule transfers to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -514,7 +622,7 @@ pub enum RewriteField {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Statement {
     /// Changes neither the packet, nor its verdict, nor where evaluation
-    /// continues (counter, log, comment, set updates).
+    /// continues (counter, log, comment).
     Continue,
     Accept,
     Drop,
@@ -1124,6 +1232,10 @@ struct Allow<'a> {
     /// change the destination the process addressed before ManyFW's output
     /// chain decides it (see [`analyze_deny_bypasses`]).
     output_bypass: bool,
+    /// With `bypass`: not a deny but an INPUT allow, walked for the foreign
+    /// redirects and DNATs that hand it connections addressed elsewhere (see
+    /// [`input_allow_rewrites`]). Holds the traffic the allow itself opens.
+    opened: Option<Box<Class>>,
     /// With `output_bypass`: the deny names output interfaces (a `zone:`
     /// destination with interfaces). Its walks start from every output
     /// interface (`initial.oif` is widened), so this records that it did.
@@ -1351,6 +1463,7 @@ impl<'a> Allow<'a> {
             expected_dnat,
             bypass: false,
             output_bypass: false,
+            opened: None,
             names_output_interfaces: false,
             verified_dnat: Vec::new(),
             own_translation: None,
@@ -1477,6 +1590,7 @@ impl<'a> Allow<'a> {
             expected_dnat: None,
             bypass: false,
             output_bypass: false,
+            opened: None,
             names_output_interfaces: false,
             verified_dnat: Vec::new(),
             own_translation: Some(nat_id),
@@ -1769,6 +1883,90 @@ impl<'a> Exec<'a> {
                 "foreign_drop_possible_conflict".into()
             },
             detail,
+        });
+    }
+
+    /// A redirect or DNAT of `class` that may turn it into traffic the
+    /// INPUT allow opens (`opened`), from a port or address it does not.
+    #[allow(clippy::too_many_arguments)]
+    fn report_opened(
+        &mut self,
+        opened: &Class,
+        location: &str,
+        kind: TranslationKind,
+        address: Option<IpAddr>,
+        port: Option<u16>,
+        literal: bool,
+        class: &Class,
+    ) {
+        if self.mode != Mode::Main {
+            return;
+        }
+        let new_address = address.filter(|_| literal && kind == TranslationKind::Dnat);
+        if let Some(address) = new_address {
+            // Another host's address is forwarded, not delivered here; an
+            // allow naming a destination matches only that one.
+            if !self.may_be_local(Some(address))
+                || intersect_networks(&opened.daddr, &[ipnet::IpNet::from(address)]).is_empty()
+            {
+                return;
+            }
+        }
+        let new_port = port.filter(|_| literal);
+        // A redirect or DNAT without a port keeps the port.
+        let kept = literal && port.is_none();
+        let reaches = match new_port {
+            Some(port) => !intersect_ports(&[(port, port)], &opened.ports).is_empty(),
+            None => !literal || !intersect_ports(&class.ports, &opened.ports).is_empty(),
+        };
+        if !reaches {
+            return;
+        }
+        let unopened = subtract_ports(&class.ports, &opened.ports);
+        let original = if !kept && !unopened.is_empty() {
+            if class.ports == [(0, u16::MAX)] {
+                "any other port".to_owned()
+            } else {
+                ports_text(&unopened)
+            }
+        } else if self.allow.destination_known
+            && !subtract_networks(&class.daddr, &opened.daddr).is_empty()
+        {
+            let ports = if kept {
+                intersect_ports(&class.ports, &opened.ports)
+            } else {
+                class.ports.clone()
+            };
+            format!("{} on another address", ports_text(&ports))
+        } else {
+            return;
+        };
+        let (target, reached) = match (new_address, new_port) {
+            _ if !literal => (
+                "an unreadable target".to_owned(),
+                "a port it allows".to_owned(),
+            ),
+            (Some(address), Some(port)) => {
+                (format!("{address} port {port}"), format!("port {port}"))
+            }
+            (None, Some(port)) => (format!("port {port}"), format!("port {port}")),
+            (address, None) => (
+                address.map_or_else(|| "this host".to_owned(), |address| address.to_string()),
+                ports_text(&intersect_ports(&class.ports, &opened.ports)),
+            ),
+        };
+        let family = match self.allow.family {
+            AddressFamily::Ipv4 => "IPv4",
+            AddressFamily::Ipv6 => "IPv6",
+        };
+        let protocol = protocol_name(self.allow.protocol);
+        let id = self.allow.rule_id;
+        self.findings.push(ConflictDiagnostic {
+            notes: Vec::new(),
+            code: OPENED_BY_REWRITE.into(),
+            detail: format!(
+                "{REDIRECTED_TRAFFIC}: {location} rewrites {family} {protocol} {original} to {target} before ManyFW's INPUT chain, which judges the rewritten connection, so traffic to {original} still reaches the service that allow rule {id} opens on {reached}, from the sources that rule allows. ManyFW does not manage that rule"
+            ),
         });
     }
 
@@ -2572,6 +2770,14 @@ impl<'a> Exec<'a> {
                 fields: (!destination, destination, destination),
                 location,
             });
+            return None;
+        }
+        if let Some(opened) = self.allow.opened.as_deref() {
+            if matches!(kind, TranslationKind::Dnat | TranslationKind::Redirect) {
+                self.report_opened(opened, &location, kind, address, port, literal, &class);
+                self.taint.daddr = true;
+                self.taint.ports = true;
+            }
             return None;
         }
         if self.allow.bypass {
@@ -3575,12 +3781,11 @@ fn analyze_deny_bypass(
         deny.initial.oif = NameSet::AllExcept(BTreeSet::new());
     }
     let deny = deny;
-    let (decision, place) = if output {
-        (Stage::Output, "before ManyFW's OUTPUT chain")
+    let place = if output {
+        "before ManyFW's OUTPUT chain"
     } else {
-        (Stage::Forward, "before FORWARD")
+        "before FORWARD"
     };
-    let names_interfaces = deny.names_output_interfaces;
     if !ruleset.unanalysable.is_empty() {
         return ruleset
             .unanalysable
@@ -3621,6 +3826,37 @@ fn analyze_deny_bypass(
             ),
         }];
     }
+    let (mut findings, exhausted) = walk_before_decision(&deny, ruleset, own_labels);
+    if exhausted {
+        findings.push(ConflictDiagnostic {
+            notes: Vec::new(),
+            code: "foreign_translation_bypass".into(),
+            detail: format!(
+                "deny rule {} may be bypassed: the path analysis exceeded its bound of {MAX_STEPS} evaluations {place}; resolve the foreign rules in their owning tools before applying",
+                deny.rule_id
+            ),
+        });
+    }
+    findings.sort_by(|left, right| left.detail.cmp(&right.detail));
+    findings.dedup();
+    findings
+}
+
+/// Walks the foreign chains that may run before ManyFW's chain decides
+/// `deny` (PREROUTING, or OUTPUT for an OUTPUT deny, and unplaced hooks):
+/// the findings, and whether the bound of evaluations was reached.
+fn walk_before_decision(
+    deny: &Allow,
+    ruleset: &ForeignRuleset,
+    own_labels: &OwnLabels,
+) -> (Vec<ConflictDiagnostic>, bool) {
+    let output = deny.output_bypass;
+    let decision = if output {
+        Stage::Output
+    } else {
+        Stage::Forward
+    };
+    let names_interfaces = deny.names_output_interfaces;
     let chains = ruleset
         .chains
         .iter()
@@ -3688,7 +3924,7 @@ fn analyze_deny_bypass(
             let mut exec = Exec {
                 ruleset,
                 chains: &chains,
-                allow: &deny,
+                allow: deny,
                 mode: Mode::Main,
                 stage,
                 decision,
@@ -3761,19 +3997,89 @@ fn analyze_deny_bypass(
             break;
         }
     }
-    if exhausted {
-        findings.push(ConflictDiagnostic {
-            notes: Vec::new(),
-            code: "foreign_translation_bypass".into(),
-            detail: format!(
-                "deny rule {} may be bypassed: the path analysis exceeded its bound of {MAX_STEPS} evaluations {place}; resolve the foreign rules in their owning tools before applying",
-                deny.rule_id
-            ),
-        });
+    (findings, exhausted)
+}
+
+/// The finding code of [`input_allow_rewrites`]' walk; never a refusal.
+const OPENED_BY_REWRITE: &str = "input_rewrite_into_allow";
+
+/// The start of each warning of [`input_allow_rewrites`].
+const REDIRECTED_TRAFFIC: &str = "redirected traffic reaches an allowed port";
+
+/// Warnings for the foreign redirects and DNATs that hand an INPUT allow
+/// connections addressed to a port (or, for an allow naming one, an address)
+/// it does not open. ManyFW's INPUT chain judges the rewritten connection, so
+/// the traffic reaches only what the policy allows, from the allow's sources,
+/// but by a port its deny default would otherwise close. A warning, never a
+/// refusal; unread rules keep their own handling.
+pub(super) fn input_allow_rewrites(
+    operations: &[PlanOperation],
+    ruleset: &ForeignRuleset,
+) -> Vec<String> {
+    if !ruleset.statements_observed {
+        return Vec::new();
     }
-    findings.sort_by(|left, right| left.detail.cmp(&right.detail));
-    findings.dedup();
-    findings
+    let own_labels = OwnLabels::new();
+    let mut warnings = operations
+        .iter()
+        .filter(|operation| {
+            matches!(
+                operation,
+                PlanOperation::EnsureRule {
+                    action: Action::Allow,
+                    path: PacketPath::Input,
+                    ..
+                }
+            )
+        })
+        .filter_map(Allow::from_operation)
+        .filter(Allow::has_ports)
+        .flat_map(|mut allow| {
+            // Any connection of the allow's sources, protocol, and input
+            // interfaces, whatever it was addressed to; NAT sees new ones.
+            allow.opened = Some(Box::new(allow.initial.clone()));
+            allow.bypass = true;
+            allow.initial.daddr = vec![any_network(allow.family)];
+            allow.initial.ports = vec![(0, u16::MAX)];
+            allow.initial.dtype = TYPE_ALL;
+            allow.initial.ct = ct_bit(ConntrackState::New);
+            let (findings, exhausted) = walk_before_decision(&allow, ruleset, &own_labels);
+            let mut found = findings
+                .into_iter()
+                .filter(|finding| finding.code == OPENED_BY_REWRITE)
+                .map(|finding| finding.detail)
+                .collect::<Vec<_>>();
+            if exhausted {
+                found.push(format!(
+                    "{REDIRECTED_TRAFFIC} possibly: the foreign PREROUTING rules exceed the analysis bound, so a redirect to a port allow rule {} opens cannot be ruled out",
+                    allow.rule_id
+                ));
+            }
+            found
+        })
+        .collect::<Vec<_>>();
+    warnings.sort();
+    warnings.dedup();
+    warnings
+}
+
+/// `port 80`, `ports 80, 1000-2000`.
+fn ports_text(ranges: &[(u16, u16)]) -> String {
+    let listed = ranges
+        .iter()
+        .map(|(start, end)| {
+            if start == end {
+                start.to_string()
+            } else {
+                format!("{start}-{end}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    match ranges {
+        [(start, end)] if start == end => format!("port {listed}"),
+        _ => format!("ports {listed}"),
+    }
 }
 
 pub(super) fn analyze_allows(

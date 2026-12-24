@@ -132,11 +132,20 @@ sudo manyfw confirm <transaction-id>                         # token on stdin
 ```
 
 On a real host the product observes the host itself, so a policy file needs no
-planner input (ManyFW writes only its own `inet manyfw` table). **This one-step
-path does not work beside another INPUT filter:** on a host with UFW,
-firewalld, or any other nftables INPUT base chain (iptables-nft's included),
-the plan is blocked and nothing is changed
-([preconditions](docs/SPECIFICATION.md#cli-contract)):
+planner input (ManyFW writes only its own `inet manyfw` table).
+
+**Beside UFW, firewalld or another INPUT filter** (any nftables INPUT base
+chain, iptables-nft's included), a `version = 2` policy applies only if ManyFW
+can read the whole foreign ruleset and prove every allow past it
+([preconditions](docs/SPECIFICATION.md#cli-contract)); otherwise the plan is
+blocked and nothing is changed. The other manager's rules stay: both apply, and
+a ManyFW deny default closes ports that manager allows (a port it redirects to
+an allowed one stays reachable; the plan warns). On a default UFW or firewalld
+host IPv6 allows are refused. **A later change of the other manager's rules can
+make the boot restore refuse the whole policy** (a deny ahead of its accept of
+an allowed port, or fail2ban): run `manyfw status` after changing it. This
+support has unit evidence only so far (no KVM run; one source-review audit,
+whose repairs are not re-audited):
 
 ```sh
 sudo manyfw plan -f manyfw.toml --observe --experimental --bind > bundle.json  # read-only; review this
@@ -249,8 +258,7 @@ Current limits:
   other foreign rules; there is no interface-specific support claim;
 - the conflict check that refuses an allow a foreign rule could defeat
   follows the allow through foreign chains, NAT, and locally generated
-  traffic, and admits allows UFW, firewalld, or Docker also permit (see above:
-  the one-step path refuses a UFW or firewalld host before this matters), but it
+  traffic, and admits allows UFW, firewalld, or Docker also permit, but it
   still refuses some allows that would work: every IPv6 allow on a default
   UFW or firewalld host, allows behind matches it cannot decide, allows
   from

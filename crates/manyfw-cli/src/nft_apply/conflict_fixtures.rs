@@ -608,12 +608,13 @@ fn ufw_refuses_an_allow_ufw_drops() {
 
 #[test]
 fn ufw_remaining_limits_still_refuse() {
-    // ip6tables' `rt` extension (routing-header type 0) is not modelled.
+    // ip6tables' `rt` extension (routing-header type 0) is read as undecided:
+    // the drop behind it stays a possible conflict for every IPv6 allow.
     refused(
         &UFW,
         &allow(22, "2001:db8:1::/64", None),
         "foreign_drop_possible_conflict",
-        &["xt match rt"],
+        &["chain ufw6-before-input", "cannot be fully analyzed"],
     );
     // Without the iptables-nft dump UFW's address-type and conntrack
     // matches are opaque, so its drops stay possible conflicts.

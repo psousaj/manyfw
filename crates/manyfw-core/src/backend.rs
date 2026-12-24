@@ -29,7 +29,8 @@ pub use paths::{
     AddressType, BaseChainHook, Condition, ConntrackState, ForeignChain, ForeignRule,
     ForeignRuleset, LocalSources, MANAGED_INPUT_CHAIN_PRIORITY, RewriteField, RuleItem, Statement,
     TranslationKind, VerdictMapEntry, VerifiedDnat, always_local_delivery, destination_needs_input,
-    normalize_protocol, plan_local_delivery, plan_local_sources,
+    foreign_forward_obstacle, foreign_input_obstacle, normalize_protocol, plan_local_delivery,
+    plan_local_sources,
 };
 
 pub const PLAN_VERSION: u32 = 1;
@@ -2844,9 +2845,12 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     // The typed operation remains the source of truth; the debug strings are
     // only deterministic sort keys, never commands or backend syntax.
     operations.sort_by_key(operation_sort_key);
-    // Foreign INPUT base chains that refuse the plan, for the plain-words
-    // reason after the loop.
+    // Foreign INPUT base chains that refuse the plan and why, for the
+    // plain-words reason after the loop; and those it may stand beside, for
+    // the operator's notice.
     let mut foreign_input_chains = BTreeSet::new();
+    let mut foreign_input_obstacles = BTreeSet::new();
+    let mut coexisting_input_chains = BTreeSet::new();
     for resource in &backend.observation.resources {
         let matching_operations = operations
             .iter()
@@ -2866,10 +2870,33 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         // A chain of the verified `inet manyfw` table is ManyFW's, whatever
         // the listing parser could say of a chain comment (#65 stage 6).
         let verified_own_chain = is_owned_table_resource(&backend.observation, resource);
+        // A foreign INPUT base chain (ADR-0007, owner decision 2026-12-24):
+        // ManyFW writes its INPUT operations in its own chain only, and the
+        // conflict analysis below decides the allows. Its owner stays unknown.
+        let input_chain = resource.path == PacketPath::Input && resource.hook == Some(Hook::Input);
+        let input_obstacle = input_chain
+            .then(|| {
+                input_coexistence_obstacle(
+                    input.policy.version,
+                    owned_table_scope,
+                    backend.observation.ruleset.as_ref(),
+                    resource,
+                )
+            })
+            .flatten();
+        let coexisting_input = input_chain && input_obstacle.is_none();
+        if coexisting_input
+            && resource.ownership != Ownership::Manyfw
+            && !verified_own_chain
+            && !matching_operations.is_empty()
+        {
+            coexisting_input_chains.insert(resource.name.as_str());
+        }
         if resource.ownership != Ownership::Manyfw
             && !verified_own_chain
             && !matching_operations.is_empty()
             && !drop_only_forward_scope
+            && !coexisting_input
         {
             reasons.push(BlockReason::Ownership {
                 resource: resource.name.clone(),
@@ -2879,6 +2906,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         if resource.ownership == Ownership::Unknown
             && !verified_own_chain
             && !drop_only_forward_scope
+            && !coexisting_input
             && !matching_operations.is_empty()
         {
             unknowns.push(format!("ownership of {} is unknown", resource.name));
@@ -2889,12 +2917,17 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             // An unverified `manyfw` table is not another manager's.
             if resource.path == PacketPath::Input && !resource.name.starts_with("manyfw") {
                 foreign_input_chains.insert(resource.name.as_str());
+                foreign_input_obstacles.extend(input_obstacle);
             }
         }
     }
     if !foreign_input_chains.is_empty() {
         reasons.push(BlockReason::Unknown {
-            detail: foreign_input_refusal(&backend.observation, &foreign_input_chains),
+            detail: foreign_input_refusal(
+                &backend.observation,
+                &foreign_input_chains,
+                &foreign_input_obstacles,
+            ),
         });
     }
     for operation in &operations {
@@ -3037,6 +3070,12 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         &backend.observation.rules,
         Some(&foreign_ruleset),
     );
+    // Foreign redirects that reach an INPUT allow from a port it does not
+    // open: warnings, with the manager notice below.
+    let rewritten_into_allows = paths::input_allow_rewrites(&operations, &foreign_ruleset);
+    if let Some(detail) = foreign_forward_obstacle(&operations, &foreign_ruleset) {
+        reasons.push(BlockReason::Unknown { detail });
+    }
     for diagnostic in conflict_analysis.blocking {
         let detail = diagnostic.rendered();
         operations.push(PlanOperation::Diagnostic {
@@ -3246,7 +3285,29 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     );
     let mut nat_warnings = srcnat_host_warnings(&operations, &host_snapshot);
     nat_warnings.extend(kept_port_warnings(&operations));
-    let input_warnings = input_default_warnings(&operations, &host_snapshot);
+    let mut input_warnings = input_default_warnings(&operations, &host_snapshot);
+    let mut coexistence = Vec::new();
+    let mut managers = Vec::new();
+    if !coexisting_input_chains.is_empty() {
+        managers.push(named_managers(
+            &backend.observation,
+            &coexisting_input_chains,
+        ));
+    }
+    if operations.iter().any(|operation| {
+        operation_scope(operation).is_some_and(|(path, _)| path == PacketPath::Input)
+    }) {
+        managers.extend(legacy_input_chains(&backend.observation));
+    }
+    if !managers.is_empty() {
+        coexistence.push(foreign_input_notice(
+            &managers.join(", "),
+            input.policy.default_action,
+        ));
+    }
+    coexistence.extend(rewritten_into_allows);
+    explanations.extend(coexistence.iter().cloned());
+    input_warnings.extend(coexistence);
     // The required hooks that have no observed foreign chain and rest on the
     // adapter's evidence of a bare hook (a hook the planner refused the
     // evidence of was blocked above); Apply's live recheck needs them.
@@ -4538,10 +4599,48 @@ fn managed_resource_for_scope(
     (matching.len() == 1).then(|| matching.remove(0))
 }
 
-/// What the `Ownership` reason of a foreign INPUT chain means for the
-/// operator. The manager's name is a hint read from table and chain names,
-/// never an ownership decision.
-fn foreign_input_refusal(observation: &BackendObservation, chains: &BTreeSet<&str>) -> String {
+/// Why this foreign INPUT base chain still blocks the plan; `None` when it may
+/// stand beside ManyFW's own INPUT chain: a schema v2 policy, ManyFW's table
+/// established, [`foreign_input_obstacle`] satisfied, and the chain one the
+/// conflict analysis reads.
+fn input_coexistence_obstacle(
+    version: u32,
+    owned_table_scope: bool,
+    ruleset: Option<&ForeignRuleset>,
+    resource: &ResourceObservation,
+) -> Option<String> {
+    if version != 2 {
+        return Some(format!(
+            "the policy is schema version {version}, and only a version = 2 policy can be applied there"
+        ));
+    }
+    if !owned_table_scope {
+        return Some("ManyFW's own INPUT chain is not established by this observation".into());
+    }
+    let Some(ruleset) = ruleset else {
+        return Some("the foreign rules were not observed rule by rule".into());
+    };
+    if let Some(obstacle) = foreign_input_obstacle(ruleset) {
+        return Some(obstacle);
+    }
+    let families: &[&str] = match resource.family {
+        AddressFamily::Ipv4 => &["ip", "inet"],
+        AddressFamily::Ipv6 => &["ip6", "inet"],
+    };
+    let analysed = ruleset.chains.iter().any(|chain| {
+        families.contains(&chain.family.as_str())
+            && resource.name == format!("{}/{}", chain.table, chain.name)
+            && chain
+                .base
+                .as_ref()
+                .is_some_and(|base| base.hook == Hook::Input)
+    });
+    (!analysed).then(|| format!("the conflict analysis does not read {}", resource.name))
+}
+
+/// The managers of `chains` as `<manager>: <table>/<chain>`. The name is a
+/// hint read from table and chain names, never an ownership decision.
+fn named_managers(observation: &BackendObservation, chains: &BTreeSet<&str>) -> String {
     // UFW's chains sit in the iptables `filter` table beside `INPUT`.
     let ufw = observation.ruleset.as_ref().is_some_and(|ruleset| {
         ruleset
@@ -4549,7 +4648,7 @@ fn foreign_input_refusal(observation: &BackendObservation, chains: &BTreeSet<&st
             .iter()
             .any(|chain| chain.name.starts_with("ufw-") || chain.name.starts_with("ufw6-"))
     });
-    let named = chains
+    chains
         .iter()
         .map(|resource| {
             let manager = match resource.split_once('/') {
@@ -4561,9 +4660,56 @@ fn foreign_input_refusal(observation: &BackendObservation, chains: &BTreeSet<&st
             format!("{manager}: {resource}")
         })
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(", ")
+}
+
+/// The iptables-legacy INPUT chains holding a rule or a drop policy, as
+/// `iptables-legacy: <table>/INPUT`. The nftables listing does not show them,
+/// so they are no resource of the plan; their rules are analysed like any
+/// foreign rule.
+fn legacy_input_chains(observation: &BackendObservation) -> BTreeSet<String> {
+    observation
+        .ruleset
+        .iter()
+        .flat_map(|ruleset| &ruleset.chains)
+        .filter(|chain| {
+            chain.source == "iptables-legacy"
+                && chain.base.as_ref().is_some_and(|base| {
+                    base.hook == Hook::Input && (base.policy_drop || !chain.rules.is_empty())
+                })
+        })
+        .map(|chain| {
+            let table = chain.table.rsplit('/').next().unwrap_or(&chain.table);
+            format!("iptables-legacy: {table}/{}", chain.name)
+        })
+        .collect()
+}
+
+/// What the `Ownership` reason of a foreign INPUT chain means for the
+/// operator, and why it could not be stood beside.
+fn foreign_input_refusal(
+    observation: &BackendObservation,
+    chains: &BTreeSet<&str>,
+    obstacles: &BTreeSet<String>,
+) -> String {
+    let named = named_managers(observation, chains);
+    let why = obstacles.iter().cloned().collect::<Vec<_>>().join("; ");
     format!(
-        "one-step Apply is not supported beside another manager's INPUT chain ({named}). Nothing was changed. Manage this host's INPUT rules with the tool that owns that chain; ManyFW's discover, audit and plan stay read-only here (docs/SPECIFICATION.md, one-step Apply preconditions)"
+        "one-step Apply is not supported beside another manager's INPUT chain ({named}): {why}. Nothing was changed. Manage this host's INPUT rules with the tool that owns that chain; ManyFW's discover, audit and plan stay read-only here (docs/SPECIFICATION.md, one-step Apply preconditions)"
+    )
+}
+
+/// What the operator must know of a plan that stands beside another
+/// manager's INPUT chain. The KVM suite reads the start of the first sentence
+/// and `deny default closes the ports they allow`.
+fn foreign_input_notice(named: &str, default_action: Action) -> String {
+    let closes = if default_action == Action::Deny {
+        ", and the ManyFW deny default closes the ports they allow unless this policy allows them or they redirect them to a port it allows"
+    } else {
+        ""
+    };
+    format!(
+        "this host also has INPUT rules ({named}) that ManyFW does not manage and never changes. Both sets of rules apply: what they drop stays closed{closes}. The management-path check simulates ManyFW's chains only. Nothing watches their rules: a later change that conflicts with this policy (even one narrow deny, or a fail2ban ban) makes `manyfw status` report a conflict and makes the boot restore refuse the whole policy until a new plan is applied, so check `manyfw status` after changing them"
     )
 }
 

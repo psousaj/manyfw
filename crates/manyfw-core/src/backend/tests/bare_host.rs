@@ -1213,9 +1213,9 @@ fn a_schema_v1_ipv4_only_deny_policy_closes_ipv6_input_too() {
     assert_eq!(input_operations(&plan, AddressFamily::Ipv6).2, 0);
 }
 
-/// Beside another manager's INPUT chain one-step Apply stays refused, and the
-/// refusal says so in plain words, naming the manager when it can, next to
-/// the unchanged ownership reason.
+/// Where another manager's INPUT chain cannot be stood beside, the refusal
+/// says so in plain words, naming the manager when it can and why, next to
+/// the unchanged ownership reason. Here the analysis reads no such chain.
 #[test]
 fn a_foreign_input_chain_refusal_names_the_manager_and_what_to_do() {
     let plan_beside = |resource: &str, chain: &str| {
@@ -1271,10 +1271,121 @@ fn a_foreign_input_chain_refusal_names_the_manager_and_what_to_do() {
         );
         let expected = format!(
             "one-step Apply is not supported beside another manager's INPUT chain ({manager}: {resource}). Nothing was changed. Manage this host's INPUT rules with the tool that owns that chain; ManyFW's discover, audit and plan stay read-only here (docs/SPECIFICATION.md, one-step Apply preconditions)"
+        )
+        .replace(
+            "). Nothing",
+            &format!("): the conflict analysis does not read {resource}. Nothing"),
         );
         assert!(
             reasons.contains(&BlockReason::Unknown { detail: expected }),
             "{resource}: {reasons:?}"
+        );
+    }
+}
+
+/// A host with another manager's INPUT base chain `site/input` (ADR-0007,
+/// owner decision 2026-12-24), ManyFW's own table established.
+fn beside_a_foreign_input_chain() -> PlannerInput {
+    let mut fixture = bare_host("allow", "", &v2_rule("zone:lan", "host:self", "allow"));
+    let observation = &mut fixture.backend.observation;
+    observation.owned_table = Some(OwnedTableState::Verified {
+        chains: ["input".to_owned()].into(),
+    });
+    observation.hooks.push(HookObservation {
+        hook: Hook::Input,
+        priority: Some(-300),
+        present: CapabilityState::Supported,
+    });
+    observation
+        .resources
+        .extend(
+            [AddressFamily::Ipv4, AddressFamily::Ipv6].map(|family| ResourceObservation {
+                name: "site/input".into(),
+                ownership: Ownership::Unknown,
+                path: PacketPath::Input,
+                family,
+                hook: Some(Hook::Input),
+            }),
+        );
+    observation.ruleset = Some(ForeignRuleset {
+        statements_observed: true,
+        chains: vec![ForeignChain {
+            source: "nftables".into(),
+            family: "inet".into(),
+            table: "site".into(),
+            name: "input".into(),
+            base: Some(BaseChainHook {
+                hook: Hook::Input,
+                priority: Some(0),
+                policy_drop: false,
+                kind: Some("filter".into()),
+            }),
+            rules: Vec::new(),
+        }],
+        ..Default::default()
+    });
+    fixture
+}
+
+/// The planner's part of the exemption: every condition it rests on, and the
+/// reason each one gives when it fails.
+#[test]
+fn a_foreign_input_chain_is_stood_beside_only_under_every_condition() {
+    let plan = Planner::plan(&beside_a_foreign_input_chain());
+    assert_applicable(&plan);
+    assert!(
+        plan.input_warnings.iter().any(
+            |warning| warning.contains("(unrecognized manager: site/input)")
+                && warning.contains("ManyFW does not manage")
+                // An allow default closes nothing of the manager's.
+                && !warning.contains("deny default")
+        ),
+        "{:?}",
+        plan.input_warnings
+    );
+
+    let refused = |change: &dyn Fn(&mut PlannerInput), why: &str| {
+        let mut fixture = beside_a_foreign_input_chain();
+        change(&mut fixture);
+        let plan = Planner::plan(&fixture);
+        let reasons = blocked_reasons(&plan);
+        assert!(
+            reasons.iter().any(|reason| matches!(
+                reason,
+                BlockReason::Unknown { detail } if detail.contains(why)
+            )),
+            "{why}: {reasons:?}"
+        );
+        assert!(plan.input_warnings.is_empty(), "{why}");
+    };
+    fn ruleset(fixture: &mut PlannerInput) -> &mut ForeignRuleset {
+        fixture.backend.observation.ruleset.as_mut().unwrap()
+    }
+    // No owned-table scope.
+    refused(
+        &|fixture| fixture.backend.observation.owned_table = None,
+        "ManyFW's own INPUT chain is not established",
+    );
+    // A ruleset not fully read.
+    refused(
+        &|fixture| ruleset(fixture).statements_observed = false,
+        "statements were not observed",
+    );
+    refused(
+        &|fixture| ruleset(fixture).unanalysable.push("flowtable fast".into()),
+        "cannot read (flowtable fast)",
+    );
+    // Hook order: at, before, or not known to be after ManyFW's chain.
+    for (priority, why) in [
+        (Some(-300), "at priority -300"),
+        (Some(-450), "at priority -450"),
+        (None, "at an unknown priority"),
+    ] {
+        refused(
+            &move |fixture| {
+                ruleset(fixture).chains[0].base.as_mut().unwrap().priority = priority;
+            },
+            why,
         );
     }
 }

@@ -468,13 +468,15 @@ publication, or a container target.
   FORWARD (a destination address or port set, a non-local `dnat`) is
   followed: every later chain is analysed with the rewritten field widened,
   so a redirect of the rewritten traffic is still refused.
-- **Named limit (pre-existing): an INPUT deny and a foreign redirect.** An
-  INPUT deny (v1, or v2 to a `cidr:` destination this host delivers
-  locally) is decided on INPUT, after PREROUTING; a foreign `redirect` (or
-  `dnat` to a local address) of the denied traffic to another local port
-  changes the port the deny matches, so the denied connection may reach
-  that other port's listener. ManyFW does not analyse INPUT denies for this
-  (only FORWARD denies, above); resolve such a translation in its owning
+- **Named limit (pre-existing): INPUT denies, the INPUT deny default, and a
+  foreign redirect.** An INPUT deny (v1, or v2 to a `cidr:` destination this
+  host delivers locally) and the deny default are decided on INPUT, after
+  PREROUTING; a foreign `redirect` (or `dnat` to a local address) changes what
+  they match. Denied traffic may so reach another port's listener, and a
+  redirect to an allowed port keeps the original port reachable from the
+  sources that port is allowed from. ManyFW does not refuse for this (only
+  FORWARD and OUTPUT denies are analysed for bypasses); it warns when a readable
+  translation reaches an INPUT allow. Resolve such a translation in its owning
   tool.
 - **INPUT for `cidr:`/`zone:` destinations.** The rule is also planned on
   INPUT unless no destination network of the family overlaps what this host
@@ -1666,20 +1668,60 @@ there is no repository-relative default policy path.
   intended. Observation and planner failures are reported as
   `observation: ...`, `capability probe: ...` and `planner refused: ...`.
 
-  **One-step Apply preconditions.** Every plan carries an INPUT default, so
-  `plan --observe` blocks, and `apply -f <policy>` refuses before any change,
-  every policy on a host where the nftables listing holds another manager's
-  base chain on the INPUT hook: UFW, firewalld, iptables-nft's `INPUT` chain or
-  a hand-written input chain, whatever its rules or policy. The reasons include
-  `Ownership { resource: "<table>/<chain>", owner: Unknown }` and `one-step
-  Apply is not supported beside another manager's INPUT chain (...)`. A bundle
-  made from that observation is refused the same way. Manage INPUT on such a
-  host with its own tool; `discover`, `audit` and `plan` stay read-only there.
-  The conflict analysis that follows allows past foreign chains is exercised
-  beside UFW and firewalld only by KVM bundles built from a hand-written
-  planner input that declares no foreign resource, which is test evidence, not
-  a supported way to apply. A foreign FORWARD chain does not refuse ManyFW's
-  own FORWARD rules.
+  **One-step Apply preconditions.** Every plan carries an INPUT default. Beside
+  another manager's base chain on the INPUT hook in the nftables listing (UFW,
+  firewalld, iptables-nft's `INPUT` chain or a hand-written input chain) it is
+  applicable only when all of these hold (owner decision, 2026-12-24, ADR-0007;
+  no KVM evidence yet; one independent source-review audit, repairs not
+  re-audited):
+
+  - the policy is `version = 2`;
+  - ManyFW's own table is established (absent or verified, with the ownership
+    boundary supported), so INPUT operations are written in ManyFW's chain only;
+  - every statement of every listed foreign rule is read, in every family and
+    hook;
+  - every foreign base chain on INPUT has a readable priority strictly after
+    ManyFW's (-300);
+  - the conflict analysis reads the chain and proves every allow. A `set` or
+    `map` update statement is an undecided match: what follows it in its rule
+    may not run.
+
+  A schema v2 plan with a FORWARD deny or deny default also needs every foreign
+  base chain on FORWARD to run strictly after -300; otherwise it is refused with
+  `a foreign FORWARD chain must run after ManyFW's: chain <family> <table>
+  <chain> runs on FORWARD at priority <n>, not after ManyFW's chain (-300)`.
+
+  The plan then carries a notice in `input_warnings` and `explanations`:
+  `this host also has INPUT rules (<manager>: <table>/<chain>) that ManyFW does
+  not manage and never changes. ...`, which for a deny default says that it
+  closes the ports they allow and the policy does not. `<manager>` is `ufw`,
+  `firewalld`, `iptables` or `unrecognized manager`, a hint read from names; the
+  chain stays `owner: Unknown`. iptables-legacy INPUT rules are named
+  `iptables-legacy: <table>/INPUT`. It is printed by `plan --observe`, the Apply
+  review and the dry run. It also says that a later conflicting change of those
+  rules makes `status` report a conflict and the boot restore refuse the whole
+  policy.
+
+  Beside it, on any host, a foreign PREROUTING `redirect` or `dnat` to a local
+  address that hands an INPUT allow traffic from another port (or, for an allow
+  naming a destination, another address) adds one warning per rule and allow to
+  the same fields: `redirected traffic reaches an allowed port: <rule location>
+  rewrites <family> <protocol> port <original> to <target> before ManyFW's INPUT
+  chain, ...` (see the named limit on INPUT denies). It never refuses.
+
+  Otherwise `plan --observe` blocks, and `apply -f <policy>` refuses before any
+  change. The reasons include `Ownership { resource: "<table>/<chain>", owner:
+  Unknown }` and `one-step Apply is not supported beside another manager's INPUT
+  chain (<manager>: <table>/<chain>): <why>. Nothing was changed. ...`, where
+  `<why>` names the condition that failed; a shadowed or possibly shadowed allow
+  is refused with the conflict diagnostic (`allow rule <id> conflicts with ...`
+  or `may conflict with ...`). On a default UFW or firewalld host every IPv6
+  allow is a possible conflict (UFW's `rt` drop, firewalld's reverse-path drop).
+  Apply, the dry run, `status` and the boot restore repeat the analysis and, for
+  schema v2 plans, the fully-read and priority conditions on the live ruleset;
+  there the refusal begins `another manager's INPUT chain cannot stand beside
+  ManyFW's:`. A foreign FORWARD chain does not refuse ManyFW's own FORWARD
+  rules.
 - `manyfw apply --file <FILE> --experimental` takes a planner bundle or a TOML
   policy. The file is a bundle when its first non-blank byte, after a UTF-8 BOM,
   is `{`; otherwise it is parsed as a policy; a file that is neither is

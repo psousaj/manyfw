@@ -2021,3 +2021,203 @@ confirmation deadline on an arm read error. The rules are in the
 [security model](../SECURITY.md#docker-source-bridges-after-a-reboot). No plan
 format, emitted rule or recovery semantics changed. **These repairs are not
 re-audited**, and no KVM run has them.
+
+## Owner decision, 2026-12-24: one-step Apply beside another manager's INPUT chain (#69)
+
+**Owner decision** (the repository owner, 2026-12-24): lift the refusal of the
+one-step Apply path beside another manager's INPUT base chain (UFW, firewalld,
+netfilter-persistent, a hand-written chain), as FORWARD already is exempted.
+This relaxes a safety gate: security-sensitive, L2. It supersedes the sentences
+of this ADR and of the security model that called it an open owner decision.
+**It has no KVM evidence yet.** One independent source-review audit of
+`431d4dc..7931709` found no fail-open path in the exemption; its findings
+(M1–M4, L1–L5) are repaired or recorded [below](#audit-of-431d4dc7931709-and-repairs),
+and the repairs are not re-audited.
+
+### Behaviour
+
+ManyFW still writes only to its own table. It never writes to, flushes,
+reorders or claims a foreign chain, and no ownership is inferred from a name: a
+foreign chain stays `owner: Unknown`. A foreign INPUT base chain no longer
+blocks a plan *by ownership alone* when **all** of these hold:
+
+1. the policy is schema version 2 (version 1 keeps its refusals, 4.1);
+2. ManyFW's own table is established (typed owned-table state with the
+   ownership boundary supported), so every INPUT operation is written in
+   ManyFW's own chain;
+3. the foreign ruleset is fully read (`ForeignRuleset::fully_read`): every
+   statement of every listed rule, in every family and hook;
+4. every foreign base chain on the INPUT hook has a readable priority strictly
+   after ManyFW's (-300);
+5. the chain that would block is one the conflict analysis reads.
+
+Otherwise the plan is refused as before, with the `Ownership` reason and the
+plain-words reason, which now also says which condition failed. Beside a chain
+that passes, the plan carries a notice naming the manager in `input_warnings`
+(`plan --observe`, the Apply review, the dry run and Apply reports): that
+manager's rules stay, and ManyFW does not manage them.
+
+One decision, `foreign_input_obstacle` (conditions 3 and 4), is read by the
+planner and by the live admission that Apply, the dry run, `status` and the
+boot restore share (schema v2 plans). The planner adds conditions 1, 2 and 5.
+The live admission does not evaluate ownership, before or after this change.
+Recovery and rollback run neither.
+
+UFW's `rt` and `hl` matches are now read as **undecided** read-only matches
+(as `limit` and `mark`): `ip6t_rt` and `xt_hl` change no packet, and `rt` drops
+by itself (hotdrop) only a packet whose extension headers are malformed, as
+`tcp` does for a truncated header. An undecided match is never "does not
+match": a drop behind it stays a possible conflict for every allow that reaches
+it. `recent` and `hashlimit` (`ufw limit`) stay unread and therefore refuse.
+Because `rt` and `hl` were unread before, a UFW ruleset was not fully read; it
+now is ([full reach](#full-reach-of-this-decision)).
+
+### Why hook order does not matter under these conditions
+
+For one hook, a packet passes only if no base chain drops it: `accept` ends
+only the current chain, `drop` is final. Therefore:
+
+- A ManyFW drop or deny default is final whatever runs before or after it. A
+  foreign accept cannot undo it.
+- A ManyFW accept is effective only if every other chain accepts too. That is
+  what the conflict analysis proves for each allow, and refuses otherwise.
+- Order can change a *verdict* only when a chain that runs first changes what
+  ManyFW's rules read (addresses, ports, ingress interface, conntrack state).
+  On INPUT, condition 4 puts every foreign chain after ManyFW's chain, so
+  nothing on INPUT runs first. A chain at -300 or earlier, or of unknown
+  priority, stays refused.
+- A foreign chain after ManyFW's may still change the packet; the analysis
+  already widens the changed field for the chains that follow it.
+- Two *foreign* chains at one priority run in an unspecified order; the analysis
+  takes both orders. ManyFW's chain at -300 is never tied with them, so the
+  "priority is conflicting" refusals protected nothing here once every
+  statement is read. They stay for rulesets that are not fully read.
+
+A foreign DNAT, redirect, `notrack` or mark rewrite in PREROUTING runs before
+ManyFW's INPUT chain whatever the priorities. Allows are analysed against it.
+ManyFW's chain judges the rewritten connection, so a redirect or local DNAT
+cannot deliver anything the policy does not allow on the rewritten tuple; it
+can make an allowed port reachable by another one, past the deny default, and
+denied traffic reach another port (the named limit of the
+[security model](../SECURITY.md#threat-boundaries)). Before this decision such
+a host with a foreign INPUT chain was refused outright, so the limit now
+applies to more hosts. A plan whose INPUT allow a readable redirect or DNAT
+reaches from another port (or, for an allow naming a destination, another
+address) carries a warning beside the notice: `redirected traffic reaches an
+allowed port: ...`. It is a warning, not a refusal: the service reached is one
+the policy allows from that same source, which a redirect or DNAT does not
+rewrite. An explicit INPUT `deny` of the original port stays subject to the
+redirect-past-deny limit.
+
+### What safety rests on
+
+1. The conflict analysis of the planned allows, and its live repeat at Apply
+   before mutation and under the lock, with the whole-ruleset fingerprint check
+   against the bundle's binding.
+2. The confirmation over a new connection.
+3. The deadline rollback.
+
+The management-path simulation (§2.3) judges ManyFW's own chains only. A
+foreign manager's rules are outside it; a drop there that would cut the
+management path is only refused by the conflict analysis (for an allow the
+policy names) and otherwise caught by 2 and 3.
+
+A manager that changes its rules after Apply is not detected by anything that
+runs by itself. `manyfw status` (`conflicts`), the next Apply and the next boot
+restore re-run the analysis. **A boot restore that refuses restores nothing**:
+the host has the manager's rules only, so ports that manager allows and ManyFW
+closed are open again, as are Docker-published ports only ManyFW's FORWARD
+default closed. One narrow change is enough: a deny that takes effect before
+the manager's accept of an allowed port (`ufw insert 1 deny from <address>` or
+`ufw prepend`; a `ufw deny from` appended behind the accept changes nothing for
+that port), or fail2ban's nftables table, which stays a possible conflict for
+the jailed port even after its bans expire, because its set is not read element
+by element. The notice says so. The boot restore runs after the nftables,
+netfilter-persistent, iptables, UFW and firewalld units and judges only what is
+loaded then.
+
+A host that applied before such a chain existed: the live admission already
+required a fully read ruleset wherever a hook holds more than one base chain
+(`refuse_unordered_foreign_chains`, in Apply and the boot restore). New with
+this decision is the priority condition: an INPUT chain added later at or
+before -300 makes `status` report a conflict and the boot restore refuse, even
+where the conflict analysis alone would have passed.
+
+A restarted `nftables.service` whose configuration starts with `flush ruleset`
+(the stock one) deletes ManyFW's table on a hand-written host.
+
+### Exclusions
+
+No writing to foreign chains, no "manager chains are owned", no relaxation for
+an unreadable ruleset, no change to the emitted rules or to recovery semantics.
+
+On a default UFW or firewalld host an **IPv6** allow is still refused (the `rt`
+drop, firewalld's reverse-path drop): use an IPv4-only policy there. A deny
+default then closes IPv6 INPUT, with the existing warning, and SSH over IPv6
+cannot be allowed by ManyFW on that host.
+
+### Tests
+
+Unit tests on the captured UFW and firewalld listings (KVM run 47245246082)
+and on built iptables-nft and nftables listings: an IPv4 SSH allow with a deny
+default plans and passes the live admission and the boot-restore admission; a
+shadowed allow, an IPv6 allow on UFW and on firewalld, an unread statement, a
+chain at or before -300, no owned table and schema v1 refuse; the live
+admission refuses a ruleset changed to conflict; the plan names the manager.
+No KVM scenario has run.
+
+### Full reach of this decision
+
+Every plan carries an INPUT default, so the INPUT ownership block also stopped
+every v2 FORWARD, OUTPUT and NAT rule on UFW, firewalld and iptables hosts.
+Lifting it opens those for all three. Reading `rt` and `hl` additionally lets a
+UFW ruleset be fully read, which lifts on such a host the refusals for several
+priorities on one hook, repeated priorities (`ip` and `ip6` both at 0
+included), the iptables-save metadata limitation, the bare-hook evidence
+limits and the live ordering check.
+
+The owner asked for coexistence beside these managers. The coordinator accepted
+this wider reach on the auditor's judgement that each lift is sound (an
+undecided match is explored both ways and excludes nothing in the NAT collision
+search). The owner has not approved the reach separately.
+
+On the captured UFW and firewalld hosts, a FORWARD deny, an OUTPUT deny, a
+srcnat entry and a redirect to the open SSH port plan; a FORWARD allow and a
+dnat to a forwarded host are refused by the managers' FORWARD policy and
+Docker's drops.
+
+A schema v2 FORWARD deny is checked against PREROUTING only, so a foreign
+FORWARD chain before ManyFW's could rewrite what the deny matches. A v2 plan
+with a FORWARD deny or deny default is therefore refused unless every foreign
+`ip`, `ip6` or `inet` base chain on FORWARD has a readable priority strictly
+after -300 (`foreign_forward_obstacle`, planner and live admission). Every
+FORWARD chain of the captured Docker (both backends), UFW, firewalld and
+iptables hosts runs at 0 or later.
+
+### Audit of 431d4dc..7931709 and repairs
+
+One independent source-review audit; no critical or high finding, no path where
+the exemption lets a foreign rule undo a ManyFW drop or admits a foreign INPUT
+chain at or before -300. The repairs below are not re-audited.
+
+- **M1.** A `set` or `map` statement was read as a no-op, but a dynamic update
+  ends the rule when its embedded limit is exceeded or the element cannot be
+  added. Each is now an undecided match. No capture in this repository holds
+  one.
+- **M2.** The warning and the reworded notice above.
+- **M3.** The trigger is stated in the notice and the security model; the
+  behaviour is unchanged.
+- **M4.** The full reach and the FORWARD condition above.
+- **L1.** Only the priority condition is new in the live admission.
+- **L2.** iptables-legacy INPUT rules get the notice, named
+  `iptables-legacy: <table>/INPUT`. A host whose only INPUT rules are legacy
+  ones and that has no ManyFW table yet is refused as before
+  (`MissingHook { hook: Input }`).
+- **L3, L5.** `flush ruleset` and fail2ban, above.
+
+### Open owner decision: boot restore with a shadowed allow
+
+Restoring at boot with a loud warning when the **only** obstacle is a shadowed
+allow would always leave the host tighter than not restoring. Unread rulesets,
+early chains and forwarding diversions would still refuse. **Not implemented;
+pending the owner's decision.**
