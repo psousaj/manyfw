@@ -996,13 +996,13 @@ impl FileStore {
     /// symlink itself, never its target.
     fn remove_connection_snapshot(&self, id: &str) {
         let path = self.connection_snapshot_path(id);
-        if let Err(error) = fs::remove_file(&path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!(
-                "warning: cannot remove the connection snapshot {}: {error}",
-                path.display()
-            );
+        if let Err(error) = fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "warning: cannot remove the connection snapshot {}: {error}",
+                    path.display()
+                );
+            }
         }
     }
 

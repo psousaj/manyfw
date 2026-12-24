@@ -8,6 +8,7 @@ use manyfw_core::backend::DiagnosticPlan;
 use manyfw_core::transaction::{ChangeArtifact, Checkpoint, ConfirmationDeadline};
 use serde_json::json;
 use std::cell::{Cell, RefCell};
+use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -92,10 +93,10 @@ impl Storage {
     }
 
     fn file_of(&self, id: &str, suffix: &str) -> PathBuf {
-        let hex = id
-            .bytes()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let mut hex = String::new();
+        for byte in id.bytes() {
+            let _ = write!(hex, "{byte:02x}");
+        }
         self.0.join("transactions").join(format!("{hex}{suffix}"))
     }
 }

@@ -308,13 +308,12 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
     for unit in &wanted {
         match activate(system, manager, unit) {
             Ok(()) => {
-                if unit.next_boot_only
-                    && !restore_was_enabled
-                    && let Err(error) = system.record_restore_pending()
-                {
-                    notes.push(format!(
-                        "`manyfw status` will report the boot restore as not run until the next boot: {error}"
-                    ));
+                if unit.next_boot_only && !restore_was_enabled {
+                    if let Err(error) = system.record_restore_pending() {
+                        notes.push(format!(
+                            "`manyfw status` will report the boot restore as not run until the next boot: {error}"
+                        ));
+                    }
                 }
                 services.push(ServiceState {
                     name: unit.name,
@@ -555,10 +554,10 @@ pub(crate) fn disable<S: System>(system: &S) -> Result<ServiceReport, String> {
             Err(error) => failures.push(error),
         }
     }
-    if manager == ServiceManager::Systemd
-        && let Err(error) = system.run("systemctl", &["daemon-reload"])
-    {
-        failures.push(error);
+    if manager == ServiceManager::Systemd {
+        if let Err(error) = system.run("systemctl", &["daemon-reload"]) {
+            failures.push(error);
+        }
     }
     if !failures.is_empty() {
         return Err(format!(

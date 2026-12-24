@@ -386,12 +386,13 @@ fn translated(
 /// IPv4 address, or, with the interface unknown, any of this host's and the
 /// dialled one.
 fn redirect_candidates(packet: &Packet, addresses: &[HeldAddress]) -> Vec<IpAddr> {
-    if let Ingress::Interface(name) = &packet.ingress
-        && let Some(primary) = addresses
+    if let Ingress::Interface(name) = &packet.ingress {
+        if let Some(primary) = addresses
             .iter()
             .find(|held| held.interface == *name && held.address.is_ipv4())
-    {
-        return vec![primary.address];
+        {
+            return vec![primary.address];
+        }
     }
     let mut candidates = addresses
         .iter()

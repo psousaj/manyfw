@@ -73,10 +73,10 @@ impl Rules {
         let mut sets = BTreeSet::new();
         for expression in chain("input").iter().chain(&chain("dstnat")) {
             for one in expression.as_array().unwrap() {
-                if let Some(name) = one["match"]["right"].as_str()
-                    && name.starts_with('@')
-                {
-                    sets.insert(name.to_owned());
+                if let Some(name) = one["match"]["right"].as_str() {
+                    if name.starts_with('@') {
+                        sets.insert(name.to_owned());
+                    }
                 }
             }
         }
