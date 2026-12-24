@@ -127,6 +127,20 @@ reboot_guest() {
 enable_manyfw() {
     groot manyfw enable >"$scenario_dir/$1-enable.json" 2>"$scenario_dir/$1-enable.err" \
         || die "manyfw enable failed: $(tail -1 "$scenario_dir/$1-enable.err")"
+    expect_no_enable_cycle "$scenario_dir/$1-enable.json"
+}
+# No guest but the stock-image firewalld one has a boot ordering cycle through
+# ManyFW's units (#68), so `enable` must not report one; OpenRC has no such
+# check. A check that could not run, or a cycle between other units, is noted.
+expect_no_enable_cycle() {
+    local notes
+    notes=$(python3 -I -c 'import json,sys
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "restore_ordering_cycle" not in report, report["restore_ordering_cycle"]
+for text in report.get("notes", []):
+    if "ordering cycle check could not run" in text or "ordering cycle between other units" in text:
+        print(text)' "$1") || die "enable reports an ordering cycle on this guest: $(cat "$1")"
+    [[ -z "$notes" ]] || note "enable: $notes"
 }
 
 no_pending_transaction() {

@@ -19,6 +19,33 @@ docker network ls -q --filter label=mfw-vps | xargs -r docker network rm >/dev/n
 rm -f /etc/mfw-vps/pad; ip link delete mfw-pad 2>/dev/null || true'
 }
 
+# Docker's native nftables backend, with the forwarding it requires persisted,
+# and a reboot so that nothing of the iptables backend (its FORWARD DROP
+# policy) stays behind. Writes the driver Docker reports to FILE.
+switch_docker_to_nftables() {
+    local backend
+    groot sh -c 'set -e
+printf "%s\n" "{\"firewall-backend\":\"nftables\"}" >/etc/docker/daemon.json
+printf "%s\n" net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 net.ipv6.conf.default.forwarding=1 >/etc/sysctl.d/99-mfw-vps-forwarding.conf
+sysctl -q -p /etc/sysctl.d/99-mfw-vps-forwarding.conf'
+    reboot_guest
+    wait_until 90 'Docker with the nftables backend' groot docker info
+    backend=$(groot docker info --format '{{.FirewallBackend.Driver}}')
+    [[ "$backend" == nftables ]] || die "Docker did not report the nftables firewall backend: $backend"
+    printf '%s\n' "$backend" >"$1"
+}
+
+# Turns Docker's live-restore on, so that its containers keep running while
+# dockerd is stopped; cleanup_scenario turns it off again. reset-failed also
+# clears the start rate limit of the units.
+enable_docker_live_restore() {
+    groot python3 -I "$G/vps-live-restore.py" on
+    groot sh -c 'systemctl reset-failed docker.service docker.socket && systemctl restart docker.service'
+    wait_until 90 'Docker with live-restore' groot docker info
+    [[ "$(groot docker info --format '{{.LiveRestoreEnabled}}')" == true ]] \
+        || die "Docker's live-restore did not take effect"
+}
+
 vps_network() {
     groot docker network create --label mfw-vps --subnet "$2" \
         -o "com.docker.network.bridge.name=$3" "$1" >/dev/null
@@ -360,6 +387,104 @@ scenario_docker_source_replan_after_recreate() {
     ok 'a new plan, Apply and confirm from a new connection cover the source again'
 }
 
+# A connection from the container's own namespace and address to the source
+# port. It needs no dockerd, only the container that live-restore keeps.
+namespace_connects() {
+    groot nsenter "--net=/proc/$1/ns/net" python3 -I "$G/vps-connect.py" "$2" 172.31.91.1 18101
+}
+
+# A removed container's address leaves the set, another container that takes it
+# is not admitted, and the identity's recreated container is admitted at its new
+# address. ADR-0007 4.6: the sets admit by address, so an address freed within
+# a lease (30 s) is admitted until it expires; the reuse here comes after that.
+scenario_docker_source_readdress_and_reuse() {
+    local _ elements
+    confirm_source_policy
+    wait_until 30 'the source container to reach the host under the policy' \
+        container_connects vps-src 172.31.91.1 18101
+    groot docker rm --force vps-src >/dev/null
+    wait_until 50 'the address of the removed container to expire' source_sets_empty
+    ok "the removed container's address expired from the source set"
+    vps_container vps-reuse vpssrc 172.31.91.10 vps-reuse python:3.12-alpine sleep 86400
+    vps_container vps-src vpssrc 172.31.91.77 vps-src python:3.12-alpine sleep 86400
+    # Docker's own rules for the new containers are the scenario's change.
+    foreign_begin
+    wait_until 90 'docker-sync to add the new address' source_sets_hold 172.31.91.77
+    wait_until 30 'the recreated container to reach the host' \
+        container_connects vps-src 172.31.91.1 18101
+    ok 'the recreated container is admitted at its new address'
+    start_listener 18102
+    wait_until 30 'the reusing container to reach a port no rule restricts' \
+        container_connects vps-reuse 172.31.91.1 18102
+    # Longer than a whole element lease: nothing adds the old address back.
+    for _ in 1 2 3 4 5 6 7 8; do
+        sleep 5
+        elements=$(source_set_elements) || die 'cannot read the source sets'
+        ! grep -q ' 172\.31\.91\.10$' <<<"$elements" \
+            || die "the reused address is in the source set: $elements"
+        grep -q ' 172\.31\.91\.77$' <<<"$elements" \
+            || die "the new address left the source set: $elements"
+    done
+    expect_container_denied vps-reuse 172.31.91.1 18101
+    ok 'the old address, now of a container that is no source, is not admitted'
+    expect_healthy readdressed
+    ok 'status is healthy'
+}
+
+# Docker stopped (dockerd and its socket; live-restore keeps the container):
+# SPECIFICATION and SECURITY say docker-sync renews nothing and deletes
+# nothing, so the admissions expire within the element timeout, and `status`
+# cannot tell whether a source network is the planned one (`docker_sync:
+# unknown`, never healthy). Docker back, the sets are filled again.
+scenario_docker_source_daemon_stop() {
+    local pid
+    docker_clean
+    enable_docker_live_restore
+    confirm_source_policy
+    note "Docker firewall backend: $(groot docker info --format '{{.FirewallBackend.Driver}}')"
+    pid=$(groot docker inspect --format '{{.State.Pid}}' vps-src)
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die 'the source container has no running PID'
+    wait_until 30 'the source container to reach the host from its namespace' \
+        namespace_connects "$pid" 172.31.91.10
+    groot systemctl stop docker.socket docker.service
+    guest_fails groot systemctl is-active --quiet docker.service || die 'Docker is still running'
+    groot test -e "/proc/$pid/ns/net" || die 'live-restore did not keep the source container running'
+    snapshot_foreign "$scenario_dir/daemon-down-before.json" ordered
+    wait_until 50 'the source set to empty with Docker stopped' source_sets_empty
+    ok 'with Docker stopped the admissions expired'
+    status daemon-down
+    expect_status docker_sync.state unknown
+    expect_status overall unknown
+    [[ "$STATUS_RC" != 0 ]] || die 'status exits 0 while Docker is stopped'
+    groot systemctl is-active --quiet manyfw-docker-sync.service \
+        || die 'docker-sync stopped with Docker instead of staying up without renewing'
+    ok 'status reports docker_sync unknown, never healthy, and docker-sync stays active'
+    groot test -e "/proc/$pid/ns/net" || die 'the source container ended; its refusal would prove nothing'
+    guest_fails namespace_connects "$pid" 172.31.91.10 >"$scenario_dir/denied-daemon-down.txt" 2>&1 \
+        || die 'the source container reached the host with Docker stopped'
+    # A dropped SYN times out; a namespace or path that is down fails another way.
+    grep -q 'timed out' "$scenario_dir/denied-daemon-down.txt" \
+        || die "the refusal is not a drop: $(cat "$scenario_dir/denied-daemon-down.txt")"
+    ok 'the still running source container is denied'
+    groot journalctl -u manyfw-docker-sync.service -b --no-pager -o cat \
+        >"$scenario_dir/docker-sync-daemon-down.log" || die 'cannot read the docker-sync journal'
+    snapshot_foreign "$scenario_dir/daemon-down-after.json" ordered
+    cmp -s "$scenario_dir/daemon-down-before.json" "$scenario_dir/daemon-down-after.json" \
+        || die 'foreign firewall state changed while Docker was stopped'
+    ok 'the foreign state is unchanged while Docker was stopped'
+    groot sh -c 'systemctl reset-failed docker.service docker.socket && systemctl start docker.socket docker.service'
+    wait_until 90 'Docker to answer again' groot docker info
+    # A starting daemon rewrites its own rules: the comparison starts here.
+    foreign_begin
+    wait_until 90 'docker-sync to be healthy with Docker back' docker_sync_state healthy
+    wait_until 60 'the source set to be filled again' source_sets_hold 172.31.91.10
+    wait_until 30 'the source container to reach the host again' \
+        namespace_connects "$pid" 172.31.91.10
+    expect_container_denied vps-other 172.31.91.1 18101
+    expect_healthy restarted
+    ok 'Docker back: the sets are filled, the container admitted and status healthy'
+}
+
 collections() {
     groot sh -c "journalctl -u manyfw-docker-sync.service -b --no-pager -o cat | grep 'docker-sync: ' || true"
 }
@@ -405,6 +530,21 @@ PY
     ok 'docker-sync collected a busy host within its warning threshold'
     wait_until 60 'docker-sync to cover the source on a busy host' docker_sync_state healthy
     ok 'the docker: source is covered on a busy host'
+}
+
+# Debian 13 (#69): Docker's native nftables backend for the `docker:` source
+# scenarios that follow in this shard.
+scenario_debian_docker_nftables_backend() {
+    local tables
+    docker_clean
+    remove_manyfw
+    switch_docker_to_nftables "$scenario_dir/docker-firewall-backend.txt"
+    # The backend switch and its reboot changed Docker's state on purpose.
+    foreign_begin
+    tables=$(groot /usr/sbin/nft list tables) || die 'cannot list the nftables tables'
+    grep -qx 'table ip docker-bridges' <<<"$tables" \
+        || die "Docker has no native nftables table: $tables"
+    ok 'Docker runs its native nftables backend'
 }
 
 # Debian 13 (#69): the kernel the `create element` choice is about (from 6.12

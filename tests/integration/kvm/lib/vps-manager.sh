@@ -1,16 +1,25 @@
 # shellcheck shell=bash
 # Scenarios of the suites/vps-host.sh guests where another firewall manager
-# owns an INPUT base chain: UFW, firewalld and netfilter-persistent with a saved
-# INPUT rule (#69, ADR-0007 6). The one-step Apply path refuses there, for every
-# policy shape, with an `Ownership` block reason naming that chain; relaxing it
-# is an open owner decision. These prove the refusal, and the lifecycle of a
-# host with no confirmed policy: none of them needs a successful Apply.
+# owns an INPUT base chain: UFW, firewalld and netfilter-persistent with saved
+# INPUT rules (#69). One-step Apply works beside such a chain only on narrow
+# conditions (ADR-0007, owner decision 2026-12-24; docs/SPECIFICATION.md,
+# one-step Apply preconditions), writes only `inet manyfw` and names the
+# manager. Some scenarios also keep the lifecycle of a host with no confirmed
+# policy.
+#
+# Provisioning gives every manager SSH, MANAGER_PORT accepted (no policy here
+# allows it) and DROPPED_PORT dropped. The probes of MANAGER_PORT come from the
+# namespace client, an address no policy allows.
 
-# The block reason Apply must give on this guest, word for word.
-manager_input_refusal() {
+MANAGER_PORT=18080
+DROPPED_PORT=18081
+
+# The manager and chain that the notice and the refusals name on this guest.
+manager_input_chain() {
     case $manager in
-        ufw | iptables-persistent) echo 'Ownership { resource: "filter/INPUT", owner: Unknown }' ;;
-        firewalld) echo 'Ownership { resource: "firewalld/filter_INPUT", owner: Unknown }' ;;
+        ufw) echo 'ufw: filter/INPUT' ;;
+        firewalld) echo 'firewalld: firewalld/filter_INPUT' ;;
+        iptables-persistent) echo 'iptables: filter/INPUT' ;;
         *) return 1 ;;
     esac
 }
@@ -59,50 +68,6 @@ scenario_manager_enable_without_policy() {
     ok 'enable, twice, installed and enabled the services and left the ruleset byte-identical'
 }
 
-# The dry run and Apply of the policy that only keeps the harness's SSH.
-scenario_manager_apply_refused_foreign_input() {
-    local refusal phase control="$CURRENT_DIR/cm"
-    refusal=$(manager_input_refusal) || die "no refusal contract for manager $manager"
-    reset_manyfw
-    foreign_begin
-    policy_allow | stage_policy allow
-    ruleset_bytes "$scenario_dir/ruleset-before.nft"
-    records_listing "$scenario_dir/records-before.txt"
-    # A connection opened before both and used again after them.
-    ssh_options
-    ssh -o ControlMaster=yes -o "ControlPath=$control" -o ControlPersist=300 \
-        "${SSH_OPTIONS[@]}" "$GUEST_USER@127.0.0.1" 'printf "%s\n" "$SSH_CONNECTION"' \
-        >"$scenario_dir/connection-before.txt"
-    for phase in dry apply; do
-        session "$phase" allow 60
-        fetch_session "$phase"
-        [[ "$(session_rc "$phase" "$phase")" =~ ^[1-9][0-9]*$ ]] \
-            || die "$phase was not refused: status $(session_rc "$phase" "$phase")"
-        expect_diagnostic "$scenario_dir/$phase-$phase.err" 'planner refused:'
-        expect_diagnostic "$scenario_dir/$phase-$phase.err" "$refusal"
-        expect_diagnostic "$scenario_dir/$phase-$phase.err" \
-            'one-step Apply is not supported beside another manager'
-        ok "$phase refused: $refusal"
-    done
-    no_pending_transaction || die 'the refused Apply left a transaction pending'
-    records_listing "$scenario_dir/records-after.txt"
-    cmp -s "$scenario_dir/records-before.txt" "$scenario_dir/records-after.txt" \
-        || die 'the refused Apply left a transaction or arm record'
-    ok 'no transaction record or recovery arm was written'
-    expect_no_owned_table
-    ruleset_bytes "$scenario_dir/ruleset-after.nft"
-    cmp -s "$scenario_dir/ruleset-before.nft" "$scenario_dir/ruleset-after.nft" \
-        || die 'the refused Apply changed the ruleset'
-    ok "there is no inet manyfw table and the manager's ruleset is byte-identical"
-    ssh -o "ControlPath=$control" "${SSH_OPTIONS[@]}" "$GUEST_USER@127.0.0.1" \
-        'printf "%s\n" "$SSH_CONNECTION"' >"$scenario_dir/connection-after.txt" \
-        || die 'the connection opened before the refusals no longer works'
-    cmp -s "$scenario_dir/connection-before.txt" "$scenario_dir/connection-after.txt" \
-        || die 'the connection opened before the refusals did not survive them'
-    vm_ssh true || die 'a new SSH connection was refused'
-    ok 'SSH works over the connection opened before and over a new one'
-}
-
 # The foreign state is taken before `enable`, so the manager's ruleset after the
 # reboot must equal the one ManyFW was never enabled beside. The ordering cycles
 # of the guest are recorded on a boot of that state too.
@@ -139,12 +104,342 @@ scenario_manager_disable_without_policy() {
     ok "the manager's ruleset is byte-identical"
 }
 
+# --- one-step Apply beside the manager ---------------------------------------
+
+manager_probe() {
+    groot ip netns exec vpsclient python3 -I "$G/vps-connect.py" 198.18.51.2 198.18.51.1 "$MANAGER_PORT"
+}
+# The same listener from this host, which loopback reaches whatever the policy.
+manager_port_listening() {
+    groot python3 -I "$G/vps-connect.py" 198.18.51.1 198.18.51.1 "$MANAGER_PORT"
+}
+expect_manager_port_open() {
+    wait_until 30 "the port the manager allows, from the client ($1)" manager_probe
+    ok "$1: the port the manager allows is reachable from the client"
+}
+expect_manager_port_closed() {
+    wait_until 30 "the listener on the port the manager allows ($1)" manager_port_listening
+    guest_fails manager_probe >"$scenario_dir/$1-client.txt" 2>&1 \
+        || die "the deny default admits the port the manager allows ($1)"
+    # A dropped SYN times out; a client path that is down fails another way.
+    grep -q 'timed out' "$scenario_dir/$1-client.txt" \
+        || die "the client was not refused by a drop: $(cat "$scenario_dir/$1-client.txt")"
+    ok "$1: the port the manager allows and the policy does not is dropped"
+}
+
+# would_apply_notice FILE CHAIN: the one notice of a would-apply dry run, which
+# names CHAIN and says that the deny default closes ports.
+would_apply_notice() {
+    python3 -I -c 'import json,sys
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+assert report["status"] == "would_apply", report["status"]
+found = [w for w in report["warnings"] if "this host also has INPUT rules (" in w]
+assert len(found) == 1, report["warnings"]
+for text in (sys.argv[2], "that ManyFW does not manage",
+             "deny default closes the ports they allow"):
+    assert text in found[0], (text, found[0])
+print(found[0])' "$1" "$2"
+}
+
+# apply_beside_manager NAME: the dry run, Apply and confirm of the policy that
+# keeps only the harness's SSH, each with its notice, and the manager's rules
+# as they were. Sets APPLY_ID.
+apply_beside_manager() {
+    local name=$1 chain notice
+    chain=$(manager_input_chain) || die "no coexistence contract for manager $manager"
+    policy_allow | stage_policy allow
+    snapshot_foreign "$scenario_dir/$name-manager-before.json" ordered
+    session dry allow 90
+    fetch_session "$name"
+    [[ "$(session_rc "$name" dry)" == 0 ]] \
+        || die "the dry run was refused: $(tail -1 "$scenario_dir/$name-dry.err" 2>/dev/null)"
+    notice=$(would_apply_notice "$scenario_dir/$name-dry.json" "$chain") \
+        || die "the dry run has no notice naming $chain: $(cat "$scenario_dir/$name-dry.json")"
+    ok "the dry run would apply, with a notice naming $chain"
+    apply_policy "$name" allow 90
+    grep -qF -- "warning: $notice" "$scenario_dir/$name-apply.err" \
+        || die "Apply's review does not carry the dry run's notice"
+    ok 'Apply printed the same notice as a warning'
+    confirm_new "$name"
+    expect_confirmed "$name"
+    vm_ssh true || die 'the harness source cannot open a new SSH connection'
+    ok 'a new connection confirmed, and SSH from the harness source is accepted'
+    snapshot_foreign "$scenario_dir/$name-manager-after.json" ordered
+    cmp -s "$scenario_dir/$name-manager-before.json" "$scenario_dir/$name-manager-after.json" \
+        || die "Apply changed the manager's rules"
+    ok "the manager's rules are unchanged"
+}
+
+# --- refusals beside the manager ---------------------------------------------
+
+# The diagnostic of the refusal that ends the stderr FILE.
+refusal_diagnostic() {
+    python3 -I -c 'import json,sys
+lines = [line for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+report = json.loads(lines[-1])
+assert report["status"] == "error", report
+print(report["diagnostic"])' "$1"
+}
+
+# conflict_refusal DIAGNOSTIC RULE: refused because RULE is (possibly) shadowed,
+# and for no ownership reason: every other condition holds.
+conflict_refusal() {
+    [[ "$1" == *"allow rule $2 conflicts with "* || "$1" == *"allow rule $2 may conflict with "* ]] \
+        || die "the refusal is not a conflict of rule $2: $1"
+    [[ "$1" != *'Ownership {'* ]] || die "the refusal also has an ownership reason: $1"
+}
+# unread_refusal DIAGNOSTIC CHAIN: refused for a statement that is not read.
+unread_refusal() {
+    local needle
+    for needle in "one-step Apply is not supported beside another manager's INPUT chain (" \
+        "$2" 'statements this analysis cannot read'; do
+        [[ "$1" == *"$needle"* ]] || die "the refusal does not say '$needle': $1"
+    done
+}
+
+# expect_refused_beside POLICY CHECK ARGUMENT: the planner refuses the dry run
+# and Apply of the staged POLICY, CHECK accepts the diagnostic, and nothing
+# changes.
+expect_refused_beside() {
+    local policy=$1 check=$2 argument=$3 phase diagnostic
+    ruleset_bytes "$scenario_dir/ruleset-before.nft"
+    records_listing "$scenario_dir/records-before.txt"
+    for phase in dry apply; do
+        session "$phase" "$policy" 60
+        fetch_session "$phase"
+        [[ "$(session_rc "$phase" "$phase")" =~ ^[1-9][0-9]*$ ]] \
+            || die "$phase was not refused: status $(session_rc "$phase" "$phase")"
+        diagnostic=$(refusal_diagnostic "$scenario_dir/$phase-$phase.err") \
+            || die "$phase left no refusal: $(tail -1 "$scenario_dir/$phase-$phase.err" 2>/dev/null)"
+        [[ "$diagnostic" == *'planner refused:'* ]] || die "not a planner refusal: $diagnostic"
+        "$check" "$diagnostic" "$argument"
+        note "$phase diagnostic: $diagnostic"
+        ok "$phase was refused: $check $argument"
+    done
+    no_pending_transaction || die 'the refused Apply left a transaction pending'
+    records_listing "$scenario_dir/records-after.txt"
+    cmp -s "$scenario_dir/records-before.txt" "$scenario_dir/records-after.txt" \
+        || die 'the refused Apply left a transaction or arm record'
+    expect_no_owned_table
+    ruleset_bytes "$scenario_dir/ruleset-after.nft"
+    cmp -s "$scenario_dir/ruleset-before.nft" "$scenario_dir/ruleset-after.nft" \
+        || die 'the refused Apply changed the ruleset'
+    vm_ssh true || die 'a new SSH connection was refused'
+    ok 'nothing was applied: no transaction, record or table, and the ruleset is byte-identical'
+}
+
+# unread_rule add|remove, through the manager (guest/vps-unread-rule.sh).
+unread_rule() { groot sh "$G/vps-unread-rule.sh" "$1" "$manager" || die "cannot $1 the unread rule"; }
+
+# The IPv4 SSH allow plus an IPv6 one. UFW's `rt` drop and firewalld's
+# reverse-path drop are never proven not to match.
+policy_allow_ipv6() {
+    policy_allow
+    policy_rule vps-management-v6 cidr:::/0 host:self 22 allow 6
+}
+
+scenario_manager_apply_beside_manager() {
+    reset_manyfw
+    start_listener "$MANAGER_PORT"
+    expect_manager_port_open before-apply
+    foreign_begin
+    apply_beside_manager beside
+    expect_manager_port_closed applied
+    expect_healthy beside
+    ok 'status is healthy beside the manager'
+}
+
+# The restore runs after the manager, on the rules it has loaded again.
+scenario_manager_coexistence_survives_reboot() {
+    remove_manyfw
+    record_ordering_baseline
+    [[ "$manager" != firewalld ]] || expect_no_ordering_cycle "$scenario_dir/baseline-journal.txt"
+    reset_manyfw
+    apply_beside_manager beside
+    start_listener "$MANAGER_PORT"
+    expect_manager_port_closed applied
+    owned_table "$scenario_dir/owned-before.json"
+    foreign_begin reboot
+    reboot_guest
+    expect_boot_restored
+    [[ "$(json_get "$scenario_dir/boot-restore.json" transaction_id)" == "$APPLY_ID" ]] \
+        || die 'the restore used another transaction than the confirmed one'
+    owned_table "$scenario_dir/owned-after.json"
+    expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
+    ok 'the reboot restored the confirmed table beside the manager'
+    expect_boot_order
+    start_listener "$MANAGER_PORT"
+    expect_manager_port_closed rebooted
+    vm_ssh true || die 'the harness source cannot open a new SSH connection'
+    expect_healthy rebooted
+    ok 'status is healthy and SSH works after the reboot'
+}
+
+scenario_manager_shadowed_allow_refused() {
+    reset_manyfw
+    foreign_begin
+    {
+        policy_allow
+        policy_rule vps-shadowed cidr:198.18.51.0/24 host:self "$DROPPED_PORT" allow 10
+    } | stage_policy shadowed
+    expect_refused_beside shadowed conflict_refusal vps-shadowed
+    ok 'an allow the manager drops is refused as a conflict'
+}
+
+scenario_manager_unread_rule_refused() {
+    local chain
+    chain=$(manager_input_chain) || die "no coexistence contract for manager $manager"
+    reset_manyfw
+    unread_rule add
+    foreign_begin
+    policy_allow | stage_policy unread
+    expect_refused_beside unread unread_refusal "$chain"
+    unread_rule remove
+    # The manager's own change: the foreign state is compared from here.
+    foreign_begin
+    apply_beside_manager removed
+    expect_healthy removed
+    ok 'without the unread rule the same policy applies'
+}
+
+# A manager's rules change after a confirmed Apply. Nothing watches them, so
+# `status` and the next boot restore must show it.
+scenario_manager_changed_after_apply() {
+    local service detail
+    reset_manyfw
+    apply_beside_manager first
+    expect_healthy before
+    unread_rule add
+    status changed
+    [[ "$STATUS_RC" != 0 ]] || die 'status exits 0 beside a rule it cannot read'
+    expect_status overall degraded
+    expect_status owned_table.state in_sync
+    expect_status conflicts.state refused
+    detail=$(json_get "$STATUS_FILE" conflicts.details)
+    [[ "$detail" == *'statements this analysis cannot read'* ]] \
+        || die "status does not say why: $detail"
+    note "status conflicts: refused $detail"
+    ok 'status reports conflicts refused for the unread statement, and is degraded'
+    snapshot_foreign "$scenario_dir/reboot-manager-before.json" reboot
+    reboot_guest
+    expect_restore_refused changed
+    detail=$(json_get "$scenario_dir/changed-boot-restore.json" detail)
+    [[ "$detail" == *'statements this analysis cannot read'* ]] \
+        || die "the boot restore does not say why: $detail"
+    note "boot restore: refused $detail"
+    expect_no_owned_table
+    for service in $(manager_services); do
+        groot systemctl is-active --quiet "$service" || die "$service did not start at boot"
+    done
+    snapshot_foreign "$scenario_dir/reboot-manager-after.json" reboot
+    cmp -s "$scenario_dir/reboot-manager-before.json" "$scenario_dir/reboot-manager-after.json" \
+        || die "the manager's rules differ after the reboot"
+    vm_ssh true || die 'the harness source cannot open a new SSH connection'
+    ok 'the boot restore refused without a ManyFW table, and the manager started with its rules'
+    unread_rule remove
+    foreign_begin
+    apply_beside_manager again
+    expect_healthy again
+    ok 'without the unread rule a new Apply and confirm return status to healthy'
+}
+
+scenario_manager_ipv6_allow_refused() {
+    reset_manyfw
+    foreign_begin
+    policy_allow_ipv6 | stage_policy ipv6
+    expect_refused_beside ipv6 conflict_refusal vps-management-v6
+    ok 'an IPv6 allow is refused as a possible conflict'
+}
+
+# netfilter-persistent: the product did not test an IPv6 allow beside it, so
+# the outcome is recorded and not judged. Only a dry run: nothing is applied.
+scenario_manager_ipv6_allow_observed() {
+    local rc diagnostic
+    reset_manyfw
+    foreign_begin
+    policy_allow_ipv6 | stage_policy ipv6
+    ruleset_bytes "$scenario_dir/ruleset-before.nft"
+    session dry ipv6 60
+    fetch_session ipv6
+    rc=$(session_rc ipv6 dry)
+    if [[ "$rc" == 0 ]]; then
+        note "IPv6 allow: $(json_get "$scenario_dir/ipv6-dry.json" status)"
+    elif [[ "$rc" =~ ^[1-9][0-9]*$ ]]; then
+        diagnostic=$(refusal_diagnostic "$scenario_dir/ipv6-dry.err") \
+            || die "the dry run failed without a diagnostic: $(tail -1 "$scenario_dir/ipv6-dry.err")"
+        note "IPv6 allow: refused: $diagnostic"
+    else
+        die "the dry run left no status: $rc"
+    fi
+    expect_no_owned_table
+    ruleset_bytes "$scenario_dir/ruleset-after.nft"
+    cmp -s "$scenario_dir/ruleset-before.nft" "$scenario_dir/ruleset-after.nft" \
+        || die 'the dry run changed the ruleset'
+    ok 'the outcome of an IPv6 allow is recorded and the dry run changed nothing'
+}
+
+scenario_manager_disable_after_coexistence() {
+    reset_manyfw
+    start_listener "$MANAGER_PORT"
+    expect_manager_port_open before-apply
+    ruleset_bytes "$scenario_dir/ruleset-before.nft"
+    apply_beside_manager beside
+    expect_manager_port_closed applied
+    foreign_begin
+    expect_disable_removes_only_manyfw
+    ruleset_bytes "$scenario_dir/ruleset-after.nft"
+    cmp -s "$scenario_dir/ruleset-before.nft" "$scenario_dir/ruleset-after.nft" \
+        || die 'the ruleset after disable is not the one before ManyFW'
+    ok 'the ruleset after disable is byte-identical to the one before Apply'
+    expect_manager_port_open disabled
+}
+
+# enable_cycle_finding RC REPORT PRE_JOURNAL BOOT_JOURNAL: what `enable` said
+# about the boot's ordering, held against the boot before it (PRE_JOURNAL) and
+# the boot after it. Prints one finding, or fails. systemd reports cycles in a
+# varying order, so detection is sampled: a cycle `enable` did not see is
+# recorded, unless systemd then dropped the restore.
+enable_cycle_finding() {
+    python3 -I -c 'import json,re,sys
+rc, report_path, pre_path, boot_path = int(sys.argv[1]), *sys.argv[2:]
+CYCLE = re.compile(r"systemd\[\d+\]: .*(ordering cycle|dependency cycle|found dependency on|break cycle)", re.I)
+def cycle_lines(path):
+    return [line for line in open(path, encoding="utf-8", errors="replace") if CYCLE.search(line)]
+pre, boot = cycle_lines(pre_path), cycle_lines(boot_path)
+report = json.load(open(report_path, encoding="utf-8"))
+blocker = report.get("restore_ordering_cycle")
+other = any("ordering cycle between other units" in text for text in report.get("notes", []))
+dropped = any("Job manyfw-restore.service/start deleted to break ordering cycle" in line for line in boot)
+if blocker is not None:
+    assert rc == 1, f"a reported cycle left exit status {rc}"
+    assert report["status"] == "enabled_restore_blocked", report["status"]
+    assert blocker["state"] == "restore_ordering_cycle", blocker["state"]
+    members = {job.split("/")[0] for cycle in blocker["cycles"] for job in cycle["members"]}
+    assert "manyfw-restore.service" in members, members
+    foreign = {unit for unit in ("cloud-init.service", "firewalld.service", "network-pre.target",
+                                 "sysinit.target") if any(unit in line for line in pre + boot)}
+    assert members & foreign, (sorted(members), sorted(foreign))
+    print("restore_ordering_cycle reported: " + ", ".join(sorted(members)))
+else:
+    assert rc == 0, f"enable exited {rc} without reporting a cycle"
+    assert not dropped or other, "systemd dropped manyfw-restore and enable said nothing of a cycle"
+    if other:
+        print("enable reported a cycle between other units" + (", yet systemd dropped manyfw-restore" if dropped else ""))
+    elif boot:
+        print("enable_missed_cycle: enable reported no cycle and the next boot has one")
+    else:
+        assert not pre, "the boot before enable had a cycle, yet enable reported none and the next boot has none"
+        print("no foreign cycle on either boot")' "$@"
+}
+
 # The stock image as a user has it, foreign cycle included. Which job systemd
 # deletes is not ManyFW's to choose, so either outcome passes: the restore ran
 # and had nothing to restore, or it was deleted and status says it did not run.
+# `enable` either reports the cycle through ManyFW's units or not, and both
+# journals must agree with it (enable_cycle_finding).
 # Last in its shard: on such a boot firewalld itself may not start.
 scenario_manager_stock_image_foreign_cycle() {
-    local enabled_in restored_in recorded firewalld cycles
+    local enabled_in restored_in recorded firewalld cycles enable_rc=0 finding
     remove_manyfw
     groot rm -f /etc/cloud/cloud-init.disabled || die 'cannot enable cloud-init again'
     reboot_guest
@@ -154,12 +449,21 @@ scenario_manager_stock_image_foreign_cycle() {
     # systemd may have deleted it on that boot; the comparison needs its rules.
     groot systemctl start firewalld.service || die 'cannot start firewalld'
     foreign_begin reboot
-    enable_manyfw enable
+    groot manyfw enable >"$scenario_dir/enable.json" 2>"$scenario_dir/enable.err" || enable_rc=$?
+    note "enable exited $enable_rc: $(cat "$scenario_dir/enable.json")"
+    unit_state_checks
     enabled_in=$(boot_id) || die 'cannot read the boot ID'
     reboot_guest
     boot_journal "$scenario_dir/journal.txt"
     cycles=$(ordering_cycle_lines "$scenario_dir/journal.txt")
     note "ordering cycle lines after enable: ${cycles:-none}"
+    finding=$(enable_cycle_finding "$enable_rc" "$scenario_dir/enable.json" \
+        "$scenario_dir/pre-enable-journal.txt" "$scenario_dir/journal.txt") \
+        || die 'what enable said does not fit the boots (see scenario.log)'
+    note "$finding"
+    [[ "$enable_rc" == 0 ]] || grep -q '^ERROR: restore_ordering_cycle:' "$scenario_dir/enable.err" \
+        || die "enable exited $enable_rc without its error line: $(cat "$scenario_dir/enable.err")"
+    ok "enable installed and enabled the units; $finding"
     firewalld=$(groot systemctl is-active firewalld.service || true)
     note "firewalld.service after the reboot: ${firewalld:-unknown}"
     boot_result "$scenario_dir/boot-restore.json"

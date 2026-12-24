@@ -30,15 +30,23 @@ def _shard(platform, manager, scenarios):
     }
 
 
-# Every variant with a foreign manager. Its INPUT base chain makes the one-step
-# Apply path refuse, so these prove that refusal, and the lifecycle and boot
-# ordering of a host with no confirmed policy.
+# Every variant with a foreign manager: the lifecycle and boot ordering of a
+# host with no confirmed policy, then one-step Apply beside the manager's INPUT
+# chain, its refusals, and what a later change of the manager's rules does.
 MANAGER_SCENARIOS = (
     "manager_enable_without_policy",
-    "manager_apply_refused_foreign_input",
     "manager_boot_ordering_without_policy",
     "manager_disable_without_policy",
+    "manager_apply_beside_manager",
+    "manager_coexistence_survives_reboot",
+    "manager_shadowed_allow_refused",
+    "manager_unread_rule_refused",
+    "manager_changed_after_apply",
+    "manager_disable_after_coexistence",
 )
+# The IPv6 allow is refused beside UFW and firewalld. Beside
+# netfilter-persistent the product did not test it: recorded, not judged.
+MANAGER_IPV6_REFUSED = ("manager_ipv6_allow_refused",)
 
 SHARDS = {
     # Ubuntu 24.04, no foreign manager: remote-management lockout (#67).
@@ -77,8 +85,7 @@ SHARDS = {
         "boot_disable_removes_only_manyfw",
     )),
     # Ubuntu 24.04 with a virtio console added: `confirm --console` on ttyS0,
-    # tty1 and hvc0. Apart from core: long deadlines and the most guest
-    # behaviour no run has confirmed.
+    # tty1 and hvc0. Apart from core: long deadlines.
     "console": _shard("ubuntu", "none", (
         "boot_enable_is_read_only",
         "lockout_console_over_ssh_refused",
@@ -94,6 +101,7 @@ SHARDS = {
         "lockout_simulator_redirect_port_kept",
         "lockout_simulator_redirect_port_moved",
         "lockout_simulator_dnat_local",
+        "lockout_simulator_dnat_no_listener",
         "lockout_simulator_dnat_diverted",
         "lockout_simulator_multihomed",
         "lockout_simulator_v1_pair",
@@ -107,6 +115,8 @@ SHARDS = {
         "docker_forward_default_after_reboot",
         "docker_source_refilled_after_reboot",
         "docker_source_replan_after_recreate",
+        "docker_source_readdress_and_reuse",
+        "docker_source_daemon_stop",
         "docker_sync_busy_collection",
         "boot_disable_removes_only_manyfw",
     )),
@@ -116,10 +126,14 @@ SHARDS = {
         "docker_published_allow_after_reboot",
         "docker_forward_default_after_reboot",
         "docker_source_refilled_after_reboot",
+        "docker_source_replan_after_recreate",
+        "docker_source_readdress_and_reuse",
+        "docker_source_daemon_stop",
         "boot_disable_removes_only_manyfw",
     )),
     # Debian 13 (kernel 6.12) with Docker Engine: the core lifecycle, and the
-    # `create element` batch of docker-sync.
+    # `create element` batch of docker-sync; then Docker switched to its
+    # native nftables backend, for the source scenarios there.
     "debian": _shard("debian", "docker", (
         "boot_enable_is_read_only",
         "debian_kernel_and_nft_versions",
@@ -130,16 +144,21 @@ SHARDS = {
         "boot_restore_after_reboot",
         "boot_ordering_no_cycle",
         "debian_docker_source_create_element",
+        "debian_docker_nftables_backend",
+        "docker_source_replan_after_recreate",
+        "docker_source_readdress_and_reuse",
+        "docker_source_daemon_stop",
         "boot_disable_removes_only_manyfw",
     )),
-    "ufw": _shard("ubuntu", "ufw", MANAGER_SCENARIOS),
+    "ufw": _shard("ubuntu", "ufw", MANAGER_SCENARIOS + MANAGER_IPV6_REFUSED),
     # Disables cloud-init for a boot without the stock image's ordering cycle;
     # the last scenario enables it again and takes that boot as it is.
-    "firewalld": _shard("ubuntu", "firewalld",
-                        MANAGER_SCENARIOS + ("manager_stock_image_foreign_cycle",)),
-    # netfilter-persistent with a saved INPUT rule, and stand-ins in place of
+    "firewalld": _shard("ubuntu", "firewalld", MANAGER_SCENARIOS + MANAGER_IPV6_REFUSED
+                        + ("manager_stock_image_foreign_cycle",)),
+    # netfilter-persistent with saved INPUT rules, and stand-ins in place of
     # its iptables/ip6tables.service aliases.
-    "persistent": _shard("ubuntu", "iptables-persistent", MANAGER_SCENARIOS),
+    "persistent": _shard("ubuntu", "iptables-persistent",
+                         MANAGER_SCENARIOS + ("manager_ipv6_allow_observed",)),
     # Alpine/OpenRC, no foreign manager: lifecycle, lockout and reboot.
     "openrc": _shard("alpine", "none", (
         "boot_enable_is_read_only",
@@ -156,13 +175,16 @@ SHARDS = {
     )),
 }
 
-# Scenarios that may end NotApplicable, and why. Everything else must pass.
+# Scenarios that may end NotApplicable, each only for the one reason its
+# recorded text starts with. Everything else must pass.
 OPTIONAL = {
-    "lockout_dhcpv6_under_deny":
-        "QEMU user-mode networking may answer no DHCPv6 request; the scenario "
-        "reports NotApplicable only when its control request, sent with no "
-        "ManyFW table, gets no reply",
+    # A guest whose repositories offer no DHCPv6 server or client package.
+    "lockout_dhcpv6_under_deny": "no DHCPv6 package in the guest's repositories: ",
 }
+
+
+def not_applicable_accepted(name, reason):
+    return name in OPTIONAL and bool(reason) and reason.startswith(OPTIONAL[name])
 
 
 def shard_names():

@@ -147,6 +147,8 @@ provision_ubuntu() {
         ufw)
             vm_apt install -y ufw
             vm_ssh sudo ufw allow 22/tcp
+            # Accepted by UFW and allowed by no policy (lib/vps-manager.sh).
+            vm_ssh sudo ufw allow "$MANAGER_PORT/tcp"
             vm_ssh sudo ufw --force enable
             ;;
         firewalld) provision_firewalld ;;
@@ -159,6 +161,7 @@ provision_ubuntu() {
 provision_firewalld() {
     vm_apt install -y firewalld
     vm_ssh sudo firewall-offline-cmd --zone=public --add-service=ssh
+    vm_ssh sudo firewall-offline-cmd --zone=public --add-port="$MANAGER_PORT/tcp"
     vm_ssh sudo systemctl enable --now firewalld
     disable_cloud_init
     reboot_guest
@@ -168,24 +171,13 @@ provision_firewalld() {
         || die 'firewalld did not start on the boot with cloud-init disabled'
 }
 
-# Docker's native nftables backend, with the forwarding it requires persisted,
-# and a reboot so that nothing of the iptables backend (its FORWARD DROP
-# policy) stays behind.
 provision_docker_nftables() {
-    local backend
     vm_ssh sudo docker pull python:3.12-alpine >"$evidence/docker-pull.log"
-    vm_ssh sudo sh -c 'set -e
-printf "%s\n" "{\"firewall-backend\":\"nftables\"}" >/etc/docker/daemon.json
-printf "%s\n" net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 net.ipv6.conf.default.forwarding=1 >/etc/sysctl.d/99-mfw-vps-forwarding.conf
-sysctl -q -p /etc/sysctl.d/99-mfw-vps-forwarding.conf'
-    reboot_guest
-    wait_until 90 'Docker with the nftables backend' groot docker info
-    backend=$(vm_ssh sudo docker info --format '{{.FirewallBackend.Driver}}')
-    [[ "$backend" == nftables ]] || die "Docker did not report the nftables firewall backend: $backend"
-    printf '%s\n' "$backend" >"$evidence/docker-firewall-backend.txt"
+    switch_docker_to_nftables "$evidence/docker-firewall-backend.txt"
 }
 
-# netfilter-persistent with a saved rule. Its package makes iptables.service
+# netfilter-persistent with saved rules: two ACCEPTs and a DROP of
+# DROPPED_PORT under the ACCEPT policy. Its package makes iptables.service
 # and ip6tables.service aliases of its own unit (symlinks in
 # /etc/systemd/system), so the three names the restore is ordered after would
 # be one unit. Harness units replace the two aliases, as distributions that
@@ -197,6 +189,8 @@ provision_iptables_persistent() {
     vm_apt install -y iptables-persistent
     vm_ssh sudo sh -c 'set -e
 iptables -A INPUT -p tcp --dport 18097 -j ACCEPT
+iptables -A INPUT -p tcp --dport '"$MANAGER_PORT"' -j ACCEPT
+iptables -A INPUT -p tcp --dport '"$DROPPED_PORT"' -j DROP
 netfilter-persistent save
 mkdir -p /etc/systemd/system/netfilter-persistent.service.d
 printf "%s\n" "[Service]" "ExecStartPre=/bin/sleep 3" >/etc/systemd/system/netfilter-persistent.service.d/mfw-vps.conf
@@ -336,6 +330,13 @@ cleanup_scenario() (
 pkill -KILL -f "manyfw [c]onfirm"
 rm -f /usr/local/sbin/nft /run/mfw-vps/fault /run/mfw-vps/hung /etc/mfw-vps/pad /etc/sudoers.d/mfw-vps-use-pty
 tmux -L mfw-vps kill-server >/dev/null 2>&1
+[ ! -s /run/mfw-vps/sshd.pid ] || kill "$(cat /run/mfw-vps/sshd.pid)" 2>/dev/null
+rm -f /run/mfw-vps/sshd.pid
+pkill -f "dnsmasq[.]mfw-vps"
+pkill -f "dhclient6-mfw[.]leases"
+ip netns delete vpsdhcp 2>/dev/null
+ip link delete mfw-dh0 2>/dev/null
+rm -f /var/lib/dhcp/dhclient6*mfw* /var/lib/misc/dnsmasq*mfw-vps* /run/dnsmasq-mfw-vps.pid /run/dhclient6-mfw.pid
 screen -S mfw-vps -X quit >/dev/null 2>&1
 pkill -f "vps-listen[.]py"
 [ -e /etc/mfw-vps/dnat-address ] || ip link delete mfw-addr 2>/dev/null
@@ -364,6 +365,11 @@ ip netns list 2>/dev/null | grep -q "^vpsdrop" && {
     ip netns delete vpsdrop
     ip link delete mfw-drop 2>/dev/null
 }
+if [ -e /etc/mfw-vps/docker-daemon.json.saved ]; then
+    python3 -I /usr/local/lib/mfw-vps/vps-live-restore.py off
+    systemctl reset-failed docker.service docker.socket
+    systemctl restart docker.service
+fi
 sh /usr/local/lib/mfw-vps/vps-boot-state.sh foreign'
     # Status 3: the guest is not clean, and no later scenario can be trusted.
     if groot test -e /etc/mfw-vps/dnat-address; then
@@ -371,6 +377,9 @@ sh /usr/local/lib/mfw-vps/vps-boot-state.sh foreign'
     fi
     if groot test -e /etc/mfw-vps/iptables; then
         remove_harness_xtables || exit 3
+    fi
+    if groot test -e /etc/mfw-vps/unread-rule; then
+        groot sh "$G/vps-unread-rule.sh" remove || exit 3
     fi
 )
 

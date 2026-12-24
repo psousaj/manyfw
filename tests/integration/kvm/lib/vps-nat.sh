@@ -137,10 +137,10 @@ scenario_lockout_simulator_redirect_port_moved() {
     expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
 }
 
-# A dnat to another address this host holds is delivered locally, but the
-# simulator cannot know what listens on a new address: it never answers
-# "accepted" for one, so the plan needs the override, and a real new connection
-# then shows that it works.
+# A dnat that keeps the port and moves SSH to another address this host holds:
+# the simulator reads the listening sockets, and SSH listens on the wildcard, so
+# a new connection is judged accepted and Apply needs no override. A real new
+# connection to the dialled address then shows that it works.
 scenario_lockout_simulator_dnat_local() {
     # The confirmed dnat stays past this scenario, until release_dnat_address
     # in the cleanup. The marker has vps-boot-state.sh recreate the address at
@@ -150,17 +150,97 @@ scenario_lockout_simulator_dnat_local() {
     foreign_begin
     dnat_ssh_policy 192.0.2.77 | stage_policy local
     dry_verdict local-dry local session
-    [[ "$VERDICT" == refused ]] || die 'the simulator accepts a dnat that changes the destination address'
-    expect_diagnostic "$scenario_dir/local-dry-dry.err" 'not known'
-    ok 'without the override the dnat is refused: what listens on the new address is not known'
-    session apply local 60 --allow-management-change
+    [[ "$VERDICT" == accepted ]] \
+        || die "the simulator refuses a dnat to an address where SSH listens: $(cat "$scenario_dir/local-dry-dry.err")"
+    python3 -I -c 'import json,sys
+management = json.load(open(sys.argv[1], encoding="utf-8"))["management"]
+assert "not known" not in json.dumps(management), management' "$scenario_dir/local-dry-dry.json" \
+        || die 'the dry run says it does not know what listens on the new address'
+    ok 'the dry run judges a new connection accepted: SSH listens on the new address'
+    session apply local 60
     harness_connects || die 'a new connection to the dialled address was not accepted'
-    ok 'with the override a new connection to the dialled address is accepted'
+    ok 'without the override a new connection to the dialled address is accepted'
     session confirm
     wait_ssh || die 'SSH did not stay reachable after the change'
     expect_applied local
     expect_confirmed local
     ok 'that new path confirmed the transaction'
+}
+
+# --- a dnat to an address where nothing listens ------------------------------
+
+# The management peer is a second sshd on 198.18.51.1:2200 alone, so that no
+# other address of this host has a listener on that port. The system's sshd and
+# ssh.socket, and so the harness's SSH, are not touched.
+ALT_SSH_PORT=2200
+alt_sshd_start() {
+    groot sh -c 'set -e
+mkdir -p /run/mfw-vps /run/sshd
+printf "%s\n" "Port 2200" "ListenAddress 198.18.51.1" "PidFile /run/mfw-vps/sshd.pid" \
+    "UsePAM yes" "PasswordAuthentication no" >/run/mfw-vps/sshd_config
+/usr/sbin/sshd -f /run/mfw-vps/sshd_config'
+}
+# alt_peer COMMAND: a new SSH connection from 198.18.51.2 to that server.
+alt_peer() {
+    groot ip netns exec vpsclient ssh -p "$ALT_SSH_PORT" -i "/home/$GUEST_USER/.ssh/mfw-vps" -o BatchMode=yes \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+        "$GUEST_USER@198.18.51.1" "$1"
+}
+alt_session() { remote_session alt_peer "$@"; }
+listens_on() { [[ -n "$(groot ss -Hltn "src $1:$ALT_SSH_PORT")" ]]; }
+
+# The harness's SSH and, on the second server, the namespace client's; with an
+# address, that client's connections are dnatted to it.
+alt_policy() {
+    policy_header
+    policy_rule vps-management "cidr:$ssh_source/32" host:self 22 allow 5
+    policy_rule vps-alt cidr:198.18.51.2/32 host:self "$ALT_SSH_PORT" allow 6
+    [[ -z "${1:-}" ]] \
+        || nat_entry vps-alt-dnat dnat cidr:198.18.51.2/32 host:self tcp "$ALT_SSH_PORT" to_address "\"$1\""
+}
+
+# The address the client's connections are dnatted to holds no listener, so the
+# plan cuts them; with one there, the same plan is accepted.
+scenario_lockout_simulator_dnat_no_listener() {
+    local address
+    address=$(primary_address "$(primary_interface)")
+    [[ -n "$address" && "$address" != 198.18.51.1 ]] || die "no primary address: '$address'"
+    reset_manyfw
+    foreign_begin
+    alt_sshd_start
+    wait_until 30 'the second SSH server to accept the client' alt_peer true
+    ! listens_on "$address" || die "something already listens on $address:$ALT_SSH_PORT"
+    alt_policy | stage_policy altplain
+    dry_verdict control-dry altplain alt_session
+    [[ "$VERDICT" == accepted ]] || die 'the control without nat is not judged accepted'
+    ok 'the control: the client connection with no nat is judged accepted'
+    alt_policy "$address" | stage_policy nolistener
+    dry_verdict nolistener-dry nolistener alt_session
+    [[ "$VERDICT" == refused ]] || die 'the simulator accepts a dnat to an address where nothing listens'
+    expect_diagnostic "$scenario_dir/nolistener-dry-dry.err" "nothing listens on $address:$ALT_SSH_PORT"
+    ok "the dry run is refused: nothing listens on $address:$ALT_SSH_PORT"
+    ruleset_bytes "$scenario_dir/ruleset-before.nft"
+    records_listing "$scenario_dir/records-before.txt"
+    alt_session apply nolistener 60
+    fetch_session nolistener-apply
+    [[ "$(session_rc nolistener-apply apply)" =~ ^[1-9][0-9]*$ ]] \
+        || die 'Apply applied a dnat to an address where nothing listens'
+    expect_diagnostic "$scenario_dir/nolistener-apply-apply.err" "nothing listens on $address:$ALT_SSH_PORT"
+    no_pending_transaction || die 'the refused Apply left a transaction pending'
+    records_listing "$scenario_dir/records-after.txt"
+    cmp -s "$scenario_dir/records-before.txt" "$scenario_dir/records-after.txt" \
+        || die 'the refused Apply left a transaction or arm record'
+    expect_no_owned_table
+    ruleset_bytes "$scenario_dir/ruleset-after.nft"
+    cmp -s "$scenario_dir/ruleset-before.nft" "$scenario_dir/ruleset-after.nft" \
+        || die 'the refused Apply changed the ruleset'
+    ok 'Apply without the override refused it and changed nothing'
+    groot sh -c "nohup python3 -I $G/vps-listen.py $ALT_SSH_PORT $address >/dev/null 2>&1 </dev/null &"
+    wait_until 30 "the harness listener on $address:$ALT_SSH_PORT" listens_on "$address"
+    dry_verdict listening-dry nolistener alt_session
+    [[ "$VERDICT" == accepted ]] \
+        || die 'with a listener on the new address the simulator still refuses the same plan'
+    ok 'with a listener on that address the same plan is judged accepted'
 }
 
 # The confirmed dnat of the scenario above translates the harness's SSH to an

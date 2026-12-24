@@ -36,7 +36,7 @@ window = load("rule_window", KVM / "lib" / "rule-window.py")
 ordering = load("ordering_cycles", KVM / "lib" / "ordering-cycles.py")
 
 
-# Shards whose manager owns an INPUT base chain: Apply refuses there.
+# Shards whose manager owns an INPUT base chain: Apply stands beside it.
 MANAGER_SHARDS = ("ufw", "firewalld", "persistent")
 
 
@@ -111,13 +111,21 @@ class PlanTests(unittest.TestCase):
                 if name in MANAGER_SHARDS:
                     # The stock-image scenario is last: it undoes what made the
                     # firewalld guest a sound bed for the others.
+                    ipv6 = ("manager_ipv6_allow_observed" if name == "persistent"
+                            else "manager_ipv6_allow_refused")
                     extra = (("manager_stock_image_foreign_cycle",)
                              if name == "firewalld" else ())
                     self.assertEqual(entry["scenarios"], (
                         "manager_enable_without_policy",
-                        "manager_apply_refused_foreign_input",
                         "manager_boot_ordering_without_policy",
                         "manager_disable_without_policy",
+                        "manager_apply_beside_manager",
+                        "manager_coexistence_survives_reboot",
+                        "manager_shadowed_allow_refused",
+                        "manager_unread_rule_refused",
+                        "manager_changed_after_apply",
+                        "manager_disable_after_coexistence",
+                        ipv6,
                         *extra,
                     ))
                 elif name != "core":
@@ -395,28 +403,74 @@ echo held
             self.assertEqual("held" in result.stdout, passes,
                              (verdict, expected, probe, confirmed, result.stderr))
 
-    def test_a_dnat_to_another_local_address_needs_the_override(self):
-        for verdict, connects, passes in (
-            ("refused", "true", True),
-            # The simulator must never accept a changed destination address.
-            ("accepted", "true", False),
-            ("refused", "false", False),
+    def test_a_dnat_to_a_listening_local_address_applies_without_the_override(self):
+        for verdict, connects, diagnostic, passes in (
+            ("accepted", "true", "", True),
+            # The listener on the new address makes a refusal wrong.
+            ("refused", "true", "", False),
+            ("accepted", "false", "", False),
+            ("accepted", "true", "what listens there is not known", False),
         ):
             with tempfile.TemporaryDirectory() as directory:
+                pathlib.Path(directory, "local-dry-dry.json").write_text(json.dumps(
+                    {"management": {"check": "new_connection_accepted",
+                                    "warnings": [diagnostic]}}))
                 result = bash(f"""source {KVM / 'lib' / 'vps-nat.sh'}
 scenario_dir={directory}
 ssh_source=10.0.2.2
 groot() {{ :; }}; confirm_baseline() {{ :; }}; foreign_begin() {{ :; }}; wait_ssh() {{ :; }}
 stage_policy() {{ cat >/dev/null; }}
-dry_verdict() {{ VERDICT={verdict}; }}; expect_diagnostic() {{ :; }}
+dry_verdict() {{ VERDICT={verdict}; }}
 session() {{ echo "$*"; }}; expect_applied() {{ :; }}; expect_confirmed() {{ :; }}
 harness_connects() {{ {connects}; }}
 scenario_lockout_simulator_dnat_local
 """)
-            self.assertEqual(result.returncode == 0, passes, (verdict, connects, result.stderr))
+            self.assertEqual(result.returncode == 0, passes,
+                             (verdict, connects, diagnostic, result.stderr))
             if passes:
-                self.assertEqual(result.stdout.split("\n")[:2],
-                                 ["apply local 60 --allow-management-change", "confirm"])
+                self.assertEqual(result.stdout.split("\n")[:2], ["apply local 60", "confirm"])
+
+    def test_the_no_listener_dnat_needs_the_refusal_and_the_flip(self):
+        def run(verdicts, rc=1, ruleset=("r", "r"), listening="", diagnostic=None):
+            diagnostic = diagnostic or "nothing listens on 10.0.2.15:2200"
+            report = json.dumps({"status": "error",
+                                 "diagnostic": f"management path: x ({diagnostic})"})
+            with tempfile.TemporaryDirectory() as directory:
+                pathlib.Path(directory, "report").write_text(report + "\n")
+                for name in ("nolistener-dry-dry.err", "nolistener-apply-apply.err"):
+                    pathlib.Path(directory, name).write_text(report + "\n")
+                result = bash(f"""source {KVM / 'lib' / 'vps-nat.sh'}
+scenario_dir={directory} ssh_source=10.0.2.2 GUEST_USER=mfw PRIV=sudo G=/g
+primary_interface() {{ echo eth0; }}; primary_address() {{ echo 10.0.2.15; }}
+reset_manyfw() {{ :; }}; foreign_begin() {{ :; }}; alt_sshd_start() {{ :; }}; alt_peer() {{ :; }}
+wait_until() {{ :; }}; listens_on() {{ [[ -n "{listening}" ]]; }}
+stage_policy() {{ cat >/dev/null; }}; groot() {{ :; }}
+verdicts=({verdicts}); asked=0
+dry_verdict() {{ VERDICT=${{verdicts[asked]}}; asked=$((asked + 1)); }}
+alt_session() {{ :; }}
+fetch_session() {{ echo {rc} >"$scenario_dir/$1-apply.rc"; }}
+ruleset_bytes() {{ case $1 in *before*) echo {ruleset[0]} ;; *) echo {ruleset[1]} ;; esac >"$1"; }}
+records_listing() {{ echo same >"$1"; }}
+no_pending_transaction() {{ :; }}; expect_no_owned_table() {{ :; }}
+scenario_lockout_simulator_dnat_no_listener
+""")
+            return result.returncode == 0, result.stderr
+
+        passed, log = run("accepted refused accepted")
+        self.assertTrue(passed, log)
+        for why, arguments in (
+            ("the control refused", {"verdicts": "refused refused accepted"}),
+            ("accepted with nothing listening", {"verdicts": "accepted accepted accepted"}),
+            ("still refused with a listener", {"verdicts": "accepted refused refused"}),
+            ("applied", {"verdicts": "accepted refused accepted", "rc": 0}),
+            ("a ruleset change", {"verdicts": "accepted refused accepted", "ruleset": ("r", "s")}),
+            ("something already listening", {"verdicts": "accepted refused accepted",
+                                             "listening": "x"}),
+            ("another reason", {"verdicts": "accepted refused accepted",
+                                "diagnostic": "what listens there is not known"}),
+        ):
+            with self.subTest(why):
+                self.assertFalse(run(**arguments)[0])
 
     def test_a_verdict_counts_only_while_the_drop_rule_stays_listed(self):
         # listed: the successive answers of "is the drop rule listed".
@@ -466,6 +520,9 @@ true
         start = suite.index("cleanup_scenario() (")
         body = suite[start:suite.index("\n)\n", start)]
         guest = body[body.index("groot sh -c '"):]
+        # No `pkill -f` pattern of the script matches the script's own text.
+        for pattern in re.findall(r'pkill (?:-[A-Z]+ )?-f "([^"]+)"', guest):
+            self.assertIsNone(re.search(pattern, guest), pattern)
         self.assertIn("manyfw [a]pply", guest)
         self.assertIn("manyfw [c]onfirm", guest)
         self.assertIsNone(re.search(r"manyfw (apply|confirm)", guest))
@@ -616,7 +673,8 @@ def guest_scripts(function):
     """The multi-line scripts a provisioning function sends to the guest."""
     with tempfile.TemporaryDirectory() as directory:
         out = pathlib.Path(directory) / "script"
-        result = bash(f"""{shell_function(SUITE_PATH, function)}
+        result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
+{shell_function(SUITE_PATH, function)}
 evidence={directory}
 run_id=test
 vm_apt() {{ :; }}
@@ -664,6 +722,9 @@ class ProvisioningTests(unittest.TestCase):
             calls = log.read_text().splitlines()
         self.assertIn("enable --now iptables.service ip6tables.service", calls)
         self.assertIn("restart netfilter-persistent.service", calls)
+        self.assertIn("iptables -A INPUT -p tcp --dport 18080 -j ACCEPT\n"
+                      "iptables -A INPUT -p tcp --dport 18081 -j DROP\n"
+                      "netfilter-persistent save\n", script)
         self.assertFalse([c for c in calls
                           if c.startswith(("enable", "reenable")) and "netfilter" in c], calls)
 
@@ -743,68 +804,121 @@ echo after
         self.assertIn("not clean", result.stderr)
 
 
+def refusal(diagnostic):
+    return json.dumps({"status": "error", "diagnostic": diagnostic})
+
+
 class ManagerScenarioTests(unittest.TestCase):
-    """The refusal contract of the shards where a manager owns INPUT."""
+    """The coexistence contract of the shards where a manager owns INPUT."""
 
-    UFW = 'Ownership { resource: "filter/INPUT", owner: Unknown }'
-    FIREWALLD = 'Ownership { resource: "firewalld/filter_INPUT", owner: Unknown }'
+    UNREAD = ("planner refused: Ownership { resource: \"filter/INPUT\", owner: Unknown }; "
+              "one-step Apply is not supported beside another manager's INPUT chain "
+              "(ufw: filter/INPUT): the foreign ruleset holds statements this analysis cannot "
+              "read (xt match recent). Nothing was changed.")
+    CONFLICT = ("planner refused: allow rule vps-shadowed may conflict with foreign rule table "
+                "ip filter chain INPUT")
 
-    PLAIN = "one-step Apply is not supported beside another manager's INPUT chain"
-
-    def refused(self, manager="ufw", diagnostic=None, rc=1, records=("a", "a"), ruleset=("r", "r"),
-                tables="table inet other", pending=False, plain=True):
-        diagnostic = diagnostic or (self.FIREWALLD if manager == "firewalld" else self.UFW)
-        if plain:
-            diagnostic = f"{diagnostic}; {self.PLAIN}"
-        report = json.dumps({"status": "error", "diagnostic": f"planner refused: {diagnostic}"})
+    def check(self, function, diagnostic, argument):
         with tempfile.TemporaryDirectory() as directory:
-            pathlib.Path(directory, "report").write_text(report + "\n")
-            pathlib.Path(directory, "cm").mkdir()
+            pathlib.Path(directory, "d").write_text(diagnostic)
             result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
-scenario_dir={directory} manager={manager} CURRENT_DIR={directory}/cm GUEST_USER=mfw ssh_source=10.0.2.2
-SSH_OPTIONS=()
-ssh_options() {{ :; }}; ssh() {{ echo '10.0.2.2 1 10.0.2.15 22'; }}; vm_ssh() {{ :; }}
-reset_manyfw() {{ :; }}; foreign_begin() {{ :; }}; stage_policy() {{ cat >/dev/null; }}
-n=0
+scenario_dir={directory}
+{function} "$(cat {directory}/d)" '{argument}'
+""")
+        return result.returncode == 0
+
+    def test_a_conflict_refusal_names_the_rule_and_no_ownership(self):
+        self.assertTrue(self.check("conflict_refusal", self.CONFLICT, "vps-shadowed"))
+        self.assertTrue(self.check("conflict_refusal",
+                                   self.CONFLICT.replace("may conflict", "conflicts"),
+                                   "vps-shadowed"))
+        for diagnostic in ("planner refused: management path: cut",
+                           self.CONFLICT.replace("vps-shadowed", "other"),
+                           f"{self.CONFLICT}; Ownership {{ resource: \"x\" }}"):
+            self.assertFalse(self.check("conflict_refusal", diagnostic, "vps-shadowed"), diagnostic)
+
+    def test_an_unread_refusal_names_the_chain_and_the_reason(self):
+        self.assertTrue(self.check("unread_refusal", self.UNREAD, "ufw: filter/INPUT"))
+        for diagnostic, chain in (
+            (self.UNREAD, "firewalld: firewalld/filter_INPUT"),
+            (self.UNREAD.replace("statements this analysis cannot read", "other"),
+             "ufw: filter/INPUT"),
+            (self.CONFLICT, "ufw: filter/INPUT"),
+        ):
+            self.assertFalse(self.check("unread_refusal", diagnostic, chain), (diagnostic, chain))
+
+    def test_the_notice_must_name_the_manager_and_the_closed_ports(self):
+        notice = ("this host also has INPUT rules (ufw: filter/INPUT) that ManyFW does not "
+                  "manage and never changes. Both sets of rules apply: what they drop stays "
+                  "closed, and the ManyFW deny default closes the ports they allow that this "
+                  "policy does not.")
+
+        def run(status, warnings):
+            with tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory, "report")
+                path.write_text(json.dumps({"status": status, "warnings": warnings}))
+                result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
+would_apply_notice {path} 'ufw: filter/INPUT'
+""")
+            return result.returncode, result.stdout
+
+        self.assertEqual(run("would_apply", ["other", notice]), (0, notice + "\n"))
+        for status, warnings in (
+            ("error", [notice]),
+            ("would_apply", []),
+            ("would_apply", [notice, notice]),
+            ("would_apply", [notice.replace("ufw:", "iptables:")]),
+            ("would_apply", [notice.split(", and")[0]]),
+        ):
+            self.assertNotEqual(run(status, warnings)[0], 0, (status, warnings))
+
+    def refused(self, rc=1, diagnostic=None, records=("a", "a"), ruleset=("r", "r"),
+                pending=False):
+        with tempfile.TemporaryDirectory() as directory:
+            pathlib.Path(directory, "report").write_text(
+                "review line\n" + refusal(diagnostic or self.CONFLICT) + "\n")
+            result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
+scenario_dir={directory}
 ruleset_bytes() {{ case $1 in *before*) echo {ruleset[0]} ;; *) echo {ruleset[1]} ;; esac >"$1"; }}
 records_listing() {{ case $1 in *before*) echo {records[0]} ;; *) echo {records[1]} ;; esac >"$1"; }}
 session() {{ :; }}
 fetch_session() {{ cp {directory}/report "$scenario_dir/$1-$1.err"; echo {rc} >"$scenario_dir/$1-$1.rc"; }}
 no_pending_transaction() {{ {'false' if pending else 'true'}; }}
-groot() {{ echo '{tables}'; }}
-scenario_manager_apply_refused_foreign_input
+expect_no_owned_table() {{ :; }}; vm_ssh() {{ :; }}
+expect_refused_beside policy conflict_refusal vps-shadowed
 """)
         return result.returncode == 0, result.stderr
 
-    def test_the_exact_refusal_of_each_manager_passes(self):
-        for manager in ("ufw", "iptables-persistent", "firewalld"):
-            with self.subTest(manager):
-                passed, log = self.refused(manager)
-                self.assertTrue(passed, log)
-
-    def test_anything_else_fails(self):
+    def test_both_phases_must_be_refused_and_change_nothing(self):
+        passed, log = self.refused()
+        self.assertTrue(passed, log)
         for why, arguments in (
             ("applied", {"rc": 0}),
-            ("another refusal", {"diagnostic": "management path: cut"}),
-            ("no plain-words reason", {"plain": False}),
-            ("another manager's chain", {"manager": "firewalld", "diagnostic": self.UFW}),
+            ("another refusal", {"diagnostic": "planner refused: management path: cut"}),
+            ("not the planner", {"diagnostic": self.CONFLICT.replace("planner refused: ", "")}),
             ("a record", {"records": ("a", "b")}),
             ("a pending transaction", {"pending": True}),
             ("a ruleset change", {"ruleset": ("r", "s")}),
-            ("an owned table", {"tables": "table inet manyfw"}),
-            ("an unknown manager", {"manager": "none"}),
         ):
             with self.subTest(why):
-                passed, log = self.refused(**arguments)
-                self.assertFalse(passed, log)
+                self.assertFalse(self.refused(**arguments)[0])
 
-    def test_no_manager_scenario_needs_a_successful_apply(self):
+    def test_the_lifecycle_scenarios_apply_nothing(self):
         bodies = scenario_bodies()
-        for name in plan.SHARDS["ufw"]["scenarios"]:
+        for name in ("manager_enable_without_policy", "manager_boot_ordering_without_policy",
+                     "manager_disable_without_policy", "manager_stock_image_foreign_cycle"):
             with self.subTest(name):
-                for helper in ("confirm_baseline", "apply_policy", "confirm_new",
-                               "confirm_nat_policy"):
+                for helper in ("apply_beside_manager", "apply_policy", "confirm_new", "session"):
                     self.assertNotIn(helper, bodies[name])
+
+    def test_provisioning_gives_every_manager_the_ports_the_probes_use(self):
+        suite = SUITE_PATH.read_text(encoding="utf-8")
+        self.assertIn('ufw allow "$MANAGER_PORT/tcp"', suite)
+        self.assertIn('--add-port="$MANAGER_PORT/tcp"', suite)
+        persistent = shell_function(SUITE_PATH, "provision_iptables_persistent")
+        self.assertIn('"$MANAGER_PORT"\' -j ACCEPT', persistent)
+        self.assertIn('"$DROPPED_PORT"\' -j DROP', persistent)
+        self.assertLess(persistent.index("-j DROP"), persistent.index("netfilter-persistent save"))
 
     def test_ordering_requires_a_boot_restore_with_nothing_to_restore(self):
         for status, boot, passes in (("no_confirmed_plan", "now", True),
@@ -842,6 +956,17 @@ DELETED_RESTORE = ("[   5.1] manyfw-kvm systemd[1]: network-pre.target: Job "
                    "manyfw-restore.service/start deleted to break ordering cycle starting with "
                    "network-pre.target/start")
 QUIET_LINE = "[   5.1] manyfw-kvm systemd[1]: Reached target network.target - Network."
+
+
+def reported_cycle(*units):
+    return {"status": "enabled_restore_blocked", "notes": [],
+            "restore_ordering_cycle": {"state": "restore_ordering_cycle", "details": [],
+                                       "cycles": [{"members": [f"{unit}/start" for unit in units],
+                                                   "deleted_jobs": []}]}}
+
+
+# `enable`'s report of a cycle through the restore and the stock image's units.
+REPORTED_CYCLE = reported_cycle("manyfw-restore.service", "cloud-init.service")
 
 
 class FirewalldBootTests(unittest.TestCase):
@@ -896,7 +1021,7 @@ scenario_manager_boot_ordering_without_policy
             self.assertEqual("BEGIN" in result.stdout, passes)
 
     def stock(self, journal, record, state, boot_ids=("enabled", "after"), rc=1,
-              overall="no_confirmed_plan"):
+              overall="no_confirmed_plan", enable=None, enable_rc=0):
         """One run of the stock-image scenario against a scripted guest."""
         with tempfile.TemporaryDirectory() as directory:
             base = pathlib.Path(directory)
@@ -907,9 +1032,11 @@ scenario_manager_boot_ordering_without_policy
                 {"overall": overall, "boot_restore": {"state": state},
                  "owned_table": {"state": "none"}}))
             (base / "boots").write_text("\n".join((boot_ids[0], boot_ids[1], boot_ids[1])) + "\n")
+            (base / "enabled").write_text(json.dumps(
+                {"status": "enabled", "notes": []} if enable is None else enable))
             result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
 scenario_dir={directory}
-remove_manyfw() {{ :; }}; foreign_begin() {{ :; }}; enable_manyfw() {{ :; }}
+remove_manyfw() {{ :; }}; foreign_begin() {{ :; }}; unit_state_checks() {{ :; }}
 reboot_guest() {{ :; }}; expect_no_owned_table() {{ :; }}
 boot_id() {{ head -n 1 {directory}/boots; sed -i 1d {directory}/boots; }}
 boot_result() {{ cp {directory}/record "$1"; }}
@@ -918,6 +1045,10 @@ groot() {{
     case "$1 ${{2:-}}" in
         "journalctl "*) cat {directory}/journal ;;
         "systemctl is-active") echo inactive; return 3 ;;
+        "manyfw enable")
+            cat {directory}/enabled
+            [[ {enable_rc} == 0 ]] || echo 'ERROR: restore_ordering_cycle: x' >&2
+            return {enable_rc} ;;
     esac
 }}
 scenario_manager_stock_image_foreign_cycle
@@ -927,8 +1058,10 @@ scenario_manager_stock_image_foreign_cycle
 
     def test_both_outcomes_of_the_foreign_cycle_pass_and_are_recorded(self):
         passed, log = self.stock(f"{CYCLE_LINE}\n{DELETED_RESTORE}",
-                                 ("pending_next_boot", "enabled"), "not_run_this_boot")
+                                 ("pending_next_boot", "enabled"), "not_run_this_boot",
+                                 enable=REPORTED_CYCLE, enable_rc=1)
         self.assertTrue(passed, log)
+        self.assertIn("restore_ordering_cycle reported:", log)
         self.assertIn("restore branch: systemd deleted manyfw-restore.service", log)
         self.assertIn("firewalld.service after the reboot: inactive", log)
         passed, log = self.stock(CYCLE_LINE, ("no_confirmed_plan", "after"), "no_confirmed_plan")
@@ -936,22 +1069,77 @@ scenario_manager_stock_image_foreign_cycle
         self.assertIn("restore branch: the restore ran", log)
 
     def test_a_status_that_hides_a_deleted_restore_fails(self):
-        dropped = DELETED_RESTORE
-        for why, arguments in (
+        dropped = f"{CYCLE_LINE}\n{DELETED_RESTORE}"
+        # `enable` said so, so each case fails on what is under test.
+        reported = {"enable": REPORTED_CYCLE, "enable_rc": 1}
+        for why, arguments, said in (
             ("status says it ran", (dropped, ("pending_next_boot", "enabled"),
-                                    "no_confirmed_plan")),
+                                    "no_confirmed_plan"), reported),
             ("the record says it ran", (dropped, ("no_confirmed_plan", "after"),
-                                        "not_run_this_boot")),
+                                        "not_run_this_boot"), reported),
             ("did not run, and nothing deleted it", (QUIET_LINE, ("pending_next_boot", "enabled"),
-                                                     "not_run_this_boot")),
+                                                     "not_run_this_boot"), {}),
             ("a result of an earlier boot", (QUIET_LINE, ("no_confirmed_plan", "enabled"),
-                                             "no_confirmed_plan")),
+                                             "no_confirmed_plan"), {}),
         ):
             with self.subTest(why):
-                self.assertFalse(self.stock(*arguments)[0])
+                self.assertFalse(self.stock(*arguments, **said)[0])
         arguments = (dropped, ("pending_next_boot", "enabled"), "not_run_this_boot")
-        self.assertFalse(self.stock(*arguments, overall="healthy")[0])
-        self.assertFalse(self.stock(*arguments, rc=0)[0])
+        self.assertTrue(self.stock(*arguments, **reported)[0])
+        self.assertFalse(self.stock(*arguments, overall="healthy", **reported)[0])
+        self.assertFalse(self.stock(*arguments, rc=0, **reported)[0])
+
+    def test_enable_must_fit_the_boots(self):
+        other = {"status": "enabled", "notes": [
+            "`systemd-analyze verify default.target` reports an ordering cycle between other "
+            "units (deleted jobs: cloud-init.service/start)"]}
+        silent = {"status": "enabled", "notes": []}
+        ran = ("no_confirmed_plan", "after")
+        restore_gone = (f"{CYCLE_LINE}\n{DELETED_RESTORE}", ("pending_next_boot", "enabled"),
+                        "not_run_this_boot")
+        for why, journal, record, state, arguments, passes, finding in (
+            ("another cycle, noted", CYCLE_LINE, ran, "no_confirmed_plan", {"enable": other},
+             True, "enable reported a cycle between other units"),
+            ("a missed cycle", CYCLE_LINE, ran, "no_confirmed_plan", {"enable": silent},
+             True, "enable_missed_cycle"),
+            ("no cycle at all", QUIET_LINE, ran, "no_confirmed_plan", {"enable": silent},
+             True, "no foreign cycle on either boot"),
+            ("the restore dropped unsaid", *restore_gone, {"enable": silent}, False, None),
+            ("the restore dropped, other units named", *restore_gone, {"enable": other},
+             True, "yet systemd dropped manyfw-restore"),
+            ("an exit status without a report", CYCLE_LINE, ran, "no_confirmed_plan",
+             {"enable": silent, "enable_rc": 1}, False, None),
+            ("a report without the status", CYCLE_LINE, ran, "no_confirmed_plan",
+             {"enable": REPORTED_CYCLE, "enable_rc": 0}, False, None),
+            ("the cycle does not name the restore", CYCLE_LINE, ran, "no_confirmed_plan",
+             {"enable": reported_cycle("manyfw-recovery.service"), "enable_rc": 1}, False, None),
+            ("no foreign unit of the journal", QUIET_LINE, ran, "no_confirmed_plan",
+             {"enable": REPORTED_CYCLE, "enable_rc": 1}, False, None),
+        ):
+            with self.subTest(why):
+                passed, log = self.stock(journal, record, state, **arguments)
+                self.assertEqual(passed, passes, log)
+                if finding:
+                    self.assertIn(finding, log)
+
+
+class EnableReportTests(unittest.TestCase):
+    def check(self, report):
+        with tempfile.TemporaryDirectory() as directory:
+            pathlib.Path(directory, "report").write_text(json.dumps(report))
+            result = bash(f"""scenario_dir={directory}
+expect_no_enable_cycle {directory}/report
+""")
+            details = pathlib.Path(directory, "details.txt")
+            return result.returncode == 0, details.read_text() if details.exists() else ""
+
+    def test_a_guest_without_a_foreign_cycle_must_report_none(self):
+        self.assertEqual(self.check({"status": "enabled", "notes": ["x"]}), (True, ""))
+        passed, details = self.check({"status": "enabled", "notes": [
+            "the boot ordering cycle check could not run (no systemd-analyze)"]})
+        self.assertTrue(passed)
+        self.assertIn("could not run", details)
+        self.assertFalse(self.check(REPORTED_CYCLE)[0])
 
 
 # `manyfw status` on the Debian guest after its reboot in run 51630276585.
@@ -1312,6 +1500,121 @@ class SessionOutputTests(unittest.TestCase):
                     self.assertNotIn("SECRET", result.stderr)
                     self.assertNotIn(f"{mode}.json", kept)
                     self.assertNotIn("token", kept)
+
+
+class LiveRestoreTests(unittest.TestCase):
+    """guest/vps-live-restore.py puts /etc/docker/daemon.json back as it was."""
+
+    def test_on_keeps_the_settings_and_off_restores_the_file(self):
+        script = load("vps_live_restore", KVM / "guest" / "vps-live-restore.py")
+        for original in (None, '{"firewall-backend":"nftables"}\n'):
+            with self.subTest(original), tempfile.TemporaryDirectory() as directory:
+                script.CONFIG = pathlib.Path(directory) / "docker" / "daemon.json"
+                script.SAVED = pathlib.Path(directory) / "vps" / "saved"
+                if original is not None:
+                    script.CONFIG.parent.mkdir()
+                    script.CONFIG.write_text(original)
+                script.main("on")
+                # A second `on` must not take the changed file for the original.
+                script.main("on")
+                expected = {**json.loads(original or "{}"), "live-restore": True}
+                self.assertEqual(json.loads(script.CONFIG.read_text()), expected)
+                script.main("off")
+                script.main("off")
+                self.assertEqual(script.CONFIG.read_text() if script.CONFIG.exists() else None,
+                                 original)
+                self.assertFalse(script.SAVED.exists())
+
+    def test_the_cleanup_turns_it_off_again(self):
+        body = shell_function(SUITE_PATH, "cleanup_scenario")
+        self.assertLess(body.index("docker-daemon.json.saved"), body.index("vps-live-restore.py off"))
+        self.assertIn("systemctl restart docker.service", body)
+
+
+class UdpProbeTests(unittest.TestCase):
+    """guest/vps-udp.py on the loopback: a verdict either way."""
+
+    def probe(self, send):
+        script = str(KVM / "guest" / "vps-udp.py")
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as probe:
+            probe.bind(("::1", 0))
+            port = probe.getsockname()[1]
+        receiver = subprocess.Popen(
+            [sys.executable, "-I", script, "recv", "::1", "lo", str(port), "5" if send else "0.3"],
+            stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(receiver.stdout.readline(), "ready\n")
+            if send:
+                subprocess.run([sys.executable, "-I", script, "send", "::1", "0", "::1",
+                                str(port), "lo"], check=True, timeout=30)
+            return receiver.communicate(timeout=30)[0], receiver.returncode
+        finally:
+            receiver.kill()
+            receiver.stdout.close()
+
+    def test_it_reports_what_arrived_or_that_nothing_did(self):
+        output, status = self.probe(send=True)
+        self.assertRegex(output, r"^received ::1 \d+\n$")
+        self.assertEqual(status, 0)
+        self.assertEqual(self.probe(send=False), ("nothing\n", 0))
+
+
+class UnreadRuleTests(unittest.TestCase):
+    """guest/vps-unread-rule.sh against stand-in managers."""
+
+    def run_script(self, directory, *arguments):
+        script = (KVM / "guest" / "vps-unread-rule.sh").read_text(encoding="utf-8")
+        script = script.replace("/etc/mfw-vps", f"{directory}/mfw").replace(
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin", ":")
+        return subprocess.run(["/bin/sh", "-c", script, "sh", *arguments], capture_output=True,
+                              text=True, check=False, env={"PATH": f"{directory}/bin"})
+
+    def stubs(self, directory, remove_works=True):
+        state = pathlib.Path(directory) / "rule"
+        add = f"echo '-A x -p tcp -m tcp --dport 2222 -m recent --set' >{state}"
+        drop = f"rm -f {state}" if remove_works else ":"
+        calls = pathlib.Path(directory) / "calls"
+        stub_path(directory, {
+            "iptables-save": f"cat {state} 2>/dev/null; true",
+            "ip6tables-save": "true",
+            "ufw": f'echo "ufw $*" >>{calls}; case $1 in limit) {add} ;; delete) {drop} ;; esac',
+            "firewall-cmd": f'echo "firewall-cmd $*" >>{calls}; case " $* " in '
+                            f'*" --add-rule "*) {add} ;; *" --remove-rule "*) {drop} ;; esac',
+            "iptables": f'echo "iptables $*" >>{calls}; case $1 in -A) {add} ;; -D) {drop} ;; esac',
+            "netfilter-persistent": f'echo "netfilter-persistent $*" >>{calls}',
+        }, real=("mkdir", "rm", "cat", "grep"))
+        return calls
+
+    def test_each_manager_adds_and_removes_its_rule_persistently(self):
+        for manager, expected in (
+            ("ufw", ("ufw limit 2222/tcp", "ufw delete limit 2222/tcp")),
+            ("firewalld", ("--permanent --direct --add-rule", "--permanent --direct --remove-rule",
+                           "firewall-cmd --reload")),
+            ("iptables-persistent", ("-A INPUT", "-D INPUT", "netfilter-persistent save")),
+        ):
+            with self.subTest(manager), tempfile.TemporaryDirectory() as directory:
+                calls = self.stubs(directory)
+                added = self.run_script(directory, "add", manager)
+                self.assertEqual(added.returncode, 0, added.stderr)
+                removed = self.run_script(directory, "remove")
+                self.assertEqual(removed.returncode, 0, removed.stderr)
+                log = calls.read_text()
+                for text in expected:
+                    self.assertIn(text, log)
+                self.assertFalse((pathlib.Path(directory) / "mfw" / "unread-rule").exists())
+                # A second removal, and one with nothing added, do nothing.
+                self.assertEqual(self.run_script(directory, "remove").returncode, 0)
+
+    def test_a_rule_that_stays_loaded_fails_the_removal_and_keeps_the_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.stubs(directory, remove_works=False)
+            self.assertEqual(self.run_script(directory, "add", "ufw").returncode, 0)
+            self.assertNotEqual(self.run_script(directory, "remove").returncode, 0)
+            self.assertTrue((pathlib.Path(directory) / "mfw" / "unread-rule").exists())
+
+    def test_the_cleanup_removes_it(self):
+        body = shell_function(SUITE_PATH, "cleanup_scenario")
+        self.assertIn('vps-unread-rule.sh" remove || exit 3', body)
 
 
 class KeyboardTests(unittest.TestCase):

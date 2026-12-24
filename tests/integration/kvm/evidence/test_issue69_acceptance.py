@@ -135,20 +135,36 @@ class AcceptanceTests(unittest.TestCase):
             "lockout_console_serial_confirm": {"code": 77, "reason": "no console"}}})
         self.assert_blocked("required scenario is NotApplicable: lockout_console_serial_confirm")
 
-    def test_not_applicable_passes_an_optional_scenario_with_a_reason(self):
+    NO_PACKAGE = plan.OPTIONAL["lockout_dhcpv6_under_deny"] + "dnsmasq-base"
+
+    def test_not_applicable_passes_only_with_the_accepted_reason(self):
         self.build(core={"scenarios": {
-            "lockout_dhcpv6_under_deny": {"code": 77, "reason": "no DHCPv6 server"}}})
+            "lockout_dhcpv6_under_deny": {"code": 77, "reason": self.NO_PACKAGE}}})
         receipt = self.receipt()
         self.assertTrue(receipt["evidence_gates_passed"], receipt)
         self.assertEqual(receipt["not_applicable"], ["core/lockout_dhcpv6_under_deny"])
+
+    def test_not_applicable_for_another_reason_blocks(self):
+        self.build(core={"scenarios": {
+            "lockout_dhcpv6_under_deny": {"code": 77, "reason": "no DHCPv6 reply"}}})
+        self.assert_blocked("another reason than the plan accepts: lockout_dhcpv6_under_deny")
+
+    def test_the_shard_gate_agrees_about_the_reason(self):
+        for reason, passed in ((self.NO_PACKAGE, True), ("no DHCPv6 reply", False)):
+            with self.subTest(reason):
+                root = write_shard(self.base / str(passed), "core", scenarios={
+                    "lockout_dhcpv6_under_deny": {"code": 77, "reason": reason}})
+                self.assertEqual(evidence.gate(root, "core", COMMIT, True, "1" * 64,
+                                               "destroyed"), passed)
 
     def test_every_scenario_of_every_shard_is_required_unless_declared_optional(self):
         for shard, entry in plan.SHARDS.items():
             for name in entry["scenarios"]:
                 with self.subTest(shard=shard, scenario=name):
                     base = self.base / f"{shard}-{name}"
+                    reason = plan.OPTIONAL.get(name, "") + "could not run"
                     root = write_shard(base, shard, scenarios={
-                        name: {"code": 77, "reason": "could not run"}})
+                        name: {"code": 77, "reason": reason}})
                     if name in plan.OPTIONAL:
                         self.assertEqual(acceptance.check_shard(root)[1][name], "NotApplicable")
                     else:
@@ -172,7 +188,7 @@ class AcceptanceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"records are not exactly.*{name}"):
                     acceptance.check_shard(root)
 
-    def test_only_the_dhcpv6_probe_is_optional(self):
+    def test_only_dhcpv6_may_be_not_applicable(self):
         self.assertEqual(list(plan.OPTIONAL), ["lockout_dhcpv6_under_deny"])
 
     def test_another_commit_blocks(self):

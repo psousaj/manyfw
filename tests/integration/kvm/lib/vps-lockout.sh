@@ -222,9 +222,9 @@ serial_console_confirm() {
     expect_console_confirmed "$device"
 }
 
-# Drives the real serial console (QEMU chardev socket). Unverified until a KVM
-# run: ttyS0 getty, root login once it has a password, and `Defaults use_pty`
-# giving sudo's command a pseudo-terminal.
+# Drives the real serial console (QEMU chardev socket): the ttyS0 getty, root
+# login once it has a password, and `Defaults use_pty` giving sudo's command a
+# pseudo-terminal.
 scenario_lockout_console_serial_confirm() {
     [[ -S "$CURRENT_DIR/serial.sock" ]] || die 'the guest has no serial input channel'
     reset_manyfw
@@ -233,9 +233,8 @@ scenario_lockout_console_serial_confirm() {
     ok 'the serial console confirmed'
 }
 
-# The virtio console (/dev/hvc0), which the suite adds to this shard's guest.
-# Unverified until a KVM run: the image's virtio_console driver and a getty
-# started on hvc0.
+# The virtio console (/dev/hvc0), which the suite adds to this shard's guest:
+# the image's virtio_console driver and a getty started on hvc0.
 scenario_lockout_console_hvc_confirm() {
     [[ -S "$CURRENT_DIR/hvc.sock" ]] || die 'the guest has no virtio console socket'
     groot test -c /dev/hvc0 || die 'the guest has no /dev/hvc0: no virtio_console driver or device'
@@ -284,8 +283,8 @@ tty1_login() {
     die 'no root shell on tty1 after three logins typed through QMP (see tty1-processes.txt and tty1-screen.ppm)'
 }
 
-# Unverified until a KVM run: the PS/2 keyboard of q35 reaching tty1 through
-# QMP send-key, and the image's getty on tty1.
+# The VGA console: the PS/2 keyboard of q35 reaches tty1 through QMP send-key,
+# and the image runs its getty there.
 scenario_lockout_console_tty1_confirm() {
     reset_manyfw
     foreign_begin
@@ -468,30 +467,181 @@ scenario_lockout_ipv6_management() {
     ok 'a new IPv6 connection confirmed'
 }
 
-# 1 means "no reply" to the caller, so a failed lookup must be something else.
-dhcpv6_probe() {
-    local interface
-    interface=$(primary_interface) || return 3
-    [[ -n "$interface" ]] || return 3
-    groot python3 -I "$G/vps-dhcpv6.py" "$interface"
+# --- DHCPv6 under a deny default --------------------------------------------
+#
+# The upstream link is a network namespace on a veth pair: dnsmasq serves
+# stateful DHCPv6 there and isc-dhclient runs the exchange on the host end,
+# mfw-dh0, so that replies reach this host from a link-local address, udp/547 to
+# udp/546. Nothing comes from the outer network. The server's and the client's
+# files are where the distribution's AppArmor profiles allow them.
+
+DHCP6_PREFIX=2001:db8:d6:
+DHCP6_LEASES=/var/lib/dhcp/dhclient6-mfw.leases
+
+dhcpv6_bed_up() {
+    groot sh -c 'set -e
+mkdir -p /run/mfw-vps /var/lib/dhcp /var/lib/misc
+ip netns add vpsdhcp
+ip link add mfw-dh0 type veth peer name mfw-dh1
+ip link set mfw-dh1 netns vpsdhcp
+sysctl -qw net.ipv6.conf.mfw-dh0.accept_ra=0 net.ipv6.conf.mfw-dh0.accept_dad=0
+ip netns exec vpsdhcp sysctl -qw net.ipv6.conf.mfw-dh1.accept_dad=0
+ip link set mfw-dh0 up
+ip -n vpsdhcp link set lo up
+ip -n vpsdhcp link set mfw-dh1 up
+ip -n vpsdhcp address add 2001:db8:d6::1/64 dev mfw-dh1 nodad
+ip address add 2001:db8:d6::2/64 dev mfw-dh0 nodad'
 }
 
+# Removes the bed and says whether anything of it is left.
+dhcpv6_bed_down() {
+    groot sh -c 'for pid in /run/dnsmasq-mfw-vps.pid /run/dhclient6-mfw.pid; do
+    [ ! -s "$pid" ] || kill "$(cat "$pid")" 2>/dev/null || true
+done
+ip netns delete vpsdhcp
+ip link delete mfw-dh0 2>/dev/null || true
+rm -f /var/lib/dhcp/dhclient6*mfw* /var/lib/misc/dnsmasq*mfw-vps* /run/dnsmasq-mfw-vps.pid /run/dhclient6-mfw.pid'
+    groot sh -c '[ ! -e /sys/class/net/mfw-dh0 ] && ! ip netns list | grep -q "^vpsdhcp" \
+        && [ -z "$(ls /var/lib/dhcp/dhclient6*mfw* /var/lib/misc/dnsmasq*mfw-vps* 2>/dev/null)" ]'
+}
+
+# link_local NETNS-OR-EMPTY INTERFACE: its link-local address, once usable.
+dhcpv6_link_local() {
+    local -a prefix=()
+    [[ -z "$1" ]] || prefix=(ip netns exec "$1")
+    groot "${prefix[@]}" ip -6 -o addr show dev "$2" scope link \
+        | awk '!/tentative/ {sub("/.*", "", $4); print $4; exit}'
+}
+
+dhcpv6_has_link_local() {
+    [[ -n "$(dhcpv6_link_local vpsdhcp mfw-dh1)" && -n "$(dhcpv6_link_local '' mfw-dh0)" ]]
+}
+
+dhcpv6_server_listening() { [[ -n "$(groot ip netns exec vpsdhcp ss -Hlun 'sport = :547')" ]]; }
+dhcpv6_server_start() {
+    groot sh -c 'rm -f /var/lib/misc/dnsmasq.mfw-vps.leases
+nohup ip netns exec vpsdhcp dnsmasq --keep-in-foreground --conf-file=/dev/null --user=root --port=0 \
+    --interface=mfw-dh1 --dhcp-range=2001:db8:d6::100,2001:db8:d6::1ff,64,2m --dhcp-option=option6:dns-server \
+    --dhcp-leasefile=/var/lib/misc/dnsmasq.mfw-vps.leases --pid-file=/run/dnsmasq-mfw-vps.pid \
+    --log-dhcp --log-facility=- >>/run/mfw-vps/dnsmasq.log 2>&1 </dev/null &'
+    wait_until 30 'the DHCPv6 server to listen' dhcpv6_server_listening
+}
+dhcpv6_server_stop() {
+    groot sh -c 'kill "$(cat /run/dnsmasq-mfw-vps.pid)"'
+    wait_until 30 'the DHCPv6 server to stop' dhcpv6_server_gone
+}
+dhcpv6_server_gone() {
+    local listening
+    listening=$(groot ip netns exec vpsdhcp ss -Hlun 'sport = :547') && [[ -z "$listening" ]]
+}
+
+# dhcpv6_exchange NAME: one new lease from scratch (Solicit to Reply), then the
+# client is stopped. 0 only when a lease of the server's range was recorded.
+dhcpv6_exchange() {
+    local name=$1 lease=1
+    groot sh -c "rm -f $DHCP6_LEASES
+timeout 40 dhclient -6 -1 -v -lf $DHCP6_LEASES -pf /run/dhclient6-mfw.pid mfw-dh0 >/run/mfw-vps/dhclient.log 2>&1
+echo \$? >/run/mfw-vps/dhclient.rc"
+    try_until 10 groot grep -q "iaaddr $DHCP6_PREFIX" "$DHCP6_LEASES" && lease=0
+    groot cat /run/mfw-vps/dhclient.log >"$scenario_dir/$name-dhclient.log" || true
+    groot cat /run/mfw-vps/dhclient.rc >"$scenario_dir/$name-dhclient.rc" || true
+    groot cat "$DHCP6_LEASES" >"$scenario_dir/$name-lease.txt" 2>/dev/null || true
+    groot cat /run/mfw-vps/dnsmasq.log >"$scenario_dir/$name-dnsmasq.log" || true
+    groot sh -c '[ ! -s /run/dhclient6-mfw.pid ] || kill "$(cat /run/dhclient6-mfw.pid)" 2>/dev/null; rm -f /run/dhclient6-mfw.pid'
+    groot pkill -f 'dhclient6-mfw[.]leases' || true
+    return "$lease"
+}
+
+dhcpv6_probe_output() { groot cat /run/mfw-vps/udp.out; }
+dhcpv6_probe_ready() { dhcpv6_probe_output | grep -qx ready; }
+dhcpv6_probe_judged() { dhcpv6_probe_output | grep -qE '^(received .+|nothing)$'; }
+
+# udp_probe NAME SOURCE SPORT DESTINATION DPORT EXPECTED: one datagram from the
+# namespace to this host; EXPECTED is `received` or `nothing`.
+udp_probe() {
+    local name=$1 source=$2 sport=$3 destination=$4 dport=$5 expected=$6 output
+    groot sh -c "rm -f /run/mfw-vps/udp.out
+nohup python3 -I $G/vps-udp.py recv $destination mfw-dh0 $dport 8 >/run/mfw-vps/udp.out 2>&1 </dev/null &"
+    wait_until 30 "the receiver of the $name probe" dhcpv6_probe_ready
+    groot ip netns exec vpsdhcp python3 -I "$G/vps-udp.py" send "$source" "$sport" "$destination" "$dport" mfw-dh1 \
+        || die "cannot send the $name probe"
+    wait_until 30 "the verdict of the $name probe" dhcpv6_probe_judged
+    output=$(dhcpv6_probe_output)
+    printf '%s\n' "$output" >"$scenario_dir/$name.txt"
+    [[ "$(grep -E '^(received|nothing)' <<<"$output" | awk '{print $1}')" == "$expected" ]] \
+        || die "the $name probe (udp $source:$sport to $destination:$dport) ended '$output', expected $expected"
+}
+
+# udp_probes PHASE REPLY OTHER-PORT OTHER-SOURCE-PORT GLOBAL-SOURCE, each
+# `received` or `nothing`. SERVER and CLIENT are the link-local addresses.
+udp_probes() {
+    udp_probe "$1-reply" "$SERVER" 547 "$CLIENT" 546 "$2"
+    udp_probe "$1-other-port" "$SERVER" 547 "$CLIENT" 5546 "$3"
+    udp_probe "$1-other-source-port" "$SERVER" 5547 "$CLIENT" 546 "$4"
+    udp_probe "$1-global-source" 2001:db8:d6::1 547 2001:db8:d6::2 546 "$5"
+}
+
+# The one DHCPv6 rule of the confirmed table: `ip6 saddr fe80::/10 udp sport 547
+# udp dport 546 accept`, no more (SECURITY: link-local sources, to the client
+# port, nothing else).
+expect_dhcpv6_exception() {
+    groot /usr/sbin/nft --json list table inet manyfw >"$scenario_dir/table.json" \
+        || die 'there is no inet manyfw table'
+    python3 -I -c 'import json,sys
+rules = [o["rule"] for o in json.load(open(sys.argv[1]))["nftables"] if "rule" in o]
+found = [r for r in rules if r.get("comment") == "manyfw-exception-v1-dhcpv6-client"]
+assert len(found) == 1 and found[0]["chain"] == "input", found
+payload = lambda protocol, field, right: {"match": {"op": "==", "left": {"payload": {
+    "protocol": protocol, "field": field}}, "right": right}}
+assert found[0]["expr"] == [
+    payload("ip6", "saddr", {"prefix": {"addr": "fe80::", "len": 10}}),
+    payload("udp", "sport", 547), payload("udp", "dport", 546), {"accept": None}], found[0]["expr"]
+others = [r for r in rules if r is not found[0] and r["chain"] == "input"
+          and "\"protocol\": \"udp\"" in json.dumps(r["expr"])]
+assert not others, others' "$scenario_dir/table.json" \
+        || die 'the DHCPv6 exception is not exactly the documented rule'
+}
+
+# Required: a guest whose repositories offer no DHCPv6 server or client is the
+# only NotApplicable, with the reason lib/vps_host_shards.py accepts.
 scenario_lockout_dhcpv6_under_deny() {
-    local rc=0
+    local package candidate policy SERVER CLIENT
     reset_manyfw
-    dhcpv6_probe >"$scenario_dir/control.txt" 2>&1 || rc=$?
-    [[ "$rc" != 1 ]] \
-        || not_applicable 'the guest network answered no DHCPv6 Information-Request with no ManyFW table'
-    [[ "$rc" == 0 ]] || die "the DHCPv6 control could not run: $(cat "$scenario_dir/control.txt")"
+    vm_apt update >"$scenario_dir/apt.log" 2>&1 || die 'apt-get update failed'
+    for package in dnsmasq-base isc-dhcp-client; do
+        policy=$(vm_ssh env LC_ALL=C apt-cache policy "$package") || die "cannot query apt for $package"
+        candidate=$(awk '$1 == "Candidate:" {print $2}' <<<"$policy")
+        [[ -n "$candidate" && "$candidate" != '(none)' ]] \
+            || not_applicable "no DHCPv6 package in the guest's repositories: $package"
+    done
+    vm_apt install -y dnsmasq-base isc-dhcp-client >>"$scenario_dir/apt.log" 2>&1 \
+        || die 'cannot install the DHCPv6 server and client'
+    dhcpv6_bed_up
+    wait_until 30 'the link-local address of the server link' dhcpv6_has_link_local
+    SERVER=$(dhcpv6_link_local vpsdhcp mfw-dh1)
+    CLIENT=$(dhcpv6_link_local '' mfw-dh0)
+    note "server $SERVER, client $CLIENT"
+
+    dhcpv6_server_start
+    dhcpv6_exchange without-table \
+        || die "the test bed does not work: no DHCPv6 lease with no ManyFW table (see without-table-*.log)"
+    dhcpv6_server_stop
+    udp_probes without-table received received received received
+    ok 'with no ManyFW table the exchange completes and all four probe datagrams arrive'
+
     foreign_begin
-    ok 'DHCPv6 answered before any ManyFW table'
     confirm_baseline
-    groot /usr/sbin/nft list table inet manyfw >"$scenario_dir/table.nft"
-    grep -q 'manyfw-exception-v1-dhcpv6-client' "$scenario_dir/table.nft" \
-        || die 'the confirmed deny table has no DHCPv6 exception'
-    dhcpv6_probe >"$scenario_dir/denied.txt" 2>&1 \
-        || die "DHCPv6 stopped working under the deny default: $(cat "$scenario_dir/denied.txt")"
-    ok 'DHCPv6 still answers under the deny default'
+    expect_dhcpv6_exception
+    ok 'the confirmed deny table accepts only link-local udp sport 547 to dport 546 for DHCPv6'
+    dhcpv6_server_start
+    dhcpv6_exchange denied \
+        || die "DHCPv6 stopped working under the deny default (see denied-*.log)"
+    ok 'under the deny default, with no DHCPv6 rule of the policy, the exchange completes'
+    dhcpv6_server_stop
+    udp_probes denied received nothing nothing nothing
+    ok 'under the deny default another port, another source port and a global source are dropped'
+    dhcpv6_bed_down || die 'the DHCPv6 test bed was not removed'
+    ok 'the namespace, the veth pair and the lease files are removed'
 }
 
 # The connection snapshot cannot be written after the commit: roll back.

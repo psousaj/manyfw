@@ -164,18 +164,20 @@ def finish(directory, name, code):
 
 def gate(directory, shard, commit, clean, binary_sha, teardown):
     entry = plan.SHARDS[shard]
-    statuses = {}
+    statuses, reasons = {}, {}
     for name in entry["scenarios"]:
         record = directory / "records" / f"{name}.json"
-        statuses[name] = (json.loads(record.read_text(encoding="utf-8"))["status"]
-                          if record.exists() else "Failed")
+        content = json.loads(record.read_text(encoding="utf-8")) if record.exists() else {}
+        statuses[name] = content.get("status", "Failed")
+        reasons[name] = content.get("reason")
     document = {"contract_version": plan.CONTRACT, "suite": plan.SUITE, "shard": shard,
                 "candidate_commit": commit, "worktree_clean": clean,
                 "binary_sha256": binary_sha, "binary_target": entry["target"],
                 "teardown": teardown, "scenarios": statuses}
     (directory / "gate.json").write_text(
         json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return all(status == "Passed" or (status == "NotApplicable" and name in plan.OPTIONAL)
+    return all(status == "Passed"
+               or (status == "NotApplicable" and plan.not_applicable_accepted(name, reasons[name]))
                for name, status in statuses.items())
 
 

@@ -300,11 +300,12 @@ plan is `tests/integration/kvm/lib/vps_host_shards.py`, described in the
 it alone with
 `gh workflow run compatibility.yml --ref <branch> -f kvm_suites=vps-host`.
 
-The `ufw`, `firewalld` and `persistent` shards require the refusal of the
-one-step Apply beside another manager's INPUT chain that was lifted on
-2026-12-24 ([ADR-0007](adr/0007-host-enforcement.md)). Their
-`manager_apply_refused_foreign_input` scenario is out of date until it is
-replaced, and is expected to fail.
+The `ufw`, `firewalld` and `persistent` shards require a successful one-step
+Apply beside another manager's INPUT chain, and its refusals (owner decision,
+2026-12-24, [ADR-0007](adr/0007-host-enforcement.md)). `nat`'s
+`lockout_simulator_dnat_local` and `_no_listener` require the lockout
+simulator to read listening sockets (#67), and the `enable` assertions require
+it to report boot ordering cycles (#68).
 
 Each shard uploads `kvm-evidence-vps-host-<shard>-<sha>`. The
 `kvm-vps-host-evidence` job downloads them all and runs
@@ -318,6 +319,13 @@ which fails unless every shard is present once, from the dispatched commit with
 a clean worktree and one binary per target installed in its guest, destroyed
 its guest, and passed every required scenario with unchanged foreign state. It
 runs even when a shard job failed, and keeps `kvm-receipt-vps-host-<sha>`.
+
+`lockout_dhcpv6_under_deny` builds its own DHCPv6 server and link inside the
+guest, so it depends on no DHCPv6 from the runner or QEMU; it installs
+`dnsmasq-base` and `isc-dhcp-client` in the `core` guest from the Ubuntu
+repositories. A failed install fails the scenario; only a repository with no
+such package may end it `NotApplicable`
+([test matrix](TEST-MATRIX.md#issue-69-vps-like-host-suite-vps-host)).
 
 Locally, on an authorized KVM runner only,
 `tests/integration/kvm/run-suite.sh vps-host [shard]` runs one shard, or all eleven

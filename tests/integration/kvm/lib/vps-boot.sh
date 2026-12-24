@@ -73,8 +73,7 @@ expect_restored_before_network() {
         note "restore exited at $finished us, $network started at $started us"
         ((finished <= started)) || die 'networking started before the restore finished'
     else
-        # Unverified until a KVM run: Alpine's networking service and the
-        # rc_logger lines this reads.
+        # Alpine's networking service and the rc_logger lines of /var/log/rc.log.
         groot cat /var/log/rc.log >"$scenario_dir/rc.log" \
             || die 'there is no /var/log/rc.log: rc_logger is not logging this guest'
         python3 -I -c 'import sys

@@ -10,8 +10,8 @@ shard of lib/vps_host_shards.py is present exactly once, comes from one commit
 with a clean worktree (and `--expected-commit`, when given) and one binary per
 target installed in its guest, destroyed that guest, and every scenario of the
 shard is Passed with at least one check and unchanged foreign state.
-NotApplicable passes only for a scenario the plan declares optional, with a
-reason. SHA-256 receipts detect corruption; they do not authenticate producers.
+NotApplicable passes only for a scenario the plan lists as able to end so, with
+the recorded reason the plan accepts for it. SHA-256 receipts detect corruption; they do not authenticate producers.
 """
 import argparse
 import hashlib
@@ -71,6 +71,9 @@ def check_record(root, name, reported):
     if status == "NotApplicable":
         require(name in plan.OPTIONAL, f"required scenario is NotApplicable: {name}")
         require(bool(record.get("reason")), f"NotApplicable without a reason: {name}")
+        require(plan.not_applicable_accepted(name, record["reason"]),
+                f"NotApplicable for another reason than the plan accepts: {name}: "
+                f"{record['reason']}")
         return status
     require(status == "Passed",
             f"scenario not Passed: {name} is {status}: {record.get('reason')}")

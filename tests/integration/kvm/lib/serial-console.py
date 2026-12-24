@@ -9,9 +9,6 @@ MANYFW_VM_HVC_SOCKET=1). Logs in on the
 getty, runs `bash GUEST_SCRIPT`, logs out, prints what the console showed with
 the password removed, and exits with the script's status. Secrets the script
 needs stay in guest files: nothing but the login password is typed.
-
-Unverified until a KVM run: the getty on the console, and root logging in
-there once it has a password.
 """
 import pathlib
 import re

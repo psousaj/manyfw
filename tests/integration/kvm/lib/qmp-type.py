@@ -7,8 +7,6 @@ Usage: qmp-type.py SOCKET                    types the text read from stdin
 The text comes from stdin so that a password never appears in an argument
 list. Keys are those of a US layout: letters, digits, space, newline and
 `- _ / .`; anything else is refused before a key is sent.
-
-Unverified until a KVM run: the q35 guest's PS/2 keyboard and VGA console.
 """
 import json
 import socket
