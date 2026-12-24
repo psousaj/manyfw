@@ -201,3 +201,38 @@ fn an_arm_is_kept_while_the_records_cannot_be_synced() {
     remove_recovery_arm(&root.store(), &arm).unwrap();
     assert!(!arm.exists() && !ack.exists());
 }
+
+/// A record others can read is named for `status`, blocks nothing and keeps
+/// its mode; one others can write cannot be judged.
+#[test]
+fn the_restore_check_names_loose_record_modes_without_repairing_them() {
+    let root = Root::new("loose-modes");
+    root.save("mfw-1", TransactionState::RolledBack, plain_plan());
+    let path = std::fs::read_dir(root.0.join("transactions"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .unwrap();
+    let mode = |mode| {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    assert!(
+        restore_check_at(&root.0, uid())
+            .unwrap()
+            .loose_modes
+            .is_empty()
+    );
+    mode(0o644);
+    let check = restore_check_at(&root.0, uid()).unwrap();
+    assert_eq!(check.blocker, None);
+    assert_eq!(check.loose_modes, [path.display().to_string()]);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    mode(0o660);
+    assert!(restore_check_at(&root.0, uid()).is_err());
+}

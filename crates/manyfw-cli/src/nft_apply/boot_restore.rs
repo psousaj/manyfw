@@ -258,7 +258,9 @@ fn attempt<H: BootHost>(
     acquire_retrying(&store, LOCK_OWNER, || host.pause())?;
     let _locked = Locked(&store);
     *head = confirmation_head(root, uid);
-    let read = || super::admission::read_transaction_records(&transactions, uid, &mut Vec::new());
+    // The reader `status` and `enable` judge by, before anything here tightens
+    // a record's mode.
+    let read = || read_records_unrepaired(root, uid);
     let mut records = read()?;
     // An Apply that stopped before it could change anything would otherwise
     // defer every boot: under the lock no Apply is alive.
@@ -491,7 +493,9 @@ fn judge_storage(
 /// What [`boot_restore`] would refuse of the recovery storage under `root` at
 /// the next boot, by its own checks, writing and locking nothing. The host
 /// gates (nft, the live table, admission) are not judged. An error is storage
-/// that cannot be read, which the boot restore refuses too.
+/// or a record file that cannot be trusted or read: the boot restore reads the
+/// records through the same function and refuses too. Neither refuses a record
+/// that others can only read.
 pub(super) fn restore_refusal_at(root: &Path, uid: u32) -> TxResult<Option<RestoreRefusal>> {
     if !trusted_storage(root, uid)? {
         return Ok(None);

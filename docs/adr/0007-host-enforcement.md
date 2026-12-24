@@ -1755,6 +1755,14 @@ is not confirmed or an arm that cannot be read, the simulation of changed
 destinations and unknown redirect ingress, the interrupted netlink dumps, and
 the documentation corrections that go with them. There is no KVM evidence for
 any of it.
+Note (2026-12-24, final audit): those repairs (6c9a100), the nft-only host and
+route refusal change (ce51cc5) and the next-hop object and supervisor probe fix
+(382ba02) had one independent source-review audit, which found no fail-open
+path. The repairs made from it are **not re-audited**: the supervisor's handling
+of an unreadable arm and its unlimited restart, the `enable` notes, the record
+mode rule shared by `status` and the boot restore, the supervisor probe's
+stderr, the further iptables binary names, the netlink receive timeout, and the
+documentation corrections that go with them.
 
 **Deviation from 5.2 (coordinator decision, 2026-12-23):** `enable` enables,
 starts and verifies `manyfw-recovery` and, when needed, `manyfw-docker-sync`,

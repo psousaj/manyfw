@@ -633,6 +633,7 @@ fn an_unprovable_latest_confirmation_is_named_and_degraded() {
             reason: "cannot determine the latest confirmed transaction".into(),
         }),
         damaged: Vec::new(),
+        loose_modes: Vec::new(),
     });
     let report = status(&probe);
     assert_eq!(report.restore_blocker.state, "latest_confirmation_unknown");
@@ -656,10 +657,12 @@ fn an_unprovable_latest_confirmation_is_named_and_degraded() {
     probe.order = Ok(RestoreCheck {
         blocker: None,
         damaged: vec!["mfw-0".into()],
+        loose_modes: vec!["records/loose.json".into()],
     });
     let report = status(&probe);
     assert_eq!(report.restore_blocker.state, "none");
     assert!(report.restore_blocker.details[0].contains("mfw-0"));
+    assert!(report.restore_blocker.details[1].contains("records/loose.json is readable"));
     assert_eq!(report.overall, Overall::Healthy);
 
     let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
@@ -682,6 +685,7 @@ fn every_known_boot_restore_refusal_is_named_and_degrades_the_host() {
                 reason: "why".into(),
             }),
             damaged: Vec::new(),
+            loose_modes: Vec::new(),
         });
         let report = status(&probe);
         assert_eq!(report.restore_blocker.state, kind.state());

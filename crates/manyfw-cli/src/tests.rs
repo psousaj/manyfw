@@ -1595,3 +1595,148 @@ fn the_recovery_worker_pass_fails_only_unstarted_records_with_a_free_lock() {
     assert_eq!(records[0].state, TransactionState::Failure);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+/// A backend that only records which checkpoints it was asked to restore.
+#[derive(Clone, Default)]
+struct Restores(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl manyfw_core::transaction::TransactionBackend for Restores {
+    fn preflight(&self, _: &TransactionPlan) -> manyfw_core::transaction::Result<()> {
+        unreachable!()
+    }
+    fn checkpoint(&self, _: &TransactionPlan) -> manyfw_core::transaction::Result<Checkpoint> {
+        unreachable!()
+    }
+    fn current_fingerprint(&self, _: &str) -> manyfw_core::transaction::Result<String> {
+        Ok("before".into())
+    }
+    // As applied until its own restore ran, then at the checkpoint.
+    fn owned_rollback_state(
+        &self,
+        record: &TransactionRecord,
+    ) -> manyfw_core::transaction::Result<Option<manyfw_core::transaction::OwnedRollbackState>>
+    {
+        use manyfw_core::transaction::OwnedRollbackState;
+        let restored = self.0.lock().unwrap().contains(&record.plan.transaction_id);
+        Ok(Some(if restored {
+            OwnedRollbackState::AtCheckpoint
+        } else {
+            OwnedRollbackState::AsApplied
+        }))
+    }
+    fn apply(
+        &self,
+        _: &TransactionPlan,
+    ) -> manyfw_core::transaction::Result<manyfw_core::transaction::ApplyReport> {
+        unreachable!()
+    }
+    fn verify(&self, _: &TransactionPlan) -> manyfw_core::transaction::Result<()> {
+        unreachable!()
+    }
+    fn rollback(&self, checkpoint: &Checkpoint) -> manyfw_core::transaction::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .push(checkpoint.owned_resources["transaction"].clone());
+        Ok(())
+    }
+}
+
+/// One arm the worker cannot read (a directory, so even root gets an error) or
+/// parse ends neither the worker nor another transaction's rollback; an arm
+/// removed since it was listed does nothing at all.
+#[test]
+fn an_unreadable_recovery_arm_does_not_stop_the_rollback_of_another_transaction() {
+    use manyfw_core::transaction::{
+        LinuxClock, MemoryStore, OsTokenSource, TransactionRunner, TransactionStore,
+    };
+    let directory = std::env::temp_dir().join(format!("manyfw-arm-read-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(directory.join("unreadable.json")).unwrap();
+    std::fs::write(directory.join("malformed.json"), b"{not json").unwrap();
+    std::fs::write(directory.join("good.json"), b"{}").unwrap();
+    let store = std::sync::Arc::new(MemoryStore::default());
+    let pending = |id: &str| {
+        let record = TransactionRecord {
+            plan: TransactionPlan {
+                transaction_id: id.into(),
+                ownership_domain: "nft:inet:input".into(),
+                operations: vec![],
+                preconditions: vec![],
+                ownership_fingerprint: "before".into(),
+                deadline_seconds: 1,
+            },
+            state: TransactionState::Confirmation,
+            checkpoint: Some(Checkpoint::new(
+                [("transaction".to_owned(), id.to_owned())].into(),
+                Default::default(),
+                "before".into(),
+            )),
+            confirmation_token_hash: None,
+            confirmed_deadline: None,
+            post_apply_fingerprint: Some("after".into()),
+            progress: vec![],
+            diagnostics: vec![],
+        };
+        store.save(&record).unwrap();
+        record
+    };
+    let backend = Restores::default();
+    let runner = TransactionRunner::new(backend.clone(), store.clone(), LinuxClock, OsTokenSource);
+    let mut retired = Vec::new();
+    let mut read = |id: &str, record: &TransactionRecord| {
+        super::read_recovery_arm(
+            &runner,
+            &directory.join(format!("{id}.json")),
+            id,
+            record,
+            &mut |path: &std::path::Path| retired.push(path.to_path_buf()),
+        )
+    };
+
+    let gone = pending("gone");
+    assert_eq!(read("gone", &gone), None);
+    assert!(backend.0.lock().unwrap().is_empty());
+
+    let unreadable = pending("unreadable");
+    let malformed = pending("malformed");
+    let good = pending("good");
+    assert_eq!(read("unreadable", &unreadable), None);
+    assert_eq!(read("malformed", &malformed), None);
+    assert_eq!(read("good", &good), Some(serde_json::json!({})));
+    let outcome = super::service_recovery_arm(
+        &runner,
+        "good",
+        &good,
+        || true,
+        true,
+        || Ok(()),
+        || panic!("an expired request is never acknowledged"),
+    )
+    .unwrap();
+    assert_eq!(outcome, super::ArmOutcome::Resolved);
+
+    assert_eq!(
+        *backend.0.lock().unwrap(),
+        ["unreadable", "malformed", "good"]
+    );
+    for id in ["unreadable", "malformed", "good"] {
+        assert_eq!(
+            store.load(id).unwrap().unwrap().state,
+            TransactionState::RolledBack,
+            "{id}"
+        );
+    }
+    assert_eq!(
+        store.load("gone").unwrap().unwrap().state,
+        TransactionState::Confirmation
+    );
+    assert_eq!(
+        retired,
+        [
+            directory.join("unreadable.json"),
+            directory.join("malformed.json")
+        ]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}

@@ -25,6 +25,7 @@ struct Host {
     unstarted: Vec<String>,
     failed_unstarted: std::cell::Cell<bool>,
     restore_blocker: Option<RestoreRefusal>,
+    confirmed: bool,
     /// How often `is-active` of the recovery service still succeeds.
     active_answers: std::cell::Cell<usize>,
     lock_held_elsewhere: bool,
@@ -56,6 +57,7 @@ impl Host {
             unstarted: Vec::new(),
             failed_unstarted: std::cell::Cell::new(false),
             restore_blocker: None,
+            confirmed: false,
             active_answers: std::cell::Cell::new(usize::MAX),
             lock_held_elsewhere: false,
             checked_locked: RefCell::default(),
@@ -180,6 +182,10 @@ impl System for Host {
 
     fn restore_blocker(&self) -> Result<Option<RestoreRefusal>, String> {
         Ok(self.restore_blocker.clone())
+    }
+
+    fn has_confirmed_policy(&self) -> Result<bool, String> {
+        Ok(self.confirmed)
     }
 
     fn pause(&self) {
@@ -821,4 +827,33 @@ fn the_live_file_access_never_follows_a_symlink() {
     assert!(LiveSystem.write_file(&unit, "again", 0o644).is_err());
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
     assert_eq!(std::fs::read_to_string(&unit).unwrap(), "unit");
+}
+
+/// `enable` promises no restore when nothing is confirmed, and only that the
+/// stored records are usable when something is.
+#[test]
+fn enable_says_what_the_next_boot_can_restore() {
+    let next_boot = |confirmed| {
+        let mut host = Host::new(ServiceManager::Systemd);
+        host.confirmed = confirmed;
+        let report = enable(&host).unwrap();
+        assert_eq!(report.status, "enabled");
+        report
+            .notes
+            .into_iter()
+            .find(|note| note.contains("next boot"))
+            .unwrap()
+    };
+    let none = next_boot(false);
+    assert!(none.starts_with("no policy is confirmed yet: nothing will be restored"));
+    assert!(none.contains("until a policy is applied and confirmed"));
+    let stored = next_boot(true);
+    assert!(stored.starts_with("the stored records of the latest confirmed policy are usable"));
+    for checked in ["kernel versions", "the live table", "foreign rules"] {
+        assert!(stored.contains(checked), "{checked}");
+    }
+    assert!(stored.contains("`manyfw status` after the boot"));
+    for note in [none, stored] {
+        assert!(note.contains("only by `manyfw apply`"), "{note}");
+    }
 }

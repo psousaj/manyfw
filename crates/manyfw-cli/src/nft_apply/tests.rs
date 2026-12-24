@@ -4097,3 +4097,19 @@ fn nft_s_error_detail_is_one_bounded_clean_line() {
     assert_eq!(nft_error_detail("x".repeat(1000).as_bytes()).len(), 300);
     assert_eq!(nft_error_detail(&[0xff, b'o', b'k']), "\u{fffd}ok");
 }
+
+/// The supervisor probe drops the child's stdout only: its stderr stays this
+/// process' own, with no pipe whose end has to be waited for.
+#[test]
+fn the_supervisor_probe_drops_stdout_and_keeps_stderr() {
+    let stderr = std::fs::read_link("/proc/self/fd/2").unwrap();
+    assert!(super::command_succeeds(
+        "sh",
+        &[
+            "-c",
+            r#"[ "$(readlink /proc/$$/fd/1)" = /dev/null ] && [ "$(readlink /proc/$$/fd/2)" = "$0" ]"#,
+            stderr.to_str().unwrap(),
+        ],
+    ));
+    assert!(!super::command_succeeds("false", &[]));
+}

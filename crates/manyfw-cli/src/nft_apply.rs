@@ -30,8 +30,8 @@ pub(crate) use boot_restore::{
 pub(crate) use docker_sync::run_watch as run_docker_sync_watch;
 pub(crate) use forward_check::forward_check;
 pub(crate) use host_state::{
-    confirmed_needs, fail_unstarted_transactions, lock_transactions, pending_transactions,
-    remove_owned_table, remove_recovery_arm, require_trusted_root,
+    confirmed_needs, fail_unstarted_transactions, has_confirmed_policy, lock_transactions,
+    pending_transactions, remove_owned_table, remove_recovery_arm, require_trusted_root,
 };
 pub(crate) use status::run_status;
 
@@ -6556,15 +6556,16 @@ fn select_recovery_supervisor(
     }
 }
 
-/// The child's output is captured and dropped: `rc-service <name> status`
-/// prints a status line, which must not reach this command's own stdout,
-/// where the report is JSON.
+/// The child's stdout is dropped: `rc-service <name> status` prints a status
+/// line, which must not reach this command's own stdout, where the report is
+/// JSON.
 fn command_succeeds(program: &str, args: &[&str]) -> bool {
     Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
-        .output()
-        .is_ok_and(|output| output.status.success())
+        .stdout(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 fn recovery_supervisor_ready() -> bool {

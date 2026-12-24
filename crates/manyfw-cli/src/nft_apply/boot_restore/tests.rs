@@ -1028,3 +1028,50 @@ fn a_kept_arm_of_a_finished_transaction_blocks_nothing() {
     let result = run(&Host::booted("mfw-1"), &storage).unwrap();
     assert_eq!(result.status, BootOutcome::Restored);
 }
+
+/// `status`, `enable` and the boot restore judge a record's mode the same way:
+/// readable by others is usable (and tightened by the restore, never by the
+/// read-only verdict).
+#[test]
+fn a_record_readable_by_others_is_restored_and_blocks_nothing() {
+    let storage = Storage::new();
+    storage.save(&confirmed("mfw-1"));
+    let record = storage.file_of("mfw-1", ".json");
+    chmod(&record, 0o644);
+    assert!(verdict(&storage).is_none());
+    let result = run(&Host::booted("mfw-1"), &storage).unwrap();
+    assert_eq!(result.status, BootOutcome::Restored);
+    let mode = std::fs::metadata(&record).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+/// A record others can write is refused by both, and the refusing boot leaves
+/// its mode for the operator to see.
+#[test]
+fn a_record_writable_by_others_is_refused_by_the_verdict_and_the_restore() {
+    for (state, mode) in [
+        (TransactionState::Confirmed, 0o620),
+        (TransactionState::RolledBack, 0o602),
+        (TransactionState::Checkpoint, 0o666),
+    ] {
+        let storage = Storage::new();
+        storage.save(&confirmed("mfw-1"));
+        if state != TransactionState::Confirmed {
+            storage.save(&record("mfw-2", state));
+        }
+        let id = if state == TransactionState::Confirmed {
+            "mfw-1"
+        } else {
+            "mfw-2"
+        };
+        let path = storage.file_of(id, ".json");
+        chmod(&path, mode);
+        let verdict = restore_refusal_at(&storage.0, uid())
+            .unwrap_err()
+            .to_string();
+        assert!(verdict.contains("writable by group or others"), "{verdict}");
+        assert_eq!(refused(&Host::booted("mfw-1"), &storage), verdict);
+        let kept = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(kept & 0o777, mode, "{state:?}");
+    }
+}

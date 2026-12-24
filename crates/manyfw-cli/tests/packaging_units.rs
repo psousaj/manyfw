@@ -203,3 +203,30 @@ fn every_packaged_service_carries_the_ownership_marker() {
         );
     }
 }
+
+/// The supervisor holds the only deadline rollback, so neither service manager
+/// may ever give up restarting it: systemd's default start limit (5 starts in
+/// 10 s) is off, and OpenRC's respawn count is unlimited.
+#[test]
+fn the_recovery_supervisor_is_restarted_without_a_limit() {
+    let unit = unit("manyfw-recovery.service");
+    let settings = settings(&unit);
+    let section = |name: &str| {
+        settings
+            .iter()
+            .skip_while(|line| **line != name)
+            .skip(1)
+            .take_while(|line| !line.starts_with('['))
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    assert!(section("[Unit]").contains(&"StartLimitIntervalSec=0"));
+    assert!(section("[Service]").contains(&"Restart=always"));
+    assert!(
+        !settings
+            .iter()
+            .any(|line| line.starts_with("StartLimitBurst"))
+    );
+    let openrc = packaged("openrc/manyfw-recovery");
+    assert!(openrc.lines().any(|line| line.trim() == "respawn_max=0"));
+}

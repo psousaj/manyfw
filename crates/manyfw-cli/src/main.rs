@@ -2088,18 +2088,9 @@ fn run_recovery_worker(
                 }
                 continue;
             };
-            let request: serde_json::Value = match serde_json::from_slice(&std::fs::read(&path)?) {
-                Ok(request) => request,
-                Err(error) => {
-                    eprintln!("recovery arm for {id} is malformed: {error}");
-                    let resolved = (record.state.is_terminal()
-                        && record.state != TransactionState::RollbackFailure)
-                        || fail_closed_recovery_arm(&runner, id, record);
-                    if resolved {
-                        retire_arm(&path);
-                    }
-                    continue;
-                }
+            let Some(request) = read_recovery_arm(&runner, &path, id, record, &mut retire_arm)
+            else {
+                continue;
             };
             if record.state.is_terminal() {
                 if record.state == TransactionState::RollbackFailure {
@@ -2329,6 +2320,42 @@ where
         acknowledge()?;
     }
     Ok(ArmOutcome::Pending)
+}
+
+/// The request of one listed recovery arm; `None` when this pass has nothing
+/// more to do with it. An arm that was removed since it was listed is
+/// skipped. One that cannot be read or parsed is handled for its own
+/// transaction only, never ending the worker: every other pending transaction
+/// still needs its deadline rollback.
+fn read_recovery_arm<B, S, C, T>(
+    runner: &manyfw_core::transaction::TransactionRunner<B, S, C, T>,
+    path: &std::path::Path,
+    id: &str,
+    record: &manyfw_core::transaction::TransactionRecord,
+    retire_arm: &mut impl FnMut(&std::path::Path),
+) -> Option<serde_json::Value>
+where
+    B: manyfw_core::transaction::TransactionBackend,
+    S: manyfw_core::transaction::TransactionStore,
+    C: manyfw_core::transaction::Clock,
+    T: manyfw_core::transaction::TokenSource,
+{
+    let problem = match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(request) => return Some(request),
+            Err(error) => format!("malformed: {error}"),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => format!("unreadable: {error}"),
+    };
+    eprintln!("recovery arm for {id} is {problem}");
+    let resolved = (record.state.is_terminal()
+        && record.state != manyfw_core::transaction::TransactionState::RollbackFailure)
+        || fail_closed_recovery_arm(runner, id, record);
+    if resolved {
+        retire_arm(path);
+    }
+    None
 }
 
 fn fail_closed_recovery_arm<B, S, C, T>(

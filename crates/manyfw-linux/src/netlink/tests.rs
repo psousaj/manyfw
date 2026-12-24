@@ -540,3 +540,16 @@ fn route_details_name_the_route_and_are_bounded() {
     bound_details(&mut details);
     assert_eq!(details, ["one"]);
 }
+
+/// A receive nothing answers ends with the timeout, as an interrupted dump.
+/// Nothing is sent: the socket only waits.
+#[test]
+fn a_dump_receive_that_times_out_is_an_interrupted_dump() {
+    let mut socket = Socket::new(NETLINK_ROUTE).unwrap();
+    socket.bind_auto().unwrap();
+    set_receive_timeout(&socket, std::time::Duration::from_millis(10)).unwrap();
+    assert_eq!(
+        receive_dump(&socket).err(),
+        Some(HostSourceError::Interrupted)
+    );
+}

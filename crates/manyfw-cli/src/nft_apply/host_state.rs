@@ -6,7 +6,7 @@ use super::boot_restore::{RestoreRefusal, is_pending, restore_refusal_at, truste
 use super::{
     NftBackend, OWNERSHIP_DOMAIN, OwnedTable, STORE, TransactionError, TxResult, admission,
     delete_owned_table_command,
-    forward_check::{latest_confirmed_record, read_records_unrepaired},
+    forward_check::{latest_confirmed_record, read_records_noting, read_records_unrepaired},
     recovery_arm_path, require_trusted_executable, run_nft_json,
 };
 use manyfw_core::transaction::{
@@ -30,6 +30,11 @@ pub(super) fn confirmed_record_at(root: &Path, uid: u32) -> TxResult<Option<Tran
     latest_confirmed_record(root, uid)
 }
 
+/// Whether there is a confirmed policy the boot restore would restore.
+pub(crate) fn has_confirmed_policy() -> TxResult<bool> {
+    Ok(confirmed_record_at(Path::new(STORE), 0)?.is_some())
+}
+
 /// The IDs of the transactions the recovery supervisor still has work on.
 pub(super) fn pending_at(root: &Path, uid: u32) -> TxResult<Vec<String>> {
     if !trusted_storage(root, uid)? {
@@ -51,8 +56,9 @@ pub(crate) fn pending_transactions() -> TxResult<Vec<String>> {
 /// Removes the recovery arm `request`, and its acknowledgement, of a
 /// transaction in a final state, only once the records in `store` are synced:
 /// after a crash an unsynced record can return pending, and its rollback in a
-/// later boot needs the arm. Kept, with the error, otherwise: the arm of a
-/// finished transaction blocks nothing.
+/// later boot needs the arm. Kept, with the error, otherwise. A kept arm that
+/// matches its record blocks nothing; a malformed or mismatched one still
+/// makes Apply refuse until the supervisor retires it.
 pub(crate) fn remove_recovery_arm<S: TransactionStore>(store: &S, request: &Path) -> TxResult<()> {
     store.sync()?;
     let _ = std::fs::remove_file(request.with_extension("armed"));
@@ -115,16 +121,20 @@ pub(crate) fn confirmed_needs() -> TxResult<bool> {
 pub(super) struct RestoreCheck {
     pub(super) blocker: Option<RestoreRefusal>,
     pub(super) damaged: Vec<String>,
+    /// Record files others can read, whose mode the next command tightens.
+    pub(super) loose_modes: Vec<String>,
 }
 
 pub(super) fn restore_check_at(root: &Path, uid: u32) -> TxResult<RestoreCheck> {
     if !trusted_storage(root, uid)? {
         return Ok(RestoreCheck::default());
     }
-    let records = read_records_unrepaired(root, uid)?;
+    let mut loose_modes = Vec::new();
+    let records = read_records_noting(root, uid, &mut loose_modes)?;
     Ok(RestoreCheck {
         blocker: restore_refusal_at(root, uid)?,
         damaged: superseded_damaged_confirmations(&records),
+        loose_modes,
     })
 }
 

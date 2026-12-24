@@ -27,6 +27,8 @@ use std::{
     collections::BTreeMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    os::fd::AsRawFd as _,
+    time::Duration,
 };
 
 use crate::management::TcpSocket;
@@ -249,9 +251,18 @@ pub(crate) fn local_routes() -> Result<[LocalRouteDump; 2], HostSourceError> {
 
 /// The local-delivery facts of one route: its type, table, and destination.
 /// Every other attribute (preferred source, preference, cache information,
-/// metrics, metric, gateways and next hops, output interface, expiry,
-/// encapsulation, realm, marks) selects a path or a source among local
-/// addresses and never makes a prefix local.
+/// metrics, metric, gateways and next hops, output interface, expiry, realm,
+/// marks) selects a path or a source among local addresses and never makes a
+/// prefix local.
+///
+/// Encapsulation is not read either, although seg6local or ILA can make this
+/// host consume a packet of a route that is not of type local. The route
+/// observation (`map_route`) marks such a record partial, so no plan is made
+/// over it; this dump stays complete, so a route added after planning is
+/// judged by its type and destination alone. Counting every encapsulated
+/// prefix as local is not done: the lockout check refuses a client under a
+/// local prefix as a local hop, so an encapsulated default route would refuse
+/// every remote session.
 pub(crate) fn local_route_fact(
     message: &netlink_packet_route::route::RouteMessage,
 ) -> Result<LocalRouteFact, String> {
@@ -404,6 +415,47 @@ fn dump(request: RouteNetlinkMessage) -> Result<Vec<RouteNetlinkMessage>, HostSo
     }
 }
 
+/// How long one receive of a dump may wait for the kernel.
+const DUMP_RECEIVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn set_receive_timeout(socket: &Socket, timeout: Duration) -> Result<(), HostSourceError> {
+    let value = libc::timeval {
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+    };
+    // SAFETY: the descriptor is open for the life of `socket`, and the value
+    // and its length describe one `timeval` that outlives the call.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            std::ptr::from_ref(&value).cast(),
+            std::mem::size_of_val(&value) as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(map_io_error(io::Error::last_os_error()))
+    }
+}
+
+/// One whole datagram of a dump. A dump that lost messages (`ENOBUFS`) or
+/// whose next part does not come within the receive timeout (`EAGAIN`) is an
+/// interrupted one: read again, then a failure.
+fn receive_dump(socket: &Socket) -> Result<(Vec<u8>, SocketAddr), HostSourceError> {
+    // Sized from a peek, so a long datagram is never cut short.
+    socket.recv_from_full().map_err(|error| {
+        if error.raw_os_error() == Some(libc::ENOBUFS) || error.kind() == io::ErrorKind::WouldBlock
+        {
+            HostSourceError::Interrupted
+        } else {
+            map_io_error(error)
+        }
+    })
+}
+
 /// One dump's replies off a socket of this process. It does not go through
 /// netlink-proto (rtnetlink's connection), which logs and drops a message it
 /// cannot decode and still delivers the `Done`: a lost route, address or
@@ -417,6 +469,7 @@ fn dump_once(
     socket
         .connect(&SocketAddr::new(0, 0))
         .map_err(map_io_error)?;
+    set_receive_timeout(&socket, DUMP_RECEIVE_TIMEOUT)?;
     let mut message = route_netlink::NetlinkMessage::from(request);
     message.header.flags = route_netlink::NLM_F_REQUEST | route_netlink::NLM_F_DUMP;
     message.header.sequence_number = SEQUENCE;
@@ -427,14 +480,7 @@ fn dump_once(
 
     let mut replies = Vec::new();
     loop {
-        // Sized from a peek, so a long datagram is never cut short.
-        let (datagram, sender) = socket.recv_from_full().map_err(|error| {
-            if error.raw_os_error() == Some(libc::ENOBUFS) {
-                HostSourceError::Interrupted
-            } else {
-                map_io_error(error)
-            }
-        })?;
+        let (datagram, sender) = receive_dump(&socket)?;
         // Only the kernel answers a dump.
         if sender.port_number() != 0 {
             continue;
@@ -766,10 +812,11 @@ pub(crate) fn map_route(
             // (multipath next hops, a gateway of another
             // family, encapsulation, MPLS, a source prefix) or is a route-get
             // selector, a realm, multicast-forwarding statistics, or unknown:
-            // the record is kept and its dimension marked partial. None of
-            // them is on an ordinary route's dump. Encapsulation stays here
-            // for a further reason: it can make this host consume a packet of
-            // a route that is not of type local (seg6local, ILA).
+            // the record is kept and its dimension marked partial, so no plan
+            // is made over it. None of them is on an ordinary route's dump.
+            // Encapsulation stays here for a further reason: it can make this
+            // host consume a packet of a route that is not of type local
+            // (seg6local, ILA), which `local_route_fact` does not read.
             other => gaps.push(format!(
                 "attribute {} ({})",
                 route_attribute_name(other.kind()),

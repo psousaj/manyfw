@@ -514,6 +514,11 @@ fn restore_blocker_item<P: StatusProbe>(probe: &P) -> Item {
                         "the confirmation order of transaction {id} is damaged; a later confirmation supersedes it"
                     )
                 })
+                .chain(check.loose_modes.iter().map(|file| {
+                    format!(
+                        "transaction record {file} is readable by others; its mode is tightened by the next boot restore or ManyFW command that writes"
+                    )
+                }))
                 .collect(),
         },
     }

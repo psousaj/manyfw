@@ -25,12 +25,19 @@ Apply reads for the conflict analysis are also read-only. No shell is invoked. M
 permission failures, partial families, and unrecognized active state remain
 unknown and block applicability. The one exception (ADR-0007 D9) is a host with
 no iptables at all, such as a default Alpine: both save commands are not found,
-no iptables binary is in `/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`,
+no legacy table is active and its table-names files are readable or absent, and
+the nftables listing holds no xtables expression. That kernel-side evidence
+decides. As an additional condition, no iptables binary (`iptables`,
+`ip6tables`, their `-nft`, `-legacy`, `-save` and `-restore` names, or a
+multi-call binary) is in `/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`,
 `/usr/local/sbin` or `/usr/local/bin` (so a restricted `PATH` hides no
-installation), no legacy table is active and its table-names files are readable
-or absent, and the nftables listing holds no xtables expression. Then nftables
-alone is observed. Rules iptables-nft left in the kernel after an uninstall
-still block: no dump can give their parameters.
+installation). Then nftables alone is observed. Rules iptables-nft left in the
+kernel after an uninstall still block: no dump can give their parameters.
+Two limits. FORWARD rules (drop or allow) for published Docker ports are still
+refused on such a host, even with Docker's nftables backend, because the
+publication's NAT verification and translation search read `iptables-save`.
+Legacy `ebtables` and `arptables` rules are not observed, on this host or on one
+with iptables (native nftables `arp` and `bridge` rules are in the listing).
 Readable iptables-legacy rules are merged into foreign-rule conflict analysis;
 the adapter never writes through either iptables frontend.
 Chain names and comments alone do not establish ownership or Docker mode.
@@ -531,11 +538,23 @@ is claimed enabled. `enable` holds the transaction lock from its pending check
 to the end; the supervisor it restarts takes that lock without waiting and tries
 again later, and whatever does wait for it (`confirm`, Apply's start, `enable`,
 `disable`, the boot restore) gives up after a bounded time, so none of them can
-deadlock on it. When the recovery storage already shows that the next boot's
-restore will refuse, `enable` still installs and enables the units, but reports
-`enabled_restore_blocked` with a named `restore_blocker` and its remedy, and
-exits 1; `status` reports the same and is not healthy. Both run the boot
-restore's own storage checks, writing nothing, so they cannot drift from it
+deadlock on it. Neither service manager gives up restarting that supervisor,
+which holds the only deadline rollback (`StartLimitIntervalSec=0`; OpenRC
+`respawn_max=0`), and a recovery arm it cannot read or parse is handled for its
+own transaction only, rolling back (or aborting) it, while the others are still
+served. `enable` rewrites the unit files it installed, so an upgraded host gets
+a changed unit when it runs `enable` again. When the recovery storage already
+shows that the next boot's restore will refuse, `enable` still installs and
+enables the units, but reports `enabled_restore_blocked` with a named
+`restore_blocker` and its remedy, and exits 1; `status` reports the same and is
+not healthy. Both run the boot restore's own storage checks, writing nothing, so
+they cannot drift from it. The three judge a record file's mode alike: one that
+others can only read is used (`status` names it, and it is tightened to 0600
+later); one that others can write is refused. Every command that writes, and the
+supervisor's pass, tightens either to 0600 as it reads it (`enable` before its
+storage check), so `status` and the boot restore report that refusal only while
+nothing has. The barrier against other users is the root-owned `0700` recovery
+directories, which all of them require
 ([blocker states](SPECIFICATION.md#cli-contract), [upgrading from
 v0.5.0](#upgrading-from-v050)). What the restore decides from the running host
 (nft, the live table, admission) is not predicted. `manyfw disable` refuses
@@ -579,7 +598,9 @@ but a crash or power loss could bring back the pending record, which recovery
 then rolls back. Running `confirm` again syncs that directory, and reports the
 same while it cannot. That rollback, after a boot, needs the transaction's recovery
 arm, so the arm of a finished transaction is removed only after the transaction
-directory syncs, and is kept (blocking nothing) while it does not; a sync that
+directory syncs, and is kept while it does not (one that matches its record
+blocks nothing; a malformed or mismatched one still makes Apply refuse until the
+supervisor retires it); a sync that
 reports success after an earlier one failed is trusted. A pending record that
 returns without its arm and had replaced a table cannot be rolled back:
 it stays in `rollback_failure`, the boot restore defers to it, Apply reports

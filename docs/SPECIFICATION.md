@@ -1803,7 +1803,10 @@ there is no repository-relative default policy path.
   `recovery_semantics_mismatch`, or `confirmed_artifact_unusable` (missing,
   unreadable, not matching its binding, or not what this build generates).
   Without a confirmed policy nothing blocks (a bad arm aside), so `enable`
-  before the first Apply exits 0. The host gates of the restore (nft and kernel
+  before the first Apply exits 0, with a note that nothing will be restored
+  until a policy is applied and confirmed. With one and no blocker, the note
+  says only that the stored records are usable: the boot restore still judges
+  the host. The host gates of the restore (nft and kernel
   versions, the live table, admission) are not judged. It holds the transaction
   lock from the pending check to the end.
 - `manyfw disable` (#68, root) stops and disables ManyFW's services, deletes
@@ -1840,7 +1843,7 @@ there is no repository-relative default policy path.
   `missing`, `unconfirmed`, `none`, `unknown`), `recovery_supervisor`
   (`running`, `not_running`, `not_enabled` when running but not enabled, which
   Apply refuses too, `unknown`), `restore_blocker` (`none`, with a detail for
-  each superseded damaged confirmation, one of `enable`'s blocker states, found
+  each superseded damaged confirmation and each record file others can read, one of `enable`'s blocker states, found
   by the same read-only check, or `unknown`; any blocker makes the report not
   healthy), `boot_restore` (this boot's outcome,
   `pending_next_boot` when `enable` enabled it in this boot and it has not run,

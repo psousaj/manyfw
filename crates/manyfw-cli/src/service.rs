@@ -169,6 +169,8 @@ pub(crate) trait System {
     /// Why the recovery storage makes the next boot's restore refuse, `None`
     /// when it does not.
     fn restore_blocker(&self) -> Result<Option<RestoreRefusal>, String>;
+    /// Whether there is a confirmed policy to restore.
+    fn has_confirmed_policy(&self) -> Result<bool, String>;
     /// Waits briefly between two looks at a just-restarted service.
     fn pause(&self);
     fn pending_transactions(&self) -> Result<Vec<String>, String>;
@@ -271,6 +273,8 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
     refuse_pending(&system.pending_transactions()?)?;
     let docker_sync = system.needs_docker_sync()?;
     let blocker = system.restore_blocker()?;
+    // With a blocker the storage need not be readable, and the note says more.
+    let confirmed = blocker.is_none() && system.has_confirmed_policy()?;
     let wanted = UNITS
         .into_iter()
         .filter(|unit| unit.name != DOCKER_SYNC.name || docker_sync)
@@ -364,10 +368,12 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
             failures.join("; ")
         ));
     }
-    let next_boot = if blocker.is_none() {
-        "the latest confirmed policy will be restored at the next boot"
-    } else {
+    let next_boot = if blocker.is_some() {
         "the units are installed and enabled, but the restore at the next boot will REFUSE and leave this host without ManyFW's policy (see restore_blocker)"
+    } else if confirmed {
+        "the stored records of the latest confirmed policy are usable; the restore at the next boot still checks this host (nft and kernel versions, the live table, foreign rules), and `manyfw status` after the boot shows the result"
+    } else {
+        "no policy is confirmed yet: nothing will be restored at the next boot until a policy is applied and confirmed"
     };
     notes.push(format!(
         "{next_boot}; `enable` did not change inet manyfw, and the live policy is changed only by `manyfw apply`, with its confirmation deadline"
@@ -710,6 +716,10 @@ impl System for LiveSystem {
 
     fn restore_blocker(&self) -> Result<Option<RestoreRefusal>, String> {
         nft_apply::restore_refusal().map_err(|error| error.to_string())
+    }
+
+    fn has_confirmed_policy(&self) -> Result<bool, String> {
+        nft_apply::has_confirmed_policy().map_err(|error| error.to_string())
     }
 
     fn pause(&self) {

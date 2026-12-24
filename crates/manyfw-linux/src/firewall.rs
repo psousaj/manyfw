@@ -2534,7 +2534,7 @@ const XTABLES_DIRECTORIES: [&str; 6] = [
 ];
 
 /// Every name an installed iptables has one of.
-const XTABLES_TOOLS: [&str; 11] = [
+const XTABLES_TOOLS: [&str; 21] = [
     "iptables",
     "ip6tables",
     "iptables-save",
@@ -2546,6 +2546,16 @@ const XTABLES_TOOLS: [&str; 11] = [
     "xtables-nft-multi",
     "xtables-legacy-multi",
     "xtables-multi",
+    "iptables-nft",
+    "iptables-legacy",
+    "ip6tables-nft",
+    "ip6tables-legacy",
+    "iptables-restore",
+    "ip6tables-restore",
+    "iptables-nft-restore",
+    "iptables-legacy-restore",
+    "ip6tables-nft-restore",
+    "ip6tables-legacy-restore",
 ];
 
 /// True only when every tool name is positively not there in every directory:

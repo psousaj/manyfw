@@ -4441,6 +4441,16 @@ fn a_tool_at_a_fixed_location_is_not_absent() {
         "iptables-legacy-save",
         "xtables-nft-multi",
         "xtables-legacy-multi",
+        "iptables-nft",
+        "iptables-legacy",
+        "ip6tables-nft",
+        "ip6tables-legacy",
+        "iptables-restore",
+        "ip6tables-restore",
+        "iptables-nft-restore",
+        "iptables-legacy-restore",
+        "ip6tables-nft-restore",
+        "ip6tables-legacy-restore",
     ] {
         std::fs::write(sbin.join(tool), b"").unwrap();
         assert!(!xtables_tools_absent_in(&directories), "{tool}");

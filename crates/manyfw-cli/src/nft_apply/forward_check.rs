@@ -457,6 +457,17 @@ pub(super) fn read_records_unrepaired(
     root: &Path,
     expected_uid: u32,
 ) -> TxResult<Vec<TransactionRecord>> {
+    read_records_noting(root, expected_uid, &mut Vec::new())
+}
+
+/// [`read_records_unrepaired`], naming in `loose_modes` the record files that
+/// others can read. That is no refusal, here or at boot; a record others can
+/// write is one in both.
+pub(super) fn read_records_noting(
+    root: &Path,
+    expected_uid: u32,
+    loose_modes: &mut Vec<String>,
+) -> TxResult<Vec<TransactionRecord>> {
     let directory = root.join("transactions");
     for path in [root, directory.as_path()] {
         if recovery_directory_metadata(path, expected_uid)?.mode() & 0o7777 != 0o700 {
@@ -475,19 +486,24 @@ pub(super) fn read_records_unrepaired(
             continue;
         }
         // FileStore's read path can chmod records. Use the same record format
-        // and file checks, but refuse unsafe permissions instead of changing them.
+        // and file checks without changing anything.
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
             .map_err(store_error)?;
         let metadata = file.metadata().map_err(store_error)?;
-        if !metadata.is_file()
-            || metadata.uid() != expected_uid
-            || metadata.nlink() != 1
-            || metadata.mode() & 0o077 != 0
-        {
+        if !metadata.is_file() || metadata.uid() != expected_uid || metadata.nlink() != 1 {
             return Err(store_error("unsafe transaction record file"));
+        }
+        if metadata.mode() & 0o022 != 0 {
+            return Err(store_error(format!(
+                "unsafe transaction record file: {} is writable by group or others; inspect it, then `chmod 600` it",
+                path.display()
+            )));
+        }
+        if metadata.mode() & 0o077 != 0 {
+            loose_modes.push(path.display().to_string());
         }
         let record: TransactionRecord =
             serde_json::from_reader(std::io::BufReader::new(file)).map_err(store_error)?;

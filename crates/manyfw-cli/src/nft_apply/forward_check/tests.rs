@@ -525,9 +525,19 @@ fn forward_check_reads_latest_filestore_confirmation_without_repairing_permissio
     );
 
     let path = directory.join("61.json");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(latest_confirmed_record(&root, uid).is_err());
-    assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o644);
+    // Readable by others: usable, and this read-only path leaves the mode.
+    for mode in [0o644, 0o640, 0o604, 0o611] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(latest_confirmed_record(&root, uid).is_ok(), "{mode:o}");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, mode);
+    }
+    // Writable by others: refused.
+    for mode in [0o620, 0o602, 0o666] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        let error = latest_confirmed_record(&root, uid).unwrap_err().to_string();
+        assert!(error.contains("writable by group or others"), "{error}");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, mode);
+    }
 }
 
 #[test]
