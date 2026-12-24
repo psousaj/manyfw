@@ -1375,7 +1375,7 @@ No claim of protection rests on the KVM rows.
 | Lockout plan refused with ruleset unchanged and no record; override applies and the old session still cannot confirm | NotApplicable | #69 suite written, not run: `lockout_plan_cut_refused`, `lockout_override_old_session_refused` |
 | `--console` on `ttyS0`, `tty1`, `hvc`; refused over SSH and under `sudo` `use_pty` | NotApplicable | #69 suite written, not run: `lockout_console_serial_confirm`, `lockout_console_tty1_confirm`, `lockout_console_hvc_confirm`, `lockout_console_over_ssh_refused` |
 | Snapshot failure rolls back; tampered sidecar refuses | NotApplicable | #69 suite written, not run: `lockout_snapshot_failure_rolls_back`, `lockout_tampered_snapshot_refused` |
-| Simulator verdicts against real new connections (v1, v2, redirect, dnat, multi-homed), systemd and OpenRC | NotApplicable | #69 suite written, not run: `lockout_simulator_redirect_port_kept`, `lockout_simulator_redirect_port_moved`, `lockout_simulator_dnat_local`, `lockout_simulator_dnat_diverted`, `lockout_simulator_multihomed` (Ubuntu, v2); no v1 and no OpenRC simulator scenario. `lockout_simulator_dnat_local` must expect a refusal from the simulation while the connection is accepted |
+| Simulator verdicts against real new connections (v1, v2, redirect, dnat, multi-homed), systemd and OpenRC | NotApplicable | #69 suite written, not run: `lockout_simulator_redirect_port_kept`, `lockout_simulator_redirect_port_moved`, `lockout_simulator_dnat_local`, `lockout_simulator_dnat_diverted`, `lockout_simulator_multihomed` (Ubuntu, v2), `lockout_simulator_v1_pair` (v1, Ubuntu and OpenRC) |
 
 ## Issue #68: boot restore, enable/disable and status (fakes only)
 
@@ -1405,10 +1405,10 @@ evidence.
 | Boot of the Apply recorded by `confirm`; correlation record digest, ownership, mode, hard link and symlink refusals | Passed | `cargo test -p manyfw-core --locked --offline transaction` |
 | docker-sync refills after a reboot and records first, idempotent; same-boot change, record of an earlier build, pending Apply, doubt, empty boot ID, unwritable or tampered record, entry disagreeing with the plan, damaged newer confirmation admit nothing; a deleted record keeps the accepted link while the watcher runs (a restarted one proves anew); a second network proven later | Passed | `cargo test -p manyfw --locked --offline docker_sync` |
 | `forward-check` exemption and source networks under the same rule; unreadable evidence `unknown`, mismatch drift; `status` grading and detail | Passed | `cargo test -p manyfw --locked --offline reboot`; `cargo test -p manyfw --locked --offline status` |
-| Reboot restore on Ubuntu 24.04, Debian 13 and Alpine | NotApplicable | #69 suite written, not run: `boot_restore_after_reboot` (Ubuntu 24.04, Debian 13, Alpine) |
+| Reboot restore on Ubuntu 24.04, Debian 13 and Alpine | NotApplicable | #69 suite written, not run: `boot_restore_after_reboot` (Ubuntu 24.04, Debian 13, Alpine), `boot_input_destination_cidr_after_reboot` (Ubuntu 24.04) |
 | Ordering against nftables, netfilter-persistent, iptables, UFW and firewalld services at boot | NotApplicable | #69 suite written, not run: `boot_ordering_no_cycle` (nftables, netfilter-persistent, UFW, firewalld; `iptables.service` and `ip6tables.service` as harness stand-in units, which Ubuntu and Debian do not ship) |
 | Restore unit capabilities with iptables-nft and iptables-legacy | NotApplicable | #69 suite written, not run: `boot_restore_iptables_capabilities` |
-| Reboot with Docker in both firewall modes, `docker:` sources and changed bridge ifindex | NotApplicable | #69 suite written, not run: `docker_published_allow_after_reboot` (iptables and nftables modes), `docker_source_refilled_after_reboot`, `docker_source_replan_after_recreate` (iptables mode only) |
+| Reboot with Docker in both firewall modes, `docker:` sources and changed bridge ifindex | NotApplicable | #69 suite written, not run: `docker_published_allow_after_reboot` and `docker_source_refilled_after_reboot` (iptables and nftables modes), `docker_forward_default_after_reboot` (iptables and nftables modes), `docker_source_replan_after_recreate` (iptables mode only) |
 | Reboot with NAT entries and changed host addresses | NotApplicable | #69 suite written, not run: `boot_nat_restore_after_reboot`, `boot_nat_restore_after_address_change`; `boot_status_after_address_change` grades a changed address without a reboot |
 | Reboot during preflight, checkpoint and a pending confirmation | NotApplicable | #69 suite written, not run: `boot_unstarted_apply_does_not_block_restore` (Apply killed before its first change, then reboot), `boot_pending_reboot_recovery` |
 | Boot refusals leave the host as found | NotApplicable | #69 suite written, not run: `boot_refusal_foreign_table`, `boot_refusal_damaged_artifact` |
@@ -1435,16 +1435,16 @@ its pinned SHA-512 before every use.
 | Shard | Guest and contents |
 | --- | --- |
 | `core` | Ubuntu 24.04, no foreign manager: remote-management lockout (#67), the nft version gate, a killed confirm |
-| `boot` | Ubuntu 24.04, no foreign manager: boot restore, lifecycle, status (#68) |
+| `boot` | Ubuntu 24.04, no foreign manager: boot restore, lifecycle, status (#68), a destination-CIDR allow on INPUT across a reboot |
 | `console` | Ubuntu 24.04 with a virtio console added: `confirm --console` on `ttyS0`, `tty1` and `hvc0`, refused over SSH and under `sudo` `use_pty` |
-| `nat` | Ubuntu 24.04, no foreign manager: the lockout simulator against real connections, NAT entries across reboots |
-| `docker` | Ubuntu 24.04 with Docker Engine (iptables backend): published ports, `docker:` sources, docker-sync |
-| `docker-nft` | Ubuntu 24.04 with Docker Engine's native nftables backend: published port across a reboot, `enable`/`disable` |
+| `nat` | Ubuntu 24.04, no foreign manager: the lockout simulator against real connections (v2 and v1), NAT entries across reboots |
+| `docker` | Ubuntu 24.04 with Docker Engine (iptables backend): published ports and FORWARD default deny, `docker:` sources, docker-sync |
+| `docker-nft` | Ubuntu 24.04 with Docker Engine's native nftables backend: published port and FORWARD default deny across a reboot, `docker:` sources, `enable`/`disable` |
 | `debian` | Debian 13 with Docker Engine: core lifecycle, kernel and nft versions, docker-sync's `create element` |
 | `ufw` | Ubuntu 24.04 with UFW enabled: lifecycle, lockout and reboot beside it |
 | `firewalld` | Ubuntu 24.04 with firewalld: lifecycle, lockout and reboot beside it |
 | `persistent` | Ubuntu 24.04 with netfilter-persistent and stand-in `iptables.service`/`ip6tables.service`: lifecycle and boot ordering |
-| `openrc` | Alpine/OpenRC, no foreign manager: lifecycle, lockout and reboot |
+| `openrc` | Alpine/OpenRC, no foreign manager: lifecycle, lockout (the v1 simulator pair included) and reboot |
 
 Every scenario writes one record, `records/<scenario>.json`, with the checks
 that held and the SHA-256 of the foreign firewall state (everything but
@@ -1462,10 +1462,29 @@ They use a policy with no FORWARD default deny: with one, an exempted
 non-source bridge whose ifindex changed keeps `status` degraded until a new
 plan.
 
+`docker_forward_default_after_reboot` allows one of two published ports under
+the FORWARD default deny and, before and after a reboot, requires the allowed
+one to answer the client namespace, the other one not to, and container egress
+and container-to-container traffic to work. `lockout_simulator_v1_pair`
+applies a plan that keeps a management peer and one that cuts it: the dry run's
+verdict must equal what a new connection from that peer gets, the cutting plan
+must be refused without `--allow-management-change`, and with it a verdict
+counts only while the drop rule stays listed.
+
+`lockout_simulator_dnat_local` dnats SSH to another address this host holds.
+The simulator cannot know what listens there, so the dry run must refuse
+(`management path:`, `not known`); with the override a new connection to the
+dialled address must be accepted and confirm the transaction.
+
+The worst-case sum of confirmation deadlines (every Apply's `--timeout`) stays
+under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
+`boot` 24, `nat` 24, `openrc` 23.75, `docker` 12.5, `docker-nft` 7.5.
+
 | Scenario | Shards | Status | Evidence |
 | --- | --- | --- | --- |
 | `boot_disable_removes_only_manyfw` | boot, console, nat, docker, docker-nft, debian, ufw, firewalld, persistent, openrc | NotApplicable | suite written, not yet executed on a KVM runner |
 | `boot_enable_is_read_only` | boot, console, nat, docker, docker-nft, debian, ufw, firewalld, persistent, openrc | NotApplicable | suite written, not yet executed on a KVM runner |
+| `boot_input_destination_cidr_after_reboot` | boot | NotApplicable | suite written, not yet executed on a KVM runner |
 | `boot_nat_restore_after_address_change` | nat | NotApplicable | suite written, not yet executed on a KVM runner |
 | `boot_nat_restore_after_reboot` | nat | NotApplicable | suite written, not yet executed on a KVM runner |
 | `boot_ordering_no_cycle` | boot, debian, ufw, firewalld, persistent, openrc | NotApplicable | suite written, not yet executed on a KVM runner |
@@ -1479,8 +1498,9 @@ plan.
 | `boot_unstarted_apply_does_not_block_restore` | boot | NotApplicable | suite written, not yet executed on a KVM runner |
 | `debian_docker_source_create_element` | debian | NotApplicable | suite written, not yet executed on a KVM runner |
 | `debian_kernel_and_nft_versions` | debian | NotApplicable | suite written, not yet executed on a KVM runner |
+| `docker_forward_default_after_reboot` | docker, docker-nft | NotApplicable | suite written, not yet executed on a KVM runner |
 | `docker_published_allow_after_reboot` | docker, docker-nft | NotApplicable | suite written, not yet executed on a KVM runner |
-| `docker_source_refilled_after_reboot` | docker | NotApplicable | suite written, not yet executed on a KVM runner |
+| `docker_source_refilled_after_reboot` | docker, docker-nft | NotApplicable | suite written, not yet executed on a KVM runner |
 | `docker_source_replan_after_recreate` | docker | NotApplicable | suite written, not yet executed on a KVM runner |
 | `docker_sync_busy_collection` | docker | NotApplicable | suite written, not yet executed on a KVM runner |
 | `lockout_confirm_controlmaster_refused` | core | NotApplicable | suite written, not yet executed on a KVM runner |
@@ -1506,24 +1526,21 @@ plan.
 | `lockout_simulator_multihomed` | nat | NotApplicable | suite written, not yet executed on a KVM runner |
 | `lockout_simulator_redirect_port_kept` | nat | NotApplicable | suite written, not yet executed on a KVM runner |
 | `lockout_simulator_redirect_port_moved` | nat | NotApplicable | suite written, not yet executed on a KVM runner |
+| `lockout_simulator_v1_pair` | nat, openrc | NotApplicable | suite written, not yet executed on a KVM runner |
 | `lockout_snapshot_failure_rolls_back` | core | NotApplicable | suite written, not yet executed on a KVM runner |
 | `lockout_tampered_snapshot_refused` | core | NotApplicable | suite written, not yet executed on a KVM runner |
 | `lockout_timeout_rollback_restores_ssh` | core, debian, ufw, firewalld, persistent, openrc | NotApplicable | suite written, not yet executed on a KVM runner |
 
 Not covered by this suite, and still open:
 
-- The lockout simulator on v1 policies and on OpenRC.
+- The lockout simulator on OpenRC beyond the v1 pair (the v2 NAT and
+  multi-homed cases run on Ubuntu only).
 - Real `iptables.service`/`ip6tables.service` units (the `persistent` shard uses
   stand-ins), and a distribution that ships them.
-- `docker:` sources with Docker's native nftables backend, and the Docker
-  variants on Debian's native backend.
-- ADR-0007 section 6's published allow under a FORWARD default deny, with
-  container egress and container-to-container traffic unaffected, in Docker's
-  native nftables mode: the `docker-nft` shard's policy sets no FORWARD default
-  and checks neither.
-- Destination-CIDR allows on INPUT across this suite; the other new rule shapes
-  of ADR-0007 section 6 are production-recovery and packet-verdicts scenarios,
-  not repeated here.
+- `docker:` sources after a recreate, a readdress or a daemon stop with
+  Docker's native nftables backend, and Docker's native backend on Debian.
+- The other new rule shapes of ADR-0007 section 6 are production-recovery and
+  packet-verdicts scenarios, not repeated here.
 - ADR-0007 section 6 refusals without authorization, with another machine-id,
   in a container or in a non-initial namespace: dropped with host authorization
   by the owner decision of 2026-12-09.

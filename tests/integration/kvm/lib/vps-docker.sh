@@ -31,7 +31,8 @@ vps_container() {
         --label "com.manyfw.service-id=$identity" --network "$network" --ip "$address" "$@" >/dev/null
 }
 
-published_probe() { groot ip netns exec vpsclient python3 -I "$G/vps-connect.py" "$1" 198.18.51.1 18080; }
+# published_probe SOURCE [PORT]
+published_probe() { groot ip netns exec vpsclient python3 -I "$G/vps-connect.py" "$1" 198.18.51.1 "${2:-18080}"; }
 expect_published_policy() {
     wait_until 60 "the published port to answer its planned source ($1)" published_probe 198.18.51.2
     guest_fails published_probe 198.18.51.3 >"$scenario_dir/$1-outside.txt" 2>&1 \
@@ -61,6 +62,84 @@ scenario_docker_published_allow_after_reboot() {
     wait_until 90 'Docker after the reboot' groot docker info
     expect_boot_restored
     expect_published_policy rebooted
+}
+
+# container_answers CONTAINER ADDRESS PORT: the server there answers "ok".
+container_answers() {
+    groot docker exec "$1" python3 -c \
+        'import socket,sys; c=socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5); c.settimeout(5); sys.exit(0 if c.recv(2) == b"ok" else 1)' \
+        "$2" "$3"
+}
+
+egress_listening() { [[ -n "$(groot ip netns exec vpsclient ss -Hltn 'sport = :18090')" ]]; }
+# A server in the client namespace, which the containers reach by forwarding.
+start_egress_listener() {
+    groot sh -c "nohup ip netns exec vpsclient python3 -I $G/vps-listen.py 18090 >/dev/null 2>&1 </dev/null &"
+    wait_until 30 'the egress listener in the client namespace' egress_listening
+}
+
+# What a deny default must and must not close: the allowed publication answers
+# the client, the other publication does not, and container egress and
+# container-to-container traffic work.
+expect_forward_default_policy() {
+    local stage=$1
+    wait_until 60 "the allowed published port from outside ($stage)" published_probe 198.18.51.2 18080
+    # The closed publication's server answers its bridge neighbour, so the
+    # refusal from outside is the policy's.
+    wait_until 60 "the server behind the closed port ($stage)" container_answers vps-peer 172.31.93.11 8080
+    guest_fails published_probe 198.18.51.2 18081 >"$scenario_dir/$stage-closed.txt" 2>&1 \
+        || die "the publication no rule allows answers from outside ($stage)"
+    ok "$stage: the allowed publication answers from outside and the other one does not"
+    wait_until 30 "container egress ($stage)" container_answers vps-web 198.18.51.2 18090
+    ok "$stage: container egress works"
+    wait_until 30 "container-to-container traffic ($stage)" container_answers vps-peer 172.31.93.10 8080
+    ok "$stage: containers on one network reach each other"
+}
+
+# ADR-0007 6: a published-port allow under the FORWARD default deny, with
+# egress and container-to-container traffic unaffected, before and after boot.
+scenario_docker_forward_default_after_reboot() {
+    local backend
+    docker_clean
+    reset_manyfw
+    vps_network vpsweb 172.31.93.0/24 mfw-vps3
+    vps_container vps-web vpsweb 172.31.93.10 vps-web --publish 198.18.51.1:18080:8080 \
+        python:3.12-alpine python3 -u -c "$VPS_SERVER"
+    vps_container vps-closed vpsweb 172.31.93.11 vps-closed --publish 198.18.51.1:18081:8080 \
+        python:3.12-alpine python3 -u -c "$VPS_SERVER"
+    vps_container vps-peer vpsweb 172.31.93.12 vps-peer python:3.12-alpine sleep 86400
+    backend=$(groot docker info --format '{{.FirewallBackend.Driver}}')
+    note "Docker firewall backend: $backend"
+    case "$manager:$backend" in
+        docker-nftables:nftables | docker:iptables*) ;;
+        *) die "Docker runs the $backend firewall backend in a $manager guest" ;;
+    esac
+    start_egress_listener
+    wait_until 60 'the first publication before any policy' published_probe 198.18.51.2 18080
+    wait_until 30 'the second publication before any policy' published_probe 198.18.51.2 18081
+    wait_until 30 'container egress before any policy' container_answers vps-web 198.18.51.2 18090
+    wait_until 30 'container-to-container traffic before any policy' container_answers vps-peer 172.31.93.10 8080
+    ok 'both publications, egress and container-to-container traffic work before any policy'
+    {
+        policy_allow
+        policy_rule vps-web cidr:198.18.51.2/32 docker:vps-web 8080 allow 10
+    } | stage_policy forward
+    apply_policy apply forward 90
+    confirm_new confirm
+    expect_confirmed confirm
+    groot /usr/sbin/nft list chain inet manyfw forward >"$scenario_dir/forward-chain.nft" \
+        || die 'the confirmed table has no forward chain'
+    grep -q 'meta nfproto ipv4 drop' "$scenario_dir/forward-chain.nft" \
+        && grep -q 'mfw-vps3' "$scenario_dir/forward-chain.nft" \
+        || die 'the forward chain has no default deny or does not name the container bridge'
+    ok 'the FORWARD default deny is in force and names the container bridge'
+    foreign_begin reboot
+    expect_forward_default_policy confirmed
+    reboot_guest
+    wait_until 90 'Docker after the reboot' groot docker info
+    expect_boot_restored
+    start_egress_listener
+    expect_forward_default_policy rebooted
 }
 
 # Polled right after a boot and against a degraded host, so it never dies: one
@@ -185,6 +264,11 @@ scenario_docker_source_refilled_after_reboot() {
     groot systemctl restart docker
     observe_default_bridge 'after a daemon restart'
     confirm_source_policy
+    note "Docker firewall backend: $(groot docker info --format '{{.FirewallBackend.Driver}}')"
+    wait_until 30 'the source container to reach the host under the policy' \
+        container_connects vps-src 172.31.91.1 18101
+    expect_container_denied vps-other 172.31.91.1 18101
+    ok 'before the reboot the filled set admits its container and another network is denied'
     identity=$(groot docker network inspect vpssrc --format \
         '{{.Id}} {{.Name}} {{index .Options "com.docker.network.bridge.name"}} {{range .IPAM.Config}}{{.Subnet}}{{end}}')
     foreign_begin reboot

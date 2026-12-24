@@ -352,6 +352,49 @@ echo held
             self.assertEqual("held" in result.stdout, passes,
                              (verdict, expected, probe, confirmed, result.stderr))
 
+    def test_a_dnat_to_another_local_address_needs_the_override(self):
+        for verdict, connects, passes in (
+            ("refused", "true", True),
+            # The simulator must never accept a changed destination address.
+            ("accepted", "true", False),
+            ("refused", "false", False),
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                result = bash(f"""source {KVM / 'lib' / 'vps-nat.sh'}
+scenario_dir={directory}
+ssh_source=10.0.2.2
+groot() {{ :; }}; confirm_baseline() {{ :; }}; foreign_begin() {{ :; }}; wait_ssh() {{ :; }}
+stage_policy() {{ cat >/dev/null; }}
+dry_verdict() {{ VERDICT={verdict}; }}; expect_diagnostic() {{ :; }}
+session() {{ echo "$*"; }}; expect_applied() {{ :; }}; expect_confirmed() {{ :; }}
+harness_connects() {{ {connects}; }}
+scenario_lockout_simulator_dnat_local
+""")
+            self.assertEqual(result.returncode == 0, passes, (verdict, connects, result.stderr))
+            if passes:
+                self.assertEqual(result.stdout.split("\n")[:2],
+                                 ["apply local 60 --allow-management-change", "confirm"])
+
+    def test_a_verdict_counts_only_while_the_drop_rule_stays_listed(self):
+        # listed: the successive answers of "is the drop rule listed".
+        for listed, probe, verdict in (
+            ("0 0", "false", "refused"),
+            ("0 0", "true", "accepted"),
+            # Rolled back during the probe: the answer proves nothing.
+            ("0 1", "true", None),
+            ("1 1 1", "false", None),
+        ):
+            result = bash(f"""source {KVM / 'lib' / 'vps-nat.sh'}
+answers=({listed})
+asked=0
+listed() {{ local status=${{answers[asked]:-1}}; asked=$((asked + 1)); return "$status"; }}
+wait_until() {{ shift 2; "$@"; }}
+probe_while_listed listed {probe}
+echo "$ACTUAL"
+""")
+            self.assertEqual(result.stdout.strip() or None, verdict, (listed, probe, result.stderr))
+            self.assertEqual(result.returncode == 0, verdict is not None, result.stderr)
+
     def test_source_sets_are_never_vacuously_empty(self):
         with tempfile.TemporaryDirectory() as directory:
             def check(objects):

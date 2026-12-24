@@ -156,6 +156,22 @@ class AcceptanceTests(unittest.TestCase):
                             acceptance.check_shard(root)
                     shutil.rmtree(base)
 
+    def test_the_adr_0007_scenarios_are_required_of_their_shards(self):
+        required = (
+            ("boot", "boot_input_destination_cidr_after_reboot"),
+            ("nat", "lockout_simulator_v1_pair"),
+            ("openrc", "lockout_simulator_v1_pair"),
+            ("docker", "docker_forward_default_after_reboot"),
+            ("docker-nft", "docker_forward_default_after_reboot"),
+            ("docker-nft", "docker_source_refilled_after_reboot"),
+        )
+        for shard, name in required:
+            with self.subTest(shard=shard, scenario=name):
+                self.assertNotIn(name, plan.OPTIONAL)
+                root = write_shard(self.base / f"{shard}-{name}", shard, skip=(name,))
+                with self.assertRaisesRegex(ValueError, f"records are not exactly.*{name}"):
+                    acceptance.check_shard(root)
+
     def test_only_the_dhcpv6_probe_is_optional(self):
         self.assertEqual(list(plan.OPTIONAL), ["lockout_dhcpv6_under_deny"])
 

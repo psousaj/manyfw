@@ -73,6 +73,7 @@ SHARDS = {
         "boot_status_after_flush",
         "boot_status_after_address_change",
         "boot_restore_iptables_capabilities",
+        "boot_input_destination_cidr_after_reboot",
         "boot_disable_removes_only_manyfw",
     )),
     # Ubuntu 24.04 with a virtio console added: `confirm --console` on ttyS0,
@@ -95,6 +96,7 @@ SHARDS = {
         "lockout_simulator_dnat_local",
         "lockout_simulator_dnat_diverted",
         "lockout_simulator_multihomed",
+        "lockout_simulator_v1_pair",
         "boot_nat_restore_after_reboot",
         "boot_nat_restore_after_address_change",
         "boot_disable_removes_only_manyfw",
@@ -102,6 +104,7 @@ SHARDS = {
     "docker": _shard("ubuntu", "docker", (
         "boot_enable_is_read_only",
         "docker_published_allow_after_reboot",
+        "docker_forward_default_after_reboot",
         "docker_source_refilled_after_reboot",
         "docker_source_replan_after_recreate",
         "docker_sync_busy_collection",
@@ -111,6 +114,8 @@ SHARDS = {
     "docker-nft": _shard("ubuntu", "docker-nftables", (
         "boot_enable_is_read_only",
         "docker_published_allow_after_reboot",
+        "docker_forward_default_after_reboot",
+        "docker_source_refilled_after_reboot",
         "boot_disable_removes_only_manyfw",
     )),
     # Debian 13 (kernel 6.12) with Docker Engine: the core lifecycle, and the
@@ -139,6 +144,7 @@ SHARDS = {
         "lockout_plan_cut_refused",
         "lockout_timeout_rollback_restores_ssh",
         "lockout_dropbear_detection",
+        "lockout_simulator_v1_pair",
         "boot_restore_after_reboot",
         "boot_ordering_no_cycle",
         "boot_pending_reboot_recovery",

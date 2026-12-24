@@ -346,6 +346,64 @@ scenario_boot_restore_iptables_capabilities() {
     ok 'the restore unit read both iptables backends and restored'
 }
 
+# --- a destination-CIDR allow on INPUT ---------------------------------------
+
+# Two more addresses of this host, inside and outside 198.18.52.0/24, and the
+# client namespace's routes to them. Neither survives a reboot.
+add_cidr_addresses() {
+    groot sh -c 'set -e
+ip link add mfw-addr type dummy
+ip link set mfw-addr up
+ip address add 198.18.52.1/32 dev mfw-addr
+ip address add 198.18.53.1/32 dev mfw-addr
+ip -n vpsclient route replace 198.18.52.1/32 via 198.18.51.1
+ip -n vpsclient route replace 198.18.53.1/32 via 198.18.51.1'
+}
+# cidr_probe ADDRESS, from the client namespace.
+cidr_probe() { groot ip netns exec vpsclient python3 -I "$G/vps-connect.py" 198.18.51.2 "$1" 18210; }
+
+expect_cidr_policy() {
+    local stage=$1
+    wait_until 30 "the address inside the CIDR ($stage)" cidr_probe 198.18.52.1
+    # The listener answers the other address on loopback, so the refusal from
+    # the client is the policy's.
+    wait_until 30 "the listener on the address outside the CIDR ($stage)" \
+        groot python3 -I "$G/vps-connect.py" 198.18.53.1 198.18.53.1 18210
+    guest_fails cidr_probe 198.18.53.1 >"$scenario_dir/$stage-outside.txt" 2>&1 \
+        || die "an address outside the allowed CIDR is reachable ($stage)"
+    ok "$stage: the address inside the CIDR is accepted and the one outside is denied"
+}
+
+scenario_boot_input_destination_cidr_after_reboot() {
+    reset_manyfw
+    add_cidr_addresses
+    start_listener 18210
+    wait_until 30 'the first address before any policy' cidr_probe 198.18.52.1
+    wait_until 30 'the second address before any policy' cidr_probe 198.18.53.1
+    {
+        policy_allow
+        policy_rule vps-cidr cidr:198.18.51.2/32 cidr:198.18.52.0/24 18210 allow 10
+    } | stage_policy cidr
+    apply_policy apply cidr 90
+    confirm_new confirm
+    expect_confirmed confirm
+    groot /usr/sbin/nft list chain inet manyfw input >"$scenario_dir/input-chain.nft" \
+        || die 'the confirmed table has no input chain'
+    grep -q 'daddr 198\.18\.52\.0/24' "$scenario_dir/input-chain.nft" \
+        || die 'the input chain names no destination CIDR'
+    owned_table "$scenario_dir/owned-before.json"
+    foreign_begin reboot
+    expect_cidr_policy confirmed
+    reboot_guest
+    expect_boot_restored
+    owned_table "$scenario_dir/owned-after.json"
+    expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
+    ok 'the reboot restored the confirmed table'
+    add_cidr_addresses
+    start_listener 18210
+    expect_cidr_policy rebooted
+}
+
 # Unit enablement of everything but ManyFW.
 foreign_units() {
     if systemd_guest; then

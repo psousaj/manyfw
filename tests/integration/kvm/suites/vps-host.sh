@@ -306,6 +306,8 @@ tmux -L mfw-vps kill-server >/dev/null 2>&1
 screen -S mfw-vps -X quit >/dev/null 2>&1
 pkill -f "vps-listen[.]py"
 ip link delete mfw-addr 2>/dev/null
+ip netns delete vpsv1 2>/dev/null
+ip link delete mfw-v1 2>/dev/null
 ip link delete mfw-pad 2>/dev/null
 if [ -e /etc/sysctl.d/99-mfw-vps-nat.conf ]; then
     rm -f /etc/sysctl.d/99-mfw-vps-nat.conf

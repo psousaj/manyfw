@@ -14,17 +14,18 @@ netns4() {
         "$GUEST_USER@198.18.51.1" "$1"
 }
 
-# session, over a connection from the network namespace.
-netns_session() {
-    local mode=$1 command
-    shift
+# remote_session RUN MODE [...]: session, over the connection RUN opens.
+remote_session() {
+    local run=$1 mode=$2 command
+    shift 2
     command="$PRIV env MFW_PRIV=$PRIV MFW_USER=$GUEST_USER $G/vps-session.sh $mode"
     if [[ "$mode" != confirm ]]; then
         command+=" /var/tmp/vps-$1.toml $2"
         shift 2
     fi
-    netns4 "$command $*"
+    "$run" "$command $*"
 }
+netns_session() { remote_session netns4 "$@"; }
 
 # One real verdict: accepted when any of three new connections gets through.
 harness_connects() {
@@ -136,14 +137,27 @@ scenario_lockout_simulator_redirect_port_moved() {
     expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
 }
 
-# A dnat to another address this host holds is delivered locally.
+# A dnat to another address this host holds is delivered locally, but the
+# simulator cannot know what listens on a new address: it never answers
+# "accepted" for one, so the plan needs the override, and a real new connection
+# then shows that it works.
 scenario_lockout_simulator_dnat_local() {
     groot sh -c 'ip link add mfw-addr type dummy && ip address add 192.0.2.77/32 dev mfw-addr && ip link set mfw-addr up'
     confirm_baseline
     foreign_begin
     dnat_ssh_policy 192.0.2.77 | stage_policy local
-    simulate local local accepted session harness_connects
-    ok 'a dnat to an address this host holds: simulator and new connection agree (accepted)'
+    dry_verdict local-dry local session
+    [[ "$VERDICT" == refused ]] || die 'the simulator accepts a dnat that changes the destination address'
+    expect_diagnostic "$scenario_dir/local-dry-dry.err" 'not known'
+    ok 'without the override the dnat is refused: what listens on the new address is not known'
+    session apply local 60 --allow-management-change
+    harness_connects || die 'a new connection to the dialled address was not accepted'
+    ok 'with the override a new connection to the dialled address is accepted'
+    session confirm
+    wait_ssh || die 'SSH did not stay reachable after the change'
+    expect_applied local
+    expect_confirmed local
+    ok 'that new path confirmed the transaction'
 }
 
 # Forwarding persisted as an operator must have it; the cleanup removes it.
@@ -198,6 +212,110 @@ scenario_lockout_simulator_multihomed() {
     } | stage_policy right
     simulate right right accepted netns_session netns_connects
     ok 'an allow naming the arrival address: simulator and new connection agree (accepted)'
+}
+
+# --- the simulator on a schema v1 policy -------------------------------------
+
+# The management peer of the v1 pair is its own network namespace, so that the
+# harness's session, which every policy of the pair allows, can watch while a
+# change that cuts the peer is pending. v1 emits its explicit INPUT rules before
+# the established accept (SECURITY), so the pair's deny rule also stalls the
+# peer's open session; a default deny alone would not.
+v1_netns_setup() {
+    groot sh -c 'set -e
+ip netns add vpsv1
+ip link add mfw-v1 type veth peer name mfw-v1p
+ip link set mfw-v1p netns vpsv1
+ip address add 10.98.0.1/24 dev mfw-v1
+ip link set mfw-v1 up
+ip -n vpsv1 address add 10.98.0.2/24 dev mfw-v1p
+ip -n vpsv1 link set lo up
+ip -n vpsv1 link set mfw-v1p up'
+}
+# v1_peer COMMAND: a new SSH connection from 10.98.0.2.
+v1_peer() {
+    groot ip netns exec vpsv1 ssh -i "/home/$GUEST_USER/.ssh/mfw-vps" -o BatchMode=yes \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 \
+        -o ServerAliveInterval=10 -o ServerAliveCountMax=6 \
+        "$GUEST_USER@10.98.0.1" "$1"
+}
+v1_session() { remote_session v1_peer "$@"; }
+v1_peer_connects() {
+    local _
+    for _ in 1 2 3; do
+        v1_peer true >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+v1_drop_listed() {
+    groot sh -c "/usr/sbin/nft list chain inet manyfw input | grep -Eq 'saddr 10\.98\.0\.2 .*drop'"
+}
+
+# probe_while_listed LISTED PROBE: sets ACTUAL to what a new connection got
+# while LISTED held before and after it; anything else proves nothing.
+probe_while_listed() {
+    local listed=$1 probe=$2
+    wait_until 30 'the drop rule to be listed' "$listed"
+    ACTUAL=refused
+    if "$probe"; then ACTUAL=accepted; fi
+    "$listed" || die 'the drop rule was gone after the new connection was tried: the verdict proves nothing'
+}
+
+# v1_policy ACTION: the harness allowed, the peer's SSH given ACTION.
+v1_policy() {
+    printf 'version = 1\ndefault_action = "deny"\n\n'
+    policy_rule vps-management "cidr:$ssh_source/32" host:self 22 allow 5
+    policy_rule vps-peer cidr:10.98.0.2/32 host:self 22 "$1" 6
+}
+
+scenario_lockout_simulator_v1_pair() {
+    local pid
+    reset_manyfw
+    foreign_begin
+    v1_netns_setup
+    wait_until 30 'the peer to reach SSH before any policy' v1_peer_connects
+
+    v1_policy allow | stage_policy v1safe
+    dry_verdict v1safe-dry v1safe v1_session
+    [[ "$VERDICT" == accepted ]] || die 'the simulator refuses the v1 plan that allows the peer'
+    v1_session apply v1safe 60
+    expect_applied v1safe
+    [[ "$(json_get "$scenario_dir/v1safe-apply.json" management.check)" == new_connection_accepted \
+        && "$(json_get "$scenario_dir/v1safe-apply.json" management.connections.0.client)" == 10.98.0.2:* ]] \
+        || die 'Apply did not judge the peer connection accepted'
+    v1_peer_connects || die 'the simulator says accepted, a real new connection was refused'
+    v1_session confirm
+    fetch_session v1safe
+    expect_confirmed v1safe
+    ok 'safe v1 plan: simulator and new connection agree (accepted)'
+    owned_table "$scenario_dir/owned-before.json"
+
+    v1_policy deny | stage_policy v1cut
+    dry_verdict v1cut-dry v1cut v1_session
+    [[ "$VERDICT" == refused ]] || die 'the simulator accepts the v1 plan that cuts the peer'
+    ruleset_bytes "$scenario_dir/ruleset-before.nft"
+    v1_session apply v1cut 60
+    fetch_session v1cut-plain
+    [[ "$(session_rc v1cut-plain apply)" =~ ^[1-9][0-9]*$ ]] || die 'a v1 plan that cuts the peer was applied'
+    expect_diagnostic "$scenario_dir/v1cut-plain-apply.err" 'management path:'
+    ruleset_bytes "$scenario_dir/ruleset-after.nft"
+    cmp -s "$scenario_dir/ruleset-before.nft" "$scenario_dir/ruleset-after.nft" \
+        || die 'the refused Apply changed the ruleset'
+    ok 'the v1 plan that cuts the management path was refused and changed nothing'
+
+    # The peer's session stalls until the rollback, so it runs beside the probe.
+    v1_session apply v1cut 60 --allow-management-change >"$scenario_dir/v1cut-session.log" 2>&1 &
+    pid=$!
+    probe_while_listed v1_drop_listed v1_peer_connects
+    note "v1cut: a new connection was $ACTUAL"
+    wait "$pid" || note "v1cut: the stalled peer session ended with status $?"
+    expect_applied v1cut
+    [[ "$VERDICT" == "$ACTUAL" ]] \
+        || die "the lockout simulator says $VERDICT, a real new connection was $ACTUAL"
+    wait_state rolled_back 120 "$APPLY_ID"
+    owned_table "$scenario_dir/owned-after.json"
+    expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
+    ok 'cutting v1 plan: simulator and new connection agree (refused), and it rolled back'
 }
 
 # --- NAT entries across reboots ----------------------------------------------
