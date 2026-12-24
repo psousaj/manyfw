@@ -1647,12 +1647,14 @@ there is no repository-relative default policy path.
   runs a `policy_observation` check first, then every check below on the
   bundle it produced. The Apply and dry-run reports gain `plan_source`
   (`bundle` or `policy`) and `operations_by_chain` (every operation by owned
-  chain: `input`, `forward`, `output`, `dstnat`, `srcnat`). These are the only
-  additions to those JSON reports: byte-identity covers the planner's artifacts
+  chain: `input`, `forward`, `output`, `dstnat`, `srcnat`) and `management`
+  ([the management-path check](#management-path-protection-67)). These are the
+  only additions to those JSON reports: byte-identity covers the planner's artifacts
   and the emitted rules, not the reports, and the golden
   `crates/manyfw-cli/tests/golden/apply-report-bundle.json` shows an old
-  bundle's report with just those two fields added (and `confirm_instructions`,
-  added by the stage-6 final audit).
+  bundle's report with `plan_source`, `operations_by_chain` and
+  `confirm_instructions` (added by the stage-6 final audit, its text updated
+  for #67) added; `management` is added by the live Apply only.
 
   **Streams (a contract the KVM harness tests).** `apply`, `apply --dry-run`,
   `confirm`, `recover` and `docker-sync` write **stdout: one pure JSON object on
@@ -1748,7 +1750,8 @@ there is no repository-relative default policy path.
   a refusal exits non-zero with a structured error (`stage: apply_dry_run`)
   naming the refusing check. A live race between the dry run and a later
   Apply is not excluded; Apply repeats every check.
-- `manyfw apply --file <planner-bundle.json> --experimental [-t|--timeout N]` is an
+- `manyfw apply --file <planner-bundle.json> --experimental [-t|--timeout N]
+  [--allow-management-change]` is an
   experimental operation, not a supported production firewall manager: it
   changes this host's firewall, behind the confirmation deadline and automatic
   rollback. It requires root, a root-owned executable
@@ -1868,10 +1871,11 @@ there is no repository-relative default policy path.
   also scans durable pending records for missing arm requests; orphaned arms or
   unreadable transaction storage are surfaced as critical and block new applies
   rather than being silently ignored.
-- `manyfw confirm <transaction-id>` confirms a verified pending apply by
-  reading the one-time token from stdin, so it is not exposed in process
+- `manyfw confirm <transaction-id> [--console]` confirms a verified pending apply
+  by reading the one-time token from stdin, so it is not exposed in process
   arguments or command history. The transaction ID is the `transaction_id`
-  Apply printed.
+  Apply printed. It is refused from a connection that was already open when the
+  change was applied ([below](#management-path-protection-67)).
   `manyfw recover` requires exactly one of `--watch` or `--rollback`.
   `manyfw recover --watch` runs the separately supervised worker under the
   packaged systemd unit or OpenRC service; operators
@@ -2024,6 +2028,69 @@ idempotence, ordering independence, and duplicate elimination. Golden tests may
 lock the normalized representation and diagnostic codes once their format is
 stable.
 
+## Management-path protection (#67)
+
+ADR-0007 §2. The *management connection* is every inbound TCP connection held by
+the nearest process among the command and its ancestors below `init` that holds
+one: a non-listening socket whose local port has a listener on this host.
+IPv4-mapped IPv6 tuples are treated as IPv4. Limits are in the
+[security model](SECURITY.md#remote-management-lockout-protection).
+
+**Dry run and Apply.** Before any mutation (dry run check `management_path`,
+after `transaction_plan`), a new connection with the same client address, local
+address and port is evaluated against the planned owned chains: ManyFW's
+`dstnat`, then INPUT in emitted order (first match, family default). The input
+interface is the one non-`lo` interface holding the local address, otherwise
+unknown (which matters only if the outcome depends on it). A *local hop*, a
+management connection whose client is loopback or an address this host holds
+(IPv4-mapped included), is undecided whatever the rules say: it does not prove
+the remote path. The refusal reason
+starts `management path:` and names the client, the local address and port and
+the deciding rule or default:
+
+| Reason | Meaning |
+| --- | --- |
+| `the planned policy would cut a new connection ...` | a drop or reject, or ManyFW's `dstnat` forwards it to another host |
+| `it cannot be told whether the planned policy accepts a new connection ...` | the plan does not decide it: an ambiguous input interface, a `docker:` source set, a translation to another port |
+| `it cannot be told whether the planned policy accepts a new remote connection ...` | the management connection is a local hop |
+| `cannot determine the connection this command runs over ...` / `cannot read this host's addresses ...` | detection failed |
+
+`--allow-management-change` turns each of these into a warning; it changes
+nothing else. With no management connection, each SSH listener (port 22, or any
+listener of an `sshd` or `dropbear` process) to which the plan drops new
+connections from every source is a warning, per family
+(`... drops new IPv4 connections ...`); `[::]` is judged for both. A scan that
+cannot read a process that still exists is itself a warning.
+
+The `management` field of both reports is
+`{"connections": [{"client": "<ip:port>", "local": "<ip:port>"}], "check": C}`,
+with `C` one of `new_connection_accepted`, `overridden` (a reason above was
+overridden) or `not_detected` (`connections` empty).
+
+**Snapshot.** After the batch commits, under the transaction lock, Apply writes
+`/var/lib/manyfw/transactions/<hex id>.connections` (root-only, the record file
+checks): `{"version": 1, "connections": [{"client": ..., "local": ...}]}`, every
+non-listening TCP socket and the management connections detected before the
+change. The record binds its digest in `progress`
+(`connection_snapshot:<sha256>`). If it cannot be taken or stored, the change is
+rolled back. The file is removed when the record is saved as confirmed, rolled
+back or failed; a removal failure is a warning on stderr.
+
+**Confirm.** Under the transaction lock, after the deadline, state and token
+checks, `confirm` succeeds only if the management connection is absent from the
+snapshot and is not a local hop, or there is none, `--console` is given and the
+controlling terminal is `/dev/ttyN`, `/dev/ttyS*`, `/dev/ttyAMA*` or `/dev/hvc*`. It refuses with
+`confirmation refused: ...` (exit non-zero, the transaction stays pending): a
+connection already open at Apply; a local hop; no management connection without
+`--console`;
+`--console` with a management connection or without a console terminal; a
+missing, altered, unreadable or corrupt snapshot (including a transaction an
+earlier build started); failed detection or unreadable host addresses. The
+deadline is checked again after these, and an expired one rolls back as the
+first check does (`transaction deadline has expired`). The record format is otherwise
+unchanged, so the recovery semantics are not bumped: rollback never reads the
+snapshot.
+
 ## Not implemented in this issue
 
 - Docker event discovery beyond docker-sync's (#65 stage 5) use of the
@@ -2041,12 +2108,13 @@ stable.
   rollback, and recovery path is opt-in (`--experimental`) and, by owner
   decision of 2026-12-09, may run on a real host (ADR-0007); it is not claimed
   production-ready, a confirmed policy is not restored at boot, and the lockout
-  protection is the confirmation deadline (confirm from a new connection;
-  the refusal of plans and confirmations that cut the management connection is
-  deferred).
+  protection (the confirmation deadline and the
+  [management-path checks](#management-path-protection-67)) is limited as the
+  security model says.
 - Reachability proofs or claims that a policy protects a host.
-- The remaining #65 stages: lockout protection (stage 7, deferred by the owner
-  on 2026-12-09), host authorization and boot restore and `status` (stage 8).
+- The remaining #65 stages: host authorization and boot restore and `status`
+  (stage 8). Stage 7, the lockout protection, is implemented (#67; no KVM
+  evidence yet, #69).
   Stage 2 (INPUT and FORWARD derivation, FORWARD allows and default,
   connection state), stage 3 (OUTPUT), stage 4 (NAT), stage 5 (`docker:`
   sources and docker-sync) and stage 6 (live observation and the one-step

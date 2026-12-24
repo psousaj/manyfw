@@ -2,6 +2,7 @@
 //! kernel/procfs I/O; `manyfw-core` contains only the domain and source seams.
 
 mod firewall;
+pub mod management;
 mod netlink;
 pub mod nft_probe;
 mod procfs;

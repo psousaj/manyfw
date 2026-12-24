@@ -72,6 +72,10 @@ impl AdmissionProbe for NftBackend {
     fn observed_bundle(&self, policy: &manyfw_core::NormalizedPolicy) -> Result<Vec<u8>, String> {
         crate::policy_bundle_bytes(&crate::observe::LiveSources::new(), policy.clone())
     }
+
+    fn surroundings(&self) -> &dyn crate::lockout::Surroundings {
+        &crate::lockout::Host
+    }
 }
 
 /// Read-only counterpart of Apply's recovery-storage preparation, arm

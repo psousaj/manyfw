@@ -7,6 +7,7 @@
 //! commit a ruleset change. The production probe lives in
 //! `nft_apply::admission`.
 
+use crate::lockout::{ManagementReport, Surroundings};
 use manyfw_core::backend::ObservedFirewallRule;
 use manyfw_core::docker::DockerDiscoveryResult;
 use manyfw_core::transaction::{ChangeArtifact, Result as TxResult, TransactionPlan};
@@ -50,6 +51,8 @@ pub(crate) trait AdmissionProbe {
     /// capability probe is `nft --check`, which never commits). Only
     /// called when the file is a policy.
     fn observed_bundle(&self, policy: &manyfw_core::NormalizedPolicy) -> Result<Vec<u8>, String>;
+    /// The connection this command runs over (read-only).
+    fn surroundings(&self) -> &dyn Surroundings;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -80,6 +83,8 @@ pub(crate) struct DryRunReport {
     /// stage 5, ADR-0007 4.6); absent without a `docker:` source.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) docker_source_sets: Vec<manyfw_core::backend::DockerSourceSet>,
+    /// The management-path check (ADR-0007 2.3).
+    pub(crate) management: ManagementReport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,12 +136,24 @@ impl Checks {
     }
 }
 
-/// Runs Apply's admission checks in Apply's order and stops at the first
-/// refusal. `read_bundle` runs only after the opt-in checks pass.
+/// [`dry_run`] without `--allow-management-change`.
+#[cfg(test)]
 pub(crate) fn dry_run_apply<P: AdmissionProbe>(
     probe: &P,
     experimental: bool,
     timeout: u64,
+    read_bundle: impl FnOnce() -> std::io::Result<Vec<u8>>,
+) -> Result<DryRunReport, DryRunRefusal> {
+    dry_run(probe, experimental, timeout, false, read_bundle)
+}
+
+/// Runs Apply's admission checks in Apply's order and stops at the first
+/// refusal. `read_bundle` runs only after the opt-in checks pass.
+pub(crate) fn dry_run<P: AdmissionProbe>(
+    probe: &P,
+    experimental: bool,
+    timeout: u64,
+    allow_management_change: bool,
     read_bundle: impl FnOnce() -> std::io::Result<Vec<u8>>,
 ) -> Result<DryRunReport, DryRunRefusal> {
     let mut checks = Checks(Vec::new());
@@ -192,6 +209,15 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
         )
         .and_then(|plan| plan.validate_for_execution().map(|()| plan)),
     )?;
+    let management = checks.run(
+        "management_path",
+        crate::lockout::check_management_path(
+            &bundle.plan.operations,
+            probe.surroundings(),
+            allow_management_change,
+        ),
+    )?;
+    warnings.extend(management.warnings);
     warnings.extend(checks.run(
         "recovery_state",
         probe.check_recovery_state(&plan.ownership_domain),
@@ -225,6 +251,7 @@ pub(crate) fn dry_run_apply<P: AdmissionProbe>(
         output_warnings,
         translations: crate::bundle_translations(&bundle),
         docker_source_sets: crate::bundle_docker_source_sets(&bundle),
+        management: management.report,
     })
 }
 

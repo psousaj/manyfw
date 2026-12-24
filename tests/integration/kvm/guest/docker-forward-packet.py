@@ -1,11 +1,22 @@
 #!/usr/bin/env python3
-"""Exercise a real published Docker FORWARD drop in a disposable KVM guest."""
+"""Exercise a real published Docker FORWARD drop in a disposable KVM guest.
 
+`manyfw confirm` refuses the connection that ran Apply, so the run is two SSH
+connections: this scenario (Apply, packet checks) and, while its packet client
+stays alive, `--confirm` from a new one.
+"""
+
+import glob
 import json
+import os
 import pathlib
 import select
 import subprocess
 import sys
+import time
+
+# Root-only: it holds the confirmation token until `--confirm` used it.
+HANDOFF = pathlib.Path("/run/manyfw-issue24/packet-confirm.json")
 
 
 CLIENT = r"""
@@ -126,7 +137,75 @@ def read_line(process, timeout):
     return line.strip()
 
 
+def transaction_state(transaction_id):
+    for path in glob.glob("/var/lib/manyfw/transactions/*.json"):
+        try:
+            with open(path, encoding="utf-8") as record_file:
+                record = json.load(record_file)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        if record.get("plan", {}).get("transaction_id") == transaction_id:
+            return str(record.get("state", ""))
+    return "missing"
+
+
+def hand_over_confirmation(transaction_id, token):
+    """Assert this session cannot confirm, then wait for one that can."""
+    refused = subprocess.run(
+        ["manyfw", "confirm", transaction_id],
+        input=token + "\n",
+        text=True,
+        capture_output=True,
+        timeout=20,
+    )
+    if refused.returncode == 0 or "already open" not in refused.stderr:
+        raise RuntimeError(
+            "the session that ran Apply was not refused: "
+            f"status={refused.returncode}, stderr={refused.stderr.strip()}"
+        )
+    state = transaction_state(transaction_id)
+    if state != "confirmation":
+        raise RuntimeError(f"a refused confirmation left the transaction {state!r}")
+    # `/run` is emptied by the reboots some scenarios go through.
+    HANDOFF.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = HANDOFF.with_suffix(".tmp")
+    temporary.unlink(missing_ok=True)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handoff_file:
+        json.dump({"transaction_id": transaction_id, "token": token}, handoff_file)
+    os.replace(temporary, HANDOFF)
+    # Within Apply's 60-second confirmation window.
+    deadline = time.monotonic() + 55
+    try:
+        while HANDOFF.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("no second connection confirmed the transaction")
+            time.sleep(0.25)
+    finally:
+        HANDOFF.unlink(missing_ok=True)
+    state = transaction_state(transaction_id)
+    if state != "confirmed":
+        raise RuntimeError(f"the second connection left the transaction {state!r}")
+
+
+def confirm_from_this_connection():
+    handoff = json.loads(HANDOFF.read_text(encoding="utf-8"))
+    confirmed = checked(
+        ["manyfw", "confirm", handoff["transaction_id"]],
+        input=handoff["token"] + "\n",
+        capture_output=True,
+        timeout=20,
+    )
+    HANDOFF.unlink()
+    print(confirmed.stdout.strip())
+
+
 def main():
+    if sys.argv[1:] == ["--confirm"]:
+        confirm_from_this_connection()
+        return
     if len(sys.argv) != 5:
         raise SystemExit(
             "usage: docker-forward-packet.py <planner-bundle> "
@@ -171,14 +250,7 @@ def main():
             timeout=90,
         )
         result = json.loads(applied.stdout)
-        transaction_id = result["transaction_id"]
-        token = result["confirmation_token"]
-        checked(
-            ["manyfw", "confirm", transaction_id],
-            input=token + "\n",
-            capture_output=True,
-            timeout=20,
-        )
+        hand_over_confirmation(result["transaction_id"], result["confirmation_token"])
 
         client.stdin.write("after\n")
         client.stdin.flush()
@@ -229,6 +301,7 @@ def main():
         print(
             json.dumps(
                 {
+                    "same_session_confirm": "refused_pending",
                     "new_flow": "dropped",
                     "existing_flow_reply": "passed",
                     "outside_source_flow": "passed",

@@ -120,9 +120,9 @@ What it does:
   refused and the report names the rule to fix;
 - every change needs confirmation within a deadline, otherwise an independent
   supervisor rolls it back (also after a crash, lost SSH, or a reboot while the
-  change is still unconfirmed). **Confirm from a new connection, never from the
-  session that ran Apply** (see below); a confirmed policy is **not restored at
-  boot**: re-apply it after every reboot until boot restore exists.
+  change is still unconfirmed). Confirmation must come from a **new connection**
+  or the console (see below); a confirmed policy is **not restored at boot**:
+  re-apply it after every reboot until boot restore exists.
 
 ```sh
 manyfw plan --input planner-input.json --bind > bundle.json  # review this
@@ -154,15 +154,26 @@ Install the recovery supervisor first (the systemd or OpenRC unit in
 deadline (`-t`, default 60 s, at most 300 s): an unconfirmed change rolls back
 on its own (deadline, crash, lost SSH, or a reboot while it is pending).
 
-**Confirm only from a NEW connection** opened after Apply, for example
+**Confirm from a NEW connection** opened after Apply, for example
 `ssh -o ControlPath=none -o ControlMaster=no <host>`, and only if it works.
-Never confirm from the session that ran Apply, from a tmux or screen inside it,
-or through an SSH ControlMaster: a session the new rules would cut survives on
-its established connection, so confirming from it ends the automatic rollback
-and the lockout is permanent (until you remove the `inet manyfw` table from the
-console). ManyFW does not check where a confirmation comes from; that check is
-deferred to a follow-up. If the new connection fails, do not confirm: the
-change rolls back at the deadline.
+`confirm` refuses a connection that was already open when the change was applied
+(the session that ran Apply, an SSH ControlMaster): a session the new rules cut
+survives on its established connection. On the physical or serial console use
+`manyfw confirm <transaction-id> --console` (from a root login, not through a
+pseudo-terminal such as tmux or `sudo`'s `use_pty`). If the new connection
+fails, do not confirm: the change rolls back at the deadline.
+
+Before changing anything, Apply and `--dry-run` also simulate a new connection
+like the one you are on against the planned rules, and refuse a plan that would
+cut it or whose effect is unknown; `--allow-management-change` skips that check
+only. A connection from this host itself (loopback or one of its own addresses:
+`ssh localhost`, a tunnel agent, a forward over an old connection) proves nothing
+about the remote path: it cannot confirm. **If you reach SSH only through a
+tunnel agent on the host, confirm at the console** with `--console`, after
+applying with `--allow-management-change`. A relay with an address of its own (a
+container, a jump host) is not detected. These checks are tested on injected
+data only, not yet on a real kernel: see the
+[security model](docs/SECURITY.md#remote-management-lockout-protection).
 
 **A confirmed policy does not survive a reboot.** There is no boot restore yet:
 ManyFW writes nothing that reloads the table, so re-apply the policy after every

@@ -1349,3 +1349,25 @@ source), `chains-v9` records (the sets without
 09db78d, before the output-interface exclusion) and `chains-v7` records
 (1664ae5, the stage-4 head) are not recovered automatically by this build,
 and the stage 2 to 4 scenarios above must run again on this candidate.
+
+## Issue #67: remote-management lockout protection (ADR-0007 section 2)
+
+Unit and fixture tests on injected `/proc`, sock_diag, terminal and backend
+data. **No real-kernel scenario has run**: every KVM case below is
+`NotApplicable`, pending [#69](https://github.com/psousaj/manyfw/issues/69).
+No claim of protection rests on the KVM rows.
+
+| Scenario | Status | Evidence |
+| --- | --- | --- |
+| New-connection simulation: first match, defaults, loopback per layout, ambiguous interface, ManyFW `dstnat`, listener cuts per family | Passed | `cargo test -p manyfw-core --locked --offline lockout` |
+| Snapshot bound to the record; refused or altered sidecar; owner, link and mode checks; deadline passing during the guard; sidecar removal; failed snapshot rolls back | Passed | `cargo test -p manyfw-core --locked --offline transaction` |
+| Management connection detection, listener scan errors, console device names | Passed | `cargo test -p manyfw-linux --locked --offline management` |
+| Refusal, override, local hops, confirmation origin; simulator against the emitted v1 and v2 rules; `apply` and `confirm` wiring with a fake host and a real `FileStore` | Passed | `cargo test -p manyfw --locked --offline lockout` |
+| Dry-run refusal before the change artifact, and the listener warning | Passed | `cargo test -p manyfw --locked --offline management` |
+| KVM harness: confirmation over a second SSH connection, `--allow-management-change` in detached applies (offline contract only) | Passed | `python3 -B -m unittest discover -s tests/integration/kvm/evidence -p 'test_*.py'` |
+| Detection over OpenSSH and Dropbear, through `sudo`, IPv4, IPv6, dual-stack, `ssh.socket` | NotApplicable | Pending #69 |
+| Confirm refused from the applying session, a ControlMaster session, `tmux`/`screen` and a local hop; accepted from a new connection; refusal leaves it pending until rollback | NotApplicable | Pending #69 (the Docker packet scenario now asserts the first; not run) |
+| Lockout plan refused with ruleset unchanged and no record; override applies and the old session still cannot confirm | NotApplicable | Pending #69 |
+| `--console` on `ttyS0`, `tty1`, `hvc`; refused over SSH and under `sudo` `use_pty` | NotApplicable | Pending #69 |
+| Snapshot failure rolls back; tampered sidecar refuses | NotApplicable | Pending #69 |
+| Simulator verdicts against real new connections (v1, v2, redirect, dnat, multi-homed), systemd and OpenRC | NotApplicable | Pending #69 |

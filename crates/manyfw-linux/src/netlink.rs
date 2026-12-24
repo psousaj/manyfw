@@ -28,6 +28,7 @@ use std::{
 };
 use tokio::runtime::Builder;
 
+use crate::management::TcpSocket;
 use crate::{SourceDump, now_millis};
 
 pub(crate) fn interfaces() -> Result<SourceDump<NetworkInterface>, HostSourceError> {
@@ -266,7 +267,9 @@ pub(crate) fn listeners() -> Result<SourceDump<SocketListener>, HostSourceError>
         (AF_INET, IPPROTO_UDP, StateFlags::all()),
         (AF_INET6, IPPROTO_UDP, StateFlags::all()),
     ] {
-        match dump_sockets(family, protocol, state_filter) {
+        match dump_sockets(family, protocol, state_filter, |header| {
+            map_socket_response(header, family, protocol)
+        }) {
             Ok(mut sockets) => {
                 completed_queries += 1;
                 records.append(&mut sockets);
@@ -566,11 +569,37 @@ fn address_scope(scope: KernelAddressScope) -> Option<AddressScope> {
     }
 }
 
-fn dump_sockets(
+/// Every TCP socket of both families in every state, with its tuple. Either
+/// family's failure fails the whole read.
+pub(crate) fn tcp_sockets() -> Result<Vec<TcpSocket>, HostSourceError> {
+    let mut sockets = Vec::new();
+    for family in [AF_INET, AF_INET6] {
+        sockets.append(&mut dump_sockets(
+            family,
+            IPPROTO_TCP,
+            StateFlags::all(),
+            |header| Ok(Some(map_tcp_socket(header))),
+        )?);
+    }
+    Ok(sockets)
+}
+
+fn map_tcp_socket(response: InetResponseHeader) -> TcpSocket {
+    let id = response.socket_id;
+    TcpSocket {
+        local: std::net::SocketAddr::new(id.source_address, id.source_port),
+        peer: std::net::SocketAddr::new(id.destination_address, id.destination_port),
+        listening: response.state == TCP_LISTEN,
+        inode: response.inode,
+    }
+}
+
+fn dump_sockets<T>(
     family: u8,
     protocol: u8,
     states: StateFlags,
-) -> Result<Vec<SocketListener>, HostSourceError> {
+    map: impl Fn(InetResponseHeader) -> Result<Option<T>, HostSourceError>,
+) -> Result<Vec<T>, HostSourceError> {
     let mut socket = Socket::new(NETLINK_SOCK_DIAG).map_err(map_io_error)?;
     socket.bind_auto().map_err(map_io_error)?;
     socket
@@ -634,8 +663,7 @@ fn dump_sockets(
                 }
                 NetlinkPayload::InnerMessage(SockDiagMessage::InetResponse(response)) => {
                     let response = *response;
-                    if let Some(listener) = map_socket_response(response.header, family, protocol)?
-                    {
+                    if let Some(listener) = map(response.header)? {
                         listeners.push(listener);
                     }
                 }

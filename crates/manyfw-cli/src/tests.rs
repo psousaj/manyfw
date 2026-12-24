@@ -378,10 +378,9 @@ fn the_operator_is_told_where_to_confirm_from_and_a_bundle_shows_the_ipv6_warnin
         "{help}"
     );
     assert!(help.contains("tmux or"), "{help}");
-    assert!(
-        help.contains("does not check where a confirmation comes"),
-        "{help}"
-    );
+    // ADR-0007 2.2: the refusal is enforced, with a console path.
+    assert!(help.contains("refuses a confirmation over"), "{help}");
+    assert!(help.contains("--console"), "{help}");
     let input = crate::dry_run::tests::schema_v2_input();
     let mut plan = manyfw_core::backend::Planner::plan(&input);
     plan.input_warnings = vec![manyfw_core::backend::INPUT_IPV6_CLOSED_WARNING.to_owned()];

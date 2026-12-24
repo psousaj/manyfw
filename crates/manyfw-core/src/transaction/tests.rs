@@ -1871,3 +1871,262 @@ fn the_before_submit_notice_runs_once_at_the_last_guard_and_never_for_a_refusal(
         TransactionState::Failure
     );
 }
+
+/// A runner that snapshots `taken` after the commit, and whose guard records
+/// what it was given and refuses when `refuse` is set (ADR-0007 2.2).
+fn guarded_runner<S: TransactionStore>(
+    backend: Backend,
+    store: S,
+    taken: Result<&'static str>,
+    refuse: Arc<AtomicBool>,
+    seen: Arc<Mutex<Vec<String>>>,
+) -> TransactionRunner<Backend, S, TestClock, TestTokens> {
+    let taken = taken.map_err(|error| error.to_string());
+    TransactionRunner::new(backend, store, TestClock::at(1), TestTokens)
+        .with_committed_snapshot(Box::new(move || {
+            taken
+                .clone()
+                .map(str::to_owned)
+                .map_err(TransactionError::Backend)
+        }))
+        .with_confirmation_guard(Box::new(move |snapshot| {
+            seen.lock().unwrap().push(snapshot.to_owned());
+            if refuse.load(Ordering::Relaxed) {
+                return Err(TransactionError::ConfirmationRefused("old session".into()));
+            }
+            Ok(())
+        }))
+}
+
+#[test]
+fn a_refused_confirmation_leaves_the_transaction_pending_for_another() {
+    let store = Arc::new(MemoryStore::default());
+    let refuse = Arc::new(AtomicBool::new(true));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let runner = guarded_runner(
+        Backend::new(),
+        store.clone(),
+        Ok("open connections"),
+        refuse.clone(),
+        seen.clone(),
+    );
+    let token = runner.start(plan("guarded")).unwrap();
+    assert!(matches!(
+        runner.confirm("guarded", &token),
+        Err(TransactionError::ConfirmationRefused(_))
+    ));
+    assert_eq!(
+        store.load("guarded").unwrap().unwrap().state,
+        TransactionState::Confirmation
+    );
+    // A wrong token never reaches the guard.
+    assert!(matches!(
+        runner.confirm("guarded", &ConfirmationToken("wrong".into())),
+        Err(TransactionError::InvalidToken)
+    ));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    refuse.store(false, Ordering::Relaxed);
+    runner.confirm("guarded", &token).unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["open connections"; 2]);
+    assert_eq!(
+        store.load("guarded").unwrap().unwrap().state,
+        TransactionState::Confirmed
+    );
+}
+
+#[test]
+fn a_missing_altered_or_unreadable_snapshot_refuses_before_the_guard() {
+    use std::os::unix::fs::symlink;
+    let directory = fresh_test_directory("snapshot");
+    let store = FileStore::new(&directory);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let runner = guarded_runner(
+        Backend::new(),
+        store.clone(),
+        Ok("open connections"),
+        Arc::new(AtomicBool::new(false)),
+        seen.clone(),
+    );
+    let token = runner.start(plan("sidecar")).unwrap();
+    let path = store.connection_snapshot_path("sidecar");
+    let outside = directory.with_extension("outside");
+    fs::write(&outside, "open connections").unwrap();
+    let refused = |expected: &str| {
+        let error = runner.confirm("sidecar", &token).unwrap_err().to_string();
+        assert!(
+            error.starts_with("confirmation refused") && error.contains(expected),
+            "{error}"
+        );
+    };
+    fs::write(&path, "no connections").unwrap();
+    refused("does not match");
+    fs::remove_file(&path).unwrap();
+    refused("is missing");
+    symlink(&outside, &path).unwrap();
+    refused("cannot be read");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    refused("cannot be read");
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(
+        store.load("sidecar").unwrap().unwrap().state,
+        TransactionState::Confirmation
+    );
+    // The restored snapshot, private, confirms.
+    fs::remove_dir(&path).unwrap();
+    store
+        .save_connection_snapshot("sidecar", "open connections")
+        .unwrap();
+    runner.confirm("sidecar", &token).unwrap();
+    assert_eq!(store.list().unwrap().len(), 1, "the sidecar is no record");
+    let _ = fs::remove_dir_all(directory);
+    let _ = fs::remove_file(outside);
+}
+
+#[test]
+fn a_record_without_a_snapshot_cannot_pass_a_guarded_confirmation() {
+    // A transaction an earlier build started.
+    let store = Arc::new(MemoryStore::default());
+    let token = TransactionRunner::new(Backend::new(), store.clone(), TestClock::at(1), TestTokens)
+        .start(plan("earlier"))
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let runner = guarded_runner(
+        Backend::new(),
+        store,
+        Ok("open connections"),
+        Arc::new(AtomicBool::new(false)),
+        seen.clone(),
+    );
+    assert!(runner.confirm("earlier", &token).is_err());
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_failed_snapshot_rolls_the_change_back() {
+    let store = Arc::new(MemoryStore::default());
+    let backend = Backend::new();
+    let runner = guarded_runner(
+        backend.clone(),
+        store.clone(),
+        Err(TransactionError::Backend("sock_diag denied".into())),
+        Arc::new(AtomicBool::new(false)),
+        Arc::default(),
+    );
+    let error = runner.start(plan("unrecorded")).unwrap_err().to_string();
+    assert!(error.contains("sock_diag denied"), "{error}");
+    assert_eq!(
+        store.load("unrecorded").unwrap().unwrap().state,
+        TransactionState::RolledBack
+    );
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 1);
+}
+
+/// The guard reads `/proc` and dumps sockets: a deadline that passes while it
+/// runs expires the confirmation, whatever it answered.
+#[test]
+fn a_deadline_passing_during_the_confirmation_guard_rolls_back() {
+    for refuses in [false, true] {
+        let clock = SharedClock::at(100);
+        let backend = Backend::new();
+        let store = Arc::new(MemoryStore::default());
+        let slow = clock.clone();
+        let runner = TransactionRunner::new(backend.clone(), store.clone(), clock, TestTokens)
+            .with_committed_snapshot(Box::new(|| Ok("open connections".into())))
+            .with_confirmation_guard(Box::new(move |_| {
+                slow.advance(10_000);
+                if refuses {
+                    return Err(TransactionError::ConfirmationRefused("old session".into()));
+                }
+                Ok(())
+            }));
+        let token = runner.start(plan("slow-guard")).unwrap();
+        assert_eq!(
+            runner.confirm("slow-guard", &token),
+            Err(TransactionError::Expired)
+        );
+        assert_eq!(
+            store.load("slow-guard").unwrap().unwrap().state,
+            TransactionState::RolledBack
+        );
+        assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn a_terminal_state_removes_the_connection_snapshot() {
+    let directory = fresh_test_directory("snapshot-cleanup");
+    let store = FileStore::new(&directory);
+    let refuse = Arc::new(AtomicBool::new(true));
+    let runner = guarded_runner(
+        Backend::new(),
+        store.clone(),
+        Ok("open connections"),
+        refuse.clone(),
+        Arc::default(),
+    );
+    let token = runner.start(plan("confirmed")).unwrap();
+    let path = store.connection_snapshot_path("confirmed");
+    assert!(runner.confirm("confirmed", &token).is_err());
+    assert!(path.exists(), "a pending transaction keeps it");
+    refuse.store(false, Ordering::Relaxed);
+    runner.confirm("confirmed", &token).unwrap();
+    assert!(!path.exists());
+
+    let runner = guarded_runner(
+        Backend::new(),
+        store.clone(),
+        Ok("open connections"),
+        Arc::new(AtomicBool::new(false)),
+        Arc::default(),
+    );
+    runner.start(plan("rolled-back")).unwrap();
+    let path = store.connection_snapshot_path("rolled-back");
+    assert!(path.exists());
+    runner.rollback("rolled-back").unwrap();
+    assert!(!path.exists());
+    // A sidecar that cannot be removed does not fail the save.
+    let runner = guarded_runner(
+        Backend::new(),
+        store.clone(),
+        Ok("open connections"),
+        Arc::new(AtomicBool::new(false)),
+        Arc::default(),
+    );
+    runner.start(plan("stuck")).unwrap();
+    let path = store.connection_snapshot_path("stuck");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    runner.rollback("stuck").unwrap();
+    assert_eq!(
+        store.load("stuck").unwrap().unwrap().state,
+        TransactionState::RolledBack
+    );
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn a_connection_snapshot_must_be_a_private_file_of_this_user() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let directory = fresh_test_directory("snapshot-owner");
+    let store = FileStore::new(&directory);
+    store
+        .save_connection_snapshot("private", "open connections")
+        .unwrap();
+    let path = store.connection_snapshot_path("private");
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    // As for records: a loose mode is tightened before the content is used.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    store.load_connection_snapshot("private").unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    // Another owner (modelled by reading as another user).
+    let other = fs::metadata(&path).unwrap().uid().wrapping_add(1);
+    assert!(matches!(
+        read_secure_record_owned_by(&path, other),
+        Err(TransactionError::Store(_))
+    ));
+    // A second name for the file.
+    fs::hard_link(&path, directory.join("second-name")).unwrap();
+    assert!(store.load_connection_snapshot("private").is_err());
+    let _ = fs::remove_dir_all(directory);
+}

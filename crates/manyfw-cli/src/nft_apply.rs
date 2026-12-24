@@ -6583,6 +6583,8 @@ fn reject_forward_allow(operation: &PlanOperation) -> TxResult<()> {
 #[cfg(test)]
 mod conflict_fixtures;
 #[cfg(test)]
+mod lockout_parity;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_v2;

@@ -65,7 +65,7 @@ an owner-approved exception).
 - [x] One-step `plan -f POLICY --observe` and `apply -f POLICY` with `--dry-run`
 - [x] Apply on real hosts behind `--experimental` (owner decision, 2026-12-09)
 - [x] Deny default closes INPUT for IPv4 and IPv6 (DHCPv6 client accepted)
-- [ ] Automatic lockout protection ([#67](https://github.com/psousaj/manyfw/issues/67)); until then confirm from a new connection
+- [ ] Automatic lockout protection ([#67](https://github.com/psousaj/manyfw/issues/67)): implemented; KVM evidence pending in [#69](https://github.com/psousaj/manyfw/issues/69)
 - [ ] Boot restore, `enable`/`disable`/`status` ([#68](https://github.com/psousaj/manyfw/issues/68))
 - [ ] VPS-like KVM evidence suite ([#69](https://github.com/psousaj/manyfw/issues/69))
 
@@ -155,10 +155,11 @@ with ufw-like quick rules ([#54](https://github.com/psousaj/manyfw/issues/54)).
 Implementation contract: [nftables-by-default spec](specs/nftables-by-default.md).
 Keep Apply experimental and opt-in (`--experimental`). By owner decision of
 2026-12-09 it may run on a real host (ADR-0007); that is not a production claim.
-Still open (ADR-0007): stage 7, the automatic refusal of plans and
-confirmations that cut the management connection (deferred by the owner; until
-then operators confirm from a NEW connection), and stage 8, host authorization,
-boot restore (a confirmed policy does not survive a reboot) and `status`.
+Still open (ADR-0007): real-kernel evidence for stage 7, the automatic refusal
+of plans and confirmations that cut the management connection (implemented,
+[#67](https://github.com/psousaj/manyfw/issues/67); KVM evidence in #69), and
+stage 8, host authorization, boot restore (a confirmed policy does not survive
+a reboot) and `status`.
 
 ## Later
 - [ ] Daemon watching Docker events; reconciliation after container changes

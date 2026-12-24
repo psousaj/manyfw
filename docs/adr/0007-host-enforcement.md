@@ -6,7 +6,8 @@ all six production-recovery shards and the union gate green) and a clean final
 Architecture/Security audit by a same-family reviewer under the owner-approved
 exception (the cross-family reviewer was unavailable). Deferred by owner
 decision and tracked as follow-up issues: automatic lockout protection (§2 /
-stage 7), boot restore with `enable`/`disable`/`status`, the VPS-like KVM
+stage 7; implemented since by #67, see §2), boot restore with
+`enable`/`disable`/`status`, the VPS-like KVM
 suite, and the deadline check after the bundle review. Release through the
 version-bump trigger (#59) follows the merge.
 Once accepted, this ADR replaces the guest-only *scope* of
@@ -140,7 +141,34 @@ On a marked guest, nothing changes.
 
 ### 2. Remote-management lockout protection
 
-**Deferred (owner decision, 2026-12-09; see the final-audit decisions at the end of this ADR): not implemented in the stage-6 branch; the operator is told to confirm from a new connection instead.**
+**Implemented (2026-12-23, #67).** It was deferred from the stage-6 branch (owner decision, 2026-12-09; see the final-audit decisions at the end of this ADR). Unproven: there is no real-kernel KVM evidence (#69); an independent audit of the first implementation found no critical or high defect, and the repairs made after it have not been audited; the tests run on injected `/proc`, sock_diag and terminal data.
+
+Choices made at implementation, where this section is silent or narrower than
+the code:
+
+- 2.1: every inbound socket of the nearest holding process is a management
+  connection (not only the first), so each must pass both checks. The walk
+  includes the command itself and stops before `init`.
+- 2.2: a missing, altered or unreadable sidecar, or failed detection, refuses
+  in every path, `--console` included. A snapshot that cannot be taken or
+  stored rolls the change back at once. The sidecar's digest is a `progress`
+  entry of the record; the recovery semantics are unchanged.
+- 2.3: an unknown or failed detection refuses like a drop. A translation of the
+  connection to another port is unknown. "sshd/dropbear listeners" are
+  listeners of those processes and every listener on port 22 (socket
+  activation).
+- Local hops (audit of the implementation, coordinator decision, 2026-12-23):
+  a management connection whose client is loopback or an address this host
+  holds is refused at confirmation and undecided before Apply, because
+  `ssh localhost`, a forward over an old `ControlMaster` or a relay agent opens
+  a new one over an old path. This narrows 2.2's "absent from the snapshot".
+  Operators who reach `sshd` only through a tunnel agent on the host need
+  `--allow-management-change` and the console path.
+- 2.2 as implemented also keeps the management connections detected before the
+  change in the sidecar, rechecks the deadline after the guard, and removes the
+  sidecar when the transaction ends.
+- Not addressed: a relay with an address of its own (a container, a jump
+  host) is judged by that address.
 
 2.1 **The management connection.** The caller's management connection is the
 inbound TCP connection held by its nearest process ancestor. ManyFW walks

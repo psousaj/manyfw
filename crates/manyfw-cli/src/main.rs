@@ -2,8 +2,10 @@ use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
+mod command_host;
 mod docker_engine;
 mod dry_run;
+mod lockout;
 mod nft_apply;
 mod observe;
 
@@ -115,6 +117,10 @@ Apply refuses the bundle if that owned state later changes; re-plan and review a
 (systemd or OpenRC). It changes this host's firewall: review the plan first (`plan --observe --bind`, \
 `--dry-run`). Prints a transaction ID and a one-time confirmation token; unconfirmed changes roll back \
 at the deadline.\n\n\
+Over a remote connection (an SSH session this command descends from), Apply first simulates a NEW \
+connection with the same addresses against the planned rules and refuses, before changing anything, \
+a plan that would drop or reject it or whose effect on it is unknown (--allow-management-change \
+skips this check only).\n\n\
 FILE is a bound planner bundle (JSON, from `plan --input <PLANNER_INPUT> --bind` or \
 `plan -f <POLICY> --observe --bind`) when its first non-blank character is `{`, and a TOML \
 policy otherwise. With a policy, one process reads the owned state, observes Docker, the host \
@@ -136,6 +142,9 @@ and records no transaction."
         /// Run every admission check without changing firewall state or recording a transaction.
         #[arg(long)]
         dry_run: bool,
+        /// Apply even if a new connection like the one this command runs over would be cut.
+        #[arg(long)]
+        allow_management_change: bool,
     },
     /// Bind a planner bundle to the live ManyFW-owned table (read-only).
     #[command(
@@ -156,14 +165,20 @@ Needs root to list the owned table."
     #[command(
         after_help = "Confirm only from a NEW connection opened after Apply (for example `ssh -o \
 ControlPath=none -o ControlMaster=no <host>`), never from the session that ran Apply, a tmux or \
-screen inside it, or an SSH ControlMaster. ManyFW does not check where a confirmation comes \
-from: a session the new rules would cut survives on its established connection, so confirming \
-from it makes a lockout permanent, while a new connection proves the new rules let you in. If \
-that new connection fails, do not confirm: the change rolls back at the deadline."
+screen inside it, or an SSH ControlMaster. ManyFW refuses a confirmation over a connection that \
+was already open when the change was applied: a session the new rules would cut survives on its \
+established connection, so confirming from it would make a lockout permanent. If a new connection \
+fails, do not confirm: the change rolls back at the deadline.\n\n\
+On the physical or serial console, where no connection carries the command, use --console; it \
+needs a controlling terminal that is /dev/ttyN, /dev/ttyS*, /dev/ttyAMA* or /dev/hvc*, never a \
+pseudo-terminal (tmux, screen, or sudo's use_pty)."
     )]
     Confirm {
         /// Transaction ID printed by `apply` (`transaction_id`, for example mfw-…).
         transaction_id: String,
+        /// Confirm from the physical or serial console.
+        #[arg(long)]
+        console: bool,
     },
     /// Report drift in confirmed Docker FORWARD drops (read-only).
     #[command(
@@ -272,23 +287,28 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             experimental,
             timeout,
             dry_run: true,
+            allow_management_change,
         } => {
-            return run_apply_dry_run(file, *experimental, *timeout);
+            return run_apply_dry_run(file, *experimental, *timeout, *allow_management_change);
         }
         Command::Apply {
             file,
             experimental,
             timeout,
             dry_run: false,
+            allow_management_change,
         } => {
-            return run_apply(file, *experimental, *timeout);
+            return run_apply(file, *experimental, *timeout, *allow_management_change);
         }
         Command::Bind { file, output } => {
             nft_apply::warn_if_untrusted_executable();
             return run_bind(file, output.as_deref());
         }
-        Command::Confirm { transaction_id } => {
-            return run_confirm(transaction_id);
+        Command::Confirm {
+            transaction_id,
+            console,
+        } => {
+            return run_confirm(transaction_id, *console);
         }
         Command::Recover { watch, rollback } => {
             return run_recovery_worker(*watch, rollback.as_deref());
@@ -910,14 +930,34 @@ fn run_apply(
     path: &std::path::Path,
     experimental: bool,
     timeout: u64,
+    allow_management_change: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let report = run_apply_on(
+        &command_host::Live,
+        path,
+        experimental,
+        timeout,
+        allow_management_change,
+    )?;
+    println!("{report}");
+    Ok(())
+}
+
+/// Apply against `host`, up to the report of a change awaiting confirmation.
+fn run_apply_on<H: command_host::CommandHost>(
+    host: &H,
+    path: &std::path::Path,
+    experimental: bool,
+    timeout: u64,
+    allow_management_change: bool,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     use manyfw_core::transaction::{
-        FileStore, LinuxClock, OsTokenSource, TokenSource, TransactionRunner,
+        LinuxClock, OsTokenSource, TokenSource, TransactionError, TransactionRunner,
     };
     check_apply_opt_in(experimental, timeout)?;
-    nft_apply::NftBackend::require_apply_ready()?;
+    host.require_apply_ready()?;
     let (bundle, owned_state_binding, plan_source) =
-        read_apply_input(&std::fs::read(path)?, &observe::LiveSources::new())?;
+        read_apply_input(&std::fs::read(path)?, host.observe_sources().as_ref())?;
     let has_forward_rules = bundle_has_forward_rules(&bundle);
     if has_forward_rules {
         #[cfg(target_os = "linux")]
@@ -932,18 +972,27 @@ fn run_apply(
         #[cfg(not(target_os = "linux"))]
         return Err("FORWARD Apply requires live Linux Docker revalidation".into());
     }
-    let backend = nft_apply::NftBackend;
-    let mut warnings = apply_warnings(&bundle, backend.live_foreign_rules(), has_forward_rules);
+    let mut warnings = apply_warnings(&bundle, host.live_foreign_rules(), has_forward_rules);
     // ADR-0007 4.8: judged against the live /etc/resolv.conf (read-only),
     // read only for a plan with an OUTPUT deny or reject, like the dry run.
     let output_warnings = bundle_output_warnings(&bundle, manyfw_linux::resolvers);
-    let output_lines = output_warning_lines(&bundle, &output_warnings);
+    let mut output_lines = output_warning_lines(&bundle, &output_warnings);
     warnings.extend(output_lines.iter().cloned());
-    nft_apply::NftBackend::prepare_recovery_storage()?;
+    // ADR-0007 2.3: before anything changes.
+    let surroundings = host.surroundings();
+    let management = lockout::check_management_path(
+        &bundle.plan.operations,
+        surroundings.as_ref(),
+        allow_management_change,
+    )?;
+    warnings.extend(management.warnings.iter().cloned());
+    // A bundle's review shows them too.
+    output_lines.extend(management.warnings);
+    host.prepare_recovery_storage()?;
     let token_source = OsTokenSource;
     let transaction_id = token_source.token()?;
     let transaction_id = format!("mfw-{}", &transaction_id[..24]);
-    let fingerprint = backend.transaction_fingerprint()?;
+    let fingerprint = host.transaction_fingerprint()?;
     let plan = bound_transaction_plan(
         &bundle,
         &owned_state_binding,
@@ -952,8 +1001,13 @@ fn run_apply(
         timeout,
     )
     .map_err(|error| explain_transaction_refusal(&bundle, error))?;
-    let store = FileStore::new("/var/lib/manyfw/transactions");
-    let runner = TransactionRunner::new(backend, store, LinuxClock, token_source);
+    let detected = management.report.connections.clone();
+    let runner = TransactionRunner::new(host.backend(), host.store(), LinuxClock, token_source)
+        // ADR-0007 2.2: what `confirm` judges its origin against.
+        .with_committed_snapshot(Box::new(move || {
+            lockout::connection_snapshot(surroundings.as_ref(), &detected)
+                .map_err(TransactionError::Backend)
+        }));
     // The operator sees the OUTPUT warnings before the batch is submitted,
     // even when Apply then fails or is interrupted (#65 stage-3 audit,
     // item 7); the success report repeats them.
@@ -1002,7 +1056,7 @@ fn run_apply(
             )
             .map_err(Into::into)
         })?;
-    let report = awaiting_confirmation_report(
+    let mut report = awaiting_confirmation_report(
         &bundle,
         &transaction_id,
         confirmation.expose_secret(),
@@ -1011,8 +1065,8 @@ fn run_apply(
         &output_warnings,
         plan_source,
     )?;
-    println!("{report}");
-    Ok(())
+    report["management"] = serde_json::to_value(&management.report)?;
+    Ok(report)
 }
 
 /// Apply's report once the transaction awaits its confirmation. A planner
@@ -1251,11 +1305,11 @@ fn bundle_review_lines(bundle: &ApplyBundle, output_lines: &[String]) -> Vec<Str
     lines
 }
 
-/// Where to confirm from (H1 of the stage-6 final audit; owner decision,
-/// 2026-12-09: the automatic refusal is deferred, so the operator is told).
+/// Where to confirm from (H1 of the stage-6 final audit). `confirm` enforces
+/// it (ADR-0007 2.2).
 /// A session the new rules would cut survives through its established
 /// connection, so a confirmation from it makes a lockout permanent.
-const CONFIRM_FROM_NEW_CONNECTION: &str = "confirm only from a NEW connection opened after Apply (for example `ssh -o ControlPath=none -o ControlMaster=no <host>`), never from the session that ran Apply, a tmux or screen inside it, or an SSH ControlMaster; ManyFW does not check where a confirmation comes from, and confirming from a session the new rules cut makes a lockout permanent; if the new connection fails, do not confirm: the change rolls back at the deadline";
+const CONFIRM_FROM_NEW_CONNECTION: &str = "confirm only from a NEW connection opened after Apply (for example `ssh -o ControlPath=none -o ControlMaster=no <host>`), never from the session that ran Apply, a tmux or screen inside it, or an SSH ControlMaster; `manyfw confirm` refuses a connection that was already open when the change was applied; on the physical or serial console use `manyfw confirm <transaction> --console`; if the new connection fails, do not confirm: the change rolls back at the deadline";
 
 /// One warning line per OUTPUT cut, then, for a plan with an OUTPUT deny,
 /// what a deny does to existing connections and to recovery.
@@ -1577,10 +1631,15 @@ fn run_apply_dry_run(
     path: &std::path::Path,
     experimental: bool,
     timeout: u64,
+    allow_management_change: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let report = dry_run::dry_run_apply(&nft_apply::NftBackend, experimental, timeout, || {
-        std::fs::read(path)
-    })?;
+    let report = dry_run::dry_run(
+        &nft_apply::NftBackend,
+        experimental,
+        timeout,
+        allow_management_change,
+        || std::fs::read(path),
+    )?;
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
@@ -1727,27 +1786,46 @@ fn retry_while_busy<T>(
     }
 }
 
-fn run_confirm(transaction_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn run_confirm(transaction_id: &str, console: bool) -> Result<(), Box<dyn std::error::Error>> {
+    run_confirm_on(&command_host::Live, transaction_id, console, || {
+        let mut token = String::new();
+        std::io::stdin().read_line(&mut token)?;
+        Ok(token)
+    })?;
+    println!(
+        "{}",
+        serde_json::json!({"status":"confirmed", "transaction_id":transaction_id})
+    );
+    Ok(())
+}
+
+/// Confirm against `host`, with the token `read_token` reads.
+fn run_confirm_on<H: command_host::CommandHost>(
+    host: &H,
+    transaction_id: &str,
+    console: bool,
+    read_token: impl FnOnce() -> std::io::Result<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
     use manyfw_core::transaction::{
-        ConfirmationToken, FileStore, LinuxClock, OsTokenSource, TransactionRunner,
+        ConfirmationToken, LinuxClock, OsTokenSource, TransactionError, TransactionRunner,
         TransactionStore,
     };
     // Privilege and environment refusals come first, before any input is read.
-    nft_apply::NftBackend::require_apply_ready()?;
-    let mut token = String::new();
-    std::io::stdin().read_line(&mut token)?;
+    host.require_apply_ready()?;
+    let token = read_token()?;
     let token = token.trim_end_matches(['\r', '\n']);
     if token.is_empty() {
         return Err("confirmation token must be provided on stdin".into());
     }
-    nft_apply::NftBackend::prepare_recovery_storage()?;
-    let store = FileStore::new("/var/lib/manyfw/transactions");
-    let runner = TransactionRunner::new(
-        nft_apply::NftBackend,
-        store.clone(),
-        LinuxClock,
-        OsTokenSource,
-    );
+    host.prepare_recovery_storage()?;
+    let store = host.store();
+    let surroundings = host.surroundings();
+    let runner = TransactionRunner::new(host.backend(), store.clone(), LinuxClock, OsTokenSource)
+        // ADR-0007 2.2, under the transaction lock.
+        .with_confirmation_guard(Box::new(move |snapshot| {
+            lockout::check_confirmation_origin(surroundings.as_ref(), console, snapshot)
+                .map_err(TransactionError::ConfirmationRefused)
+        }));
     let token = ConfirmationToken::from_secret(token.to_owned());
     // A step of docker-sync (a short, exclusive hold of the transaction
     // lock) may be running: wait for it briefly instead of failing a
@@ -1771,10 +1849,6 @@ fn run_confirm(transaction_id: &str) -> Result<(), Box<dyn std::error::Error>> {
         CONFIRM_BUSY_LIMIT,
         CONFIRM_BUSY_INTERVAL,
     )?;
-    println!(
-        "{}",
-        serde_json::json!({"status":"confirmed", "transaction_id":transaction_id})
-    );
     Ok(())
 }
 

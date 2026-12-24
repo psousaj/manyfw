@@ -297,6 +297,94 @@ manual recovery path does not replace independent supervisor recovery: Apply
 still requires the active supervisor, and unattended interrupted-Apply,
 timeout, and reboot recovery retain their existing supervisor requirements.
 
+## Remote-management lockout protection
+
+ADR-0007 §2. A session the new rules would cut survives on its established
+connection (`ct state established,related` is accepted first), so confirming
+from it would end the automatic rollback while every new connection is refused.
+Three read-only checks close that:
+
+- **Detection.** The *management connection* is the inbound TCP connection held
+  by the nearest process among the command and its ancestors below `init`:
+  `/proc/<pid>/fd` socket inodes matched against a `sock_diag` dump of
+  non-listening sockets whose local port has a listener. All inbound sockets of
+  that process count. IPv4-mapped IPv6 tuples are IPv4. An unreadable `/proc`
+  entry of the command or an ancestor, or a failed dump, is an error, not "no
+  connection"; a held socket the dump does not list is not seen.
+- **Before any change**, the dry run and Apply simulate a *new* connection with
+  the same client address, local address and port against the planned owned
+  chains (ManyFW's `dstnat` first, then INPUT: first match, then the family
+  default). A drop, reject, forward to another host, or anything the plan does
+  not decide (an ambiguous input interface it matches on, a `docker:` source
+  set, a translation to another port) refuses, and nothing is changed. A
+  management connection that is a **local hop** (below) is undecided too.
+  `--allow-management-change` skips this check only. With no management
+  connection, a plan that drops new connections from every source to an SSH
+  listener (port 22, or one of `sshd`/`dropbear`) is a warning, per IP family;
+  a `[::]` listener is judged for both.
+- **At confirmation.** Right after the batch commits, under the transaction
+  lock, Apply stores every non-listening TCP 4-tuple (`SYN_RECV` included),
+  and the management connections detected before the change, in the root-only
+  `<transaction>.connections` sidecar, whose digest the transaction record
+  holds. `manyfw confirm` refuses, under that lock, unless the management
+  connection is absent from it and is not a local hop; or there is no
+  management connection, `--console` is given, and the controlling terminal is
+  a console device (`/dev/ttyN`, `/dev/ttyS*`, `/dev/ttyAMA*`, `/dev/hvc*`).
+  `--console` refuses when a management connection is detected. The deadline is
+  checked again after this. The sidecar is removed once the transaction is
+  confirmed, rolled back or failed (best effort; a failure is a warning) and
+  kept while it is pending or its rollback failed.
+- **Local hops.** A management connection whose client is a loopback address
+  or an address this host holds (IPv4, IPv6, IPv4-mapped) does not prove the
+  remote path: `ssh localhost`, a forward over an older `ControlMaster` or a
+  relay agent on this host opens a *new* such connection over an *old* network
+  path. `confirm` refuses it, and Apply treats it as undecided. **If you reach
+  `sshd` only through a tunnel or relay agent on this host**, Apply needs
+  `--allow-management-change` and you confirm at the physical or serial console
+  with `--console`; without console access the change rolls back.
+
+Every failure is closed: if the snapshot cannot be taken or stored, Apply rolls
+the change back at once; a missing, altered or unreadable sidecar (also a
+transaction an earlier build started) or failed detection refuses the
+confirmation, and the deadline rolls the change back. A refused confirmation
+changes nothing, so it can be repeated from another connection within the
+deadline.
+
+What this does **not** cover:
+
+- **Relays with their own address.** The check sees the socket an ancestor
+  process holds, not the path behind it. A relay in a container or another
+  network namespace on this host, or on another machine (a jump host, a VPN
+  gateway), presents an address this host does not hold; a new connection from
+  it over an old path is accepted.
+- **Other network namespaces.** A session socket in another network namespace
+  than the command's is not in the dump and reads as no connection: no
+  pre-mutation check, and `confirm` refuses without `--console`.
+- **Translated ports.** The simulation dials the port the socket has on this
+  host, which is the port after any translation: a client that reaches `sshd`
+  through a redirect or `dnat` from another port is judged on the translated
+  port, not the one it dials.
+- **Paths without an inbound TCP socket** (mosh, a cloud provider's session
+  agent, Tailscale SSH) and commands run from `tmux`, `screen`, `nohup`, a
+  service or automation that no longer descends from the connection: there is
+  **no pre-mutation check** for them, only the listener warning. Confirm from a
+  new SSH connection or the console.
+- `--console` trusts the controlling terminal. A console session opened before
+  Apply can confirm, and root can satisfy it deliberately from a remote session
+  by detaching a command onto a virtual terminal (`openvt`). `sudo` with
+  `use_pty` runs the command on a pseudo-terminal and is refused: log in as
+  root on the console.
+- The simulation takes the interface holding the destination address as the
+  input interface; asymmetric or policy routing can deliver elsewhere. Foreign
+  rules are not simulated (the conflict analysis governs them), and a new
+  connection that works proves the path for that client only.
+- Root can rewrite the record and its sidecar; this protects an operator from
+  a mistake, not the host from root.
+- Tests run on injected `/proc`, `sock_diag` and terminal data. There is **no
+  real-kernel evidence** yet ([#69](https://github.com/psousaj/manyfw/issues/69))
+  An independent audit of the first implementation found no critical or high
+  defect; the repairs made after it have not been audited.
+
 ## Host enforcement on real hosts
 
 **Owner decision, 2026-12-09.** Nothing in the product requires a marked
@@ -311,8 +399,10 @@ enabled and active recovery supervisor, the transaction lock, the one-time
 confirmation token with its deadline and **automatic rollback** (including
 after a crash, lost SSH or reboot), the owned-state binding, the live
 conflict analysis and admission checks, and the recovery semantics. The
-confirmation deadline with automatic rollback is the lockout protection, **if
-you confirm from a new connection** (first residual below).
+confirmation deadline with automatic rollback is the lockout protection.
+`confirm` refuses a confirmation over a connection it can tell was already open
+or is a local hop; what it cannot tell is listed in
+[Remote-management lockout protection](#remote-management-lockout-protection).
 
 A deny default closes INPUT for **both** IPv4 and IPv6 whatever the families
 of the policy's rules (owner decision, 2026-12-09): an IPv4-only policy cuts
@@ -331,22 +421,9 @@ overrides an explicit deny of UDP 546 from link-local sources.
 
 Residual risks, stated plainly. It is experimental software on a machine you
 may care about:
-- **Confirm from a NEW connection, never from the session that ran Apply.**
-  The lockout protection is the confirmation deadline's automatic rollback,
-  and it protects you only if you do not defeat it. A session the new rules
-  would cut survives on its established connection (`ct state
-  established,related` is accepted first), so confirming from that session, from a
-  tmux or screen inside it, or through an SSH ControlMaster, ends the rollback
-  while every new connection is refused: the lockout becomes permanent until
-  you reach the console and remove ManyFW's `inet manyfw` table (or reboot, which
-  also removes the policy, below). ManyFW does **not** check where a confirmation
-  comes from: the refusal of plans that drop the management connection and of
-  confirmation from that connection (ADR-0007 §2, stage 7) is **deferred** to a
-  follow-up issue (owner decision, 2026-12-09). Until then: open a new
-  connection after Apply (for example `ssh -o ControlPath=none -o
-  ControlMaster=no <host>`), confirm only if it works, and otherwise do nothing:
-  the change rolls back at the deadline. Apply's review, its report
-  (`confirm_instructions`) and `confirm --help` say the same.
+- **Lockout protection is narrow.** It judges the connection this command runs
+  over and ManyFW's own chains, nothing else; its limits are listed in
+  [Remote-management lockout protection](#remote-management-lockout-protection).
 - A plan that drops your management path is in force from the start of the
   transaction until it rolls back (the deadline, at most 300 s) or, once
   confirmed, until you remove it. Keep console access for remote hosts and do not

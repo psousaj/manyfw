@@ -586,6 +586,17 @@ pub struct TransactionRecord {
     pub diagnostics: Vec<String>,
 }
 
+/// The `progress` entry binding the connection snapshot taken after the
+/// change committed (ADR-0007 2.2) to this record.
+const CONNECTION_SNAPSHOT_PREFIX: &str = "connection_snapshot:";
+
+fn connection_snapshot_entry(id: &str, snapshot: &str) -> String {
+    format!(
+        "{CONNECTION_SNAPSHOT_PREFIX}{}",
+        token_hash(id, &format!("connections:{snapshot}"))
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeArtifact {
     pub format: String,
@@ -634,6 +645,18 @@ pub trait TransactionStore: Send + Sync {
             "store does not support durable change artifacts".into(),
         ))
     }
+    /// Persist the connection snapshot of a committed change. Stores that do
+    /// not support it fail closed, as for artifacts.
+    fn save_connection_snapshot(&self, _id: &str, _snapshot: &str) -> Result<()> {
+        Err(TransactionError::Store(
+            "store does not support connection snapshots".into(),
+        ))
+    }
+    fn load_connection_snapshot(&self, _id: &str) -> Result<Option<String>> {
+        Err(TransactionError::Store(
+            "store does not support connection snapshots".into(),
+        ))
+    }
     fn save_if_state(&self, record: &TransactionRecord, expected: TransactionState) -> Result<()> {
         let current = self
             .load(&record.plan.transaction_id)?
@@ -672,6 +695,12 @@ impl<T: TransactionStore + ?Sized> TransactionStore for Arc<T> {
     fn load_change_artifact(&self, id: &str) -> Result<Option<ChangeArtifact>> {
         (**self).load_change_artifact(id)
     }
+    fn save_connection_snapshot(&self, id: &str, snapshot: &str) -> Result<()> {
+        (**self).save_connection_snapshot(id, snapshot)
+    }
+    fn load_connection_snapshot(&self, id: &str) -> Result<Option<String>> {
+        (**self).load_connection_snapshot(id)
+    }
     fn save_if_state(&self, record: &TransactionRecord, expected: TransactionState) -> Result<()> {
         (**self).save_if_state(record, expected)
     }
@@ -690,10 +719,26 @@ impl<T: TransactionStore + ?Sized> TransactionStore for Arc<T> {
 pub struct MemoryStore {
     records: Mutex<BTreeMap<String, TransactionRecord>>,
     change_artifacts: Mutex<BTreeMap<String, ChangeArtifact>>,
+    connection_snapshots: Mutex<BTreeMap<String, String>>,
     domains: Mutex<BTreeMap<String, String>>,
 }
 
 impl TransactionStore for MemoryStore {
+    fn save_connection_snapshot(&self, id: &str, snapshot: &str) -> Result<()> {
+        self.connection_snapshots
+            .lock()
+            .map_err(|_| TransactionError::Store("store lock poisoned".into()))?
+            .insert(id.to_owned(), snapshot.to_owned());
+        Ok(())
+    }
+    fn load_connection_snapshot(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .connection_snapshots
+            .lock()
+            .map_err(|_| TransactionError::Store("store lock poisoned".into()))?
+            .get(id)
+            .cloned())
+    }
     fn save(&self, record: &TransactionRecord) -> Result<()> {
         self.records
             .lock()
@@ -930,6 +975,24 @@ impl FileStore {
         self.directory
             .join(format!("{}.artifact.json", safe_file_component(id)))
     }
+    fn connection_snapshot_path(&self, id: &str) -> PathBuf {
+        self.directory
+            .join(format!("{}.connections", safe_file_component(id)))
+    }
+
+    /// Best effort: the record is already durable. `remove_file` removes a
+    /// symlink itself, never its target.
+    fn remove_connection_snapshot(&self, id: &str) {
+        let path = self.connection_snapshot_path(id);
+        if let Err(error) = fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "warning: cannot remove the connection snapshot {}: {error}",
+                path.display()
+            );
+        }
+    }
 
     fn acquire_domain_lock(&self, domain: &str, owner: &str, reentrant: bool) -> Result<()> {
         let mut held_locks = self
@@ -1019,7 +1082,15 @@ impl TransactionStore for FileStore {
         let path = self.path(&record.plan.transaction_id);
         let bytes = serde_json::to_vec_pretty(record)
             .map_err(|e| TransactionError::Store(e.to_string()))?;
-        write_secure_file(&self.directory, &path, &record.plan.transaction_id, &bytes)
+        write_secure_file(&self.directory, &path, &record.plan.transaction_id, &bytes)?;
+        // Only a pending confirmation reads the sidecar.
+        if matches!(
+            record.state,
+            TransactionState::Confirmed | TransactionState::RolledBack | TransactionState::Failure
+        ) {
+            self.remove_connection_snapshot(&record.plan.transaction_id);
+        }
+        Ok(())
     }
     fn load(&self, id: &str) -> Result<Option<TransactionRecord>> {
         read_secure_record(&self.path(id))?
@@ -1056,6 +1127,21 @@ impl TransactionStore for FileStore {
             records.push(record);
         }
         Ok(records)
+    }
+    fn save_connection_snapshot(&self, id: &str, snapshot: &str) -> Result<()> {
+        write_secure_file(
+            &self.directory,
+            &self.connection_snapshot_path(id),
+            id,
+            snapshot.as_bytes(),
+        )
+    }
+    fn load_connection_snapshot(&self, id: &str) -> Result<Option<String>> {
+        read_secure_record(&self.connection_snapshot_path(id))?
+            .map(|bytes| {
+                String::from_utf8(bytes).map_err(|error| TransactionError::Store(error.to_string()))
+            })
+            .transpose()
     }
     fn save_change_artifact(&self, id: &str, artifact: &ChangeArtifact) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(artifact)
@@ -1126,6 +1212,11 @@ fn write_secure_file(directory: &Path, path: &Path, id: &str, bytes: &[u8]) -> R
 }
 
 fn read_secure_record(path: &Path) -> Result<Option<Vec<u8>>> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    read_secure_record_owned_by(path, unsafe { libc::geteuid() })
+}
+
+fn read_secure_record_owned_by(path: &Path, owner: u32) -> Result<Option<Vec<u8>>> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let mut file = match fs::OpenOptions::new()
         .read(true)
@@ -1139,8 +1230,7 @@ fn read_secure_record(path: &Path) -> Result<Option<Vec<u8>>> {
     let metadata = file
         .metadata()
         .map_err(|error| TransactionError::Store(error.to_string()))?;
-    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } || metadata.nlink() != 1
-    {
+    if !metadata.is_file() || metadata.uid() != owner || metadata.nlink() != 1 {
         return Err(TransactionError::Store(
             "unsafe transaction record file".into(),
         ));
@@ -1423,6 +1513,8 @@ pub enum OwnedRollbackState {
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum TransactionError {
+    #[error("confirmation refused: {0}")]
+    ConfirmationRefused(String),
     #[error("transaction is not in an applicable state")]
     InvalidState,
     #[error("transaction is already owned by another operation")]
@@ -1492,6 +1584,14 @@ impl DomainLocks {
 /// [`TransactionRunner::with_before_submit`]).
 pub type BeforeSubmit = Box<dyn Fn() -> Result<()> + Send + Sync>;
 
+/// Serializes the host state a later confirmation is judged against (see
+/// [`TransactionRunner::with_committed_snapshot`]).
+pub type CommittedSnapshot = Box<dyn Fn() -> Result<String> + Send + Sync>;
+
+/// Judges a confirmation against the stored snapshot (see
+/// [`TransactionRunner::with_confirmation_guard`]).
+pub type ConfirmationGuard = Box<dyn Fn(&str) -> Result<()> + Send + Sync>;
+
 pub struct TransactionRunner<B, S, C, T> {
     backend: B,
     store: S,
@@ -1499,6 +1599,8 @@ pub struct TransactionRunner<B, S, C, T> {
     tokens: T,
     locks: Arc<DomainLocks>,
     before_submit: Option<BeforeSubmit>,
+    committed_snapshot: Option<CommittedSnapshot>,
+    confirmation_guard: Option<ConfirmationGuard>,
 }
 
 /// A recovery-only process boundary. It owns the durable store and backend
@@ -1549,7 +1651,28 @@ where
             tokens,
             locks: Arc::new(DomainLocks::default()),
             before_submit: None,
+            committed_snapshot: None,
+            confirmation_guard: None,
         }
+    }
+
+    /// Records host state right after the change commits, under the
+    /// transaction lock; it is stored beside the record and bound to it. A
+    /// failure rolls the change back.
+    #[must_use]
+    pub fn with_committed_snapshot(mut self, snapshot: CommittedSnapshot) -> Self {
+        self.committed_snapshot = Some(snapshot);
+        self
+    }
+
+    /// A last check of a confirmation, under the transaction lock and after
+    /// every other check, against the verified snapshot. A missing, altered
+    /// or unreadable snapshot refuses before the guard runs; a refusal leaves
+    /// the transaction awaiting confirmation until its deadline.
+    #[must_use]
+    pub fn with_confirmation_guard(mut self, guard: ConfirmationGuard) -> Self {
+        self.confirmation_guard = Some(guard);
+        self
     }
 
     /// A notice that runs at the backend's last guard: after the persisted
@@ -1800,6 +1923,16 @@ where
         {
             return self.recover_record(record, TransactionError::OwnershipChanged);
         }
+        if let Some(capture) = &self.committed_snapshot {
+            let id = record.plan.transaction_id.clone();
+            match capture().and_then(|snapshot| {
+                self.store.save_connection_snapshot(&id, &snapshot)?;
+                Ok(connection_snapshot_entry(&id, &snapshot))
+            }) {
+                Ok(entry) => record.progress.push(entry),
+                Err(error) => return self.recover_record(record, error),
+            }
+        }
         match self
             .backend
             .current_fingerprint(&record.plan.ownership_domain)
@@ -1839,6 +1972,28 @@ where
             return self.recover_record(record, error);
         }
         Ok(ConfirmationToken(token))
+    }
+
+    /// The snapshot stored for `record`, if it is the one the record binds.
+    fn verified_connection_snapshot(&self, record: &TransactionRecord) -> Result<String> {
+        let refused = |reason: &str| {
+            TransactionError::ConfirmationRefused(format!(
+                "the record of the connections open when the change was applied {reason}; it cannot be told whether this session predates the change. Do not confirm: the change rolls back at the deadline"
+            ))
+        };
+        let id = &record.plan.transaction_id;
+        let snapshot = match self.store.load_connection_snapshot(id) {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return Err(refused("is missing")),
+            Err(error) => return Err(refused(&format!("cannot be read ({error})"))),
+        };
+        if !record
+            .progress
+            .contains(&connection_snapshot_entry(id, &snapshot))
+        {
+            return Err(refused("does not match the transaction record"));
+        }
+        Ok(snapshot)
     }
 
     fn require_unexpired_deadline(&self, record: &TransactionRecord) -> Result<()> {
@@ -1995,6 +2150,22 @@ where
                 .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
             release_lock(&self.locks, &record);
             return Err(TransactionError::InvalidToken);
+        }
+        if let Some(guard) = &self.confirmation_guard {
+            let judged = self
+                .verified_connection_snapshot(&record)
+                .and_then(|snapshot| guard(&snapshot));
+            // The guard takes time (`/proc`, a socket dump): the deadline may
+            // have passed meanwhile.
+            if let Err(error) = self.require_unexpired_deadline(&record) {
+                return self.recover_record(record, error).map(|_| ());
+            }
+            if let Err(error) = judged {
+                self.store
+                    .release_domain(&record.plan.ownership_domain, &record.plan.transaction_id);
+                release_lock(&self.locks, &record);
+                return Err(error);
+            }
         }
         record.state = TransactionState::Confirmed;
         record.confirmation_token_hash = None;

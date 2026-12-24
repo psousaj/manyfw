@@ -278,7 +278,7 @@ seam3_forward_cli_kill_rollback() {
     child_delay=$(scaled 60)
     clear_submission_markers
     vm_ssh sudo bash -c 'printf "%s\n" "$1" >/run/manyfw-issue24/delay-apply' _ "$child_delay"
-    vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout "$3" --file "$1" >"$2.log" 2>&1 </dev/null & echo $! >"$2.pid"' \
+    vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout "$3" --file "$1" --allow-management-change >"$2.log" 2>&1 </dev/null & echo $! >"$2.pid"' \
         _ "$bound" "/tmp/$name-cli" "$deadline"
     kill_id=$(wait_state applying 20)
     # Kill only once the batch was handed off, and show the CLI's direct

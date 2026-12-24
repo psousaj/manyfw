@@ -1,0 +1,440 @@
+use super::{
+    CutListener, HeldAddress, Listener, NewConnection, Outcome, cut_listeners,
+    simulate_new_connection,
+};
+use crate::backend::{AddressFamily, PacketPath, PlanOperation};
+use crate::{
+    Action, InterfaceSelector, NatAction, NatChain, PortRange, PortScope, Protocol, Selector,
+};
+use std::net::IpAddr;
+
+fn ip(value: &str) -> IpAddr {
+    value.parse().unwrap()
+}
+
+fn family_of(address: &str) -> AddressFamily {
+    if ip(address).is_ipv4() {
+        AddressFamily::Ipv4
+    } else {
+        AddressFamily::Ipv6
+    }
+}
+
+fn connection(client: &str, local: &str, port: u16) -> NewConnection {
+    NewConnection {
+        client: ip(client),
+        client_port: 50000,
+        local: ip(local),
+        local_port: port,
+    }
+}
+
+fn held(interface: &str, address: &str) -> HeldAddress {
+    HeldAddress {
+        interface: interface.into(),
+        address: ip(address),
+    }
+}
+
+fn host() -> Vec<HeldAddress> {
+    vec![
+        held("lo", "127.0.0.1"),
+        held("lo", "::1"),
+        held("eth0", "192.0.2.10"),
+        held("eth0", "2001:db8::10"),
+        held("eth1", "198.51.100.10"),
+    ]
+}
+
+fn ports(port: u16) -> PortScope {
+    PortScope::Specific(vec![PortRange {
+        start: port,
+        end: port,
+    }])
+}
+
+struct RuleSpec<'a> {
+    id: &'a str,
+    family: AddressFamily,
+    action: Action,
+    port: u16,
+    sources: &'a [&'a str],
+    interfaces: &'a [&'a str],
+    destinations: &'a [&'a str],
+}
+
+impl Default for RuleSpec<'_> {
+    fn default() -> Self {
+        Self {
+            id: "rule",
+            family: AddressFamily::Ipv4,
+            action: Action::Allow,
+            port: 22,
+            sources: &[],
+            interfaces: &[],
+            destinations: &[],
+        }
+    }
+}
+
+fn rule(spec: RuleSpec<'_>) -> PlanOperation {
+    PlanOperation::EnsureRule {
+        rule_id: spec.id.into(),
+        source: Selector::Any,
+        source_interfaces: spec
+            .interfaces
+            .iter()
+            .map(|name| InterfaceSelector::Exact((*name).into()))
+            .collect(),
+        source_subnets: Box::new(spec.sources.iter().map(|s| s.parse().unwrap()).collect()),
+        destination: Selector::Host("self".into()),
+        priority: 10,
+        requires_dnat_original_destination: false,
+        requires_conntrack: false,
+        path: PacketPath::Input,
+        family: spec.family,
+        action: spec.action,
+        protocol: Protocol::Tcp,
+        ports: ports(spec.port),
+        host_port: None,
+        container_port: None,
+        publication: None,
+        container_targets: Box::default(),
+        host_address: Box::new(None),
+        managed_resource: None,
+        destination_subnets: Box::new(
+            spec.destinations
+                .iter()
+                .map(|s| s.parse().unwrap())
+                .collect(),
+        ),
+        destination_interfaces: Box::default(),
+        excluded_source_interfaces: Box::default(),
+        source_set: None,
+        excluded_destination_interfaces: Box::default(),
+    }
+}
+
+fn default(family: AddressFamily, action: Action) -> PlanOperation {
+    PlanOperation::SetManagedDefault {
+        action,
+        path: PacketPath::Input,
+        family,
+        managed_resource: None,
+    }
+}
+
+fn state(family: AddressFamily) -> PlanOperation {
+    PlanOperation::ConnectionState {
+        path: PacketPath::Input,
+        family,
+        managed_resource: None,
+    }
+}
+
+fn dstnat(
+    action: NatAction,
+    port: u16,
+    to_address: Option<&str>,
+    to_port: Option<u16>,
+) -> PlanOperation {
+    PlanOperation::EnsureTranslation {
+        nat_id: "nat".into(),
+        chain: NatChain::Dstnat,
+        action,
+        family: AddressFamily::Ipv4,
+        source: Selector::Any,
+        source_interfaces: vec![],
+        source_subnets: vec![],
+        destination: Selector::Host("self".into()),
+        destination_local: true,
+        destination_subnets: vec![],
+        destination_interfaces: vec![],
+        protocol: Some(Protocol::Tcp),
+        ports: ports(port),
+        to_address: to_address.map(|a| a.parse().unwrap()),
+        to_port: to_port.map(|p| PortRange { start: p, end: p }),
+        priority: 10,
+        managed_resource: None,
+    }
+}
+
+fn derived_accept(port: u16, to_address: &str) -> PlanOperation {
+    PlanOperation::EnsureTranslationAccept {
+        nat_id: "nat".into(),
+        path: PacketPath::Input,
+        family: AddressFamily::Ipv4,
+        source_interfaces: vec![],
+        source_subnets: vec![],
+        original_destinations: vec![],
+        original_local: false,
+        protocol: Protocol::Tcp,
+        original_ports: vec![PortRange {
+            start: port,
+            end: port,
+        }],
+        to_address: Some(to_address.parse().unwrap()),
+        redirect_targets: vec![],
+        translated_ports: vec![PortRange {
+            start: port,
+            end: port,
+        }],
+        priority: 10,
+        managed_resource: None,
+    }
+}
+
+fn outcome(operations: &[PlanOperation], new: NewConnection, addresses: &[HeldAddress]) -> Outcome {
+    simulate_new_connection(operations, new, addresses).outcome
+}
+
+fn ssh() -> NewConnection {
+    connection("203.0.113.5", "192.0.2.10", 22)
+}
+
+#[test]
+fn an_allow_before_the_deny_default_accepts_in_both_families() {
+    for (client, local, source) in [
+        ("203.0.113.5", "192.0.2.10", "203.0.113.0/24"),
+        ("2001:db8:5::5", "2001:db8::10", "2001:db8:5::/48"),
+    ] {
+        let family = family_of(client);
+        let operations = [
+            state(family),
+            rule(RuleSpec {
+                family,
+                sources: &[source],
+                ..RuleSpec::default()
+            }),
+            default(family, Action::Deny),
+        ];
+        assert_eq!(
+            outcome(&operations, connection(client, local, 22), &host()),
+            Outcome::Accepted
+        );
+    }
+}
+
+#[test]
+fn the_deny_default_drops_an_unmatched_connection_and_names_itself() {
+    let operations = [
+        state(AddressFamily::Ipv4),
+        rule(RuleSpec {
+            sources: &["10.0.0.0/8"],
+            ..RuleSpec::default()
+        }),
+        default(AddressFamily::Ipv4, Action::Deny),
+    ];
+    let assessment = simulate_new_connection(&operations, ssh(), &host());
+    assert_eq!(assessment.outcome, Outcome::Dropped);
+    assert!(
+        assessment.detail.contains("IPv4 INPUT default"),
+        "{}",
+        assessment.detail
+    );
+}
+
+#[test]
+fn the_first_match_decides_and_the_rule_is_named() {
+    let deny = rule(RuleSpec {
+        id: "block",
+        action: Action::Deny,
+        ..RuleSpec::default()
+    });
+    let allow = rule(RuleSpec::default());
+    let dropped = simulate_new_connection(&[deny.clone(), allow.clone()], ssh(), &host());
+    assert_eq!(dropped.outcome, Outcome::Dropped);
+    assert!(dropped.detail.contains("block"), "{}", dropped.detail);
+    assert_eq!(outcome(&[allow, deny], ssh(), &host()), Outcome::Accepted);
+    let reject = rule(RuleSpec {
+        action: Action::Reject,
+        ..RuleSpec::default()
+    });
+    assert_eq!(outcome(&[reject], ssh(), &host()), Outcome::Rejected);
+}
+
+#[test]
+fn the_default_action_of_the_other_family_does_not_govern() {
+    let operations = [default(AddressFamily::Ipv6, Action::Deny)];
+    assert_eq!(outcome(&operations, ssh(), &host()), Outcome::Accepted);
+    let v6 = connection("2001:db8:5::5", "2001:db8::10", 22);
+    assert_eq!(outcome(&operations, v6, &host()), Outcome::Dropped);
+    assert_eq!(outcome(&[], ssh(), &host()), Outcome::Accepted);
+}
+
+#[test]
+fn other_ports_addresses_and_protocols_do_not_match() {
+    let operations = [
+        rule(RuleSpec {
+            action: Action::Deny,
+            port: 80,
+            ..RuleSpec::default()
+        }),
+        rule(RuleSpec {
+            action: Action::Deny,
+            destinations: &["198.51.100.10/32"],
+            ..RuleSpec::default()
+        }),
+    ];
+    assert_eq!(outcome(&operations, ssh(), &host()), Outcome::Accepted);
+}
+
+#[test]
+fn version_one_rules_precede_the_loopback_exception_and_version_two_follows_it() {
+    let local = connection("127.0.0.1", "127.0.0.1", 22);
+    let deny = rule(RuleSpec {
+        action: Action::Deny,
+        ..RuleSpec::default()
+    });
+    let v1 = [deny.clone(), default(AddressFamily::Ipv4, Action::Deny)];
+    assert_eq!(outcome(&v1, local, &host()), Outcome::Dropped);
+    let v2 = [
+        state(AddressFamily::Ipv4),
+        deny,
+        default(AddressFamily::Ipv4, Action::Deny),
+    ];
+    assert_eq!(outcome(&v2, local, &host()), Outcome::Accepted);
+    // The version 1 loopback exception still precedes its default.
+    assert_eq!(outcome(&v1[1..], local, &host()), Outcome::Accepted);
+    // A connection from one of this host's own addresses arrives on lo.
+    let own = connection("192.0.2.10", "192.0.2.10", 22);
+    assert_eq!(outcome(&v2, own, &host()), Outcome::Accepted);
+}
+
+#[test]
+fn an_ambiguous_ingress_interface_is_unknown_only_when_it_changes_the_outcome() {
+    let mut addresses = host();
+    addresses.push(held("eth2", "192.0.2.10"));
+    let allow = rule(RuleSpec {
+        interfaces: &["eth0"],
+        ..RuleSpec::default()
+    });
+    let closed = [allow.clone(), default(AddressFamily::Ipv4, Action::Deny)];
+    assert_eq!(outcome(&closed, ssh(), &host()), Outcome::Accepted);
+    assert_eq!(outcome(&closed, ssh(), &addresses), Outcome::Unknown);
+    assert_eq!(outcome(&[allow], ssh(), &addresses), Outcome::Accepted);
+    let plain = [
+        rule(RuleSpec::default()),
+        default(AddressFamily::Ipv4, Action::Deny),
+    ];
+    assert_eq!(outcome(&plain, ssh(), &addresses), Outcome::Accepted);
+}
+
+#[test]
+fn a_remote_client_of_an_address_on_lo_is_not_loopback_traffic() {
+    let addresses = vec![held("lo", "192.0.2.10"), held("eth0", "198.51.100.10")];
+    let operations = [
+        state(AddressFamily::Ipv4),
+        default(AddressFamily::Ipv4, Action::Deny),
+    ];
+    assert_eq!(outcome(&operations, ssh(), &addresses), Outcome::Dropped);
+}
+
+#[test]
+fn a_local_address_no_interface_holds_leaves_the_ingress_unknown() {
+    let operations = [
+        rule(RuleSpec {
+            interfaces: &["eth0"],
+            ..RuleSpec::default()
+        }),
+        default(AddressFamily::Ipv4, Action::Deny),
+    ];
+    assert_eq!(outcome(&operations, ssh(), &[]), Outcome::Unknown);
+}
+
+#[test]
+fn own_dstnat_applies_before_input() {
+    let open = |nat: PlanOperation| [state(AddressFamily::Ipv4), nat];
+    // Another port on this host: ManyFW cannot tell what answers there.
+    let moved = open(dstnat(NatAction::Redirect, 22, None, Some(2222)));
+    assert_eq!(outcome(&moved, ssh(), &host()), Outcome::Unknown);
+    // Another host.
+    let away = open(dstnat(NatAction::Dnat, 22, Some("10.9.9.9"), None));
+    assert_eq!(outcome(&away, ssh(), &host()), Outcome::Diverted);
+    // Other ports are untouched.
+    let other = open(dstnat(NatAction::Dnat, 80, Some("10.9.9.9"), None));
+    assert_eq!(outcome(&other, ssh(), &host()), Outcome::Accepted);
+    // IPv4 translation never touches IPv6.
+    let v6 = connection("2001:db8:5::5", "2001:db8::10", 22);
+    assert_eq!(outcome(&away, v6, &host()), Outcome::Accepted);
+    // A translation to this host keeps the port: INPUT decides, and the
+    // derived accept admits it over the deny default.
+    let kept = [
+        state(AddressFamily::Ipv4),
+        dstnat(NatAction::Dnat, 22, Some("198.51.100.10"), None),
+        derived_accept(22, "198.51.100.10"),
+        default(AddressFamily::Ipv4, Action::Deny),
+    ];
+    assert_eq!(outcome(&kept, ssh(), &host()), Outcome::Accepted);
+    let without_accept = [kept[0].clone(), kept[1].clone(), kept[3].clone()];
+    assert_eq!(outcome(&without_accept, ssh(), &host()), Outcome::Dropped);
+}
+
+fn cut(listener: Listener, family: AddressFamily) -> CutListener {
+    CutListener { listener, family }
+}
+
+#[test]
+fn any_remote_source_listeners_are_reported_only_when_every_source_is_cut() {
+    let listeners = [
+        Listener {
+            address: ip("0.0.0.0"),
+            port: 22,
+        },
+        Listener {
+            address: ip("::"),
+            port: 22,
+        },
+        Listener {
+            address: ip("127.0.0.1"),
+            port: 22,
+        },
+    ];
+    let closed = [
+        state(AddressFamily::Ipv4),
+        state(AddressFamily::Ipv6),
+        default(AddressFamily::Ipv4, Action::Deny),
+        default(AddressFamily::Ipv6, Action::Deny),
+    ];
+    // The IPv6 wildcard may be dual-stack: both of its families are judged.
+    assert_eq!(
+        cut_listeners(&closed, &listeners, &host()),
+        [
+            cut(listeners[0], AddressFamily::Ipv4),
+            cut(listeners[1], AddressFamily::Ipv4),
+            cut(listeners[1], AddressFamily::Ipv6),
+        ]
+    );
+    let only_v4_closed = [
+        state(AddressFamily::Ipv4),
+        default(AddressFamily::Ipv4, Action::Deny),
+    ];
+    assert_eq!(
+        cut_listeners(&only_v4_closed, &listeners[1..2], &host()),
+        [cut(listeners[1], AddressFamily::Ipv4)]
+    );
+    // One allowed source keeps the IPv4 listener reachable.
+    let allowed = [
+        state(AddressFamily::Ipv4),
+        rule(RuleSpec {
+            sources: &["10.0.0.0/8"],
+            ..RuleSpec::default()
+        }),
+        default(AddressFamily::Ipv4, Action::Deny),
+    ];
+    assert!(cut_listeners(&allowed, &listeners[..1], &host()).is_empty());
+    // A deny of every source cuts it, whatever the default is.
+    let denied = [rule(RuleSpec {
+        action: Action::Deny,
+        sources: &["0.0.0.0/0"],
+        ..RuleSpec::default()
+    })];
+    assert_eq!(cut_listeners(&denied, &listeners[..1], &host()).len(), 1);
+    // A deny of some sources does not.
+    let partial = [rule(RuleSpec {
+        action: Action::Deny,
+        sources: &["10.0.0.0/8"],
+        ..RuleSpec::default()
+    })];
+    assert!(cut_listeners(&partial, &listeners, &host()).is_empty());
+}

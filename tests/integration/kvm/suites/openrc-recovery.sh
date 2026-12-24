@@ -378,7 +378,7 @@ vm_ssh true
 # Kill the real production CLI after its real nft batch committed. The test-only
 # wrapper delegates to /usr/sbin/nft and pauses only at that post-commit boundary.
 vm_ssh sudo touch /run/manyfw-issue24/pause-after-commit /run/manyfw-issue24/hold-after-commit
-vm_ssh sudo sh -c 'nohup /usr/local/sbin/issue24-redacted-apply /tmp/issue8-openrc-cli-plan.json 12 /var/tmp/issue8-cli-apply-result.json >/var/tmp/issue8-cli-apply-run.log 2>&1 </dev/null & echo $! >/var/tmp/issue8-cli-apply-wrapper.pid'
+vm_ssh sudo sh -c 'nohup /usr/local/sbin/issue24-redacted-apply --allow-management-change /tmp/issue8-openrc-cli-plan.json 12 /var/tmp/issue8-cli-apply-result.json >/var/tmp/issue8-cli-apply-run.log 2>&1 </dev/null & echo $! >/var/tmp/issue8-cli-apply-wrapper.pid'
 cli_kill_id=$(vm_ssh sudo issue24-wait-transaction applying 15)
 for attempt in $(seq 1 30); do
     vm_ssh sudo test -f /run/manyfw-issue24/apply-committed && break
@@ -403,7 +403,7 @@ printf '%s\n' "$cli_kill_id" >"$evidence/cli-kill-transaction-id.txt"
 for attempt in 1 2 3; do
     vm_ssh true || die 'SSH connectivity was not stable before the firewall-loss scenario'
 done
-vm_ssh sudo sh -c 'nohup /usr/local/sbin/issue24-redacted-apply /tmp/issue8-openrc-ssh-plan.json 20 /var/tmp/issue8-ssh-apply-result.json >/var/tmp/issue8-ssh-apply-run.log 2>&1 </dev/null &'
+vm_ssh sudo sh -c 'nohup /usr/local/sbin/issue24-redacted-apply --allow-management-change /tmp/issue8-openrc-ssh-plan.json 20 /var/tmp/issue8-ssh-apply-result.json >/var/tmp/issue8-ssh-apply-run.log 2>&1 </dev/null &'
 export MANYFW_VM_SSH_CONNECT_TIMEOUT=1
 vm_ssh sudo sh -c 'nohup sh -c '\''for i in $(seq 1 55); do printf "probe=%s time=%s\\n" "$i" "$(date +%s)" >>/var/log/manyfw-issue24/ssh-window-probes.log; /usr/sbin/nft -a list table inet manyfw >>/var/log/manyfw-issue24/ssh-window-rules.log 2>&1 || true; sleep 0.5; done'\'' >/dev/null 2>&1 </dev/null &'
 ssh_lost=no
@@ -455,7 +455,7 @@ printf '%s\n' "$ssh_loss_id" >"$evidence/ssh-loss-transaction-id.txt"
 
 # Reboot with durable state pending. OpenRC must start the enabled recovery
 # worker on the next boot and expire the old boot-scoped deadline conservatively.
-vm_ssh sudo sh -c 'nohup /usr/local/sbin/issue24-redacted-apply /tmp/issue8-openrc-cli-plan.json 60 /var/tmp/issue8-reboot-apply-result.json >/var/tmp/issue8-reboot-apply-run.log 2>&1 </dev/null &'
+vm_ssh sudo sh -c 'nohup /usr/local/sbin/issue24-redacted-apply --allow-management-change /tmp/issue8-openrc-cli-plan.json 60 /var/tmp/issue8-reboot-apply-result.json >/var/tmp/issue8-reboot-apply-run.log 2>&1 </dev/null &'
 vm_ssh sudo issue24-wait-transaction confirmation 20 >"$evidence/reboot-pending-transaction-id.txt"
 reboot_id=$(cat "$evidence/reboot-pending-transaction-id.txt")
 before_boot=$(vm_ssh sudo cat /proc/sys/kernel/random/boot_id)
