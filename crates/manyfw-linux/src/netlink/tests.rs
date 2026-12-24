@@ -144,8 +144,8 @@ fn route_dump_mapping_preserves_family_table_gateway_and_interface() {
     ];
     let names = BTreeMap::from([(7, "eth0".to_owned())]);
 
-    let (route, partial) = map_route(message, &names).unwrap();
-    assert!(!partial);
+    let (route, gaps) = map_route(message, &names).unwrap();
+    assert!(gaps.is_empty(), "{gaps:?}");
     assert_eq!(route.family, IpFamily::Ipv4);
     assert_eq!(route.destination, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)));
     assert_eq!(route.prefix_length, 24);
@@ -220,4 +220,203 @@ fn a_dump_marked_interrupted_on_any_reply_is_not_accepted() {
         dump_replies(vec![done(0, -libc::EPERM)]),
         Err(HostSourceError::PermissionDenied)
     );
+}
+
+/// One netlink datagram of `messages`, as the kernel packs them.
+fn datagram(messages: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for message in messages {
+        bytes.extend_from_slice(message);
+        bytes.resize(bytes.len().div_ceil(4) * 4, 0);
+    }
+    bytes
+}
+
+/// A netlink message of `message_type` with sequence number `sequence`.
+fn wire(message_type: u16, sequence: u32, payload: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(16 + payload.len()).unwrap();
+    let mut bytes = length.to_ne_bytes().to_vec();
+    bytes.extend_from_slice(&message_type.to_ne_bytes());
+    bytes.extend_from_slice(&2_u16.to_ne_bytes()); // NLM_F_MULTI
+    bytes.extend_from_slice(&sequence.to_ne_bytes());
+    bytes.extend_from_slice(&0_u32.to_ne_bytes());
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+const NLMSG_DONE: u16 = 3;
+const RTM_NEWLINK: u16 = 16;
+const RTM_NEWROUTE: u16 = 24;
+
+/// netlink-proto logs and drops a message it cannot decode and still
+/// completes the dump, so a lost route read as a complete dump. Here it
+/// fails the dump.
+#[test]
+fn an_undecodable_message_fails_the_dump() {
+    let link = wire(RTM_NEWLINK, 1, &[0; 16]);
+    let done = wire(NLMSG_DONE, 1, &0_i32.to_ne_bytes());
+
+    let mut replies = Vec::new();
+    assert_eq!(
+        decode_datagram(&datagram(&[link.clone(), done.clone()]), 1, &mut replies),
+        Ok(true)
+    );
+    assert_eq!(dump_replies(replies).unwrap().len(), 1);
+    // No `Done` yet: more datagrams follow.
+    let mut replies = Vec::new();
+    assert_eq!(
+        decode_datagram(&datagram(std::slice::from_ref(&link)), 1, &mut replies),
+        Ok(false)
+    );
+
+    let fails = |bytes: Vec<u8>, needle: &str| {
+        let result = decode_datagram(&bytes, 1, &mut Vec::new());
+        let Err(HostSourceError::Malformed(reason)) = &result else {
+            panic!("{needle}: {result:?}");
+        };
+        assert!(reason.contains(needle), "{reason}");
+    };
+    // A route message shorter than its header, before a valid `Done`.
+    fails(
+        datagram(&[
+            link.clone(),
+            wire(RTM_NEWROUTE, 1, &[2, 0, 0, 0]),
+            done.clone(),
+        ]),
+        "netlink message type 24 could not be decoded",
+    );
+    // An attribute that overruns its message.
+    let mut route = [0_u8; 12].to_vec();
+    route.extend_from_slice(&[200, 0, 1, 0]);
+    fails(
+        datagram(&[wire(RTM_NEWROUTE, 1, &route), done.clone()]),
+        "type 24 could not be decoded",
+    );
+    // A length beyond the datagram, a reply to another request, and a
+    // datagram cut inside a header.
+    let mut cut = link.clone();
+    cut.truncate(20);
+    fails(cut, "could not be decoded");
+    fails(wire(RTM_NEWLINK, 9, &[0; 16]), "sequence number 9");
+    fails(vec![0; 7], "could not be decoded");
+}
+
+fn route_message(attributes: Vec<RouteAttribute>) -> RouteMessage {
+    let mut message = RouteMessage::default();
+    message.header = RouteHeader {
+        address_family: AddressFamily::Inet,
+        destination_prefix_length: 24,
+        table: 254,
+        protocol: RouteProtocol::Static,
+        scope: RouteScope::Universe,
+        kind: KernelRouteType::Unicast,
+        ..Default::default()
+    };
+    message.attributes = vec![RouteAttribute::Destination(RouteAddress::Inet(
+        Ipv4Addr::new(198, 51, 100, 0),
+    ))];
+    message.attributes.extend(attributes);
+    message
+}
+
+/// Each condition that marks a route partial names itself.
+#[test]
+fn a_route_the_record_cannot_state_says_why() {
+    use netlink_packet_route::route::{
+        RouteLwEnCapType, RouteMfcStats, RouteMplsTtlPropagation, RouteNextHop, RouteVia,
+    };
+    let gaps = |message: RouteMessage| map_route(message, &Default::default()).unwrap().1;
+    assert_eq!(gaps(route_message(Vec::new())), Vec::<String>::new());
+    let attribute = |value| gaps(route_message(vec![value]));
+    for (value, name) in [
+        (
+            RouteAttribute::Source(RouteAddress::Inet(Ipv4Addr::LOCALHOST)),
+            "RTA_SRC (2)",
+        ),
+        (RouteAttribute::Iif(3), "RTA_IIF (3)"),
+        (
+            RouteAttribute::MultiPath(vec![RouteNextHop::default()]),
+            "RTA_MULTIPATH (9)",
+        ),
+        (RouteAttribute::Mark(1), "RTA_MARK (16)"),
+        (
+            RouteAttribute::MfcStats(RouteMfcStats::parse(&[0; 24]).unwrap()),
+            "RTA_MFC_STATS (17)",
+        ),
+        (
+            RouteAttribute::Via(RouteVia::Inet6("fe80::1".parse().unwrap())),
+            "RTA_VIA (18)",
+        ),
+        (
+            RouteAttribute::NewDestination(Vec::new()),
+            "RTA_NEWDST (19)",
+        ),
+        (
+            RouteAttribute::EncapType(RouteLwEnCapType::Seg6Local),
+            "RTA_ENCAP_TYPE (21)",
+        ),
+        (RouteAttribute::Encap(Vec::new()), "RTA_ENCAP (22)"),
+        (RouteAttribute::Uid(0), "RTA_UID (25)"),
+        (
+            RouteAttribute::TtlPropagate(RouteMplsTtlPropagation::Enabled),
+            "RTA_TTL_PROPAGATE (26)",
+        ),
+        (RouteAttribute::IpProto(6), "RTA_IP_PROTO (27)"),
+        (RouteAttribute::Sport(1), "RTA_SPORT (28)"),
+        (RouteAttribute::Dport(1), "RTA_DPORT (29)"),
+        (RouteAttribute::NhId(7), "RTA_NH_ID (30)"),
+        (RouteAttribute::Flowlabel(1), "RTA_FLOWLABEL (31)"),
+    ] {
+        assert_eq!(attribute(value), [format!("attribute {name}")]);
+    }
+    // An attribute this reader does not decode, a realm included.
+    for (kind, name) in [(11, "RTA_FLOW (11)"), (200, "RTA_UNKNOWN (200)")] {
+        use netlink_packet_core::DefaultNla;
+        assert_eq!(
+            attribute(RouteAttribute::Other(DefaultNla::new(kind, vec![0; 4]))),
+            [format!("attribute {name}")]
+        );
+    }
+    assert_eq!(
+        attribute(RouteAttribute::Oif(0)),
+        ["output interface index 0"]
+    );
+    assert_eq!(
+        attribute(RouteAttribute::Gateway(RouteAddress::Other(vec![1]))),
+        ["unreadable gateway (RTA_GATEWAY)"]
+    );
+    let mut message = route_message(Vec::new());
+    message.header.tos = 0x10;
+    message.header.source_prefix_length = 24;
+    message.header.kind = KernelRouteType::Nat;
+    assert_eq!(
+        gaps(message),
+        [
+            "type of service 0x10",
+            "source prefix length 24",
+            "unclassified route type Nat"
+        ]
+    );
+}
+
+/// The dump's details name each partial route by what identifies it, and
+/// stay bounded.
+#[test]
+fn route_details_name_the_route_and_are_bounded() {
+    let mapped = |message| map_route(message, &Default::default()).unwrap();
+    let (route, gaps) = mapped(route_message(vec![
+        RouteAttribute::NhId(7),
+        RouteAttribute::Table(1000),
+    ]));
+    assert_eq!(
+        route_detail(&route, &gaps),
+        "route 198.51.100.0/24 table 1000 type Unicast (IPv4): attribute RTA_NH_ID (30)"
+    );
+    let mut details = (0..30).map(|index| format!("route {index}")).collect();
+    bound_details(&mut details);
+    assert_eq!(details.len(), MAX_DETAILS + 1);
+    assert_eq!(details[MAX_DETAILS], "22 more not shown");
+    let mut details = vec!["one".to_owned()];
+    bound_details(&mut details);
+    assert_eq!(details, ["one"]);
 }

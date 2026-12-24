@@ -512,8 +512,12 @@ mod issue55_local_sources {
             .chain(ubuntu_ipv6_routes())
             .chain(ubuntu_host_routes())
         {
-            let (route, incomplete) = map_route(message, &Default::default()).unwrap();
-            assert_eq!(incomplete, route.destination == multipath, "{route:?}");
+            let (route, gaps) = map_route(message, &Default::default()).unwrap();
+            assert_eq!(
+                !gaps.is_empty(),
+                route.destination == multipath,
+                "{route:?}"
+            );
             types.insert(format!("{:?}", route.route_type));
             if route.destination == "0.0.0.0".parse::<IpAddr>().unwrap() {
                 assert_eq!(route.gateway, Some("10.0.2.2".parse().unwrap()));
@@ -540,12 +544,12 @@ mod issue55_local_sources {
             (RouteType::Prohibit, HostRouteType::Prohibit),
             (RouteType::Throw, HostRouteType::Throw),
         ] {
-            let (route, incomplete) = map_route(
+            let (route, gaps) = map_route(
                 route(kind, MAIN, "198.51.100.0", 24, Vec::new()),
                 &Default::default(),
             )
             .unwrap();
-            assert_eq!((route.route_type, incomplete), (expected, false));
+            assert_eq!((route.route_type, gaps.is_empty()), (expected, true));
         }
         for kind in [
             RouteType::Unspec,
@@ -553,12 +557,15 @@ mod issue55_local_sources {
             RouteType::ExternalResolve,
             RouteType::Other(42),
         ] {
-            let (route, incomplete) = map_route(
+            let (route, gaps) = map_route(
                 route(kind, MAIN, "198.51.100.0", 24, Vec::new()),
                 &Default::default(),
             )
             .unwrap();
-            assert_eq!((route.route_type, incomplete), (HostRouteType::Other, true));
+            assert_eq!(
+                (route.route_type, gaps.is_empty()),
+                (HostRouteType::Other, false)
+            );
         }
     }
 
@@ -566,7 +573,12 @@ mod issue55_local_sources {
     fn path_selecting_attributes_still_mark_routes_partial() {
         let mut hop = RouteNextHop::default();
         hop.interface_index = 2;
-        let partial = |message: RouteMessage| map_route(message, &Default::default()).unwrap().1;
+        let partial = |message: RouteMessage| {
+            !map_route(message, &Default::default())
+                .unwrap()
+                .1
+                .is_empty()
+        };
         let with =
             |extra: Vec<RouteAttribute>| route(RouteType::Unicast, MAIN, "198.51.100.0", 24, extra);
         // Multipath next hops, a next-hop object, a gateway of the other
@@ -607,12 +619,12 @@ mod issue55_local_sources {
         // A route in a policy-routing table (Tailscale's 52) is represented
         // with its table, not partial; the policy-routing rules that select
         // that table stay a stated `PolicyRoutingIncomplete` limitation.
-        let (route, incomplete) = map_route(
+        let (route, gaps) = map_route(
             route(RouteType::Unicast, 52, "100.64.0.0", 10, Vec::new()),
             &Default::default(),
         )
         .unwrap();
-        assert_eq!((route.table, incomplete), (Some(52), false));
+        assert_eq!((route.table, gaps.is_empty()), (Some(52), true));
     }
 
     #[test]

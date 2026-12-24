@@ -1630,7 +1630,10 @@ there is no repository-relative default policy path.
   networks (name, driver, resolved bridge interface, and IPAM subnets and
   gateways, from the Engine's network listing) when the Engine was reached,
   and the host observation each link's kind (`IFLA_INFO_KIND`) when netlink
-  reports it; older snapshots without them stay valid.
+  reports it; older snapshots without them stay valid. A partial host
+  dimension carries diagnostics naming the failed dump or the record it could
+  not state, and the planner repeats them, with the limitation kinds, in its
+  `host <dimension> observation is incomplete or unavailable` refusal.
 - `manyfw plan --input <planner-input.json> [--bind]` emits a versioned JSON
   planner bundle (`--diagnostic-input` remains an accepted alias). Without
   `--bind` it does not inspect live firewall state, needs no privilege, and
@@ -1662,6 +1665,21 @@ there is no repository-relative default policy path.
   chain names the observed resource (`manyfw/input`); the difference is
   intended. Observation and planner failures are reported as
   `observation: ...`, `capability probe: ...` and `planner refused: ...`.
+
+  **One-step Apply preconditions.** Every plan carries an INPUT default, so
+  `plan --observe` blocks, and `apply -f <policy>` refuses before any change,
+  every policy on a host where the nftables listing holds another manager's
+  base chain on the INPUT hook: UFW, firewalld, iptables-nft's `INPUT` chain or
+  a hand-written input chain, whatever its rules or policy. The reasons include
+  `Ownership { resource: "<table>/<chain>", owner: Unknown }` and `one-step
+  Apply is not supported beside another manager's INPUT chain (...)`. A bundle
+  made from that observation is refused the same way. Manage INPUT on such a
+  host with its own tool; `discover`, `audit` and `plan` stay read-only there.
+  The conflict analysis that follows allows past foreign chains is exercised
+  beside UFW and firewalld only by KVM bundles built from a hand-written
+  planner input that declares no foreign resource, which is test evidence, not
+  a supported way to apply. A foreign FORWARD chain does not refuse ManyFW's
+  own FORWARD rules.
 - `manyfw apply --file <FILE> --experimental` takes a planner bundle or a TOML
   policy. The file is a bundle when its first non-blank byte, after a UTF-8 BOM,
   is `{`; otherwise it is parsed as a policy; a file that is neither is

@@ -1558,3 +1558,18 @@ only, no guest has run either fix.
 | The same cases against an interpretation of the emitted batch that sets `ct status dnat` only on a changed tuple | Passed | `cargo test -p manyfw --locked --offline lockout_parity` |
 | Plan warning for a kept-port translation under an IPv4 INPUT deny default | Passed | `cargo test -p manyfw-core --locked --offline kept_port` |
 | A real kernel leaves `ct status dnat` unset for a translation that changes nothing | NotApplicable | read from the kernel source; KVM `lockout_simulator_redirect_port_kept` not executed |
+
+## First hosted `vps-host` run (51608494230, 611b47c): product fixes
+
+Unit and fixture evidence only; no guest has run these fixes.
+
+| Scenario | Status | Evidence |
+| --- | --- | --- |
+| A host with no iptables installed is a complete observation and plannable; one failed family, a tool outside `PATH`, active or unreadable legacy tables, leftover xtables expressions, and a capture without the record stay blocked | Passed | `cargo test -p manyfw-linux --locked --offline without_iptables`; `... may_have_xtables`; `... fixed_location`; `... xtables_tools_are_absent`; `cargo test -p manyfw --locked --offline without_iptables` |
+| An rtnetlink message that cannot be decoded (short, overrunning attribute, bad length, foreign sequence number) fails its dump | Passed | `cargo test -p manyfw-linux --locked --offline undecodable` |
+| Every condition that marks a route partial names itself; details are bounded and become host diagnostics, as does an absent interface | Passed | `cargo test -p manyfw-linux --locked --offline says_why`; `... route_details`; `cargo test -p manyfw-core --locked --offline partial_source_details` |
+| The planner's incomplete-dimension refusal names each limitation kind and the trigger, bounded | Passed | `cargo test -p manyfw-core --locked --offline names_the_kind` |
+| The Debian 13 guest's partial-route trigger | NotApplicable | unknown; the next hosted run names it |
+| A foreign INPUT base chain keeps refusing, with the `Ownership` reason and the plain-words reason naming ufw, firewalld, iptables or an unrecognized manager (hand-made and real captures) | Passed | `cargo test -p manyfw-core --locked --offline names_the_manager`; `cargo test -p manyfw --locked --offline plain_words` |
+| The same refusal on the UFW and firewalld guests | NotApplicable | run 51608494230 showed the `Ownership` reasons; the new text has no KVM run |
+

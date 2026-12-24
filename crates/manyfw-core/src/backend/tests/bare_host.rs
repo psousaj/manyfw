@@ -1212,3 +1212,69 @@ fn a_schema_v1_ipv4_only_deny_policy_closes_ipv6_input_too() {
     assert_eq!(input_operations(&plan, AddressFamily::Ipv6).0, 1);
     assert_eq!(input_operations(&plan, AddressFamily::Ipv6).2, 0);
 }
+
+/// Beside another manager's INPUT chain one-step Apply stays refused, and the
+/// refusal says so in plain words, naming the manager when it can, next to
+/// the unchanged ownership reason.
+#[test]
+fn a_foreign_input_chain_refusal_names_the_manager_and_what_to_do() {
+    let plan_beside = |resource: &str, chain: &str| {
+        let mut fixture = bare_host("allow", "", &v2_rule("zone:lan", "host:self", "allow"));
+        let observation = &mut fixture.backend.observation;
+        observation.owned_table = Some(OwnedTableState::Verified {
+            chains: ["input".to_owned()].into(),
+        });
+        observation.hooks.push(HookObservation {
+            hook: Hook::Input,
+            priority: Some(-300),
+            present: CapabilityState::Supported,
+        });
+        observation
+            .resources
+            .extend(
+                [AddressFamily::Ipv4, AddressFamily::Ipv6].map(|family| ResourceObservation {
+                    name: resource.into(),
+                    ownership: Ownership::Unknown,
+                    path: PacketPath::Input,
+                    family,
+                    hook: Some(Hook::Input),
+                }),
+            );
+        observation.ruleset = Some(ForeignRuleset {
+            statements_observed: true,
+            chains: vec![ForeignChain {
+                source: "nftables".into(),
+                family: "ip".into(),
+                table: "filter".into(),
+                name: chain.into(),
+                base: None,
+                rules: Vec::new(),
+            }],
+            ..Default::default()
+        });
+        Planner::plan(&fixture)
+    };
+    for (resource, chain, manager) in [
+        ("filter/INPUT", "ufw-before-input", "ufw"),
+        ("firewalld/filter_INPUT", "filter_INPUT", "firewalld"),
+        ("filter/INPUT", "DOCKER-USER", "iptables"),
+        ("site/input", "input", "unrecognized manager"),
+    ] {
+        let plan = plan_beside(resource, chain);
+        let reasons = blocked_reasons(&plan);
+        assert!(
+            reasons.contains(&BlockReason::Ownership {
+                resource: resource.into(),
+                owner: Ownership::Unknown,
+            }),
+            "{reasons:?}"
+        );
+        let expected = format!(
+            "one-step Apply is not supported beside another manager's INPUT chain ({manager}: {resource}). Nothing was changed. Manage this host's INPUT rules with the tool that owns that chain; ManyFW's discover, audit and plan stay read-only here (docs/SPECIFICATION.md, one-step Apply preconditions)"
+        );
+        assert!(
+            reasons.contains(&BlockReason::Unknown { detail: expected }),
+            "{resource}: {reasons:?}"
+        );
+    }
+}

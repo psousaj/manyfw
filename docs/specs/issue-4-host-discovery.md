@@ -155,6 +155,42 @@ tables are not observed: every routes dimension states
 `PolicyRoutingIncomplete`, and no consumer derives a packet path from
 routes.
 
+A partial dimension says why. Each route the record cannot state is named
+(destination, table, type, family, and the attribute by `rtnetlink.h` name and
+number, the TOS, the source prefix, the gateway, the output interface or the
+route type), as are a failed or interrupted dump and a record whose interface
+the interface source lacks. `discover` prints these as host notes, and the
+planner's `host <dimension> observation is incomplete or unavailable` refusal
+carries the limitation kinds and the same text (at most about 1 KiB; eight
+records per dump).
+
+An rtnetlink message that cannot be decoded fails its dump. The adapter reads
+dumps off its own socket for this: netlink-proto logs and drops such a message
+and still completes the dump, so a lost route, address or link would read as
+complete.
+
+### Review after the first hosted run (2026-12-24)
+
+The first hosted `vps-host` run refused a Debian 13 host for partial routes
+without saying why. The allow-list was reviewed against what current kernels put
+on the routes of an IPv4 or IPv6 dump, from knowledge of the kernel's rtnetlink
+code, not checked against a source tree or a Debian kernel. Ordinary unicast,
+local, broadcast, anycast and multicast routes carry only the destination,
+table, priority, preferred source, gateway, output interface, metrics and, for
+IPv6, preference and cache information: all represented or ignored above.
+**Nothing was added.** The cause on that host is for the next run to name.
+
+| Attribute | Decision: partial because |
+| --- | --- |
+| `RTA_MULTIPATH`, `RTA_NH_ID` | the gateways, interfaces or a blackhole are outside the record |
+| `RTA_VIA` | the gateway is of another family |
+| `RTA_ENCAP`, `RTA_ENCAP_TYPE` | encapsulation can make this host consume or rewrite a packet of a route that is not `local` (seg6local, ILA) |
+| `RTA_NEWDST` | it rewrites the destination label |
+| `RTA_SRC`, `RTA_IIF`, `RTA_MARK`, `RTA_UID`, `RTA_IP_PROTO`, `RTA_SPORT`, `RTA_DPORT`, `RTA_FLOWLABEL` | selectors, or a route lookup's echo of its request; not on a dumped route |
+| `RTA_FLOW` (realm) | a classification tag that does not change delivery, but never on a route unless configured, and foreign rules can match it |
+| `RTA_TTL_PROPAGATE`, `RTA_MFC_STATS`, `RTA_PAD` | MPLS, multicast forwarding and padding: not on these dumps |
+| anything else | unknown |
+
 ## Testing Decisions
 
 - The primary seam is `HostDiscovery::collect` with injected source boundaries.

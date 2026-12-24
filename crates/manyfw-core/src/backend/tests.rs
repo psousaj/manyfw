@@ -5110,3 +5110,82 @@ fn network_ids_change_the_input_fingerprint_and_nothing_emitted() {
     }
     assert_eq!(compared, 7);
 }
+
+/// A refusal for incomplete host data names what is incomplete: the
+/// limitation kinds and what the reader saw, never just the dimension.
+#[test]
+fn an_incomplete_host_dimension_refusal_names_the_kind_and_trigger() {
+    use crate::host::{
+        CollectionOutcome, Completeness, DiagnosticCode, Dimension, DiscoveryDiagnostic, Limitation,
+    };
+    let refusal = |limitation: Limitation, messages: &[String]| {
+        let mut input = input(CapabilityState::Supported);
+        let mut host = input.observation.host();
+        host.routes.completeness = Completeness::Partial;
+        host.routes.outcome = CollectionOutcome::Partial;
+        host.routes.limitations = vec![
+            Limitation::CurrentNamespaceOnly,
+            Limitation::PolicyRoutingIncomplete,
+            limitation,
+        ];
+        for message in messages {
+            host.diagnostics.push(DiscoveryDiagnostic {
+                code: DiagnosticCode::CollectionError,
+                message: message.clone(),
+                dimension: Dimension::Routes,
+            });
+        }
+        host.diagnostics.push(DiscoveryDiagnostic {
+            code: DiagnosticCode::CollectionError,
+            message: "about listeners".into(),
+            dimension: Dimension::Listeners,
+        });
+        input.observation =
+            crate::snapshot::ObservationSnapshot::compose(input.observation.docker(), host);
+        let PlanApplicability::Blocked { reasons } = Planner::plan(&input).applicability else {
+            panic!("incomplete routes must block");
+        };
+        reasons
+            .into_iter()
+            .find_map(|reason| match reason {
+                BlockReason::ObservationIncomplete { detail } if detail.starts_with("host ") => {
+                    Some(detail)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    for kind in [
+        Limitation::UnsupportedDimension,
+        Limitation::MalformedSource,
+        Limitation::NetlinkUnavailable,
+        Limitation::CollectionInterrupted,
+        Limitation::SourceDivergence,
+        Limitation::TemporalInconsistency,
+        Limitation::PermissionDenied,
+        Limitation::NamespaceNotVerified,
+        Limitation::ProcfsUnavailable,
+    ] {
+        let detail = refusal(kind.clone(), &[]);
+        assert_eq!(
+            detail,
+            format!("host routes observation is incomplete or unavailable (limitations: {kind:?})")
+        );
+    }
+    assert_eq!(
+        refusal(
+            Limitation::UnsupportedDimension,
+            &[
+                "route 198.51.100.0/24 table 254 type Unicast (IPv4): attribute RTA_NH_ID (30)"
+                    .into()
+            ]
+        ),
+        "host routes observation is incomplete or unavailable (limitations: UnsupportedDimension; route 198.51.100.0/24 table 254 type Unicast (IPv4): attribute RTA_NH_ID (30))"
+    );
+    let long = (0..40)
+        .map(|index| format!("route {index} {}", "y".repeat(200)))
+        .collect::<Vec<_>>();
+    let detail = refusal(Limitation::UnsupportedDimension, &long);
+    assert!(detail.len() <= 1100, "{}", detail.len());
+    assert!(detail.ends_with("...)"), "{detail}");
+}

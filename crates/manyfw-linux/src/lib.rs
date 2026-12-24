@@ -27,6 +27,8 @@ pub(crate) struct SourceDump<T> {
     pub records: Vec<T>,
     pub partial: bool,
     pub limitations: Vec<Limitation>,
+    /// Why the dump is partial, for diagnostics only.
+    pub details: Vec<String>,
     pub interval: CollectionInterval,
 }
 
@@ -45,50 +47,58 @@ struct RtnetlinkKernelSource;
 impl LinuxKernelSource for RtnetlinkKernelSource {
     fn interfaces(&self) -> Result<host::SourceData<NetworkInterface>, HostSourceError> {
         let dump = netlink::interfaces()?;
-        Ok(source_data(
+        let mut data = source_data(
             dump.records,
             "rtnetlink",
             "RTM_GETLINK",
             dump.partial,
             dump.limitations,
             dump.interval,
-        ))
+        );
+        data.details = dump.details;
+        Ok(data)
     }
 
     fn addresses(&self) -> Result<host::SourceData<InterfaceAddress>, HostSourceError> {
         let dump = netlink::addresses()?;
-        Ok(source_data(
+        let mut data = source_data(
             dump.records,
             "rtnetlink",
             "RTM_GETADDR",
             dump.partial,
             dump.limitations,
             dump.interval,
-        ))
+        );
+        data.details = dump.details;
+        Ok(data)
     }
 
     fn listeners(&self) -> Result<host::SourceData<SocketListener>, HostSourceError> {
         let dump = netlink::listeners()?;
-        Ok(source_data(
+        let mut data = source_data(
             dump.records,
             "sock_diag",
             "INET_DIAG dump for TCP/UDP IPv4/IPv6 sockets",
             dump.partial,
             dump.limitations,
             dump.interval,
-        ))
+        );
+        data.details = dump.details;
+        Ok(data)
     }
 
     fn routes(&self) -> Result<host::SourceData<NetworkRoute>, HostSourceError> {
         let dump = netlink::routes()?;
-        Ok(source_data(
+        let mut data = source_data(
             dump.records,
             "rtnetlink",
             "RTM_GETROUTE IPv4/IPv6",
             dump.partial,
             dump.limitations,
             dump.interval,
-        ))
+        );
+        data.details = dump.details;
+        Ok(data)
     }
 }
 
@@ -156,6 +166,10 @@ impl InterfaceSource for LinuxInterfaceSource {
                     }
                 })?;
                 fallback.partial = true;
+                fallback.details.push(format!(
+                    "RTM_GETLINK failed: {}",
+                    netlink::describe_error(&error)
+                ));
                 fallback
                     .limitations
                     .extend(fallback_limitations(error, Limitation::NetlinkUnavailable));
@@ -189,6 +203,10 @@ impl AddressSource for LinuxAddressSource {
                     }
                 })?;
                 fallback.partial = true;
+                fallback.details.push(format!(
+                    "RTM_GETADDR failed: {}",
+                    netlink::describe_error(&error)
+                ));
                 fallback
                     .limitations
                     .extend(fallback_limitations(error, Limitation::NetlinkUnavailable));
@@ -255,6 +273,10 @@ impl RouteSource for LinuxRouteSource {
                             fallback: Box::new(fallback),
                         })?;
                 fallback.partial = true;
+                fallback.details.push(format!(
+                    "RTM_GETROUTE failed: {}",
+                    netlink::describe_error(&error)
+                ));
                 fallback
                     .limitations
                     .extend(fallback_limitations(error, Limitation::NetlinkUnavailable));
@@ -583,6 +605,7 @@ pub(crate) fn source_data<T>(
         alternative_provenance: Vec::new(),
         divergent: false,
         partial,
+        details: Vec::new(),
     }
 }
 

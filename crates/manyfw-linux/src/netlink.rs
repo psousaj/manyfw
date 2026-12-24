@@ -1,9 +1,9 @@
-use futures_util::StreamExt;
 use manyfw_core::host::{
     AddressScope, CollectionInterval, HostSourceError, InterfaceAddress, InterfaceState, IpFamily,
     Limitation, NetworkInterface, NetworkRoute, RouteType, SocketListener, SocketOwner,
     TransportProtocol,
 };
+use netlink_packet_core::Nla as _;
 use netlink_packet_core_v07::{
     NLM_F_DUMP, NLM_F_REQUEST, NetlinkHeader, NetlinkMessage, NetlinkPayload,
 };
@@ -18,23 +18,50 @@ use netlink_packet_sock_diag::{
     constants::{AF_INET, AF_INET6, IPPROTO_TCP, IPPROTO_UDP, TCP_LISTEN},
     inet::{ExtensionFlags, InetRequest, InetResponseHeader, SocketId, StateFlags},
 };
-use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_SOCK_DIAG};
-use rtnetlink::{Handle, RouteMessageBuilder, new_connection, packet_core as route_netlink};
+use netlink_sys::{
+    Socket, SocketAddr,
+    protocols::{NETLINK_ROUTE, NETLINK_SOCK_DIAG},
+};
+use rtnetlink::{RouteMessageBuilder, packet_core as route_netlink};
 use std::{
     collections::BTreeMap,
-    future::Future,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
-use tokio::runtime::Builder;
 
 use crate::management::TcpSocket;
 use crate::{SourceDump, now_millis};
 
-pub(crate) fn interfaces() -> Result<SourceDump<NetworkInterface>, HostSourceError> {
-    let ((records, partial), interval) =
-        run_rtnetlink(|handle| async move { map_links(dump_links(handle).await?) })?;
-    Ok(SourceDump {
+/// The most details one dump names, so a host full of one unusual route
+/// cannot flood an observation or a refusal.
+const MAX_DETAILS: usize = 8;
+
+fn bound_details(details: &mut Vec<String>) {
+    if details.len() > MAX_DETAILS {
+        let hidden = details.len() - MAX_DETAILS;
+        details.truncate(MAX_DETAILS);
+        details.push(format!("{hidden} more not shown"));
+    }
+}
+
+/// What failed, for a diagnostic.
+pub(crate) fn describe_error(error: &HostSourceError) -> String {
+    match error {
+        HostSourceError::Unavailable => "unavailable".into(),
+        HostSourceError::PermissionDenied => "permission denied".into(),
+        HostSourceError::Interrupted => "interrupted".into(),
+        HostSourceError::Malformed(reason) | HostSourceError::Other(reason) => reason.clone(),
+        HostSourceError::SourcesFailed { fallback, .. } => describe_error(fallback),
+    }
+}
+
+fn record_dump<T>(
+    records: Vec<T>,
+    partial: bool,
+    detail: &str,
+    interval: CollectionInterval,
+) -> SourceDump<T> {
+    SourceDump {
         records,
         partial,
         limitations: if partial {
@@ -42,17 +69,30 @@ pub(crate) fn interfaces() -> Result<SourceDump<NetworkInterface>, HostSourceErr
         } else {
             Vec::new()
         },
+        details: if partial {
+            vec![detail.into()]
+        } else {
+            Vec::new()
+        },
         interval,
-    })
+    }
+}
+
+pub(crate) fn interfaces() -> Result<SourceDump<NetworkInterface>, HostSourceError> {
+    let ((records, partial), interval) = timed(|| map_links(dump_links()?))?;
+    Ok(record_dump(
+        records,
+        partial,
+        "a link record had no name or no index",
+        interval,
+    ))
 }
 
 pub(crate) fn addresses() -> Result<SourceDump<InterfaceAddress>, HostSourceError> {
-    let ((records, partial), interval) = run_rtnetlink(|handle| async move {
-        let links = dump_links(handle.clone()).await?;
-        let names = interface_names(&links);
+    let ((records, partial), interval) = timed(|| {
+        let names = interface_names(&dump_links()?);
         let request = RouteNetlinkMessage::GetAddress(Default::default());
-        let messages = dump(handle, request)
-            .await?
+        let messages = dump(request)?
             .into_iter()
             .map(|reply| match reply {
                 RouteNetlinkMessage::NewAddress(message) => Ok(message),
@@ -61,46 +101,45 @@ pub(crate) fn addresses() -> Result<SourceDump<InterfaceAddress>, HostSourceErro
             .collect::<Result<Vec<_>, _>>()?;
         Ok(map_addresses(messages, &names))
     })?;
-    Ok(SourceDump {
+    Ok(record_dump(
         records,
         partial,
-        limitations: if partial {
-            vec![Limitation::MalformedSource]
-        } else {
-            Vec::new()
-        },
+        "an address record had no address, an unknown family or scope, an invalid prefix, or no interface",
         interval,
-    })
+    ))
 }
 
 pub(crate) fn routes() -> Result<SourceDump<NetworkRoute>, HostSourceError> {
-    let ((routes, limitations), interval) = run_rtnetlink(|handle| async move {
-        let names = interface_names(&dump_links(handle.clone()).await?);
+    let ((routes, limitations, details), interval) = timed(|| {
+        let names = interface_names(&dump_links()?);
         let mut routes = Vec::new();
         let mut completed_families = 0;
         let mut limitations = Vec::new();
+        let mut details = Vec::new();
         let mut first_error = None;
 
-        for request in [
-            RouteMessageBuilder::<Ipv4Addr>::new().build(),
-            RouteMessageBuilder::<Ipv6Addr>::new().build(),
+        for (family, request) in [
+            ("IPv4", RouteMessageBuilder::<Ipv4Addr>::new().build()),
+            ("IPv6", RouteMessageBuilder::<Ipv6Addr>::new().build()),
         ] {
             let mut family_records = Vec::new();
             let mut family_error = None;
-            match dump_routes(handle.clone(), request).await {
+            match dump_routes(request) {
                 Ok(messages) => {
                     for message in messages {
                         match map_route(message, &names) {
-                            Ok((route, incomplete)) => {
-                                if incomplete {
+                            Ok((route, gaps)) => {
+                                if !gaps.is_empty() {
                                     limitations.push(Limitation::UnsupportedDimension);
+                                    details.push(route_detail(&route, &gaps));
                                 }
                                 family_records.push(route);
                             }
-                            Err(_) => {
-                                family_error = Some(HostSourceError::Malformed(
-                                    "malformed route record".into(),
-                                ));
+                            Err(error) => {
+                                family_error = Some(HostSourceError::Malformed(format!(
+                                    "malformed route record: {}",
+                                    describe_error(&error)
+                                )));
                                 break;
                             }
                         }
@@ -109,11 +148,16 @@ pub(crate) fn routes() -> Result<SourceDump<NetworkRoute>, HostSourceError> {
                 Err(error) => family_error = Some(error),
             }
             if let Some(error) = family_error {
-                limitations.push(if matches!(&error, HostSourceError::Malformed(_)) {
-                    Limitation::MalformedSource
-                } else {
-                    Limitation::NetlinkUnavailable
+                limitations.push(match &error {
+                    HostSourceError::Malformed(_) => Limitation::MalformedSource,
+                    HostSourceError::Interrupted => Limitation::CollectionInterrupted,
+                    _ => Limitation::NetlinkUnavailable,
                 });
+                // Ahead of the per-route details, which may be bounded away.
+                details.insert(
+                    0,
+                    format!("{family} route dump failed: {}", describe_error(&error)),
+                );
                 first_error.get_or_insert(error);
             } else {
                 completed_families += 1;
@@ -129,15 +173,35 @@ pub(crate) fn routes() -> Result<SourceDump<NetworkRoute>, HostSourceError> {
         }
         limitations.sort();
         limitations.dedup();
-        Ok((routes, limitations))
+        bound_details(&mut details);
+        Ok((routes, limitations, details))
     })?;
     let partial = !limitations.is_empty();
     Ok(SourceDump {
         records: routes,
         partial,
         limitations,
+        details,
         interval,
     })
+}
+
+/// Which route a gap is about, and why the record cannot state it.
+fn route_detail(route: &NetworkRoute, gaps: &[String]) -> String {
+    let family = match route.family {
+        IpFamily::Ipv4 => "IPv4",
+        IpFamily::Ipv6 => "IPv6",
+    };
+    let table = route
+        .table
+        .map_or_else(|| "unspecified".into(), |table| table.to_string());
+    format!(
+        "route {}/{} table {table} type {:?} ({family}): {}",
+        route.destination,
+        route.prefix_length,
+        route.route_type,
+        gaps.join(", ")
+    )
 }
 
 /// What one route says about this host's local sources.
@@ -163,13 +227,13 @@ pub(crate) type LocalRouteDump = Result<Vec<LocalRouteFact>, String>;
 /// deliver locally. Unlike [`routes`], an attribute that does not decide
 /// that never makes a family unknown.
 pub(crate) fn local_routes() -> Result<[LocalRouteDump; 2], HostSourceError> {
-    let (dumps, _) = run_rtnetlink(|handle| async move {
+    let (dumps, _) = timed(|| {
         let mut dumps = Vec::new();
         for request in [
             RouteMessageBuilder::<Ipv4Addr>::new().build(),
             RouteMessageBuilder::<Ipv6Addr>::new().build(),
         ] {
-            let dump = match dump_routes(handle.clone(), request).await {
+            let dump = match dump_routes(request) {
                 Ok(messages) => messages.iter().map(local_route_fact).collect(),
                 Err(error) => Err(format!("the route dump failed: {error:?}")),
             };
@@ -286,6 +350,9 @@ pub(crate) fn listeners() -> Result<SourceDump<SocketListener>, HostSourceError>
         } else {
             Vec::new()
         },
+        details: first_error
+            .map(|error| vec![format!("a socket dump failed: {}", describe_error(&error))])
+            .unwrap_or_default(),
         interval: CollectionInterval {
             started_at,
             finished_at,
@@ -293,10 +360,9 @@ pub(crate) fn listeners() -> Result<SourceDump<SocketListener>, HostSourceError>
     })
 }
 
-async fn dump_links(handle: Handle) -> Result<Vec<LinkMessage>, HostSourceError> {
+fn dump_links() -> Result<Vec<LinkMessage>, HostSourceError> {
     let request = RouteNetlinkMessage::GetLink(Default::default());
-    dump(handle, request)
-        .await?
+    dump(request)?
         .into_iter()
         .map(|reply| match reply {
             RouteNetlinkMessage::NewLink(message) => Ok(message),
@@ -305,12 +371,10 @@ async fn dump_links(handle: Handle) -> Result<Vec<LinkMessage>, HostSourceError>
         .collect()
 }
 
-async fn dump_routes(
-    handle: Handle,
+fn dump_routes(
     request: netlink_packet_route::route::RouteMessage,
 ) -> Result<Vec<netlink_packet_route::route::RouteMessage>, HostSourceError> {
-    dump(handle, RouteNetlinkMessage::GetRoute(request))
-        .await?
+    dump(RouteNetlinkMessage::GetRoute(request))?
         .into_iter()
         .map(|reply| match reply {
             RouteNetlinkMessage::NewRoute(message) => Ok(message),
@@ -327,27 +391,112 @@ fn unexpected_reply() -> HostSourceError {
 const DUMP_ATTEMPTS: u32 = 3;
 
 /// A complete and consistent rtnetlink dump. The kernel marks one that a
-/// concurrent change made inconsistent with `NLM_F_DUMP_INTR`, which
-/// rtnetlink's own dump streams drop, so the replies are read with their
-/// headers. A dump still interrupted on the last attempt is a failure.
-async fn dump(
-    mut handle: Handle,
-    request: RouteNetlinkMessage,
-) -> Result<Vec<RouteNetlinkMessage>, HostSourceError> {
+/// concurrent change made inconsistent with `NLM_F_DUMP_INTR`, so the
+/// replies are read with their headers. A dump still interrupted on the last
+/// attempt is a failure.
+fn dump(request: RouteNetlinkMessage) -> Result<Vec<RouteNetlinkMessage>, HostSourceError> {
     let mut attempt = 1;
     loop {
-        let mut message = route_netlink::NetlinkMessage::from(request.clone());
-        message.header.flags = route_netlink::NLM_F_REQUEST | route_netlink::NLM_F_DUMP;
-        let replies = handle
-            .request(message)
-            .map_err(|_| HostSourceError::Other("Netlink request failed".into()))?
-            .collect()
-            .await;
-        match dump_replies(replies) {
+        match dump_once(request.clone()).and_then(dump_replies) {
             Err(HostSourceError::Interrupted) if attempt < DUMP_ATTEMPTS => attempt += 1,
             result => return result,
         }
     }
+}
+
+/// One dump's replies off a socket of this process. It does not go through
+/// netlink-proto (rtnetlink's connection), which logs and drops a message it
+/// cannot decode and still delivers the `Done`: a lost route, address or
+/// link would then read as a complete dump.
+fn dump_once(
+    request: RouteNetlinkMessage,
+) -> Result<Vec<route_netlink::NetlinkMessage<RouteNetlinkMessage>>, HostSourceError> {
+    const SEQUENCE: u32 = 1;
+    let mut socket = Socket::new(NETLINK_ROUTE).map_err(map_io_error)?;
+    socket.bind_auto().map_err(map_io_error)?;
+    socket
+        .connect(&SocketAddr::new(0, 0))
+        .map_err(map_io_error)?;
+    let mut message = route_netlink::NetlinkMessage::from(request);
+    message.header.flags = route_netlink::NLM_F_REQUEST | route_netlink::NLM_F_DUMP;
+    message.header.sequence_number = SEQUENCE;
+    message.finalize();
+    let mut buffer = vec![0; message.buffer_len()];
+    message.serialize(&mut buffer);
+    socket.send(&buffer, 0).map_err(map_io_error)?;
+
+    let mut replies = Vec::new();
+    loop {
+        // Sized from a peek, so a long datagram is never cut short.
+        let (datagram, sender) = socket.recv_from_full().map_err(|error| {
+            if error.raw_os_error() == Some(libc::ENOBUFS) {
+                HostSourceError::Interrupted
+            } else {
+                map_io_error(error)
+            }
+        })?;
+        // Only the kernel answers a dump.
+        if sender.port_number() != 0 {
+            continue;
+        }
+        if datagram.is_empty() {
+            return Err(HostSourceError::Interrupted);
+        }
+        if decode_datagram(&datagram, SEQUENCE, &mut replies)? {
+            return Ok(replies);
+        }
+    }
+}
+
+/// Appends one datagram's messages, `true` once the reply is complete
+/// (`Done` or an error). Anything that cannot be read in full fails: the
+/// dump it belongs to is missing something.
+fn decode_datagram(
+    datagram: &[u8],
+    sequence: u32,
+    replies: &mut Vec<route_netlink::NetlinkMessage<RouteNetlinkMessage>>,
+) -> Result<bool, HostSourceError> {
+    use route_netlink::NetlinkPayload;
+    let mut offset = 0;
+    while offset < datagram.len() {
+        let rest = &datagram[offset..];
+        let message = route_netlink::NetlinkMessage::<RouteNetlinkMessage>::deserialize(rest)
+            .map_err(|error| {
+                let message_type = rest
+                    .get(4..6)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .map_or_else(
+                        || "unreadable".into(),
+                        |bytes| u16::from_ne_bytes(bytes).to_string(),
+                    );
+                let reason = error.to_string().chars().take(120).collect::<String>();
+                HostSourceError::Malformed(format!(
+                    "netlink message type {message_type} could not be decoded: {reason}"
+                ))
+            })?;
+        if message.header.sequence_number != sequence {
+            return Err(HostSourceError::Malformed(format!(
+                "a netlink reply with sequence number {} answers no request",
+                message.header.sequence_number
+            )));
+        }
+        let length = message.header.length as usize;
+        if length < 16 || length > rest.len() {
+            return Err(HostSourceError::Malformed(format!(
+                "netlink message of invalid length {length} could not be decoded"
+            )));
+        }
+        let complete = matches!(
+            message.payload,
+            NetlinkPayload::Done(_) | NetlinkPayload::Error(_)
+        );
+        replies.push(message);
+        if complete {
+            return Ok(true);
+        }
+        offset += length.next_multiple_of(4);
+    }
+    Ok(false)
 }
 
 /// The objects of one dump's replies, which must end with its `Done`.
@@ -521,7 +670,7 @@ fn map_addresses(
 pub(crate) fn map_route(
     message: netlink_packet_route::route::RouteMessage,
     names: &BTreeMap<u32, String>,
-) -> Result<(NetworkRoute, bool), HostSourceError> {
+) -> Result<(NetworkRoute, Vec<String>), HostSourceError> {
     let family = match message.header.address_family {
         AddressFamily::Inet => IpFamily::Ipv4,
         AddressFamily::Inet6 => IpFamily::Ipv6,
@@ -536,9 +685,19 @@ pub(crate) fn map_route(
     let mut interface_index = None;
     let mut table = (message.header.table != 0).then_some(u32::from(message.header.table));
     let mut metric = None;
+    // What the record cannot state; any entry marks the route partial.
+    let mut gaps = Vec::new();
     // A TOS selector or a source prefix (source-specific routing) limits
     // which packets the route applies to; `NetworkRoute` cannot state it.
-    let mut partial = message.header.tos != 0 || message.header.source_prefix_length != 0;
+    if message.header.tos != 0 {
+        gaps.push(format!("type of service {:#x}", message.header.tos));
+    }
+    if message.header.source_prefix_length != 0 {
+        gaps.push(format!(
+            "source prefix length {}",
+            message.header.source_prefix_length
+        ));
+    }
     for attribute in message.attributes {
         match attribute {
             RouteAttribute::Destination(value) => {
@@ -551,11 +710,13 @@ pub(crate) fn map_route(
             }
             RouteAttribute::Gateway(value) => {
                 gateway = route_address(&value);
-                partial |= gateway.is_none();
+                if gateway.is_none() {
+                    gaps.push("unreadable gateway (RTA_GATEWAY)".into());
+                }
             }
             RouteAttribute::Oif(value) => {
                 if value == 0 {
-                    partial = true;
+                    gaps.push("output interface index 0".into());
                 } else {
                     interface_index = Some(value);
                 }
@@ -581,8 +742,15 @@ pub(crate) fn map_route(
             // (multipath next hops, next-hop objects, a gateway of another
             // family, encapsulation, MPLS, a source prefix) or is a route-get
             // selector, a realm, multicast-forwarding statistics, or unknown:
-            // the record is kept and its dimension marked partial.
-            _ => partial = true,
+            // the record is kept and its dimension marked partial. None of
+            // them is on an ordinary route's dump. Encapsulation stays here
+            // for a further reason: it can make this host consume a packet of
+            // a route that is not of type local (seg6local, ILA).
+            other => gaps.push(format!(
+                "attribute {} ({})",
+                route_attribute_name(other.kind()),
+                other.kind()
+            )),
         }
     }
     let destination = destination.unwrap_or(match family {
@@ -600,8 +768,8 @@ pub(crate) fn map_route(
         KernelRouteType::Prohibit => RouteType::Prohibit,
         KernelRouteType::Throw => RouteType::Throw,
         // `unspec`, `nat`, `xresolve`, or a type this reader does not know.
-        _ => {
-            partial = true;
+        other => {
+            gaps.push(format!("unclassified route type {other:?}"));
             RouteType::Other
         }
     };
@@ -618,8 +786,50 @@ pub(crate) fn map_route(
             metric,
             route_type,
         },
-        partial,
+        gaps,
     ))
+}
+
+/// The `rtnetlink.h` name of a route attribute number.
+fn route_attribute_name(kind: u16) -> &'static str {
+    const NAMES: [&str; 32] = [
+        "RTA_UNSPEC",
+        "RTA_DST",
+        "RTA_SRC",
+        "RTA_IIF",
+        "RTA_OIF",
+        "RTA_GATEWAY",
+        "RTA_PRIORITY",
+        "RTA_PREFSRC",
+        "RTA_METRICS",
+        "RTA_MULTIPATH",
+        "RTA_PROTOINFO",
+        "RTA_FLOW",
+        "RTA_CACHEINFO",
+        "RTA_SESSION",
+        "RTA_MP_ALGO",
+        "RTA_TABLE",
+        "RTA_MARK",
+        "RTA_MFC_STATS",
+        "RTA_VIA",
+        "RTA_NEWDST",
+        "RTA_PREF",
+        "RTA_ENCAP_TYPE",
+        "RTA_ENCAP",
+        "RTA_EXPIRES",
+        "RTA_PAD",
+        "RTA_UID",
+        "RTA_TTL_PROPAGATE",
+        "RTA_IP_PROTO",
+        "RTA_SPORT",
+        "RTA_DPORT",
+        "RTA_NH_ID",
+        "RTA_FLOWLABEL",
+    ];
+    NAMES
+        .get(usize::from(kind))
+        .copied()
+        .unwrap_or("RTA_UNKNOWN")
 }
 
 fn route_address(address: &RouteAddress) -> Option<IpAddr> {
@@ -828,23 +1038,11 @@ fn map_errno(code: i32) -> HostSourceError {
     map_io_error(io::Error::from_raw_os_error(errno))
 }
 
-fn run_rtnetlink<T, F, Fut>(query: F) -> Result<(T, CollectionInterval), HostSourceError>
-where
-    F: FnOnce(Handle) -> Fut,
-    Fut: Future<Output = Result<T, HostSourceError>>,
-{
+fn timed<T>(
+    query: impl FnOnce() -> Result<T, HostSourceError>,
+) -> Result<(T, CollectionInterval), HostSourceError> {
     let started_at = now_millis();
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(map_io_error)?;
-    let (mut connection, handle, _) = runtime
-        .block_on(async { new_connection() })
-        .map_err(map_io_error)?;
-    // `dump` reads each dump's `Done`; rtnetlink's own streams would fail on it.
-    connection.set_forward_done(true);
-    runtime.spawn(connection);
-    let result = runtime.block_on(query(handle))?;
+    let result = query()?;
     Ok((
         result,
         CollectionInterval {

@@ -454,3 +454,103 @@ fn a_v1_input_zone_source_with_exact_interfaces_is_planned_on_the_input_probe() 
         manyfw_core::backend::CapabilityState::Unknown
     );
 }
+
+/// An Alpine host with no iptables installed at all.
+fn without_iptables(listing: &serde_json::Value) -> manyfw_linux::CapturedFirewall {
+    let mut captured = captured_listing(listing);
+    for program in ["iptables-save", "ip6tables-save", "iptables", "ip6tables"] {
+        captured.outputs.remove(program);
+    }
+    captured.set_xtables_tools_absent(true);
+    captured
+}
+
+/// ADR-0007 D9 end to end: a host without iptables is plannable; one that may
+/// still hold xtables rules is not.
+#[test]
+fn a_host_without_iptables_is_plannable_unless_xtables_rules_may_exist() {
+    let bare = json!({"nftables": [{"metainfo": {"version": "1.1.3"}}]});
+    let observed = plan_policy(&Fake::new(without_iptables(&bare)), policy()).unwrap();
+    assert!(
+        observed.refusal_reasons().is_empty(),
+        "{:?}",
+        observed.refusal_reasons()
+    );
+    assert!(
+        !observed
+            .plan
+            .unknowns
+            .iter()
+            .any(|text| text.contains("iptables address family"))
+    );
+
+    // Not proven absent: the refusal of the first hosted KVM run.
+    let mut unproven = without_iptables(&bare);
+    unproven.set_xtables_tools_absent(false);
+    let observed = plan_policy(&Fake::new(unproven), policy()).unwrap();
+    assert!(
+        observed
+            .plan
+            .unknowns
+            .iter()
+            .any(|text| text == "neither iptables address family was completely observed")
+    );
+    assert!(!observed.refusal_reasons().is_empty());
+
+    // Rules iptables-nft left behind: unknown, as without a dump.
+    let leftover = json!({"nftables": [
+        {"metainfo": {"version": "1.1.3"}},
+        {"table": {"family": "ip", "name": "filter"}},
+        {"chain": {"family": "ip", "table": "filter", "name": "INPUT", "type": "filter", "hook": "input", "prio": 0, "policy": "accept"}},
+        {"rule": {"family": "ip", "table": "filter", "chain": "INPUT", "handle": 2,
+                  "expr": [{"xt": {"type": "match", "name": "conntrack"}}, {"drop": null}]}}
+    ]});
+    let observed = plan_policy(&Fake::new(without_iptables(&leftover)), policy()).unwrap();
+    let reasons = format!("{:?}", observed.refusal_reasons());
+    assert!(
+        reasons.contains("may conflict with foreign rule"),
+        "{reasons}"
+    );
+}
+
+/// The real captures of UFW, firewalld and a hand-written drop chain: each is
+/// refused with its owner reason and the plain-words reason.
+#[test]
+fn captured_foreign_input_chains_are_refused_in_plain_words() {
+    use super::tests::{SHAPES, captured_shape};
+    for (name, resource, manager) in [
+        ("ufw-with-docker-iptables", "filter/INPUT", "ufw"),
+        (
+            "firewalld-with-docker-iptables",
+            "firewalld/filter_INPUT",
+            "firewalld",
+        ),
+        (
+            "foreign-input-drop",
+            "issue55_foreign/input",
+            "unrecognized manager",
+        ),
+    ] {
+        let shape = SHAPES.iter().find(|shape| shape.name == name).unwrap();
+        let observed = plan_policy(&Fake::new(captured_shape(shape)), policy()).unwrap();
+        let reasons = observed.refusal_reasons().join("; ");
+        assert!(
+            reasons.contains(&format!(
+                "Ownership {{ resource: \"{resource}\", owner: Unknown }}"
+            )),
+            "{name}: {reasons}"
+        );
+        assert!(
+            reasons
+                .contains("one-step Apply is not supported beside another manager's INPUT chain ("),
+            "{name}: {reasons}"
+        );
+        assert!(
+            reasons.contains(&format!("{manager}: {resource}")),
+            "{name}: {reasons}"
+        );
+    }
+    // No foreign INPUT chain, no such reason.
+    let observed = plan_policy(&bare_fake(), policy()).unwrap();
+    assert!(observed.refusal_reasons().is_empty());
+}

@@ -4239,3 +4239,257 @@ fn only_a_missing_program_is_unavailable_and_other_spawn_errors_limit_the_family
     ));
     assert!(!missing.contains_key(&(BackendKind::Nftables, AddressFamily::Ipv6)));
 }
+
+/// A host without iptables: both `-save` reads answer `v4` and `v6`
+/// (usually "unavailable"), nft answers `listing`, and the legacy table
+/// names and the fixed-location probe answer as given.
+struct NoIptablesRunner {
+    listing: &'static str,
+    v4: FirewallObservationError,
+    v6: FirewallObservationError,
+    legacy: Result<Option<Vec<String>>, FirewallObservationError>,
+    tools_absent: bool,
+}
+
+impl NoIptablesRunner {
+    fn alpine() -> Self {
+        Self {
+            listing: r#"{"nftables":[]}"#,
+            v4: FirewallObservationError::Unavailable {
+                program: "iptables-save",
+            },
+            v6: FirewallObservationError::Unavailable {
+                program: "ip6tables-save",
+            },
+            legacy: Ok(None),
+            tools_absent: true,
+        }
+    }
+}
+
+impl ReadOnlyRunner for NoIptablesRunner {
+    fn run(
+        &self,
+        program: &'static str,
+        args: &[&str],
+    ) -> Result<Vec<u8>, FirewallObservationError> {
+        match (program, args) {
+            ("nft", ["-j", "list", "ruleset"]) => Ok(self.listing.as_bytes().to_vec()),
+            ("nft", ["--version"]) => Ok(b"nftables v1.1.3".to_vec()),
+            ("iptables-save", ["-c"]) => Err(self.v4.clone()),
+            ("ip6tables-save", ["-c"]) => Err(self.v6.clone()),
+            _ => Err(FirewallObservationError::Unavailable { program }),
+        }
+    }
+
+    fn kernel_release(&self) -> Result<String, FirewallObservationError> {
+        Ok("6.12.0-test".into())
+    }
+
+    fn legacy_table_names(
+        &self,
+        _family: AddressFamily,
+    ) -> Result<Option<Vec<String>>, FirewallObservationError> {
+        self.legacy.clone()
+    }
+
+    fn xtables_tools_absent(&self) -> bool {
+        self.tools_absent
+    }
+}
+
+const NEITHER_IPTABLES: &str = "neither iptables address family was completely observed";
+
+/// ADR-0007 D9: a frontend that is not installed has no rules to show and
+/// limits nothing, both families included, when nothing else says xtables is
+/// in use.
+#[test]
+fn a_host_without_iptables_is_a_complete_observation() {
+    for legacy in [Ok(None), Ok(Some(Vec::new()))] {
+        let set = observe_with(&NoIptablesRunner {
+            legacy,
+            ..NoIptablesRunner::alpine()
+        });
+        assert_eq!(set.complete, CapabilityState::Supported);
+        assert_eq!(
+            set.limitations,
+            vec![NFTABLES_OWNERSHIP_LIMITATION.to_owned()]
+        );
+        assert_eq!(set.observations.len(), 1);
+        assert_eq!(set.observations[0].backend, BackendKind::Nftables);
+        for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+            assert!(
+                !set.family_limitations
+                    .contains_key(&(BackendKind::Nftables, family))
+            );
+            // Nothing claims an iptables family was observed.
+            assert_eq!(
+                set.family_completeness[&(BackendKind::Iptables, family)],
+                CapabilityState::Unknown
+            );
+        }
+    }
+}
+
+/// Anything short of proven absence keeps the observation blocked.
+#[test]
+fn a_host_that_may_have_xtables_stays_blocked() {
+    let blocked = |runner: NoIptablesRunner, label: &str| {
+        let set = observe_with(&runner);
+        assert_eq!(set.complete, CapabilityState::Unknown, "{label}");
+        assert!(
+            set.limitations.iter().any(|text| text == NEITHER_IPTABLES),
+            "{label}: {:?}",
+            set.limitations
+        );
+        set
+    };
+    // One family absent, the other one failed or denied.
+    for failed in [
+        FirewallObservationError::PermissionDenied,
+        FirewallObservationError::Failed {
+            program: "ip6tables-save",
+            code: Some(1),
+        },
+    ] {
+        blocked(
+            NoIptablesRunner {
+                v6: failed.clone(),
+                ..NoIptablesRunner::alpine()
+            },
+            "one failed (IPv6)",
+        );
+        blocked(
+            NoIptablesRunner {
+                v4: failed,
+                ..NoIptablesRunner::alpine()
+            },
+            "one failed (IPv4)",
+        );
+    }
+    // The tools are not on PATH but not proven absent.
+    blocked(
+        NoIptablesRunner {
+            tools_absent: false,
+            ..NoIptablesRunner::alpine()
+        },
+        "installed outside PATH",
+    );
+    // Active legacy tables, and an unreadable table-names file.
+    for legacy in [
+        Ok(Some(vec!["filter".to_owned()])),
+        Err(FirewallObservationError::PermissionDenied),
+        Err(FirewallObservationError::Unavailable {
+            program: "/proc/net/ip_tables_names",
+        }),
+    ] {
+        blocked(
+            NoIptablesRunner {
+                legacy,
+                ..NoIptablesRunner::alpine()
+            },
+            "legacy",
+        );
+    }
+    // iptables-nft rules left in the kernel, whose xtables parameters no
+    // dump can give: in a rule of any table and depth.
+    for listing in [
+        r#"{"nftables":[
+            {"table":{"family":"ip","name":"filter"}},
+            {"chain":{"family":"ip","table":"filter","name":"INPUT","type":"filter","hook":"input","prio":0,"policy":"accept"}},
+            {"rule":{"family":"ip","table":"filter","chain":"INPUT","handle":2,"expr":[{"xt":{"type":"match","name":"conntrack"}},{"drop":null}]}}
+        ]}"#,
+        r#"{"nftables":[
+            {"rule":{"family":"ip6","table":"mangle","chain":"c","handle":2,"expr":[{"xt":null}]}}
+        ]}"#,
+    ] {
+        let set = blocked(
+            NoIptablesRunner {
+                listing,
+                ..NoIptablesRunner::alpine()
+            },
+            "xt rules",
+        );
+        // They are unknown rules to the conflict analysis too.
+        assert!(
+            set.observations[0]
+                .rules
+                .iter()
+                .all(|rule| !rule.analyzable)
+        );
+    }
+}
+
+/// A restricted PATH cannot make installed tools look absent: the fixed
+/// distribution directories are checked by name.
+#[test]
+fn a_tool_at_a_fixed_location_is_not_absent() {
+    let root = std::env::temp_dir().join(format!("manyfw-xtables-{}", std::process::id()));
+    let sbin = root.join("sbin");
+    std::fs::create_dir_all(&sbin).unwrap();
+    let missing = root.join("missing");
+    let directories = [sbin.as_path(), missing.as_path()];
+    assert!(xtables_tools_absent_in(&directories));
+    std::fs::write(sbin.join("nft"), b"").unwrap();
+    assert!(xtables_tools_absent_in(&directories));
+    for tool in [
+        "iptables",
+        "ip6tables",
+        "iptables-save",
+        "ip6tables-save",
+        "iptables-nft-save",
+        "iptables-legacy-save",
+        "xtables-nft-multi",
+        "xtables-legacy-multi",
+    ] {
+        std::fs::write(sbin.join(tool), b"").unwrap();
+        assert!(!xtables_tools_absent_in(&directories), "{tool}");
+        std::fs::remove_file(sbin.join(tool)).unwrap();
+    }
+    // A dangling link is an installation, and a directory that cannot be
+    // searched proves nothing.
+    std::os::unix::fs::symlink(root.join("nowhere"), sbin.join("iptables")).unwrap();
+    assert!(!xtables_tools_absent_in(&directories));
+    std::fs::remove_file(sbin.join("iptables")).unwrap();
+    let file = root.join("file");
+    std::fs::write(&file, b"").unwrap();
+    assert!(!xtables_tools_absent_in(&[file.as_path()]));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Apply plans from a capture: it records the probe and replays it, and a
+/// capture that does not record it proves no absence.
+#[test]
+fn a_capture_records_that_the_xtables_tools_are_absent() {
+    for tools_absent in [true, false] {
+        let captured = capture_firewall_with(
+            &NoIptablesRunner {
+                tools_absent,
+                ..NoIptablesRunner::alpine()
+            },
+            CaptureScope {
+                nat: false,
+                observation: true,
+            },
+        )
+        .unwrap();
+        let set = observe_captured_firewall(&captured);
+        assert_eq!(
+            set.complete == CapabilityState::Supported,
+            tools_absent,
+            "{:?}",
+            set.limitations
+        );
+    }
+    assert_eq!(
+        observe_captured_firewall(&CapturedFirewall {
+            outputs: BTreeMap::from([(
+                "nft -j list ruleset".to_owned(),
+                br#"{"nftables":[]}"#.to_vec()
+            )]),
+            ..CapturedFirewall::default()
+        })
+        .complete,
+        CapabilityState::Unknown
+    );
+}

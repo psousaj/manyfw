@@ -23,7 +23,14 @@ fixed read-only argument vectors (`nft -j list ruleset`, `iptables-save -c`,
 apart); `/proc/net` legacy table-name reads and the rtnetlink address dump
 Apply reads for the conflict analysis are also read-only. No shell is invoked. Missing tools,
 permission failures, partial families, and unrecognized active state remain
-unknown and block applicability.
+unknown and block applicability. The one exception (ADR-0007 D9) is a host with
+no iptables at all, such as a default Alpine: both save commands are not found,
+no iptables binary is in `/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`,
+`/usr/local/sbin` or `/usr/local/bin` (so a restricted `PATH` hides no
+installation), no legacy table is active and its table-names files are readable
+or absent, and the nftables listing holds no xtables expression. Then nftables
+alone is observed. Rules iptables-nft left in the kernel after an uninstall
+still block: no dump can give their parameters.
 Readable iptables-legacy rules are merged into foreign-rule conflict analysis;
 the adapter never writes through either iptables frontend.
 Chain names and comments alone do not establish ownership or Docker mode.
@@ -82,6 +89,10 @@ decision 2026-12-04, argued per attribute in
 Path-selecting attributes (multipath and next-hop objects, encapsulation,
 source-specific or TOS routes) and unclassified route types still mark them
 partial, which blocks every plan except a verified Docker NAT FORWARD drop.
+The refusal names the limitation and the route or dump behind it. An rtnetlink
+message that cannot be decoded fails its whole dump (routes, addresses and
+links are read off the adapter's own socket, since netlink-proto would drop the
+message and report the dump complete).
 No plan derives a packet path from routes, and policy-routing rules remain
 unobserved (`PolicyRoutingIncomplete`).
 What remains: a packet is judged within one traversal of the hooks and the
@@ -457,6 +468,12 @@ may care about:
 - **Lockout protection is narrow.** It judges the connection this command runs
   over and ManyFW's own chains, nothing else; its limits are listed in
   [Remote-management lockout protection](#remote-management-lockout-protection).
+- **No one-step Apply beside another INPUT filter.** On a host where UFW,
+  firewalld, iptables-nft or your own ruleset has an nftables base chain on the
+  INPUT hook, the plan is blocked and nothing is changed
+  ([preconditions](SPECIFICATION.md#cli-contract)). Relaxing this would rest
+  INPUT safety on the conflict analysis and its live repeat alone; it is an
+  open owner decision (ADR-0007, note of 2026-12-24).
 - A plan that drops your management path is in force from the start of the
   transaction until it rolls back (the deadline, at most 300 s) or, once
   confirmed, until you remove it. Keep console access for remote hosts and do not

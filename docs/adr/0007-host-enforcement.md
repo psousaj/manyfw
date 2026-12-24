@@ -1871,3 +1871,28 @@ semantics are unchanged.
 **Not proven.** The kernel behaviour is read from its source; no real kernel has
 run it (KVM `lockout_simulator_redirect_port_kept`, which now requires only that
 the simulation and a real connection agree).
+
+### 2026-12-24: the one-step path refuses UFW and firewalld hosts (#69)
+
+The first hosted `vps-host` run (51608494230, 611b47c) refused every apply of
+section 6's UFW and firewalld variants before any change:
+`Ownership { resource: "filter/INPUT", owner: Unknown }` and
+`Ownership { resource: "firewalld/filter_INPUT", owner: Unknown }`. The cause
+is general: the planner blocks an operation that shares path and family with a
+resource that is not ManyFW's, the adapter reads every foreign base chain as
+`Unknown`, and every plan carries an INPUT default. FORWARD is exempt, because
+ManyFW's FORWARD operations are written only in its own chains; INPUT has no
+such exemption. No document said so.
+
+**Decision (coordinator, conservative).** The refusal stays. The reasons now
+also say in plain words that one-step Apply is not supported beside another
+manager's INPUT chain, and SECURITY, the specification and the README say the
+same.
+
+**Open owner decision.** Exempting INPUT as FORWARD is exempted (ManyFW writes
+only its own input chain) would make one-step Apply work beside these managers.
+Its risk: safety would then rest on the conflict analysis and its live repeat
+alone, including its modelled limits, on the path that decides whether the host
+stays reachable. It needs a separate reviewed change. Until then section 6's
+UFW and firewalld apply scenarios can only assert the refusal.
+

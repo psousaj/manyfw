@@ -423,6 +423,9 @@ pub struct SourceData<T> {
     pub alternative_provenance: Vec<Provenance>,
     pub divergent: bool,
     pub partial: bool,
+    /// What the source could not state, naming the record; kept as
+    /// diagnostics of its dimension, never read for a decision.
+    pub details: Vec<String>,
 }
 
 pub trait InterfaceSource: Send + Sync {
@@ -731,8 +734,13 @@ fn reconcile_interface_references<T>(
 ) where
     T: InterfaceReference,
 {
-    if interfaces.completeness == Completeness::Complete
-        && dimension.records.iter().any(|record| {
+    if interfaces.completeness != Completeness::Complete {
+        return;
+    }
+    let absent = dimension
+        .records
+        .iter()
+        .filter(|record| {
             let (index, name) = record.interface_reference();
             (index.is_some() || name.is_some())
                 && !interfaces.records.iter().any(|interface| {
@@ -740,12 +748,18 @@ fn reconcile_interface_references<T>(
                         && name.is_none_or(|value| value == interface.name)
                 })
         })
-    {
+        .collect::<Vec<_>>();
+    if let Some(first) = absent.first() {
+        let more = match absent.len() {
+            1 => String::new(),
+            count => format!(" and {} more", count - 1),
+        };
         diagnostics.push(DiscoveryDiagnostic {
             code: DiagnosticCode::SourceDivergence,
-            message: format!(
-                "{label} source references an interface absent from the interface source"
-            ),
+            message: sanitize(&format!(
+                "{label} source references an interface absent from the interface source: {}{more}",
+                first.describe()
+            )),
             dimension: kind,
         });
         dimension.completeness = Completeness::Partial;
@@ -756,6 +770,16 @@ fn reconcile_interface_references<T>(
 
 trait InterfaceReference {
     fn interface_reference(&self) -> (Option<u32>, Option<&str>);
+    /// The record and the interface it names, for a diagnostic.
+    fn describe(&self) -> String {
+        let (index, name) = self.interface_reference();
+        match (index, name) {
+            (Some(index), Some(name)) => format!("interface index {index} name {name}"),
+            (Some(index), None) => format!("interface index {index}"),
+            (None, Some(name)) => format!("interface name {name}"),
+            (None, None) => "no interface".into(),
+        }
+    }
 }
 
 impl InterfaceReference for InterfaceAddress {
@@ -773,6 +797,15 @@ impl InterfaceReference for SocketListener {
 impl InterfaceReference for NetworkRoute {
     fn interface_reference(&self) -> (Option<u32>, Option<&str>) {
         (self.interface_index, self.interface_name.as_deref())
+    }
+    fn describe(&self) -> String {
+        let interface = match (self.interface_index, self.interface_name.as_deref()) {
+            (Some(index), Some(name)) => format!("interface index {index} name {name}"),
+            (Some(index), None) => format!("interface index {index}"),
+            (None, Some(name)) => format!("interface name {name}"),
+            (None, None) => "no interface".into(),
+        };
+        format!("{}/{} ({interface})", self.destination, self.prefix_length)
     }
 }
 
@@ -830,6 +863,13 @@ where
                     code: DiagnosticCode::InconsistentSnapshot,
                     message: "source returned an inconsistent snapshot; alternatives retained"
                         .into(),
+                    dimension,
+                });
+            }
+            for detail in &source.details {
+                diagnostics.push(DiscoveryDiagnostic {
+                    code: DiagnosticCode::CollectionError,
+                    message: sanitize(detail),
                     dimension,
                 });
             }

@@ -635,6 +635,7 @@ pub(crate) fn source_data<T>(
         alternative_provenance: Vec::new(),
         divergent: false,
         partial,
+        details: Vec::new(),
     }
 }
 

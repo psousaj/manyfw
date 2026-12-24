@@ -1890,7 +1890,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             unknowns.push(FORWARD_DROP_HOST_ROUTES_LIMITATION.into());
         } else if incomplete {
             reasons.push(BlockReason::ObservationIncomplete {
-                detail: format!("host {dimension} observation is incomplete or unavailable"),
+                detail: incomplete_host_detail(dimension, &host_snapshot),
             });
             unknowns.push(format!("host {dimension} coverage is incomplete"));
         }
@@ -2844,6 +2844,9 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     // The typed operation remains the source of truth; the debug strings are
     // only deterministic sort keys, never commands or backend syntax.
     operations.sort_by_key(operation_sort_key);
+    // Foreign INPUT base chains that refuse the plan, for the plain-words
+    // reason after the loop.
+    let mut foreign_input_chains = BTreeSet::new();
     for resource in &backend.observation.resources {
         let matching_operations = operations
             .iter()
@@ -2883,7 +2886,16 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 resource: resource.name.clone(),
                 owner: Ownership::Unknown,
             });
+            // An unverified `manyfw` table is not another manager's.
+            if resource.path == PacketPath::Input && !resource.name.starts_with("manyfw") {
+                foreign_input_chains.insert(resource.name.as_str());
+            }
         }
+    }
+    if !foreign_input_chains.is_empty() {
+        reasons.push(BlockReason::Unknown {
+            detail: foreign_input_refusal(&backend.observation, &foreign_input_chains),
+        });
     }
     for operation in &operations {
         if let Some((path, family)) = operation_scope(operation) {
@@ -4524,6 +4536,88 @@ fn managed_resource_for_scope(
     matching.sort();
     matching.dedup();
     (matching.len() == 1).then(|| matching.remove(0))
+}
+
+/// What the `Ownership` reason of a foreign INPUT chain means for the
+/// operator. The manager's name is a hint read from table and chain names,
+/// never an ownership decision.
+fn foreign_input_refusal(observation: &BackendObservation, chains: &BTreeSet<&str>) -> String {
+    // UFW's chains sit in the iptables `filter` table beside `INPUT`.
+    let ufw = observation.ruleset.as_ref().is_some_and(|ruleset| {
+        ruleset
+            .chains
+            .iter()
+            .any(|chain| chain.name.starts_with("ufw-") || chain.name.starts_with("ufw6-"))
+    });
+    let named = chains
+        .iter()
+        .map(|resource| {
+            let manager = match resource.split_once('/') {
+                Some(("firewalld", _)) => "firewalld",
+                Some(("filter", "INPUT")) if ufw => "ufw",
+                Some(("filter", "INPUT")) => "iptables",
+                _ => "unrecognized manager",
+            };
+            format!("{manager}: {resource}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "one-step Apply is not supported beside another manager's INPUT chain ({named}). Nothing was changed. Manage this host's INPUT rules with the tool that owns that chain; ManyFW's discover, audit and plan stay read-only here (docs/SPECIFICATION.md, one-step Apply preconditions)"
+    )
+}
+
+/// The longest trigger text an incomplete-dimension refusal carries.
+const HOST_DETAIL_BYTES: usize = 1024;
+
+/// Why `host {dimension}` blocks the plan: the limitation kinds that can make
+/// it incomplete and what the reader saw, bounded.
+fn incomplete_host_detail(dimension: &str, host: &crate::host::HostNetworkObservation) -> String {
+    use crate::host::{Dimension, Limitation};
+    let (kind, limitations) = match dimension {
+        "interfaces" => (Dimension::Interfaces, &host.interfaces.limitations),
+        "addresses" => (Dimension::Addresses, &host.addresses.limitations),
+        "listeners" => (Dimension::Listeners, &host.listeners.limitations),
+        _ => (Dimension::Routes, &host.routes.limitations),
+    };
+    // Every observation states these; none makes a dimension incomplete.
+    let limitations = limitations
+        .iter()
+        .filter(|limitation| {
+            !matches!(
+                limitation,
+                Limitation::CurrentNamespaceOnly
+                    | Limitation::PolicyRoutingIncomplete
+                    | Limitation::ProcessOwnershipUnknown
+                    | Limitation::TailscaleDaemonNotQueried
+            )
+        })
+        .map(|limitation| format!("{limitation:?}"))
+        .collect::<Vec<_>>();
+    let mut parts = Vec::new();
+    if !limitations.is_empty() {
+        parts.push(format!("limitations: {}", limitations.join(", ")));
+    }
+    parts.extend(
+        host.diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.dimension == kind)
+            .map(|diagnostic| diagnostic.message.clone()),
+    );
+    let summary = format!("host {dimension} observation is incomplete or unavailable");
+    if parts.is_empty() {
+        return summary;
+    }
+    let mut triggers = parts.join("; ");
+    if triggers.len() > HOST_DETAIL_BYTES {
+        let mut end = HOST_DETAIL_BYTES;
+        while !triggers.is_char_boundary(end) {
+            end -= 1;
+        }
+        triggers.truncate(end);
+        triggers.push_str("...");
+    }
+    format!("{summary} ({triggers})")
 }
 
 /// The planner's operation order (and so the order the layout emits rules
