@@ -3,7 +3,8 @@
 //! boot the plan was applied in, the planned one; in a later boot, the one
 //! already accepted for this boot (recorded, or held by the watching
 //! docker-sync), else the one [`prove_docker_source_link`] accepts. Only
-//! docker-sync records a proof.
+//! docker-sync records a proof; until it has, the read-only commands count it
+//! as missing evidence.
 
 use super::{STORE, docker_sync::Observation};
 use manyfw_core::backend::{DockerSourceNetwork, SourceLinks, Unproven, prove_docker_source_link};
@@ -199,7 +200,17 @@ pub(crate) fn resolve(
         };
         by_name.insert(name.clone(), ifindex);
     }
+    // Saving would drop a refused entry, and the next step would prove its
+    // network anew, at whatever link is there.
+    let refused_entry = recorded
+        .iter()
+        .any(|entry| matches!(by_name.get(&entry.name), Some(Err(_))));
     resolution.links = SourceLinks::Rebooted(by_name);
+    if refused_entry {
+        resolution.discard_unrecorded(
+            "nothing new is recorded while another network's re-correlation record is refused",
+        );
+    }
     resolution
 }
 
@@ -235,7 +246,20 @@ pub(crate) fn live_source_links(
     record: &TransactionRecord,
     observation: &Observation,
 ) -> SourceLinks {
-    resolve(record, &live_evidence(record), observation, unix_time()).links
+    read_only_links(record, &live_evidence(record), observation, unix_time())
+}
+
+/// [`resolve`] for a reader that records nothing: a proof docker-sync has not
+/// recorded admits nothing yet, so it is missing evidence, never healthy.
+pub(crate) fn read_only_links(
+    record: &TransactionRecord,
+    evidence: &BootEvidence,
+    observation: &Observation,
+    unix_time: u64,
+) -> SourceLinks {
+    let mut resolution = resolve(record, evidence, observation, unix_time);
+    resolution.discard_unrecorded("the re-correlation is not recorded by docker-sync yet");
+    resolution.links
 }
 
 /// What `status` says of the networks re-correlated and recorded in this

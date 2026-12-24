@@ -1854,7 +1854,8 @@ there is no repository-relative default policy path.
   planned `docker:` source network has another ID, bridge or subnets, another
   ifindex within one boot, or cannot be proven to be the planned one after a
   reboot, which only a new plan and Apply ends, `unknown`, also when what would
-  tell whether a source network is the planned one cannot be read; its `details` also
+  tell whether a source network is the planned one cannot be read, or
+  docker-sync has not recorded a re-correlation yet; its `details` also
   hold one line per network re-correlated in this boot, `Docker network <name>
   re-correlated after a reboot: bridge <bridge> ifindex <planned> -> <now> (boot
   <boot ID>, by <writer>, at unix time <seconds>)`, and a re-correlated source

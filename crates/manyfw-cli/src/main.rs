@@ -2014,6 +2014,9 @@ fn run_recovery_worker(
         OsTokenSource,
     );
     let mut reported_orphans = std::collections::BTreeSet::new();
+    let mut reported_mismatches = std::collections::BTreeSet::new();
+    let mut unacknowledged = std::collections::BTreeSet::new();
+    let mut bad_arms = BadArms::default();
     let mut rollback_retry_after = std::collections::BTreeMap::new();
     let mut busy_alarms = BusyAlarms::default();
     // Arms of finished transactions kept because the records did not sync;
@@ -2060,9 +2063,16 @@ fn run_recovery_worker(
             }
             let transaction_id = record.plan.transaction_id.as_str();
             let request_path = nft_apply::recovery_arm_path(&arm_dir, transaction_id);
-            if request_path.as_ref().is_none_or(|path| !path.exists())
-                && fail_closed_recovery_arm(&runner, transaction_id, record)
-            {
+            let missing = arm_is_missing(request_path.as_deref(), || {
+                unreadable_arm_expired(
+                    record.confirmed_deadline.as_ref(),
+                    LinuxClock.now(),
+                    unix_seconds(),
+                    std::time::Duration::ZERO,
+                    record.plan.deadline_seconds,
+                )
+            });
+            if missing && fail_closed_recovery_arm(&runner, transaction_id, record) {
                 if let Some(path) = request_path {
                     retire_arm(&path);
                 }
@@ -2088,16 +2098,29 @@ fn run_recovery_worker(
                 }
                 continue;
             };
-            let Some(request) = read_recovery_arm(&runner, &path, id, record, &mut retire_arm)
-            else {
+            let request = read_recovery_arm(
+                &runner,
+                &LinuxClock,
+                &path,
+                id,
+                record,
+                &mut bad_arms,
+                &mut retire_arm,
+            );
+            for line in bad_arms.lines.drain(..) {
+                eprintln!("{line}");
+            }
+            let Some(request) = request else {
                 continue;
             };
             if record.state.is_terminal() {
                 if record.state == TransactionState::RollbackFailure {
                     if !nft_apply::recovery_arm_matches_record(&request, record) {
-                        eprintln!(
-                            "CRITICAL: rollback-failure transaction {id} has a mismatched recovery arm; operator remediation is required"
-                        );
+                        if reported_mismatches.insert(path.clone()) {
+                            eprintln!(
+                                "CRITICAL: rollback-failure transaction {id} has a mismatched recovery arm and is not retried automatically: remediate, then run `manyfw recover --rollback {id}`"
+                            );
+                        }
                     } else {
                         let retry_due =
                             rollback_retry_after
@@ -2160,7 +2183,7 @@ fn run_recovery_worker(
             let checkpoint = checkpoint.expect("validated checkpoint exists");
             let deadline_wall = request["deadline_wall"].as_u64().unwrap_or_default();
             let ack_path = arm_dir.join(format!("{id}.armed"));
-            let outcome = service_recovery_arm(
+            let serviced = service_recovery_arm(
                 &runner,
                 id,
                 record,
@@ -2187,7 +2210,11 @@ fn run_recovery_worker(
                     }
                     write_worker_file(&ack_path, serde_json::to_vec(&ack)?)
                 },
-            )?;
+            );
+            let (outcome, failure) = contain_arm_failure(serviced, id, &mut unacknowledged);
+            if let Some(failure) = failure {
+                eprintln!("{failure}");
+            }
             if outcome == ArmOutcome::Resolved {
                 retire_arm(&path);
             }
@@ -2322,16 +2349,107 @@ where
     Ok(ArmOutcome::Pending)
 }
 
+/// An arm step that failed (its acknowledgement could not be written) fails
+/// that transaction's step only, never the pass: the others still need their
+/// deadline rollback. Said once until a step of that transaction succeeds.
+fn contain_arm_failure(
+    result: std::io::Result<ArmOutcome>,
+    id: &str,
+    failed: &mut std::collections::BTreeSet<String>,
+) -> (ArmOutcome, Option<String>) {
+    match result {
+        Ok(outcome) => {
+            failed.remove(id);
+            (outcome, None)
+        }
+        Err(error) => (
+            ArmOutcome::Pending,
+            failed.insert(id.to_owned()).then(|| {
+                format!(
+                    "CRITICAL: cannot acknowledge transaction {id}; trying again every pass: {error}"
+                )
+            }),
+        ),
+    }
+}
+
+/// The arms that could not be read or parsed: since when, and what was last
+/// said of each, so each is said once.
+#[derive(Debug, Default)]
+struct BadArms {
+    seen: std::collections::BTreeMap<std::path::PathBuf, (std::time::Instant, String)>,
+    /// To be printed.
+    lines: Vec<String>,
+}
+
+impl BadArms {
+    /// Since when the arm at `path` has been unusable; `line` is queued unless
+    /// it was the last thing said of it.
+    fn report(&mut self, path: &std::path::Path, line: String) -> std::time::Instant {
+        let (since, said) = self
+            .seen
+            .entry(path.to_path_buf())
+            .or_insert_with(|| (std::time::Instant::now(), String::new()));
+        if *said != line {
+            said.clone_from(&line);
+            self.lines.push(line);
+        }
+        *since
+    }
+}
+
+/// Whether a transaction whose arm cannot be read is to be treated as past its
+/// confirmation deadline. Without a deadline it is. Without a clock (what
+/// fails a read may fail it too) the wall-clock deadline, or an error that has
+/// lasted the whole confirmation window, ends the wait.
+fn unreadable_arm_expired(
+    deadline: Option<&manyfw_core::transaction::ConfirmationDeadline>,
+    reading: manyfw_core::transaction::Result<manyfw_core::transaction::ClockReading>,
+    wall_now: u64,
+    persisted: std::time::Duration,
+    window_seconds: u64,
+) -> bool {
+    let Some(deadline) = deadline else {
+        return true;
+    };
+    match reading {
+        Ok(reading) => deadline.is_expired_at(&reading),
+        Err(_) => {
+            wall_now >= deadline.wall_clock_deadline_seconds
+                || persisted >= std::time::Duration::from_secs(window_seconds)
+        }
+    }
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(u64::MAX, |since| since.as_secs())
+}
+
+/// Whether a transaction's arm is not there. A lookup that fails tells nothing,
+/// so it counts as missing only once `expired`.
+fn arm_is_missing(path: Option<&std::path::Path>, expired: impl FnOnce() -> bool) -> bool {
+    path.is_none_or(|path| match path.try_exists() {
+        Ok(exists) => !exists,
+        Err(_) => expired(),
+    })
+}
+
 /// The request of one listed recovery arm; `None` when this pass has nothing
 /// more to do with it. An arm that was removed since it was listed is
 /// skipped. One that cannot be read or parsed is handled for its own
 /// transaction only, never ending the worker: every other pending transaction
-/// still needs its deadline rollback.
+/// still needs its deadline rollback. Wrong content is acted on at once; a
+/// read error may pass, so the arm is read again until the confirmation
+/// deadline.
 fn read_recovery_arm<B, S, C, T>(
     runner: &manyfw_core::transaction::TransactionRunner<B, S, C, T>,
+    clock: &impl manyfw_core::transaction::Clock,
     path: &std::path::Path,
     id: &str,
     record: &manyfw_core::transaction::TransactionRecord,
+    bad_arms: &mut BadArms,
     retire_arm: &mut impl FnMut(&std::path::Path),
 ) -> Option<serde_json::Value>
 where
@@ -2340,19 +2458,47 @@ where
     C: manyfw_core::transaction::Clock,
     T: manyfw_core::transaction::TokenSource,
 {
-    let problem = match std::fs::read(path) {
+    let (problem, may_pass) = match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(request) => return Some(request),
-            Err(error) => format!("malformed: {error}"),
+            Ok(request) => {
+                bad_arms.seen.remove(path);
+                return Some(request);
+            }
+            Err(error) => (format!("malformed: {error}"), false),
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => format!("unreadable: {error}"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bad_arms.seen.remove(path);
+            return None;
+        }
+        Err(error) => (format!("unreadable: {error}"), true),
     };
-    eprintln!("recovery arm for {id} is {problem}");
-    let resolved = (record.state.is_terminal()
-        && record.state != manyfw_core::transaction::TransactionState::RollbackFailure)
-        || fail_closed_recovery_arm(runner, id, record);
-    if resolved {
+    let rollback_failed =
+        record.state == manyfw_core::transaction::TransactionState::RollbackFailure;
+    let finished = record.state.is_terminal() && !rollback_failed;
+    let since = bad_arms.report(
+        path,
+        if rollback_failed {
+            format!(
+                "CRITICAL: recovery arm for {id} is {problem}; the transaction is in rollback failure and is not retried automatically while its arm is like this: remediate, then run `manyfw recover --rollback {id}`"
+            )
+        } else if may_pass && !finished {
+            format!(
+                "recovery arm for {id} is {problem}; reading it again until the confirmation deadline, then resolving the transaction without it"
+            )
+        } else {
+            format!("recovery arm for {id} is {problem}")
+        },
+    );
+    let wait = may_pass
+        && !finished
+        && !unreadable_arm_expired(
+            record.confirmed_deadline.as_ref(),
+            clock.now(),
+            unix_seconds(),
+            since.elapsed(),
+            record.plan.deadline_seconds,
+        );
+    if !wait && (finished || fail_closed_recovery_arm(runner, id, record)) {
         retire_arm(path);
     }
     None
@@ -2392,14 +2538,23 @@ fn write_worker_file(path: &std::path::Path, bytes: Vec<u8>) -> std::io::Result<
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    // One of an earlier try of this process, or of an earlier process that had
+    // its ID.
+    let _ = std::fs::remove_file(&temp);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&temp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&temp, path)?;
+    let written = file
+        .write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&temp, path));
+    if written.is_err() {
+        // Left behind, it would fail `create_new` on every later try.
+        let _ = std::fs::remove_file(&temp);
+    }
+    written?;
     if let Some(parent) = path.parent() {
         std::fs::File::open(parent)?.sync_all()?;
     }

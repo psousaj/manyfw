@@ -1684,12 +1684,15 @@ fn an_unreadable_recovery_arm_does_not_stop_the_rollback_of_another_transaction(
     let backend = Restores::default();
     let runner = TransactionRunner::new(backend.clone(), store.clone(), LinuxClock, OsTokenSource);
     let mut retired = Vec::new();
+    let mut bad_arms = super::BadArms::default();
     let mut read = |id: &str, record: &TransactionRecord| {
         super::read_recovery_arm(
             &runner,
+            &LinuxClock,
             &directory.join(format!("{id}.json")),
             id,
             record,
+            &mut bad_arms,
             &mut |path: &std::path::Path| retired.push(path.to_path_buf()),
         )
     };
@@ -1739,4 +1742,280 @@ fn an_unreadable_recovery_arm_does_not_stop_the_rollback_of_another_transaction(
         ]
     );
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A clock that reads `monotonic` in boot "boot-1", or cannot be read.
+struct FixedClock(Option<u64>);
+
+impl manyfw_core::transaction::Clock for FixedClock {
+    fn now(&self) -> manyfw_core::transaction::Result<manyfw_core::transaction::ClockReading> {
+        self.0
+            .map(|monotonic| manyfw_core::transaction::ClockReading {
+                wall_clock_seconds: monotonic,
+                monotonic_seconds: monotonic,
+                boot_id: "boot-1".into(),
+            })
+            .ok_or_else(|| manyfw_core::transaction::TransactionError::Clock("EMFILE".into()))
+    }
+}
+
+/// A scratch arm directory and a transaction in `state` whose confirmation
+/// deadline is monotonic second 100 of "boot-1".
+struct ArmFixture {
+    directory: std::path::PathBuf,
+    store: std::sync::Arc<manyfw_core::transaction::MemoryStore>,
+    backend: Restores,
+    record: TransactionRecord,
+    bad_arms: super::BadArms,
+    retired: usize,
+}
+
+impl ArmFixture {
+    fn new(label: &str, state: TransactionState, wall_deadline: u64) -> Self {
+        use manyfw_core::transaction::{ConfirmationDeadline, MemoryStore, TransactionStore};
+        let directory =
+            std::env::temp_dir().join(format!("manyfw-arm-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let record = TransactionRecord {
+            plan: TransactionPlan {
+                transaction_id: label.into(),
+                ownership_domain: "nft:inet:input".into(),
+                operations: vec![],
+                preconditions: vec![],
+                ownership_fingerprint: "before".into(),
+                deadline_seconds: 120,
+            },
+            state,
+            checkpoint: Some(Checkpoint::new(
+                [("transaction".to_owned(), label.to_owned())].into(),
+                Default::default(),
+                "before".into(),
+            )),
+            confirmation_token_hash: None,
+            confirmed_deadline: Some(ConfirmationDeadline {
+                wall_clock_deadline_seconds: wall_deadline,
+                monotonic_deadline_seconds: 100,
+                boot_id: "boot-1".into(),
+            }),
+            post_apply_fingerprint: Some("after".into()),
+            progress: vec![],
+            diagnostics: vec![],
+        };
+        let store = std::sync::Arc::new(MemoryStore::default());
+        store.save(&record).unwrap();
+        Self {
+            directory,
+            store,
+            backend: Restores::default(),
+            record,
+            bad_arms: Default::default(),
+            retired: 0,
+        }
+    }
+
+    fn arm(&self) -> std::path::PathBuf {
+        self.directory.join("arm.json")
+    }
+
+    /// An arm that cannot be read: a directory, so even root gets an error.
+    fn unreadable(&self) {
+        std::fs::create_dir(self.arm()).unwrap();
+    }
+
+    fn read(&mut self, clock: Option<u64>) -> Option<serde_json::Value> {
+        use manyfw_core::transaction::{OsTokenSource, TransactionRunner};
+        let runner = TransactionRunner::new(
+            self.backend.clone(),
+            self.store.clone(),
+            FixedClock(clock),
+            OsTokenSource,
+        );
+        let retired = &mut self.retired;
+        super::read_recovery_arm(
+            &runner,
+            &FixedClock(clock),
+            &self.directory.join("arm.json"),
+            &self.record.plan.transaction_id,
+            &self.record,
+            &mut self.bad_arms,
+            &mut |_: &std::path::Path| *retired += 1,
+        )
+    }
+
+    fn state(&self) -> TransactionState {
+        use manyfw_core::transaction::TransactionStore;
+        self.store
+            .load(&self.record.plan.transaction_id)
+            .unwrap()
+            .unwrap()
+            .state
+    }
+
+    fn lines(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.bad_arms.lines)
+    }
+}
+
+impl Drop for ArmFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+/// An I/O error reading the arm of a transaction awaiting confirmation is not
+/// a reason to roll it back before its deadline, and never delays the rollback
+/// past it.
+#[test]
+fn an_arm_read_error_rolls_back_at_the_deadline_and_not_before() {
+    let mut fixture = ArmFixture::new("transient", TransactionState::Confirmation, u64::MAX);
+    fixture.unreadable();
+    for monotonic in [1, 50, 99] {
+        assert_eq!(fixture.read(Some(monotonic)), None);
+    }
+    assert_eq!(fixture.state(), TransactionState::Confirmation);
+    assert_eq!(fixture.retired, 0);
+    let lines = fixture.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("unreadable"), "{lines:?}");
+
+    // The error passes: the arm is read as ever.
+    std::fs::remove_dir(fixture.arm()).unwrap();
+    std::fs::write(fixture.arm(), b"{}").unwrap();
+    assert_eq!(fixture.read(Some(99)), Some(serde_json::json!({})));
+
+    std::fs::remove_file(fixture.arm()).unwrap();
+    fixture.unreadable();
+    assert_eq!(fixture.read(Some(100)), None);
+    assert_eq!(fixture.state(), TransactionState::RolledBack);
+    assert_eq!(fixture.retired, 1);
+}
+
+/// Without a clock (the same exhaustion that fails the read), the wall clock
+/// deadline and how long the error has lasted still bound it.
+#[test]
+fn an_arm_read_error_without_a_clock_is_bounded_by_the_wall_deadline() {
+    let mut fixture = ArmFixture::new("noclock", TransactionState::Confirmation, u64::MAX);
+    fixture.unreadable();
+    assert_eq!(fixture.read(None), None);
+    assert_eq!(fixture.state(), TransactionState::Confirmation);
+
+    let mut late = ArmFixture::new("noclock-late", TransactionState::Confirmation, 1);
+    late.unreadable();
+    assert_eq!(late.read(None), None);
+    assert_eq!(late.state(), TransactionState::RolledBack);
+
+    let deadline = fixture.record.confirmed_deadline.clone().unwrap();
+    let reading = || {
+        Err(manyfw_core::transaction::TransactionError::Clock(
+            "EMFILE".into(),
+        ))
+    };
+    let lasted = |seconds| {
+        super::unreadable_arm_expired(
+            Some(&deadline),
+            reading(),
+            1,
+            std::time::Duration::from_secs(seconds),
+            120,
+        )
+    };
+    assert!(!lasted(119));
+    assert!(lasted(120));
+    // No deadline to wait for.
+    assert!(super::unreadable_arm_expired(
+        None,
+        reading(),
+        1,
+        std::time::Duration::ZERO,
+        120
+    ));
+}
+
+/// Content that is wrong does not get better: handled at once.
+#[test]
+fn a_malformed_arm_rolls_back_at_once() {
+    let mut fixture = ArmFixture::new("malformed", TransactionState::Confirmation, u64::MAX);
+    std::fs::write(fixture.arm(), b"{not json").unwrap();
+    assert_eq!(fixture.read(Some(1)), None);
+    assert_eq!(fixture.state(), TransactionState::RolledBack);
+    assert_eq!(fixture.retired, 1);
+}
+
+/// A rollback failure whose arm cannot be used is not retried automatically:
+/// said once, with the operator's command, and the arm is kept.
+#[test]
+fn a_rollback_failure_with_a_bad_arm_is_reported_once_with_the_retry_command() {
+    for malformed in [false, true] {
+        let label = if malformed { "rf-bad" } else { "rf-unreadable" };
+        let mut fixture = ArmFixture::new(label, TransactionState::RollbackFailure, 1);
+        if malformed {
+            std::fs::write(fixture.arm(), b"{not json").unwrap();
+        } else {
+            fixture.unreadable();
+        }
+        for _ in 0..3 {
+            assert_eq!(fixture.read(Some(500)), None);
+        }
+        let lines = fixture.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(&format!("manyfw recover --rollback {label}")),
+            "{lines:?}"
+        );
+        assert_eq!(fixture.state(), TransactionState::RollbackFailure);
+        assert!(fixture.backend.0.lock().unwrap().is_empty());
+        assert_eq!(fixture.retired, 0);
+    }
+}
+
+/// A stat that fails does not make an arm missing before the deadline.
+#[test]
+fn an_arm_that_cannot_be_looked_up_is_not_missing_before_the_deadline() {
+    let fixture = ArmFixture::new("stat", TransactionState::Confirmation, u64::MAX);
+    std::fs::write(fixture.arm(), b"{}").unwrap();
+    // ENOTDIR: an error that is not "not found".
+    let unknown = fixture.arm().join("arm.json");
+    assert!(!super::arm_is_missing(Some(&unknown), || false));
+    assert!(super::arm_is_missing(Some(&unknown), || true));
+    assert!(!super::arm_is_missing(Some(&fixture.arm()), || true));
+    assert!(super::arm_is_missing(
+        Some(&fixture.directory.join("absent.json")),
+        || false
+    ));
+    assert!(super::arm_is_missing(None, || false));
+}
+
+/// An acknowledgement that cannot be written fails its own transaction's step
+/// only: the pass goes on, it is said once, and no temporary file is left to
+/// block the next try.
+#[test]
+fn a_failed_acknowledgement_does_not_end_the_pass_and_can_be_retried() {
+    let mut said = std::collections::BTreeSet::new();
+    let failed = || Err(std::io::Error::other("disk full"));
+    let (outcome, line) = super::contain_arm_failure(failed(), "tx", &mut said);
+    assert_eq!(outcome, super::ArmOutcome::Pending);
+    assert!(line.unwrap().contains("disk full"));
+    assert_eq!(
+        super::contain_arm_failure(failed(), "tx", &mut said).1,
+        None
+    );
+    assert_eq!(
+        super::contain_arm_failure(Ok(super::ArmOutcome::Resolved), "tx", &mut said),
+        (super::ArmOutcome::Resolved, None)
+    );
+    assert!(
+        super::contain_arm_failure(failed(), "tx", &mut said)
+            .1
+            .is_some()
+    );
+
+    let fixture = ArmFixture::new("ack", TransactionState::Applying, u64::MAX);
+    let ack = fixture.directory.join("tx.armed");
+    // The rename onto a directory fails after the temporary file was written.
+    std::fs::create_dir_all(ack.join("occupied")).unwrap();
+    assert!(super::write_worker_file(&ack, b"{}".to_vec()).is_err());
+    std::fs::remove_dir_all(&ack).unwrap();
+    super::write_worker_file(&ack, b"{}".to_vec()).unwrap();
+    assert_eq!(std::fs::read(&ack).unwrap(), b"{}");
 }

@@ -693,3 +693,60 @@ fn every_known_boot_restore_refusal_is_named_and_degrades_the_host() {
         assert_eq!(report.overall, Overall::Degraded, "{kind:?}");
     }
 }
+
+/// What the read-only commands prove after a reboot but docker-sync has not
+/// recorded (it cannot, or has not run yet) admits nothing: `unknown`, never
+/// healthy. Once recorded, healthy.
+#[test]
+fn a_re_correlation_docker_sync_has_not_recorded_is_unknown_never_healthy() {
+    use crate::nft_apply::docker_sync::tests::{
+        confirmed_record, container, docker, links, listing, plan,
+    };
+    use crate::nft_apply::forward_check::{check_source_sets_in, stale_source_networks_in};
+    use crate::nft_apply::source_links::{BootEvidence, read_only_links, resolve};
+    use manyfw_core::transaction::LinkCorrelation;
+    let record = confirmed_record(plan());
+    let running = docker(vec![container("docker:web", "c-web", "172.21.0.5")]);
+    let evidence = |stored| BootEvidence {
+        boot: Ok("boot-2".into()),
+        stored: Ok(stored),
+        held: Vec::new(),
+    };
+    let observation = (running.clone(), links(7));
+    let recorded = LinkCorrelation::seal(
+        &record,
+        "boot-2",
+        "w",
+        resolve(&record, &evidence(None), &observation, 5).correlated,
+    )
+    .unwrap();
+    let judged = |stored| {
+        let source = read_only_links(&record, &evidence(stored), &observation, 5);
+        let mut probe = Probe::healthy(record.plan.clone());
+        probe.networks = stale_source_networks_in(&record.plan, &source, &running, &links(7))
+            .map_err(|error| error.to_string());
+        let sets = check_source_sets_in(
+            &record.plan,
+            &source,
+            &running,
+            &links(7),
+            Ok(Some(listing(&record.plan))),
+        )
+        .unwrap();
+        (status(&probe), sets)
+    };
+    let (report, sets) = judged(None);
+    assert_eq!(report.docker_sync.state, "unknown");
+    assert!(
+        report.docker_sync.details[0].contains("not recorded by docker-sync yet"),
+        "{:?}",
+        report.docker_sync.details
+    );
+    assert_eq!(report.overall, Overall::Unknown);
+    assert!(
+        matches!(&sets, SetHealth::Unsynced(detail) if detail.contains("not recorded")),
+        "{sets:?}"
+    );
+    let (report, _) = judged(Some(recorded));
+    assert_eq!(report.docker_sync.state, "healthy");
+}

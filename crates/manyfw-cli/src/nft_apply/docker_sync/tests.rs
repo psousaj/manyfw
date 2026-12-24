@@ -3177,11 +3177,13 @@ fn a_stored_entry_that_disagrees_with_the_plan_is_refused() {
     }
 }
 
-/// A network that cannot be proven yet (its bridge not up) is proven and
-/// recorded later in the same boot, next to the ones already recorded.
-#[test]
-fn a_second_network_is_proven_later_in_the_same_boot() {
-    use crate::nft_apply::source_links::{BootEvidence, resolve};
+/// The plan, observation, and links (web's ifindex, db's bridge or none) of
+/// a source on two networks.
+fn two_networks() -> (
+    TransactionPlan,
+    manyfw_core::docker::DockerDiscoveryResult,
+    impl Fn(u32, Option<u32>) -> LiveLinks,
+) {
     use manyfw_core::backend::{PlanOperation, plan_docker_source_sets};
     let mut observed = docker(vec![container("docker:web", "c-web", "172.21.0.5")]);
     observed.containers[0]
@@ -3227,6 +3229,15 @@ fn a_second_network_is_proven_later_in_the_same_boot() {
             **planned = set.clone();
         }
     }
+    (two, observed, both)
+}
+
+/// A network that cannot be proven yet (its bridge not up) is proven and
+/// recorded later in the same boot, next to the ones already recorded.
+#[test]
+fn a_second_network_is_proven_later_in_the_same_boot() {
+    use crate::nft_apply::source_links::{BootEvidence, resolve};
+    let (two, observed, both) = two_networks();
     let record = confirmed_record(two);
     let step = |stored: Option<LinkCorrelation>, live: LiveLinks| {
         let evidence = BootEvidence {
@@ -3268,4 +3279,52 @@ fn a_file_that_contradicts_what_the_watcher_accepted_is_refused() {
     fake.0.borrow_mut().links = links(8);
     assert_nothing_admitted("contradicting", &fake, "accepted before");
     assert!(fake.logged("do not delete the re-correlation record"));
+}
+
+/// A stored entry that is refused stays in the file: nothing is saved while
+/// one is, or the next step would prove that network anew and accept whatever
+/// link is there. Another network proven in the same step is withheld.
+#[test]
+fn a_refused_entry_is_never_erased_by_proving_another_network() {
+    use crate::nft_apply::source_links::{BootEvidence, resolve};
+    use manyfw_core::backend::Unproven;
+    let (two, observed, live) = two_networks();
+    let record = confirmed_record(two);
+    let refused = CorrelatedNetwork {
+        name: "web_net".into(),
+        id: "web_net-id".into(),
+        bridge: BRIDGE.into(),
+        planned_ifindex: 100,
+        ifindex: 7,
+        unix_time: 1,
+    };
+    let stored = LinkCorrelation::seal(&record, "boot-2", "w", vec![refused]).unwrap();
+    let evidence = BootEvidence {
+        boot: Ok("boot-2".into()),
+        stored: Ok(Some(stored)),
+        held: Vec::new(),
+    };
+    let resolution = resolve(&record, &evidence, &(observed, live(7, Some(8))), 5);
+    // docker-sync saves only when something is unrecorded.
+    assert!(
+        resolution.unrecorded.is_empty(),
+        "{:?}",
+        resolution.unrecorded
+    );
+    assert!(
+        resolution.correlated.is_empty(),
+        "{:?}",
+        resolution.correlated
+    );
+    let SourceLinks::Rebooted(links) = resolution.links else {
+        panic!("not rebooted");
+    };
+    assert!(
+        matches!(&links["web_net"], Err(Unproven::Mismatch(reason)) if reason.contains("does not match the plan")),
+        "{links:?}"
+    );
+    assert!(
+        matches!(&links["db_net"], Err(Unproven::EvidenceGap(reason)) if reason.contains("refused")),
+        "{links:?}"
+    );
 }

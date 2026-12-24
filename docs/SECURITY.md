@@ -450,8 +450,11 @@ What this does **not** cover:
   of #67 and #68 at d86cef5, then 32d9f95, 7009706 and 8f0795a (no re-audit of
   the re-correlation repairs is recorded). 6c9a100,
   ce51cc5 and 382ba02 had a final audit that found no fail-open path. The
-  repairs of that final audit (c95d87d) are **not re-audited**; they ran in the
-  accepted KVM run.
+  repairs of that final audit (c95d87d) ran in the accepted KVM run; they and
+  the re-correlation repairs then had one independent audit, which found no
+  fail-open path. The repairs made from that one (per-family subnet
+  comparison, unrecorded and refused re-correlations, recovery arm read errors)
+  are **not re-audited** and have no KVM evidence.
 
 ## Host enforcement on real hosts
 
@@ -554,8 +557,15 @@ again later, and whatever does wait for it (`confirm`, Apply's start, `enable`,
 deadlock on it. Neither service manager gives up restarting that supervisor,
 which holds the only deadline rollback (`StartLimitIntervalSec=0`; OpenRC
 `respawn_max=0`), and a recovery arm it cannot read or parse is handled for its
-own transaction only, rolling back (or aborting) it, while the others are still
-served. `enable` rewrites the unit files it installed, so an upgraded host gets
+own transaction only, while the others are still served. A malformed one rolls
+back (or aborts) it at once. A read error may pass, so the arm is read again
+and the transaction is rolled back at its confirmation deadline, never later
+(if the clock cannot be read either: at the deadline's wall-clock time, or
+after the error has lasted the whole window). A rollback failure whose arm
+cannot be used is reported once, with
+`manyfw recover --rollback <transaction>`, and is not retried while the arm
+stays so. An acknowledgement that cannot be written is tried again on later
+passes and does not stop them. `enable` rewrites the unit files it installed, so an upgraded host gets
 a changed unit when it runs `enable` again. When the recovery storage already
 shows that the next boot's restore will refuse, `enable` still installs and
 enables the units, but reports `enabled_restore_blocked` with a named
@@ -726,16 +736,21 @@ this holds; anything missing, ambiguous or unobservable withholds its sets:
 
 - Docker's networks are observed completely and hold the name exactly once;
 - the network ID, the `bridge` driver and the bridge name are the planned ones;
-- its subnets are exactly the planned ones, IPv4 and IPv6 together;
+- in each address family the plan's rules use for the network, its subnets are
+  exactly the planned ones, as in the boot of the Apply; the plan records
+  nothing of an unused family, whose subnets admit nothing;
 - exactly one link has that name, it is of kind `bridge`, and it holds every
-  gateway address Docker reports, with its subnet's prefix (at least one);
+  gateway address Docker reports, of both families, with its subnet's prefix
+  (at least one);
 - no other link holds one of those gateways, and no other Docker network names
   that bridge.
 
 docker-sync writes the accepted ifindex to
 `/var/lib/manyfw/transactions/<hex of the transaction ID>.correlation` (who,
 when, which boot, planned and new ifindex) **before** it admits anything by it;
-if it cannot write it, it admits nothing. For the rest of that boot the accepted
+if it cannot write it, it admits nothing. While a stored entry is refused it
+writes nothing, so that the entry is not erased, and admits no newly proven
+network. For the rest of that boot the accepted
 index is authoritative: another change is withheld. The file is mode 0600,
 written atomically and fsynced, read only as a single-link regular file of root
 without following symlinks, and bound by a digest to the transaction and its
@@ -751,7 +766,9 @@ source network's bridge) and `status` apply this one rule; only docker-sync
 writes. What differs is reported as drift or `docker_source_replan_required`;
 what cannot be read (boot ID, the file, links, Docker's networks or a network's
 ID, or a proof that cannot be written) withholds the same way but is `unknown`,
-never drift and never healthy. Set names, rules and the plan are unchanged.
+never drift and never healthy. So is, for `forward-check` and `status`, a
+network they can prove but docker-sync has not recorded yet (between a boot and
+its first successful step, or while it cannot write). Set names, rules and the plan are unchanged.
 
 **What it proves, and what it does not.** It repeats the correlation planning
 made and adds Docker's network ID. No kernel attribute ties a link to a Docker
@@ -773,8 +790,8 @@ network, and Docker's answers are believed:
   [51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) re-correlated a source network after a reboot
   in both Docker modes on Ubuntu 24.04 (`docker_source_refilled_after_reboot`).
 
-**Still needs a new plan:** a recreated network (other ID), changed subnets or
-bridge name, a bridge without the gateway, any ambiguity, a transaction
+**Still needs a new plan:** a recreated network (other ID), changed subnets of
+a family the plan uses, a changed bridge name, a bridge without the gateway, any ambiguity, a transaction
 confirmed by an earlier build (no recorded boot: apply and confirm once), and an
 altered correlation record. Docker's default `bridge` network got a new ID at a
 daemon restart and again at a reboot (KVM run 51630276585, Ubuntu 24.04 guest,

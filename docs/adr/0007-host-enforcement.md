@@ -1824,7 +1824,8 @@ re-plan after boot with nothing else changed.
 **Decision.** Within the boot of the Apply nothing changes. In a later boot
 (boot ID against the one `confirm` now records, digest-bound, as an
 `apply-boot-v1:` entry) a network is accepted when its Docker ID, driver,
-bridge name, full subnet set and live gateway-holding bridge link all match and
+bridge name, subnet set (of each family the plan uses, see the last note below)
+and live gateway-holding bridge link all match and
 nothing else claims the bridge or its gateways. docker-sync records the new
 ifindex beside the transaction before using it; it is authoritative for that
 boot. The rule, its limits and the record are in the
@@ -2005,3 +2006,18 @@ recorded); 6c9a100, ce51cc5 and 382ba02 had a final audit
 that found no fail-open path. The repairs of that final audit (`c95d87d`) are
 **not re-audited**; they ran in this KVM run. Enforcement stays experimental and
 opt-in; no decision above changes.
+
+### 2026-12-24: repairs after the audit of the re-correlation (#68)
+
+An independent source-review audit of `c95d87d` and of the re-correlation
+repairs found no fail-open path, one medium and four low defects. Repaired:
+the cross-boot proof compared every subnet of a network, so a dual-stack
+network the rules use in one family only was refused after every reboot; it
+now compares the planned families, as the same-boot check does, and still
+requires every gateway of both families on the one link. A proof docker-sync
+has not recorded is `unknown` to `status` and `forward-check`; nothing is
+recorded while a stored entry is refused; the recovery worker waits for the
+confirmation deadline on an arm read error. The rules are in the
+[security model](../SECURITY.md#docker-source-bridges-after-a-reboot). No plan
+format, emitted rule or recovery semantics changed. **These repairs are not
+re-audited**, and no KVM run has them.

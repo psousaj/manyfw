@@ -982,10 +982,12 @@ impl SourceLinks {
 ///
 /// - Docker's networks observed completely, `name` exactly once;
 /// - the planned network ID, the `bridge` driver, the planned bridge name;
-/// - exactly the planned subnets, those of both families;
+/// - exactly the planned subnets, in the families that have a planned set for
+///   the network (as in the boot of the Apply): a family no rule uses has
+///   none, and says nothing about the plan;
 /// - exactly one link of that name, of kind `bridge`, holding every gateway
-///   Docker reports for the network with its subnet's prefix (the planner's
-///   own correlation);
+///   Docker reports for the network, of both families, with its subnet's
+///   prefix (the planner's own correlation);
 /// - no other Docker network naming that bridge, and no other link holding
 ///   one of those gateways.
 ///
@@ -1002,16 +1004,20 @@ pub fn prove_docker_source_link(
     use Unproven::{EvidenceGap, Mismatch};
     let planned = sets
         .iter()
-        .flat_map(|set| set.networks.iter())
-        .filter(|network| network.name == name)
+        .flat_map(|set| {
+            set.networks
+                .iter()
+                .map(move |network| (set.family, network))
+        })
+        .filter(|(_, network)| network.name == name)
         .collect::<Vec<_>>();
-    let Some(first) = planned.first() else {
+    let Some((_, first)) = planned.first() else {
         return Err(Mismatch(format!("Docker network {name} is not planned")));
     };
     if sets.iter().any(|set| !set.is_well_formed())
         || planned
             .iter()
-            .any(|network| network.id != first.id || network.bridge != first.bridge)
+            .any(|(_, network)| network.id != first.id || network.bridge != first.bridge)
     {
         return Err(Mismatch(format!(
             "the planned definitions of Docker network {name} are malformed or disagree"
@@ -1029,19 +1035,7 @@ pub fn prove_docker_source_link(
     let Some(networks) = docker.networks.as_ref() else {
         return Err(EvidenceGap("Docker's networks are not observed".into()));
     };
-    // A network whose ID was not observed is not thereby another one.
-    let unobserved = networks.outcome != docker::CollectionOutcome::Complete
-        || matches!(
-            networks
-                .networks
-                .iter()
-                .filter(|network| network.name == name)
-                .collect::<Vec<_>>()
-                .as_slice(),
-            [network] if network.id.as_deref().is_none_or(str::is_empty)
-        );
-    let (network, link) = correlated_network(networks, name, interfaces, addresses)
-        .map_err(if unobserved { EvidenceGap } else { Mismatch })?;
+    let (network, link) = judged_network(networks, name, interfaces, addresses)?;
     check_network_id(first, &network).map_err(Mismatch)?;
     if network.driver != "bridge" {
         return Err(Mismatch(format!(
@@ -1057,9 +1051,19 @@ pub fn prove_docker_source_link(
     }
     let subnets = planned
         .iter()
-        .flat_map(|network| network.subnets.iter().copied())
+        .flat_map(|(_, network)| network.subnets.iter().copied())
         .collect::<BTreeSet<_>>();
-    if network.subnets.iter().copied().collect::<BTreeSet<_>>() != subnets {
+    let live = network
+        .subnets
+        .iter()
+        .filter(|subnet| {
+            planned
+                .iter()
+                .any(|(family, _)| *family == family_of(&subnet.addr()))
+        })
+        .copied()
+        .collect::<BTreeSet<_>>();
+    if live != subnets {
         return Err(Mismatch(format!(
             "the subnets of Docker network {name} changed since planning"
         )));
@@ -1082,6 +1086,32 @@ pub fn prove_docker_source_link(
         )));
     }
     Ok(link.ifindex)
+}
+
+/// [`correlated_network`] for a planned network, with what was not observed
+/// told from what differs: a network whose ID, or whose list, was not
+/// observed is not thereby another one.
+fn judged_network(
+    networks: &docker::NetworkDiscovery,
+    name: &str,
+    interfaces: &[crate::host::NetworkInterface],
+    addresses: &[crate::host::InterfaceAddress],
+) -> Result<(docker::NetworkObservation, BridgeLink), Unproven> {
+    let unobserved = networks.outcome != docker::CollectionOutcome::Complete
+        || matches!(
+            networks
+                .networks
+                .iter()
+                .filter(|network| network.name == name)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [network] if network.id.as_deref().is_none_or(str::is_empty)
+        );
+    correlated_network(networks, name, interfaces, addresses).map_err(if unobserved {
+        Unproven::EvidenceGap
+    } else {
+        Unproven::Mismatch
+    })
 }
 
 /// A network recreated under the same name, subnets and bridge has another ID.
@@ -1133,8 +1163,14 @@ pub fn check_docker_source_networks_in(
     // Reported only when nothing is proven to differ.
     let mut gap = None;
     for planned in &set.networks {
-        let (network, link) =
-            correlated_network(networks, &planned.name, interfaces, addresses).map_err(Mismatch)?;
+        let (network, link) = match judged_network(networks, &planned.name, interfaces, addresses) {
+            Ok(correlated) => correlated,
+            Err(unproven @ Unproven::EvidenceGap(_)) => {
+                gap.get_or_insert(unproven);
+                continue;
+            }
+            Err(mismatch) => return Err(mismatch),
+        };
         check_network_id(planned, &network).map_err(Mismatch)?;
         let ifindex = match source.ifindex(planned) {
             Ok(ifindex) => Some(ifindex),

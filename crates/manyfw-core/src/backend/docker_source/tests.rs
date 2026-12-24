@@ -1514,7 +1514,7 @@ fn the_same_network_after_a_reboot_is_proven_and_refilled() {
 #[test]
 fn after_a_reboot_a_network_that_is_not_the_planned_one_is_never_proven() {
     type Change = fn(&mut docker::NetworkObservation);
-    let cases: [(&str, Change, &str); 6] = [
+    let cases: [(&str, Change, &str); 5] = [
         (
             "the bridge name reused by another network",
             |network| network.id = Some("other-id".into()),
@@ -1540,11 +1540,6 @@ fn after_a_reboot_a_network_that_is_not_the_planned_one_is_never_proven() {
             |network| {
                 network.subnets = vec!["172.21.0.0/24".parse().unwrap()];
             },
-            "subnets",
-        ),
-        (
-            "the same ID, an added IPv6 subnet",
-            |network| network.subnets.push("fd00:21::/64".parse().unwrap()),
             "subnets",
         ),
     ];
@@ -1924,4 +1919,155 @@ fn an_ipv6_only_network_is_proven_at_a_new_ifindex() {
         ),
         admitted(&["fd00:21::5"])
     );
+}
+
+/// `web_net` with 172.21.0.0/16 and fd00:21::/64, one container on both.
+fn dual_stack() -> docker::DockerDiscoveryResult {
+    let mut observation = observed(vec![container(
+        Some("docker:web"),
+        "c-web",
+        &[("web_net", "172.21.0.5"), ("web_net", "fd00:21::5")],
+    )]);
+    let network = &mut observation.networks.as_mut().unwrap().networks[0];
+    network.subnets.push("fd00:21::/64".parse().unwrap());
+    network.gateways.push("fd00:21::1".parse().unwrap());
+    observation
+}
+
+fn dual_stack_links(index: u32) -> (Vec<NetworkInterface>, Vec<InterfaceAddress>) {
+    let (interfaces, mut addresses) = links(index);
+    addresses.push(address(index, BRIDGE, "fd00:21::1", 64));
+    (interfaces, addresses)
+}
+
+/// The sets a plan whose rules use one family only holds.
+fn planned_of(family: AddressFamily) -> Vec<DockerSourceSet> {
+    let (interfaces, addresses) = dual_stack_links(101);
+    let mut sets = plan_docker_source_sets("web", &dual_stack(), &interfaces, &addresses).unwrap();
+    sets.retain(|set| set.family == family);
+    assert_eq!(sets.len(), 1);
+    sets
+}
+
+/// A dual-stack network only one family of which the rules use is proven after
+/// a reboot, as it stands in the boot of the Apply: only the subnets of the
+/// planned families are compared. Every gateway Docker reports, of both, must
+/// still be on the one link.
+#[test]
+fn a_dual_stack_network_used_by_one_family_is_proven_after_a_reboot() {
+    for (family, unused_subnet, admitted_address) in [
+        (AddressFamily::Ipv4, "fd00:22::/64", "172.21.0.5"),
+        (AddressFamily::Ipv6, "172.22.0.0/16", "fd00:21::5"),
+    ] {
+        let sets = planned_of(family);
+        let (interfaces, addresses) = dual_stack_links(7);
+        let prove = |docker: &docker::DockerDiscoveryResult| {
+            prove_docker_source_link(&sets, "web_net", docker, &interfaces, &addresses)
+        };
+        let proof = prove(&dual_stack());
+        assert_eq!(proof, Ok(7), "{family:?}");
+        let source = SourceLinks::Rebooted([("web_net".to_owned(), proof)].into());
+        assert_eq!(
+            desired_set_elements_in(
+                &sets[0],
+                &source,
+                &dual_stack(),
+                &interfaces,
+                &addresses,
+                &[]
+            ),
+            admitted(&[admitted_address])
+        );
+        let subnet_of = |docker: &mut docker::DockerDiscoveryResult, v4: bool, subnet: &str| {
+            let network = &mut docker.networks.as_mut().unwrap().networks[0];
+            let index = usize::from(!v4);
+            network.subnets[index] = subnet.parse().unwrap();
+        };
+        // The planned family's subnet changed (the gateway stays inside it):
+        // refused.
+        let v4 = family == AddressFamily::Ipv4;
+        let mut changed = dual_stack();
+        subnet_of(
+            &mut changed,
+            v4,
+            if v4 { "172.21.0.0/17" } else { "fd00:21::/80" },
+        );
+        let (interfaces, mut addresses) = dual_stack_links(7);
+        for address in &mut addresses {
+            if address.address.is_ipv4() == v4 {
+                address.prefix_length = Some(if v4 { 17 } else { 80 });
+            }
+        }
+        let reason = prove_docker_source_link(&sets, "web_net", &changed, &interfaces, &addresses);
+        assert!(
+            matches!(&reason, Err(Unproven::Mismatch(reason)) if reason.contains("subnets")),
+            "{family:?}: {reason:?}"
+        );
+        // The unused family's subnet is not part of the plan.
+        let mut unused = dual_stack();
+        let network = &mut unused.networks.as_mut().unwrap().networks[0];
+        network.subnets.push(unused_subnet.parse().unwrap());
+        assert_eq!(prove(&unused), Ok(7), "{family:?}");
+    }
+    // The unused family's gateway not on the bridge refuses all the same.
+    let sets = planned_of(AddressFamily::Ipv4);
+    let (interfaces, addresses) = links(7);
+    let reason = prove_docker_source_link(&sets, "web_net", &dual_stack(), &interfaces, &addresses)
+        .unwrap_err()
+        .into_reason();
+    assert!(reason.contains("fd00:21::1"), "{reason}");
+}
+
+/// A network whose ID, or whose list, was not observed is a gap in the same
+/// boot's check too, not proof of another network; a mismatch elsewhere still
+/// is one.
+#[test]
+fn an_unobserved_network_is_a_gap_to_the_check_as_to_the_proof() {
+    let set = planned();
+    let (interfaces, addresses) = links(101);
+    let check = |docker: &docker::DockerDiscoveryResult| {
+        check_docker_source_networks_in(
+            &set,
+            &SourceLinks::AsPlanned,
+            docker,
+            &interfaces,
+            &addresses,
+        )
+    };
+    let running = observed(vec![]);
+    assert_eq!(check(&running), Ok(()));
+    let mut no_id = running.clone();
+    no_id.networks.as_mut().unwrap().networks[0].id = None;
+    let mut partial = running.clone();
+    partial.networks.as_mut().unwrap().outcome = docker::CollectionOutcome::Partial;
+    for docker in [&no_id, &partial] {
+        assert!(
+            matches!(check(docker), Err(Unproven::EvidenceGap(_))),
+            "{:?}",
+            check(docker)
+        );
+    }
+    let mut removed = running.clone();
+    removed.networks.as_mut().unwrap().networks.clear();
+    assert!(matches!(check(&removed), Err(Unproven::Mismatch(_))));
+    // A gap on one network does not hide a mismatch on another.
+    let mut two = set.clone();
+    let mut second = two.networks[0].clone();
+    second.name = "db_net".into();
+    second.id = "db_net-id".into();
+    two.networks.push(second);
+    let mut mixed = no_id;
+    let mut recreated = network("db_net", BRIDGE, "172.21.0.0/16", "172.21.0.1");
+    recreated.id = Some("recreated-id".into());
+    mixed.networks.as_mut().unwrap().networks.push(recreated);
+    assert!(matches!(
+        check_docker_source_networks_in(
+            &two,
+            &SourceLinks::AsPlanned,
+            &mixed,
+            &interfaces,
+            &addresses
+        ),
+        Err(Unproven::Mismatch(_))
+    ));
 }
