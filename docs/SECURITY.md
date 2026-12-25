@@ -884,8 +884,9 @@ apply.
 
 Residual risks, stated plainly:
 
-- **The boot exception and the reading of named sets have no KVM or
-  real-host evidence.** One independent source audit of `fd48d39..538b56d`
+- **The boot exception and the reading of named sets have KVM guest evidence
+  only** ([run 51746310523](TEST-MATRIX.md#run-51746310523-0aa7b87-passed)), none
+  from a real host; policies with NAT are not exercised there. One independent source audit of `fd48d39..538b56d`
   found no critical or high issue, and a focused review of its repairs found no
   new fail-open. That review's findings are repaired
   ([ADR-0007](adr/0007-host-enforcement.md)), and those later repairs are not

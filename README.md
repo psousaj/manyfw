@@ -17,6 +17,15 @@ UFW and firewalld instead of overwriting their rules.
 > Apply to marked disposable QEMU/KVM guests). It is experimental software: read [Experimental Apply](#experimental-apply)
 > and the [security model](docs/SECURITY.md) before using it on a host you care
 > about.
+>
+> **This page describes `main`, which is ahead of v0.5.0.** The installer below
+> installs v0.5.0, which does not have `enable`, `disable`, `status`,
+> `confirm --console`, the lockout checks, the boot restore, Apply beside UFW or
+> firewalld, or the reading of fail2ban's ban list: with it, re-apply the policy
+> after every reboot and follow
+> [its own README](https://github.com/psousaj/manyfw/blob/v0.5.0/README.md).
+> To use them before the next release, build from `main`
+> ([Development](#development)).
 
 ## A policy
 
@@ -99,7 +108,7 @@ paths, upstream security groups and other firewall managers.
 ## Experimental Apply
 
 Available since v0.4.0; on real hosts since v0.5.0. This section describes
-`main`. It is opt-in
+`main`, not v0.5.0 ([differences](#manyfw)). It is opt-in
 (`--experimental`) and refuses to run unless all of these hold:
 
 - root. ManyFW never elevates itself: run `sudo manyfw …` using the root-owned copy from the
@@ -142,9 +151,13 @@ blocked and nothing is changed. The other manager's rules stay: both apply, and
 a ManyFW deny default closes ports that manager allows (a port it redirects to
 an allowed one stays reachable; the plan warns). On a default UFW or firewalld
 host IPv6 allows are refused. **A later change of the other manager's rules is
-not watched**: run `manyfw status` after changing it. A new deny or a fail2ban
-ban that reaches an allow makes `status` report a conflict and `apply` refuse;
-the boot restore restores beside it with a warning, and still refuses the whole
+not watched**: run `manyfw status` after changing it. With fail2ban, an allow
+restricted to addresses that are not banned keeps applying during a ban; one that
+covers a banned address (such as SSH from anywhere) makes `status` report a
+conflict and `apply` refuse until the ban ends, as a new deny does. A ban while a
+change waits for `confirm` only rolls it back if it reaches an allow, adds a rule
+(`iptables-multiport`) or is the first one of the nftables action. At boot,
+the restore works beside such a drop with a warning, and still refuses the whole
 policy for a change it cannot read or that could divert traffic. This support
 has KVM guest evidence ([run 51746310523](docs/TEST-MATRIX.md#run-51746310523-0aa7b87-passed)),
 none from a real host, and one source-review audit, whose repairs are not

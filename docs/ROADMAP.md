@@ -51,6 +51,18 @@ gates. v0.3.0 remains read-only and does not include or authorize
 `apply`; the bounded loopback UDP verdict fixture is not evidence of external
 reachability or complete behavior for every firewall manager and packet path.
 
+## Next release (on `main`, not published)
+
+KVM guest evidence for all of it is in [run 51746310523](TEST-MATRIX.md#run-51746310523-0aa7b87-passed); none is from a real host.
+
+- [x] Automatic lockout protection ([#67](https://github.com/psousaj/manyfw/issues/67))
+- [x] Boot restore, `enable`/`disable`/`status` ([#68](https://github.com/psousaj/manyfw/issues/68))
+- [x] VPS-like KVM evidence suite ([#69](https://github.com/psousaj/manyfw/issues/69))
+- [x] One-step Apply beside UFW, firewalld and other INPUT filters (ADR-0007)
+- [x] Foreign nftables sets read by element, such as fail2ban's bans (ADR-0007)
+- [x] Boot restore with a warning beside foreign rules that only drop allowed traffic (ADR-0007)
+- [ ] Publish the release
+
 ## v0.5.0 — Experimental Host Enforcement (published)
 
 Delivered by [#65](https://github.com/psousaj/manyfw/issues/65) in
@@ -65,9 +77,6 @@ an owner-approved exception).
 - [x] One-step `plan -f POLICY --observe` and `apply -f POLICY` with `--dry-run`
 - [x] Apply on real hosts behind `--experimental` (owner decision, 2026-12-09)
 - [x] Deny default closes INPUT for IPv4 and IPv6 (DHCPv6 client accepted)
-- [ ] Automatic lockout protection ([#67](https://github.com/psousaj/manyfw/issues/67)): implemented; KVM guest evidence in [run 51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d`
-- [ ] Boot restore, `enable`/`disable`/`status` ([#68](https://github.com/psousaj/manyfw/issues/68)): implemented; KVM guest evidence in [run 51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d`
-- [ ] VPS-like KVM evidence suite ([#69](https://github.com/psousaj/manyfw/issues/69)): suite written; its gate passed in [run 51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d`
 
 ## v0.4.0 — Experimental Guarded Enforcement (published)
 
@@ -161,7 +170,7 @@ stage 8, boot restore with `enable`/`disable` and `status`
 ([#68](https://github.com/psousaj/manyfw/issues/68); host authorization was
 dropped by the owner), are implemented. Their KVM evidence
 ([#69](https://github.com/psousaj/manyfw/issues/69)) is
-[run 51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d`: disposable
+[run 51746310523](TEST-MATRIX.md#run-51746310523-0aa7b87-passed) on `0aa7b87`: disposable
 guests only, no real host.
 
 ## Later
