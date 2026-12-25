@@ -143,8 +143,10 @@ a ManyFW deny default closes ports that manager allows (a port it redirects to
 an allowed one stays reachable; the plan warns). On a default UFW or firewalld
 host IPv6 allows are refused. **A later change of the other manager's rules can
 make the boot restore refuse the whole policy** (a deny ahead of its accept of
-an allowed port, or fail2ban): run `manyfw status` after changing it. This
-support has KVM guest evidence ([run 51693426249](docs/TEST-MATRIX.md#run-51693426249-bc0e849-passed)),
+an allowed port): run `manyfw status` after changing it. **Once fail2ban has
+banned an address with its nftables action** (Ubuntu 24.04's default), `apply`
+refuses every SSH allow, even after the ban expires; the live policy stays. This
+support has KVM guest evidence ([run 51720893851](docs/TEST-MATRIX.md#run-51720893851-5b307e3-passed)),
 none from a real host, and one source-review audit, whose repairs are not
 re-audited:
 

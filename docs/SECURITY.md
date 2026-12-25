@@ -498,7 +498,8 @@ What this does **not** cover:
   the re-correlation repairs then had one independent audit, which found no
   fail-open path. The repairs made from that one (per-family subnet
   comparison, unrecorded and refused re-correlations, recovery arm read errors)
-  are **not re-audited** and have unit evidence only. One independent audit of
+  are **not re-audited**; the subnet comparison has KVM evidence (run
+  51720893851), the rest unit evidence only. One independent audit of
   431d4dc..71b8388 (the ordering-cycle check, encapsulated routes, listening
   sockets and dump deadlines, as they then were) found no critical or high
   defect; its findings M1–M3 and L1–L5 are repaired. Those repairs were **not
@@ -513,13 +514,15 @@ What this does **not** cover:
   path; its lows are recorded in ADR-0007. It ran in the accepted KVM
   [run 51693426249](TEST-MATRIX.md#run-51693426249-bc0e849-passed). Of the
   repairs above that run exercised the listening-socket rule and the cycle
-  check; encapsulated routes and dump deadlines have unit evidence only. The
+  check, and run 51720893851 encapsulated routes; dump deadlines have unit
+  evidence only. The
   lows recorded for bc0e849 were repaired afterwards (ADR-0007, 2026-12-25).
   One independent source review of c566922..d8ebbb6 found no critical, high or
   medium defect and no enforcement fail-open; its lows are repaired too, and
-  **those repairs are not re-reviewed**. None of the changes since bc0e849 has
-  KVM evidence yet. Among them, the cycle check now takes its search path from
-  the running manager's `UnitPath`, which the accepted run did not.
+  **those repairs are not re-reviewed**. The changes
+  since bc0e849 ran in the accepted KVM [run 51720893851](TEST-MATRIX.md#run-51720893851-5b307e3-passed),
+  which exercised the `UnitPath` search path and the required `Job` line, not
+  `restore_job_dropped` or a firewalld that stops.
 
 ## Host enforcement on real hosts
 
@@ -562,8 +565,9 @@ may care about:
   [Remote-management lockout protection](#remote-management-lockout-protection).
 - **One-step Apply beside another manager's INPUT chain** (UFW, firewalld,
   iptables-nft or your own ruleset; owner decision, 2026-12-24, ADR-0007). KVM
-  [run 51693426249](TEST-MATRIX.md#run-51693426249-bc0e849-passed) ran it beside UFW,
-  firewalld and netfilter-persistent, in guests only. One independent
+  [run 51720893851](TEST-MATRIX.md#run-51720893851-5b307e3-passed) ran it beside UFW,
+  firewalld, netfilter-persistent, AlmaLinux's iptables units and fail2ban, in
+  guests only. One independent
   source-review audit of
   `431d4dc..7931709` found no fail-open path in the exemption; its findings are
   repaired or recorded in ADR-0007, and the repairs are not re-audited. ManyFW
@@ -592,8 +596,10 @@ may care about:
   re-run the checks above, so run `manyfw status` after changing that manager.
   **One narrow change can make the boot restore refuse the whole policy**: a
   deny ahead of the manager's accept of an allowed port (`ufw insert 1 deny
-  from <address>`, `ufw prepend`), or fail2ban (its nftables table counts even
-  after its bans expire). The host then has the manager's rules only: ports it
+  from <address>`, `ufw prepend`), or fail2ban's
+  rules, if they are loaded when the restore runs (with its nftables action they
+  count even after the bans expire). In the KVM run fail2ban started after the
+  restore, which restored; `status` and the next Apply did refuse. The host then has the manager's rules only: ports it
   allows that ManyFW closed are open again, as are Docker-published ports only
   ManyFW's FORWARD default closed. Restarting an `nftables.service` whose
   configuration starts with `flush ruleset` deletes ManyFW's table.
@@ -610,8 +616,8 @@ may care about:
   does not model VRF, re-injected traffic, cloud security groups or upstream
   NAT, and an allow is only as good as the other managers let it be.
 - Evidence is from disposable KVM guests, not from a real VPS or provider host.
-  KVM [run 51693426249](TEST-MATRIX.md#run-51693426249-bc0e849-passed) on `bc0e849`
-  passed every suite, all six production-recovery shards and all eleven
+  KVM [run 51720893851](TEST-MATRIX.md#run-51720893851-5b307e3-passed) on `5b307e3`
+  passed every suite, all six production-recovery shards and all fourteen
   `vps-host` shards (#67, #68, #69). Its DHCPv6 exchange under a deny default ran
   on a test link inside the guest. Real hosts differ (other distributions, managers,
   kernels, Docker versions). v0.5.0 published host enforcement; the lockout
@@ -797,12 +803,13 @@ apply.
 Residual risks, stated plainly:
 
 - **Boot evidence is from KVM guests only.** KVM
-  [run 51693426249](TEST-MATRIX.md#run-51693426249-bc0e849-passed) on `bc0e849` accepted the reboot scenarios on
-  Ubuntu 24.04, Debian 13 and Alpine guests
+  [run 51720893851](TEST-MATRIX.md#run-51720893851-5b307e3-passed) on `5b307e3` accepted the
+  reboot scenarios on Ubuntu 24.04, Debian 13, AlmaLinux 10.2 and Alpine guests
   ([#69](https://github.com/psousaj/manyfw/issues/69)). No real VPS or provider
-  host has run them, nor other kernels or images. Real `iptables.service` units
-  were stand-ins. Beside UFW, firewalld and netfilter-persistent the boot restored
-  a confirmed policy, and refused it after an unreadable rule was added. For the
+  host has run them, nor other kernels or images. Beside UFW,
+  firewalld, netfilter-persistent and AlmaLinux's own `iptables.service` the boot
+  restored a confirmed policy; beside the first three it refused it after an
+  unreadable rule was added. For the
   audits, see the
   [audit history](#remote-management-lockout-protection).
 - **A refusal at boot leaves the host without ManyFW's policy**, including its

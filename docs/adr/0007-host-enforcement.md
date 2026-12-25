@@ -2419,3 +2419,26 @@ Repaired after that review:
   wanted by a boot target.
 - A run that only drops a job keeps its cycles in the notes; cycle notes count
   computed runs; and a later run that cannot be used is named.
+
+### 2026-12-25: accepted KVM run on `5b307e3` (#67, #68, #69)
+
+KVM [run 51720893851](../TEST-MATRIX.md#run-51720893851-5b307e3-passed)
+passed every suite and both evidence gates, with the repairs of the previous note
+in it. It supersedes "No KVM evidence" there for the `UnitPath` search path and
+the required `Job` line, both on systemd 255, and the earlier unit-evidence-only
+statements for encapsulated routes and for the per-family re-correlation of a
+dual-stack Docker network. `restore_job_dropped`, the note for a missing
+supervisor and a firewalld that stops keep unit evidence only.
+
+**fail2ban, measured on Ubuntu 24.04, whose default ban action is `nftables`.**
+From the first ban on, Apply refuses any allow of the jailed port, including one
+restricted to an address that is not banned, and still does after the unban or
+the expiry; `status` reports `conflicts: refused`. With `iptables-multiport` only
+an allow that covers the banned address is refused, and only during the ban. The
+boot restore restored in both cases, because fail2ban became active about 4 s
+after it started: the refusal at boot described above needs its rules to be
+loaded first, which was not observed.
+
+**Open owner decision.** Reading the elements of a foreign set would make the
+restricted allow and the empty set provable. An allow from anywhere would still
+be refused during a ban, which is the shadowed-allow question already open above.
