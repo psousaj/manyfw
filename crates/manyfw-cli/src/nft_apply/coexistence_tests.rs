@@ -72,6 +72,73 @@ fn persistent(port: u16, verdict: &str) -> CapturedFirewall {
     captured
 }
 
+/// `captured` with fail2ban's nftables action as measured on Ubuntu 24.04:
+/// its own table ahead of priority 0 and a reject of a named set, which has
+/// no flags and no `elem` key while it is empty.
+pub(super) fn with_fail2ban(mut captured: CapturedFirewall, banned: &[&str]) -> CapturedFirewall {
+    let mut listing: Value = serde_json::from_slice(&captured.outputs["nft"]).unwrap();
+    let mut set = json!({"family": "inet", "table": "f2b-table", "name": "addr-set-sshd",
+        "handle": 1, "type": "ipv4_addr"});
+    if !banned.is_empty() {
+        set["elem"] = json!(banned);
+    }
+    listing["nftables"].as_array_mut().unwrap().extend([
+        json!({"table": {"family": "inet", "name": "f2b-table"}}),
+        json!({ "set": set }),
+        json!({"chain": {"family": "inet", "table": "f2b-table", "name": "f2b-chain",
+            "type": "filter", "hook": "input", "prio": -1, "policy": "accept"}}),
+        json!({"rule": {"family": "inet", "table": "f2b-table", "chain": "f2b-chain",
+        "handle": 3, "expr": [
+            {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}},
+                       "right": 22}},
+            {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}},
+                       "right": "@addr-set-sshd"}},
+            {"reject": {"type": "icmp", "expr": "port-unreachable"}}
+        ]}}),
+    ]);
+    captured
+        .outputs
+        .insert("nft".into(), serde_json::to_vec(&listing).unwrap());
+    captured
+}
+
+/// A ban refuses only the allows it overlaps, names the set and the element,
+/// and stops refusing when the set is empty again.
+#[test]
+fn a_fail2ban_ban_refuses_only_the_allows_it_overlaps() {
+    let host = || hand_written(0, json!([]));
+    for (source, banned, refused) in [
+        ("cidr:0.0.0.0/0", &[][..], false),
+        ("cidr:0.0.0.0/0", &["203.0.113.9"][..], true),
+        ("cidr:10.0.0.0/8", &["203.0.113.9"][..], false),
+        (
+            "cidr:203.0.113.0/24",
+            &["198.51.100.1", "203.0.113.9"][..],
+            true,
+        ),
+    ] {
+        let text = policy_text(2, source, 22);
+        let (_, plan) = accepted(host(), &text);
+        let outcome = live(&plan, &with_fail2ban(host(), banned));
+        match outcome {
+            Ok(()) => assert!(!refused, "{source} {banned:?}"),
+            Err(error) => {
+                let error = error.to_string();
+                assert!(refused, "{source} {banned:?}: {error}");
+                for words in [
+                    "allow rule ssh conflicts with foreign rule table f2b-table",
+                    "(source address in set addr-set-sshd, for example 203.0.113.9)",
+                ] {
+                    assert!(error.contains(words), "{words}: {error}");
+                }
+            }
+        }
+        // The plan says the same as the live admission.
+        let planned = refusals(with_fail2ban(host(), banned), &text);
+        assert_eq!(planned.contains("allow rule ssh"), refused, "{planned}");
+    }
+}
+
 /// A hand-written nftables INPUT chain at `priority` holding `rules`.
 fn hand_written(priority: i32, rules: Value) -> CapturedFirewall {
     let mut entries = vec![
@@ -548,7 +615,7 @@ fn the_manager_notice_claims_no_more_than_is_true() {
         "this host also has INPUT rules (ufw: filter/INPUT) that ManyFW does not manage",
         "deny default closes the ports they allow unless this policy allows them or they redirect them to a port it allows",
         "even one narrow deny, or a fail2ban ban",
-        "boot restore refuse the whole policy until a new plan is applied",
+        "refuses the whole policy for anything else",
         "check `manyfw status` after changing them",
     ] {
         assert!(notice.contains(part), "{part}: {notice}");
@@ -916,4 +983,134 @@ fn a_persistent_host_with_both_families_plans_and_is_named_once() {
             .count();
         assert_eq!(notices, 1, "{:?}", bundle.plan.input_warnings);
     }
+}
+
+fn fingerprint_of(captured: &CapturedFirewall) -> String {
+    ruleset_fingerprint(&captured.listing().unwrap()).unwrap()
+}
+
+/// `captured` with `entry` added to its listing.
+fn with_entries(mut captured: CapturedFirewall, entries: Value) -> CapturedFirewall {
+    let mut listing: Value = serde_json::from_slice(&captured.outputs["nft"]).unwrap();
+    listing["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .extend(entries.as_array().unwrap().iter().cloned());
+    captured
+        .outputs
+        .insert("nft".into(), serde_json::to_vec(&listing).unwrap());
+    captured
+}
+
+/// fail2ban bans and unbans while a change waits for `confirm`: elements of a
+/// foreign set alone, judged again, do not roll it back unless they refuse an
+/// allow (audit M2).
+#[test]
+fn a_ban_that_overlaps_no_allow_is_readmitted() {
+    let host = || hand_written(0, json!([]));
+    let text = policy_text(2, "cidr:10.0.0.0/8", 22);
+    let (_, plan) = accepted(host(), &text);
+    let before = with_fail2ban(host(), &[]);
+    let expected = fingerprint_of(&before);
+    let admitted = |captured: &CapturedFirewall| {
+        readmitted(&expected, captured, |captured| live(&plan, captured))
+    };
+    for banned in [&["203.0.113.9"][..], &["203.0.113.9", "198.51.100.1"]] {
+        let now = with_fail2ban(host(), banned);
+        assert_ne!(fingerprint_of(&now), expected);
+        assert!(!state_is(&fingerprint_of(&now), &expected));
+        assert!(admitted(&now).unwrap(), "{banned:?}");
+        // An unban is the same, from the other side.
+        let banned_then = fingerprint_of(&now);
+        assert!(readmitted(&banned_then, &before, |captured| live(&plan, captured)).unwrap());
+    }
+    // A ban inside the confirmed allow's sources.
+    let refusal = admitted(&with_fail2ban(host(), &["10.9.9.9"]))
+        .unwrap_err()
+        .to_string();
+    assert!(refusal.contains("allow rule ssh conflicts"), "{refusal}");
+}
+
+#[test]
+fn any_other_change_is_not_readmitted() {
+    let host = || hand_written(0, json!([]));
+    let map = |elements: Value| {
+        json!([
+            {"table": {"family": "inet", "name": "other"}},
+            {"map": {"family": "inet", "table": "other", "name": "verdicts",
+                "type": "ipv4_addr", "map": "verdict", "elem": elements}},
+        ])
+    };
+    let before = with_entries(
+        with_fail2ban(host(), &[]),
+        map(json!([["192.0.2.1", {"accept": null}]])),
+    );
+    let expected = fingerprint_of(&before);
+    let never = |captured: &CapturedFirewall| {
+        !readmitted(&expected, captured, |_| panic!("not judged")).unwrap()
+    };
+    // A verdict map's elements.
+    assert!(never(&with_entries(
+        with_fail2ban(host(), &[]),
+        map(json!([["192.0.2.2", {"accept": null}]])),
+    )));
+    // A set's declaration, beside its elements.
+    let mut redeclared = with_fail2ban(host(), &["203.0.113.9"]);
+    let text = String::from_utf8(redeclared.outputs["nft"].clone()).unwrap();
+    redeclared.outputs.insert(
+        "nft".into(),
+        text.replace(
+            "\"type\":\"ipv4_addr\"",
+            "\"flags\":[\"interval\"],\"type\":\"ipv4_addr\"",
+        )
+        .into_bytes(),
+    );
+    assert!(never(&with_entries(
+        redeclared,
+        map(json!([["192.0.2.1", {"accept": null}]])),
+    )));
+    // A rule.
+    assert!(never(&with_fail2ban(host(), &[])));
+    // Without a foreign set nothing carries a second fingerprint.
+    let plain = fingerprint_of(&host());
+    assert_eq!(plain.len(), 64, "{plain}");
+    assert!(!readmitted(&plain, &before, |_| panic!("not judged")).unwrap());
+}
+
+/// A timed element's countdown is no state: it never changes a fingerprint.
+#[test]
+fn a_ticking_element_does_not_change_the_fingerprint() {
+    let host = |expires: u32| {
+        with_entries(
+            hand_written(0, json!([])),
+            json!([
+                {"table": {"family": "inet", "name": "other"}},
+                {"set": {"family": "inet", "table": "other", "name": "bans", "type": "ipv4_addr",
+                    "flags": ["timeout"],
+                    "elem": [{"elem": {"val": "203.0.113.9", "timeout": 600, "expires": expires}}]}},
+            ]),
+        )
+    };
+    assert_eq!(fingerprint_of(&host(599)), fingerprint_of(&host(12)));
+    let ruleset = |expires| host(expires).listing().unwrap();
+    assert_eq!(
+        foreign_ruleset_fingerprint(&ruleset(599)).unwrap(),
+        foreign_ruleset_fingerprint(&ruleset(12)).unwrap()
+    );
+}
+
+/// A transaction of an older build recorded a fingerprint of the whole
+/// ruleset only: an unchanged host is still that state, and nothing else is.
+#[test]
+fn an_older_fingerprint_names_only_the_unchanged_ruleset() {
+    let with_sets = with_fail2ban(hand_written(0, json!([])), &["203.0.113.9"]);
+    let current = fingerprint_of(&with_sets);
+    let older = current.rsplit(':').next().unwrap().to_owned();
+    assert_eq!(older.len(), 64);
+    assert_ne!(older, current);
+    assert!(state_is(&current, &older));
+    let changed = fingerprint_of(&with_fail2ban(hand_written(0, json!([])), &[]));
+    assert!(!state_is(&changed, &older));
+    assert!(!state_is(&older, &current));
+    assert!(!readmitted(&older, &with_sets, |_| panic!("not judged")).unwrap());
 }

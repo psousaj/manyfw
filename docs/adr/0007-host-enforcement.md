@@ -2221,8 +2221,8 @@ chain at or before -300. The repairs below are not re-audited.
 
 Restoring at boot with a loud warning when the **only** obstacle is a shadowed
 allow would always leave the host tighter than not restoring. Unread rulesets,
-early chains and forwarding diversions would still refuse. **Not implemented;
-pending the owner's decision.**
+early chains and forwarding diversions would still refuse. **Resolved by the
+[2026-12-25 decision](#owner-decision-2026-12-25-named-sets-and-boot-restore-beside-a-shadowed-allow).**
 
 ### 2026-12-24: the listening sockets answer a changed destination address (#67)
 
@@ -2442,3 +2442,108 @@ loaded first, which was not observed.
 **Open owner decision.** Reading the elements of a foreign set would make the
 restricted allow and the empty set provable. An allow from anywhere would still
 be refused during a ban, which is the shadowed-allow question already open above.
+**Both are resolved by the decision below.**
+
+## Owner decision, 2026-12-25: named sets, and boot restore beside a shadowed allow
+
+The owner decided both open questions. Not independently reviewed; no KVM or
+real-host evidence yet. It supersedes "A boot restore that refuses restores
+nothing" above for a shadowed allow, and "its set is not read element by
+element" for the set types below.
+
+### Named sets
+
+**Decision.** A drop, reject, accept or return rule that looks up a foreign
+named set is judged by its elements
+([rules](../SECURITY.md#foreign-named-sets)). A restricted allow disjoint from
+the elements is proven; an empty set matches nothing; an overlap is a definite
+conflict that names the set and one element. Apply, the dry run, `status` and
+the boot restore share it, and Apply's repeat judges the live elements. No
+emitted rule changes.
+
+**Stability.** A set with no timeout that no rule changes is trusted as a named
+verdict map is, for an `accept` and a `!=` too, although userspace can edit it
+(fail2ban's set has no flags). A set whose elements can expire is read only in a
+positive drop or reject, and the whole class passes on to later rules, since an
+expired element no longer shields them. A set a rule changes, or `dynamic`, is
+undecided: the traffic itself can change it.
+
+**Rejected.** Reading sets only for drops (a `!= @allowed` drop, common in
+hand-written rulesets, would stay a conflict while verdict maps are already
+trusted); reading sets the packet path fills, as a snapshot (the next packet can
+change the answer); interface, concatenated and `ipset` sets (not read by the
+key parser).
+
+**Bound and cost.** 4096 entries per set. The network set arithmetic became near
+linear. Elements now appear in the plan's foreign ruleset. A ban between plan
+and Apply does not invalidate a bundle, which binds ManyFW's own table; one
+between Apply's fingerprint and its checkpoint refused before mutation, as any
+foreign change does (superseded by the audit repairs below: it is admitted
+again).
+
+### Boot restore beside a shadowed allow
+
+**Decision.** At boot only, when every blocking finding is a foreign drop or
+reject (a drop policy included; certain or undecided) that reaches what an allow
+rule accepts, and every other gate passes, the confirmed policy is restored with
+a warning ([contract](../SECURITY.md#services-boot-restore-and-status)). Each
+finding carries a typed subject; anything not marked a shadowed allow refuses,
+so a new kind of finding refuses by default.
+
+**Why sound.** Those foreign rules only refuse packets, and ManyFW's restored
+table only refuses more than no table. A finding whose undecided part is a
+rewrite, a jump to an unread chain or an unknown statement is a different
+finding and refuses.
+
+**Narrowed beyond the decision.** A policy with NAT entries has no exception:
+its redirect or DNAT changes where packets go, which is not only tighter. The
+drop of a NAT entry's derived accept refuses too.
+
+**Record and status.** `boot-restore.json` keeps `status: restored`, so an older
+reader reads it, and adds `shadowed_allows`. The unit exits 0: a failed unit
+would say nothing was restored. `status` keeps showing
+`restored_with_shadowed_allows` and what was shadowed for that boot, but it
+degrades the report only while the current `conflicts` check is not `clear`:
+once the foreign rule is gone the live policy is fully effective, and a check
+that cannot be run proves nothing. A later confirmation in place supersedes it.
+
+**Rejected.** A new `status` value (an older binary would not read the record);
+a non-zero exit; leaving Apply or `confirm` to warn instead of refuse (not asked,
+and at Apply the operator can fix the conflict); refusing only when the shadowed
+allow is a management path (management cannot be judged at boot: there is no
+connection to judge).
+
+**Named limit.** Restoring can cut a path that refusing would have left: `sshd`
+moved after confirmation to a port only the other manager allows, while that
+manager drops an allowed port. Lockout protection does not run at boot.
+
+### The audit and its repairs
+
+One independent source audit of `fd48d39..538b56d` found no critical or high
+issue and no fail-open in the boot exception. It found one conditional path in
+set reading and two availability problems. Repaired, not re-audited, no KVM
+evidence:
+
+- **A set userspace can edit proved a deny was not bypassed.** `ip saddr @x
+  return` ahead of a redirect admitted a FORWARD deny, and removing the element
+  later opened it. In the analysis of a deny, a lookup in a set or named map
+  without `constant` never shields. Named verdict maps had the same shape
+  before this branch and are covered.
+- **Set elements rolled a pending change back.** `confirm` compares a
+  whole-ruleset fingerprint, so a fail2ban ban or unban, or a timed element's
+  countdown, rolled the change back. Countdowns no longer count. Moved elements
+  of foreign sets are admitted again on one capture, before the batch, after it
+  and at `confirm`. **Rejected:** excluding set elements from the fingerprint
+  without judging them (a ban of the operator's source would be confirmed). A
+  fingerprint recorded by an older build still names an unchanged ruleset;
+  moved elements roll such a transaction back.
+- **Large sets cost about 30 million operations for one finding.** The cost is
+  bounded, and an evaluation that reads many prefixes counts as more steps of
+  the analysis bound. **No `TimeoutStartSec`:** a `oneshot` unit has none, and
+  adding one would kill the restore and leave the host without the policy.
+- **The boot exception was wider than its text.** It now needs the whole
+  foreign ruleset read, and each shadow to stand without a rewrite, an unplaced
+  hook or a missing host observation; the finding carries that in its type.
+- A rerun in the same boot keeps the record of the shadowed allows; a set that
+  counts elements it does not list, and an update of an unnamed set, stay
+  undecided.

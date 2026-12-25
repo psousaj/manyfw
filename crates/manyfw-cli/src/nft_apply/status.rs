@@ -3,7 +3,7 @@
 //! be observed is reported as unknown, never as healthy.
 
 use super::boot_restore::{
-    BootOutcome, BootResult, RESULT_FILE, RestoreBlock, RestoreRefusal, trusted_storage,
+    BootHost, BootOutcome, BootResult, RESULT_FILE, RestoreBlock, RestoreRefusal, trusted_storage,
 };
 use super::forward_check::{
     Report as ForwardReport, SetHealth, check_source_sets_in, forward_check,
@@ -16,7 +16,7 @@ use super::{
     plan_has_docker_sources,
 };
 use crate::service::{self, System as _};
-use manyfw_core::backend::{PacketPath, PlanOperation};
+use manyfw_core::backend::{PacketPath, PlanOperation, ShadowedAllow};
 use manyfw_core::transaction::{
     TransactionPlan, TransactionRecord, TransactionState, confirmation_sequence,
 };
@@ -45,6 +45,9 @@ pub(super) trait StatusProbe {
     fn host_addresses(&self) -> Result<Vec<ipnet::IpNet>, String>;
     /// Apply's admission of the confirmed plan against the live host.
     fn admission(&self, plan: &TransactionPlan) -> Result<(), AdmissionFailure>;
+    /// The boot restore's admission of the confirmed plan against the live
+    /// host: the allows it would find shadowed, or why it would refuse.
+    fn boot_admission(&self, plan: &TransactionPlan) -> Result<Vec<ShadowedAllow>, String>;
     /// Why a planned `docker:` source network no longer stands as planned,
     /// `None` when all do; an `Err` when that cannot be told.
     fn source_networks(&self, plan: &TransactionPlan) -> Result<Option<String>, String>;
@@ -219,8 +222,10 @@ pub(crate) struct StatusReport {
     /// `running`, `not_running`, `not_enabled` (running only), or `unknown`.
     pub(crate) recovery_supervisor: Item,
     /// The last boot restore: an outcome of this boot,
-    /// `superseded_by_later_confirmation` (a refused or failed one that no
-    /// longer matters), `never_run`, `not_run_this_boot`, `not_enabled`, or
+    /// `restored_with_shadowed_allows` (what happened then; it weighs only
+    /// while `conflicts` is not `clear`), `superseded_by_later_confirmation`
+    /// (a refused, failed, or shadowed one that no longer matters),
+    /// `never_run`, `not_run_this_boot`, `not_enabled`, or
     /// `unknown`.
     pub(crate) boot_restore: Item,
     /// Whether the recovery storage makes the next boot's restore refuse:
@@ -258,6 +263,30 @@ fn grade(state: &str) -> Grade {
         "unknown" => Grade::Unknown,
         _ => Grade::Bad,
     }
+}
+
+/// A restore beside shadowed allows is what happened at boot. It counts
+/// against the host only while the conflicts check of now does not show that
+/// nothing shadows an allow of the confirmed plan.
+fn boot_grade(boot_restore: &str, conflicts: &str) -> Grade {
+    match (boot_restore, conflicts) {
+        ("restored_with_shadowed_allows", "clear") => Grade::Good,
+        _ => grade(boot_restore),
+    }
+}
+
+/// What the next boot's restore would make of the rules that refuse an Apply
+/// now, by the restore's own admission of them. It runs before the network is
+/// up, so this judges the rules loaded now, not that moment.
+fn next_boot_line(boot: &Result<Vec<ShadowedAllow>, String>) -> String {
+    let outcome = match boot {
+        Ok(shadowed) if !shadowed.is_empty() => {
+            "would restore the policy with a warning, since only drops or rejects of allowed traffic stand in the way"
+        }
+        Ok(_) => "would restore it: it does not make that check",
+        Err(_) => "would refuse to restore it",
+    };
+    format!("on the rules loaded now, the next boot's restore {outcome}")
 }
 
 impl StatusReport {
@@ -421,10 +450,15 @@ pub(super) fn status<P: StatusProbe>(probe: &P) -> StatusReport {
             nat_item(probe, plan),
             match probe.admission(plan) {
                 Ok(()) => Item::new("clear"),
-                Err(AdmissionFailure::Refused(error)) => Item::with(
-                    "refused",
-                    format!("Apply would refuse the confirmed plan now: {error}"),
-                ),
+                Err(AdmissionFailure::Refused(error)) => {
+                    let mut item = Item::with(
+                        "refused",
+                        format!("Apply would refuse the confirmed plan now: {error}"),
+                    );
+                    item.details
+                        .push(next_boot_line(&probe.boot_admission(plan)));
+                    item
+                }
                 Err(AdmissionFailure::Unknown(error)) => Item::with(
                     "unknown",
                     format!(
@@ -446,7 +480,7 @@ pub(super) fn status<P: StatusProbe>(probe: &P) -> StatusReport {
                 grade(pending.state),
                 grade(owned_table.state),
                 grade(recovery_supervisor.state),
-                grade(boot_restore.state),
+                boot_grade(boot_restore.state, conflicts.state),
                 grade(restore_blocker.state),
                 grade(docker_sync.state),
                 grade(nat_host_addresses.state),
@@ -558,6 +592,24 @@ fn boot_restore_item<P: StatusProbe>(probe: &P, later_in_sync: Option<u64>) -> I
             .chain(recorded.clone())
             .collect(),
     };
+    let history = |result: &BootResult| {
+        result
+            .shadowed_allows
+            .iter()
+            .map(|allow| format!("at boot: {}", allow.finding))
+            .collect::<Vec<_>>()
+    };
+    let shadowed = |result: &BootResult| {
+        Item {
+        state: "restored_with_shadowed_allows",
+        details: std::iter::once(
+            "at boot the policy was restored while foreign rules dropped or rejected traffic its allows accept; `conflicts` says whether that still holds, and while it does, resolve them in their owning tool or plan and apply a policy without those allows".to_owned(),
+        )
+        .chain(history(result))
+        .chain(recorded.clone())
+        .collect(),
+    }
+    };
     match probe.restore_enabled() {
         Ok(true) => {}
         Ok(false) => {
@@ -572,7 +624,8 @@ fn boot_restore_item<P: StatusProbe>(probe: &P, later_in_sync: Option<u64>) -> I
         (Err(error), _) => item("unknown", error),
         (Ok(None), _) => item("never_run", ""),
         (Ok(Some(result)), Ok(boot)) if !boot.is_empty() && result.boot_id == boot => {
-            let superseded = matches!(result.status, BootOutcome::Refused | BootOutcome::Failed)
+            let superseded = (matches!(result.status, BootOutcome::Refused | BootOutcome::Failed)
+                || !result.shadowed_allows.is_empty())
                 && result
                     .confirmation_head
                     .zip(later_in_sync)
@@ -582,8 +635,19 @@ fn boot_restore_item<P: StatusProbe>(probe: &P, later_in_sync: Option<u64>) -> I
                     "superseded_by_later_confirmation",
                     "a policy was confirmed after this boot and is in place",
                 )
+            } else if !result.shadowed_allows.is_empty()
+                && matches!(
+                    result.status,
+                    BootOutcome::Restored | BootOutcome::AlreadyPresent
+                )
+            {
+                shadowed(result)
             } else {
-                item(outcome_name(result.status), "")
+                // A rerun that refused or deferred says so, with what the
+                // restore of this boot found.
+                let mut outcome = item(outcome_name(result.status), "");
+                outcome.details.extend(history(result));
+                outcome
             }
         }
         (Ok(Some(result)), Ok(boot)) if !boot.is_empty() && !result.boot_id.is_empty() => {
@@ -934,6 +998,10 @@ impl StatusProbe for LiveProbe<'_> {
                 translates.then(manyfw_linux::link_dumps).as_ref(),
             ),
         )
+    }
+
+    fn boot_admission(&self, plan: &TransactionPlan) -> Result<Vec<ShadowedAllow>, String> {
+        text(BootHost::admit(&NftBackend, plan))
     }
 
     fn source_networks(&self, plan: &TransactionPlan) -> Result<Option<String>, String> {

@@ -489,6 +489,7 @@ fn verdict_map_entries_are_split_by_their_keys() {
             rule(
                 1,
                 vec![s(Statement::VerdictMap {
+                    editable: false,
                     entries: [
                         (ConntrackState::Established, Statement::Accept),
                         (ConntrackState::Related, Statement::Accept),
@@ -1407,6 +1408,333 @@ fn a_rewrite_then_a_local_translation_bypasses_a_cidr_deny() {
 }
 
 mod output;
+
+/// Whether a boot restore may proceed beside what `chains` do to `operation`.
+fn exempt(
+    operation: PlanOperation,
+    chains: Vec<ForeignChain>,
+    local_sources: Option<LocalSources>,
+    local_delivery: Option<LocalSources>,
+) -> bool {
+    let mut ruleset = ruleset(chains);
+    ruleset.local_sources = local_sources;
+    ruleset.local_delivery = local_delivery;
+    let analysis = crate::backend::analyze_foreign_state(&[operation], &[], Some(&ruleset));
+    assert!(analysis.refusal().is_some(), "{:?}", ruleset.chains);
+    analysis.only_shadowed_allows().is_some()
+}
+
+fn unknown_sources() -> LocalSources {
+    LocalSources {
+        unknown: vec![(AddressFamily::Ipv4, "ip_nonlocal_bind is 1".into())],
+        ..LocalSources::default()
+    }
+}
+
+fn changes(field: RewriteField) -> RuleItem {
+    s(Statement::Rewrite {
+        field,
+        address: None,
+        port: None,
+        detail: "a change".into(),
+    })
+}
+
+/// A drop that is in doubt because of a rewrite, an unplaced hook or an
+/// unknown host observation is not a shadowed allow that a boot restore may
+/// wave through (audit L2).
+#[test]
+fn a_shadow_in_doubt_for_another_cause_is_not_exempt() {
+    let marked = |drop: Vec<RuleItem>| {
+        vec![
+            base(
+                "mark",
+                Hook::Input,
+                10,
+                vec![rule(1, vec![changes(RewriteField::Other)])],
+            ),
+            base("drop", Hook::Input, 20, vec![rule(1, drop)]),
+        ]
+    };
+    let undecided = vec![
+        m(Condition::Opaque {
+            detail: "meta mark".into(),
+        }),
+        s(Statement::Drop),
+    ];
+    // Without the mark change the same unmodelled match is only undecided.
+    let alone = vec![base(
+        "drop",
+        Hook::Input,
+        20,
+        vec![rule(1, undecided.clone())],
+    )];
+    assert!(exempt(tcp(22), alone, None, None));
+    assert!(!exempt(tcp(22), marked(undecided.clone()), None, None));
+    // The same within one chain.
+    let within = vec![base(
+        "in",
+        Hook::Input,
+        10,
+        vec![
+            rule(1, vec![changes(RewriteField::Other)]),
+            rule(2, undecided),
+        ],
+    )];
+    assert!(!exempt(tcp(22), within, None, None));
+    // A drop that reads nothing the change could decide stands without it.
+    let plain = with(dport(22), vec![s(Statement::Drop)]);
+    assert!(exempt(tcp(22), marked(plain.clone()), None, None));
+
+    // A rewritten address: only the widening reaches this drop.
+    let widened = vec![
+        base(
+            "nat",
+            Hook::Input,
+            10,
+            vec![rule(1, vec![changes(RewriteField::SourceAddress)])],
+        ),
+        base(
+            "drop",
+            Hook::Input,
+            20,
+            vec![rule(
+                1,
+                vec![
+                    m(Condition::SourceAddress {
+                        negated: false,
+                        networks: vec!["203.0.113.0/24".parse().unwrap()],
+                    }),
+                    s(Statement::Drop),
+                ],
+            )],
+        ),
+    ];
+    assert!(!exempt(tcp(22), widened, None, None));
+
+    let mut unplaced = base("drop", Hook::Input, 20, vec![rule(1, plain.clone())]);
+    unplaced.base.as_mut().unwrap().hook = Hook::Unknown;
+    assert!(!exempt(tcp(22), vec![unplaced], None, None));
+}
+
+#[test]
+fn a_shadow_that_depends_on_an_unknown_host_observation_is_not_exempt() {
+    // An allow that names no destination, past a drop of one address.
+    let allow_self = || allow(Protocol::Tcp, 22, "198.51.100.0/24", None);
+    let one_address = || {
+        vec![base(
+            "drop",
+            Hook::Input,
+            0,
+            vec![rule(
+                1,
+                vec![
+                    m(Condition::DestinationAddress {
+                        negated: false,
+                        networks: vec!["192.0.2.99/32".parse().unwrap()],
+                    }),
+                    s(Statement::Drop),
+                ],
+            )],
+        )]
+    };
+    let delivered = LocalSources::from(vec!["192.0.2.99/32".parse().unwrap()]);
+    assert!(exempt(allow_self(), one_address(), None, Some(delivered)));
+    assert!(!exempt(
+        allow_self(),
+        one_address(),
+        None,
+        Some(unknown_sources())
+    ));
+    // A drop that names no destination stands whatever is delivered here.
+    let plain = || {
+        vec![base(
+            "drop",
+            Hook::Input,
+            0,
+            vec![rule(1, with(dport(22), vec![s(Statement::Drop)]))],
+        )]
+    };
+    assert!(exempt(allow_self(), plain(), None, Some(unknown_sources())));
+
+    // Locally generated traffic of another host's sources is analysed only
+    // because this host's own are unknown.
+    let output = vec![base(
+        "out",
+        Hook::Output,
+        0,
+        vec![rule(1, with(dport(22), vec![s(Statement::Drop)]))],
+    )];
+    assert!(!exempt(tcp(22), output, Some(unknown_sources()), None));
+    // An INPUT drop reached from outside stands without them.
+    assert!(exempt(tcp(22), plain(), Some(unknown_sources()), None));
+}
+
+/// `10.0.0.0 + 2 * index`, for `index` in `range`.
+fn every_other(range: std::ops::Range<u32>) -> Vec<ipnet::IpNet> {
+    range
+        .map(|index| {
+            let address = std::net::Ipv4Addr::from(0x0a00_0000 + index * 2);
+            ipnet::IpNet::new(address.into(), 32).unwrap()
+        })
+        .collect()
+}
+
+fn source_set(negated: bool, networks: Vec<ipnet::IpNet>) -> RuleItem {
+    m(Condition::NamedSet {
+        name: "s".into(),
+        constant: false,
+        expires: false,
+        condition: Box::new(Condition::SourceAddress { negated, networks }),
+    })
+}
+
+/// The analysis of an allow from anywhere past one INPUT chain, and how many
+/// prefixes its set arithmetic read.
+fn measured(rules: Vec<Vec<RuleItem>>) -> (Vec<ConflictDiagnostic>, u64) {
+    let rules = rules
+        .into_iter()
+        .enumerate()
+        .map(|(index, items)| rule(index as u64 + 1, items))
+        .collect();
+    SET_WORK.with(|work| work.set(0));
+    let found = findings(
+        allow(Protocol::Tcp, 22, "0.0.0.0/0", None),
+        vec![base("in", Hook::Input, 0, rules)],
+    );
+    (found, SET_WORK.with(std::cell::Cell::get))
+}
+
+/// Boot admission runs before the network and Apply's inside its deadline:
+/// the worst sets cost a bounded number of operations, whatever the order of
+/// their elements.
+#[test]
+fn large_sets_cost_a_bounded_number_of_operations() {
+    let drop = || s(Statement::Drop);
+    // Negated: nothing outside the set is in it, so no element is looked for.
+    let (found, work) = measured(vec![vec![source_set(true, every_other(0..4096)), drop()]]);
+    assert!(found[0].detail.contains("(source address outside set s)"));
+    assert!(work < 1_000_000, "{work}");
+    // The class that reaches the drop overlaps only the second half.
+    let (found, work) = measured(vec![
+        vec![
+            source_set(false, every_other(0..2048)),
+            s(Statement::Accept),
+        ],
+        vec![source_set(false, every_other(0..4096)), drop()],
+    ]);
+    assert!(
+        found[0].detail.contains("for example 10.0.16.0)"),
+        "{found:?}"
+    );
+    assert!(work < 1_000_000, "{work}");
+}
+
+/// A set scattered over the address space leaves a complement too long to
+/// carry: the side outside it keeps the whole class, so a finding past it is
+/// possible rather than proven, and nothing is proven by it.
+#[test]
+fn a_fragmented_complement_keeps_the_whole_class() {
+    let scattered: Vec<ipnet::IpNet> = (0..4096_u32)
+        .map(|index| {
+            let address = std::net::Ipv4Addr::from(index.wrapping_mul(2_654_435_761));
+            ipnet::IpNet::new(address.into(), 32).unwrap()
+        })
+        .collect();
+    let (found, work) = measured(vec![
+        vec![source_set(false, scattered.clone()), s(Statement::Accept)],
+        vec![s(Statement::Drop)],
+    ]);
+    assert_eq!(
+        codes(&found),
+        BTreeSet::from(["foreign_drop_possible_conflict"]),
+        "{found:?}"
+    );
+    assert!(work < 2_000_000, "{work}");
+    // An allow disjoint from every element stays exactly proven.
+    let chains = vec![base(
+        "in",
+        Hook::Input,
+        0,
+        vec![rule(
+            1,
+            vec![source_set(false, scattered), s(Statement::Drop)],
+        )],
+    )];
+    assert!(findings(tcp(22), chains).is_empty());
+}
+
+/// The FORWARD deny walked past a PREROUTING chain whose first rule is
+/// `shield` for one source and whose second redirects port 80, for a deny of
+/// that source alone.
+fn behind_a_shield(shield: Vec<RuleItem>) -> Vec<ConflictDiagnostic> {
+    let mut deny = forward_deny();
+    if let PlanOperation::EnsureRule { source_subnets, .. } = &mut deny {
+        **source_subnets = vec!["10.0.0.5/32".parse().unwrap()];
+    }
+    let mut ruleset = ruleset(vec![base(
+        "PREROUTING",
+        Hook::Prerouting,
+        -100,
+        vec![
+            rule(1, shield),
+            rule(2, with(dport(80), vec![redirect(3128)])),
+        ],
+    )]);
+    ruleset.local_sources = host_local();
+    analyze_deny_bypasses(&[deny], &ruleset)
+}
+
+/// A set or map userspace can still edit never shields what could carry
+/// denied traffic past a deny: removing the element would open it. Only a
+/// `constant` one does.
+#[test]
+fn an_editable_set_or_map_never_proves_a_deny_is_not_bypassed() {
+    let listed: ipnet::IpNet = "10.0.0.5/32".parse().unwrap();
+    let source =
+        |negated: bool, networks: Vec<ipnet::IpNet>| Condition::SourceAddress { negated, networks };
+    let set = |constant: bool, expires: bool, condition: Condition| {
+        m(Condition::NamedSet {
+            name: "noproxy".into(),
+            constant,
+            expires,
+            condition: Box::new(condition),
+        })
+    };
+    for verdict in [Statement::Return, Statement::Accept, Statement::Drop] {
+        for (constant, expires, condition) in [
+            (false, false, source(false, vec![listed])),
+            (false, false, source(true, Vec::new())),
+            (false, true, source(false, vec![listed])),
+        ] {
+            let findings =
+                behind_a_shield(vec![set(constant, expires, condition), s(verdict.clone())]);
+            assert_eq!(
+                codes(&findings),
+                BTreeSet::from(["foreign_translation_bypass"]),
+                "{verdict:?} {findings:?}"
+            );
+        }
+        let constant = behind_a_shield(vec![
+            set(true, false, source(false, vec![listed])),
+            s(verdict.clone()),
+        ]);
+        assert!(constant.is_empty(), "{verdict:?} {constant:?}");
+    }
+    for verdict in [Statement::Return, Statement::Accept, Statement::Drop] {
+        let map = |editable| {
+            behind_a_shield(vec![s(Statement::VerdictMap {
+                editable,
+                entries: vec![VerdictMapEntry {
+                    key: source(false, vec![listed]),
+                    verdict: verdict.clone(),
+                }],
+            })])
+        };
+        assert!(!map(true).is_empty(), "{verdict:?}");
+        assert!(map(false).is_empty(), "{verdict:?}");
+    }
+}
 
 /// KVM run 48409859852: Docker's native nftables backend drops direct access
 /// to each container address in a raw PREROUTING chain

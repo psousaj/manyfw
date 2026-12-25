@@ -77,6 +77,7 @@ fn boot_result(status: BootOutcome, boot: &str) -> BootResult {
         unix_time: 1,
         confirmation_head: None,
         waited_for: Vec::new(),
+        shadowed_allows: Vec::new(),
     }
 }
 
@@ -90,6 +91,7 @@ struct Probe {
     sets: Result<SetHealth, String>,
     addresses: Result<Vec<ipnet::IpNet>, String>,
     admission: Result<(), AdmissionFailure>,
+    boot_admission: Result<Vec<manyfw_core::backend::ShadowedAllow>, String>,
     networks: Result<Option<String>, String>,
     recorrelated: Vec<String>,
     supervisor: Result<bool, String>,
@@ -110,6 +112,7 @@ impl Probe {
             sets: Ok(SetHealth::Synced),
             addresses: Ok(vec!["192.0.2.1/32".parse().unwrap()]),
             admission: Ok(()),
+            boot_admission: Ok(Vec::new()),
             networks: Ok(None),
             recorrelated: Vec::new(),
             supervisor: Ok(true),
@@ -150,6 +153,12 @@ impl StatusProbe for Probe {
     }
     fn admission(&self, _plan: &TransactionPlan) -> Result<(), AdmissionFailure> {
         self.admission.clone()
+    }
+    fn boot_admission(
+        &self,
+        _plan: &TransactionPlan,
+    ) -> Result<Vec<manyfw_core::backend::ShadowedAllow>, String> {
+        self.boot_admission.clone()
     }
     fn source_networks(&self, _plan: &TransactionPlan) -> Result<Option<String>, String> {
         self.networks.clone()
@@ -779,4 +788,157 @@ fn a_restore_refused_for_an_unreported_firewalld_degrades_the_host() {
     assert_eq!(report.boot_restore.state, "refused");
     assert!(report.boot_restore.details[0].ends_with(reason));
     assert_eq!(report.overall, Overall::Degraded);
+}
+
+/// A restore beside shadowed allows is what happened at boot: it stays shown,
+/// and weighs only while the conflicts check of now is not clear.
+#[test]
+fn a_restore_beside_shadowed_allows_weighs_only_while_conflicts_is_not_clear() {
+    let shadowed = manyfw_core::backend::ShadowedAllow {
+        rule: "ssh".into(),
+        finding: "allow rule ssh conflicts with foreign rule table t".into(),
+    };
+    let restored = |outcome| {
+        let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+        let mut result = boot_result(outcome, "boot-1");
+        result.shadowed_allows = vec![shadowed.clone()];
+        probe.boot_result = Ok(Some(result));
+        probe
+    };
+    let history = format!("at boot: {}", shadowed.finding);
+    for outcome in [BootOutcome::Restored, BootOutcome::AlreadyPresent] {
+        for (admission, conflicts, overall) in [
+            (
+                Err(AdmissionFailure::Refused("a foreign rule".into())),
+                "refused",
+                Overall::Degraded,
+            ),
+            (Ok(()), "clear", Overall::Healthy),
+            (
+                Err(AdmissionFailure::Unknown("Docker is unreachable".into())),
+                "unknown",
+                Overall::Degraded,
+            ),
+        ] {
+            let mut probe = restored(outcome);
+            probe.admission = admission;
+            let report = status(&probe);
+            assert_eq!(report.conflicts.state, conflicts);
+            assert_eq!(report.overall, overall, "{conflicts}");
+            assert_eq!(report.boot_restore.state, "restored_with_shadowed_allows");
+            assert!(
+                report.boot_restore.details.contains(&history),
+                "{:?}",
+                report.boot_restore.details
+            );
+            assert!(report.human().contains(&history));
+        }
+    }
+    // The check does not run without a readable plan.
+    let mut probe = restored(BootOutcome::Restored);
+    probe.confirmed = Err("unreadable".into());
+    let report = status(&probe);
+    assert_eq!(report.conflicts.state, "not_checked");
+    assert_eq!(report.overall, Overall::Degraded);
+    // Anything else wrong still counts.
+    let mut probe = restored(BootOutcome::Restored);
+    probe.table = Ok(TableState::Differs);
+    assert_eq!(status(&probe).overall, Overall::Degraded);
+}
+
+/// A rerun that refused stays a refusal, with what the boot restore found
+/// kept beside it.
+#[test]
+fn a_refused_rerun_shows_as_refused_with_the_boot_history() {
+    let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+    let mut result = boot_result(BootOutcome::Refused, "boot-1");
+    result.shadowed_allows = vec![manyfw_core::backend::ShadowedAllow {
+        rule: "ssh".into(),
+        finding: "shadowed".into(),
+    }];
+    probe.boot_result = Ok(Some(result));
+    let report = status(&probe);
+    assert_eq!(report.boot_restore.state, "refused");
+    assert_eq!(report.overall, Overall::Degraded);
+    assert!(
+        report
+            .boot_restore
+            .details
+            .contains(&"at boot: shadowed".to_owned()),
+        "{:?}",
+        report.boot_restore.details
+    );
+}
+
+/// A refused `conflicts` also says what the next boot restore would make of
+/// the same rules, in one more line.
+#[test]
+fn a_refused_conflict_says_what_the_next_boot_restore_would_do() {
+    let shadowed = manyfw_core::backend::ShadowedAllow {
+        rule: "ssh".into(),
+        finding: "shadowed".into(),
+    };
+    for (boot, words) in [
+        (
+            Ok(vec![shadowed]),
+            "would restore the policy with a warning",
+        ),
+        (
+            Ok(Vec::new()),
+            "would restore it: it does not make that check",
+        ),
+        (
+            Err("refused at boot".to_owned()),
+            "would refuse to restore it",
+        ),
+    ] {
+        let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+        probe.admission = Err(AdmissionFailure::Refused("a foreign rule".into()));
+        probe.boot_admission = boot;
+        let report = status(&probe);
+        assert_eq!(report.conflicts.state, "refused");
+        assert_eq!(report.conflicts.details.len(), 2);
+        assert!(
+            report.conflicts.details[1].contains(words),
+            "{:?}",
+            report.conflicts.details
+        );
+    }
+    for admission in [
+        Ok(()),
+        Err(AdmissionFailure::Unknown("Docker is unreachable".into())),
+    ] {
+        let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+        probe.admission = admission;
+        assert!(
+            !status(&probe)
+                .conflicts
+                .details
+                .iter()
+                .any(|line| line.contains("next boot"))
+        );
+    }
+}
+
+#[test]
+fn a_later_confirmation_in_sync_makes_a_shadowed_restore_historical() {
+    let store = manyfw_core::transaction::MemoryStore::default();
+    let mut confirmed = record(plan(DOCKER_GOLDEN));
+    confirmed.state = TransactionState::Confirmation;
+    manyfw_core::transaction::TransactionStore::save(&store, &confirmed).unwrap();
+    confirmed.state = TransactionState::Confirmed;
+    manyfw_core::transaction::save_confirmed(&store, &mut confirmed).unwrap();
+    let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+    probe.confirmed = Ok(Some((confirmed, None)));
+    let mut result = boot_result(BootOutcome::Restored, "boot-1");
+    result.confirmation_head = Some(0);
+    result.shadowed_allows = vec![manyfw_core::backend::ShadowedAllow {
+        rule: "ssh".into(),
+        finding: "shadowed".into(),
+    }];
+    probe.boot_result = Ok(Some(result));
+    assert_eq!(
+        status(&probe).boot_restore.state,
+        "superseded_by_later_confirmation"
+    );
 }

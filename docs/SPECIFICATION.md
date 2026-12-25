@@ -1116,7 +1116,8 @@ set's, on OUTPUT, or other than allow, and any other source carrying a set.
 elements are not. One canonical form, shared by the owned-state binding,
 the checkpoint, rollback's comparisons, live and interrupted verification,
 and the ruleset fingerprints, removes the elements of `inet manyfw`'s
-`docker_src_*` sets (and only those). A checkpoint therefore never holds
+`docker_src_*` sets (and only those; the fingerprints and the capture's
+consistency check also ignore every timed element's countdown). A checkpoint therefore never holds
 elements, and restoring it declares the sets empty. The ownership check
 accepts such a set only in the v2 layout and only as Apply declares it
 (family, table, a pair's `_a` or `_b` name, type, `flags timeout`, the fixed
@@ -1699,8 +1700,9 @@ there is no repository-relative default policy path.
   chain stays `owner: Unknown`. iptables-legacy INPUT rules are named
   `iptables-legacy: <table>/INPUT`. It is printed by `plan --observe`, the Apply
   review and the dry run. It also says that a later conflicting change of those
-  rules makes `status` report a conflict and the boot restore refuse the whole
-  policy.
+  rules makes `status` report a conflict, and that the next boot restore
+  restores beside rules that only drop or reject allowed traffic and refuses
+  the whole policy for anything else.
 
   Beside it, on any host, a foreign PREROUTING `redirect` or `dnat` to a local
   address that hands an INPUT allow traffic from another port (or, for an allow
@@ -1717,6 +1719,14 @@ there is no repository-relative default policy path.
   is refused with the conflict diagnostic (`allow rule <id> conflicts with ...`
   or `may conflict with ...`). On a default UFW or firewalld host every IPv6
   allow is a possible conflict (UFW's `rt` drop, firewalld's reverse-path drop).
+  A rule that looks up a named set is judged by its elements where the set and
+  the rule are of a
+  [read shape](SECURITY.md#foreign-named-sets); the finding then ends with
+  `(<field> in set <name>, for example <element>)`, `(<field> outside set
+  <name>)` or `(protocol in set <name>)`. In the plan's foreign ruleset such a
+  match is `{"NamedSet":{"name","constant","expires","condition"}}`,
+  `condition` holding the elements as the literal match they make; a named
+  verdict map without the `constant` flag adds `"editable":true`.
   Apply, the dry run, `status` and the boot restore repeat the analysis and, for
   schema v2 plans, the fully-read and priority conditions on the live ruleset;
   there the refusal begins `another manager's INPUT chain cannot stand beside
@@ -1848,7 +1858,8 @@ there is no repository-relative default policy path.
   before the first Apply exits 0, with a note that nothing will be restored
   until a policy is applied and confirmed. With one and no blocker, the note
   says only that the stored records are usable: the boot restore still judges
-  the host. The host gates of the restore (nft and kernel
+  the host, and restores with a warning when the only obstacle is a shadowed
+  allow. The host gates of the restore (nft and kernel
   versions, the live table, admission) are not judged. It holds the transaction
   lock from the pending check to the last service change.
 
@@ -1945,6 +1956,14 @@ there is no repository-relative default policy path.
   `"waited_for":[{"manager":"firewalld","state":"RUNNING","waited_ms":N}]` to
   the result (`state`: `RUNNING`, `FAILED`, or `unreported` with a refusal);
   the field is absent otherwise, and records without it stay valid.
+  When the only obstacle is foreign rules that drop or reject (or may) what
+  allow rules accept, and the policy translates no addresses, it restores
+  ([security model](SECURITY.md#services-boot-restore-and-status)): `status`
+  stays `restored` (`already_present` on a later run in the same boot),
+  `detail` ends with `; WARNING: foreign rules drop or reject traffic that
+  these allow rules accept: <ids> ...` (ten ids at most), the same text goes to
+  stderr, and the result adds `"shadowed_allows":[{"rule","finding"}]`; the
+  field is absent otherwise, and records without it stay valid.
   It prints `{"status","transaction_id","detail","boot_id","unix_time",
   "confirmation_head"}` (the newest confirmation sequence then, 0 when none) and
   exits 0 for `restored`, `already_present`, `no_confirmed_plan` and
@@ -1963,7 +1982,13 @@ there is no repository-relative default policy path.
   by the same read-only check, or `unknown`; any blocker makes the report not
   healthy), `boot_restore` (this boot's outcome,
   `pending_next_boot` when `enable` enabled it in this boot and it has not run,
-  `superseded_by_later_confirmation` when it was `refused` or `failed` and a
+  `restored_with_shadowed_allows` when it restored beside foreign rules that
+  shadowed allows, with one `at boot: <finding>` detail per shadowed allow;
+  it degrades the report only while the current `conflicts` is not `clear`
+  (`refused`, `unknown` or `not_checked`; a later run of the same boot that
+  refused or deferred reports its own outcome, with those `at boot:` details),
+  `superseded_by_later_confirmation` when it was `refused`, `failed` or
+  restored with shadowed allows and a
   policy confirmed afterwards is `in_sync`, `never_run`, `not_run_this_boot`,
   `not_enabled`, `unknown`), `docker_sync` (`healthy`, `not_needed`,
   `not_running`, `unsynced`, `drifted`, `docker_source_replan_required` when a
@@ -1976,7 +2001,9 @@ there is no repository-relative default policy path.
   re-correlated after a reboot: bridge <bridge> ifindex <planned> -> <now> (boot
   <boot ID>, by <writer>, at unix time <seconds>)`, and a re-correlated source
   that is in sync is `healthy`), `nat_host_addresses`
-  (`none`, `current`, `changed`, `unknown`), `conflicts` (Apply's admission of
+  (`none`, `current`, `changed`, `unknown`), `conflicts` (when `refused`, a
+second detail says whether the next boot restore would restore the policy with a
+warning, restore it, or refuse, on the rules loaded now; Apply's admission of
   the confirmed plan now: `clear`, `refused` with the reason, `unknown` when it
   refuses while evidence is missing, such as Docker unreachable or unreadable
   legacy tables, addresses or links, `not_checked`) and `docker_publications`
@@ -2071,7 +2098,12 @@ there is no repository-relative default policy path.
   later translation or a publication moved to another host port or address
   needs re-plan, bind, and Apply (`manyfw forward-check` reports both). Apply
   returns a one-time confirmation token and automatically rolls back
-  unconfirmed changes at the bounded deadline. After reboot, if the ManyFW
+  unconfirmed changes at the bounded deadline. Where another manager declares a
+  set, the ruleset fingerprint is `sets-v1:<without foreign set elements>:<whole>`
+  (both SHA-256), otherwise the whole-ruleset SHA-256. When only those elements
+  moved, before the batch, after it or at `confirm`, one capture is admitted
+  again as Apply admits, and the change proceeds only if it passes; `confirm`
+  checks the deadline again afterwards. Recovery never does this. After reboot, if the ManyFW
   table is already absent and the recorded checkpoint expected no ManyFW table,
   recovery may mark the scoped transaction restored without modifying foreign
   ruleset state. For a nonempty checkpoint, recreation of an absent table

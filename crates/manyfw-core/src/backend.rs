@@ -1714,6 +1714,38 @@ pub struct ConflictDiagnostic {
     /// unknown-local-sources reason), kept apart from `detail` so equal
     /// findings deduplicate whichever path produced them.
     pub notes: Vec<String>,
+    /// What the finding is about.
+    pub subject: ConflictSubject,
+}
+
+/// What a blocking finding is about. Every one blocks Apply, the dry run,
+/// and `status`; only a boot restore tells them apart, and every subject but
+/// [`ConflictSubject::ShadowedAllow`] refuses there too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictSubject {
+    /// A foreign drop or reject, a drop policy included, reaches (definitely
+    /// or possibly) traffic that an allow rule of the plan accepts. Such a
+    /// rule can only make the host refuse more.
+    ShadowedAllow {
+        rule_id: String,
+        /// Which foreign drop, or which chain's policy.
+        statement: usize,
+        /// The drop reached that traffic without depending on a rewrite, a
+        /// hook the analysis cannot place, or a host observation it lacks.
+        /// A boot restore needs that of every shadow it names, from this
+        /// path or another.
+        stands: bool,
+    },
+    /// Anything else, an unknown effect included.
+    Other,
+}
+
+/// An allow rule that foreign drops or rejects shadow, with the first
+/// finding about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowedAllow {
+    pub rule: String,
+    pub finding: String,
 }
 
 impl ConflictDiagnostic {
@@ -1734,6 +1766,45 @@ pub struct ConflictAnalysis {
 }
 
 impl ConflictAnalysis {
+    /// The allow rules that foreign drops or rejects shadow, when that is all
+    /// that blocks: empty when nothing does, `None` when any finding is about
+    /// anything else.
+    pub fn only_shadowed_allows(&self) -> Option<Vec<ShadowedAllow>> {
+        // The drops of each allow that stand on their own.
+        let standing = self
+            .blocking
+            .iter()
+            .filter_map(|finding| match &finding.subject {
+                ConflictSubject::ShadowedAllow {
+                    rule_id,
+                    statement,
+                    stands: true,
+                } => Some((rule_id.as_str(), *statement)),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut shadowed: Vec<ShadowedAllow> = Vec::new();
+        for finding in &self.blocking {
+            let ConflictSubject::ShadowedAllow {
+                rule_id, statement, ..
+            } = &finding.subject
+            else {
+                return None;
+            };
+            if !standing.contains(&(rule_id.as_str(), *statement)) {
+                return None;
+            }
+            if !shadowed.iter().any(|allow| allow.rule == *rule_id) {
+                shadowed.push(ShadowedAllow {
+                    rule: rule_id.clone(),
+                    finding: finding.rendered(),
+                });
+            }
+        }
+        shadowed.sort_by(|left, right| left.rule.cmp(&right.rule));
+        Some(shadowed)
+    }
+
     /// The refusal for the first blocking finding, carrying every distinct
     /// note of the analysis once, whichever finding sorts first.
     pub fn refusal(&self) -> Option<String> {
@@ -3400,6 +3471,7 @@ pub fn analyze_foreign_state(
     for finding in std::mem::take(&mut analysis.blocking) {
         match merged.last_mut() {
             Some(last) if last.code == finding.code && last.detail == finding.detail => {
+                merge_subject(&mut last.subject, finding.subject);
                 last.notes.extend(finding.notes);
                 last.notes.sort();
                 last.notes.dedup();
@@ -3409,6 +3481,30 @@ pub fn analyze_foreign_state(
     }
     analysis.blocking = merged;
     analysis
+}
+
+/// The subject of one finding reached twice: a shadow stands when either
+/// reach does; two different subjects are not a shadow.
+fn merge_subject(kept: &mut ConflictSubject, other: ConflictSubject) {
+    match (kept, other) {
+        (
+            ConflictSubject::ShadowedAllow {
+                rule_id,
+                statement,
+                stands,
+            },
+            ConflictSubject::ShadowedAllow {
+                rule_id: other_rule,
+                statement: other_statement,
+                stands: other_stands,
+            },
+        ) if *rule_id == other_rule && *statement == other_statement => *stands |= other_stands,
+        (kept, other) => {
+            if *kept != other {
+                *kept = ConflictSubject::Other;
+            }
+        }
+    }
 }
 
 fn block_rule_notes(
@@ -4709,7 +4805,7 @@ fn foreign_input_notice(named: &str, default_action: Action) -> String {
         ""
     };
     format!(
-        "this host also has INPUT rules ({named}) that ManyFW does not manage and never changes. Both sets of rules apply: what they drop stays closed{closes}. The management-path check simulates ManyFW's chains only. Nothing watches their rules: a later change that conflicts with this policy (even one narrow deny, or a fail2ban ban) makes `manyfw status` report a conflict and makes the boot restore refuse the whole policy until a new plan is applied, so check `manyfw status` after changing them"
+        "this host also has INPUT rules ({named}) that ManyFW does not manage and never changes. Both sets of rules apply: what they drop stays closed{closes}. The management-path check simulates ManyFW's chains only. Nothing watches their rules: a later change that conflicts with this policy (even one narrow deny, or a fail2ban ban) makes `manyfw status` report a conflict. The next boot restore then restores beside rules that only drop or reject what an allow rule accepts, with a warning, and refuses the whole policy for anything else, so check `manyfw status` after changing them"
     )
 }
 

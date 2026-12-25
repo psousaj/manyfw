@@ -17,13 +17,14 @@ use super::{
     delete_owned_table_command,
     forward_check::{latest_confirmed_record, read_records_unrepaired},
     host_state::{acquire_retrying, remove_arms},
-    nft_runtime_ready, record_has_current_recovery_semantics, recovery_directory_metadata,
-    refuse_forward_bypass_chains, refuse_legacy_forward_diversion, refuse_unordered_foreign_chains,
-    require_trusted_executable, run_nft_json, validate_foreign_rules_with_delivery,
+    judge_foreign_rules_for_restore, nft_runtime_ready, record_has_current_recovery_semantics,
+    recovery_directory_metadata, refuse_forward_bypass_chains, refuse_legacy_forward_diversion,
+    refuse_unordered_foreign_chains, require_trusted_executable, run_nft_json,
     validate_plan_structure_against, verified_allow_dnat, verify_change_artifact_binding,
     verify_recovery_arms_except_finished, with_unverified_reasons, write_atomic,
 };
 use crate::service::{self, Ran, ServiceManager, System as _};
+use manyfw_core::backend::ShadowedAllow;
 use manyfw_core::transaction::{
     ChangeArtifact, Clock, FileStore, LinuxClock, TransactionPlan, TransactionRecord,
     TransactionState, TransactionStore, fail_if_unstarted, latest_confirmed,
@@ -50,8 +51,9 @@ pub(super) trait BootHost {
     /// error when one exists that is not verifiably ManyFW's.
     fn owned_listing(&self) -> TxResult<Option<Value>>;
     /// The live admission checks of `plan` that hold before the network and
-    /// Docker are up.
-    fn admit(&self, plan: &TransactionPlan) -> TxResult<()>;
+    /// Docker are up. Returns the allow rules that foreign drops shadow when
+    /// that is the only obstacle.
+    fn admit(&self, plan: &TransactionPlan) -> TxResult<Vec<ShadowedAllow>>;
     /// Submits one atomic nft batch, under the transaction lock.
     fn submit(&self, document: &str) -> TxResult<()>;
     fn boot_id(&self) -> String;
@@ -103,12 +105,17 @@ pub(crate) struct BootResult {
     /// confirmed policy was validated beside them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) waited_for: Vec<ManagerWait>,
+    /// The allow rules that foreign drops or rejects shadowed when the policy
+    /// was restored all the same: it is not fully effective.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) shadowed_allows: Vec<ShadowedAllow>,
 }
 
 struct Attempt {
     status: BootOutcome,
     transaction_id: Option<String>,
     detail: String,
+    shadowed_allows: Vec<ShadowedAllow>,
 }
 
 impl Attempt {
@@ -117,6 +124,7 @@ impl Attempt {
             status,
             transaction_id: transaction_id.map(str::to_owned),
             detail: detail.into(),
+            shadowed_allows: Vec::new(),
         }
     }
 }
@@ -154,6 +162,7 @@ pub(super) fn record_pending_next_boot_at(root: &Path, uid: u32, boot_id: &str) 
             unix_time: unix_time(),
             confirmation_head: None,
             waited_for: Vec::new(),
+            shadowed_allows: Vec::new(),
         },
     )
 }
@@ -178,6 +187,7 @@ pub(super) fn boot_restore<H: BootHost>(host: &H, root: &Path, uid: u32) -> TxRe
                 unix_time: unix_time(),
                 confirmation_head,
                 waited_for,
+                shadowed_allows: attempt.shadowed_allows,
             }
         };
     if !trusted_storage(root, uid)? {
@@ -200,7 +210,8 @@ pub(super) fn boot_restore<H: BootHost>(host: &H, root: &Path, uid: u32) -> TxRe
     match attempted {
         Ok(done) => {
             let failed = done.status == BootOutcome::Failed;
-            let result = finish(done, head, waited);
+            let mut result = finish(done, head, waited);
+            carry_shadows(root, &mut result);
             record(root, &result);
             if failed {
                 return Err(backend_error(&result.detail));
@@ -208,18 +219,17 @@ pub(super) fn boot_restore<H: BootHost>(host: &H, root: &Path, uid: u32) -> TxRe
             Ok(result)
         }
         Err(error) => {
-            record(
-                root,
-                &finish(
-                    Attempt::new(
-                        BootOutcome::Refused,
-                        transaction_id.as_deref(),
-                        error.to_string(),
-                    ),
-                    head,
-                    waited,
+            let mut result = finish(
+                Attempt::new(
+                    BootOutcome::Refused,
+                    transaction_id.as_deref(),
+                    error.to_string(),
                 ),
+                head,
+                waited,
             );
+            carry_shadows(root, &mut result);
+            record(root, &result);
             Err(error)
         }
     }
@@ -248,6 +258,33 @@ fn unix_time() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
+}
+
+/// A later run in the same boot that judged nothing (the table is in place,
+/// or it refused or deferred) keeps the shadowed allows the restore recorded,
+/// while the newest confirmation is the one it judged. A confirmation that
+/// cannot be read keeps them too.
+fn carry_shadows(root: &Path, result: &mut BootResult) {
+    if !matches!(
+        result.status,
+        BootOutcome::AlreadyPresent | BootOutcome::DeferredToRecovery | BootOutcome::Refused
+    ) {
+        return;
+    }
+    let earlier = std::fs::read(root.join(RESULT_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<BootResult>(&bytes).ok());
+    let Some(earlier) = earlier.filter(|earlier| {
+        earlier.boot_id == result.boot_id
+            && (result.confirmation_head.is_none()
+                || result.confirmation_head == earlier.confirmation_head)
+    }) else {
+        return;
+    };
+    if !earlier.shadowed_allows.is_empty() {
+        result.confirmation_head = earlier.confirmation_head;
+        result.shadowed_allows = earlier.shadowed_allows;
+    }
 }
 
 fn record(root: &Path, result: &BootResult) {
@@ -364,18 +401,25 @@ fn attempt<H: BootHost>(
     // Only here: recovery of an interrupted transaction was decided above and
     // never waits for another manager.
     firewalld::wait(host, waited)?;
-    host.admit(&record.plan)?;
+    let shadowed = host.admit(&record.plan)?;
     host.submit(&document)?;
     let verified = host.owned_listing().and_then(|listing| {
         let listing = listing.ok_or_else(|| backend_error("the table is missing"))?;
         NftBackend::verify_interrupted_plan(&record.plan, &listing)
     });
     Ok(match verified {
-        Ok(()) => Attempt::new(
-            BootOutcome::Restored,
-            Some(&id),
-            restored_detail(super::plan_has_docker_sources(&record.plan)),
-        ),
+        Ok(()) => {
+            let mut detail = restored_detail(super::plan_has_docker_sources(&record.plan));
+            if !shadowed.is_empty() {
+                let warning = shadow_warning(&shadowed);
+                eprintln!("WARNING: {}", crate::escape_terminal_text(&warning));
+                detail = format!("{detail}; WARNING: {warning}");
+            }
+            Attempt {
+                shadowed_allows: shadowed,
+                ..Attempt::new(BootOutcome::Restored, Some(&id), detail)
+            }
+        }
         Err(error) => Attempt::new(
             BootOutcome::Failed,
             Some(&id),
@@ -397,6 +441,23 @@ fn restored_detail(docker_sources: bool) -> String {
         );
     }
     detail
+}
+
+/// What a restore beside shadowed allows says; at most ten rules are named,
+/// and the record holds them all.
+fn shadow_warning(shadowed: &[ShadowedAllow]) -> String {
+    let mut rules = shadowed
+        .iter()
+        .take(10)
+        .map(|allow| allow.rule.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if shadowed.len() > 10 {
+        rules = format!("{rules} and {} more", shadowed.len() - 10);
+    }
+    format!(
+        "foreign rules drop or reject traffic that these allow rules accept: {rules}. The policy was restored, so those allows are not fully effective while the foreign rules stand; `manyfw status` names each"
+    )
 }
 
 /// A record the recovery supervisor still has work on.
@@ -675,12 +736,12 @@ fn admit_ruleset(
     local_sources: manyfw_core::backend::LocalSources,
     local_delivery: manyfw_core::backend::LocalSources,
     verified_dnat: &[manyfw_core::backend::VerifiedDnat],
-) -> TxResult<()> {
+) -> TxResult<Vec<ShadowedAllow>> {
     let operations = validate_plan_structure_against(plan, ruleset, false)?;
     refuse_forward_bypass_chains(plan, ruleset)?;
     refuse_legacy_forward_diversion(plan, legacy)?;
     refuse_unordered_foreign_chains(plan, ruleset, dumps, legacy)?;
-    validate_foreign_rules_with_delivery(
+    judge_foreign_rules_for_restore(
         ruleset,
         &operations,
         legacy,
@@ -705,7 +766,7 @@ impl BootHost for NftBackend {
         NftBackend::owned_listing(self)
     }
 
-    fn admit(&self, plan: &TransactionPlan) -> TxResult<()> {
+    fn admit(&self, plan: &TransactionPlan) -> TxResult<Vec<ShadowedAllow>> {
         let operations = plan
             .operations
             .iter()

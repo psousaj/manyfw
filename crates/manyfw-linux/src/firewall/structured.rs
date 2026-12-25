@@ -70,6 +70,404 @@ fn unknown(detail: impl Into<String>) -> RuleItem {
 // ---------------------------------------------------------------------------
 // nft JSON
 
+/// Table family, table, and set name.
+type SetKey = (String, String, String);
+
+/// Entries, ranges counted as the prefixes that cover them, past which a
+/// named set is not read.
+const MAX_SET_ENTRIES: usize = 4096;
+
+/// The named sets of a listing, and what keeps their elements from being
+/// judged by.
+#[derive(Default)]
+struct NamedSets {
+    /// `None` for a set declared twice.
+    declared: BTreeMap<SetKey, Option<serde_json::Value>>,
+    /// Sets a rule adds to, updates, or deletes from while packets pass.
+    changed: BTreeSet<SetKey>,
+    /// Tables with a rule whose expressions cannot be read: it may change any
+    /// of their sets.
+    unreadable: BTreeSet<(String, String)>,
+}
+
+/// What a rule does with the packets it matches, as far as it decides whether
+/// its set lookups may be read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetUse {
+    /// It only drops or rejects them.
+    Drops,
+    /// It accepts or returns them, which shields them from what follows, or
+    /// has no verdict.
+    Other,
+    /// It does something else: a jump, a translation, a mark, an unknown
+    /// statement. Its set lookups stay undecided.
+    Unread,
+}
+
+fn set_use(expressions: &[serde_json::Value]) -> SetUse {
+    let (mut drops, mut shields) = (false, false);
+    for expression in expressions {
+        match single_statement(expression).map(|(key, _)| key) {
+            Some("match" | "counter" | "log" | "limit" | "quota" | "continue") => {}
+            Some("drop" | "reject") => drops = true,
+            Some("accept" | "return") => shields = true,
+            _ => return SetUse::Unread,
+        }
+    }
+    if drops && !shields {
+        SetUse::Drops
+    } else {
+        SetUse::Other
+    }
+}
+
+/// The names of the sets and maps that statements anywhere inside `value`
+/// change: `set` and `map` statements carry an operation (a lookup of either
+/// does not), and a meter fills a set of its own name. `false` when one
+/// changes a set this cannot name.
+fn changed_sets<'a>(value: &'a serde_json::Value, found: &mut Vec<&'a str>) -> bool {
+    let mut named = true;
+    match value {
+        serde_json::Value::Object(object) => {
+            for (key, inner) in object {
+                let name = match key.as_str() {
+                    "set" | "map" if inner.get("op").is_some() => Some(inner.get(key)),
+                    "meter" => Some(inner.get("name")),
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    match name.and_then(serde_json::Value::as_str) {
+                        Some(name) => found.push(name.strip_prefix('@').unwrap_or(name)),
+                        None => named = false,
+                    }
+                }
+                named &= changed_sets(inner, found);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                named &= changed_sets(item, found);
+            }
+        }
+        _ => {}
+    }
+    named
+}
+
+fn named_sets(entries: &[serde_json::Value]) -> NamedSets {
+    let mut sets = NamedSets::default();
+    let text = |value: &serde_json::Value, key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    for entry in entries {
+        if let Some(set) = entry.get("set") {
+            if let (Some(family), Some(table), Some(name)) =
+                (text(set, "family"), text(set, "table"), text(set, "name"))
+            {
+                sets.declared
+                    .entry((family, table, name))
+                    .and_modify(|declared| *declared = None)
+                    .or_insert_with(|| Some(set.clone()));
+            }
+        }
+        let Some(rule) = entry.get("rule") else {
+            continue;
+        };
+        let (Some(family), Some(table)) = (text(rule, "family"), text(rule, "table")) else {
+            continue;
+        };
+        let Some(expressions) = rule
+            .get("expr")
+            .and_then(serde_json::Value::as_array)
+            .filter(|expressions| {
+                expressions
+                    .iter()
+                    .all(|expression| single_statement(expression).is_some())
+            })
+        else {
+            sets.unreadable.insert((family, table));
+            continue;
+        };
+        let mut found = Vec::new();
+        for expression in expressions {
+            if !changed_sets(expression, &mut found) {
+                sets.unreadable.insert((family.clone(), table.clone()));
+            }
+        }
+        for name in found {
+            sets.changed
+                .insert((family.clone(), table.clone(), name.to_owned()));
+        }
+    }
+    sets
+}
+
+/// The elements of a set of a type this analysis reads exactly.
+enum SetElements {
+    Addresses(AddressFamily, Vec<ipnet::IpNet>),
+    Ports(Vec<PortRange>),
+    Protocols(Vec<String>),
+}
+
+impl SetElements {
+    fn len(&self) -> usize {
+        match self {
+            Self::Addresses(_, networks) => networks.len(),
+            Self::Ports(ranges) => ranges.len(),
+            Self::Protocols(names) => names.len(),
+        }
+    }
+
+    fn push(&mut self, value: &serde_json::Value) -> Option<()> {
+        match self {
+            Self::Addresses(family, networks) => {
+                let added = match value.get("range") {
+                    Some(range) => range_networks(range)?,
+                    None => vec![json_network(value)?],
+                };
+                let of_family = |net: &ipnet::IpNet| {
+                    matches!(net, ipnet::IpNet::V4(_)) == (*family == AddressFamily::Ipv4)
+                };
+                if !added.iter().all(of_family) {
+                    return None;
+                }
+                networks.extend(added);
+            }
+            Self::Ports(ranges) => ranges.push(json_port_range(value)?),
+            Self::Protocols(names) => {
+                let name = match value {
+                    serde_json::Value::String(text) => text.clone(),
+                    serde_json::Value::Number(number) => number.to_string(),
+                    _ => return None,
+                };
+                normalize_protocol(&name)?;
+                names.push(name);
+            }
+        }
+        (self.len() <= MAX_SET_ENTRIES).then_some(())
+    }
+}
+
+/// The prefixes covering exactly the addresses of a `range` element.
+fn range_networks(range: &serde_json::Value) -> Option<Vec<ipnet::IpNet>> {
+    let ends = range.as_array().filter(|ends| ends.len() == 2)?;
+    let end = |index: usize| ends[index].as_str()?.parse::<IpAddr>().ok();
+    // One more than the bound is enough to see that it is exceeded.
+    let limit = MAX_SET_ENTRIES + 1;
+    match (end(0)?, end(1)?) {
+        (IpAddr::V4(start), IpAddr::V4(end)) if start <= end => Some(
+            ipnet::Ipv4Subnets::new(start, end, 0)
+                .take(limit)
+                .map(ipnet::IpNet::V4)
+                .collect(),
+        ),
+        (IpAddr::V6(start), IpAddr::V6(end)) if start <= end => Some(
+            ipnet::Ipv6Subnets::new(start, end, 0)
+                .take(limit)
+                .map(ipnet::IpNet::V6)
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// The set type a match's left side looks up exactly.
+fn set_key_type(left: &serde_json::Value) -> Option<&'static str> {
+    if let Some(meta) = left.get("meta") {
+        return (meta.get("key").and_then(serde_json::Value::as_str) == Some("l4proto"))
+            .then_some("inet_proto");
+    }
+    let payload = left.get("payload")?;
+    let protocol = payload.get("protocol")?.as_str()?;
+    let field = payload.get("field")?.as_str()?;
+    match (protocol, field) {
+        ("ip", "saddr" | "daddr") => Some("ipv4_addr"),
+        ("ip6", "saddr" | "daddr") => Some("ipv6_addr"),
+        ("ip", "protocol") => Some("inet_proto"),
+        ("tcp" | "udp", "dport") => Some("inet_service"),
+        _ => None,
+    }
+}
+
+/// Whether a set or map declaration carries `constant`: nothing can edit it.
+fn is_constant(declared: &serde_json::Value) -> bool {
+    match declared.get("flags") {
+        Some(serde_json::Value::String(flag)) => flag == "constant",
+        Some(serde_json::Value::Array(flags)) => flags.iter().any(|flag| flag == "constant"),
+        _ => false,
+    }
+}
+
+/// The elements of a set declaration, and whether any of them can expire.
+/// `None` for anything not read exactly.
+fn set_elements(set: &serde_json::Value) -> Option<(SetElements, bool)> {
+    const KEYS: &[&str] = &[
+        "family",
+        "name",
+        "table",
+        "type",
+        "handle",
+        "policy",
+        "flags",
+        "elem",
+        "timeout",
+        "gc-interval",
+        "size",
+        "auto-merge",
+        "comment",
+        "stmt",
+        "count",
+    ];
+    let object = set.as_object()?;
+    if object.keys().any(|key| !KEYS.contains(&key.as_str())) {
+        return None;
+    }
+    // A statement such as a limit makes the lookup conditional; a counter
+    // does not.
+    if let Some(statements) = object.get("stmt") {
+        if !statements
+            .as_array()?
+            .iter()
+            .all(|statement| single_statement(statement).is_some_and(|(key, _)| key == "counter"))
+        {
+            return None;
+        }
+    }
+    let flags = match object.get("flags") {
+        None => Vec::new(),
+        Some(serde_json::Value::String(flag)) => vec![flag.as_str()],
+        Some(serde_json::Value::Array(flags)) => flags
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect::<Option<Vec<_>>>()?,
+        Some(_) => return None,
+    };
+    if flags
+        .iter()
+        .any(|flag| !matches!(*flag, "constant" | "interval" | "timeout"))
+    {
+        return None;
+    }
+    let mut timed = flags.contains(&"timeout")
+        || object.contains_key("timeout")
+        || object.contains_key("gc-interval");
+    let mut elements = match object.get("type").and_then(serde_json::Value::as_str)? {
+        "ipv4_addr" => SetElements::Addresses(AddressFamily::Ipv4, Vec::new()),
+        "ipv6_addr" => SetElements::Addresses(AddressFamily::Ipv6, Vec::new()),
+        "inet_service" => SetElements::Ports(Vec::new()),
+        "inet_proto" => SetElements::Protocols(Vec::new()),
+        _ => return None,
+    };
+    let listed = match object.get("elem") {
+        // A listing may count elements it does not show.
+        None if object
+            .get("count")
+            .is_some_and(|count| count.as_u64() != Some(0)) =>
+        {
+            return None;
+        }
+        None => &[][..],
+        Some(listed) => listed.as_array()?.as_slice(),
+    };
+    if listed.len() > MAX_SET_ENTRIES {
+        return None;
+    }
+    for element in listed {
+        let value = match element.get("elem") {
+            None => element,
+            Some(wrapped) => {
+                let wrapped = wrapped.as_object()?;
+                if wrapped.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "val" | "timeout" | "expires" | "comment" | "counter"
+                    )
+                }) {
+                    return None;
+                }
+                timed |= wrapped.contains_key("timeout") || wrapped.contains_key("expires");
+                wrapped.get("val")?
+            }
+        };
+        elements.push(value)?;
+    }
+    Some((elements, timed))
+}
+
+/// A lookup in a named set, read from the set's elements. `None` leaves the
+/// match undecided: the set may change while packets pass, or anything about
+/// it or the lookup is not read exactly. A set whose elements can expire is
+/// read only where an element leaving narrows what is dropped.
+fn nft_set_match(
+    value: &serde_json::Value,
+    family: &str,
+    table: &str,
+    sets: &NamedSets,
+    usage: SetUse,
+) -> Option<Vec<RuleItem>> {
+    if usage == SetUse::Unread {
+        return None;
+    }
+    let negated = match value.get("op")?.as_str()? {
+        "==" | "in" => false,
+        "!=" => true,
+        _ => return None,
+    };
+    let left = value.get("left")?;
+    let name = value.get("right")?.as_str()?.strip_prefix('@')?;
+    let key = (family.to_owned(), table.to_owned(), name.to_owned());
+    if sets.changed.contains(&key) || sets.unreadable.contains(&(key.0.clone(), key.1.clone())) {
+        return None;
+    }
+    let set = sets.declared.get(&key)?.as_ref()?;
+    if set.get("type").and_then(serde_json::Value::as_str) != Some(set_key_type(left)?) {
+        return None;
+    }
+    let (elements, timed) = set_elements(set)?;
+    if timed && (negated || usage != SetUse::Drops) {
+        return None;
+    }
+    let payload = |key: &str| {
+        left.get("payload")
+            .and_then(|payload| payload.get(key))
+            .and_then(serde_json::Value::as_str)
+    };
+    let mut conditions = Vec::new();
+    let listed = match elements {
+        SetElements::Addresses(address_family, networks) => {
+            // `ip` and `ip6` carry their family even when the set is empty.
+            conditions.push(Condition::Family(address_family));
+            match payload("field")? {
+                "saddr" => Condition::SourceAddress { negated, networks },
+                _ => Condition::DestinationAddress { negated, networks },
+            }
+        }
+        SetElements::Ports(ranges) => {
+            conditions.push(Condition::Protocol {
+                negated: false,
+                protocols: vec![payload("protocol")?.to_owned()],
+            });
+            Condition::DestinationPort { negated, ranges }
+        }
+        SetElements::Protocols(protocols) => {
+            if payload("protocol") == Some("ip") {
+                conditions.push(Condition::Family(AddressFamily::Ipv4));
+            }
+            Condition::Protocol { negated, protocols }
+        }
+    };
+    conditions.push(Condition::NamedSet {
+        name: name.to_owned(),
+        constant: is_constant(set),
+        expires: timed,
+        condition: Box::new(listed),
+    });
+    Some(conditions.into_iter().map(RuleItem::Match).collect())
+}
+
 /// Structured view of an `nft -j list ruleset` document, ManyFW's own table
 /// excluded.
 pub fn nft_foreign_ruleset(
@@ -101,6 +499,7 @@ pub fn nft_foreign_ruleset(
     let mut maps: BTreeMap<(String, String, String), serde_json::Value> = BTreeMap::new();
     let mut raw_rules: BTreeMap<usize, Vec<Vec<serde_json::Value>>> = BTreeMap::new();
     let mut unreadable = BTreeSet::new();
+    let sets = named_sets(entries);
     // Maps first: a rule may name one listed after it.
     for object in entries.iter().filter_map(|entry| entry.get("map")) {
         if let (Some(family), Some(table), Some(name)) = (
@@ -218,7 +617,7 @@ pub fn nft_foreign_ruleset(
                             .entry(index)
                             .or_default()
                             .push(expressions.clone());
-                        nft_rule_items(expressions, &family, &table, &maps)
+                        nft_rule_items(expressions, &family, &table, &maps, &sets)
                     }
                     _ => {
                         raw_rules.entry(index).or_default().push(Vec::new());
@@ -266,8 +665,10 @@ fn nft_rule_items(
     family: &str,
     table: &str,
     maps: &BTreeMap<(String, String, String), serde_json::Value>,
+    sets: &NamedSets,
 ) -> Vec<RuleItem> {
     let mut items = Vec::new();
+    let usage = set_use(expressions);
     for (index, expression) in expressions.iter().enumerate() {
         let last = index + 1 == expressions.len();
         let Some((key, value)) = single_statement(expression) else {
@@ -276,7 +677,10 @@ fn nft_rule_items(
         };
         let statement = match key {
             "match" => {
-                items.extend(nft_match(value));
+                items.extend(
+                    nft_set_match(value, family, table, sets, usage)
+                        .unwrap_or_else(|| nft_match(value)),
+                );
                 continue;
             }
             // Counting and logging leave the packet, its verdict, and
@@ -643,6 +1047,7 @@ fn nft_verdict_map(
 ) -> Option<(Vec<RuleItem>, Statement)> {
     let key = value.get("key")?;
     let data = value.get("data")?;
+    let mut editable = false;
     let elements = if let Some(name) = data.as_str().and_then(|name| name.strip_prefix('@')) {
         let map = maps.get(&(family.to_owned(), table.to_owned(), name.to_owned()))?;
         // Elements a rule or timeout can change are not a stable snapshot.
@@ -668,6 +1073,7 @@ fn nft_verdict_map(
         if map.get("map").and_then(serde_json::Value::as_str) != Some("verdict") {
             return None;
         }
+        editable = !is_constant(map);
         match map.get("elem") {
             None => Vec::new(),
             Some(elements) => elements.as_array()?.clone(),
@@ -721,7 +1127,7 @@ fn nft_verdict_map(
             verdict,
         });
     }
-    Some((prefix, Statement::VerdictMap { entries }))
+    Some((prefix, Statement::VerdictMap { editable, entries }))
 }
 
 fn nft_translation(kind: &str, value: &serde_json::Value) -> Statement {
@@ -1471,7 +1877,8 @@ fn correlate_iptables_nft(
                         })
                         .cloned()
                         .collect::<Vec<_>>();
-                    let mut items = nft_rule_items(&native, "", "", &BTreeMap::new());
+                    let mut items =
+                        nft_rule_items(&native, "", "", &BTreeMap::new(), &NamedSets::default());
                     items.extend(saved_rule.items.iter().cloned());
                     rule.items = items;
                 }

@@ -454,7 +454,7 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
             "the units are installed and enabled, but the restore may not run at the next boot (see the note above): after the boot check `manyfw status`{unconfirmed}"
         )
     } else if confirmed {
-        "the stored records of the latest confirmed policy are usable; the restore at the next boot still checks this host (nft and kernel versions, the live table, foreign rules), and `manyfw status` after the boot shows the result".to_owned()
+        "the stored records of the latest confirmed policy are usable; the restore at the next boot still checks this host (nft and kernel versions, the live table, foreign rules) and refuses what it cannot prove, except that it restores, with a warning, when the only obstacle is foreign rules that drop or reject what allow rules accept; `manyfw status` after the boot shows the result".to_owned()
     } else {
         "no policy is confirmed yet: nothing will be restored at the next boot until a policy is applied and confirmed".to_owned()
     };

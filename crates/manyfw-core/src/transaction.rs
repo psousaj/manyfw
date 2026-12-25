@@ -1506,6 +1506,18 @@ pub trait TransactionBackend: Send + Sync {
         Ok(())
     }
     fn current_fingerprint(&self, domain: &str) -> Result<String>;
+    /// Whether `current` names the state `expected` does, in whichever
+    /// encoding this backend's fingerprints have had.
+    fn state_is(&self, current: &str, expected: &str) -> bool {
+        current == expected
+    }
+    /// Whether the live state, which is no longer `expected`, differs from it
+    /// only in what this backend tolerates and admits `plan` again, both
+    /// judged on one observation. Asked only before a change and before it is
+    /// confirmed, never by recovery. The default tolerates nothing.
+    fn readmits(&self, _plan: &TransactionPlan, _expected: &str) -> Result<bool> {
+        Ok(false)
+    }
     /// Whether the backend's owned state is already exactly at the checkpoint.
     /// Backends may recognize a safe no-op restoration even when unrelated
     /// foreign state changed, but must never mutate that foreign state.
@@ -1798,6 +1810,14 @@ where
         result
     }
 
+    /// Whether the live `current` state still is `expected`, or differs from
+    /// it only in what the backend tolerates and admits the plan again. An
+    /// admission that cannot be made is a change.
+    fn still_admitted(&self, plan: &TransactionPlan, current: &str, expected: &str) -> bool {
+        self.backend.state_is(current, expected)
+            || matches!(self.backend.readmits(plan, expected), Ok(true))
+    }
+
     fn start_locked(&self, mut plan: TransactionPlan) -> Result<ConfirmationToken> {
         plan.deadline_seconds = plan.deadline_seconds.min(300);
         let mut record = TransactionRecord {
@@ -1896,7 +1916,7 @@ where
             Ok(value) => value,
             Err(error) => return self.fail_before_mutation(record, error),
         };
-        if current != record.plan.ownership_fingerprint {
+        if !self.still_admitted(&record.plan, &current, &record.plan.ownership_fingerprint) {
             return self.fail_before_mutation(record, TransactionError::OwnershipChanged);
         }
         let persisted_artifact = if change_artifact.is_some() {
@@ -1983,11 +2003,12 @@ where
                 Err(error) => return self.recover_record(record, error),
             }
         }
+        let applied = record.post_apply_fingerprint.clone().unwrap_or_default();
         match self
             .backend
             .current_fingerprint(&record.plan.ownership_domain)
         {
-            Ok(current) if Some(&current) == record.post_apply_fingerprint.as_ref() => {}
+            Ok(current) if self.still_admitted(&record.plan, &current, &applied) => {}
             Ok(_) => return self.recover_record(record, TransactionError::OwnershipChanged),
             Err(error) => return self.recover_record(record, error),
         }
@@ -2178,7 +2199,7 @@ where
                 .map(|_| ());
             return result;
         }
-        let Some(expected) = record.post_apply_fingerprint.as_ref() else {
+        let Some(expected) = record.post_apply_fingerprint.clone() else {
             let result = self
                 .recover_record(record, TransactionError::PostApplyFingerprintUnavailable)
                 .map(|_| ());
@@ -2188,7 +2209,12 @@ where
             .backend
             .current_fingerprint(&record.plan.ownership_domain)
         {
-            Ok(current) if current == *expected => {}
+            Ok(current) if self.still_admitted(&record.plan, &current, &expected) => {
+                // Admitting it again takes time.
+                if let Err(error) = self.require_unexpired_deadline(&record) {
+                    return self.recover_record(record, error).map(|_| ());
+                }
+            }
             Ok(_) => {
                 let result = self
                     .recover_record(record, TransactionError::OwnershipChanged)
@@ -2587,9 +2613,10 @@ where
     } else {
         backend.rollback_interrupted(&record.plan, checkpoint)?;
     }
-    if backend.current_fingerprint(&record.plan.ownership_domain)?
-        != record.plan.ownership_fingerprint
-    {
+    if !backend.state_is(
+        &backend.current_fingerprint(&record.plan.ownership_domain)?,
+        &record.plan.ownership_fingerprint,
+    ) {
         return Err(TransactionError::OwnershipChanged);
     }
     record.state = TransactionState::RolledBack;

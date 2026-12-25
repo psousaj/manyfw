@@ -152,6 +152,8 @@ struct Host {
     privileged: bool,
     nft: bool,
     admission: Option<&'static str>,
+    /// The allows the admission finds shadowed by foreign drops.
+    shadowed: RefCell<Vec<ShadowedAllow>>,
     /// What the live `inet manyfw` is: `None` absent, `Err` not ManyFW's.
     table: RefCell<Result<Option<Value>, ()>>,
     /// The listing the next accepted batch produces.
@@ -181,6 +183,7 @@ impl Host {
             privileged: true,
             nft: true,
             admission: None,
+            shadowed: RefCell::default(),
             table: RefCell::new(Ok(None)),
             produces: RefCell::new(Some(listed(&plan(id)))),
             submit_fails: false,
@@ -227,10 +230,12 @@ impl BootHost for Host {
             .map_err(|()| TransactionError::OwnershipChanged)
     }
 
-    fn admit(&self, _plan: &TransactionPlan) -> TxResult<()> {
+    fn admit(&self, _plan: &TransactionPlan) -> TxResult<Vec<ShadowedAllow>> {
         self.order.borrow_mut().push("admit");
-        self.admission
-            .map_or(Ok(()), |reason| Err(backend_error(reason)))
+        self.admission.map_or_else(
+            || Ok(self.shadowed.borrow().clone()),
+            |reason| Err(backend_error(reason)),
+        )
     }
 
     fn submit(&self, document: &str) -> TxResult<()> {
@@ -654,7 +659,7 @@ fn a_rejected_batch_is_a_refusal_and_an_unverified_table_a_failure() {
         .unwrap();
 }
 
-fn admit(plan: &TransactionPlan, ruleset: &Value) -> TxResult<()> {
+fn admit(plan: &TransactionPlan, ruleset: &Value) -> TxResult<Vec<ShadowedAllow>> {
     let sources = manyfw_core::backend::LocalSources::from(vec![
         "127.0.0.0/8".parse().unwrap(),
         "::1/128".parse().unwrap(),
@@ -682,7 +687,9 @@ fn boot_admission_refuses_a_host_whose_foreign_state_invalidates_the_plan() {
         {"chain":{"family":"inet","table":"other","name":"forward","type":"filter",
             "hook":"forward","prio":0,"policy":"drop"}},
     ]});
-    admit(&plan, &foreign).expect_err("a foreign default drop refuses");
+    // Only a drop of what the plan allows: restored beside, and named.
+    let shadowed = admit(&plan, &foreign).unwrap();
+    assert_eq!(shadowed[0].rule, "r2", "{shadowed:?}");
 
     // Own base chains without the owned table: something else uses the name.
     let own_hook = json!({"nftables":[
@@ -751,22 +758,226 @@ fn boot_admission_beside_a_foreign_input_chain_follows_the_live_ruleset() {
         };
         changed.outputs.insert(key.into(), replaced.into_bytes());
     }
-    let refused = admit(&plan, &changed).unwrap_err().to_string();
+    // Apply refuses it; the boot restore restores beside it and names the
+    // allow (ADR-0007, owner decision 2026-12-25).
+    let shadowed = admit(&plan, &changed).unwrap();
+    assert_eq!(shadowed.len(), 1, "{shadowed:?}");
+    assert_eq!(shadowed[0].rule, "ssh");
     assert!(
-        refused.contains("allow rule ssh conflicts with"),
+        shadowed[0]
+            .finding
+            .contains("allow rule ssh conflicts with"),
+        "{}",
+        shadowed[0].finding
+    );
+    let apply = super::super::coexistence_tests::live(&plan, &changed)
+        .unwrap_err()
+        .to_string();
+    assert!(apply.contains("allow rule ssh conflicts with"), "{apply}");
+}
+
+fn shadow(rule: &str) -> ShadowedAllow {
+    ShadowedAllow {
+        rule: rule.into(),
+        finding: format!("allow rule {rule} conflicts with foreign rule table t"),
+    }
+}
+
+/// A restore whose only obstacle is a shadowed allow restores, warns, and
+/// records which; a later run in the same boot keeps the record of it.
+#[test]
+fn restores_beside_shadowed_allows_and_records_them() {
+    let storage = confirmed_storage();
+    let host = Host::booted("mfw-1");
+    *host.shadowed.borrow_mut() = vec![shadow("ssh"), shadow("web")];
+    let result = run(&host, &storage).expect("the unit does not fail");
+    assert_eq!(result.status, BootOutcome::Restored);
+    assert_eq!(host.submissions(), 1);
+    assert_eq!(result.shadowed_allows, [shadow("ssh"), shadow("web")]);
+    for words in ["WARNING: ", "these allow rules accept: ssh, web"] {
+        assert!(result.detail.contains(words), "{words}: {}", result.detail);
+    }
+    assert_eq!(storage.result(), Some(result));
+
+    let again = run(&host, &storage).unwrap();
+    assert_eq!(again.status, BootOutcome::AlreadyPresent);
+    assert_eq!(again.shadowed_allows, [shadow("ssh"), shadow("web")]);
+    assert_eq!(host.submissions(), 1);
+}
+
+/// A later run in the same boot that refuses or defers judges nothing: the
+/// record keeps what the boot restore found shadowed (audit L3).
+#[test]
+fn a_later_run_that_judges_nothing_keeps_the_shadowed_allows() {
+    let now = std::time::SystemTime::now();
+    let storage = Storage::new();
+    confirm_in_order(&storage, "mfw-1", now);
+    let host = Host::booted("mfw-1");
+    *host.shadowed.borrow_mut() = vec![shadow("ssh")];
+    run(&host, &storage).unwrap();
+    let kept = || storage.result().unwrap().shadowed_allows;
+
+    // A held lock, which names no transaction.
+    let other = storage.store();
+    other
+        .acquire_domain_exclusive(OWNERSHIP_DOMAIN, "mfw-2")
+        .unwrap();
+    run(&host, &storage).unwrap_err();
+    assert_eq!(storage.result().unwrap().status, BootOutcome::Refused);
+    assert_eq!(kept(), [shadow("ssh")]);
+    other.release_domain(OWNERSHIP_DOMAIN, "mfw-2");
+
+    // A pending transaction.
+    storage.save(&record("mfw-2", TransactionState::Confirmation));
+    let deferred = run(&host, &storage).unwrap();
+    assert_eq!(deferred.status, BootOutcome::DeferredToRecovery);
+    assert_eq!(deferred.shadowed_allows, [shadow("ssh")]);
+    assert_eq!(kept(), [shadow("ssh")]);
+    std::fs::remove_file(storage.file_of("mfw-2", ".json")).unwrap();
+
+    // A table that is no longer the confirmed one.
+    *host.table.borrow_mut() = Err(());
+    run(&host, &storage).unwrap_err();
+    assert_eq!(kept(), [shadow("ssh")]);
+    *host.table.borrow_mut() = Ok(Some(listed(&plan("mfw-1"))));
+    assert_eq!(
+        run(&host, &storage).unwrap().shadowed_allows,
+        [shadow("ssh")]
+    );
+
+    // Another confirmed policy is not the one that was judged.
+    confirm_in_order(&storage, "mfw-3", now);
+    *host.table.borrow_mut() = Ok(Some(listed(&plan("mfw-3"))));
+    assert_eq!(run(&host, &storage).unwrap().shadowed_allows, []);
+}
+
+/// Additive: a clear restore records no key, and a record without it reads.
+#[test]
+fn the_shadowed_allows_of_a_record_are_additive() {
+    let storage = confirmed_storage();
+    run(&Host::booted("mfw-1"), &storage).unwrap();
+    let text = std::fs::read_to_string(storage.0.join(RESULT_FILE)).unwrap();
+    assert!(!text.contains("shadowed_allows"), "{text}");
+    let old: BootResult =
+        serde_json::from_str(r#"{"status":"restored","detail":"d","boot_id":"b","unix_time":1}"#)
+            .unwrap();
+    assert!(old.shadowed_allows.is_empty());
+}
+
+/// Every obstacle but a drop or reject of allowed traffic still refuses the
+/// whole policy at boot, one of them beside a shadowed allow included.
+#[test]
+fn boot_admission_refuses_everything_but_a_shadowed_allow() {
+    use super::super::coexistence_tests::{accepted, ssh};
+    let host = |priority: i32, rules: Value| {
+        let mut entries = vec![
+            json!({"metainfo": {"version": "1.1.3"}}),
+            json!({"table": {"family": "inet", "name": "site"}}),
+            json!({"chain": {"family": "inet", "table": "site", "name": "input",
+                "type": "filter", "hook": "input", "prio": priority, "policy": "accept"}}),
+        ];
+        for (index, expr) in rules.as_array().unwrap().iter().enumerate() {
+            entries.push(
+                json!({"rule": {"family": "inet", "table": "site", "chain": "input",
+                "handle": index + 2, "expr": expr}}),
+            );
+        }
+        crate::observe::tests::captured_listing(&json!({ "nftables": entries }))
+    };
+    let dport = |protocol: &str, port: u16| {
+        json!({"match": {"op": "==", "left": {"payload": {"protocol": protocol, "field": "dport"}},
+            "right": port}})
+    };
+    let drop = json!([dport("tcp", 22), {"drop": null}]);
+    let queue = json!([dport("udp", 9), {"queue": {"num": 1}}]);
+    let unread = json!([dport("udp", 9), {"dup": {"addr": "192.0.2.9"}}]);
+    let admit = |plan: &TransactionPlan, captured: manyfw_linux::CapturedFirewall| {
+        let sources = manyfw_core::backend::LocalSources::from(vec![
+            "127.0.0.0/8".parse().unwrap(),
+            "::1/128".parse().unwrap(),
+        ]);
+        admit_ruleset(
+            plan,
+            &captured.listing().unwrap(),
+            &captured.legacy(),
+            &captured.dumps(),
+            sources.clone(),
+            sources,
+            &[],
+        )
+    };
+    let (_, plan) = accepted(host(0, json!([])), &ssh(22));
+    assert_eq!(admit(&plan, host(0, json!([]))).unwrap(), []);
+    let shadowed = admit(&plan, host(0, json!([drop]))).unwrap();
+    assert_eq!(shadowed[0].rule, "ssh");
+    // A statement this analysis cannot read, on a port no allow reaches and
+    // with no INPUT chain to stand beside: a shadow is not proof then
+    // (audit L1).
+    let prerouting = |rules: Value| {
+        let mut entries = vec![
+            json!({"metainfo": {"version": "1.1.3"}}),
+            json!({"table": {"family": "inet", "name": "site"}}),
+            json!({"chain": {"family": "inet", "table": "site", "name": "pre",
+                "type": "filter", "hook": "prerouting", "prio": 0, "policy": "accept"}}),
+        ];
+        for (index, expr) in rules.as_array().unwrap().iter().enumerate() {
+            entries.push(
+                json!({"rule": {"family": "inet", "table": "site", "chain": "pre",
+                "handle": index + 2, "expr": expr}}),
+            );
+        }
+        crate::observe::tests::captured_listing(&json!({ "nftables": entries }))
+    };
+    assert_eq!(
+        admit(&plan, prerouting(json!([drop]))).unwrap()[0].rule,
+        "ssh"
+    );
+    let refused = admit(&plan, prerouting(json!([drop, unread])))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("allow rule ssh") && refused.contains("cannot read"),
+        "{refused}"
+    );
+    for (captured, reason) in [
+        (host(0, json!([drop, unread])), "cannot read"),
+        (host(0, json!([drop, queue])), "may divert traffic"),
+        (host(-300, json!([drop])), "cannot stand beside"),
+        (
+            host(0, json!([[dport("tcp", 22), {"jump": {"target": "gone"}}]])),
+            "allow rule ssh may conflict",
+        ),
+    ] {
+        let refused = admit(&plan, captured).unwrap_err().to_string();
+        assert!(refused.contains(reason), "{reason}: {refused}");
+    }
+
+    // A policy that translates addresses: restoring is not only tighter.
+    let nat = format!(
+        "{}\n[[nat]]\nid = \"egress\"\nchain = \"srcnat\"\naction = \"masquerade\"\nsource = \"cidr:10.8.0.0/24\"\ndestination = \"any\"\npriority = 10\n",
+        ssh(22)
+    );
+    let (_, plan) = accepted(host(0, json!([])), &nat);
+    assert_eq!(admit(&plan, host(0, json!([]))).unwrap(), []);
+    let refused = admit(&plan, host(0, json!([drop])))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("allow rule ssh conflicts with")
+            && refused.contains("translates addresses"),
         "{refused}"
     );
 }
 
-/// Audit M3, today's behaviour, pinned so that a change is deliberate: one
-/// narrow foreign deny inside an allow's source range, ahead of UFW's accept
-/// (`ufw insert 1 deny from 203.0.113.9`, or `ufw prepend`), refuses the
-/// whole boot restore. The same deny appended behind the accept
-/// (`ufw deny from`) never sees the allowed port and changes nothing.
-/// fail2ban's nftables table refuses too.
+/// Audit M3: one narrow foreign deny inside an allow's source range, ahead of
+/// UFW's accept (`ufw insert 1 deny from 203.0.113.9`, or `ufw prepend`),
+/// shadows the allow: Apply refuses, and the boot restore restores beside it
+/// (ADR-0007, owner decision 2026-12-25). The same deny appended behind the
+/// accept (`ufw deny from`) never sees the allowed port and changes nothing.
+/// A fail2ban ban of one of them shadows it too.
 #[test]
-fn a_narrow_foreign_deny_ahead_of_the_accept_refuses_the_whole_boot_restore() {
-    use super::super::coexistence_tests::{accepted, live, shape, ssh};
+fn a_narrow_foreign_deny_ahead_of_the_accept_shadows_the_allow() {
+    use super::super::coexistence_tests::{accepted, live, shape, ssh, with_fail2ban};
     let host = || shape("ufw-with-docker-iptables");
     let (_, plan) = accepted(host(), &ssh(22));
     let banned = |first: bool| {
@@ -808,31 +1019,6 @@ fn a_narrow_foreign_deny_ahead_of_the_accept_refuses_the_whole_boot_restore() {
         );
         captured
     };
-    // fail2ban's nftables action: its own table ahead of priority 0, a
-    // reject of a named set that holds the banned addresses.
-    let fail2ban = |elements: &[&str]| {
-        let mut captured = host();
-        let mut listing: Value = serde_json::from_slice(&captured.outputs["nft"]).unwrap();
-        listing["nftables"].as_array_mut().unwrap().extend([
-            json!({"table": {"family": "inet", "name": "f2b-table"}}),
-            json!({"set": {"family": "inet", "table": "f2b-table", "name": "addr-set-sshd",
-                "type": "ipv4_addr", "elem": elements}}),
-            json!({"chain": {"family": "inet", "table": "f2b-table", "name": "f2b-chain",
-                "type": "filter", "hook": "input", "prio": -1, "policy": "accept"}}),
-            json!({"rule": {"family": "inet", "table": "f2b-table", "chain": "f2b-chain",
-            "handle": 3, "expr": [
-                {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}},
-                           "right": 22}},
-                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}},
-                           "right": "@addr-set-sshd"}},
-                {"reject": {"type": "icmp", "expr": "port-unreachable"}}
-            ]}}),
-        ]);
-        captured
-            .outputs
-            .insert("nft".into(), serde_json::to_vec(&listing).unwrap());
-        captured
-    };
     let admit = |captured: &manyfw_linux::CapturedFirewall| {
         let sources = manyfw_core::backend::LocalSources::from(vec![
             "127.0.0.0/8".parse().unwrap(),
@@ -848,18 +1034,25 @@ fn a_narrow_foreign_deny_ahead_of_the_accept_refuses_the_whole_boot_restore() {
             &[],
         )
     };
-    // The set is not read element by element: once fail2ban's table exists,
-    // with a ban or after it expired, the reject stays a possible conflict.
-    for captured in [banned(true), fail2ban(&["203.0.113.9"]), fail2ban(&[])] {
-        let refused = admit(&captured).unwrap_err().to_string();
+    // A ban of a source the allow names shadows it; an empty set does not.
+    for captured in [banned(true), with_fail2ban(host(), &["203.0.113.9"])] {
+        let shadowed = admit(&captured).unwrap();
+        assert_eq!(shadowed.len(), 1, "{shadowed:?}");
+        assert_eq!(shadowed[0].rule, "ssh");
         assert!(
-            refused.contains("allow rule ssh") && refused.contains("conflict"),
-            "{refused}"
+            shadowed[0].finding.contains("conflicts with"),
+            "{}",
+            shadowed[0].finding
         );
-        // Apply's and `status`' admission reads it the same way.
         live(&plan, &captured).unwrap_err();
     }
-    admit(&banned(false)).expect("a deny behind the accept leaves port 22 open");
+    assert_eq!(admit(&with_fail2ban(host(), &[])).unwrap(), []);
+    live(&plan, &with_fail2ban(host(), &[])).unwrap();
+    assert_eq!(
+        admit(&banned(false)).unwrap(),
+        [],
+        "a deny behind the accept leaves port 22 open"
+    );
 }
 
 /// What `enable` records when it newly enables the restore without running

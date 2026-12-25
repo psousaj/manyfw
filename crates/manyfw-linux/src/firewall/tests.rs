@@ -2748,7 +2748,7 @@ mod issue55_structured {
         let resolved = items(document(serde_json::json!([])), "in");
         assert!(matches!(
             resolved[0].last(),
-            Some(RuleItem::Statement(Statement::VerdictMap { entries }))
+            Some(RuleItem::Statement(Statement::VerdictMap { entries, .. }))
                 if matches!(&entries[0].key, Condition::InputInterface { names, .. } if names == &["eth0"])
         ));
         let dynamic = items(document(serde_json::json!(["dynamic"])), "in");
@@ -3396,7 +3396,7 @@ mod single_capture {
     /// The elements of ManyFW's owned `docker_src_*` sets are volatile (timed,
     /// counting down, rewritten by docker-sync): they never make a capture
     /// inconsistent. Everything else of the same listing still does, and so
-    /// do a foreign table's elements.
+    /// do a foreign table's elements, their countdowns apart.
     #[test]
     fn owned_source_set_elements_are_volatile_and_nothing_else_is() {
         let with_set = |table: &str, name: &str, elements: serde_json::Value| {
@@ -3431,12 +3431,21 @@ mod single_capture {
             );
         }
         // A foreign table's identically named set, and a differently named set
-        // of ManyFW's table, are compared whole.
+        // of ManyFW's table, keep their elements: only a countdown is no
+        // change.
         for (table, name) in [("foreign", owned), ("manyfw", "not_ours")] {
-            let changed = runner(
+            let ticking = runner(
                 vec![
                     with_set(table, name, elem(25)),
                     with_set(table, name, elem(24)),
+                ],
+                DUMP,
+            );
+            assert!(capture_firewall_with(&ticking, scope()).is_ok());
+            let changed = runner(
+                vec![
+                    with_set(table, name, elem(25)),
+                    with_set(table, name, serde_json::json!([])),
                 ],
                 DUMP,
             );
@@ -4581,4 +4590,356 @@ fn set_and_map_statements_are_undecided_matches() {
             "{statement}"
         );
     }
+}
+
+/// One table holding the set `s` and, per element of `rules`, an INPUT rule.
+fn set_listing(mut set: serde_json::Value, rules: &[serde_json::Value]) -> serde_json::Value {
+    use serde_json::json;
+    for (key, value) in [("family", "inet"), ("table", "t"), ("name", "s")] {
+        set[key] = json!(value);
+    }
+    let mut entries = vec![
+        json!({"table": {"family": "inet", "name": "t"}}),
+        json!({ "set": set }),
+        json!({"chain": {"family": "inet", "table": "t", "name": "input", "type": "filter",
+            "hook": "input", "prio": 0, "policy": "accept"}}),
+    ];
+    for (index, expr) in rules.iter().enumerate() {
+        entries.push(
+            json!({"rule": {"family": "inet", "table": "t", "chain": "input",
+            "handle": index + 2, "expr": expr}}),
+        );
+    }
+    json!({ "nftables": entries })
+}
+
+fn lookup(protocol: &str, field: &str, operator: &str) -> serde_json::Value {
+    serde_json::json!({"match": {"op": operator,
+        "left": {"payload": {"protocol": protocol, "field": field}}, "right": "@s"}})
+}
+
+/// The items of the first rule of `set_listing`.
+fn set_items(listing: &serde_json::Value) -> Vec<manyfw_core::backend::RuleItem> {
+    let ruleset = super::structured::nft_foreign_ruleset(listing, &Default::default());
+    assert!(
+        ruleset.unanalysable.is_empty(),
+        "{:?}",
+        ruleset.unanalysable
+    );
+    ruleset.chains[0].rules[0].items.clone()
+}
+
+/// The condition a set lookup was read as, `None` when it stayed undecided.
+fn read_set(listing: &serde_json::Value) -> Option<manyfw_core::backend::Condition> {
+    use manyfw_core::backend::{Condition, RuleItem};
+    set_items(listing).into_iter().find_map(|item| match item {
+        RuleItem::Match(Condition::NamedSet { condition, .. }) => Some(*condition),
+        _ => None,
+    })
+}
+
+#[test]
+fn named_sets_of_the_read_types_become_their_elements() {
+    use manyfw_core::PortRange;
+    use manyfw_core::backend::{AddressFamily, Condition, RuleItem};
+    use serde_json::json;
+    let drop = |lookup: serde_json::Value| vec![json!([lookup, {"drop": null}])];
+    let sources = |networks: &[&str]| Condition::SourceAddress {
+        negated: false,
+        networks: networks.iter().map(|net| net.parse().unwrap()).collect(),
+    };
+    // fail2ban's set has no flags; an empty one holds no `elem` key.
+    let fail2ban = json!({"type": "ipv4_addr", "handle": 1, "elem": ["203.0.113.9"]});
+    assert_eq!(
+        read_set(&set_listing(
+            fail2ban.clone(),
+            &drop(lookup("ip", "saddr", "=="))
+        )),
+        Some(sources(&["203.0.113.9/32"]))
+    );
+    assert_eq!(
+        read_set(&set_listing(
+            json!({"type": "ipv4_addr"}),
+            &drop(lookup("ip", "saddr", "=="))
+        )),
+        Some(sources(&[]))
+    );
+    assert_eq!(
+        set_items(&set_listing(fail2ban, &drop(lookup("ip", "saddr", "=="))))[0],
+        RuleItem::Match(Condition::Family(AddressFamily::Ipv4))
+    );
+    // Ranges and prefixes, adjacent ones included.
+    let interval = json!({"type": "ipv4_addr", "flags": ["interval"], "auto-merge": true,
+        "elem": [{"range": ["10.0.0.1", "10.0.0.4"]}, "10.0.0.5",
+            {"prefix": {"addr": "10.0.1.0", "len": 24}},
+            {"range": ["255.255.255.254", "255.255.255.255"]}]});
+    assert_eq!(
+        read_set(&set_listing(interval, &drop(lookup("ip", "saddr", "==")))),
+        Some(sources(&[
+            "10.0.0.1/32",
+            "10.0.0.2/31",
+            "10.0.0.4/32",
+            "10.0.0.5/32",
+            "10.0.1.0/24",
+            "255.255.255.254/31",
+        ]))
+    );
+    let ipv6 = json!({"type": "ipv6_addr", "stmt": [{"counter": null}],
+        "elem": [{"elem": {"val": "2001:db8::1", "comment": "c",
+            "counter": {"packets": 1, "bytes": 2}}}]});
+    assert_eq!(
+        read_set(&set_listing(ipv6, &drop(lookup("ip6", "daddr", "!=")))),
+        Some(Condition::DestinationAddress {
+            negated: true,
+            networks: vec!["2001:db8::1/128".parse().unwrap()],
+        })
+    );
+    let ports = json!({"type": "inet_service", "flags": ["constant", "interval"],
+        "elem": [22, {"range": [8000, 8001]}]});
+    let listing = set_listing(ports, &drop(lookup("tcp", "dport", "==")));
+    assert_eq!(
+        read_set(&listing),
+        Some(Condition::DestinationPort {
+            negated: false,
+            ranges: vec![
+                PortRange { start: 22, end: 22 },
+                PortRange {
+                    start: 8000,
+                    end: 8001
+                },
+            ],
+        })
+    );
+    assert_eq!(
+        set_items(&listing)[0],
+        RuleItem::Match(Condition::Protocol {
+            negated: false,
+            protocols: vec!["tcp".into()],
+        })
+    );
+    let protocols = json!({"type": "inet_proto", "elem": ["tcp", 17]});
+    let by_protocol = json!({"match": {"op": "==", "left": {"meta": {"key": "l4proto"}},
+        "right": "@s"}});
+    assert_eq!(
+        read_set(&set_listing(protocols, &drop(by_protocol))),
+        Some(Condition::Protocol {
+            negated: false,
+            protocols: vec!["tcp".into(), "17".into()],
+        })
+    );
+}
+
+/// Elements that can expire are judged only where that narrows a drop, and a
+/// set the packet path can fill, or anything not read exactly, never.
+#[test]
+fn unstable_or_unreadable_named_sets_stay_undecided() {
+    use serde_json::{Value, json};
+    let set = |extra: Value| {
+        let mut set = json!({"type": "ipv4_addr", "elem": ["203.0.113.9"]});
+        for (key, value) in extra.as_object().unwrap() {
+            set[key] = value.clone();
+        }
+        set
+    };
+    let rule = |operator: &str, verdict: Value| json!([lookup("ip", "saddr", operator), verdict]);
+    let drop = || rule("==", json!({"drop": null}));
+    let read = |set: Value, rules: &[Value]| read_set(&set_listing(set, rules)).is_some();
+    let expires = |set: Value, rules: &[Value]| {
+        set_items(&set_listing(set, rules)).iter().any(|item| {
+            matches!(
+                item,
+                manyfw_core::backend::RuleItem::Match(manyfw_core::backend::Condition::NamedSet {
+                    expires: true,
+                    ..
+                })
+            )
+        })
+    };
+    let stable = set(json!({}));
+    assert!(!expires(stable.clone(), &[drop()]));
+    for verdict in ["drop", "accept", "return"] {
+        for operator in ["==", "!="] {
+            let mut verdict_object = json!({});
+            verdict_object[verdict] = Value::Null;
+            assert!(
+                read(stable.clone(), &[rule(operator, verdict_object.clone())]),
+                "{operator} {verdict}"
+            );
+        }
+    }
+    for timed in [
+        set(json!({"flags": ["timeout"]})),
+        set(json!({"timeout": 600})),
+        set(json!({"elem": [{"elem": {"val": "203.0.113.9", "timeout": 60, "expires": 3}}]})),
+    ] {
+        assert!(expires(timed.clone(), &[drop()]), "{timed}");
+        assert!(
+            read(timed.clone(), &[rule("==", json!({"reject": null}))]),
+            "{timed}"
+        );
+        for shielding in [
+            rule("!=", json!({"drop": null})),
+            rule("==", json!({"accept": null})),
+            rule("==", json!({"return": null})),
+        ] {
+            assert!(
+                !read(timed.clone(), std::slice::from_ref(&shielding)),
+                "{timed} {shielding}"
+            );
+        }
+    }
+
+    // A rule anywhere in the table that changes the set.
+    let update = |op: &str| {
+        json!([{"set": {"op": op, "elem": {"payload": {"protocol": "ip", "field": "saddr"}},
+            "set": "@s"}}])
+    };
+    for changing in [
+        update("add"),
+        update("update"),
+        update("delete"),
+        json!([{"meter": {"name": "s", "key": {"payload": {"protocol": "ip", "field": "saddr"}},
+            "stmt": {"limit": {"rate": 1, "per": "second"}}}}]),
+        json!([{"set": null, "drop": null}]),
+        // Which set it changes cannot be told, so any may be.
+        json!([{"set": {"op": "add", "set": 7,
+            "elem": {"payload": {"protocol": "ip", "field": "saddr"}}}}]),
+        json!([{"set": {"op": "add",
+            "elem": {"payload": {"protocol": "ip", "field": "saddr"}}}}]),
+    ] {
+        assert!(
+            !read(stable.clone(), &[drop(), changing.clone()]),
+            "{changing}"
+        );
+    }
+
+    let too_large: Vec<String> = (0..4097_u32)
+        .map(|index| std::net::Ipv4Addr::from(0x0a00_0000 + index * 2).to_string())
+        .collect();
+    assert!(read(set(json!({"elem": &too_large[..4096]})), &[drop()]));
+    assert!(read(json!({"type": "ipv4_addr", "count": 0}), &[drop()]));
+    for unreadable in [
+        set(json!({"elem": too_large})),
+        set(json!({"flags": ["dynamic"]})),
+        set(json!({"flags": ["something-new"]})),
+        set(json!({"type": "ether_addr"})),
+        set(json!({"type": ["ipv4_addr", "inet_service"]})),
+        set(json!({"type": {"typeof": {"payload": {"protocol": "ip", "field": "saddr"}}}})),
+        set(json!({"type": "ipv6_addr"})),
+        set(json!({"unexpected": 1})),
+        // Elements the listing counts and does not show.
+        json!({"type": "ipv4_addr", "count": 2}),
+        set(json!({"stmt": [{"limit": {"rate": 1, "per": "second"}}]})),
+        set(json!({"elem": {"range": ["10.0.0.1", "10.0.0.2"]}})),
+        set(json!({"elem": [{"concat": ["203.0.113.9", 22]}]})),
+        set(json!({"elem": [["203.0.113.9", "accept"]]})),
+        set(json!({"elem": ["example.org"]})),
+        set(json!({"elem": [{"range": ["10.0.0.2", "10.0.0.1"]}]})),
+        set(json!({"elem": [{"elem": {"val": "203.0.113.9", "other": 1}}]})),
+    ] {
+        assert!(!read(unreadable.clone(), &[drop()]), "{unreadable}");
+    }
+    // Not declared, and a rule that does more than decide.
+    assert!(
+        read_set(&set_listing(
+            stable.clone(),
+            &[json!([{"match": {"op": "==",
+        "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": "@missing"}},
+        {"drop": null}])]
+        ))
+        .is_none()
+    );
+    for statement in [
+        json!({"jump": {"target": "c"}}),
+        json!({"mangle": {"key": {"meta": {"key": "mark"}}, "value": 1}}),
+        json!({"queue": {"num": 1}}),
+    ] {
+        assert!(
+            !read(stable.clone(), &[rule("==", statement.clone())]),
+            "{statement}"
+        );
+    }
+}
+
+/// Whether userspace can still edit what a lookup reads: a set or named map
+/// without the `constant` flag.
+#[test]
+fn only_a_constant_set_or_map_is_not_editable() {
+    use manyfw_core::backend::{Condition, RuleItem, Statement};
+    use serde_json::json;
+    for (flags, constant) in [
+        (json!([]), false),
+        (json!(["interval"]), false),
+        (json!(["constant"]), true),
+        (json!(["constant", "interval"]), true),
+    ] {
+        let set = json!({"type": "ipv4_addr", "flags": flags, "elem": ["203.0.113.9"]});
+        let listing = set_listing(
+            set,
+            &[json!([lookup("ip", "saddr", "=="), {"return": null}])],
+        );
+        assert!(
+            set_items(&listing).iter().any(|item| matches!(
+                item,
+                RuleItem::Match(Condition::NamedSet { constant: read, .. }) if *read == constant
+            )),
+            "{flags}"
+        );
+        let map = json!({"nftables": [
+            {"table": {"family": "ip", "name": "t"}},
+            {"map": {"family": "ip", "table": "t", "name": "m", "type": "ipv4_addr",
+                "map": "verdict", "flags": flags, "elem": [["203.0.113.9", {"return": null}]]}},
+            {"chain": {"family": "ip", "table": "t", "name": "c", "type": "nat",
+                "hook": "prerouting", "prio": -100, "policy": "accept"}},
+            {"rule": {"family": "ip", "table": "t", "chain": "c", "handle": 2, "expr": [
+                {"vmap": {"key": {"payload": {"protocol": "ip", "field": "saddr"}}, "data": "@m"}}
+            ]}},
+        ]});
+        let items = set_items(&map);
+        assert!(
+            matches!(
+                items.last(),
+                Some(RuleItem::Statement(Statement::VerdictMap { editable, .. }))
+                    if *editable != constant
+            ),
+            "{flags}: {items:?}"
+        );
+    }
+    // An inline map is part of the rule: nothing edits it but a new rule.
+    let inline = json!({"nftables": [
+        {"table": {"family": "ip", "name": "t"}},
+        {"chain": {"family": "ip", "table": "t", "name": "c", "type": "nat",
+            "hook": "prerouting", "prio": -100, "policy": "accept"}},
+        {"rule": {"family": "ip", "table": "t", "chain": "c", "handle": 2, "expr": [
+            {"vmap": {"key": {"payload": {"protocol": "ip", "field": "saddr"}},
+                "data": {"set": [["203.0.113.9", {"return": null}]]}}}
+        ]}},
+    ]});
+    assert!(matches!(
+        set_items(&inline).last(),
+        Some(RuleItem::Statement(Statement::VerdictMap {
+            editable: false,
+            ..
+        }))
+    ));
+}
+
+/// Two reads of a ruleset whose timed elements counted down are one capture.
+#[test]
+fn a_countdown_is_not_a_change_between_two_reads() {
+    let listing = |expires: u32, value: &str| {
+        serde_json::to_vec(&serde_json::json!({"nftables": [
+            {"set": {"family": "inet", "table": "other", "name": "bans", "type": "ipv4_addr",
+                "elem": [{"elem": {"val": value, "timeout": 600, "expires": expires}}]}},
+        ]}))
+        .unwrap()
+    };
+    assert_eq!(
+        super::canonical_listing(&listing(599, "203.0.113.9")),
+        super::canonical_listing(&listing(598, "203.0.113.9"))
+    );
+    assert_ne!(
+        super::canonical_listing(&listing(599, "203.0.113.9")),
+        super::canonical_listing(&listing(599, "203.0.113.10"))
+    );
 }

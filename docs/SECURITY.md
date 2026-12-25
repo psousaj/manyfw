@@ -46,9 +46,10 @@ chain on its packet path (PREROUTING and INPUT for traffic from other hosts;
 OUTPUT, POSTROUTING, PREROUTING, and INPUT for locally generated traffic) in
 rule order, through `jump`, `goto`, `return`, and verdict maps, carrying the
 allowed traffic and splitting it exactly on the modelled matches; only
-literal values are compared (a named set, variable, or expression leaves a
-match undecided), and a conntrack-state match in a chain that may run before
-conntrack is undecided. A drop
+literal values and the elements of the
+[named sets read below](#foreign-named-sets) are compared (a variable, an
+expression, or any other set leaves a match undecided), and a conntrack-state
+match in a chain that may run before conntrack is undecided. A drop
 some of the traffic reaches refuses the plan; anything the model cannot
 decide is followed both ways and makes the finding a possible conflict,
 never safety. A statement that can change the packet (NAT, field or mark
@@ -282,6 +283,36 @@ above relaxes it for no other rule than the ones that never read identities).
 - **docker-sync holds `CAP_SYS_PTRACE` (owner decision, 2026-12-09):** `manyfw-docker-sync.service` has `CAP_NET_ADMIN` (it writes the owned sets) and `CAP_SYS_PTRACE`, in both `CapabilityBoundingSet` and `AmbientCapabilities`, exactly those two (pinned by `crates/manyfw-cli/tests/packaging_units.rs`). `CAP_SYS_PTRACE` is used only to read `/proc/<pid>/ns/net`, and it is needed for essentially every container, not only those of another uid: the kernel's `ptrace_may_access` (`PTRACE_MODE_READ_FSCREDS`) also refuses a caller whose permitted capabilities are not a superset of the target's, and the capabilities of an ordinary root container (Docker's defaults: `CAP_CHOWN`, `CAP_NET_RAW`, `CAP_SETUID`, ...) are not a subset of `CAP_NET_ADMIN`; a container of another uid or a user namespace is refused for the same reason and for its uid (rootless Docker is not plannable by `docker:` sources anyway). docker-sync never attaches to, signals, or traces a process. The grant is accepted because docker-sync already has Docker API access (root-equivalent: a container can be started with the host's filesystem and namespaces), so the capability widens nothing an attacker who controls docker-sync does not already have; without it essentially every container is a namespace gap and nothing is admitted. The OpenRC service has no capability bounding and runs as root as before.
 - `docker:` sources (schema v2) admit by address: from a container's death (or Docker becoming unreachable, or docker-sync stopping) until the last lease that justified its address ends, up to 30 seconds, another container that takes the freed address on a planned network is admitted, and a container on a planned network that spoofs an admitted address (Docker grants `CAP_NET_RAW`) is admitted like any address-based rule; the planned subnets and bridges bound both. Elements are admissions, so their lifetime is enforced by the kernel (audit): the owned set pairs are declared `flags timeout` with a 30-second timeout, and docker-sync creates every element with a lease anchored to the Docker observation it came from (the fixed 30 seconds less the observation's age, rounded up; nothing is created from an observation older than 5 seconds), renewing each address by creating it in the other set of its pair when 12 seconds or fewer remain (checking every 5 seconds), and it never deletes or flushes anything (owner decision, 2026-12-09). **Stated plainly: an admission lasts up to 30 seconds after the last Docker observation that justified it, including after the container died, after Docker became unreachable, and after docker-sync stopped, crashed, or was upgraded; and a container started with an address freed within that window is admitted, because the set matches addresses.** Nothing shortens that window: docker-sync stops renewing what it cannot justify and the kernel expires it, there is no stop hook, and a slow collection or a long wait for the lock never extends a lease (a stale observation creates nothing). Every write passes one validator on a fresh listing: the table carries the ownership marker, each `docker_src_*` set has the owned declaration, the pair is complete and symmetric (each source accept emitted exactly once per set, the twins adjacent, `_a` first), and every rule that mentions a set is a ManyFW `manyfw-rule-v1` INPUT/FORWARD accept that mentions exactly one owned set, once, as a positive same-family source-address match (`ip saddr @set` / `ip6 saddr @set`, never negated, never another field or a nested reference); a drop, a negated or destination match, or anything else refuses with nothing submitted. `--watch` needs root with a working nft, an executable other users cannot replace, and a trusted recovery store (it runs those gates, not Apply's: no recovery supervisor check, and no environment restriction; a failed gate creates and takes no lock and submits nothing). A watcher late by more than the renewal margin (a wedged Docker, a lock held for over about 11 seconds, or a Docker whose collection takes longer than 5 seconds, which admits nobody) can leave a running container unadmitted until its next step: availability, never exposure. **Residual (stated plainly):** the validator reads a listing, and an `nft` batch cannot be bound to the table that was listed: libnftables-json addresses an element by family, table, and set name only (a table or set `handle` is accepted in `delete` of the table or set itself, not of elements), the kernel's batch generation check (`NFNL_BATCH_GENID`) is computed by the `nft` process from its own cache after the listing, so it protects only the interval inside that process, and the table `owner`/`persist` flags bind a table to one long-lived netlink socket, which short-lived `nft` subprocesses are not (and `persist` needs Linux 6.9). If a foreign manager replaces `inet manyfw` between ManyFW's listing under the transaction lock and nft's commit (milliseconds, with the lock held by ManyFW but not by the foreign manager), a same-named set of the replacement that has `flags timeout` can receive one batch of timed `create element`s of addresses ManyFW had decided to admit, but only if it holds none of the batch's addresses (a `create` of an element that exists fails the whole batch with `EEXIST`, so a replacement set holding any address in the batch receives nothing and none of its elements is updated or shortened); what can land changes a foreign policy by those addresses for at most the element timeout (30 seconds, then the kernel removes them) and is not an exposure ManyFW introduces on its own tables, and it is not prevented. A replacement set without `flags timeout` rejects the whole batch (a timed `create` into it is `EINVAL`; the batch is atomic). No foreign element is ever deleted, updated, or shortened by docker-sync: it has no delete, no flush, no `add`, and a `create` changes nothing that exists. The loss when the service is down, or a holder keeps the lock past the timeout, is availability for the allowed containers, never an exposure. A Docker bridge created after planning, a container of another or unresolved identity sharing an admitted container's network namespace, and a network recreated under the same name, subnets, bridge name, and link (its Docker ID differs) are detected at Apply's final admission, at every docker-sync step (the addresses concerned are no longer renewed; the window is at most the 5-second step, bounded by the lease besides), and by `forward-check` (`drifted`); a shared namespace is refused at planning. `forward-check` reports `drifted` while a set holds an address Docker does not justify and `unknown` while a set lacks an address docker-sync would create now (and `drifted` for an element of an owned set with more than 30 seconds left, which only a foreign write can have put there; docker-sync refuses its step for it); docker-sync's own health is `manyfw status`'s (#65 stage 8). docker-sync's own Docker collection is narrower and bounded so the 5-second age bound holds on busy hosts: no firewall-mode probe, only containers that can hold an address are inspected (running, paused, restarting), concurrently (8 at a time) with a 2-second per-call and a 3-second whole-collection bound; any inspection that fails or times out is an evidence gap (nothing is admitted or renewed from that observation), never an absence, and the collection's duration is logged every step with a warning above 3 seconds. A refused batch is logged with nft's own error line and, after repeated refusals, retried with a doubling wait up to 10 seconds. Shared network namespaces are identified exactly, by the inode of each running or paused container's `/proc/<pid>/ns/net` (read as root, with the process checked to still be the container's by cgroup and start time): Docker joins a `container:` target through the target's process, so a sharer stays in a namespace after its target stops, is renamed, or is removed; containers in one namespace are sharers whatever their `HostConfig` says. Anything not settled withholds addresses: a container whose own namespace is unreadable or unverifiable (or a sharer with unknown own namespace whose `container:` target is not a container currently holding a namespace) withholds every identity host-wide, because it may be anywhere; once both ends are identified the grouping is exact, so a sharer with an identified namespace is placed by it whatever its claim says, and a claim the kernel contradicts withholds only the identity's containers in the two namespaces involved (and those whose own is unknown). Only processes Docker reports (each container's `State.Pid`) are read: a non-container process that joined a container's namespace (`nsenter`, `setns`) needs root or `CAP_SYS_ADMIN` and is in the trusted base (root is not treated as an adversary, above). The `/proc` reading needs a root observation: `CAP_SYS_PTRACE` (see the next item) for docker-sync, root for `discover`, `plan --observe` and `forward-check`; a non-root observation carries a namespace gap for every running container, so a `docker:` source is neither applied nor admitted from it (Apply refuses, docker-sync withholds). Residual: a writer with root can put an element with more than 30 seconds left into an owned set; docker-sync then stops renewing until it expires (fail closed) and never deletes or shortens it.
 - Container-to-container traffic on one Docker bridge is out of scope and not protected: it reaches ManyFW's chains only when bridge netfilter (`br_netfilter`) presents it to the IP hooks, which ManyFW does not assume (Docker in native nftables mode does not load it). Whatever a v2 rule or the forward exemption does to it there is incidental, never a protection.
+
+### Foreign named sets
+
+A drop, reject, accept, or return rule that looks up a named set is judged by
+the set's elements (owner decision, 2026-12-25, ADR-0007), so a fail2ban ban
+refuses only the allows it overlaps, and an empty set none. A finding names the
+set and one element. Read: `ipv4_addr` and `ipv6_addr` (addresses, prefixes,
+ranges), `inet_service` and `inet_proto` sets, flags at most `constant`,
+`interval` and `timeout`, a `counter` statement, up to 4096 entries (a range
+counts as the prefixes covering it). Undecided, so a possible conflict: a set
+any rule of its table adds to, updates or deletes from (the traffic itself can
+change it), a `dynamic` set, any other type, flag, statement or key,
+concatenations, interface sets, `ipset`, a set that counts elements it does
+not list, any set of a table where a rule updates a set it does not name, and a
+lookup in a rule that does anything besides decide (a jump, a translation, a
+mark). The analysis work is bounded by the elements it reads, not only by the
+number of rules.
+
+**A set is a snapshot.** fail2ban's set has no flags, yet userspace adds and
+removes elements at any time: a set without a timeout is trusted like a named
+verdict map, so an element removed later from a set that an `accept` or a `!=`
+relies on, or an element added later to a dropped set, is judged only by the
+next `status`, Apply or boot restore. Where elements can expire (a `timeout`
+flag, set or element), the set is read only in a positive drop or reject, and
+the traffic it matches is still followed past that rule.
+
+**A set never proves a deny.** For a FORWARD or OUTPUT deny, what would shield
+a later redirect or rewrite (a `return`, `accept` or `drop` ahead of it) must be
+beyond editing: a set or named verdict map without the `constant` flag leaves
+the question undecided, so removing one element cannot open a deny unasked.
 
 ### Experimental supervisor trust boundary
 
@@ -591,18 +622,28 @@ may care about:
 
   Safety there rests on that analysis and its repeat on the live ruleset at
   Apply, the confirmation over a new connection, and the deadline rollback.
+- **A ban while a change waits for `confirm` is judged, not rolled back.** When
+  only the elements of foreign sets (never of maps, never a set's declaration)
+  moved between Apply's fingerprint and `confirm`, Apply and `confirm` run the
+  live admission again on one capture: they proceed if it passes, and refuse or
+  roll back as for any other change if it does not, or cannot be made. A ban
+  that reaches an allow still ends the change. A timed element's countdown is
+  never a change. A transaction confirmed or recovered by another build than
+  the one that started it has no such admission: an unchanged ruleset is still
+  recognised, and moved elements roll it back.
 - **That manager's rules can change after Apply, and nothing watches them.**
   `manyfw status` (`conflicts`), the next Apply and the next boot restore
   re-run the checks above, so run `manyfw status` after changing that manager.
-  **One narrow change can make the boot restore refuse the whole policy**: a
-  deny ahead of the manager's accept of an allowed port (`ufw insert 1 deny
-  from <address>`, `ufw prepend`), or fail2ban's
-  rules, if they are loaded when the restore runs (with its nftables action they
-  count even after the bans expire). In the KVM run fail2ban started after the
-  restore, which restored; `status` and the next Apply did refuse. The host then has the manager's rules only: ports it
-  allows that ManyFW closed are open again, as are Docker-published ports only
-  ManyFW's FORWARD default closed. Restarting an `nftables.service` whose
-  configuration starts with `flush ruleset` deletes ManyFW's table.
+  A new drop or reject of allowed traffic (`ufw insert 1 deny from
+  <address>`, a fail2ban ban of a source an allow names) makes `status` report
+  a conflict and the next Apply refuse; the
+  [boot restore](#services-boot-restore-and-status) restores beside it with a
+  warning. A change the analysis cannot read, or one that could rewrite or
+  divert allowed traffic, still makes the boot restore refuse the whole
+  policy, and the host then has the manager's rules only: ports it allows that
+  ManyFW closed are open again, as are Docker-published ports only ManyFW's
+  FORWARD default closed. Restarting an `nftables.service` whose configuration
+  starts with `flush ruleset` deletes ManyFW's table.
 - A plan that drops your management path is in force from the start of the
   transaction until it rolls back (the deadline, at most 300 s) or, once
   confirmed, until you remove it. Keep console access for remote hosts and do not
@@ -745,8 +786,37 @@ another build's, when a table of that name exists that is not the confirmed
 one, and when the foreign ruleset now loaded would make Apply refuse the plan
 (forwarding bypasses, the conflict analysis, and, beside another manager's
 INPUT or FORWARD chains, that the ruleset is fully read and they run after
-ManyFW's). One allow shadowed by one foreign rule refuses the whole restore.
-It judges the rules loaded when it runs: it is ordered after the nftables,
+ManyFW's).
+
+**One exception, at boot only** (owner decision, 2026-12-25, ADR-0007): when
+the only obstacle is that foreign rules, all read, drop or reject (or may,
+where a match is undecided) traffic that allow rules of the policy accept, the
+policy is restored. Every statement of the whole foreign ruleset must be read,
+and each such drop must stand without a rewrite (an address or port only the
+widening reaches, or a mark a later unread match may read), a hook the analysis
+cannot place, and a host observation it lacks (unknown local sources for a drop
+only locally generated traffic reaches, unknown local delivery for a match on
+the destination). Restoring then only refuses more than not restoring would.
+The unit does not fail; it prints a `WARNING`, the record keeps `restored` and
+adds `shadowed_allows` (rule id and finding), and `manyfw status` reports
+`boot_restore: restored_with_shadowed_allows` with what was shadowed at boot.
+That is history: it degrades the report only while the current `conflicts`
+check is not `clear`, so once the foreign rule is gone `status` is healthy
+again. A later run in the same boot that refuses or defers keeps the record of
+them. While `conflicts` is refused, `status` also says what the next boot
+restore would make of the rules loaded now. Everything else refuses as before,
+one such obstacle
+beside a shadowed allow included: an unread statement or ruleset, a jump to a
+chain not observed, a rewrite, translation or possible diversion, a foreign
+chain where Apply refuses it, incomplete host observations, unproved `docker:`
+sources, and the accept derived from a NAT entry. A policy with `[[nat]]`
+entries has no exception. Apply, the dry run and `confirm` are unchanged and
+refuse a shadowed allow. **Named limit:** restoring is tighter, so it can cut a
+path that not restoring would leave: after confirmation, an operator who moves
+`sshd` to a port only the other manager allows, while that manager drops a port
+the policy allows, comes up after a reboot with neither. Lockout protection
+does not run at boot. Use the console, or Apply a new policy after such a
+change. It judges the rules loaded when it runs: it is ordered after the nftables,
 netfilter-persistent, iptables, UFW and firewalld units, and rules another
 service loads later are not judged at boot. Unit ordering is all that list
 claims, and for firewalld it is not enough: `firewalld.service` is `Type=dbus`
@@ -773,7 +843,7 @@ refusal, like every other, leaves the host without ManyFW's policy that boot;
 validating beside a half-loaded manager is the unknown that is not treated as
 safe. The network comes up that much later on such a boot. Only firewalld is
 waited for: oneshot units finish after loading, and a daemon such as fail2ban
-adds bans at any time, which `status` detects. **OpenRC does not wait for
+adds bans at any time, which `status` detects when they reach an allow. **OpenRC does not wait for
 firewalld**: the restore can validate before firewalld's rules are loaded and
 restore where it should refuse; `status` then reports `conflicts: refused`
 after boot, so run it. While any transaction is
@@ -802,6 +872,11 @@ apply.
 
 Residual risks, stated plainly:
 
+- **The boot exception and the reading of named sets have no KVM or
+  real-host evidence.** One independent source audit of `fd48d39..538b56d`
+  found no critical or high issue. Its findings are repaired
+  ([ADR-0007](adr/0007-host-enforcement.md)); the repairs, the admission of
+  moved set elements at `confirm` among them, are not re-audited.
 - **Boot evidence is from KVM guests only.** KVM
   [run 51720893851](TEST-MATRIX.md#run-51720893851-5b307e3-passed) on `5b307e3` accepted the
   reboot scenarios on Ubuntu 24.04, Debian 13, AlmaLinux 10.2 and Alpine guests

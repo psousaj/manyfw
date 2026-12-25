@@ -812,6 +812,13 @@ struct Backend {
     read_error: Arc<Mutex<Option<String>>>,
     /// Reason the backend blocks automatic recovery of every record.
     automatic_block: Arc<Mutex<Option<String>>>,
+    /// What `readmits` answers, and what it was asked about.
+    readmitted: Arc<Mutex<Option<bool>>>,
+    readmissions: Arc<Mutex<Vec<String>>>,
+    /// Seconds the clock moves inside `readmits`.
+    readmission_seconds: Arc<std::sync::atomic::AtomicU64>,
+    /// The state moves again between the batch and the comparison after it.
+    moves_after_apply: Arc<AtomicBool>,
 }
 impl Backend {
     fn new() -> Self {
@@ -833,6 +840,10 @@ impl Backend {
             fingerprint_rollback_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             read_error: Arc::new(Mutex::new(None)),
             automatic_block: Arc::new(Mutex::new(None)),
+            readmitted: Arc::new(Mutex::new(Some(false))),
+            readmissions: Arc::default(),
+            readmission_seconds: Arc::default(),
+            moves_after_apply: Arc::default(),
         }
     }
 }
@@ -871,6 +882,16 @@ impl TransactionBackend for Backend {
         before_mutation()
             .map_err(|error| TransactionError::RefusedBeforeMutation(Box::new(error)))?;
         self.apply(&record.plan)
+    }
+    fn readmits(&self, _: &TransactionPlan, expected: &str) -> Result<bool> {
+        self.readmissions.lock().unwrap().push(expected.into());
+        if let Some(clock) = &self.revalidation_advances {
+            clock.advance(self.readmission_seconds.load(Ordering::Relaxed));
+        }
+        self.readmitted
+            .lock()
+            .unwrap()
+            .ok_or_else(|| TransactionError::Backend("not admitted".into()))
     }
     fn owned_rollback_state(&self, _: &TransactionRecord) -> Result<Option<OwnedRollbackState>> {
         Ok(*self.owned_state.lock().unwrap())
@@ -932,7 +953,11 @@ impl TransactionBackend for Backend {
     }
     fn apply(&self, _: &TransactionPlan) -> Result<ApplyReport> {
         self.apply_calls.fetch_add(1, Ordering::Relaxed);
-        *self.current.lock().unwrap() = "after".into();
+        *self.current.lock().unwrap() = if self.moves_after_apply.load(Ordering::Relaxed) {
+            "after and more".into()
+        } else {
+            "after".into()
+        };
         Ok(ApplyReport {
             complete: !self.partial.load(Ordering::Relaxed),
             ownership_fingerprint: "after".into(),
@@ -984,6 +1009,83 @@ fn plan(id: &str) -> TransactionPlan {
         ownership_fingerprint: "before".into(),
         deadline_seconds: 100,
     }
+}
+
+/// A state that moved only in what the backend tolerates, and that admits the
+/// plan again, does not stop Apply or `confirm`; anything else does what it
+/// did before (audit M2).
+#[test]
+fn a_moved_state_proceeds_only_when_the_backend_readmits_it() {
+    for (answer, proceeds) in [(Some(true), true), (Some(false), false), (None, false)] {
+        // Between the plan's fingerprint and the commit, after the batch, and
+        // before `confirm`.
+        for moment in ["before", "after", "confirm"] {
+            let store = Arc::new(MemoryStore::default());
+            let backend = Backend::new();
+            *backend.readmitted.lock().unwrap() = answer;
+            if moment == "before" {
+                *backend.current.lock().unwrap() = "before and more".into();
+            }
+            backend
+                .moves_after_apply
+                .store(moment == "after", Ordering::Relaxed);
+            let runner = TransactionRunner::new(
+                backend.clone(),
+                store.clone(),
+                TestClock::at(1),
+                TestTokens,
+            );
+            let outcome = runner.start(plan("tx")).and_then(|token| {
+                if moment == "confirm" {
+                    *backend.current.lock().unwrap() = "after and more".into();
+                }
+                runner.confirm("tx", &token)
+            });
+            let state = store.load("tx").unwrap().unwrap().state;
+            assert_eq!(
+                outcome.is_ok(),
+                proceeds,
+                "{moment} {answer:?}: {outcome:?}"
+            );
+            assert_eq!(
+                state == TransactionState::Confirmed,
+                proceeds,
+                "{moment} {answer:?}: {state:?}"
+            );
+            let asked = backend.readmissions.lock().unwrap().clone();
+            let expected = if moment == "before" {
+                "before"
+            } else {
+                "after"
+            };
+            assert_eq!(
+                asked.first().map(String::as_str),
+                Some(expected),
+                "{moment}"
+            );
+        }
+    }
+}
+
+/// The admission at `confirm` runs inside the deadline.
+#[test]
+fn a_readmission_that_outlasts_the_deadline_rolls_back() {
+    let store = Arc::new(MemoryStore::default());
+    let clock = SharedClock::at(1);
+    let mut backend = Backend::new();
+    backend.revalidation_advances = Some(clock.clone());
+    *backend.readmitted.lock().unwrap() = Some(true);
+    let runner = TransactionRunner::new(backend.clone(), store.clone(), clock, TestTokens);
+    let token = runner.start(plan("tx")).unwrap();
+    // Recovery goes by the owned state, which the moved elements leave alone.
+    *backend.owned_state.lock().unwrap() = Some(OwnedRollbackState::AsApplied);
+    backend.readmission_seconds.store(200, Ordering::Relaxed);
+    *backend.current.lock().unwrap() = "after and more".into();
+    assert_eq!(runner.confirm("tx", &token), Err(TransactionError::Expired));
+    assert_ne!(
+        store.load("tx").unwrap().unwrap().state,
+        TransactionState::Confirmed
+    );
 }
 
 #[test]

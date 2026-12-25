@@ -141,13 +141,15 @@ can read the whole foreign ruleset and prove every allow past it
 blocked and nothing is changed. The other manager's rules stay: both apply, and
 a ManyFW deny default closes ports that manager allows (a port it redirects to
 an allowed one stays reachable; the plan warns). On a default UFW or firewalld
-host IPv6 allows are refused. **A later change of the other manager's rules can
-make the boot restore refuse the whole policy** (a deny ahead of its accept of
-an allowed port): run `manyfw status` after changing it. **Once fail2ban has
-banned an address with its nftables action** (Ubuntu 24.04's default), `apply`
-refuses every SSH allow, even after the ban expires; the live policy stays. This
-support has KVM guest evidence ([run 51720893851](docs/TEST-MATRIX.md#run-51720893851-5b307e3-passed)),
+host IPv6 allows are refused. **A later change of the other manager's rules is
+not watched**: run `manyfw status` after changing it. A new deny or a fail2ban
+ban that reaches an allow makes `status` report a conflict and `apply` refuse;
+the boot restore restores beside it with a warning, and still refuses the whole
+policy for a change it cannot read or that could divert traffic. This support
+has KVM guest evidence ([run 51720893851](docs/TEST-MATRIX.md#run-51720893851-5b307e3-passed)),
 none from a real host, and one source-review audit, whose repairs are not
+re-audited; the boot exception and the reading of named sets (as fail2ban's)
+have no KVM evidence, and one source-review audit whose repairs are not
 re-audited:
 
 ```sh
