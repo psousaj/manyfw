@@ -16,7 +16,7 @@ const DOCKER_GOLDEN: &str =
 
 /// The transaction of a v2 planner golden. The planner's own local-source
 /// advisories are cleared: the raw converter takes a plan as given.
-fn golden_plan(golden: &str) -> TransactionPlan {
+pub(super) fn golden_plan(golden: &str) -> TransactionPlan {
     let mut plan: DiagnosticPlan = serde_json::from_str(golden).unwrap();
     plan.unknowns.clear();
     plan.local_source_advisories.clear();
@@ -184,8 +184,10 @@ fn listed_as_emitted(plan: &TransactionPlan) -> Value {
                 {"accept":null}
             ]);
         }
+        // One name alone is listed as it is, not as a set.
         if comment.starts_with(EXEMPTION_PREFIX) {
-            if let Some(names) = rule["expr"][1]["match"]["right"]["set"].as_array_mut() {
+            let names = rule["expr"][1]["match"]["right"].get_mut("set");
+            if let Some(names) = names.and_then(Value::as_array_mut) {
                 names.reverse();
             }
         }

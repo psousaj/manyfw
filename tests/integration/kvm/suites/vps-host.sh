@@ -396,9 +396,11 @@ pkill -f "vps-listen[.]py"
 [ -e /etc/mfw-vps/dnat-address ] || ip link delete mfw-addr 2>/dev/null
 ip netns delete vpsv1 2>/dev/null
 ip link delete mfw-v1 2>/dev/null
-ip link delete mfw-pad 2>/dev/null
+for link in /sys/class/net/mfw-pad*; do [ ! -e "$link" ] || ip link delete "${link##*/}"; done
 ip link delete mfw-encap 2>/dev/null
 /usr/sbin/nft delete table inet vps_encap 2>/dev/null
+/usr/sbin/nft delete table inet vps_timeout 2>/dev/null
+/usr/sbin/nft delete table inet vps_accept 2>/dev/null
 if [ -e /etc/sysctl.d/99-mfw-vps-nat.conf ]; then
     rm -f /etc/sysctl.d/99-mfw-vps-nat.conf
     sysctl -qw net.ipv4.ip_forward=0
@@ -409,6 +411,15 @@ if [ -e /run/mfw-vps/console.sh ]; then
     systemctl restart getty@tty1.service
     systemctl stop serial-getty@hvc0.service
 fi
+if [ -e /etc/mfw-vps/shadow-deny ]; then
+    ufw delete deny from 203.0.113.9
+    rm -f /etc/mfw-vps/shadow-deny
+fi
+if [ -e /etc/mfw-vps/f2b.nft ]; then
+    rm -f /etc/mfw-vps/f2b.nft
+    /usr/sbin/nft delete table inet f2b-table 2>/dev/null
+fi
+rm -f /tmp/mfw-vps-f2b.nft
 if [ -e /etc/fail2ban/jail.d/zz-mfw-vps.conf ]; then
     systemctl disable --now fail2ban
     rm -f /etc/fail2ban/jail.d/zz-mfw-vps.conf /var/lib/fail2ban/fail2ban.sqlite3
@@ -432,11 +443,18 @@ if [ -e /etc/mfw-vps/docker-daemon.json.saved ]; then
 fi
 sh /usr/local/lib/mfw-vps/vps-boot-state.sh foreign'
     # Status 3: the guest is not clean, and no later scenario can be trusted.
+    if groot test -e "$SSH_SOCKET_MARKER"; then
+        ssh_socket_restore && wait_ssh || exit 3
+    fi
     if groot test -e /etc/mfw-vps/dnat-address; then
         release_dnat_address || exit 3
     fi
     if groot test -e /etc/mfw-vps/iptables; then
         remove_harness_xtables || exit 3
+    fi
+    # SSH allowed before UFW is enabled again.
+    if groot test -e /etc/mfw-vps/ufw-disabled; then
+        groot sh -c 'ufw allow 22/tcp && ufw --force enable && rm -f /etc/mfw-vps/ufw-disabled' || exit 3
     fi
     if groot test -e /etc/mfw-vps/unread-rule; then
         groot sh "$G/vps-unread-rule.sh" remove || exit 3

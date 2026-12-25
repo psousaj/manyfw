@@ -2,7 +2,7 @@
 //! boundary with test-only adapters; they never touch a host firewall.
 
 use manyfw_core::transaction::{
-    ApplyReport, Checkpoint, Clock, ClockReading, FileStore, MemoryStore, Operation,
+    ApplyReport, Checkpoint, Clock, ClockReading, FileStore, ForeignMove, MemoryStore, Operation,
     RecoverySupervisor, Result, TokenSource, TransactionBackend, TransactionError, TransactionPlan,
     TransactionRecord, TransactionRunner, TransactionState, TransactionStore,
 };
@@ -107,6 +107,7 @@ impl TransactionBackend for FixtureBackend {
         Ok(ApplyReport {
             complete: !self.partial,
             ownership_fingerprint: "after".into(),
+            foreign: ForeignMove::Unchanged,
         })
     }
 

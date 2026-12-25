@@ -1444,9 +1444,11 @@ KVM guests only, not on a real host.
 
 ## Issue #69: VPS-like host suite (`vps-host`)
 
-**Accepted run: [run 51720893851](#run-51720893851-5b307e3-passed) on
-`5b307e3`**, the last commit that changes code: fourteen shards, 133 scenario
+**Accepted run: [run 51796052408](#run-51796052408-3921427-passed) on
+`3921427`**, the last commit that changes code: fifteen shards, 145 scenario
 records, all `Passed`. It repeated every scenario of
+[run 51746310523](#run-51746310523-0aa7b87-passed),
+[run 51720893851](#run-51720893851-5b307e3-passed),
 [run 51688354305](#run-51688354305-0a5bf24-passed) and
 [run 51693426249](#run-51693426249-bc0e849-passed), which most `Passed` rows
 below cite. A run covers its own commit only, in KVM guests only. The earlier passed runs are 51635156964
@@ -1477,11 +1479,12 @@ its pinned SHA-512 before every use.
 | `docker` | Ubuntu 24.04 with Docker Engine (iptables backend): published ports and FORWARD default deny, `docker:` sources (reboot, recreate, readdress, reuse, Docker stopped), docker-sync |
 | `docker-nft` | Ubuntu 24.04 with Docker Engine's native nftables backend: published port and FORWARD default deny across a reboot, `docker:` sources (reboot, recreate, readdress, reuse, Docker stopped), `enable`/`disable` |
 | `debian` | Debian 13 with Docker Engine: core lifecycle, kernel and nft versions, an IPv6 default route through a nexthop object, docker-sync's `create element`; then Docker switched to its native nftables backend for the `docker:` source recreate, readdress, reuse and Docker-stopped scenarios |
-| `ufw` | Ubuntu 24.04 with UFW enabled, SSH and TCP 18080 allowed: lifecycle and boot ordering with no confirmed policy, then one-step Apply beside UFW's INPUT chain, its refusals, a later change of its rules and `disable` |
+| `ufw` | Ubuntu 24.04 with UFW enabled, SSH and TCP 18080 allowed: lifecycle and boot ordering with no confirmed policy, then one-step Apply beside UFW's INPUT chain, its refusals, a later change of its rules and `disable`; the boot restore beside a deny that shadows an allow, alone and with an unread rule, and beside the deny defaults of both families of a UFW enabled after the Apply |
 | `firewalld` | Ubuntu 24.04 with firewalld (SSH and TCP 18080 in the public zone), cloud-init disabled for later boots: the same; then the stock image, cloud-init enabled again, with its own ordering cycle |
 | `persistent` | Ubuntu 24.04 with netfilter-persistent, saved INPUT rules (ACCEPT TCP 18080, DROP TCP 18081) and stand-in `iptables.service`/`ip6tables.service`: the same, with an IPv6 allow recorded and not judged |
 | `iptables-services` | AlmaLinux 10.2 (dated vault image `AlmaLinux-10-GenericCloud-10.2-20261109.0`, pinned SHA-256), SELinux enforcing (asserted), the distribution's own `iptables.service`/`ip6tables.service` from `iptables-nft-services` with the `persistent` shard's saved IPv4 rules and none for IPv6: `enable`, Apply beside them, a reboot, `disable` |
-| `fail2ban` | Ubuntu 24.04 with its own `fail2ban` package and sshd jail, no other manager: the distribution's ban action, then `iptables-multiport`, with real rules (below) |
+| `fail2ban` | Ubuntu 24.04 with its own `fail2ban` package and sshd jail, no other manager: the distribution's ban action, then `iptables-multiport`, with real rules; bans while a confirmation is pending; the boot restore with fail2ban's table loaded before it (below) |
+| `fail2ban-pending` | The same guest as `fail2ban`: bans that add rules, a chain or a table while a confirmation is pending, and a foreign `accept` as the control (below). Its own shard because `fail2ban` has no deadline room left |
 | `openrc` | Alpine/OpenRC, no foreign manager and no iptables frontend (asserted): lifecycle, lockout (the v1 simulator pair included) and reboot |
 | `openrc-nat` | The same guest: the simulator against real connections for a `redirect` that keeps the port, one that moves it, and a `dnat` of SSH to another local address. Its own shard because `openrc` has no deadline room left |
 
@@ -1511,11 +1514,14 @@ allows, and drops TCP 18081. Probes of 18080 come from the client namespace.
 | Scenario | What it requires |
 | --- | --- |
 | `manager_apply_beside_manager` | 18080 reachable before Apply; the dry run `would_apply` with the notice naming the manager and saying a deny default closes its ports, and Apply prints it as `warning:`; confirm over a new connection; then 18080 dropped, SSH accepted, the manager's rules unchanged, `status` `healthy` |
-| `manager_coexistence_survives_reboot` | the same Apply, then a reboot: the restore `restored` the same table after the manager, no ordering cycle of ManyFW's, 18080 still dropped, SSH accepted, `healthy` |
+| `manager_coexistence_survives_reboot` | the same Apply, then a reboot: the restore `restored` the same table after the manager with no warning of a shadowed allow, no ordering cycle of ManyFW's, 18080 still dropped, SSH accepted, `healthy` |
 | `manager_shadowed_allow_refused` | an allow of 18081 refused (dry run and Apply) as `conflicts with` or `may conflict with`, with no ownership reason; no transaction, record or table, ruleset byte-identical |
 | `manager_unread_rule_refused` | a rule with xtables `recent`, added through the manager (`ufw limit 2222/tcp`, a firewalld direct rule, an iptables rule saved by netfilter-persistent): refused with `statements this analysis cannot read`, nothing changed; removed, the policy applies |
-| `manager_changed_after_apply` | with a confirmed policy, the same rule added: `status` `degraded` with `conflicts: refused`; after a reboot the restore `refused`, no ManyFW table, the manager active with the rules it had; removed, Apply and confirm return `healthy` |
+| `manager_changed_after_apply` | with a confirmed policy, the same rule added: `status` `degraded` with `conflicts: refused` and the next boot's restore `would refuse to restore it`; after a reboot the restore `refused`, no ManyFW table, the manager active with the rules it had; removed, Apply and confirm return `healthy` |
 | `manager_ipv6_allow_refused` (ufw, firewalld) | the SSH allow plus an IPv6 SSH allow refused as a (possible) conflict; the diagnostic is recorded |
+| `manager_ufw_boot_restore_shadowed_allow` (ufw) | with an any-source SSH allow confirmed and `healthy`, `ufw insert 1 deny from 203.0.113.9`: `status` `degraded` with `conflicts: refused`, saying that the next boot's restore would restore the policy with a warning; after a reboot the restore `restored` the same table and records and warns that `vps-anywhere` is shadowed, 18080 (allowed by UFW, not by ManyFW) is dropped, SSH works, `status` stays `degraded` and `refused` with `boot_restore: restored_with_shadowed_allows`, UFW's rules unchanged; the deny deleted, `healthy` with `boot_restore` still saying so |
+| `manager_ufw_boot_restore_shadowed_and_unread_refused` (ufw) | the same deny plus the `recent` rule: `status` says the next boot's restore would refuse to restore it; after a reboot the restore `refused` with `statements this analysis cannot read` and no `shadowed_allows`, no ManyFW table, UFW's rules unchanged, SSH works |
+| `manager_ufw_boot_restore_shadowed_dualstack` (ufw) | UFW disabled and the guest rebooted, so that no `ip filter` or `ip6 filter` table is left: SSH from the harness source and TCP 18082, which UFW never opens, from `any` (both families) confirmed and `healthy`. Then UFW enabled, SSH allowed first, `IPV6=yes`, deny incoming; both INPUT chains must drop by default, or the test bed changed. `status` `degraded` with `conflicts: refused`, saying the next boot's restore would restore the policy with a warning; after a reboot the restore `restored` the same table and records and warns that `vps-dual` alone is shadowed, 18080 is dropped, SSH works, `status` `degraded` with `boot_restore: restored_with_shadowed_allows`, UFW's rules unchanged |
 | `manager_ipv6_allow_observed` (persistent) | the same policy's dry run: the outcome is recorded and not judged (the product did not test it), and nothing changes |
 | `manager_disable_after_coexistence` | `disable` removes only ManyFW's units and table: the ruleset is byte-identical to the one before Apply and 18080 is reachable again |
 
@@ -1526,22 +1532,97 @@ was before `enable`; `disable` removes only ManyFW's units.
 
 The `fail2ban` shard loads the distribution's sshd jail and bans the
 documentation address `203.0.113.9`; the harness's source is in the jail's
-`ignoreip`. `fail2ban_default_action` keeps the distribution's ban action,
-whatever it is, and `fail2ban_iptables_action` sets `iptables-multiport`. Both
-start from a confirmed allow of SSH from the harness source, start fail2ban,
-and then take the same phases: before any ban, banned, after a reboot with a
-remembered ban, after `unbanip`, and after a ban of 15 s expired. Every phase
-saves the real ruleset (`nft -s`, `nft --json`, `iptables-save`, jail status)
-and dry-runs two policies: an SSH allow from `0.0.0.0/0` and one from the
-harness source only.
+`ignoreip`. `fail2ban_default_action` keeps the distribution's ban action, which
+must be nftables (a named set in `inet f2b-table`), and
+`fail2ban_iptables_action` sets `iptables-multiport`. Both start from a confirmed
+allow of SSH from the harness source, start fail2ban, and then take the same
+phases: before any ban, banned, after a reboot with a remembered ban, after
+`unbanip`, and after a ban of 15 s expired. Every phase saves the real ruleset
+(`nft -s`, `nft --json`, `iptables-save`, jail status) and dry-runs two policies:
+an SSH allow from `0.0.0.0/0` and one from the harness source only. Before the
+first ban the scenario also plans a bound bundle of each policy, bans, and then
+applies them.
 
-| Gated, from the [security model](SECURITY.md) | Recorded and not judged |
+The expected results are those of the owner's decision to read foreign named set
+elements, and [run 51746310523](#run-51746310523-0aa7b87-passed) met them. Run 51720893851,
+before it, saw the `nftables` action refuse both allows from the first ban on,
+also after `unbanip` and after expiry ([below](#run-51720893851-5b307e3-passed)).
+
+| Gated | Recorded and not judged |
 | --- | --- |
-| before a ban: with no foreign INPUT base chain, both allows would apply | whether fail2ban has a chain before any ban; the jail's default action and version |
-| banned: the allow from anywhere is refused (dry run and Apply), nothing written | what the allow from the harness source alone gets, banned, after `unbanip` and after expiry |
-| every dry run either would apply, naming the foreign chain when there is one, or is refused as a (possible) conflict or an unread statement, and writes nothing | what the allow from anywhere gets after `unbanip` and after expiry (whether an empty set or chain still refuses) |
-| `status` agrees with the confirmed policy's dry run: `conflicts: refused` and `degraded`, or `conflicts: clear` | the boot restore's outcome (`restored` or `refused`), its start time against fail2ban's, and whether the ban came back |
+| while an address is banned, the allow from anywhere is refused (dry run and Apply), nothing written; with the `nftables` action as a definite `conflicts with` | whether fail2ban has a chain before any ban; the jail's default action and version |
+| in every phase the allow from the harness source applies, and `status` is `healthy` with `conflicts: clear`; with no ban the allow from anywhere applies too | |
+| with the `nftables` action the conflict names the set and the address: `(source address in set addr-set-sshd, for example 203.0.113.9)` | |
+| planned before the ban, applied after it: the allow from anywhere is refused as that conflict and writes nothing; the harness-only bundle applies and confirms | |
+| after the reboot the restore `restored` the confirmed table, records no `shadowed_allows` and warns of none | its start time against fail2ban's, and whether the ban came back |
 | Apply and `disable` leave fail2ban's rules unchanged; the harness source can always open a new SSH connection | |
+
+`fail2ban_confirm_window`, without a reboot, changes foreign sets while a
+confirmation is pending, with the `nftables` action. Each case takes an Apply,
+the change, and a `confirm` over a new connection, and neither Apply nor
+`confirm` may change foreign state.
+
+| While pending | Required |
+| --- | --- |
+| harness-only allow, with `203.0.113.9` already banned: a ban of `198.51.100.23`, then, in another Apply, its unban | confirmed, the table in the kernel, `healthy` |
+| allow from anywhere, the set empty: a ban of `203.0.113.9` | `confirm` refused, not for the deadline (the diagnostic is recorded); the transaction `rolled_back`, the previously confirmed table back and still the confirmed one, `healthy`, SSH works |
+| harness-only allow beside the harness's own `flags timeout` set holding `203.0.113.50` with `timeout 1h` in a drop of port 22 at priority 0: at least 3 s of the element's timeout pass | confirmed and `healthy` |
+
+The `fail2ban-pending` shard changes more than elements while a confirmation is
+pending. A change made only of objects that can only drop or reject (rules,
+chains holding only those and `return`, jumps to them, plain sets, and a table
+and accept-policy filter base chain holding nothing else) is judged by the live
+admission; any other foreign change rolls back. Each window is an Apply, the
+change and a `confirm` over a new connection, from a confirmed allow of SSH from
+the harness source; neither Apply, `confirm` nor a rollback may change foreign
+state. Each scenario first asserts that the table its change creates is absent,
+and after the change that the ban made it; a failure of either is a changed test
+bed, not a product result.
+
+| Scenario | While pending | Required |
+| --- | --- | --- |
+| `fail2ban_pending_new_table` | harness-only allow, the `nftables` action, no `inet f2b-table`: the first ban of `203.0.113.9` creates the table, its set, chain and rule | confirmed and `healthy` |
+| `fail2ban_pending_iptables_bans` | harness-only allow, `iptables-multiport`, no `ip filter` table: the first ban (chain, jump, reject), then in another Apply a ban of `198.51.100.23`, then in a third its unban | each confirmed and `healthy` |
+| `fail2ban_pending_ban_reaches_allow` | allow from anywhere, `iptables-multiport`, no `ip filter` table: the first ban of `203.0.113.9` | `confirm` refused as a (possible) conflict of `vps-anywhere`, `rolled_back`, the previous confirmed table back, `healthy` (also after the unban), SSH works |
+| `fail2ban_pending_foreign_accept` | harness-only allow: a table of the harness's own with one `accept` of `203.0.113.9` on an accept-policy INPUT chain | `confirm` refused as `ownership changed outside the transaction` with no conflict, `rolled_back` to the previous table, although a dry run of the same policy beside that table `would_apply` |
+
+`boot_status_ssh_port_closed` (`boot`) confirms an allow of port 22 from the
+harness and then adds an SSH listener on port 2222, which no rule allows: first
+an `sshd` of its own, then `ssh.socket` with a further `ListenStream`, the
+service restarted so that `sshd` holds both sockets. Each time an SSH greeting
+is read on 2222 from the guest itself, a connection from the client namespace is
+dropped, a new connection to 22 works, `status` stays `healthy` (exit 0) and its
+`ssh_access` is `closed_by_policy` with one detail, that of `0.0.0.0:2222` over
+IPv4: nothing of port 22, whose `[::]` listener serves only the family the
+policy has no allow for. Without the extra listener `ssh_access` is `none` with
+no details. The expected item is defined in one place (`ssh_port_noted`,
+`lib/vps-boot.sh`). The `ssh.socket` drop-in is a runtime one (`/run`), and the
+runner restores the socket after a scenario that failed before doing so, or
+stops the shard. A port held by systemd alone, before `sshd` first starts, is
+not exercised.
+
+`fail2ban_boot_restore_shadowed_allow` puts fail2ban's rules in the kernel
+before the restore, which the shard's start order never does: it saves
+`inet f2b-table` as the distribution's action made it with the ban, stops
+fail2ban, confirms the allow from anywhere, and has the harness's boot-state
+unit load that table before `manyfw-restore.service` (asserted from the unit
+times). After the reboot the restore must be `restored` with the shadow
+recorded and warned (below), a port no rule allows must be dropped and SSH must
+work. `status` must be `degraded` with `conflicts: refused` naming the set and
+the address, and `boot_restore: restored_with_shadowed_allows` with that
+finding; the table must be as before. With it removed, `status` must be
+`healthy` with `conflicts: clear` while `boot_restore` still says
+`restored_with_shadowed_allows`, with what was shadowed as `at boot:`.
+
+A restore beside a shadowed allow is read as
+[the CLI contract](SPECIFICATION.md#cli-contract) records it, by the helpers in
+`lib/vps-boot.sh`: `boot-restore.json` keeps `status: restored`; its
+`shadowed_allows` holds `vps-anywhere` alone, with the finding; its `detail`
+and the restore unit's journal carry `WARNING: foreign rules drop or reject
+traffic that these allow rules accept: vps-anywhere.` A boot restore that
+shadows nothing, a refusal included, has no `shadowed_allows`. A policy with
+NAT entries beside a shadowed allow, which must refuse, is not exercised in a
+guest.
 
 `manager_boot_ordering_without_policy`, `manager_coexistence_survives_reboot`
 and the other boot-order checks compare unit times. `ufw.service` and
@@ -1600,6 +1681,23 @@ for `UnitPath` (raw, gating nothing; the shard records the same after
 provisioning), which branch ran and whether firewalld started. With no confirmed policy
 the overall status is `no_confirmed_plan` in both branches, so only the
 `boot_restore` item tells them apart.
+
+The job deleted to break that cycle can also be one SSH needs, so that a boot
+brings no SSH (run 51732705301: `ssh.socket`). Only this scenario's two resets
+allow that, and only when the serial log of that boot alone shows systemd
+deleting `ssh.socket`, `ssh.service`, `systemd-networkd.service` or `.socket`,
+`systemd-user-sessions.service`, `sockets.target`, `basic.target` or
+`sysinit.target` to break an ordering cycle. The boot is recorded as
+`boot_without_ssh_after_cycle`, with the jobs, the ManyFW units on that cycle and
+whether it closes through `firewalld.service`, and the guest is reset again, four
+boots in all at most. Any other boot without SSH fails as for every reboot, as
+does a fourth such boot. After `enable` each such boot is judged like the next
+boot above, so one `enable` did not report fails as `enable_missed_cycle`. The
+scenario judges the first boot that answers; a `boot-restore.json` of a boot
+without SSH, whose restore ran, is accepted beside a restore deleted on the
+judged one. At CI's time scale 3 a boot without SSH is given up after 240 s
+(any other after the usual 450 s), which adds at most 30 minutes to the shard's
+job of 60.
 
 `boot_encapsulated_route` adds a foreign INPUT drop for `198.51.100.5` port 22
 beside a confirmed SSH allow (`status` must stay `healthy`: this host does not
@@ -1734,14 +1832,15 @@ OpenRC has no such check.
 
 The worst-case sum of confirmation deadlines (every Apply's `--timeout`) stays
 under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
-`boot` 26.5, `nat` 25, `openrc` 23.75, `debian` 21.75, `console` 17.5, `docker`
-17, `docker-nft` 13.5, `ufw` and `firewalld` 12, `fail2ban` 14,
-`persistent` 11, `openrc-nat` 10.5, and `iptables-services` 4.5.
+`boot` 28, `nat` 25, `openrc` 23.75, `debian` 21.75, `console` 17.5, `docker`
+17, `ufw` 16.5, `docker-nft` 13.5, `firewalld` 12, `fail2ban` 28,
+`fail2ban-pending` 16.5, `persistent` 11, `openrc-nat` 10.5, and
+`iptables-services` 4.5.
 
 | Scenario | Shards | Status | Evidence |
 | --- | --- | --- | --- |
-| `boot_disable_removes_only_manyfw` | boot, console, nat, docker, docker-nft, debian, fail2ban, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `fail2ban` and `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
-| `boot_enable_is_read_only` | boot, console, nat, docker, docker-nft, debian, fail2ban, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `fail2ban` and `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
+| `boot_disable_removes_only_manyfw` | boot, console, nat, docker, docker-nft, debian, fail2ban, fail2ban-pending, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `fail2ban` and `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed); on `fail2ban-pending`, added after it: [run 51796052408](#run-51796052408-3921427-passed) |
+| `boot_enable_is_read_only` | boot, console, nat, docker, docker-nft, debian, fail2ban, fail2ban-pending, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `fail2ban` and `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed); on `fail2ban-pending`, added after it: [run 51796052408](#run-51796052408-3921427-passed) |
 | `boot_encapsulated_route` | boot | Passed | [run 51720893851](#run-51720893851-5b307e3-passed): record `Passed` |
 | `boot_input_destination_cidr_after_reboot` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_nat_restore_after_address_change` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
@@ -1750,10 +1849,11 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `boot_pending_reboot_recovery` | boot, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `boot_refusal_damaged_artifact` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_refusal_foreign_table` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
-| `boot_restore_after_reboot` | boot, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `debian` by the `docker_publications: drifted` branch |
+| `boot_restore_after_reboot` | boot, debian, openrc | Passed | [run 51796052408](#run-51796052408-3921427-passed): every listed shard's record is `Passed`, with `ssh_access` in the `debian` branch |
 | `boot_restore_iptables_capabilities` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_status_after_address_change` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_status_after_flush` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `boot_status_ssh_port_closed` | boot | Passed | [run 51796052408](#run-51796052408-3921427-passed): record `Passed` |
 | `boot_unstarted_apply_does_not_block_restore` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `debian_docker_nftables_backend` | debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `debian_docker_source_create_element` | debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
@@ -1766,8 +1866,14 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `docker_source_refilled_after_reboot` | docker, docker-nft | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `docker_source_replan_after_recreate` | docker, docker-nft, debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `docker_sync_busy_collection` | docker | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
-| `fail2ban_default_action` | fail2ban | Passed | [run 51720893851](#run-51720893851-5b307e3-passed): record `Passed` |
-| `fail2ban_iptables_action` | fail2ban | Passed | [run 51720893851](#run-51720893851-5b307e3-passed): record `Passed` |
+| `fail2ban_boot_restore_shadowed_allow` | fail2ban | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed` |
+| `fail2ban_confirm_window` | fail2ban | Passed | [run 51796052408](#run-51796052408-3921427-passed): record `Passed`, foreign state unchanged by the rollback included |
+| `fail2ban_default_action` | fail2ban | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed`, under the gates above |
+| `fail2ban_iptables_action` | fail2ban | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed`, under the gates above |
+| `fail2ban_pending_ban_reaches_allow` | fail2ban-pending | Passed | [run 51796052408](#run-51796052408-3921427-passed): record `Passed` |
+| `fail2ban_pending_foreign_accept` | fail2ban-pending | Passed | [run 51796052408](#run-51796052408-3921427-passed): record `Passed` |
+| `fail2ban_pending_iptables_bans` | fail2ban-pending | Passed | [run 51796052408](#run-51796052408-3921427-passed): record `Passed` |
+| `fail2ban_pending_new_table` | fail2ban-pending | Passed | [run 51796052408](#run-51796052408-3921427-passed): record `Passed` |
 | `lockout_confirm_controlmaster_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_confirm_local_hop_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_confirm_new_connection` | core, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
@@ -1797,17 +1903,20 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `lockout_tampered_snapshot_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_timeout_rollback_restores_ssh` | core, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_apply_beside_manager` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `iptables-services`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
-| `manager_changed_after_apply` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
-| `manager_coexistence_survives_reboot` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; beside firewalld the restore waited for `RUNNING`; on `iptables-services`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
+| `manager_changed_after_apply` | ufw, firewalld, persistent | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): every listed shard's record is `Passed`, the forecast of `status` included |
+| `manager_coexistence_survives_reboot` | ufw, firewalld, persistent, iptables-services | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): every listed shard's record is `Passed`, with no warning of a shadowed allow |
 | `manager_disable_after_coexistence` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `iptables-services`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
 | `manager_ipv6_allow_observed` | persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed`; observed: the dry run says `would_apply` (no saved IPv6 rules) |
 | `manager_ipv6_allow_refused` | ufw, firewalld | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_shadowed_allow_refused` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `manager_ufw_boot_restore_shadowed_allow` | ufw | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed` |
+| `manager_ufw_boot_restore_shadowed_and_unread_refused` | ufw | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed` |
+| `manager_ufw_boot_restore_shadowed_dualstack` | ufw | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed` |
 | `manager_unread_rule_refused` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_boot_ordering_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_disable_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_enable_without_policy` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `iptables-services`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
-| `manager_stock_image_foreign_cycle` | firewalld | Passed | [run 51693426249](#run-51693426249-bc0e849-passed), under the gate that requires `enable` to report the cycle: `restore_ordering_cycle`, exit 1. Its pass in run 51688354305 was under an older gate and proved nothing about the report |
+| `manager_stock_image_foreign_cycle` | firewalld | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed`; `enable` reported the cycle (`restore_ordering_cycle`, exit 1), and the boot after it kept SSH, so the extra reset was not needed. In run 51732705301 that boot had no SSH |
 
 Not covered by this suite, and still open:
 
@@ -1848,6 +1957,96 @@ Not covered by this suite, and still open:
 - Kernels other than the guests' (Ubuntu 24.04's, Debian 13's 6.12,
   AlmaLinux 10.2's and Alpine's).
 
+### Run 51796052408 (3921427): passed
+
+Candidate `3921427479c8f5c4d97776144827b0f9a84ca07e`, hosted-runner run
+[51796052408](https://github.com/psousaj/manyfw/actions/runs/51796052408),
+`kvm_suites=all`. Every suite passed, both evidence gates included, in
+disposable KVM guests only; this is not production authorization. The commits
+after it change Markdown and raise the version to 0.6.0, with no other code
+change, so the released binaries are not the ones hashed below.
+
+The `vps-host` receipt has `evidence_gates_passed: true`, no blockers and
+`not_applicable: []`; the production-recovery receipt has no blockers. Reviewed
+here: both receipts, the status of the 145 records of the fifteen shards, and
+the evidence named below; of the other suites only the result. The binaries are:
+
+- `x86_64-unknown-linux-gnu`: `9cc4bc963a04fd986b767968386fdb7e1512c351d76fdcf6d19084e614b0623e`
+- `x86_64-unknown-linux-musl`: `0bffc58340c565429f86c7cd0699fa3b79111b5e19e9ce73fa3ddf00084b5d1b`
+
+What it adds:
+
+- **Bans that add rules between Apply and `confirm`** (`fail2ban-pending`
+  shard). The first `nftables` ban, which creates fail2ban's table, and with
+  `iptables-multiport` the first ban, a second one and an unban, all confirm. A
+  ban that reaches the allow does not: the confirmed table comes back.
+- **A foreign `accept` added in that window still rolls the change back**,
+  although the policy would be admitted beside it.
+- **The note of a closed SSH port**: `status` stays healthy and names port 2222
+  alone, for an `sshd` of its own and for `ssh.socket`, and stops when the
+  listener is gone.
+
+What it does **not** show: a foreign change during the batch itself or during
+`verify`; a changed quota limit; an untrusted `/usr/bin/manyfw`; an SSH port only
+systemd holds, before `sshd` first starts; an SSH port open in one address
+family only through NAT; and what [run 51746310523](#run-51746310523-0aa7b87-passed)
+lists, except bans that add rules. [Run 51793548752](https://github.com/psousaj/manyfw/actions/runs/51793548752)
+on `b0579ce` passed every suite too; the repair of the SSH note after it made
+this one necessary.
+
+### Run 51746310523 (0aa7b87): passed
+
+Candidate `0aa7b87b363ab8a4181f0231d45516adc39c825e`, hosted-runner run
+[51746310523](https://github.com/psousaj/manyfw/actions/runs/51746310523),
+`kvm_suites=all`. Every suite passed, both evidence gates included, in
+disposable KVM guests only; this is not production authorization. The commit
+after it changes Markdown only.
+
+The `vps-host` receipt has `evidence_gates_passed: true`, no blockers and
+`not_applicable: []`; the production-recovery receipt has no blockers. Reviewed
+here: both receipts, the status of the 138 records of the fourteen shards, and
+the evidence named below; of the other suites only the result. The binaries are:
+
+- `x86_64-unknown-linux-gnu`: `7fa2b572a481e79ab4a522e50fe65ee9a3c6770ba7cbabd59696d94ee25b0d14`
+- `x86_64-unknown-linux-musl`: `d5eb09fcdd66bcef77043889f22df6af618425c4280c62e92545f97b155958ef`
+
+What it adds:
+
+- **fail2ban's named set is read.** With either ban action:
+
+  | State | Allow from anywhere | Allow from the harness only |
+  | --- | --- | --- |
+  | No ban yet | applies | applies |
+  | One address banned, not the harness; also after a reboot | refused | applies |
+  | Unbanned, and after expiry | applies | applies |
+
+- **Bans between Apply and `confirm`** (`fail2ban_confirm_window`): a ban and an
+  unban of another address, and a timed element that only aged, confirm; a ban
+  that reaches the allow does not, and the confirmed table comes back.
+- **A boot restore beside a shadowed allow** restores with the warning: with
+  fail2ban's table loaded 7 ms before the restore started, beside a UFW deny,
+  and beside UFW's deny defaults for an allow of both families. With an unread
+  statement as well, it refuses.
+- **What `status` said of the next boot is what the reboot then did**, in those
+  four scenarios and in `manager_changed_after_apply`.
+
+What it does **not** show: a policy with NAT entries beside a shadowed allow; a
+ban that adds a rule or creates fail2ban's table while a confirmation is
+pending; the refusal to forecast (restore not enabled, blocked or deferring, or
+an `inet manyfw` that is not the confirmed plan's); one family's proven drop
+beside the other's doubt; a change during `verify`; and what
+[run 51720893851](#run-51720893851-5b307e3-passed) lists, except a boot restore
+that finds fail2ban's rules loaded.
+
+The runs before it, on the same branch:
+
+| Run | Candidate | Result |
+| --- | --- | --- |
+| 51732705301 (`vps-host` only) | `e001531` | failed: `status` forecast a refusal where the reboot restored; two harness defects; the stock firewalld image came up without SSH after systemd broke its ordering cycle |
+| 51737472389 | `45f49d0` | failed: the repair of the forecast had no effect on a live capture |
+| 51740925990 | `3969938` | failed: the Docker bridge got the same ifindex after the reboot, a precondition of the harness, which now prevents it |
+| 51743436365 | `944450f` | passed; superseded by the repairs of the third review |
+
 ### Run 51720893851 (5b307e3): passed
 
 Candidate `5b307e3849b404410bfb29f59e34030c37374b6d`, hosted-runner run
@@ -1878,6 +2077,8 @@ What it adds:
   | One address banned, not the harness | refused / **refused** | refused / applies |
   | Unbanned, and after expiry | **refused / refused** | applies / applies |
 
+  These results predate the reading of named sets and the boot restore beside a
+  shadowed allow (2026-12-25).
   With `nftables` the ban set's elements are not read, so its rule stays a
   possible conflict even when the set is empty, and `status` reports `conflicts:
   refused` for the live policy. **The boot restore restored in both cases**: it
@@ -2286,17 +2487,54 @@ exemption; its findings are repaired or recorded
 The `vps-host` manager shards (`ufw`, `firewalld`, `persistent`) carry the
 coexistence scenarios.
 
+The rows about shadowed allows and named sets are the owner's decision of
+2026-12-25 (ADR-0007), as are those about foreign changes that only restrict.
+Independent source reviews: five of the work and a closing one of the repairs,
+whose own small repairs are not re-reviewed. KVM evidence in [run 51796052408](#run-51796052408-3921427-passed).
+The fail2ban results of [run 51720893851](#run-51720893851-5b307e3-passed)
+predate it.
+
 | Scenario | Status | Evidence |
 | --- | --- | --- |
 | An IPv4 SSH allow with a deny default plans, passes the live admission and names the manager: captured UFW and firewalld listings (with and without ManyFW's table), built iptables-nft and hand-written listings | Passed | `cargo test -p manyfw --locked --offline coexistence` |
 | Refused: a shadowed allow, an IPv6 allow on UFW and on firewalld, an unread statement, a chain at or before -300, schema v1 | Passed | `cargo test -p manyfw --locked --offline coexistence` |
 | Refused: no owned-table scope, statements not observed, unanalysable listing objects, an unknown priority | Passed | `cargo test -p manyfw-core --locked --offline stood_beside` |
 | The live admission refuses a foreign ruleset changed to conflict, to unread, or to a chain before ManyFW's | Passed | `cargo test -p manyfw --locked --offline live_admission_refuses` |
-| The boot-restore admission accepts the unchanged UFW host and refuses once UFW no longer accepts the allowed port | Passed | `cargo test -p manyfw --locked --offline boot_admission_beside` |
+| The boot-restore admission accepts the unchanged UFW host; once UFW no longer accepts the allowed port it restores beside it and names the allow, which Apply refuses | Passed | `cargo test -p manyfw --locked --offline boot_admission_beside` |
 | `rt` and `hl` are read as undecided; `recent` stays unread | Passed | `cargo test -p manyfw-linux --locked --offline rt_and_hl` |
 | A `set` or `map` update is undecided: the accept behind it is a possible conflict, and a redirect behind it is still seen by a FORWARD deny | Passed | `cargo test -p manyfw-linux --locked --offline set_and_map`; `cargo test -p manyfw --locked --offline behind_a_set_update` |
 | A foreign redirect or local DNAT into an allowed port warns (firewalld forward-port hand-made on the captured listing); one to a closed port does not; the notice wording | Passed | `cargo test -p manyfw --locked --offline warned_about`; `... claims_no_more` |
-| One deny ahead of UFW's accept, and fail2ban's table with or without a ban, refuse the whole boot restore; a deny behind the accept does not | Passed | `cargo test -p manyfw --locked --offline narrow_foreign_deny` |
+| A deny ahead of UFW's accept, or a fail2ban ban of an allowed source, shadows the allow: Apply refuses and the boot restore restores beside it; a deny behind the accept and an empty ban set shadow nothing | Passed | `cargo test -p manyfw --locked --offline narrow_foreign_deny` |
+| Only a drop or reject of allowed traffic is a shadowed allow; rewrites, unread statements, unobserved jumps and unanalysable tables are not | Passed | `cargo test -p manyfw-core --locked --offline only_drops_and_rejects` |
+| Restore beside shadowed allows: additive record, `status`, refusal for every other obstacle and for NAT policies | Passed | `cargo test -p manyfw --locked --offline shadowed` |
+| A set or verdict map without `constant` never proves a FORWARD or OUTPUT deny unbypassed | Passed | `cargo test -p manyfw-core --locked --offline editable_set_or_map`; `cargo test -p manyfw-linux --locked --offline only_a_constant_set_or_map` |
+| Large sets cost a bounded number of operations | Passed | `cargo test -p manyfw-core --locked --offline large_sets_cost`; `cargo test -p manyfw-core --locked --offline fragmented_complement`; `cargo test -p manyfw-core --locked --offline port_arithmetic_matches` |
+| The boot exemption needs the whole foreign ruleset read and a shadow that depends on no rewrite, unplaced hook or unknown host observation | Passed | `cargo test -p manyfw-core --locked --offline shadow_in_doubt`; `cargo test -p manyfw-core --locked --offline shadow_that_depends`; `cargo test -p manyfw --locked --offline boot_admission_refuses_everything` |
+| A boot restore run again that refuses or defers keeps the recorded shadowed allows | Passed | `cargo test -p manyfw --locked --offline judges_nothing`; `cargo test -p manyfw --locked --offline refused_rerun` |
+| With `conflicts: refused`, `status` says what the next boot restore would do on the rules loaded now | Passed | `cargo test -p manyfw --locked --offline refused_conflict_says` |
+| That forecast is the restore's own admission of the live rules without ManyFW's table; where it depends on the host's addresses being up it gives both outcomes | Passed | `cargo test -p manyfw --locked --offline the_forecast_judges_the_rules`; `cargo test -p manyfw --locked --offline a_forecast_that_depends_on_the_addresses` |
+| The forecast takes away only the confirmed plan's own table; any other `inet manyfw` leaves it untold | Passed | `cargo test -p manyfw --locked --offline a_forecast_takes_away_only` |
+| `status` promises no restore while the restore is not enabled, blocked, or would defer to a pending transaction | Passed | `cargo test -p manyfw --locked --offline promises_no_restore_that_will_not_happen` |
+| Cycle reports say that the unit systemd skips can be the SSH server or the network | Passed | `cargo test -p manyfw --locked --offline enable_reports_a_boot_ordering_cycle`; `cargo test -p manyfw --locked --offline cycle_between_other_units` |
+| Elements of foreign sets that move between Apply's captures or before `confirm` are admitted again from one capture; a refusal or a late answer keeps the rollback; map elements still count as a change | Passed | `cargo test -p manyfw-core --locked --offline readmits_it`; `cargo test -p manyfw-core --locked --offline readmission_that_outlasts`; `cargo test -p manyfw --locked --offline readmitted` |
+| An element's countdown is not a change; a fingerprint written by an older build confirms only on an unchanged ruleset | Passed | `cargo test -p manyfw-linux --locked --offline countdown_is_not_a_change`; `cargo test -p manyfw --locked --offline ticking_element`; `cargo test -p manyfw --locked --offline older_fingerprint` |
+| A drop in both address families is one shadowed allow and does not block the boot restore; a mix with anything else does, and one family's proven drop never covers the other's doubt | Passed | `cargo test -p manyfw-core --locked --offline equal_shadows_of_both_families`; `cargo test -p manyfw --locked --offline default_drop_of_both_families` |
+| A foreign change that lands while Apply verifies is judged, not recorded as the expected state | Passed | `cargo test -p manyfw-core --locked --offline moved_during_verify` |
+| A refused readmission says why | Passed | `cargo test -p manyfw-core --locked --offline readmits_it`; `cargo test -p manyfw --locked --offline ownership_change_says`; `cargo test -p manyfw-core --locked --offline a_checkpoint_that_is_not_readmitted` |
+| A restore that leaves ManyFW's own state at the checkpoint is a rollback, whatever foreign elements did | Passed | `cargo test -p manyfw-core --locked --offline left_the_owned_state` |
+| Docker's and firewalld's captured maps, editable or not, refuse no FORWARD or OUTPUT deny | Passed | `cargo test -p manyfw --locked --offline refuses_no_deny`; `cargo test -p manyfw --locked --offline an_editable_map_of_docker_or_firewalld` |
+| Named sets are read by type; changed, unreadable or oversized sets stay undecided | Passed | `cargo test -p manyfw-linux --locked --offline named_set` |
+| While a transaction is pending, a foreign change that can only drop or reject is judged; one that could let more through is not admitted | Passed | `cargo test -p manyfw --locked --offline a_ban_that_only_restricts`; `cargo test -p manyfw --locked --offline any_change_that_could_allow_more` |
+| What the comparison leaves out never hides a rule that could let more through, on generated rulesets too | Passed | `cargo test -p manyfw --locked --offline stripping_never_hides`; `cargo test -p manyfw --locked --offline stripping_only_ever_accepts_more`; `cargo test -p manyfw --locked --offline a_chain_is_removed_only_when`; `cargo test -p manyfw --locked --offline a_declaration_is_removed_only_when`; `cargo test -p manyfw --locked --offline an_unexpected_xt_object_stays` |
+| A foreign change across the Apply batch is judged, not taken as the expected state | Passed | `cargo test -p manyfw --locked --offline a_foreign_change_across_the_batch`; `cargo test -p manyfw-core --locked --offline a_foreign_move_across_the_change`; `cargo test -p manyfw --locked --offline a_checkpoint_is_bound_to_the_plan` |
+| A foreign quota's limit is state, its use and the counters are not; a record of the earlier format is judged whole | Passed | `cargo test -p manyfw --locked --offline a_quota_limit_is_state`; `cargo test -p manyfw --locked --offline counter_values_are_no_state`; `cargo test -p manyfw-linux --locked --offline what_a_quota_has_used`; `cargo test -p manyfw --locked --offline a_record_of_the_earlier_format` |
+| `confirm` says that foreign rules changed and were judged again | Passed | `cargo test -p manyfw --locked --offline confirm_says_that_a_moved_state` |
+| `status` notes an SSH port the confirmed policy closes in every family it is served in, without degrading | Passed | `cargo test -p manyfw --locked --offline an_ssh_port_the_confirmed_policy_closes`; `cargo test -p manyfw --locked --offline a_port_open_in_one_family`; `cargo test -p manyfw --locked --offline a_port_closed_in_every_family`; `cargo test -p manyfw --locked --offline only_a_tcp_translation`; `cargo test -p manyfw --locked --offline a_link_local_address_alone`; `cargo test -p manyfw --locked --offline a_socket_activated_ssh_port`; `cargo test -p manyfw-linux --locked --offline served_listeners` |
+| A unit counts as enabled only when it starts at the next boot; doubt is said | Passed | `cargo test -p manyfw --locked --offline a_systemd_unit_is_enabled_only_when`; `cargo test -p manyfw --locked --offline recovery_is_enabled_only_when`; `cargo test -p manyfw --locked --offline enable_records_no_pending_restore` |
+| An untrusted `/usr/bin/manyfw` blocks the restore for `status` | Passed | `cargo test -p manyfw --locked --offline an_untrusted_restore_executable` |
+| Sets are judged element by element, including 4096 elements | Passed | `cargo test -p manyfw-core --locked --offline named_set` |
+| An expiring element does not shield later rules | Passed | `cargo test -p manyfw-core --locked --offline expiring` |
+| A fail2ban ban refuses only the allows it overlaps | Passed | `cargo test -p manyfw --locked --offline fail2ban_ban_refuses` |
 | FORWARD allow and deny, OUTPUT deny, srcnat, redirect and dnat on the captured UFW and firewalld hosts | Passed | `cargo test -p manyfw --locked --offline forward_output_and_nat` |
 | A foreign FORWARD chain at or before -300 refuses a v2 FORWARD deny or deny default, at planning and live | Passed | `cargo test -p manyfw --locked --offline foreign_forward_chain` |
 | iptables-legacy INPUT rules are named; a `ufw limit` ruleset (hand-made from ufw's output) is refused; `mangle` and `nat` INPUT chains; `inet` input at -310; netfilter-persistent with both families | Passed | `cargo test -p manyfw --locked --offline coexistence` |

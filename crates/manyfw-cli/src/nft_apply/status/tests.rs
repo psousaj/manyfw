@@ -1,8 +1,13 @@
 //! `status` against a fake probe: nothing here observes this host.
 
+use super::super::coexistence_tests::accepted;
 use super::super::{OWNERSHIP_DOMAIN, forward_check::forward_report_for_tests};
+use super::ssh::{SshEvidence, socket_listens};
 use super::*;
-use manyfw_core::backend::DiagnosticPlan;
+use crate::observe::tests::captured_listing;
+use manyfw_core::backend::{DiagnosticPlan, PacketPath};
+use manyfw_core::lockout::{HeldAddress, ListeningSocket};
+use manyfw_linux::management::ServedListener;
 
 const DOCKER_GOLDEN: &str =
     include_str!("../../../../manyfw-core/tests/golden/planner/v2-docker-allow-deny-default.json");
@@ -21,6 +26,16 @@ fn plan(golden: &str) -> TransactionPlan {
         60,
     )
     .unwrap()
+}
+
+fn forecast(
+    configured: Result<Vec<manyfw_core::backend::ShadowedAllow>, String>,
+    before_network: Result<Vec<manyfw_core::backend::ShadowedAllow>, String>,
+) -> BootForecast {
+    BootForecast {
+        configured,
+        before_network,
+    }
 }
 
 /// The plan with one operation replaced by a `docker:` source rule, or by a
@@ -77,6 +92,7 @@ fn boot_result(status: BootOutcome, boot: &str) -> BootResult {
         unix_time: 1,
         confirmation_head: None,
         waited_for: Vec::new(),
+        shadowed_allows: Vec::new(),
     }
 }
 
@@ -90,12 +106,15 @@ struct Probe {
     sets: Result<SetHealth, String>,
     addresses: Result<Vec<ipnet::IpNet>, String>,
     admission: Result<(), AdmissionFailure>,
+    boot_forecast: Result<BootForecast, String>,
     networks: Result<Option<String>, String>,
     recorrelated: Vec<String>,
     supervisor: Result<bool, String>,
     supervisor_enabled: Result<bool, String>,
     order: Result<RestoreCheck, String>,
     publications: &'static str,
+    ssh: Result<SshEvidence, String>,
+    executable: Option<String>,
 }
 
 impl Probe {
@@ -110,12 +129,19 @@ impl Probe {
             sets: Ok(SetHealth::Synced),
             addresses: Ok(vec!["192.0.2.1/32".parse().unwrap()]),
             admission: Ok(()),
+            boot_forecast: Ok(forecast(Ok(Vec::new()), Ok(Vec::new()))),
             networks: Ok(None),
             recorrelated: Vec::new(),
             supervisor: Ok(true),
             supervisor_enabled: Ok(true),
             order: Ok(RestoreCheck::default()),
             publications: "in_sync",
+            ssh: Ok(SshEvidence {
+                listeners: Vec::new(),
+                addresses: Vec::new(),
+                sockets: Ok(Vec::new()),
+            }),
+            executable: None,
         }
     }
 }
@@ -151,6 +177,9 @@ impl StatusProbe for Probe {
     fn admission(&self, _plan: &TransactionPlan) -> Result<(), AdmissionFailure> {
         self.admission.clone()
     }
+    fn boot_forecast(&self, _plan: &TransactionPlan) -> Result<BootForecast, String> {
+        self.boot_forecast.clone()
+    }
     fn source_networks(&self, _plan: &TransactionPlan) -> Result<Option<String>, String> {
         self.networks.clone()
     }
@@ -168,6 +197,12 @@ impl StatusProbe for Probe {
     }
     fn publications(&self) -> ForwardReport {
         forward_report_for_tests(self.publications)
+    }
+    fn ssh_evidence(&self) -> Result<SshEvidence, String> {
+        self.ssh.clone()
+    }
+    fn restore_executable(&self) -> Option<String> {
+        self.executable.clone()
     }
 }
 
@@ -779,4 +814,650 @@ fn a_restore_refused_for_an_unreported_firewalld_degrades_the_host() {
     assert_eq!(report.boot_restore.state, "refused");
     assert!(report.boot_restore.details[0].ends_with(reason));
     assert_eq!(report.overall, Overall::Degraded);
+}
+
+/// A restore beside shadowed allows is what happened at boot: it stays shown,
+/// and weighs only while the conflicts check of now is not clear.
+#[test]
+fn a_restore_beside_shadowed_allows_weighs_only_while_conflicts_is_not_clear() {
+    let shadowed = manyfw_core::backend::ShadowedAllow {
+        rule: "ssh".into(),
+        finding: "allow rule ssh conflicts with foreign rule table t".into(),
+    };
+    let restored = |outcome| {
+        let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+        let mut result = boot_result(outcome, "boot-1");
+        result.shadowed_allows = vec![shadowed.clone()];
+        probe.boot_result = Ok(Some(result));
+        probe
+    };
+    let history = format!("at boot: {}", shadowed.finding);
+    for outcome in [BootOutcome::Restored, BootOutcome::AlreadyPresent] {
+        for (admission, conflicts, overall) in [
+            (
+                Err(AdmissionFailure::Refused("a foreign rule".into())),
+                "refused",
+                Overall::Degraded,
+            ),
+            (Ok(()), "clear", Overall::Healthy),
+            (
+                Err(AdmissionFailure::Unknown("Docker is unreachable".into())),
+                "unknown",
+                Overall::Degraded,
+            ),
+        ] {
+            let mut probe = restored(outcome);
+            probe.admission = admission;
+            let report = status(&probe);
+            assert_eq!(report.conflicts.state, conflicts);
+            assert_eq!(report.overall, overall, "{conflicts}");
+            assert_eq!(report.boot_restore.state, "restored_with_shadowed_allows");
+            assert!(
+                report.boot_restore.details.contains(&history),
+                "{:?}",
+                report.boot_restore.details
+            );
+            assert!(report.human().contains(&history));
+        }
+    }
+    // The check does not run without a readable plan.
+    let mut probe = restored(BootOutcome::Restored);
+    probe.confirmed = Err("unreadable".into());
+    let report = status(&probe);
+    assert_eq!(report.conflicts.state, "not_checked");
+    assert_eq!(report.overall, Overall::Degraded);
+    // Anything else wrong still counts.
+    let mut probe = restored(BootOutcome::Restored);
+    probe.table = Ok(TableState::Differs);
+    assert_eq!(status(&probe).overall, Overall::Degraded);
+}
+
+/// A rerun that refused stays a refusal, with what the boot restore found
+/// kept beside it.
+#[test]
+fn a_refused_rerun_shows_as_refused_with_the_boot_history() {
+    let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+    let mut result = boot_result(BootOutcome::Refused, "boot-1");
+    result.shadowed_allows = vec![manyfw_core::backend::ShadowedAllow {
+        rule: "ssh".into(),
+        finding: "shadowed".into(),
+    }];
+    probe.boot_result = Ok(Some(result));
+    let report = status(&probe);
+    assert_eq!(report.boot_restore.state, "refused");
+    assert_eq!(report.overall, Overall::Degraded);
+    assert!(
+        report
+            .boot_restore
+            .details
+            .contains(&"at boot: shadowed".to_owned()),
+        "{:?}",
+        report.boot_restore.details
+    );
+}
+
+/// A refused `conflicts` also says what the next boot restore would make of
+/// the same rules, in one more line, with why it would refuse.
+#[test]
+fn a_refused_conflict_says_what_the_next_boot_restore_would_do() {
+    let shadowed = || {
+        Ok(vec![manyfw_core::backend::ShadowedAllow {
+            rule: "ssh".into(),
+            finding: "shadowed".into(),
+        }])
+    };
+    let refused = || Err("refused at boot".to_owned());
+    let line = |boot: Result<BootForecast, String>| {
+        let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+        probe.admission = Err(AdmissionFailure::Refused("a foreign rule".into()));
+        probe.boot_forecast = boot;
+        let report = status(&probe);
+        assert_eq!(report.conflicts.state, "refused");
+        assert_eq!(report.conflicts.details.len(), 2);
+        report.conflicts.details[1].clone()
+    };
+    const AT_NEXT: &str = "on the rules loaded now, the next boot's restore ";
+    const WARNS: &str = "would restore the policy with a warning, since only drops or rejects of allowed traffic stand in the way";
+    const CLEAN: &str = "would restore it: it does not make that check";
+    assert_eq!(
+        line(Ok(forecast(shadowed(), shadowed()))),
+        format!("{AT_NEXT}{WARNS}")
+    );
+    assert_eq!(
+        line(Ok(forecast(Ok(Vec::new()), Ok(Vec::new())))),
+        format!("{AT_NEXT}{CLEAN}")
+    );
+    assert_eq!(
+        line(Ok(forecast(refused(), refused()))),
+        format!("{AT_NEXT}would refuse to restore it: refused at boot")
+    );
+    // Before the network the restore judges fewer addresses.
+    assert_eq!(
+        line(Ok(forecast(shadowed(), Ok(Vec::new())))),
+        format!(
+            "on the rules loaded now, what the next boot's restore does depends on whether the host's addresses are configured when it runs: if they are, it {WARNS}; before the network is up, it {CLEAN}"
+        )
+    );
+    assert_eq!(
+        line(Err("cannot capture".into())),
+        "on the rules loaded now, what the next boot's restore would do cannot be told: cannot capture"
+    );
+    let long = line(Ok(forecast(Err("é".repeat(5000)), Err("é".repeat(5000)))));
+    assert!(
+        long.ends_with("é...") && long.chars().count() < 750,
+        "{long}"
+    );
+    for admission in [
+        Ok(()),
+        Err(AdmissionFailure::Unknown("Docker is unreachable".into())),
+    ] {
+        let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+        probe.admission = admission;
+        assert!(
+            !status(&probe)
+                .conflicts
+                .details
+                .iter()
+                .any(|line| line.contains("next boot"))
+        );
+    }
+}
+
+/// What keeps the restore from restoring whatever rules it finds is said
+/// instead of what it would make of them.
+#[test]
+fn a_refused_conflict_promises_no_restore_that_will_not_happen() {
+    let shadowed = || {
+        Ok(vec![manyfw_core::backend::ShadowedAllow {
+            rule: "ssh".into(),
+            finding: "shadowed".into(),
+        }])
+    };
+    let line = |change: &dyn Fn(&mut Probe)| {
+        let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+        probe.admission = Err(AdmissionFailure::Refused("a foreign rule".into()));
+        probe.boot_forecast = Ok(forecast(shadowed(), shadowed()));
+        change(&mut probe);
+        let report = status(&probe);
+        assert_eq!(report.conflicts.details.len(), 2);
+        report.conflicts.details[1].clone()
+    };
+    let blocked = |probe: &mut Probe| {
+        probe.order = Ok(RestoreCheck {
+            blocker: Some(RestoreRefusal {
+                kind: RestoreBlock::RecoverySemanticsMismatch,
+                reason: "another build's record".into(),
+            }),
+            ..RestoreCheck::default()
+        });
+    };
+    let pending =
+        |state| move |probe: &mut Probe| probe.pending = Ok(vec![("mfw-9".into(), state)]);
+    const NOT: &str =
+        "whatever the rules loaded, the next boot's restore will not restore the policy: ";
+    const UNTOLD: &str = "whether the next boot's restore restores the policy cannot be told: see ";
+    assert_eq!(
+        line(&|probe| probe.enabled = Ok(false)),
+        format!("{NOT}manyfw-restore is not enabled (see `boot restore`)")
+    );
+    assert_eq!(
+        line(&blocked),
+        format!("{NOT}see `restore blocker: recovery_semantics_mismatch`")
+    );
+    // A transaction that may still end before the reboot.
+    assert_eq!(
+        line(&pending(TransactionState::Confirmation)),
+        "if the host reboots while transaction mfw-9 is still pending, the next boot's restore will not restore the policy: it defers to the recovery supervisor (see `pending transaction`)"
+    );
+    // One that stays until someone recovers it.
+    assert_eq!(
+        line(&pending(TransactionState::RollbackFailure)),
+        format!(
+            "{NOT}it defers to the recovery supervisor while transaction mfw-9 is pending (see `pending transaction`)"
+        )
+    );
+    assert_eq!(
+        line(&|probe| probe.executable = Some("/usr/bin is writable".into())),
+        format!("{NOT}see `restore blocker: untrusted_executable`")
+    );
+    assert_eq!(
+        line(&|probe| probe.enabled = Err("no systemd".into())),
+        format!("{UNTOLD}`boot restore`")
+    );
+    assert_eq!(
+        line(&|probe| probe.order = Err("unreadable".into())),
+        format!("{UNTOLD}`restore blocker`")
+    );
+    assert_eq!(
+        line(&|probe| probe.pending = Err("unreadable".into())),
+        format!("{UNTOLD}`pending transaction`")
+    );
+    // What is known to stop it outweighs what cannot be told.
+    assert!(
+        line(&|probe| {
+            probe.enabled = Err("no systemd".into());
+            blocked(probe);
+        })
+        .starts_with(NOT)
+    );
+    // The restore fails an Apply that never started and restores.
+    for state in [TransactionState::Preflight, TransactionState::Checkpoint] {
+        assert!(
+            line(&pending(state)).starts_with("on the rules loaded now, "),
+            "{state:?}"
+        );
+    }
+}
+
+#[test]
+fn a_later_confirmation_in_sync_makes_a_shadowed_restore_historical() {
+    let store = manyfw_core::transaction::MemoryStore::default();
+    let mut confirmed = record(plan(DOCKER_GOLDEN));
+    confirmed.state = TransactionState::Confirmation;
+    manyfw_core::transaction::TransactionStore::save(&store, &confirmed).unwrap();
+    confirmed.state = TransactionState::Confirmed;
+    manyfw_core::transaction::save_confirmed(&store, &mut confirmed).unwrap();
+    let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+    probe.confirmed = Ok(Some((confirmed, None)));
+    let mut result = boot_result(BootOutcome::Restored, "boot-1");
+    result.confirmation_head = Some(0);
+    result.shadowed_allows = vec![manyfw_core::backend::ShadowedAllow {
+        rule: "ssh".into(),
+        finding: "shadowed".into(),
+    }];
+    probe.boot_result = Ok(Some(result));
+    assert_eq!(
+        status(&probe).boot_restore.state,
+        "superseded_by_later_confirmation"
+    );
+}
+
+/// A version 2 plan that allows `rules` and denies everything else.
+fn denying(default: &str, extra: &str) -> TransactionPlan {
+    let policy = format!("version = 2\ndefault_action = \"{default}\"\n\n{extra}");
+    let empty = serde_json::json!({"nftables": [{"metainfo": {"version": "1.1.3"}}]});
+    accepted(captured_listing(&empty), &policy).1
+}
+
+fn allow(port: u16, source: &str) -> String {
+    format!(
+        "[[rules]]\nid = \"allow-{port}\"\nsource = \"{source}\"\ndestination = \"host:self\"\nprotocol = \"tcp\"\nports = [{port}]\naction = \"allow\"\npriority = 10\n"
+    )
+}
+
+fn served(address: &str, ssh_server: bool, init: bool) -> ServedListener {
+    let address: std::net::SocketAddr = address.parse().unwrap();
+    ServedListener {
+        socket: ListeningSocket {
+            address: address.ip(),
+            port: address.port(),
+            v6_only: address.is_ipv6().then_some(true),
+            device_bound: false,
+        },
+        ssh_server,
+        init,
+    }
+}
+
+/// `plan` with ManyFW's own redirect of port `from` to port `to`.
+fn redirecting(mut plan: TransactionPlan, from: u16, to: u16) -> TransactionPlan {
+    let port = |port| manyfw_core::PortRange {
+        start: port,
+        end: port,
+    };
+    let mut operation = plan.operations[0].clone();
+    operation.planned_operation = Some(PlanOperation::EnsureTranslation {
+        nat_id: "ssh".into(),
+        chain: manyfw_core::NatChain::Dstnat,
+        action: manyfw_core::NatAction::Redirect,
+        family: manyfw_core::backend::AddressFamily::Ipv4,
+        source: manyfw_core::Selector::Any,
+        source_interfaces: Vec::new(),
+        source_subnets: Vec::new(),
+        destination: manyfw_core::Selector::Host("self".into()),
+        destination_local: true,
+        destination_subnets: Vec::new(),
+        destination_interfaces: Vec::new(),
+        protocol: Some(manyfw_core::Protocol::Tcp),
+        ports: manyfw_core::PortScope::Specific(vec![port(from)]),
+        to_address: None,
+        to_port: Some(port(to)),
+        priority: 10,
+        managed_resource: None,
+    });
+    plan.operations.push(operation);
+    plan
+}
+
+fn evidence(listeners: Vec<ServedListener>) -> SshEvidence {
+    let held = |interface: &str, address: &str| HeldAddress {
+        interface: interface.into(),
+        address: address.parse().unwrap(),
+    };
+    SshEvidence {
+        listeners,
+        addresses: vec![
+            held("lo", "127.0.0.1"),
+            held("lo", "::1"),
+            held("eth0", "192.0.2.1"),
+            held("eth0", "2001:db8::1"),
+        ],
+        sockets: Ok(Vec::new()),
+    }
+}
+
+fn ssh_status(plan: TransactionPlan, evidence: SshEvidence) -> StatusReport {
+    let mut probe = Probe::healthy(plan);
+    probe.ssh = Ok(evidence);
+    status(&probe)
+}
+
+fn closed_line(listener: &str, family: &str, port: u16) -> String {
+    format!(
+        "SSH listens on {listener}, and the confirmed policy blocks new {family} connections from every source to it while it is loaded, now and after a reboot: to reach SSH there, apply a policy that allows TCP port {port}"
+    )
+}
+
+#[test]
+fn an_ssh_port_the_confirmed_policy_closes_is_noted_and_does_not_degrade() {
+    let listeners = vec![
+        served("0.0.0.0:22", true, false),
+        served("0.0.0.0:2222", true, false),
+        served("[::]:2222", true, false),
+        served("127.0.0.1:2223", true, false),
+        // Not SSH.
+        served("0.0.0.0:443", false, false),
+    ];
+    let report = ssh_status(
+        denying("deny", &allow(22, "cidr:198.51.100.0/24")),
+        evidence(listeners),
+    );
+    assert_eq!(report.ssh_access.state, "closed_by_policy");
+    assert_eq!(
+        report.ssh_access.details,
+        [
+            closed_line("0.0.0.0:2222", "IPv4", 2222),
+            closed_line("[::]:2222", "IPv6", 2222),
+            // 22 is allowed for an IPv4 source only.
+        ]
+    );
+    assert_eq!(report.overall, Overall::Healthy);
+    assert!(report.is_healthy());
+    let human = report.human();
+    assert!(human.contains("SSH access: closed_by_policy"), "{human}");
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["ssh_access"]["state"], "closed_by_policy");
+}
+
+#[test]
+fn an_allowed_or_open_ssh_port_has_no_note() {
+    let listeners = || vec![served("192.0.2.1:2222", true, false)];
+    for plan in [
+        // Allowed, for some source.
+        denying("deny", &allow(2222, "cidr:198.51.100.0/24")),
+        // No deny default.
+        denying("allow", ""),
+        // Another port is redirected to it, so it is reached that way.
+        redirecting(denying("deny", ""), 22, 2222),
+    ] {
+        let report = ssh_status(plan, evidence(listeners()));
+        assert_eq!(report.ssh_access.state, "none", "{:?}", report.ssh_access);
+        assert!(report.ssh_access.details.is_empty());
+    }
+}
+
+/// A `[::]` listener that also serves IPv4.
+fn dual_stack(address: &str) -> ServedListener {
+    let mut one = served(address, true, false);
+    one.socket.v6_only = Some(false);
+    one
+}
+
+/// A port SSH is reached on in one family is not a closed SSH port: Apply and
+/// `plan --observe` already warn about the other family's missing allow.
+#[test]
+fn a_port_open_in_one_family_has_no_note() {
+    let pair = || {
+        vec![
+            served("0.0.0.0:22", true, false),
+            served("[::]:22", true, false),
+        ]
+    };
+    let v4_only = || denying("deny", &allow(22, "cidr:198.51.100.0/24"));
+    let mut undenied_v6 = denying("deny", "");
+    undenied_v6.operations.retain(|operation| {
+        !matches!(
+            operation.planned_operation,
+            Some(PlanOperation::SetManagedDefault {
+                path: PacketPath::Input,
+                family: manyfw_core::backend::AddressFamily::Ipv6,
+                ..
+            })
+        )
+    });
+    for (name, plan, listeners) in [
+        ("two sockets", v4_only(), pair()),
+        (
+            "one dual-stack socket",
+            v4_only(),
+            vec![dual_stack("[::]:22")],
+        ),
+        ("no IPv6 deny default", undenied_v6, pair()),
+    ] {
+        let report = ssh_status(plan, evidence(listeners));
+        assert_eq!(report.ssh_access.state, "none", "{name}");
+        assert!(report.ssh_access.details.is_empty(), "{name}");
+    }
+    // Nor is what cannot be told said of such a port.
+    let mut unread = evidence(vec![
+        served("0.0.0.0:22", false, true),
+        served("[::]:22", false, true),
+    ]);
+    unread.sockets = Err("systemctl failed".into());
+    assert_eq!(ssh_status(v4_only(), unread).ssh_access.state, "none");
+}
+
+#[test]
+fn a_port_closed_in_every_family_it_is_served_in_is_noted() {
+    let other_port = || denying("deny", &allow(443, "any"));
+    let both = [
+        closed_line("0.0.0.0:22", "IPv4", 22),
+        closed_line("[::]:22", "IPv6", 22),
+    ];
+    let report = ssh_status(
+        other_port(),
+        evidence(vec![
+            served("0.0.0.0:22", true, false),
+            served("[::]:22", true, false),
+        ]),
+    );
+    assert_eq!(report.ssh_access.state, "closed_by_policy");
+    assert_eq!(report.ssh_access.details, both);
+
+    let report = ssh_status(other_port(), evidence(vec![dual_stack("[::]:22")]));
+    assert_eq!(
+        report.ssh_access.details,
+        [
+            closed_line("[::]:22", "IPv4", 22),
+            closed_line("[::]:22", "IPv6", 22),
+        ]
+    );
+
+    // 22 open and 2222 closed at once.
+    let report = ssh_status(
+        denying("deny", &allow(22, "cidr:198.51.100.0/24")),
+        evidence(vec![
+            served("0.0.0.0:22", true, false),
+            served("[::]:22", true, false),
+            served("0.0.0.0:2222", true, false),
+            served("[::]:2222", true, false),
+        ]),
+    );
+    assert_eq!(
+        report.ssh_access.details,
+        [
+            closed_line("0.0.0.0:2222", "IPv4", 2222),
+            closed_line("[::]:2222", "IPv6", 2222),
+        ]
+    );
+}
+
+/// A socket-activated server's socket is init's: it is SSH's only where an
+/// active `ssh.socket` or `sshd.socket` listens on it.
+#[test]
+fn a_socket_activated_ssh_port_is_told_by_its_socket_unit() {
+    let plan = || denying("deny", &allow(443, "any"));
+    let mut activated = evidence(vec![
+        served("0.0.0.0:22", false, true),
+        served("0.0.0.0:111", false, true),
+    ]);
+    activated.sockets = Ok(socket_listens(
+        "ActiveState=active\nListen=0.0.0.0:22 (Stream)\nListen=[::]:22 (Stream)\n\nListen=0.0.0.0:111 (Stream)\nActiveState=inactive\n",
+    ));
+    let report = ssh_status(plan(), activated.clone());
+    assert_eq!(report.ssh_access.state, "closed_by_policy");
+    assert_eq!(
+        report.ssh_access.details,
+        [closed_line("0.0.0.0:22", "IPv4", 22)]
+    );
+
+    // Unread socket units matter only for a closed port that init holds.
+    activated.sockets = Err("systemctl failed".into());
+    let report = ssh_status(plan(), activated);
+    assert_eq!(report.ssh_access.state, "unknown");
+    assert!(report.ssh_access.details[0].contains("systemctl failed"));
+    assert_eq!(report.overall, Overall::Healthy);
+
+    let mut own = evidence(vec![served("0.0.0.0:2222", true, false)]);
+    own.sockets = Err("systemctl failed".into());
+    assert_eq!(ssh_status(plan(), own).ssh_access.state, "closed_by_policy");
+}
+
+#[test]
+fn ssh_access_that_cannot_be_read_is_unknown_and_not_checked_without_a_plan() {
+    let mut probe = Probe::healthy(denying("deny", ""));
+    probe.ssh = Err("the socket diagnostic dump failed".into());
+    let report = status(&probe);
+    assert_eq!(report.ssh_access.state, "unknown");
+    assert_eq!(report.overall, Overall::Healthy);
+
+    probe.confirmed = Ok(None);
+    assert_eq!(status(&probe).ssh_access.state, "not_checked");
+}
+
+/// The next boot's restore refuses to run from an untrusted executable,
+/// whether or not anything else is refused now (audit 2, L9).
+#[test]
+fn an_untrusted_restore_executable_is_a_blocker_of_its_own() {
+    let report = |change: &dyn Fn(&mut Probe)| {
+        let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+        probe.executable = Some("/usr/bin is writable".into());
+        change(&mut probe);
+        status(&probe)
+    };
+    let found = report(&|_| {});
+    assert_eq!(found.restore_blocker.state, "untrusted_executable");
+    assert!(
+        found.restore_blocker.details[0]
+            .contains("it refuses to run from /usr/bin/manyfw: /usr/bin is writable"),
+        "{:?}",
+        found.restore_blocker.details
+    );
+    assert_eq!(found.overall, Overall::Degraded);
+    // It does not hide, and is not hidden by, what the storage says.
+    let unreadable = report(&|probe| probe.order = Err("unreadable".into()));
+    assert_eq!(unreadable.restore_blocker.state, "untrusted_executable");
+    let blocked = report(&|probe| {
+        probe.order = Ok(RestoreCheck {
+            blocker: Some(RestoreRefusal {
+                kind: RestoreBlock::RecoverySemanticsMismatch,
+                reason: "another build's record".into(),
+            }),
+            ..RestoreCheck::default()
+        });
+    });
+    assert_eq!(blocked.restore_blocker.state, "recovery_semantics_mismatch");
+    assert!(
+        blocked
+            .restore_blocker
+            .details
+            .iter()
+            .any(|line| line.contains("/usr/bin is writable"))
+    );
+    // Without an enabled restore nothing would run it.
+    for enabled in [Ok(false), Err("no systemd".into())] {
+        let found = report(&|probe| probe.enabled = enabled.clone());
+        assert_eq!(found.restore_blocker.state, "none", "{enabled:?}");
+    }
+}
+
+/// Only a translation that brings another TCP port to SSH's reaches it
+/// without an allow of its own.
+#[test]
+fn only_a_tcp_translation_from_another_port_hides_the_note() {
+    let listeners = || vec![served("192.0.2.1:2222", true, false)];
+    let udp = {
+        let mut plan = redirecting(denying("deny", ""), 22, 2222);
+        if let Some(PlanOperation::EnsureTranslation { protocol, .. }) = plan
+            .operations
+            .last_mut()
+            .and_then(|operation| operation.planned_operation.as_mut())
+        {
+            *protocol = Some(manyfw_core::Protocol::Udp);
+        }
+        plan
+    };
+    for (name, plan) in [
+        ("udp", udp),
+        ("same port", redirecting(denying("deny", ""), 2222, 2222)),
+    ] {
+        let report = ssh_status(plan, evidence(listeners()));
+        assert_eq!(report.ssh_access.state, "closed_by_policy", "{name}");
+    }
+}
+
+/// [`evidence`] of a host that holds `addresses` beside loopback.
+fn holding(listeners: Vec<ServedListener>, addresses: &[&str]) -> SshEvidence {
+    let mut evidence = evidence(listeners);
+    evidence.addresses.retain(|held| held.interface == "lo");
+    evidence
+        .addresses
+        .extend(addresses.iter().map(|address| HeldAddress {
+            interface: "eth0".into(),
+            address: address.parse().unwrap(),
+        }));
+    evidence
+}
+
+/// A family the host has only a link-local address in does not open a port
+/// that is closed where the host is reached; a host with nothing else is
+/// judged by what it has.
+#[test]
+fn a_link_local_address_alone_does_not_open_a_port() {
+    let pair = || {
+        vec![
+            served("0.0.0.0:22", true, false),
+            served("[::]:22", true, false),
+        ]
+    };
+    let v4_allow = || denying("deny", &allow(22, "cidr:198.51.100.0/24"));
+    // IPv4 is only the autoconfigured address: SSH is closed where it is
+    // reached, over IPv6.
+    for listeners in [pair(), vec![dual_stack("[::]:22")]] {
+        let report = ssh_status(
+            v4_allow(),
+            holding(listeners, &["169.254.7.7", "2001:db8::1", "fe80::1"]),
+        );
+        assert_eq!(report.ssh_access.state, "closed_by_policy");
+        assert_eq!(
+            report.ssh_access.details,
+            [closed_line("[::]:22", "IPv6", 22)]
+        );
+    }
+    // The common host: IPv4 allowed, IPv6 link-local only.
+    let report = ssh_status(v4_allow(), holding(pair(), &["192.0.2.1", "fe80::1"]));
+    assert_eq!(report.ssh_access.state, "none", "{:?}", report.ssh_access);
+    // Nothing but link-local addresses: open through one is open.
+    let report = ssh_status(v4_allow(), holding(pair(), &["169.254.7.7", "fe80::1"]));
+    assert_eq!(report.ssh_access.state, "none", "{:?}", report.ssh_access);
 }

@@ -1541,15 +1541,18 @@ fn an_unsynced_confirmation_is_reported_as_confirmed_with_uncertain_durability()
     .unwrap();
     assert!(warning.contains("is confirmed"), "{warning}");
     assert!(!warning.contains("roll"), "{warning}");
-    let report = crate::confirmation_report("mfw-1", Some(&warning));
+    let report = crate::confirmation_report("mfw-1", Some(&warning), false);
     assert_eq!(report["status"], "confirmed_durability_uncertain");
     assert_eq!(report["detail"], warning.as_str());
 
     assert_eq!(crate::confirmation_outcome(Ok(())), Ok(None));
-    assert_eq!(
-        crate::confirmation_report("mfw-1", None)["status"],
-        "confirmed"
-    );
+    let report = crate::confirmation_report("mfw-1", None, false);
+    assert_eq!(report["status"], "confirmed");
+    assert_eq!(report.get("foreign_rules"), None);
+    // A readmission is one more key beside the same status.
+    let report = crate::confirmation_report("mfw-1", None, true);
+    assert_eq!(report["status"], "confirmed");
+    assert_eq!(report["foreign_rules"], "changed_and_readmitted");
     assert_eq!(
         crate::confirmation_outcome(Err(TransactionError::Busy)),
         Err(TransactionError::Busy)
@@ -2018,4 +2021,50 @@ fn a_failed_acknowledgement_does_not_end_the_pass_and_can_be_retried() {
     std::fs::remove_dir_all(&ack).unwrap();
     super::write_worker_file(&ack, b"{}".to_vec()).unwrap();
     assert_eq!(std::fs::read(&ack).unwrap(), b"{}");
+}
+
+/// The record's reason why the changed ruleset was not admitted again follows
+/// the error that ends `apply` or `confirm`; other errors stay as they are.
+#[test]
+fn an_ownership_change_says_why_moved_elements_were_not_admitted() {
+    use manyfw_core::transaction::{FileStore, NOT_READMITTED, TransactionError, TransactionStore};
+    let directory = std::env::temp_dir().join(format!("manyfw-readmission-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let store = FileStore::new(&directory);
+    let mut record = TransactionRecord {
+        plan: TransactionPlan {
+            transaction_id: "mfw-moved".into(),
+            ownership_domain: "nft:inet:input".into(),
+            operations: vec![],
+            preconditions: vec![],
+            ownership_fingerprint: "before".into(),
+            deadline_seconds: 1,
+        },
+        state: TransactionState::RolledBack,
+        checkpoint: None,
+        confirmation_token_hash: None,
+        confirmed_deadline: None,
+        post_apply_fingerprint: None,
+        progress: vec![],
+        diagnostics: vec![],
+    };
+    store.save(&record).unwrap();
+    let said = |error: TransactionError| {
+        crate::with_readmission_reason(error, &store, "mfw-moved").to_string()
+    };
+    let changed = TransactionError::OwnershipChanged.to_string();
+    assert_eq!(said(TransactionError::OwnershipChanged), changed);
+
+    let reason = format!("{NOT_READMITTED}backend: allow rule ssh conflicts with a ban");
+    record.diagnostics = vec![reason.clone(), changed.clone()];
+    store.save(&record).unwrap();
+    assert_eq!(
+        said(TransactionError::OwnershipChanged),
+        format!("{changed}; {reason}")
+    );
+    assert_eq!(
+        said(TransactionError::Expired),
+        TransactionError::Expired.to_string()
+    );
+    std::fs::remove_dir_all(directory).unwrap();
 }

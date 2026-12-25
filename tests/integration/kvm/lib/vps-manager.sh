@@ -141,13 +141,17 @@ expect_manager_port_open() {
     wait_until 30 "the port the manager allows, from the client ($1)" manager_probe
     ok "$1: the port the manager allows is reachable from the client"
 }
-expect_manager_port_closed() {
+# The client's connection to MANAGER_PORT is dropped by the deny default.
+expect_port_dropped() {
     wait_until 30 "the listener on the port the manager allows ($1)" manager_port_listening
     guest_fails manager_probe >"$scenario_dir/$1-client.txt" 2>&1 \
         || die "the deny default admits the port the manager allows ($1)"
     # A dropped SYN times out; a client path that is down fails another way.
     grep -q 'timed out' "$scenario_dir/$1-client.txt" \
         || die "the client was not refused by a drop: $(cat "$scenario_dir/$1-client.txt")"
+}
+expect_manager_port_closed() {
+    expect_port_dropped "$1"
     ok "$1: the port the manager allows and the policy does not is dropped"
 }
 
@@ -303,6 +307,7 @@ scenario_manager_coexistence_survives_reboot() {
     owned_table "$scenario_dir/owned-after.json"
     expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
     ok 'the reboot restored the confirmed table beside the manager'
+    expect_no_restore_warning
     expect_boot_order
     start_listener "$MANAGER_PORT"
     expect_manager_port_closed rebooted
@@ -354,8 +359,9 @@ scenario_manager_changed_after_apply() {
     detail=$(json_get "$STATUS_FILE" conflicts.details)
     [[ "$detail" == *'statements this analysis cannot read'* ]] \
         || die "status does not say why: $detail"
+    expect_next_boot "$NEXT_BOOT_REFUSES"
     note "status conflicts: refused $detail"
-    ok 'status reports conflicts refused for the unread statement, and is degraded'
+    ok 'status reports conflicts refused for the unread statement and a restore that would refuse, and is degraded'
     snapshot_foreign "$scenario_dir/reboot-manager-before.json" reboot
     reboot_guest
     # The refusal is what shows that the restore saw the manager's whole ruleset.
@@ -380,6 +386,184 @@ scenario_manager_changed_after_apply() {
     apply_beside_manager again
     expect_healthy again
     ok 'without the unread rule a new Apply and confirm return status to healthy'
+}
+
+# --- a shadowed allow at boot (UFW) ------------------------------------------
+
+# A documentation address (TEST-NET-3), never the harness's source. UFW's drop
+# of it, ahead of its SSH accept, shadows part of an any-source allow of SSH.
+SHADOW_ADDRESS=203.0.113.9
+# How the finding about that allow starts, definite or possible.
+SHADOW_FINDING='allow rule vps-anywhere '
+ufw_shadow_add() {
+    groot sh -c 'touch /etc/mfw-vps/shadow-deny && ufw insert 1 deny from "$1"' sh "$SHADOW_ADDRESS" \
+        || die 'test bed: ufw cannot insert the deny'
+}
+ufw_shadow_remove() {
+    groot sh -c 'ufw delete deny from "$1" && rm -f /etc/mfw-vps/shadow-deny' sh "$SHADOW_ADDRESS" \
+        || die 'ufw cannot delete the deny'
+}
+
+# The any-source allow, confirmed while nothing shadows it. Sets APPLY_ID.
+confirm_any_source() {
+    policy_any_source | stage_policy any
+    apply_policy any any 90
+    confirm_new any
+    expect_confirmed any
+    expect_healthy before
+}
+
+scenario_manager_ufw_boot_restore_shadowed_allow() {
+    remove_manyfw
+    record_ordering_baseline
+    reset_manyfw
+    start_listener "$MANAGER_PORT"
+    expect_manager_port_open before-apply
+    foreign_begin reboot
+    confirm_any_source
+    expect_manager_port_closed applied
+    ok 'an any-source SSH allow is confirmed and healthy beside UFW'
+    ufw_shadow_add
+    expect_status_shadowed shadowed "$SHADOW_FINDING"
+    owned_table "$scenario_dir/owned-before.json"
+    snapshot_foreign "$scenario_dir/reboot-manager-before.json" reboot
+    reboot_guest
+    record_restore_order rebooted
+    expect_boot_restored
+    [[ "$(json_get "$scenario_dir/boot-restore.json" transaction_id)" == "$APPLY_ID" ]] \
+        || die 'the restore used another transaction than the confirmed one'
+    owned_table "$scenario_dir/owned-after.json"
+    expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
+    ok 'the reboot restored the confirmed table beside the deny'
+    expect_restore_warning vps-anywhere "$SHADOW_FINDING"
+    expect_boot_order
+    start_listener "$MANAGER_PORT"
+    expect_manager_port_closed rebooted
+    vm_ssh true || die 'the harness source cannot open a new SSH connection'
+    expect_status_shadowed rebooted "$SHADOW_FINDING"
+    expect_status_shadowed_restore "$SHADOW_FINDING"
+    snapshot_foreign "$scenario_dir/reboot-manager-after.json" reboot
+    cmp -s "$scenario_dir/reboot-manager-before.json" "$scenario_dir/reboot-manager-after.json" \
+        || die "UFW's rules differ after the reboot"
+    ok "SSH works and UFW's rules are unchanged"
+    ufw_shadow_remove
+    expect_healthy_after_shadow removed
+}
+
+# The same deny beside a statement the analysis cannot read: the control is the
+# scenario above, so the refusal here is the unread rule's.
+scenario_manager_ufw_boot_restore_shadowed_and_unread_refused() {
+    local detail
+    reset_manyfw
+    foreign_begin reboot
+    confirm_any_source
+    ufw_shadow_add
+    unread_rule add
+    status mixed
+    [[ "$STATUS_RC" != 0 ]] || die 'status exits 0 beside a rule it cannot read'
+    expect_status overall degraded
+    expect_status conflicts.state refused
+    expect_next_boot "$NEXT_BOOT_REFUSES"
+    note "status conflicts: refused $(json_get "$STATUS_FILE" conflicts.details)"
+    snapshot_foreign "$scenario_dir/reboot-manager-before.json" reboot
+    reboot_guest
+    record_restore_order mixed
+    expect_restore_refused mixed
+    detail=$(json_get "$scenario_dir/mixed-boot-restore.json" detail)
+    [[ "$detail" == *'statements this analysis cannot read'* ]] \
+        || die "the boot restore does not say why: $detail"
+    note "boot restore: refused $detail"
+    expect_no_restore_warning "$scenario_dir/mixed-boot-restore.json"
+    expect_no_owned_table
+    snapshot_foreign "$scenario_dir/reboot-manager-after.json" reboot
+    cmp -s "$scenario_dir/reboot-manager-before.json" "$scenario_dir/reboot-manager-after.json" \
+        || die "UFW's rules differ after the reboot"
+    vm_ssh true || die 'the harness source cannot open a new SSH connection'
+    ok 'a shadowed allow plus an unread statement refuses the whole restore'
+    unread_rule remove
+    ufw_shadow_remove
+    # UFW's own changes: the foreign state is compared from here.
+    foreign_begin
+}
+
+# An allow of both families of a port UFW does not open.
+DUAL_PORT=18082
+# UFW disabled, and a boot that never loaded it, so that no chain of it is
+# left. The cleanup enables it again while the marker is there.
+ufw_deactivate() {
+    local tables
+    groot sh -c 'touch /etc/mfw-vps/ufw-disabled && ufw disable' || die 'test bed: cannot disable UFW'
+    reboot_guest
+    groot ufw status >"$scenario_dir/ufw-inactive.txt" || die 'cannot read the status of UFW'
+    grep -qx 'Status: inactive' "$scenario_dir/ufw-inactive.txt" \
+        || die "test bed: UFW is not inactive: $(cat "$scenario_dir/ufw-inactive.txt")"
+    tables=$(groot /usr/sbin/nft list tables) || die 'cannot list the nftables tables'
+    ! grep -qxE 'table ip6? filter' <<<"$tables" \
+        || die "test bed: UFW is disabled, yet its filter table is there: $tables"
+}
+# UFW as provisioned again, SSH allowed before it is enabled; both families
+# must drop by default, or the test bed changed.
+ufw_activate() {
+    local family
+    groot sh -c 'set -e
+grep -qx IPV6=yes /etc/default/ufw
+ufw allow 22/tcp
+ufw default deny incoming
+ufw --force enable
+rm -f /etc/mfw-vps/ufw-disabled' || die 'test bed: cannot enable UFW with IPv6 and a deny default'
+    for family in ip ip6; do
+        groot /usr/sbin/nft list chain "$family" filter INPUT >"$scenario_dir/ufw-$family-input.nft" \
+            || die "test bed changed: there is no $family filter INPUT chain"
+        grep -qF 'hook input priority filter; policy drop;' "$scenario_dir/ufw-$family-input.nft" \
+            || die "test bed changed: $family filter INPUT does not drop by default"
+    done
+}
+
+# UFW enabled after the policy was confirmed drops the allow by default in both
+# families: the findings about the two are one shadowed allow, not another
+# obstacle, and the restore proceeds with a warning.
+scenario_manager_ufw_boot_restore_shadowed_dualstack() {
+    local finding='allow rule vps-dual '
+    # With UFW enabled, as on the boot whose order is checked.
+    remove_manyfw
+    record_ordering_baseline
+    ufw_deactivate
+    reset_manyfw
+    {
+        policy_allow
+        policy_rule vps-dual any host:self "$DUAL_PORT" allow 10
+    } | stage_policy dual
+    apply_policy dual dual 90
+    confirm_new dual
+    expect_confirmed dual
+    expect_healthy before
+    ok 'with UFW disabled an allow of both families is confirmed and healthy'
+    ufw_activate
+    vm_ssh true || die 'the harness source cannot open a new SSH connection'
+    # UFW's own changes are over: the foreign state is compared from here.
+    foreign_begin reboot
+    expect_status_shadowed enabled "$finding"
+    owned_table "$scenario_dir/owned-before.json"
+    snapshot_foreign "$scenario_dir/reboot-manager-before.json" reboot
+    reboot_guest
+    record_restore_order rebooted
+    expect_boot_restored
+    [[ "$(json_get "$scenario_dir/boot-restore.json" transaction_id)" == "$APPLY_ID" ]] \
+        || die 'the restore used another transaction than the confirmed one'
+    owned_table "$scenario_dir/owned-after.json"
+    expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
+    ok "the reboot restored the confirmed table beside UFW's deny defaults"
+    expect_restore_warning vps-dual "$finding"
+    expect_boot_order
+    start_listener "$MANAGER_PORT"
+    expect_manager_port_closed rebooted
+    vm_ssh true || die 'the harness source cannot open a new SSH connection'
+    expect_status_shadowed rebooted "$finding"
+    expect_status_shadowed_restore "$finding"
+    snapshot_foreign "$scenario_dir/reboot-manager-after.json" reboot
+    cmp -s "$scenario_dir/reboot-manager-before.json" "$scenario_dir/reboot-manager-after.json" \
+        || die "UFW's rules differ after the reboot"
+    ok "SSH works and UFW's rules are unchanged"
 }
 
 scenario_manager_ipv6_allow_refused() {
@@ -433,6 +617,47 @@ scenario_manager_disable_after_coexistence() {
     expect_manager_port_open disabled
 }
 
+# A boot of the stock image can delete a job SSH needs to break its cycle, and
+# which job differs from boot to boot.
+STOCK_BOOTS=4
+# reboot_stock_guest NAME [ENABLE_STATUS]: reboot_guest for that image. A boot
+# that brings no SSH, and whose own serial log shows such a deletion, is a
+# recorded finding and is reset again, up to STOCK_BOOTS boots in all; after
+# `enable`, which exited ENABLE_STATUS, only when `enable` reported a cycle that
+# fits it (lib/ordering-cycles.py). Such a boot is given up after 80 of the 150 s
+# any reboot gets; every other one keeps them all. Sets LOST_BOOTS.
+reboot_stock_guest() {
+    local name=$1 enable_rc=${2:-} old boot offset serial finding
+    LOST_BOOTS=0
+    groot sync
+    old=$(boot_id) || die 'cannot read the boot ID before the reset'
+    for ((boot = 1; boot <= STOCK_BOOTS; boot++)); do
+        offset=$(stat -c %s "$CURRENT_DIR/serial.log") || die 'there is no serial log'
+        reset_guest
+        if new_boot_within 80 "$old"; then
+            finish_boot
+            return 0
+        fi
+        serial="$scenario_dir/$name-boot$boot-serial.log"
+        tail -c +$((offset + 1)) "$CURRENT_DIR/serial.log" >"$serial" || die 'cannot read the serial log'
+        if ! finding=$(python3 -I "$KVM_DIR/lib/ordering-cycles.py" lost-ssh "$serial" \
+            2>"$scenario_dir/$name-lost-ssh.err"); then
+            if new_boot_within 70 "$old"; then
+                finish_boot
+                return 0
+            fi
+            die "the guest did not come back with a new boot ID after the reset ($name): $(cat "$scenario_dir/$name-lost-ssh.err")"
+        fi
+        note "$name, boot $boot: $finding"
+        LOST_BOOTS=$boot
+        [[ -z "$enable_rc" ]] \
+            || python3 -I "$KVM_DIR/lib/ordering-cycles.py" enable "$enable_rc" "$scenario_dir/enable.json" \
+                "$serial" >"$scenario_dir/$name-boot$boot-enable.txt" 2>"$scenario_dir/$name-enable.err" \
+            || die "what enable said does not fit the boot that lost SSH: $(cat "$scenario_dir/$name-enable.err")"
+    done
+    die "boot_without_ssh_after_cycle: none of $STOCK_BOOTS boots answered SSH ($name)"
+}
+
 # The stock image as a user has it, foreign cycle included. Which job systemd
 # deletes is not ManyFW's to choose, so either outcome passes: the restore ran
 # and had nothing to restore, or it was deleted and status says it did not run.
@@ -446,7 +671,7 @@ scenario_manager_stock_image_foreign_cycle() {
     local enabled_in restored_in recorded firewalld cycles enable_rc=0 finding findings
     remove_manyfw
     groot rm -f /etc/cloud/cloud-init.disabled || die 'cannot enable cloud-init again'
-    reboot_guest
+    reboot_stock_guest pre-enable
     boot_journal "$scenario_dir/pre-enable-journal.txt"
     cycles=$(ordering_cycle_lines "$scenario_dir/pre-enable-journal.txt")
     note "ordering cycle lines before enable: ${cycles:-none}"
@@ -463,7 +688,7 @@ scenario_manager_stock_image_foreign_cycle() {
     note "enable stderr: $(cat "$scenario_dir/enable.err")"
     unit_state_checks
     enabled_in=$(boot_id) || die 'cannot read the boot ID'
-    reboot_guest
+    reboot_stock_guest enabled "$enable_rc"
     boot_journal "$scenario_dir/journal.txt"
     cycles=$(ordering_cycle_lines "$scenario_dir/journal.txt")
     note "ordering cycle lines after enable: ${cycles:-none}"
@@ -491,8 +716,12 @@ scenario_manager_stock_image_foreign_cycle() {
     if grep -qE 'systemd\[[0-9]+\]: .*Job manyfw-restore\.service/start deleted to break ordering cycle' \
         "$scenario_dir/journal.txt"; then
         note 'restore branch: systemd deleted manyfw-restore.service'
+        # What enable left, or the result of a boot without SSH whose restore
+        # did run.
         [[ "$(json_get "$scenario_dir/boot-restore.json" status)" == pending_next_boot \
             && "$recorded" == "$enabled_in" ]] \
+            || [[ "$LOST_BOOTS" != 0 && "$(json_get "$scenario_dir/boot-restore.json" status)" == no_confirmed_plan \
+                && "$recorded" != "$enabled_in" && "$recorded" != "$restored_in" ]] \
             || die "a deleted restore left another result: $(cat "$scenario_dir/boot-restore.json")"
         expect_status boot_restore.state not_run_this_boot
         ok 'systemd deleted the restore job, and status reports that it did not run this boot'

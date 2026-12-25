@@ -3,8 +3,9 @@
 use manyfw_core::backend::{AddressFamily, PlanOperation};
 use manyfw_core::backend::{SourceLinks, Unproven};
 use manyfw_core::transaction::{
-    ApplyReport, ChangeArtifact, Checkpoint, FileStore, Result as TxResult, TransactionBackend,
-    TransactionError, TransactionPlan, TransactionRecord, TransactionStore,
+    ApplyReport, ChangeArtifact, Checkpoint, FileStore, ForeignMove, NOT_READMITTED,
+    Result as TxResult, TransactionBackend, TransactionError, TransactionPlan, TransactionRecord,
+    TransactionStore,
 };
 use manyfw_core::{Action, PortScope, Protocol, Selector};
 use manyfw_linux::executable_trust_violation;
@@ -20,6 +21,7 @@ mod docker_sync;
 mod forward_check;
 mod host_state;
 mod layout_v2;
+mod restrict_only;
 mod source_links;
 mod status;
 #[cfg(test)]
@@ -361,15 +363,208 @@ pub(crate) fn owned_table_in_ruleset(ruleset: &serde_json::Value) -> TxResult<Op
     inspect_owned_table_json(serde_json::json!({ "nftables": owned })).map(Some)
 }
 
-/// The whole-ruleset fingerprint Apply binds a transaction to: counters and
-/// handles removed, independent objects in a stable order.
-fn ruleset_fingerprint(ruleset: &serde_json::Value) -> TxResult<String> {
+/// Starts a fingerprint: it is followed by the ruleset's fingerprint without
+/// foreign set elements and the foreign objects that can only drop or reject
+/// ([`restrict_only`]), `:`, and the one of the whole ruleset. A fingerprint
+/// without it, which main and v0.5.0 wrote, is the whole ruleset's alone, in
+/// their canonical form: it matches only where this one's is the same (no
+/// quota), and is otherwise a change.
+const RESTRICT_FINGERPRINT: &str = "restrict-v1:";
+
+/// The checkpoint entry of the foreign objects alone, without what another
+/// manager may move while a change is applied.
+const FOREIGN_RESIDUAL: &str = "foreign-residual-v1:";
+
+/// The checkpoint entry of the foreign objects alone, all of them.
+const FOREIGN_WHOLE: &str = "foreign-ruleset-v1:";
+
+fn canonical_digest(value: &serde_json::Value) -> TxResult<String> {
+    serde_json::to_string(value)
+        .map(|serialized| fingerprint(&serialized))
+        .map_err(|error| backend_error(&format!("cannot canonicalize nftables state: {error}")))
+}
+
+/// The ruleset with counters, handles, and the countdowns of timed elements
+/// removed and independent objects in a stable order.
+fn canonical_ruleset(ruleset: &serde_json::Value) -> serde_json::Value {
     let mut normalized = ruleset.clone();
     strip_volatile_counters(&mut normalized);
     normalize_ruleset_object_order(&mut normalized);
-    let serialized = serde_json::to_string(&normalized)
-        .map_err(|error| backend_error(&format!("cannot canonicalize nftables state: {error}")))?;
-    Ok(fingerprint(&serialized))
+    normalized
+}
+
+/// The digest of a canonical ruleset without what another manager changes
+/// while it runs to block more: the elements of its sets and the objects that
+/// can only drop or reject (a fail2ban ban).
+fn residual_digest(mut canonical: serde_json::Value) -> TxResult<String> {
+    strip_foreign_set_elements(&mut canonical);
+    restrict_only::strip_restrict_only(&mut canonical);
+    normalize_ruleset_object_order(&mut canonical);
+    canonical_digest(&canonical)
+}
+
+/// The fingerprint Apply binds a transaction to: [`residual_digest`] beside
+/// the whole canonical ruleset's.
+fn ruleset_fingerprint(ruleset: &serde_json::Value) -> TxResult<String> {
+    let normalized = canonical_ruleset(ruleset);
+    let whole = canonical_digest(&normalized)?;
+    Ok(format!(
+        "{RESTRICT_FINGERPRINT}{}:{whole}",
+        residual_digest(normalized)?
+    ))
+}
+
+/// Removes the elements of every foreign set, never of a map, and never a
+/// set's declaration.
+fn strip_foreign_set_elements(ruleset: &mut serde_json::Value) {
+    let Some(entries) = ruleset
+        .get_mut("nftables")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for entry in entries {
+        if is_owned_object(entry) {
+            continue;
+        }
+        if let Some(set) = entry
+            .get_mut("set")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            set.remove("elem");
+            set.remove("count");
+        }
+    }
+}
+
+/// The residual, `None` for a fingerprint of the whole ruleset only (nothing
+/// may move), and the fingerprint of the whole ruleset.
+fn fingerprint_parts(fingerprint: &str) -> (Option<&str>, &str) {
+    match fingerprint
+        .strip_prefix(RESTRICT_FINGERPRINT)
+        .and_then(|rest| rest.split_once(':'))
+    {
+        Some((residual, whole)) => (Some(residual), whole),
+        None => (None, fingerprint),
+    }
+}
+
+/// Whether `current` is the ruleset `expected` names. An `expected` of the
+/// earlier format names the whole ruleset.
+fn state_is(current: &str, expected: &str) -> bool {
+    if current == expected {
+        return true;
+    }
+    let (now, whole) = fingerprint_parts(current);
+    let (then, expected_whole) = fingerprint_parts(expected);
+    now.is_some() && then.is_none() && whole == expected_whole
+}
+
+/// Refuses unless the ruleset fingerprinted `current` is the `expected` one,
+/// or differs from it only in what may move and `readmits` admits it again.
+fn still_bound(
+    current: &str,
+    expected: &str,
+    readmits: impl FnOnce() -> TxResult<bool>,
+) -> TxResult<()> {
+    if state_is(current, expected) {
+        return Ok(());
+    }
+    // `current` itself must be that state but for what may move: `readmits`
+    // judges a later listing.
+    if fingerprint_parts(current).0 != fingerprint_parts(expected).0 {
+        return Err(TransactionError::OwnershipChanged);
+    }
+    match readmits() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(TransactionError::OwnershipChanged),
+        Err(error) => Err(backend_error(&format!("{NOT_READMITTED}{error}"))),
+    }
+}
+
+/// Whether `captured` differs from the `expected` ruleset only in what its
+/// residual leaves out and `admit` accepts that same capture.
+fn readmitted(
+    expected: &str,
+    captured: &manyfw_linux::CapturedFirewall,
+    admit: impl FnOnce(&manyfw_linux::CapturedFirewall) -> TxResult<()>,
+) -> TxResult<bool> {
+    let Some(residual) = fingerprint_parts(expected).0 else {
+        return Ok(false);
+    };
+    let current = ruleset_fingerprint(&captured.listing().map_err(capture_error)?)?;
+    if fingerprint_parts(&current).0 != Some(residual) {
+        return Ok(false);
+    }
+    admit(captured)?;
+    Ok(true)
+}
+
+/// The checkpoint entries of the foreign part of `ruleset`: ManyFW's table is
+/// left out before anything is compared, so that its own batch moves neither.
+fn foreign_entries(ruleset: &serde_json::Value) -> TxResult<[String; 2]> {
+    let mut foreign = ruleset.clone();
+    foreign["nftables"]
+        .as_array_mut()
+        .ok_or(TransactionError::OwnershipChanged)?
+        .retain(|entry| !is_owned_object(entry));
+    Ok([
+        format!("{FOREIGN_WHOLE}{}", foreign_ruleset_fingerprint(ruleset)?),
+        format!(
+            "{FOREIGN_RESIDUAL}{}",
+            residual_digest(canonical_ruleset(&foreign))?
+        ),
+    ])
+}
+
+/// What other managers' rules did between the checkpoint's listing, which was
+/// compared with the plan's state, and `after`, the listing the post-Apply
+/// fingerprint is taken of. Without this, what moved in between would become
+/// what `confirm` expects with nothing having judged it.
+fn foreign_since_checkpoint(
+    recorded: &BTreeSet<String>,
+    after: &serde_json::Value,
+    admit: impl FnOnce() -> TxResult<bool>,
+) -> TxResult<ForeignMove> {
+    let [whole, residual] = foreign_entries(after)?;
+    if recorded.contains(&whole) {
+        return Ok(ForeignMove::Unchanged);
+    }
+    if !recorded.contains(&residual) {
+        return Ok(ForeignMove::Changed(None));
+    }
+    Ok(match admit() {
+        Ok(true) => ForeignMove::Readmitted,
+        Ok(false) => ForeignMove::Changed(None),
+        Err(error) => ForeignMove::Changed(Some(error.to_string())),
+    })
+}
+
+/// The checkpoint of `plan` over the listing `ruleset`, refused unless that
+/// listing is the plan's state but for what may move ([`still_bound`]).
+fn bound_checkpoint(
+    plan: &TransactionPlan,
+    owned_resources: BTreeMap<String, String>,
+    ruleset: &serde_json::Value,
+    document: impl FnOnce() -> TxResult<String>,
+    readmits: impl FnOnce() -> TxResult<bool>,
+) -> TxResult<Checkpoint> {
+    still_bound(
+        &ruleset_fingerprint(ruleset)?,
+        &plan.ownership_fingerprint,
+        readmits,
+    )?;
+    // The checkpoint is bound to the state the plan was: what may move did,
+    // and was admitted again.
+    let owner_fingerprint = plan.ownership_fingerprint.clone();
+    let mut foreign_resources = BTreeSet::from(foreign_entries(ruleset)?);
+    foreign_resources.insert(format!("ruleset-fingerprint:{owner_fingerprint}"));
+    foreign_resources.insert(format!("change-artifact-v1:{}", fingerprint(&document()?)));
+    Ok(Checkpoint::new(
+        owned_resources,
+        foreign_resources,
+        owner_fingerprint,
+    ))
 }
 
 /// The whole-ruleset fallback: from one listing, refuse unless its
@@ -382,7 +577,7 @@ fn fingerprint_guarded_rollback(
     submit: impl FnOnce(&str) -> TxResult<()>,
 ) -> TxResult<()> {
     let ruleset = list_ruleset()?;
-    if ruleset_fingerprint(&ruleset)? != expected {
+    if !state_is(&ruleset_fingerprint(&ruleset)?, expected) {
         return Err(TransactionError::OwnershipChanged);
     }
     match rollback_document(owned_table_in_ruleset(&ruleset)?.as_ref(), checkpoint)? {
@@ -815,20 +1010,37 @@ impl NftBackend {
     /// Full admission check for new mutations: structure, ownership, and
     /// foreign-conflict analysis (including iptables-legacy state).
     fn validate_plan(&self, plan: &TransactionPlan) -> TxResult<()> {
-        // One consistent capture (#65 stage-2 re-audit): the structure, the
-        // conflict analysis, and the DNAT identities read the same listing
-        // and the dumps that correlate with it. The NAT dumps are read only
-        // for plans with a v2 allow to a published service.
+        self.validate_captured(plan, &Self::capture_admission(plan)?)
+    }
+
+    /// One consistent capture (#65 stage-2 re-audit): the structure, the
+    /// conflict analysis, and the DNAT identities read the same listing and
+    /// the dumps that correlate with it. The NAT dumps are read only for
+    /// plans with a v2 allow to a published service.
+    fn capture_admission(plan: &TransactionPlan) -> TxResult<manyfw_linux::CapturedFirewall> {
+        let typed = plan
+            .operations
+            .iter()
+            .filter_map(|operation| operation.planned_operation.clone())
+            .collect::<Vec<_>>();
+        capture(manyfw_linux::CaptureScope {
+            nat: !allow_nat_mappings(&typed).is_empty(),
+            observation: false,
+        })
+    }
+
+    /// The admission [`Self::validate_plan`] makes of one capture.
+    fn validate_captured(
+        &self,
+        plan: &TransactionPlan,
+        captured: &manyfw_linux::CapturedFirewall,
+    ) -> TxResult<()> {
         let typed = plan
             .operations
             .iter()
             .filter_map(|operation| operation.planned_operation.clone())
             .collect::<Vec<_>>();
         let allow_mappings = allow_nat_mappings(&typed);
-        let captured = capture(manyfw_linux::CaptureScope {
-            nat: !allow_mappings.is_empty(),
-            observation: false,
-        })?;
         let ruleset = captured.listing().map_err(capture_error)?;
         let planned_operations = validate_plan_structure_against(
             plan,
@@ -906,7 +1118,7 @@ impl NftBackend {
         // The DNAT rules the verifier proves in this same listing are the
         // only expected rewrites of the v2 allows to published services.
         let (verified_dnat, unverified) = verified_allow_dnat(&allow_mappings, |mapping| {
-            manyfw_linux::verify_docker_nat_captured(mapping, &captured)
+            manyfw_linux::verify_docker_nat_captured(mapping, captured)
         })?;
         validate_foreign_rules_with_delivery(
             &ruleset,
@@ -1615,6 +1827,85 @@ fn validate_foreign_rules_with_delivery(
     local_delivery: Option<manyfw_core::backend::LocalSources>,
     verified_dnat: &[manyfw_core::backend::VerifiedDnat],
 ) -> TxResult<()> {
+    let (conflicts, structured) = analyse_foreign_state(
+        ruleset,
+        planned_operations,
+        legacy,
+        dumps,
+        local_sources,
+        local_delivery,
+        verified_dnat,
+    )?;
+    if let Some(refusal) = conflicts.refusal() {
+        return Err(backend_error(&refusal));
+    }
+    refuse_foreign_chain_obstacles(planned_operations, &structured)
+}
+
+/// The boot restore's form of [`validate_foreign_rules_with_delivery`]
+/// (ADR-0007, owner decision 2026-12-25): every refusal of it holds, except
+/// that foreign drops and rejects of what allow rules accept are returned,
+/// when nothing else blocks. A plan that translates addresses has no such
+/// exception: its NAT can reach past a foreign drop of the original tuple.
+fn judge_foreign_rules_for_restore(
+    ruleset: &serde_json::Value,
+    planned_operations: &[PlanOperation],
+    legacy: &manyfw_linux::LegacyFirewallObservation,
+    dumps: &manyfw_linux::IptablesNftDumps,
+    local_sources: Option<manyfw_core::backend::LocalSources>,
+    local_delivery: Option<manyfw_core::backend::LocalSources>,
+    verified_dnat: &[manyfw_core::backend::VerifiedDnat],
+) -> TxResult<Vec<manyfw_core::backend::ShadowedAllow>> {
+    let (conflicts, structured) = analyse_foreign_state(
+        ruleset,
+        planned_operations,
+        legacy,
+        dumps,
+        local_sources,
+        local_delivery,
+        verified_dnat,
+    )?;
+    let refusal = conflicts.refusal().unwrap_or_default();
+    let Some(shadowed) = conflicts.only_shadowed_allows() else {
+        return Err(backend_error(&refusal));
+    };
+    let translates = planned_operations
+        .iter()
+        .any(|operation| matches!(operation, PlanOperation::EnsureTranslation { .. }));
+    if translates && !shadowed.is_empty() {
+        return Err(backend_error(&format!(
+            "{refusal}; the confirmed policy translates addresses (NAT), so restoring it beside a shadowed allow is not provably tighter than not restoring it"
+        )));
+    }
+    // A shadow is the only obstacle only if nothing is left unread, wherever
+    // it is and whether or not a chain stands on INPUT or FORWARD.
+    if !shadowed.is_empty() && !structured.fully_read() {
+        let mut unread = structured.unreadable_statements();
+        unread.extend(structured.unanalysable.iter().cloned());
+        unread.truncate(3);
+        return Err(backend_error(&format!(
+            "{refusal}; the foreign ruleset holds statements this analysis cannot read ({}), so the shadow cannot be told to be the only obstacle",
+            unread.join("; ")
+        )));
+    }
+    refuse_foreign_chain_obstacles(planned_operations, &structured)?;
+    Ok(shadowed)
+}
+
+/// The analysis of the planned operations against the live foreign state, and
+/// that state. It refuses only when the state itself cannot be read.
+fn analyse_foreign_state(
+    ruleset: &serde_json::Value,
+    planned_operations: &[PlanOperation],
+    legacy: &manyfw_linux::LegacyFirewallObservation,
+    dumps: &manyfw_linux::IptablesNftDumps,
+    local_sources: Option<manyfw_core::backend::LocalSources>,
+    local_delivery: Option<manyfw_core::backend::LocalSources>,
+    verified_dnat: &[manyfw_core::backend::VerifiedDnat],
+) -> TxResult<(
+    manyfw_core::backend::ConflictAnalysis,
+    manyfw_core::backend::ForeignRuleset,
+)> {
     if !legacy.limitations.is_empty() {
         return Err(backend_error(&format!(
             "legacy firewall state is unknown: {}",
@@ -1644,12 +1935,18 @@ fn validate_foreign_rules_with_delivery(
         &flat_rules,
         Some(&structured),
     );
-    if let Some(refusal) = conflicts.refusal() {
-        return Err(backend_error(&refusal));
-    }
+    Ok((conflicts, structured))
+}
+
+/// The foreign chains that may not stand beside the plan's, whatever the
+/// analysis of its rules found.
+fn refuse_foreign_chain_obstacles(
+    planned_operations: &[PlanOperation],
+    structured: &manyfw_core::backend::ForeignRuleset,
+) -> TxResult<()> {
     // The planner's decision on foreign FORWARD chains before ManyFW's.
     if let Some(obstacle) =
-        manyfw_core::backend::foreign_forward_obstacle(planned_operations, &structured)
+        manyfw_core::backend::foreign_forward_obstacle(planned_operations, structured)
     {
         return Err(backend_error(&format!(
             "{obstacle}; resolve it in its owning tool, then rediscover, re-plan, bind, and Apply"
@@ -1669,7 +1966,7 @@ fn validate_foreign_rules_with_delivery(
         )
     });
     if let Some(obstacle) = v2_input
-        .then(|| manyfw_core::backend::foreign_input_obstacle(&structured))
+        .then(|| manyfw_core::backend::foreign_input_obstacle(structured))
         .flatten()
     {
         return Err(backend_error(&format!(
@@ -3397,37 +3694,30 @@ impl TransactionBackend for NftBackend {
         if let Some(table) = table {
             owned_resources.insert(format!("inet {TABLE}"), table);
         }
-        let ruleset = self.ruleset()?;
-        let mut normalized = ruleset.clone();
-        strip_volatile_counters(&mut normalized);
-        normalize_ruleset_object_order(&mut normalized);
-        let owner_fingerprint = fingerprint(
-            &serde_json::to_string(&normalized)
-                .map_err(|_| backend_error("cannot canonicalize checkpoint state"))?,
-        );
-        if owner_fingerprint != plan.ownership_fingerprint {
-            return Err(TransactionError::OwnershipChanged);
-        }
-        let foreign_resources = BTreeSet::from([
-            format!("ruleset-fingerprint:{owner_fingerprint}"),
-            format!(
-                "foreign-ruleset-v1:{}",
-                foreign_ruleset_fingerprint(&ruleset)?
-            ),
-            format!(
-                "change-artifact-v1:{}",
-                fingerprint(&self.change_artifact_for(plan)?.document)
-            ),
-        ]);
-        Ok(Checkpoint::new(
+        bound_checkpoint(
+            plan,
             owned_resources,
-            foreign_resources,
-            owner_fingerprint,
-        ))
+            &self.ruleset()?,
+            || Ok(self.change_artifact_for(plan)?.document),
+            || self.readmits(plan, &plan.ownership_fingerprint),
+        )
     }
 
     fn current_fingerprint(&self, _domain: &str) -> TxResult<String> {
         self.transaction_fingerprint()
+    }
+
+    fn state_is(&self, current: &str, expected: &str) -> bool {
+        state_is(current, expected)
+    }
+
+    fn readmits(&self, plan: &TransactionPlan, expected: &str) -> TxResult<bool> {
+        if fingerprint_parts(expected).0.is_none() {
+            return Ok(false);
+        }
+        readmitted(expected, &Self::capture_admission(plan)?, |captured| {
+            self.validate_captured(plan, captured)
+        })
     }
 
     fn owned_rollback_state(
@@ -3499,7 +3789,10 @@ impl TransactionBackend for NftBackend {
         if checkpoint_is_restored(checkpoint, self.owned_table()?.is_some()) {
             return Ok(true);
         }
-        Ok(self.transaction_fingerprint()? == checkpoint.owner_fingerprint)
+        Ok(state_is(
+            &self.transaction_fingerprint()?,
+            &checkpoint.owner_fingerprint,
+        ))
     }
 
     fn apply(&self, plan: &TransactionPlan) -> TxResult<ApplyReport> {
@@ -3510,9 +3803,12 @@ impl TransactionBackend for NftBackend {
             || validate_live_forward_targets(plan),
             || run_nft_json(&artifact.document, &plan.ownership_domain),
         )?;
+        // No record holds what the foreign state was: Apply runs
+        // `apply_record`, which judges it.
         Ok(ApplyReport {
             complete: true,
             ownership_fingerprint: self.transaction_fingerprint()?,
+            foreign: ForeignMove::Unchanged,
         })
     }
 
@@ -3539,9 +3835,21 @@ impl TransactionBackend for NftBackend {
                 )
             },
         )?;
+        let after = self.ruleset()?;
+        let ownership_fingerprint = ruleset_fingerprint(&after)?;
+        let foreign = foreign_since_checkpoint(
+            &record
+                .checkpoint
+                .as_ref()
+                .ok_or(TransactionError::CorruptCheckpoint)?
+                .foreign_resources,
+            &after,
+            || self.readmits(&record.plan, &ownership_fingerprint),
+        )?;
         Ok(ApplyReport {
             complete: true,
-            ownership_fingerprint: self.transaction_fingerprint()?,
+            ownership_fingerprint,
+            foreign,
         })
     }
 
@@ -4484,11 +4792,11 @@ fn guarded_interrupted_rollback(
     if checkpoint.owner_fingerprint != plan.ownership_fingerprint {
         return Err(TransactionError::OwnershipChanged);
     }
-    let expected = format!("foreign-ruleset-v1:{}", foreign_ruleset_fingerprint(state)?);
+    let expected = format!("{FOREIGN_WHOLE}{}", foreign_ruleset_fingerprint(state)?);
     let recorded = checkpoint
         .foreign_resources
         .iter()
-        .filter(|entry| entry.starts_with("foreign-ruleset-v1:"))
+        .filter(|entry| entry.starts_with(FOREIGN_WHOLE))
         .collect::<Vec<_>>();
     if recorded != vec![&expected] {
         // Old checkpoints without a separately bound foreign snapshot cannot
@@ -4976,8 +5284,8 @@ fn sort_interface_set_members(matcher: &mut serde_json::Value) {
     }
 }
 
-/// Removes what changes without a ManyFW transaction: counters, handles,
-/// and the elements of ManyFW's owned `docker:` source sets (#65 stage 5,
+/// Removes what changes without a ManyFW transaction: what counters and
+/// quotas have counted, handles, and the elements of ManyFW's owned `docker:` source sets (#65 stage 5,
 /// ADR-0007 4.6), which docker-sync maintains. Every canonical form (the
 /// owned-state binding, the checkpoint, rollback's comparisons, the
 /// ruleset fingerprints) goes through it, so they all exclude exactly
@@ -4985,9 +5293,28 @@ fn sort_interface_set_members(matcher: &mut serde_json::Value) {
 fn strip_volatile_counters(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(object) => {
-            object.remove("packets");
-            object.remove("bytes");
             object.remove("handle");
+            // A counter's values, wherever it is: a rule's, a named object's,
+            // an element's. A quota's `bytes` or `val` is its limit; only
+            // what it has used counts up by itself.
+            if let Some(counter) = object
+                .get_mut("counter")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                counter.remove("packets");
+                counter.remove("bytes");
+            }
+            if let Some(quota) = object
+                .get_mut("quota")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                quota.remove("used");
+                quota.remove("used_unit");
+            }
+            // A timed element's countdown; its value and timeout stay.
+            if object.contains_key("val") {
+                object.remove("expires");
+            }
             // nft may list the members of an anonymous interface-name set
             // (`oifname != { "docker0", "br-x" }`) in another order than they
             // were written; the order carries no meaning, so every canonical
@@ -6620,10 +6947,10 @@ fn recovery_supervisor_ready() -> bool {
             command_succeeds(
                 "systemctl",
                 &["is-active", "--quiet", "manyfw-recovery.service"],
-            ) && command_succeeds(
-                "systemctl",
-                &["is-enabled", "--quiet", "manyfw-recovery.service"],
-            )
+            ) && crate::service::recovery_enabled(
+                &crate::service::LiveSystem,
+                crate::service::ServiceManager::Systemd,
+            ) == Ok(true)
         }
         Some(RecoverySupervisor::OpenRc) => {
             std::path::Path::new("/etc/runlevels/default/manyfw-recovery").exists()

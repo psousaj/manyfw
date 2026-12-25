@@ -3,7 +3,8 @@
 //! be observed is reported as unknown, never as healthy.
 
 use super::boot_restore::{
-    BootOutcome, BootResult, RESULT_FILE, RestoreBlock, RestoreRefusal, trusted_storage,
+    BootForecast, BootOutcome, BootResult, RESULT_FILE, RestoreBlock, RestoreRefusal,
+    forecast_boot_restore, trusted_storage,
 };
 use super::forward_check::{
     Report as ForwardReport, SetHealth, check_source_sets_in, forward_check,
@@ -16,14 +17,18 @@ use super::{
     plan_has_docker_sources,
 };
 use crate::service::{self, System as _};
-use manyfw_core::backend::{PacketPath, PlanOperation};
+use manyfw_core::backend::{PacketPath, PlanOperation, ShadowedAllow};
 use manyfw_core::transaction::{
     TransactionPlan, TransactionRecord, TransactionState, confirmation_sequence,
 };
+use manyfw_linux::executable_trust_violation;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
+
+mod ssh;
+use ssh::{SshEvidence, ssh_item};
 
 /// The host, as `status` reads it. Every method only reads; an `Err` is
 /// something that could not be observed.
@@ -45,6 +50,9 @@ pub(super) trait StatusProbe {
     fn host_addresses(&self) -> Result<Vec<ipnet::IpNet>, String>;
     /// Apply's admission of the confirmed plan against the live host.
     fn admission(&self, plan: &TransactionPlan) -> Result<(), AdmissionFailure>;
+    /// The boot restore's admission of the confirmed plan against the live
+    /// host: the allows it would find shadowed, or why it would refuse.
+    fn boot_forecast(&self, plan: &TransactionPlan) -> Result<BootForecast, String>;
     /// Why a planned `docker:` source network no longer stands as planned,
     /// `None` when all do; an `Err` when that cannot be told.
     fn source_networks(&self, plan: &TransactionPlan) -> Result<Option<String>, String>;
@@ -59,6 +67,11 @@ pub(super) trait StatusProbe {
     fn restore_check(&self) -> Result<RestoreCheck, String>;
     /// The `forward-check` report.
     fn publications(&self) -> ForwardReport;
+    /// Why the restore would not run from the executable its unit starts,
+    /// `None` when it would.
+    fn restore_executable(&self) -> Option<String>;
+    /// The listening sockets and who holds them.
+    fn ssh_evidence(&self) -> Result<SshEvidence, String>;
 }
 
 /// Why the confirmed plan is not admitted now.
@@ -219,8 +232,10 @@ pub(crate) struct StatusReport {
     /// `running`, `not_running`, `not_enabled` (running only), or `unknown`.
     pub(crate) recovery_supervisor: Item,
     /// The last boot restore: an outcome of this boot,
-    /// `superseded_by_later_confirmation` (a refused or failed one that no
-    /// longer matters), `never_run`, `not_run_this_boot`, `not_enabled`, or
+    /// `restored_with_shadowed_allows` (what happened then; it weighs only
+    /// while `conflicts` is not `clear`), `superseded_by_later_confirmation`
+    /// (a refused, failed, or shadowed one that no longer matters),
+    /// `never_run`, `not_run_this_boot`, `not_enabled`, or
     /// `unknown`.
     pub(crate) boot_restore: Item,
     /// Whether the recovery storage makes the next boot's restore refuse:
@@ -235,6 +250,10 @@ pub(crate) struct StatusReport {
     /// Apply's admission of the confirmed plan now: `clear`, `refused`,
     /// `unknown`, or `not_checked`.
     pub(crate) conflicts: Item,
+    /// SSH listeners the confirmed INPUT policy closes: `none`,
+    /// `closed_by_policy`, `unknown`, or `not_checked`. A note only: closing
+    /// SSH may be deliberate, so it does not count towards `overall`.
+    pub(crate) ssh_access: Item,
     /// The `forward-check` report; absent without a confirmed plan.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) docker_publications: Option<ForwardReport>,
@@ -257,6 +276,126 @@ fn grade(state: &str) -> Grade {
         | "not_checked" => Grade::Good,
         "unknown" => Grade::Unknown,
         _ => Grade::Bad,
+    }
+}
+
+/// A restore beside shadowed allows is what happened at boot. It counts
+/// against the host only while the conflicts check of now does not show that
+/// nothing shadows an allow of the confirmed plan.
+fn boot_grade(boot_restore: &str, conflicts: &str) -> Grade {
+    match (boot_restore, conflicts) {
+        ("restored_with_shadowed_allows", "clear") => Grade::Good,
+        _ => grade(boot_restore),
+    }
+}
+
+/// What keeps the next boot's restore from restoring whatever rules it finds,
+/// by the items that say so, or that this cannot be told; `None` when nothing
+/// of ManyFW's own stands in the way.
+fn next_boot_obstacle(
+    enabled: &Result<bool, String>,
+    blocker: &str,
+    pending: &Result<Vec<(String, TransactionState)>, String>,
+) -> Option<String> {
+    // The restore first fails an Apply that never started. A failed rollback
+    // stays until someone recovers it; any other may end before the reboot.
+    let ids = |failed: bool| {
+        pending
+            .iter()
+            .flatten()
+            .filter(|(_, state)| {
+                !matches!(
+                    state,
+                    TransactionState::Preflight | TransactionState::Checkpoint
+                ) && (*state == TransactionState::RollbackFailure) == failed
+            })
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (failed, waiting) = (ids(true), ids(false));
+    let stops = if matches!(enabled, Ok(false)) {
+        Some("manyfw-restore is not enabled (see `boot restore`)".to_owned())
+    } else if !matches!(blocker, "none" | "unknown") {
+        Some(format!("see `restore blocker: {blocker}`"))
+    } else if !failed.is_empty() {
+        Some(format!(
+            "it defers to the recovery supervisor while transaction {failed} is pending (see `pending transaction`)"
+        ))
+    } else {
+        None
+    };
+    if let Some(stops) = stops {
+        return Some(format!(
+            "whatever the rules loaded, the next boot's restore will not restore the policy: {stops}"
+        ));
+    }
+    if !waiting.is_empty() {
+        return Some(format!(
+            "if the host reboots while transaction {waiting} is still pending, the next boot's restore will not restore the policy: it defers to the recovery supervisor (see `pending transaction`)"
+        ));
+    }
+    let untold = [
+        ("boot restore", enabled.is_err()),
+        ("restore blocker", blocker == "unknown"),
+        ("pending transaction", pending.is_err()),
+    ];
+    untold
+        .iter()
+        .find(|(_, unknown)| *unknown)
+        .map(|(item, _)| {
+            format!(
+                "whether the next boot's restore restores the policy cannot be told: see `{item}`"
+            )
+        })
+}
+
+/// What the next boot's restore would make of the rules that refuse an Apply
+/// now, by the restore's own admission of them. The restore may run before the
+/// network is up: where that changes the outcome, both are said.
+fn next_boot_line(forecast: &Result<BootForecast, String>) -> String {
+    let forecast = match forecast {
+        Ok(forecast) => forecast,
+        Err(error) => {
+            return format!(
+                "on the rules loaded now, what the next boot's restore would do cannot be told: {}",
+                bounded_reason(error)
+            );
+        }
+    };
+    let outcome = |judged: &Result<Vec<ShadowedAllow>, String>| {
+        match judged {
+        Ok(shadowed) if !shadowed.is_empty() => (
+            0,
+            "would restore the policy with a warning, since only drops or rejects of allowed traffic stand in the way".to_owned(),
+        ),
+        Ok(_) => (
+            1,
+            "would restore it: it does not make that check".to_owned(),
+        ),
+        Err(reason) => (
+            2,
+            format!("would refuse to restore it: {}", bounded_reason(reason)),
+        ),
+    }
+    };
+    let (kind, configured) = outcome(&forecast.configured);
+    let (early_kind, before_network) = outcome(&forecast.before_network);
+    if kind == early_kind {
+        return format!("on the rules loaded now, the next boot's restore {configured}");
+    }
+    format!(
+        "on the rules loaded now, what the next boot's restore does depends on whether the host's addresses are configured when it runs: if they are, it {configured}; before the network is up, it {before_network}"
+    )
+}
+
+/// The longest refusal reason a status line repeats.
+const REASON_LIMIT: usize = 600;
+
+fn bounded_reason(reason: &str) -> String {
+    match reason.char_indices().nth(REASON_LIMIT) {
+        Some((end, _)) => format!("{}...", &reason[..end]),
+        None => reason.to_owned(),
     }
 }
 
@@ -308,6 +447,7 @@ impl StatusReport {
             ("docker-sync", &self.docker_sync),
             ("NAT host addresses", &self.nat_host_addresses),
             ("conflicts", &self.conflicts),
+            ("SSH access", &self.ssh_access),
         ] {
             let _ = writeln!(text, "{name}: {}", item.state);
             for detail in &item.details {
@@ -349,16 +489,17 @@ pub(crate) fn run_status() -> TxResult<StatusReport> {
 
 pub(super) fn status<P: StatusProbe>(probe: &P) -> StatusReport {
     let confirmed = probe.confirmed();
-    let pending = match probe.pending() {
+    let unfinished = probe.pending();
+    let pending = match &unfinished {
         Ok(pending) if pending.is_empty() => Item::new("none"),
         Ok(pending) => Item {
             state: "pending",
             details: pending
-                .into_iter()
+                .iter()
                 .map(|(id, state)| format!("{id}: {state:?}"))
                 .collect(),
         },
-        Err(error) => Item::with("unknown", error),
+        Err(error) => Item::with("unknown", error.clone()),
     };
     let record = confirmed.as_ref().ok().and_then(Option::as_ref);
     let plan = record.map(|(record, _)| &record.plan);
@@ -421,10 +562,21 @@ pub(super) fn status<P: StatusProbe>(probe: &P) -> StatusReport {
             nat_item(probe, plan),
             match probe.admission(plan) {
                 Ok(()) => Item::new("clear"),
-                Err(AdmissionFailure::Refused(error)) => Item::with(
-                    "refused",
-                    format!("Apply would refuse the confirmed plan now: {error}"),
-                ),
+                Err(AdmissionFailure::Refused(error)) => {
+                    let mut item = Item::with(
+                        "refused",
+                        format!("Apply would refuse the confirmed plan now: {error}"),
+                    );
+                    item.details.push(
+                        next_boot_obstacle(
+                            &probe.restore_enabled(),
+                            restore_blocker.state,
+                            &unfinished,
+                        )
+                        .unwrap_or_else(|| next_boot_line(&probe.boot_forecast(plan))),
+                    );
+                    item
+                }
                 Err(AdmissionFailure::Unknown(error)) => Item::with(
                     "unknown",
                     format!(
@@ -436,6 +588,10 @@ pub(super) fn status<P: StatusProbe>(probe: &P) -> StatusReport {
         ),
         None => (no_plan(), no_plan(), Item::new("not_checked"), None),
     };
+    let ssh_access = match plan {
+        Some(plan) => ssh_item(plan, || probe.ssh_evidence()),
+        None => Item::new("not_checked"),
+    };
     let overall = match &confirmed {
         Ok(None) if pending.state == "none" && owned_table.state == "none" => {
             Overall::NoConfirmedPlan
@@ -446,7 +602,7 @@ pub(super) fn status<P: StatusProbe>(probe: &P) -> StatusReport {
                 grade(pending.state),
                 grade(owned_table.state),
                 grade(recovery_supervisor.state),
-                grade(boot_restore.state),
+                boot_grade(boot_restore.state, conflicts.state),
                 grade(restore_blocker.state),
                 grade(docker_sync.state),
                 grade(nat_host_addresses.state),
@@ -483,6 +639,7 @@ pub(super) fn status<P: StatusProbe>(probe: &P) -> StatusReport {
         docker_sync,
         nat_host_addresses,
         conflicts,
+        ssh_access,
         docker_publications,
     }
 }
@@ -505,7 +662,40 @@ fn supervisor_item<P: StatusProbe>(probe: &P) -> Item {
     }
 }
 
+/// What makes the next boot's restore refuse whatever rules it finds: the
+/// recovery storage, or the executable its unit starts.
 fn restore_blocker_item<P: StatusProbe>(probe: &P) -> Item {
+    let stored = stored_blocker_item(probe);
+    // Without an enabled restore nothing runs it; one that cannot be told is
+    // `boot restore`'s to say.
+    let violation = matches!(probe.restore_enabled(), Ok(true))
+        .then(|| probe.restore_executable())
+        .flatten();
+    let Some(violation) = violation else {
+        return stored;
+    };
+    let refuses = format!(
+        "it refuses to run from {}: {violation}",
+        service::INSTALLED_EXECUTABLE
+    );
+    let remedy = "reinstall the system copy (`install.sh`, without --user or --dir) so that only root can replace it";
+    if matches!(stored.state, "none" | "unknown") {
+        Item {
+            state: "untrusted_executable",
+            details: [refuses, remedy.into()]
+                .into_iter()
+                .chain(stored.details)
+                .collect(),
+        }
+    } else {
+        Item {
+            state: stored.state,
+            details: stored.details.into_iter().chain([refuses]).collect(),
+        }
+    }
+}
+
+fn stored_blocker_item<P: StatusProbe>(probe: &P) -> Item {
     match probe.restore_check() {
         Err(error) => Item::with("unknown", error),
         Ok(RestoreCheck {
@@ -558,6 +748,24 @@ fn boot_restore_item<P: StatusProbe>(probe: &P, later_in_sync: Option<u64>) -> I
             .chain(recorded.clone())
             .collect(),
     };
+    let history = |result: &BootResult| {
+        result
+            .shadowed_allows
+            .iter()
+            .map(|allow| format!("at boot: {}", allow.finding))
+            .collect::<Vec<_>>()
+    };
+    let shadowed = |result: &BootResult| {
+        Item {
+        state: "restored_with_shadowed_allows",
+        details: std::iter::once(
+            "at boot the policy was restored while foreign rules dropped or rejected traffic its allows accept; `conflicts` says whether that still holds, and while it does, resolve them in their owning tool or plan and apply a policy without those allows".to_owned(),
+        )
+        .chain(history(result))
+        .chain(recorded.clone())
+        .collect(),
+    }
+    };
     match probe.restore_enabled() {
         Ok(true) => {}
         Ok(false) => {
@@ -572,7 +780,8 @@ fn boot_restore_item<P: StatusProbe>(probe: &P, later_in_sync: Option<u64>) -> I
         (Err(error), _) => item("unknown", error),
         (Ok(None), _) => item("never_run", ""),
         (Ok(Some(result)), Ok(boot)) if !boot.is_empty() && result.boot_id == boot => {
-            let superseded = matches!(result.status, BootOutcome::Refused | BootOutcome::Failed)
+            let superseded = (matches!(result.status, BootOutcome::Refused | BootOutcome::Failed)
+                || !result.shadowed_allows.is_empty())
                 && result
                     .confirmation_head
                     .zip(later_in_sync)
@@ -582,8 +791,19 @@ fn boot_restore_item<P: StatusProbe>(probe: &P, later_in_sync: Option<u64>) -> I
                     "superseded_by_later_confirmation",
                     "a policy was confirmed after this boot and is in place",
                 )
+            } else if !result.shadowed_allows.is_empty()
+                && matches!(
+                    result.status,
+                    BootOutcome::Restored | BootOutcome::AlreadyPresent
+                )
+            {
+                shadowed(result)
             } else {
-                item(outcome_name(result.status), "")
+                // A rerun that refused or deferred says so, with what the
+                // restore of this boot found.
+                let mut outcome = item(outcome_name(result.status), "");
+                outcome.details.extend(history(result));
+                outcome
             }
         }
         (Ok(Some(result)), Ok(boot)) if !boot.is_empty() && !result.boot_id.is_empty() => {
@@ -936,6 +1156,10 @@ impl StatusProbe for LiveProbe<'_> {
         )
     }
 
+    fn boot_forecast(&self, plan: &TransactionPlan) -> Result<BootForecast, String> {
+        text(forecast_boot_restore(plan))
+    }
+
     fn source_networks(&self, plan: &TransactionPlan) -> Result<Option<String>, String> {
         let observation = (discover_live_docker(), manyfw_linux::link_dumps());
         let source = self.source_links(plan, &observation)?;
@@ -975,16 +1199,8 @@ impl StatusProbe for LiveProbe<'_> {
         let manager = system
             .manager()
             .ok_or("no supported service manager is running")?;
-        // The queries Apply's own check makes.
-        match manager {
-            service::ServiceManager::Systemd => system.succeeds(
-                "systemctl",
-                &["is-enabled", "--quiet", "manyfw-recovery.service"],
-            ),
-            service::ServiceManager::OpenRc => {
-                Ok(system.exists(Path::new("/etc/runlevels/default/manyfw-recovery")))
-            }
-        }
+        // The query Apply's own check makes.
+        service::recovery_enabled(&system, manager)
     }
 
     fn restore_check(&self) -> Result<RestoreCheck, String> {
@@ -993,6 +1209,19 @@ impl StatusProbe for LiveProbe<'_> {
 
     fn publications(&self) -> ForwardReport {
         forward_check()
+    }
+
+    fn restore_executable(&self) -> Option<String> {
+        let installed = Path::new(service::INSTALLED_EXECUTABLE);
+        // As the restore judges itself: by the file the path leads to.
+        match std::fs::canonicalize(installed) {
+            Ok(executable) => executable_trust_violation(&executable, Path::new("/"), 0),
+            Err(error) => Some(format!("cannot inspect {}: {error}", installed.display())),
+        }
+    }
+
+    fn ssh_evidence(&self) -> Result<SshEvidence, String> {
+        ssh::live_evidence()
     }
 }
 

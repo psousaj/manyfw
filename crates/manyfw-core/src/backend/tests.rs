@@ -2809,6 +2809,7 @@ fn refusal_names_every_note_whichever_finding_sorts_first() {
     // Issue #63: the first finding (here a remote-path one, without a note)
     // is reported with the notes of the whole analysis, once each.
     let finding = |detail: &str, notes: &[&str]| ConflictDiagnostic {
+        subject: ConflictSubject::Other,
         code: "foreign_drop_conflict".into(),
         detail: detail.into(),
         notes: notes.iter().map(|note| (*note).to_owned()).collect(),
@@ -2994,6 +2995,7 @@ fn packet_suite_local_sources_note_matches_the_planner() {
         .find(|line| line.starts_with("LOCAL_SOURCES_NOTE = "))
         .expect("the guest script defines LOCAL_SOURCES_NOTE");
     let rendered = ConflictDiagnostic {
+        subject: ConflictSubject::Other,
         code: String::new(),
         detail: String::new(),
         notes: vec![super::paths::local_sources_note("{family}", "{reason}")],
@@ -5188,4 +5190,242 @@ fn an_incomplete_host_dimension_refusal_names_the_kind_and_trigger() {
     let detail = refusal(Limitation::UnsupportedDimension, &long);
     assert!(detail.len() <= 1100, "{}", detail.len());
     assert!(detail.ends_with("...)"), "{detail}");
+}
+
+/// One foreign INPUT base chain of `rules`.
+fn input_chain(priority: i32, policy_drop: bool, rules: Vec<Vec<RuleItem>>) -> ForeignChain {
+    ForeignChain {
+        source: "nftables".into(),
+        family: "inet".into(),
+        table: "other".into(),
+        name: format!("input{priority}"),
+        base: Some(BaseChainHook {
+            hook: Hook::Input,
+            priority: Some(priority),
+            policy_drop,
+            kind: Some("filter".into()),
+        }),
+        rules: rules
+            .into_iter()
+            .enumerate()
+            .map(|(index, items)| ForeignRule {
+                handle: Some(index as u64 + 1),
+                items,
+            })
+            .collect(),
+    }
+}
+
+fn statement(statement: Statement) -> Vec<RuleItem> {
+    vec![RuleItem::Statement(statement)]
+}
+
+/// What a boot restore may proceed beside: drops and rejects, certain or not,
+/// that reach what an allow rule accepts, and nothing else.
+#[test]
+fn only_drops_and_rejects_are_shadowed_allows() {
+    let operations = Planner::plan(&input(CapabilityState::Supported)).operations;
+    let judge = |chains: Vec<ForeignChain>| {
+        let ruleset = ForeignRuleset {
+            statements_observed: true,
+            chains,
+            ..ForeignRuleset::default()
+        };
+        analyze_foreign_state(&operations, &[], Some(&ruleset))
+    };
+    let undecided = vec![
+        RuleItem::Match(Condition::Opaque {
+            detail: "limit".into(),
+        }),
+        RuleItem::Statement(Statement::Drop),
+    ];
+    for (name, chain) in [
+        (
+            "drop",
+            input_chain(0, false, vec![statement(Statement::Drop)]),
+        ),
+        (
+            "reject",
+            input_chain(0, false, vec![statement(Statement::Reject)]),
+        ),
+        ("policy", input_chain(0, true, vec![])),
+        ("undecided", input_chain(0, false, vec![undecided])),
+    ] {
+        let analysis = judge(vec![chain]);
+        assert!(analysis.refusal().is_some(), "{name}");
+        let shadowed = analysis.only_shadowed_allows().expect(name);
+        assert_eq!(shadowed.len(), 1, "{name}: {shadowed:?}");
+        assert_eq!(shadowed[0].rule, "r1");
+        assert!(shadowed[0].finding.contains("allow rule r1 "), "{name}");
+    }
+    assert_eq!(judge(vec![]).only_shadowed_allows(), Some(Vec::new()));
+
+    let other = [
+        Statement::Unknown {
+            detail: "a queue statement".into(),
+        },
+        Statement::Jump {
+            target: "missing".into(),
+        },
+        Statement::Translate {
+            kind: TranslationKind::Redirect,
+            family: None,
+            address: None,
+            port: Some(2222),
+            literal: true,
+        },
+        Statement::Rewrite {
+            field: RewriteField::DestinationPort,
+            address: None,
+            port: Some(2222),
+            detail: "a rewrite".into(),
+        },
+    ];
+    for unread in other {
+        let mut chain = input_chain(-400, false, vec![statement(unread.clone())]);
+        chain.base.as_mut().unwrap().hook = Hook::Prerouting;
+        let analysis = judge(vec![
+            chain,
+            input_chain(0, false, vec![statement(Statement::Drop)]),
+        ]);
+        assert!(analysis.refusal().is_some(), "{unread:?}");
+        assert_eq!(analysis.only_shadowed_allows(), None, "{unread:?}");
+    }
+    let unanalysable = ForeignRuleset {
+        statements_observed: true,
+        unanalysable: vec!["a table this analysis does not read".into()],
+        ..ForeignRuleset::default()
+    };
+    let analysis = analyze_foreign_state(&operations, &[], Some(&unanalysable));
+    assert_eq!(analysis.only_shadowed_allows(), None);
+}
+
+fn named_set(condition: Condition) -> RuleItem {
+    RuleItem::Match(Condition::NamedSet {
+        name: "bans".into(),
+        constant: false,
+        expires: false,
+        condition: Box::new(condition),
+    })
+}
+
+/// A drop of a named set's sources reaches an allow only where they overlap,
+/// and the finding names the set and one element of it.
+#[test]
+fn a_named_set_drop_is_judged_element_by_element() {
+    let mut fixture = input(CapabilityState::Supported);
+    fixture.policy.zones.get_mut("lan").unwrap().subnets = vec!["192.0.2.0/24".parse().unwrap()];
+    let operations = Planner::plan(&fixture).operations;
+    let judge = |negated: bool, networks: &[&str]| {
+        let condition = Condition::SourceAddress {
+            negated,
+            networks: networks.iter().map(|net| net.parse().unwrap()).collect(),
+        };
+        let rule = vec![named_set(condition), RuleItem::Statement(Statement::Drop)];
+        let ruleset = ForeignRuleset {
+            statements_observed: true,
+            chains: vec![input_chain(0, false, vec![rule])],
+            ..ForeignRuleset::default()
+        };
+        analyze_foreign_state(&operations, &[], Some(&ruleset)).refusal()
+    };
+    assert_eq!(judge(false, &[]), None, "an empty set matches nothing");
+    assert_eq!(judge(false, &["203.0.113.9/32", "198.51.100.0/24"]), None);
+    assert_eq!(judge(true, &["192.0.2.0/24"]), None);
+    for (negated, networks, words) in [
+        (
+            false,
+            vec!["192.0.2.9/32", "203.0.113.9/32"],
+            "(source address in set bans, for example 192.0.2.9)",
+        ),
+        (true, vec![], "(source address outside set bans)"),
+        (
+            true,
+            vec!["192.0.2.0/25"],
+            "(source address outside set bans)",
+        ),
+    ] {
+        let refusal = judge(negated, &networks).expect(words);
+        assert!(
+            refusal.contains("allow rule r1 conflicts with"),
+            "{refusal}"
+        );
+        assert!(refusal.contains(words), "{words}: {refusal}");
+    }
+}
+
+/// Thousands of elements: the set arithmetic stays near linear, and leaves
+/// exactly what the elements do not cover.
+#[test]
+fn a_large_named_set_is_judged_exactly() {
+    let operations = Planner::plan(&input(CapabilityState::Supported)).operations;
+    let networks: Vec<ipnet::IpNet> = (0..4096_u32)
+        .map(|index| {
+            let address = std::net::Ipv4Addr::from(0x0a00_0000 + index * 2);
+            ipnet::IpNet::new(address.into(), 32).unwrap()
+        })
+        .collect();
+    let set = |negated| {
+        named_set(Condition::SourceAddress {
+            negated,
+            networks: networks.clone(),
+        })
+    };
+    let ruleset = ForeignRuleset {
+        statements_observed: true,
+        chains: vec![input_chain(
+            0,
+            false,
+            vec![
+                vec![set(false), RuleItem::Statement(Statement::Drop)],
+                vec![set(true), RuleItem::Statement(Statement::Accept)],
+                vec![
+                    RuleItem::Match(Condition::Family(AddressFamily::Ipv4)),
+                    RuleItem::Statement(Statement::Drop),
+                ],
+            ],
+        )],
+        ..ForeignRuleset::default()
+    };
+    let analysis = analyze_foreign_state(&operations, &[], Some(&ruleset));
+    // The first rule drops the elements, the second accepts everything else,
+    // so the last one is reached by nothing.
+    assert_eq!(analysis.blocking.len(), 1, "{:?}", analysis.blocking);
+    assert!(analysis.blocking[0].detail.contains("handle 1 "));
+}
+
+/// An element that can expire stops shielding what follows its drop.
+#[test]
+fn an_expiring_element_does_not_shield_what_follows_its_drop() {
+    let mut fixture = input(CapabilityState::Supported);
+    fixture.policy.zones.get_mut("lan").unwrap().subnets = vec!["192.0.2.9/32".parse().unwrap()];
+    let operations = Planner::plan(&fixture).operations;
+    let reached = |expires: bool| {
+        let lookup = RuleItem::Match(Condition::NamedSet {
+            name: "bans".into(),
+            constant: false,
+            expires,
+            condition: Box::new(Condition::SourceAddress {
+                negated: false,
+                networks: vec!["192.0.2.9/32".parse().unwrap()],
+            }),
+        });
+        let ruleset = ForeignRuleset {
+            statements_observed: true,
+            chains: vec![input_chain(
+                0,
+                false,
+                vec![
+                    vec![lookup, RuleItem::Statement(Statement::Drop)],
+                    statement(Statement::Drop),
+                ],
+            )],
+            ..ForeignRuleset::default()
+        };
+        analyze_foreign_state(&operations, &[], Some(&ruleset))
+            .blocking
+            .len()
+    };
+    assert_eq!(reached(false), 1);
+    assert_eq!(reached(true), 2);
 }

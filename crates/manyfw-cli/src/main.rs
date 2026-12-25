@@ -1141,7 +1141,7 @@ fn run_apply_on<H: command_host::CommandHost>(
                 CONFIRM_BUSY_LIMIT,
                 CONFIRM_BUSY_INTERVAL,
             )
-            .map_err(Into::into)
+            .map_err(|error| with_readmission_reason(error, &host.store(), &transaction_id))
         })?;
     let mut report = awaiting_confirmation_report(
         &bundle,
@@ -1874,17 +1874,21 @@ fn retry_while_busy<T>(
 }
 
 fn run_confirm(transaction_id: &str, console: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let uncertain = run_confirm_on(&command_host::Live, transaction_id, console, || {
+    let confirmed = run_confirm_on(&command_host::Live, transaction_id, console, || {
         let mut token = String::new();
         std::io::stdin().read_line(&mut token)?;
         Ok(token)
     })?;
-    if let Some(warning) = &uncertain {
+    let uncertain = confirmed.uncertain.as_deref();
+    if let Some(warning) = uncertain {
         eprintln!("WARNING: {}", escape_terminal_text(warning));
+    }
+    if confirmed.foreign_readmitted {
+        eprintln!("{FOREIGN_READMITTED_NOTE}");
     }
     println!(
         "{}",
-        confirmation_report(transaction_id, uncertain.as_deref())
+        confirmation_report(transaction_id, uncertain, confirmed.foreign_readmitted)
     );
     Ok(())
 }
@@ -1905,15 +1909,34 @@ fn confirmation_outcome(
     }
 }
 
-fn confirmation_report(transaction_id: &str, uncertain: Option<&str>) -> serde_json::Value {
-    match uncertain {
+fn confirmation_report(
+    transaction_id: &str,
+    uncertain: Option<&str>,
+    foreign_readmitted: bool,
+) -> serde_json::Value {
+    let mut report = match uncertain {
         None => serde_json::json!({"status":"confirmed", "transaction_id":transaction_id}),
         Some(detail) => serde_json::json!({
             "status":"confirmed_durability_uncertain",
             "transaction_id":transaction_id,
             "detail":detail
         }),
+    };
+    if foreign_readmitted {
+        report["foreign_rules"] = "changed_and_readmitted".into();
     }
+    report
+}
+
+/// Printed by `confirm` when another manager's rules moved while the change
+/// was pending and it was admitted again.
+const FOREIGN_READMITTED_NOTE: &str = "NOTE: another manager's rules changed while this change was pending and were judged again; run `sudo manyfw status`";
+
+/// A confirmation that is in place.
+struct Confirmation {
+    /// The warning that it may not survive a crash.
+    uncertain: Option<String>,
+    foreign_readmitted: bool,
 }
 
 /// Confirm against `host`, with the token `read_token` reads.
@@ -1922,10 +1945,10 @@ fn run_confirm_on<H: command_host::CommandHost>(
     transaction_id: &str,
     console: bool,
     read_token: impl FnOnce() -> std::io::Result<String>,
-) -> Result<Option<String>, Box<dyn std::error::Error>> {
+) -> Result<Confirmation, Box<dyn std::error::Error>> {
     use manyfw_core::transaction::{
-        ConfirmationToken, LinuxClock, OsTokenSource, TransactionError, TransactionRunner,
-        TransactionStore,
+        ConfirmationToken, FOREIGN_READMITTED, LinuxClock, OsTokenSource, TransactionError,
+        TransactionRunner, TransactionStore,
     };
     // Privilege and environment refusals come first, before any input is read.
     host.require_apply_ready()?;
@@ -1966,7 +1989,41 @@ fn run_confirm_on<H: command_host::CommandHost>(
         CONFIRM_BUSY_LIMIT,
         CONFIRM_BUSY_INTERVAL,
     );
-    Ok(confirmation_outcome(confirmed)?)
+    let uncertain = confirmation_outcome(confirmed)
+        .map_err(|error| with_readmission_reason(error, &store, transaction_id))?;
+    // Confirmed either way: a record that cannot be read back only loses the
+    // note.
+    let foreign_readmitted = store.load(transaction_id).is_ok_and(|record| {
+        record.is_some_and(|record| {
+            record
+                .progress
+                .iter()
+                .any(|step| step == FOREIGN_READMITTED)
+        })
+    });
+    Ok(Confirmation {
+        uncertain,
+        foreign_readmitted,
+    })
+}
+
+/// `error`, followed by why the changed ruleset was not admitted again when
+/// the transaction's record says so.
+fn with_readmission_reason(
+    error: manyfw_core::transaction::TransactionError,
+    store: &impl manyfw_core::transaction::TransactionStore,
+    transaction_id: &str,
+) -> Box<dyn std::error::Error> {
+    use manyfw_core::transaction::{NOT_READMITTED, TransactionError};
+    if error == TransactionError::OwnershipChanged {
+        let record = store.load(transaction_id).ok().flatten();
+        let reason = record.iter().flat_map(|record| &record.diagnostics).rev();
+        let mut reason = reason.filter(|diagnostic| diagnostic.starts_with(NOT_READMITTED));
+        if let Some(reason) = reason.next() {
+            return format!("{error}; {reason}").into();
+        }
+    }
+    error.into()
 }
 
 fn run_recovery_worker(

@@ -249,9 +249,10 @@ generated traffic).
   every modelled match: protocol, source and destination networks,
   destination ports, input interface names, conntrack state, and destination
   route type (`fib daddr type`, xtables `addrtype --dst-type` without an
-  interface limit). Only literal values are compared: a named set (`@name`),
-  a variable, an expression, or a route type name outside the kernel's set
-  leaves the match opaque. `ip protocol` carries its implied IPv4 dependency
+  interface limit). Only literal values are compared, and the elements of the
+  [named sets the security model lists](../SECURITY.md#foreign-named-sets)
+  (2026-12-25): any other named set (`@name`), a variable, an expression, or a
+  route type name outside the kernel's set leaves the match opaque. `ip protocol` carries its implied IPv4 dependency
   in an inet table. A conntrack-state match in a chain that may run before
   conntrack (PREROUTING or OUTPUT at priority -200 or lower, an unknown
   priority, or an unplaced hook) is opaque. A match outside that set is

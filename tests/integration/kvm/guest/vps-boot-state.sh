@@ -3,11 +3,14 @@
 # Usage: vps-boot-state.sh net|foreign
 #   net      a client network namespace "vpsclient" on a veth pair (the second
 #            remote address, IPv4 and IPv6); before Docker, so that a published
-#            address on it exists when containers start. /etc/mfw-vps/pad adds
-#            an interface first, which shifts later interface indexes.
+#            address on it exists when containers start. /etc/mfw-vps/pad
+#            holds how many interfaces to add first: every later interface
+#            gets an index above that number.
 #            /etc/mfw-vps/dnat-address holds 192.0.2.77 on mfw-addr, which a
 #            confirmed dnat of the harness's SSH needs at every boot.
-#   foreign  a foreign nftables table that ManyFW must preserve, and, with
+#   foreign  a foreign nftables table that ManyFW must preserve; with
+#            /etc/mfw-vps/f2b.nft that table of fail2ban's, so that it is loaded
+#            before the boot restore; and, with
 #            /etc/mfw-vps/iptables, one iptables-nft and one iptables-legacy
 #            rule present when the boot restore runs.
 set -eu
@@ -15,7 +18,11 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 case $1 in
     net)
         if [ -e /etc/mfw-vps/pad ]; then
-            ip link show mfw-pad >/dev/null 2>&1 || ip link add mfw-pad type dummy
+            pad=$(cat /etc/mfw-vps/pad)
+            while [ "$pad" -gt 0 ]; do
+                ip link show "mfw-pad$pad" >/dev/null 2>&1 || ip link add "mfw-pad$pad" type dummy
+                pad=$((pad - 1))
+            done
         fi
         if [ -e /etc/mfw-vps/dnat-address ] && ! ip link show mfw-addr >/dev/null 2>&1; then
             ip link add mfw-addr type dummy
@@ -42,6 +49,9 @@ case $1 in
             nft add chain inet vps_foreign preserved
             nft add rule inet vps_foreign preserved counter comment '"vps-foreign"'
         }
+        if [ -e /etc/mfw-vps/f2b.nft ] && ! nft list table inet f2b-table >/dev/null 2>&1; then
+            nft -f /etc/mfw-vps/f2b.nft
+        fi
         if [ -e /etc/mfw-vps/iptables ]; then
             iptables -C INPUT -p tcp --dport 18099 -j ACCEPT 2>/dev/null \
                 || iptables -A INPUT -p tcp --dport 18099 -j ACCEPT

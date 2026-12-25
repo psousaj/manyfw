@@ -812,6 +812,21 @@ struct Backend {
     read_error: Arc<Mutex<Option<String>>>,
     /// Reason the backend blocks automatic recovery of every record.
     automatic_block: Arc<Mutex<Option<String>>>,
+    /// What `apply` reports other managers' state did.
+    foreign: Arc<Mutex<Option<ForeignMove>>>,
+    /// What `readmits` answers, and what it was asked about.
+    readmitted: Arc<Mutex<Option<bool>>>,
+    checkpoint_error: Arc<Mutex<Option<String>>>,
+    readmissions: Arc<Mutex<Vec<String>>>,
+    /// Seconds the clock moves inside `readmits`.
+    readmission_seconds: Arc<std::sync::atomic::AtomicU64>,
+    /// The state moves again between the batch and the comparison after it.
+    moves_after_apply: Arc<AtomicBool>,
+    /// The state `verify` leaves behind, having only read it.
+    moves_in_verify: Arc<Mutex<Option<String>>>,
+    /// The whole-state restore leaves the state other than the plan's, with
+    /// the owned state as given.
+    restored_beside_a_move: Arc<Mutex<Option<OwnedRollbackState>>>,
 }
 impl Backend {
     fn new() -> Self {
@@ -833,6 +848,14 @@ impl Backend {
             fingerprint_rollback_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             read_error: Arc::new(Mutex::new(None)),
             automatic_block: Arc::new(Mutex::new(None)),
+            checkpoint_error: Arc::default(),
+            foreign: Arc::new(Mutex::new(None)),
+            readmitted: Arc::new(Mutex::new(Some(false))),
+            readmissions: Arc::default(),
+            readmission_seconds: Arc::default(),
+            moves_after_apply: Arc::default(),
+            moves_in_verify: Arc::default(),
+            restored_beside_a_move: Arc::default(),
         }
     }
 }
@@ -872,6 +895,16 @@ impl TransactionBackend for Backend {
             .map_err(|error| TransactionError::RefusedBeforeMutation(Box::new(error)))?;
         self.apply(&record.plan)
     }
+    fn readmits(&self, _: &TransactionPlan, expected: &str) -> Result<bool> {
+        self.readmissions.lock().unwrap().push(expected.into());
+        if let Some(clock) = &self.revalidation_advances {
+            clock.advance(self.readmission_seconds.load(Ordering::Relaxed));
+        }
+        self.readmitted
+            .lock()
+            .unwrap()
+            .ok_or_else(|| TransactionError::Backend("not admitted".into()))
+    }
     fn owned_rollback_state(&self, _: &TransactionRecord) -> Result<Option<OwnedRollbackState>> {
         Ok(*self.owned_state.lock().unwrap())
     }
@@ -896,6 +929,11 @@ impl TransactionBackend for Backend {
         // Operator path through an unverifiable owned state: the whole state
         // returns to `before`, whatever the owned-scope view says.
         self.rollback_calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(owned) = *self.restored_beside_a_move.lock().unwrap() {
+            *self.current.lock().unwrap() = "before and more".into();
+            *self.owned_state.lock().unwrap() = Some(owned);
+            return Ok(());
+        }
         *self.current.lock().unwrap() = "before".into();
         Ok(())
     }
@@ -918,6 +956,9 @@ impl TransactionBackend for Backend {
         Ok(())
     }
     fn checkpoint(&self, _: &TransactionPlan) -> Result<Checkpoint> {
+        if let Some(error) = self.checkpoint_error.lock().unwrap().clone() {
+            return Err(TransactionError::Backend(error));
+        }
         Ok(Checkpoint::new(
             BTreeMap::from([("owned".into(), "old".into())]),
             BTreeSet::from(["foreign".into()]),
@@ -932,13 +973,26 @@ impl TransactionBackend for Backend {
     }
     fn apply(&self, _: &TransactionPlan) -> Result<ApplyReport> {
         self.apply_calls.fetch_add(1, Ordering::Relaxed);
-        *self.current.lock().unwrap() = "after".into();
+        *self.current.lock().unwrap() = if self.moves_after_apply.load(Ordering::Relaxed) {
+            "after and more".into()
+        } else {
+            "after".into()
+        };
         Ok(ApplyReport {
             complete: !self.partial.load(Ordering::Relaxed),
             ownership_fingerprint: "after".into(),
+            foreign: self
+                .foreign
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(ForeignMove::Unchanged),
         })
     }
     fn verify(&self, _: &TransactionPlan) -> Result<()> {
+        if let Some(moved) = self.moves_in_verify.lock().unwrap().clone() {
+            *self.current.lock().unwrap() = moved;
+        }
         Ok(())
     }
     fn rollback(&self, _: &Checkpoint) -> Result<()> {
@@ -983,6 +1037,242 @@ fn plan(id: &str) -> TransactionPlan {
         preconditions: vec!["capability".into()],
         ownership_fingerprint: "before".into(),
         deadline_seconds: 100,
+    }
+}
+
+/// A state that moved only in what the backend tolerates, and that admits the
+/// plan again, does not stop Apply or `confirm`; anything else does what it
+/// did before (audit M2).
+#[test]
+fn a_moved_state_proceeds_only_when_the_backend_readmits_it() {
+    for (answer, proceeds) in [(Some(true), true), (Some(false), false), (None, false)] {
+        // Between the plan's fingerprint and the commit, after the batch, and
+        // before `confirm`.
+        for moment in ["before", "after", "confirm"] {
+            let store = Arc::new(MemoryStore::default());
+            let backend = Backend::new();
+            *backend.readmitted.lock().unwrap() = answer;
+            if moment == "before" {
+                *backend.current.lock().unwrap() = "before and more".into();
+            }
+            backend
+                .moves_after_apply
+                .store(moment == "after", Ordering::Relaxed);
+            let runner = TransactionRunner::new(
+                backend.clone(),
+                store.clone(),
+                TestClock::at(1),
+                TestTokens,
+            );
+            let outcome = runner.start(plan("tx")).and_then(|token| {
+                if moment == "confirm" {
+                    *backend.current.lock().unwrap() = "after and more".into();
+                }
+                runner.confirm("tx", &token)
+            });
+            let state = store.load("tx").unwrap().unwrap().state;
+            assert_eq!(
+                outcome.is_ok(),
+                proceeds,
+                "{moment} {answer:?}: {outcome:?}"
+            );
+            assert_eq!(
+                state == TransactionState::Confirmed,
+                proceeds,
+                "{moment} {answer:?}: {state:?}"
+            );
+            // What moved while the change was pending and was admitted
+            // again is noted; a move before it was applied is not.
+            let progress = store.load("tx").unwrap().unwrap().progress;
+            assert_eq!(
+                progress
+                    .iter()
+                    .filter(|step| *step == FOREIGN_READMITTED)
+                    .count(),
+                usize::from(proceeds && moment != "before"),
+                "{moment} {answer:?}: {progress:?}"
+            );
+            // An admission that could not be made says why, beside the
+            // error that keeps its meaning.
+            let diagnostics = store.load("tx").unwrap().unwrap().diagnostics;
+            let reason = format!("{NOT_READMITTED}backend: not admitted");
+            assert_eq!(
+                diagnostics.contains(&reason),
+                answer.is_none(),
+                "{moment} {answer:?}: {diagnostics:?}"
+            );
+            if !proceeds {
+                assert_eq!(outcome, Err(TransactionError::OwnershipChanged), "{moment}");
+            }
+            let asked = backend.readmissions.lock().unwrap().clone();
+            let expected = if moment == "before" {
+                "before"
+            } else {
+                "after"
+            };
+            assert_eq!(
+                asked.first().map(String::as_str),
+                Some(expected),
+                "{moment}"
+            );
+        }
+    }
+}
+
+/// A checkpoint that could not admit the changed state again ends as the
+/// same change does at the other gates, with why; any other failure of it
+/// stays itself.
+#[test]
+fn a_checkpoint_that_is_not_readmitted_says_why() {
+    let readmission = format!("{NOT_READMITTED}backend: not admitted");
+    for (failure, ends) in [
+        (readmission.as_str(), TransactionError::OwnershipChanged),
+        ("nft failed", TransactionError::Backend("nft failed".into())),
+    ] {
+        let store = Arc::new(MemoryStore::default());
+        let backend = Backend::new();
+        *backend.checkpoint_error.lock().unwrap() = Some(failure.into());
+        let runner =
+            TransactionRunner::new(backend.clone(), store.clone(), TestClock::at(1), TestTokens);
+        assert_eq!(runner.start(plan("tx")).map(|_| ()), Err(ends.clone()));
+        assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 0);
+        let record = store.load("tx").unwrap().unwrap();
+        assert_eq!(record.state, TransactionState::Failure);
+        assert_eq!(
+            record.diagnostics.contains(&readmission),
+            ends == TransactionError::OwnershipChanged,
+            "{:?}",
+            record.diagnostics
+        );
+        assert_eq!(record.diagnostics.last(), Some(&ends.to_string()));
+    }
+}
+
+/// What moved while the applied rules were being verified was compared with
+/// nothing yet: it is admitted like any later move, and never becomes the
+/// state `confirm` expects.
+#[test]
+fn a_state_that_moved_during_verify_is_judged_not_recorded() {
+    for answer in [Some(true), Some(false), None] {
+        let store = Arc::new(MemoryStore::default());
+        let backend = Backend::new();
+        *backend.readmitted.lock().unwrap() = answer;
+        *backend.moves_in_verify.lock().unwrap() = Some("after and more".into());
+        *backend.owned_state.lock().unwrap() = Some(OwnedRollbackState::AsApplied);
+        let runner =
+            TransactionRunner::new(backend.clone(), store.clone(), TestClock::at(1), TestTokens);
+        let started = runner.start(plan("tx"));
+        let record = store.load("tx").unwrap().unwrap();
+        assert_eq!(
+            record.post_apply_fingerprint.as_deref(),
+            Some("after"),
+            "{answer:?}"
+        );
+        assert_eq!(
+            *backend.readmissions.lock().unwrap(),
+            ["after"],
+            "{answer:?}"
+        );
+        if answer == Some(true) {
+            // `confirm` judges the same move again, against the same state.
+            runner.confirm("tx", &started.unwrap()).unwrap();
+            assert_eq!(*backend.readmissions.lock().unwrap(), ["after", "after"]);
+        } else {
+            assert!(started.is_err(), "{answer:?}");
+            assert_eq!(record.state, TransactionState::RolledBack, "{answer:?}");
+        }
+    }
+}
+
+/// What the backend says moved across the change itself never becomes what
+/// `confirm` expects unless it was admitted (audit 2, M1).
+#[test]
+fn a_foreign_move_across_the_change_rolls_back_unless_admitted() {
+    let why = || "allow rule ssh conflicts".to_owned();
+    for (moved, proceeds) in [
+        (ForeignMove::Unchanged, true),
+        (ForeignMove::Readmitted, true),
+        (ForeignMove::Changed(None), false),
+        (ForeignMove::Changed(Some(why())), false),
+    ] {
+        let store = Arc::new(MemoryStore::default());
+        let backend = Backend::new();
+        *backend.foreign.lock().unwrap() = Some(moved.clone());
+        *backend.owned_state.lock().unwrap() = Some(OwnedRollbackState::AsApplied);
+        let runner =
+            TransactionRunner::new(backend.clone(), store.clone(), TestClock::at(1), TestTokens);
+        let started = runner.start(plan("tx"));
+        let record = store.load("tx").unwrap().unwrap();
+        assert_eq!(started.is_ok(), proceeds, "{moved:?}");
+        assert_eq!(
+            record.state == TransactionState::RolledBack,
+            !proceeds,
+            "{moved:?}: {:?}",
+            record.state
+        );
+        assert_eq!(
+            record.progress.contains(&FOREIGN_READMITTED.to_owned()),
+            moved == ForeignMove::Readmitted,
+            "{moved:?}"
+        );
+        assert_eq!(
+            record
+                .diagnostics
+                .contains(&format!("{NOT_READMITTED}{}", why())),
+            moved == ForeignMove::Changed(Some(why())),
+            "{moved:?}: {:?}",
+            record.diagnostics
+        );
+    }
+}
+
+/// The admission at `confirm` runs inside the deadline.
+#[test]
+fn a_readmission_that_outlasts_the_deadline_rolls_back() {
+    let store = Arc::new(MemoryStore::default());
+    let clock = SharedClock::at(1);
+    let mut backend = Backend::new();
+    backend.revalidation_advances = Some(clock.clone());
+    *backend.readmitted.lock().unwrap() = Some(true);
+    let runner = TransactionRunner::new(backend.clone(), store.clone(), clock, TestTokens);
+    let token = runner.start(plan("tx")).unwrap();
+    // Recovery goes by the owned state, which the moved elements leave alone.
+    *backend.owned_state.lock().unwrap() = Some(OwnedRollbackState::AsApplied);
+    backend.readmission_seconds.store(200, Ordering::Relaxed);
+    *backend.current.lock().unwrap() = "after and more".into();
+    assert_eq!(runner.confirm("tx", &token), Err(TransactionError::Expired));
+    assert_ne!(
+        store.load("tx").unwrap().unwrap().state,
+        TransactionState::Confirmed
+    );
+}
+
+/// An operator's rollback of an unverifiable owned state goes by the whole
+/// state. Set elements admitted since the plan leave it other than the plan's
+/// after a restore that worked: the owned state says that it did.
+#[test]
+fn a_restore_that_left_the_owned_state_at_the_checkpoint_is_a_rollback() {
+    for (after, restored) in [
+        (OwnedRollbackState::AtCheckpoint, true),
+        (OwnedRollbackState::AsApplied, false),
+        (OwnedRollbackState::Changed, false),
+        (OwnedRollbackState::Unsupported, false),
+    ] {
+        let store = Arc::new(MemoryStore::default());
+        let backend = Backend::new();
+        let runner =
+            TransactionRunner::new(backend.clone(), store.clone(), TestClock::at(1), TestTokens);
+        runner.start(plan("tx")).unwrap();
+        *backend.owned_state.lock().unwrap() = Some(OwnedRollbackState::Unsupported);
+        *backend.restored_beside_a_move.lock().unwrap() = Some(after);
+        let outcome = runner.rollback_by_operator("tx");
+        let state = store.load("tx").unwrap().unwrap().state;
+        assert_eq!(outcome.is_ok(), restored, "{after:?}: {outcome:?}");
+        assert_eq!(
+            state == TransactionState::RolledBack,
+            restored,
+            "{after:?}: {state:?}"
+        );
     }
 }
 

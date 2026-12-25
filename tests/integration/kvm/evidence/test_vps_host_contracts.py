@@ -83,6 +83,49 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(sorted(bodies), plan.all_scenarios())
         self.assertLessEqual(set(plan.OPTIONAL), set(bodies))
 
+    def test_every_ordering_check_has_a_baseline_of_the_same_scenario(self):
+        functions = {}
+        for path in LIBRARIES:
+            text = path.read_text(encoding="utf-8")
+            for match in re.finditer(r"(?m)^([a-z0-9_]+)\(\) \{\n(.*?)^\}\n", text, re.DOTALL):
+                functions[match.group(1)] = re.sub(r"(?m)^\s*#.*$", "", match.group(2))
+
+        def calls(body, names):
+            found = [match.start() for name in names
+                     for match in re.finditer(rf"(?<![\w-]){name}(?![\w-])", body)]
+            return min(found, default=None)
+
+        checks = {"expect_no_manyfw_ordering_cycle"}
+        while True:
+            callers = {name for name, body in functions.items()
+                       if not name.startswith("scenario_") and calls(body, checks) is not None}
+            if callers <= checks:
+                break
+            checks |= callers
+        self.assertIn("expect_boot_order", checks)
+
+        users = []
+        for name, body in functions.items():
+            if not name.startswith("scenario_"):
+                continue
+            used = calls(body, checks)
+            if used is None:
+                continue
+            users.append(name)
+            with self.subTest(name):
+                recorded = calls(body, {"record_ordering_baseline"})
+                self.assertIsNotNone(recorded, "checks the boot order without a baseline")
+                self.assertLess(recorded, used)
+                # The baseline boot has no ManyFW: it is removed, and not
+                # enabled again before the recording.
+                before = body[:recorded]
+                removed = calls(before, {"remove_manyfw"})
+                self.assertIsNotNone(removed, "the baseline boot may have ManyFW")
+                self.assertIsNone(calls(before[removed:], {"reset_manyfw", "enable_manyfw",
+                                                           "confirm_baseline"}))
+        self.assertIn("scenario_manager_ufw_boot_restore_shadowed_allow", users)
+        self.assertIn("scenario_manager_ufw_boot_restore_shadowed_dualstack", users)
+
     def test_every_scenario_records_foreign_state_and_a_check(self):
         helpers = ("ok ", "expect_refused_then_rolled_back", "expect_restored_before_network",
                    "expect_restore_refused", "expect_published_policy",
@@ -101,7 +144,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan.shard_names(),
                          ["core", "boot", "console", "nat", "docker", "docker-nft", "debian",
                           "ufw", "firewalld", "persistent", "iptables-services", "fail2ban",
-                          "openrc", "openrc-nat"])
+                          "fail2ban-pending", "openrc", "openrc-nat"])
         for name, entry in plan.SHARDS.items():
             with self.subTest(name):
                 self.assertEqual(len(entry["scenarios"]), len(set(entry["scenarios"])))
@@ -115,8 +158,12 @@ class PlanTests(unittest.TestCase):
                     # firewalld guest a sound bed for the others.
                     ipv6 = ("manager_ipv6_allow_observed" if name == "persistent"
                             else "manager_ipv6_allow_refused")
-                    extra = (("manager_stock_image_foreign_cycle",)
-                             if name == "firewalld" else ())
+                    extra = {
+                        "firewalld": ("manager_stock_image_foreign_cycle",),
+                        "ufw": ("manager_ufw_boot_restore_shadowed_allow",
+                                "manager_ufw_boot_restore_shadowed_and_unread_refused",
+                                "manager_ufw_boot_restore_shadowed_dualstack"),
+                    }.get(name, ())
                     self.assertEqual(entry["scenarios"], (
                         "manager_enable_without_policy",
                         "manager_boot_ordering_without_policy",
@@ -692,6 +739,8 @@ remove_harness_xtables
     def test_the_cleanup_deletes_no_rule_and_an_unclean_guest_stops_the_shard(self):
         body = shell_function(SUITE_PATH, "cleanup_scenario")
         self.assertIn("remove_harness_xtables || exit 3", body)
+        self.assertIn("ufw allow 22/tcp && ufw --force enable && rm -f /etc/mfw-vps/ufw-disabled' "
+                      "|| exit 3", body)
         self.assertNotRegex(body, r"iptables(-legacy)? -[DFX]")
         runner = shell_function(SUITE_PATH, "run_scenario")
         self.assertRegex(runner, r"== 3")
@@ -755,6 +804,27 @@ class ProvisioningTests(unittest.TestCase):
                       "netfilter-persistent save\n", script)
         self.assertFalse([c for c in calls
                           if c.startswith(("enable", "reenable")) and "netfilter" in c], calls)
+
+class ShiftedIfindexTests(unittest.TestCase):
+    def test_the_boot_state_takes_every_index_up_to_the_old_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            (base / "etc").mkdir()
+            (base / "etc" / "pad").write_text("6\n")
+            log = base / "log"
+            path = stub_path(directory, {
+                "ip": f'echo "$*" >>{log}\ncase "$*" in "link show "*) exit 1 ;; '
+                      '"netns list") echo vpsclient ;; esac',
+            }, real=("cat", "grep"))
+            script = (KVM / "guest" / "vps-boot-state.sh").read_text()
+            script = script.replace("/etc/mfw-vps/", f"{base}/etc/").replace(
+                "PATH=/usr/sbin:/usr/bin:/sbin:/bin\n", f"PATH={path}\n")
+            run = subprocess.run(["/bin/sh", "-c", script, "sh", "net"],
+                                 capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            added = [c for c in log.read_text().splitlines() if c.startswith("link add ")]
+        self.assertEqual(added, [f"link add mfw-pad{n} type dummy" for n in range(6, 0, -1)])
+
 
 class AlmaProvisioningTests(unittest.TestCase):
     def test_the_real_units_load_the_saved_rules_and_stay_the_packaged_ones(self):
@@ -872,23 +942,524 @@ class ForeignInputTests(unittest.TestCase):
     def test_an_unreadable_listing_is_no_answer(self):
         self.assertNotIn(self.run_tool("holds", "203.0.113.9", listing={"x": 1}).returncode, (0, 2))
 
+    def test_only_an_accepting_filter_table_without_rules_is_empty(self):
+        def table(family, policy="accept", *extra):
+            return [{"table": {"family": family, "name": "filter"}},
+                    {"chain": {"family": family, "table": "filter", "name": "INPUT",
+                               "hook": "input", "prio": 0, "policy": policy}}, *extra]
+        rule = {"rule": {"family": "ip", "table": "filter", "chain": "INPUT", "expr": []}}
+        chain = {"chain": {"family": "ip", "table": "filter", "name": "f2b-sshd"}}
+        held = {"set": {"family": "ip", "table": "filter", "name": "s"}}
+        for name, entries, expected in (
+            ("empty", table("ip"), "ip\n"),
+            ("both", table("ip") + table("ip6"), "ip\nip6\n"),
+            ("a rule", table("ip", "accept", rule) + table("ip6"), "ip6\n"),
+            ("a chain of its own", table("ip", "accept", chain), ""),
+            ("a set", table("ip", "accept", held), ""),
+            ("drops by default", table("ip", "drop"), ""),
+            ("none", [{"table": {"family": "inet", "name": "filter"}}], ""),
+        ):
+            with self.subTest(name):
+                result = self.run_tool("empty-filters", listing={"nftables": entries})
+                self.assertEqual((result.returncode, result.stdout), (0, expected), result.stderr)
+
+    def test_the_empty_filter_is_dropped_before_the_boot_scenario_takes_its_state(self):
+        body = scenario_bodies()["fail2ban_boot_restore_shadowed_allow"]
+        self.assertLess(body.index("fail2ban_drop_empty_filter"), body.index("foreign_begin reboot"))
+        listing = {"nftables": [{"table": {"family": "ip", "name": "filter"}}]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "ruleset.json"
+            path.write_text(json.dumps(listing))
+            result = bash(f"""source {KVM / 'lib' / 'vps-fail2ban.sh'}
+scenario_dir={directory}
+KVM_DIR={KVM}
+die() {{ echo "$*" >&2; exit 1; }}
+note() {{ :; }}
+groot() {{ case "$*" in *"list ruleset") cat {path} ;; *) echo "$*" >>{directory}/calls ;; esac; }}
+fail2ban_drop_empty_filter""")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((pathlib.Path(directory) / "calls").read_text(),
+                             "/usr/sbin/nft delete table ip filter\n")
+
 
 class Fail2banRefusalTests(unittest.TestCase):
-    def test_only_a_documented_refusal_is_accepted(self):
-        for diagnostic, passes in (
-            ("planner refused: allow rule vps-anywhere may conflict with inet/f2b-table", True),
-            ("planner refused: the foreign ruleset holds statements this analysis cannot read (x)",
-             True),
-            ("planner refused: allow rule other conflicts with inet/f2b-table", False),
-            ("planner refused: allow rule vps-anywhere conflicts with x; Ownership { x }", False),
-            ("planner refused: docker is absent", False),
-        ):
-            with self.subTest(diagnostic):
-                result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
+    """What the fail2ban scenarios accept as a refusal of an Apply."""
+
+    def passes(self, call):
+        return bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
 source {KVM / 'lib' / 'vps-fail2ban.sh'}
-fail2ban_refusal '{diagnostic}' vps-anywhere
+{call}
+""").returncode == 0
+
+    def test_the_default_action_must_name_a_definite_conflict_and_the_banned_address(self):
+        note = "(source address in set addr-set-sshd, for example 203.0.113.9)"
+        definite = "planner refused: allow rule vps-anywhere conflicts with foreign rule x"
+        for action, diagnostic, passes in (
+            ("default", f"{definite} {note}", True),
+            ("default", definite, False),
+            ("default", f"{definite.replace('conflicts', 'may conflict')} {note}", False),
+            ("default", f"{definite} {note.replace('203.0.113.9', '203.0.113.8')}", False),
+            ("iptables-multiport", "planner refused: allow rule vps-anywhere may conflict with x", True),
+        ):
+            with self.subTest((action, diagnostic)):
+                self.assertEqual(self.passes(f"""die() {{ exit 1; }}
+F2B_ACTION={action}
+fail2ban_definite '{diagnostic}'"""), passes)
+
+
+class ShadowedRestoreTests(unittest.TestCase):
+    """The helpers that read a restore beside shadowed allows, in the product's format."""
+
+    finding = ("allow rule vps-anywhere conflicts with foreign rule table f2b-table chain "
+               "f2b-chain handle 3 (source address in set addr-set-sshd, for example 203.0.113.9); "
+               "resolve the foreign rule in its owning tool before applying")
+    warning = ("foreign rules drop or reject traffic that these allow rules accept: vps-anywhere. "
+               "The policy was restored, so those allows are not fully effective while the foreign "
+               "rules stand; `manyfw status` names each")
+
+    def record(self, **changed):
+        record = {"status": "restored", "transaction_id": "tx", "boot_id": "b", "unix_time": 1,
+                  "detail": f"recreated inet manyfw from the confirmed policy; WARNING: {self.warning}",
+                  "confirmation_head": 1,
+                  "shadowed_allows": [{"rule": "vps-anywhere", "finding": self.finding}]}
+        record.update(changed)
+        return {key: value for key, value in record.items() if value is not None}
+
+    def run_helper(self, record, journal, call):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            (base / "boot-restore.json").write_text(json.dumps(record))
+            (base / "journal").write_text(journal)
+            return bash(f"""source {KVM / 'lib' / 'vps-common.sh'}
+source {KVM / 'lib' / 'vps-boot.sh'}
+scenario_dir={directory}
+die() {{ echo "$*" >&2; exit 1; }}
+ok() {{ :; }}
+note() {{ :; }}
+groot() {{ cat {directory}/journal; }}
+{call}
 """)
+
+    def test_the_record_its_detail_and_the_journal_must_all_name_the_shadowed_allow(self):
+        journal = f"WARNING: {self.warning}\n"
+        note = "(source address in set addr-set-sshd, for example 203.0.113.9)"
+        other = {"rule": "other", "finding": "allow rule other conflicts with x"}
+        ours = {"rule": "vps-anywhere", "finding": self.finding}
+        for name, record, text, passes in (
+            ("as recorded", self.record(), journal, True),
+            ("no field", self.record(shadowed_allows=None), journal, False),
+            ("another allow too", self.record(shadowed_allows=[other, ours]), journal, False),
+            ("another finding",
+             self.record(shadowed_allows=[{"rule": "vps-anywhere", "finding": "x"}]), journal, False),
+            ("detail without warning", self.record(detail="recreated inet manyfw"), journal, False),
+            ("silent journal", self.record(), "restored\n", False),
+            ("journal of another allow", self.record(), journal.replace("vps-anywhere", "x"), False),
+        ):
+            with self.subTest(name):
+                result = self.run_helper(record, text,
+                                         f"expect_restore_warning vps-anywhere '{note}'")
                 self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_a_restore_with_nothing_shadowed_records_and_warns_nothing(self):
+        clear = self.record(shadowed_allows=None, detail="recreated inet manyfw")
+        for name, record, passes in (
+            ("clear", clear, True),
+            ("an allow recorded", dict(clear, shadowed_allows=[]), False),
+            ("warned", self.record(shadowed_allows=None), False),
+        ):
+            with self.subTest(name):
+                result = self.run_helper(record, "", "expect_no_restore_warning")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_status_beside_a_shadow_says_what_the_next_boot_would_do(self):
+        refused = "Apply would refuse the confirmed plan now: " + self.finding
+        line = "on the rules loaded now, the next boot's restore "
+        warns = line + ("would restore the policy with a warning, since only drops or rejects "
+                        "of allowed traffic stand in the way")
+        refuses = line + "would refuse to restore it"
+        for name, extra, call, passes in (
+            ("warns", [warns], "expect_status_shadowed shadowed 'allow rule '", True),
+            ("refuses", [refuses], "expect_status_shadowed shadowed 'allow rule '", False),
+            ("no line", [], "expect_status_shadowed shadowed 'allow rule '", False),
+            ("unread", [refuses], 'status unread; expect_next_boot "$NEXT_BOOT_REFUSES"', True),
+            ("unread with a reason", [refuses + ": unread statements"],
+             'status unread; expect_next_boot "$NEXT_BOOT_REFUSES"', True),
+            ("unread warned", [warns], 'status unread; expect_next_boot "$NEXT_BOOT_REFUSES"',
+             False),
+        ):
+            report = {"overall": "degraded", "owned_table": {"state": "in_sync"},
+                      "conflicts": {"state": "refused", "details": [refused, *extra]}}
+            with self.subTest(name):
+                result = self.run_helper({}, json.dumps(report), f"""
+groot() {{ cat "$scenario_dir/journal"; return 1; }}
+{call}""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_after_the_foreign_rule_status_is_healthy_and_keeps_the_boot_state(self):
+        def report(overall, conflicts, restore, detail=f"at boot: {self.finding}"):
+            return {"overall": overall, "conflicts": {"state": conflicts},
+                    "boot_restore": {"state": restore, "details": [detail]}}
+        kept = "restored_with_shadowed_allows"
+        for name, status, code, passes in (
+            ("healthy and kept", report("healthy", "clear", kept), 0, True),
+            ("degraded", report("degraded", "clear", kept), 1, False),
+            ("state dropped", report("healthy", "clear", "restored"), 0, False),
+            ("still refused", report("healthy", "refused", kept), 0, False),
+            ("findings dropped", report("healthy", "clear", kept, "last recorded"), 0, False),
+        ):
+            with self.subTest(name):
+                result = self.run_helper({}, json.dumps(status), f"""
+groot() {{ cat "$scenario_dir/journal"; return {code}; }}
+expect_healthy_after_shadow removed""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_a_staged_bundle_keeps_its_name_and_a_policy_gets_toml(self):
+        for name, path in (("any", "/var/tmp/vps-any.toml"),
+                           ("planned-any.json", "/var/tmp/vps-planned-any.json")):
+            with self.subTest(name):
+                result = bash(f"""{shell_function(KVM / 'lib' / 'vps-common.sh', 'session')}
+PRIV=sudo GUEST_USER=u G=/g
+groot() {{ printf '%s\n' "$@"; }}
+session apply {name} 60
+""")
+                self.assertIn(path, result.stdout.split(), result.stderr)
+
+
+class UfwStateTests(unittest.TestCase):
+    """The test bed of the scenario that enables UFW after the Apply."""
+
+    def run_library(self, directory, call, stubs):
+        return bash(f"""source {KVM / 'lib' / 'vps-common.sh'}
+source {KVM / 'lib' / 'vps-manager.sh'}
+scenario_dir={directory}
+die() {{ echo "$*" >&2; exit 1; }}
+reboot_guest() {{ :; }}
+groot() {{
+{stubs}
+}}
+{call}
+""")
+
+    def test_an_enabled_ufw_must_drop_by_default_in_both_families(self):
+        def chain(policy):
+            return f"type filter hook input priority filter; policy {policy};"
+        for name, ip, ip6, passes in (("both drop", "drop", "drop", True),
+                                      ("IPv4 accepts", "accept", "drop", False),
+                                      ("IPv6 accepts", "drop", "accept", False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                result = self.run_library(directory, "ufw_activate", f"""
+case "$*" in
+    *"chain ip filter"*) echo '{chain(ip)}' ;;
+    *"chain ip6 filter"*) echo '{chain(ip6)}' ;;
+esac""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_a_disabled_ufw_must_leave_no_filter_table(self):
+        for name, status, table, passes in (
+            ("gone", "inactive", "table inet vps_foreign", True),
+            ("still active", "active", "table inet vps_foreign", False),
+            ("IPv4 table left", "inactive", "table ip filter", False),
+            ("IPv6 table left", "inactive", "table ip6 filter", False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                result = self.run_library(directory, "ufw_deactivate", f"""
+case "$*" in
+    "ufw status") echo 'Status: {status}' ;;
+    *"list tables") echo '{table}' ;;
+esac""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+
+class ConfirmationWindowTests(unittest.TestCase):
+    """What the fail2ban scenario does while a confirmation is pending."""
+
+    def run_library(self, directory, call, stubs=""):
+        return bash(f"""source {KVM / 'lib' / 'vps-common.sh'}
+source {KVM / 'lib' / 'vps-fail2ban.sh'}
+scenario_dir={directory}
+KVM_DIR={KVM}
+die() {{ echo "$*" >&2; exit 1; }}
+note() {{ :; }}
+{stubs}
+{call}
+""")
+
+    def test_the_time_an_element_has_left_is_read_from_the_listing(self):
+        listing = {"nftables": [{"metainfo": {"version": "1.0.9"}}, {"set": {
+            "family": "inet", "name": "banned", "table": "vps_timeout", "type": "ipv4_addr",
+            "flags": ["timeout"],
+            "elem": [{"elem": {"val": "203.0.113.50", "timeout": 3600, "expires": 3590}}]}}]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "set.json"
+            path.write_text(json.dumps(listing))
+            stubs = f"groot() {{ cat {path}; }}"
+            self.assertEqual(self.run_library(directory, "timed_expires", stubs).stdout, "3590\n")
+            for since, passes in ((3593, True), (3592, False), (3590, False)):
+                with self.subTest(since):
+                    result = self.run_library(directory, f"timed_ticked {since}", stubs)
+                    self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_a_window_changes_no_foreign_state_at_apply_or_confirm(self):
+        for name, moved, passes in (("untouched", "", True), ("apply", "apply", False),
+                                    ("confirm", "confirm", False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                result = self.run_library(directory, f"""
+echo start >"$scenario_dir/state"
+snapshot_foreign() {{ cp "$scenario_dir/state" "$1"; }}
+apply_policy() {{ [[ {moved or 'none'} != apply ]] || echo moved >"$scenario_dir/state"; }}
+change() {{ echo banned >"$scenario_dir/state"; }}
+confirm_new() {{ [[ {moved or 'none'} != confirm ]] || echo moved >"$scenario_dir/state"; }}
+fail2ban_window w harness change""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_a_ban_and_an_unban_wait_for_the_address_they_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_library(directory, """fail2ban_ban 198.51.100.23
+fail2ban_unban""", stubs="""groot() { echo "$*" >>"$scenario_dir/calls"; }
+wait_until() { shift 2; echo "$*" >>"$scenario_dir/calls"; }""")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((pathlib.Path(directory) / "calls").read_text().splitlines(), [
+                "fail2ban-client set sshd banip 198.51.100.23",
+                "fail2ban_holds 198.51.100.23",
+                "fail2ban-client set sshd unbanip 203.0.113.9",
+                "fail2ban_released 203.0.113.9",
+            ])
+
+
+class PendingBanTests(unittest.TestCase):
+    """Bans that add rules, chains or tables while a confirmation is pending."""
+
+    # `nft -s list table ip filter` as fail2ban 1.0.2 left it in run 51746310523.
+    filter_table = """table ip filter {{
+\tchain f2b-sshd {{
+{rejects}\t\tcounter return
+\t}}
+
+\tchain INPUT {{
+\t\ttype filter hook input priority filter; policy accept;
+\t\tip protocol tcp tcp dport 22 counter {jump}
+\t}}
+}}"""
+
+    def library(self, directory, call, stubs=""):
+        return bash(f"""source {KVM / 'lib' / 'vps-common.sh'}
+source {KVM / 'lib' / 'vps-manager.sh'}
+source {KVM / 'lib' / 'vps-fail2ban.sh'}
+scenario_dir={directory}
+KVM_DIR={KVM}
+die() {{ echo "$*" >&2; exit 1; }}
+ok() {{ :; }}
+note() {{ :; }}
+{stubs}
+{call}
+""")
+
+    def test_the_iptables_ban_is_a_chain_a_jump_and_a_reject_of_exactly_these(self):
+        def reject(address):
+            return f"\t\tip saddr {address} counter reject\n"
+        first, second = "203.0.113.9", "198.51.100.23"
+        for name, rejects, jump, wanted, passes in (
+            ("first", reject(first), "jump f2b-sshd", '"$F2B_ADDRESS"', True),
+            ("both", reject(first) + reject(second), "jump f2b-sshd",
+             '"$F2B_ADDRESS" "$F2B_SECOND"', True),
+            ("second missing", reject(first), "jump f2b-sshd",
+             '"$F2B_ADDRESS" "$F2B_SECOND"', False),
+            ("second left", reject(first) + reject(second), "jump f2b-sshd",
+             '"$F2B_ADDRESS"', False),
+            ("no jump", reject(first), "accept", '"$F2B_ADDRESS"', False),
+            ("a drop", reject(first).replace("reject", "drop"), "jump f2b-sshd",
+             '"$F2B_ADDRESS"', False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory) / "filter.nft"
+                path.write_text(self.filter_table.format(rejects=rejects, jump=jump))
+                result = self.library(directory, f"expect_f2b_chain {wanted}",
+                                      f"groot() {{ cat {path}; }}")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_a_table_the_ban_should_create_must_be_absent_before(self):
+        for name, tables, passes in (("absent", "table inet vps_foreign", True),
+                                     ("present", "table inet f2b-table", False),
+                                     ("another family", "table ip f2b-table", True)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                result = self.library(directory, "expect_no_table inet f2b-table",
+                                      f"groot() {{ echo '{tables}'; }}")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_a_rollback_must_be_complete_and_leave_the_foreign_rules(self):
+        for name, status, diagnostic, moved, passes in (
+            ("rolled back", "1", "ownership changed outside the transaction", False, True),
+            ("confirmed", "0", "ownership changed outside the transaction", False, False),
+            ("deadline", "1", "confirmation deadline has expired", False, False),
+            ("foreign touched", "1", "ownership changed outside the transaction", True, False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                base = pathlib.Path(directory)
+                (base / "w-confirm.rc").write_text(status + "\n")
+                (base / "w-confirm.err").write_text(
+                    json.dumps({"status": "error", "diagnostic": diagnostic}) + "\n")
+                (base / "w-changed.json").write_text("changed\n")
+                after = "other" if moved else "changed"
+                result = self.library(directory, "APPLY_ID=tx; fail2ban_rolled_back w previous", f"""
+wait_state() {{ :; }}
+snapshot_foreign() {{ echo {after} >"$1"; }}
+owned_table() {{ :; }}
+expect_same_owned_table() {{ :; }}
+expect_healthy() {{ :; }}
+expect_status() {{ :; }}
+vm_ssh() {{ :; }}""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def run_scenario(self, name, diagnostic, verdict="accepted"):
+        with tempfile.TemporaryDirectory() as directory:
+            return self.library(directory, f"scenario_{name}", f"""
+for f in fail2ban_clean fail2ban_pending_start fail2ban_window fail2ban_confirmed \\
+    fail2ban_unban expect_no_table expect_f2b_table expect_f2b_chain foreign_begin \\
+    stage_policy confirm_baseline owned_table expect_healthy; do
+    eval "$f() {{ :; }}"
+done
+policy_allow() {{ :; }}
+groot() {{ :; }}
+BASELINE_ID=previous
+fail2ban_rolled_back() {{ F2B_DIAGNOSTIC='{diagnostic}'; }}
+fail2ban_dry() {{ F2B_VERDICT={verdict}; F2B_DIAGNOSTIC=; }}""")
+
+    def test_a_reaching_ban_and_the_control_are_told_apart_by_their_refusals(self):
+        foreign = "ownership changed outside the transaction"
+        reached = (f"{foreign}; the changed ruleset was not admitted again: backend: "
+                   "allow rule vps-anywhere conflicts with foreign rule x")
+        for name, scenario, diagnostic, verdict, passes in (
+            ("reached", "fail2ban_pending_ban_reaches_allow", reached, "accepted", True),
+            ("rolled back unjudged", "fail2ban_pending_ban_reaches_allow", foreign,
+             "accepted", False),
+            ("control", "fail2ban_pending_foreign_accept", foreign, "accepted", True),
+            ("control judged", "fail2ban_pending_foreign_accept", reached, "accepted", False),
+            ("control not admitted", "fail2ban_pending_foreign_accept", foreign, "refused", False),
+        ):
+            with self.subTest(name):
+                result = self.run_scenario(scenario, diagnostic, verdict)
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+
+def closed_ssh(listener="0.0.0.0:2222", family="IPv4", port=2222):
+    """The product's line for one listener (`status/ssh.rs`)."""
+    return (f"SSH listens on {listener}, and the confirmed policy blocks new {family} connections "
+            "from every source to it while it is loaded, now and after a reboot: to reach SSH "
+            f"there, apply a policy that allows TCP port {port}")
+
+
+class ClosedSshPortTests(unittest.TestCase):
+    """What the boot shard reads of `status` beside an SSH listener it closes."""
+
+    closed = {"state": "closed_by_policy", "details": [closed_ssh()]}
+
+    def library(self, directory, call, stubs=""):
+        return bash(f"""source {KVM / 'lib' / 'vps-common.sh'}
+source {KVM / 'lib' / 'vps-boot.sh'}
+scenario_dir={directory}
+G=/g
+die() {{ echo "$*" >&2; exit 1; }}
+{stubs}
+{call}
+""")
+
+    def test_the_item_is_exactly_that_of_the_closed_listener_or_none(self):
+        closed = self.closed
+        for name, item, wanted, noted in (
+            ("closed", closed, "2222", True),
+            ("closed, expected none", closed, "none", False),
+            ("another port", closed, "2200", False),
+            ("22 too", {**closed, "details": [closed_ssh(),
+                                              closed_ssh("0.0.0.0:22", port=22)]}, "2222", False),
+            ("22 over IPv6 too", {**closed, "details": [
+                closed_ssh(), closed_ssh("[::]:22", "IPv6", 22)]}, "2222", False),
+            ("another family", {**closed, "details": [closed_ssh(family="IPv6")]}, "2222", False),
+            ("another state", {**closed, "state": "unknown"}, "2222", False),
+            ("none", {"state": "none"}, "none", True),
+            ("none, expected closed", {"state": "none"}, "2222", False),
+            ("none with details", {"state": "none", "details": []}, "none", False),
+            ("unknown", {"state": "unknown", "details": ["x"]}, "none", False),
+            ("no item", None, "none", False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory) / "status.json"
+                path.write_text(json.dumps({} if item is None else {"ssh_access": item}))
+                result = self.library(directory, f"ssh_port_noted {wanted} {path}")
+                self.assertEqual(result.returncode, 0 if noted else 1, result.stderr)
+
+    def test_a_closed_listener_must_be_an_sshd_dropped_and_noted(self):
+        sshd = 'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=9,fd=3))'
+        only_init = 'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("systemd",pid=1,fd=3))'
+        for name, listener, client, item, passes in (
+            ("as required", sshd, "echo timed out; return 1", self.closed, True),
+            ("held by init only", only_init, "echo timed out; return 1", self.closed, False),
+            ("admitted", sshd, "return 0", self.closed, False),
+            ("refused, not dropped", sshd, "echo refused; return 1", self.closed, False),
+            ("nothing said", sshd, "echo timed out; return 1", {"state": "none"}, False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory) / "report.json"
+                path.write_text(json.dumps({"ssh_access": item}))
+                result = self.library(directory, "expect_closed_ssh_listener x", f"""
+ok() {{ :; }}
+vm_ssh() {{ :; }}
+expect_healthy() {{ STATUS_FILE={path}; }}
+groot() {{
+    case "$*" in
+        "ss "*) echo '{listener}' ;;
+        "ip netns exec "*) {client} ;;
+    esac
+}}""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_the_socket_keeps_its_marker_until_it_is_restored(self):
+        for name, restart, passes in (("restarted", "true", True), ("failed", "false", False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                base = pathlib.Path(directory)
+                (base / "marker").touch()
+                (base / "dropin").touch()
+                path = stub_path(directory, {
+                    "systemctl": f'echo "$*" >>{base}/calls\n'
+                                 f'[ "$1 $2" != "restart ssh.socket" ] || {restart}',
+                }, real=("rm",))
+                result = self.library(directory, "ssh_socket_restore", f"""
+SSH_SOCKET_DROPIN={base}/dropin SSH_SOCKET_MARKER={base}/marker
+groot() {{ PATH={path} /bin/sh -c "$3"; }}""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+                self.assertFalse((base / "dropin").exists())
+                self.assertEqual((base / "marker").exists(), not passes)
+                calls = (base / "calls").read_text().splitlines()
+                self.assertEqual(calls[:3], ["daemon-reload", "stop ssh.service",
+                                             "restart ssh.socket"])
+                # Port 22 is not left without a server.
+                self.assertEqual("start ssh.service" in calls, not passes)
+
+    def test_the_cleanup_restores_the_socket_or_stops_the_shard(self):
+        body = shell_function(SUITE_PATH, "cleanup_scenario")
+        self.assertIn('if groot test -e "$SSH_SOCKET_MARKER"; then\n'
+                      "        ssh_socket_restore && wait_ssh || exit 3", body)
+
+    def test_the_probe_reads_the_greeting_it_is_told_to_expect(self):
+        for greeting, prefix, passes in ((b"ok", (), True), (b"SSH-2.0-x\r\n", ("SSH-",), True),
+                                         (b"SSH-2.0-x\r\n", (), False), (b"ok", ("SSH-",), False)):
+            with self.subTest((greeting, prefix)), socket.socket() as server:
+                server.bind(("127.0.0.1", 0))
+                server.listen()
+                server.settimeout(10)
+
+                def serve():
+                    connection, _ = server.accept()
+                    with connection:
+                        connection.sendall(greeting)
+
+                thread = threading.Thread(target=serve)
+                thread.start()
+                result = subprocess.run(
+                    [sys.executable, "-I", str(KVM / "guest" / "vps-connect.py"), "127.0.0.1",
+                     "127.0.0.1", str(server.getsockname()[1]), *prefix],
+                    capture_output=True, text=True, check=False)
+                thread.join()
+                self.assertEqual(result.returncode == 0, passes, result.stdout)
 
 
 class DiagnosticsTests(unittest.TestCase):
@@ -1176,7 +1747,8 @@ scenario_manager_boot_ordering_without_policy
             self.assertEqual("BEGIN" in result.stdout, passes)
 
     def stock(self, journal, record, state, boot_ids=("enabled", "after"), rc=1,
-              overall="no_confirmed_plan", enable=None, enable_rc=0, before=CYCLE_LINE):
+              overall="no_confirmed_plan", enable=None, enable_rc=0, before=CYCLE_LINE,
+              lost=0):
         """One run of the stock-image scenario against a scripted guest: `before`
         is the journal of the boot before `enable`, `journal` of the one after."""
         with tempfile.TemporaryDirectory() as directory:
@@ -1194,7 +1766,7 @@ scenario_manager_boot_ordering_without_policy
             result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
 scenario_dir={directory} KVM_DIR={KVM}
 remove_manyfw() {{ :; }}; foreign_begin() {{ :; }}; unit_state_checks() {{ :; }}
-reboot_guest() {{ :; }}; expect_no_owned_table() {{ :; }}
+reboot_stock_guest() {{ LOST_BOOTS={lost}; }}; expect_no_owned_table() {{ :; }}
 boot_id() {{ head -n 1 {directory}/boots; sed -i 1d {directory}/boots; }}
 boot_result() {{ cp {directory}/record "$1"; }}
 status() {{ STATUS_FILE={directory}/report; STATUS_RC={rc}; }}
@@ -1252,6 +1824,22 @@ scenario_manager_stock_image_foreign_cycle
         self.assertTrue(self.stock(*arguments, **reported)[0])
         self.assertFalse(self.stock(*arguments, overall="healthy", **reported)[0])
         self.assertFalse(self.stock(*arguments, rc=0, **reported)[0])
+
+    def test_a_boot_without_ssh_may_have_run_the_restore_the_judged_boot_dropped(self):
+        dropped = f"{CYCLE_LINE}\n{DELETED_RESTORE}"
+        reported = {"enable": REPORTED_CYCLE, "enable_rc": 1}
+        for why, record, lost, passes in (
+            ("what enable left", ("pending_next_boot", "enabled"), 1, True),
+            ("a lost boot's restore", ("no_confirmed_plan", "lost"), 1, True),
+            ("no boot was lost", ("no_confirmed_plan", "lost"), 0, False),
+            ("the judged boot's own", ("no_confirmed_plan", "after"), 1, False),
+            ("the boot of enable", ("no_confirmed_plan", "enabled"), 1, False),
+            ("another result", ("restored", "lost"), 1, False),
+        ):
+            with self.subTest(why):
+                passed, log = self.stock(dropped, record, "not_run_this_boot", lost=lost,
+                                         **reported)
+                self.assertEqual(passed, passes, log)
 
     def test_the_boot_before_enable_must_have_the_images_cycle(self):
         arguments = (QUIET_LINE, ("no_confirmed_plan", "after"), "no_confirmed_plan")
@@ -1463,6 +2051,8 @@ DOCKER0_DRIFT = {
         "confirmed policy"]},
     "restore_blocker": {"state": "none"}, "docker_sync": {"state": "not_needed"},
     "nat_host_addresses": {"state": "none"}, "conflicts": {"state": "clear"},
+    # Added to the report after that run.
+    "ssh_access": {"state": "none"},
     "docker_publications": {"status": "drifted", "details": [
         "Docker's container bridges or their links changed since planning (planned docker0 "
         "(ifindex 3), live docker0 (ifindex 5)); a FORWARD default would cut the containers of a "
@@ -1541,6 +2131,8 @@ scenario_boot_restore_after_reboot
             ("unknown publications", self.changed(docker_publications={
                 "status": "unknown", "details": [detail]}), {}),
             ("another bad item", self.changed(conflicts={"state": "refused"}), {}),
+            ("a closed SSH port", self.changed(ssh_access={"state": "closed_by_policy",
+                                                           "details": ["x"]}), {}),
             ("an item this check does not know", self.changed(novel={"state": "bad"}), {}),
             ("no FORWARD default deny", self.changed(confirmed_plan=summary), {}),
             ("another transaction", self.changed(confirmed_plan={
@@ -1707,6 +2299,160 @@ record_ordering_baseline
 """)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.split(), expected[:1])
+
+
+# Trimmed from the serial log of the boot without SSH of run 51732705301.
+BANNER = "manyfw-kvm login: [    0.000000] Linux version 6.8.0-147-generic (buildd) #147-Ubuntu\r\n"
+
+
+def serial_cycle(search, job, *members):
+    """systemd's lines on the serial console for one cycle it breaks at `job`."""
+    lines = [f"Found ordering cycle on {job}/start",
+             *(f"Found dependency on {name}/start" for name in members),
+             f"Job {job}/start deleted to break ordering cycle starting with {search}/start"]
+    return "".join(f"[    4.3] systemd[1]: {search}: {line}\r\n" for line in lines) + (
+        f"[\x1b[0;1;31m SKIP \x1b[0m] Ordering cycle found, skipping {job}\r\n")
+
+
+IMAGE_CHAIN = ("sysinit.target", "cloud-init.service", "systemd-networkd.service",
+               "network-pre.target", "manyfw-restore.service", "firewalld.service",
+               "basic.target", "sockets.target")
+SOCKET_DELETED = (BANNER + serial_cycle("sockets.target", "iscsid.socket", *IMAGE_CHAIN)
+                  + serial_cycle("sockets.target", "ssh.socket", *IMAGE_CHAIN)
+                  + "[  OK  ] Reached target network-online.target - Network is Online.\r\n")
+UNRELATED_HANG = (BANNER + "[    4.3] systemd[1]: Reached target network.target - Network.\r\n"
+                  "[   30.0] INFO: task jbd2 blocked for more than 120 seconds.\r\n")
+UNRELATED_JOB = BANNER + serial_cycle("sysinit.target", "cloud-init.service",
+                                      "systemd-networkd.service", "network-pre.target")
+
+
+class BootWithoutSshTests(unittest.TestCase):
+    """A boot of the stock image that lost SSH to its own ordering cycle."""
+
+    def judge(self, serial):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "serial.log"
+            path.write_bytes(serial.encode())
+            return subprocess.run(
+                [sys.executable, "-I", "-B", str(KVM / "lib" / "ordering-cycles.py"), "lost-ssh",
+                 str(path)], capture_output=True, text=True, check=False)
+
+    def test_a_deleted_job_ssh_needs_is_the_finding(self):
+        result = self.judge(SOCKET_DELETED)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout,
+            "boot_without_ssh_after_cycle: ssh.socket/start; ManyFW unit on the cycle: "
+            "manyfw-restore.service; closes through firewalld.service: yes; every deleted job: "
+            "iscsid.socket/start, ssh.socket/start\n")
+        without = BANNER + serial_cycle("sockets.target", "systemd-networkd.service",
+                                        "cloud-init.service", "network-pre.target")
+        result = self.judge(without)
+        self.assertIn("ManyFW unit on the cycle: none; closes through firewalld.service: no",
+                      result.stdout, result.stderr)
+
+    def test_no_other_boot_is_explained(self):
+        for why, serial, said in (
+            ("a hang", UNRELATED_HANG, "deleted jobs: none"),
+            ("an unrelated job", UNRELATED_JOB, "deleted jobs: cloud-init.service/start"),
+            ("a cycle only found", SOCKET_DELETED.replace("deleted to break", "kept despite"),
+             "deleted jobs: none"),
+            ("no kernel", SOCKET_DELETED.replace(BANNER, ""), "holds 0 kernel banners"),
+            ("two boots", SOCKET_DELETED + SOCKET_DELETED, "holds 2 kernel banners"),
+        ):
+            with self.subTest(why):
+                result = self.judge(serial)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(said, result.stderr)
+
+    def reboot(self, boots, answers, enable=None, call="reboot_stock_guest enabled 1",
+               earlier=""):
+        """One reboot against a scripted guest: each reset appends the next of
+        `boots` to the serial log, and `answers` says, wait by wait, whether SSH
+        came back."""
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            (base / "serial.log").write_bytes(earlier.encode())
+            for number, serial in enumerate(boots, 1):
+                (base / f"next{number}").write_bytes(serial.encode())
+            (base / "answers").write_text("".join(f"{int(not answer)}\n" for answer in answers))
+            (base / "enable.json").write_text(json.dumps(
+                REPORTED_CYCLE if enable is None else enable))
+            result = bash(f"""source {KVM / 'lib' / 'vps-common.sh'}
+source {KVM / 'lib' / 'vps-manager.sh'}
+scenario_dir={directory} CURRENT_DIR={directory} KVM_DIR={KVM}
+die() {{ echo "$*" >&2; exit 1; }}
+note() {{ echo "$*"; }}
+groot() {{ :; }}; boot_id() {{ echo old; }}; finish_boot() {{ echo BOOTED; }}
+reset_guest() {{
+    echo x >>{directory}/resets
+    local next={directory}/next$(wc -l <{directory}/resets)
+    [[ ! -e $next ]] || cat $next >>{directory}/serial.log
+}}
+new_boot_within() {{
+    local answer=$(head -n 1 {directory}/answers)
+    sed -i 1d {directory}/answers
+    echo "WAIT $1"
+    return "${{answer:-1}}"
+}}
+{call}
+echo "LOST $LOST_BOOTS"
+""")
+            resets = base / "resets"
+            count = len(resets.read_text().split()) if resets.exists() else 0
+        return result.returncode == 0, result.stdout, result.stderr, count
+
+    def test_a_boot_without_ssh_after_a_cycle_is_recorded_and_reset_again(self):
+        passed, out, err, resets = self.reboot([SOCKET_DELETED, ""], (False, True))
+        self.assertTrue(passed, err)
+        self.assertEqual(resets, 2)
+        self.assertIn("enabled, boot 1: boot_without_ssh_after_cycle: ssh.socket/start", out)
+        self.assertIn("BOOTED", out)
+        self.assertIn("LOST 1", out)
+        passed, out, err, resets = self.reboot([""], (True,))
+        self.assertEqual((passed, resets), (True, 1), err)
+        self.assertIn("LOST 0", out)
+
+    def test_the_boots_are_bounded(self):
+        passed, _, err, resets = self.reboot([SOCKET_DELETED] * 5, (False,) * 8)
+        self.assertEqual((passed, resets), (False, 4), err)
+        self.assertIn("boot_without_ssh_after_cycle: none of 4 boots answered SSH", err)
+
+    def test_any_other_boot_without_ssh_gets_the_full_wait_and_fails(self):
+        for why, serial, earlier in (
+            ("a hang", UNRELATED_HANG, ""),
+            ("an unrelated job", UNRELATED_JOB, ""),
+            # Only this boot's serial log is read.
+            ("an earlier boot's cycle", UNRELATED_HANG, SOCKET_DELETED),
+            ("no boot at all", "", SOCKET_DELETED),
+        ):
+            with self.subTest(why):
+                passed, out, err, resets = self.reboot([serial], (False, False), earlier=earlier)
+                self.assertEqual((passed, resets), (False, 1), err)
+                self.assertIn("did not come back with a new boot ID", err)
+                self.assertEqual(re.findall(r"WAIT (\d+)", out), ["80", "70"])
+        passed, out, err, _ = self.reboot([UNRELATED_HANG], (False, True))
+        self.assertTrue(passed, err)
+        self.assertIn("LOST 0", out)
+
+    def test_after_enable_a_lost_boot_must_be_one_enable_reported(self):
+        silent = {"status": "enabled", "notes": []}
+        passed, _, err, resets = self.reboot([SOCKET_DELETED, ""], (False, True), enable=silent,
+                                             call="reboot_stock_guest enabled 0")
+        self.assertEqual((passed, resets), (False, 1), err)
+        self.assertIn("enable_missed_cycle", err)
+        # Before `enable` there is no report to ask.
+        passed, _, err, _ = self.reboot([SOCKET_DELETED, ""], (False, True), enable=silent,
+                                        call="reboot_stock_guest pre-enable")
+        self.assertTrue(passed, err)
+
+    def test_only_the_stock_image_scenario_may_lose_ssh(self):
+        users = [name for name, body in scenario_bodies().items() if "reboot_stock_guest" in body]
+        self.assertEqual(users, ["manager_stock_image_foreign_cycle"])
+        self.assertNotIn("reboot_guest\n", scenario_bodies()[users[0]])
+        strict = shell_function(KVM / "lib" / "vps-common.sh", "reboot_guest")
+        self.assertIn("new_boot_within 150", strict)
+        self.assertNotIn("lost-ssh", strict)
 
 
 class DebianNexthopTests(unittest.TestCase):

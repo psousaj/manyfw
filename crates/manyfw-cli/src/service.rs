@@ -15,13 +15,15 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// The one executable the packaged units run.
-const INSTALLED_EXECUTABLE: &str = "/usr/bin/manyfw";
+pub(crate) const INSTALLED_EXECUTABLE: &str = "/usr/bin/manyfw";
 /// The line that marks a unit file as installed by ManyFW.
 const UNIT_MARKER: &str = "# manyfw-unit-v1";
 /// A just-restarted service is looked at this many more times, this far
 /// apart: a `Type=simple` worker that crashes on start is active for a moment.
 const SETTLE_CHECKS: u32 = 4;
 const SETTLE_INTERVAL: Duration = Duration::from_millis(500);
+/// How long the service manager has to say whether a unit is enabled.
+const ENABLED_TIMEOUT: Duration = Duration::from_secs(10);
 /// How much of an inspection command's output is read.
 const INSPECTION_LIMIT: u64 = 32 * 1024 * 1024;
 /// How much of each stream of a bounded query is read.
@@ -165,6 +167,15 @@ pub(crate) trait System {
     fn run(&self, program: &str, arguments: &[&str]) -> Result<(), String>;
     /// Whether a query command exits zero; an error when it cannot run.
     fn succeeds(&self, program: &str, arguments: &[&str]) -> Result<bool, String>;
+    /// Runs a query command for what it writes to stdout, whatever its exit
+    /// code; an error when it cannot run, is ended by a signal, writes more
+    /// than the query limit, or takes longer than `timeout`.
+    fn answer(
+        &self,
+        program: &str,
+        arguments: &[&str],
+        timeout: Duration,
+    ) -> Result<String, String>;
     /// Runs a query command for what it writes to stderr, whatever its exit
     /// code; an error when it cannot run, is ended by a signal, writes more
     /// than the read limit, or takes longer than `timeout`.
@@ -358,8 +369,14 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
                 .into(),
         );
     }
-    // Read before anything changes: only a newly enabled restore is recorded.
-    let restore_was_enabled = unit_enabled(system, manager, &RESTORE)?;
+    // Read before anything changes: only a newly enabled restore is recorded,
+    // and on doubt it is not taken for new.
+    let restore_was_enabled = unit_enabled(system, manager, &RESTORE).unwrap_or_else(|error| {
+        notes.push(format!(
+            "whether the boot restore was already enabled cannot be told: {error}"
+        ));
+        true
+    });
     system.prepare_storage()?;
     for unit in &wanted {
         let (content, mode) = unit.content(manager);
@@ -454,7 +471,7 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
             "the units are installed and enabled, but the restore may not run at the next boot (see the note above): after the boot check `manyfw status`{unconfirmed}"
         )
     } else if confirmed {
-        "the stored records of the latest confirmed policy are usable; the restore at the next boot still checks this host (nft and kernel versions, the live table, foreign rules), and `manyfw status` after the boot shows the result".to_owned()
+        "the stored records of the latest confirmed policy are usable; the restore at the next boot still checks this host (nft and kernel versions, the live table, foreign rules) and refuses what it cannot prove, except that it restores, with a warning, when the only obstacle is foreign rules that drop or reject what allow rules accept; `manyfw status` after the boot shows the result".to_owned()
     } else {
         "no policy is confirmed yet: nothing will be restored at the next boot until a policy is applied and confirmed".to_owned()
     };
@@ -546,8 +563,9 @@ fn stop<S: System>(system: &S, manager: ServiceManager, unit: &Unit) -> Result<(
     }
 }
 
-/// Whether the unit is enabled, read-only. Only a clear answer of the
-/// service manager is `false`.
+/// Whether the unit starts at the next boot, read-only. `is-enabled` exits
+/// zero for states that do not (`enabled-runtime`), so what it prints is
+/// judged; anything not listed here is an error.
 pub(crate) fn unit_enabled<S: System>(
     system: &S,
     manager: ServiceManager,
@@ -556,13 +574,36 @@ pub(crate) fn unit_enabled<S: System>(
     if system.read_file(&unit.path(manager))?.is_none() {
         return Ok(false);
     }
-    Ok(match manager {
-        ServiceManager::Systemd => system.succeeds(
-            "systemctl",
-            &["is-enabled", "--quiet", &format!("{}.service", unit.name)],
-        )?,
-        ServiceManager::OpenRc => system.exists(&unit.runlevel_link()),
-    })
+    match manager {
+        ServiceManager::Systemd => systemd_enabled(system, unit),
+        ServiceManager::OpenRc => Ok(system.exists(&unit.runlevel_link())),
+    }
+}
+
+/// Whether recovery starts at the next boot, wherever its unit is installed:
+/// what Apply requires and `status` reports.
+pub(crate) fn recovery_enabled<S: System>(
+    system: &S,
+    manager: ServiceManager,
+) -> Result<bool, String> {
+    match manager {
+        ServiceManager::Systemd => systemd_enabled(system, &RECOVERY),
+        ServiceManager::OpenRc => Ok(system.exists(&RECOVERY.runlevel_link())),
+    }
+}
+
+fn systemd_enabled<S: System>(system: &S, unit: &Unit) -> Result<bool, String> {
+    let service = format!("{}.service", unit.name);
+    let answer = system.answer("systemctl", &["is-enabled", &service], ENABLED_TIMEOUT)?;
+    match answer.lines().next().map_or("", str::trim) {
+        "enabled" => Ok(true),
+        "disabled" | "masked" | "not-found" | "enabled-runtime" | "linked" | "linked-runtime"
+        | "bad" | "transient" => Ok(false),
+        other => Err(format!(
+            "`systemctl is-enabled {service}` did not say whether the unit starts at boot (it printed `{}`)",
+            other.escape_default()
+        )),
+    }
 }
 
 /// Whether the unit is running, read-only.
@@ -791,6 +832,8 @@ pub(crate) struct LiveSystem;
 enum Stream {
     /// Of a command that must also exit zero.
     Stdout,
+    /// Stdout, whatever the command exits with.
+    Answer,
     Stderr,
 }
 
@@ -817,8 +860,8 @@ fn inspect_limited(
             command.env_remove(name);
         }
     }
-    let piped = |wanted: Stream| {
-        if wanted == stream {
+    let piped = |stderr: bool| {
+        if stderr == (stream == Stream::Stderr) {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -829,12 +872,12 @@ fn inspect_limited(
         .envs(environment.iter().copied())
         .current_dir("/")
         .stdin(Stdio::null())
-        .stdout(piped(Stream::Stdout))
-        .stderr(piped(Stream::Stderr))
+        .stdout(piped(false))
+        .stderr(piped(true))
         .spawn()
         .map_err(cannot)?;
     let pipe: Option<Box<dyn std::io::Read + Send>> = match stream {
-        Stream::Stdout => child.stdout.take().map(|pipe| Box::new(pipe) as _),
+        Stream::Stdout | Stream::Answer => child.stdout.take().map(|pipe| Box::new(pipe) as _),
         Stream::Stderr => child.stderr.take().map(|pipe| Box::new(pipe) as _),
     };
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -971,6 +1014,22 @@ impl System for LiveSystem {
             .output()
             .map(|output| output.status.success())
             .map_err(|error| format!("cannot run {program}: {error}"))
+    }
+
+    fn answer(
+        &self,
+        program: &str,
+        arguments: &[&str],
+        timeout: Duration,
+    ) -> Result<String, String> {
+        inspect_limited(
+            Stream::Answer,
+            program,
+            arguments,
+            &[],
+            timeout,
+            QUERY_LIMIT,
+        )
     }
 
     fn inspect(

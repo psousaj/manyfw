@@ -2843,12 +2843,17 @@ fn foreign_fingerprint_excludes_only_owned_state_and_volatile_counters() {
         .as_array_mut()
         .unwrap()
         .push(serde_json::json!({"rule":{
-            "family":"ip", "table":"manyfw", "chain":"forward", "expr":[{"drop":null}],
-            "handle":9, "packets":2, "bytes":80
+            "family":"ip", "table":"manyfw", "chain":"forward",
+            "expr":[{"counter":{"packets":2,"bytes":80}},{"drop":null}], "handle":9
         }}));
     assert_ne!(before, foreign_ruleset_fingerprint(&foreign_added).unwrap());
     let foreign_before = foreign_ruleset_fingerprint(&foreign_added).unwrap();
-    foreign_added["nftables"][3]["rule"]["packets"] = serde_json::json!(999);
+    let added = foreign_added["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    added["rule"]["expr"][0]["counter"]["packets"] = serde_json::json!(999);
     assert_eq!(
         foreign_before,
         foreign_ruleset_fingerprint(&foreign_added).unwrap()
@@ -2960,9 +2965,24 @@ pub(super) fn interrupted_fixture() -> (TransactionPlan, Checkpoint, serde_json:
 
 #[test]
 fn strips_only_volatile_counter_values_from_fingerprints() {
-    let mut state = serde_json::json!({"rule":{"packets":9,"bytes":300,"comment":"owned"}});
+    let mut state = serde_json::json!([
+        {"rule":{"handle":4,"comment":"owned","expr":[
+            {"counter":{"packets":9,"bytes":300}},
+            {"quota":{"val":1,"val_unit":"mbytes","used":7,"used_unit":"bytes"}}
+        ]}},
+        {"quota":{"name":"cap","bytes":100,"used":7,"inv":false}}
+    ]);
     strip_volatile_counters(&mut state);
-    assert_eq!(state, serde_json::json!({"rule":{"comment":"owned"}}));
+    assert_eq!(
+        state,
+        serde_json::json!([
+            {"rule":{"comment":"owned","expr":[
+                {"counter":{}},
+                {"quota":{"val":1,"val_unit":"mbytes"}}
+            ]}},
+            {"quota":{"name":"cap","bytes":100,"inv":false}}
+        ])
+    );
 }
 
 #[test]

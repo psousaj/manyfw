@@ -41,6 +41,10 @@ struct Host {
     inspected: RefCell<Vec<Inspected>>,
     /// What `systemctl show --property=UnitPath` prints.
     unit_paths: Result<String, String>,
+    /// What `systemctl is-enabled` prints for an installed unit.
+    enabled_answer: Result<String, String>,
+    /// The units `is-enabled` was asked about.
+    enabled_asked: RefCell<Vec<String>>,
 }
 
 struct Lock(Rc<RefCell<Vec<String>>>);
@@ -74,6 +78,8 @@ impl Host {
             inspections: RefCell::default(),
             inspected: RefCell::default(),
             unit_paths: Ok(UNIT_PATHS.into()),
+            enabled_answer: Ok("enabled\n".into()),
+            enabled_asked: RefCell::default(),
         }
     }
 
@@ -178,6 +184,26 @@ impl System for Host {
         Ok(!self.failing.contains(&command.as_str()))
     }
 
+    fn answer(
+        &self,
+        program: &str,
+        arguments: &[&str],
+        _timeout: Duration,
+    ) -> Result<String, String> {
+        let ("systemctl", ["is-enabled", service]) = (program, arguments) else {
+            panic!("unexpected query: {program} {arguments:?}");
+        };
+        // A real unit of ManyFW's, never an empty or misspelled name.
+        assert!(
+            UNITS
+                .iter()
+                .any(|unit| *service == format!("{}.service", unit.name)),
+            "{service}"
+        );
+        self.enabled_asked.borrow_mut().push((*service).to_owned());
+        self.enabled_answer.clone()
+    }
+
     fn inspect(
         &self,
         program: &str,
@@ -280,6 +306,9 @@ fn states(report: &ServiceReport) -> Vec<(&str, &str)> {
 const RECOVERY_SERVICE: &str = "/etc/systemd/system/manyfw-recovery.service";
 const RESTORE_SERVICE: &str = "/etc/systemd/system/manyfw-restore.service";
 const SYNC_SERVICE: &str = "/etc/systemd/system/manyfw-docker-sync.service";
+
+/// What an operator must know of any ordering cycle before rebooting.
+const UNREACHABLE: &str = "With or without ManyFW, the unit systemd skips can be the SSH server or the network, so the host can boot unreachable: fix the cycle or have console access before rebooting";
 
 #[test]
 fn enable_installs_the_embedded_systemd_units_and_only_enables_the_restore() {
@@ -624,6 +653,88 @@ fn unit_queries_report_only_installed_units_as_enabled_or_active() {
         unit_enabled(&host, ServiceManager::OpenRc, &RESTORE),
         Ok(false)
     );
+}
+
+/// `is-enabled` exits zero for states that do not survive a reboot, so what
+/// it prints is what counts; anything else it prints cannot be told.
+#[test]
+fn a_systemd_unit_is_enabled_only_when_systemctl_says_it_starts_at_boot() {
+    let mut host = Host::new(ServiceManager::Systemd);
+    enable(&host).unwrap();
+    let mut answer = |answer: Result<&str, &str>| {
+        host.enabled_answer = answer.map(str::to_owned).map_err(str::to_owned);
+        unit_enabled(&host, ServiceManager::Systemd, &RESTORE)
+    };
+    assert_eq!(answer(Ok("enabled\n")), Ok(true));
+    assert_eq!(
+        host.enabled_asked.borrow().last().map(String::as_str),
+        Some("manyfw-restore.service")
+    );
+    let mut answer = |answer: Result<&str, &str>| {
+        host.enabled_answer = answer.map(str::to_owned).map_err(str::to_owned);
+        unit_enabled(&host, ServiceManager::Systemd, &RESTORE)
+    };
+    for state in [
+        "disabled",
+        "masked",
+        "not-found",
+        "enabled-runtime",
+        "linked",
+        "linked-runtime",
+        "bad",
+        "transient",
+    ] {
+        assert_eq!(answer(Ok(&format!("{state}\n"))), Ok(false), "{state}");
+    }
+    // Nothing printed: an unreachable manager, or an older systemd that only
+    // complains on stderr.
+    for state in [
+        "",
+        "static",
+        "indirect",
+        "alias",
+        "generated",
+        "masked-runtime",
+        "enabled?",
+    ] {
+        let error = answer(Ok(state)).unwrap_err();
+        assert!(error.contains("is-enabled"), "{state}: {error}");
+    }
+    assert_eq!(
+        answer(Err("`systemctl` was ended by a signal")),
+        Err("`systemctl` was ended by a signal".into())
+    );
+}
+
+/// `enable` records a restore as pending only when it was surely not enabled.
+#[test]
+fn enable_records_no_pending_restore_on_doubt() {
+    for (state, recorded) in [
+        ("disabled", true),
+        ("enabled-runtime", true),
+        ("static", false),
+    ] {
+        let mut host = Host::new(ServiceManager::Systemd);
+        enable(&host).unwrap();
+        host.log.borrow_mut().clear();
+        host.enabled_answer = Ok(state.into());
+        let report = enable(&host).unwrap();
+        // A state that cannot be read is said, not swallowed.
+        assert_eq!(
+            report.notes.iter().any(|note| note.contains("is-enabled")),
+            state == "static",
+            "{state}: {:?}",
+            report.notes
+        );
+        assert_eq!(
+            host.entries()
+                .iter()
+                .any(|entry| entry == "record restore pending"),
+            recorded,
+            "{state}: {:?}",
+            host.entries()
+        );
+    }
 }
 
 /// OpenRC orders only within a runlevel: an nftables service of the default
@@ -1038,6 +1149,7 @@ fn enable_reports_a_boot_ordering_cycle_through_the_restore() {
     for words in [
         "may skip the boot restore or another unit",
         "cannot fix a cycle between other units",
+        UNREACHABLE,
         "journalctl -b | grep 'ordering cycle'",
         "not_run_this_boot",
     ] {
@@ -1121,6 +1233,7 @@ fn a_cycle_between_other_units_is_noted_and_blocks_nothing() {
         .unwrap();
     assert!(note.contains("firewalld.service/start"), "{note}");
     assert!(note.contains("does not prove"), "{note}");
+    assert!(note.contains(UNREACHABLE), "{note}");
     let json = serde_json::to_value(&report).unwrap();
     assert!(json.get("restore_ordering_cycle").is_none());
 }
@@ -1936,4 +2049,40 @@ fn a_bounded_query_reports_its_streams_and_is_killed_at_the_timeout() {
         missing.starts_with("cannot run manyfw-no-such-program"),
         "{missing}"
     );
+}
+
+/// Apply and `status` ask whether recovery starts at the next boot wherever
+/// its unit is installed, and judge what is printed (audit 2, L8).
+#[test]
+fn recovery_is_enabled_only_when_it_starts_at_the_next_boot() {
+    // No file of ManyFW's own: a unit installed by hand elsewhere.
+    let mut host = Host::new(ServiceManager::Systemd);
+    for (state, enabled) in [
+        ("enabled", Some(true)),
+        ("enabled-runtime", Some(false)),
+        ("linked", Some(false)),
+        ("disabled", Some(false)),
+        ("static", None),
+        ("", None),
+    ] {
+        host.enabled_answer = Ok(format!("{state}\n"));
+        let answer = recovery_enabled(&host, ServiceManager::Systemd);
+        assert_eq!(answer.ok(), enabled, "{state}");
+    }
+    assert!(
+        host.enabled_asked
+            .borrow()
+            .iter()
+            .all(|service| service == "manyfw-recovery.service")
+    );
+    host.enabled_answer = Err("cannot run systemctl".into());
+    assert!(recovery_enabled(&host, ServiceManager::Systemd).is_err());
+
+    // OpenRC: the runlevel link, as before.
+    let host = Host::new(ServiceManager::OpenRc);
+    assert_eq!(recovery_enabled(&host, ServiceManager::OpenRc), Ok(false));
+    host.links
+        .borrow_mut()
+        .insert("/etc/runlevels/default/manyfw-recovery".into());
+    assert_eq!(recovery_enabled(&host, ServiceManager::OpenRc), Ok(true));
 }

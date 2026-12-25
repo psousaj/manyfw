@@ -2702,6 +2702,13 @@ impl CapturedFirewall {
         })
     }
 
+    /// Replaces the captured listing [`Self::listing`] returns.
+    pub fn set_listing(&mut self, listing: Vec<u8>) {
+        let key = invocation("nft", &["-j", "list", "ruleset"]);
+        self.failures.remove(&key);
+        self.outputs.insert(key, listing);
+    }
+
     /// The iptables-nft frontend dumps of this capture.
     pub fn dumps(&self) -> IptablesNftDumps {
         iptables_nft_dumps(self)
@@ -3014,8 +3021,10 @@ fn capture_firewall_with(
     Ok(captured)
 }
 
-/// A listing without its volatile parts (counter values, `metainfo`, and the
-/// elements of ManyFW's own `docker:` source sets).
+/// A listing without its volatile parts (counter values, what a quota has
+/// used, `metainfo`, the
+/// countdown of every timed element, and the elements of ManyFW's own
+/// `docker:` source sets).
 ///
 /// The elements of `inet manyfw`'s `docker_src_*` sets are volatile by
 /// design: `manyfw docker-sync` creates timed elements on a schedule and the
@@ -3026,11 +3035,14 @@ fn capture_firewall_with(
 /// consumer depends on (ownership, checkpoints and fingerprints all exclude
 /// them), so they are dropped here and nowhere else: the set's declaration,
 /// every rule, and every other table's sets (a foreign `docker_src_*` set
-/// included) are still compared whole.
+/// included) are still compared, their elements' countdowns apart.
 fn canonical_listing(bytes: &[u8]) -> Option<serde_json::Value> {
     fn strip(value: &mut serde_json::Value) {
         match value {
             serde_json::Value::Object(object) => {
+                if object.contains_key("val") {
+                    object.remove("expires");
+                }
                 if let Some(set) = object
                     .get_mut("set")
                     .and_then(serde_json::Value::as_object_mut)
@@ -3054,6 +3066,13 @@ fn canonical_listing(bytes: &[u8]) -> Option<serde_json::Value> {
                 {
                     counter.remove("packets");
                     counter.remove("bytes");
+                }
+                if let Some(quota) = object
+                    .get_mut("quota")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    quota.remove("used");
+                    quota.remove("used_unit");
                 }
                 for nested in object.values_mut() {
                     strip(nested);

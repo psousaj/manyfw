@@ -162,6 +162,76 @@ pub fn listening_sockets(sockets: &dyn SocketSource) -> Result<Vec<ListeningSock
         .collect())
 }
 
+/// A listening TCP socket and whether an SSH server or `init` holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServedListener {
+    pub socket: ListeningSocket,
+    /// Held by an `sshd` or `dropbear` that serves: not the child of one, and
+    /// holding no connected TCP socket. A session's forwarded port is not one.
+    pub ssh_server: bool,
+    /// Held by PID 1, as a socket-activated server's is before it starts.
+    pub init: bool,
+}
+
+/// Every listening TCP socket of this network namespace with its holders.
+pub fn served_listeners(
+    processes: &dyn ProcessSource,
+    sockets: &dyn SocketSource,
+) -> Result<Vec<ServedListener>, String> {
+    let sockets = sockets.tcp_sockets()?;
+    let connected = sockets
+        .iter()
+        .filter(|socket| !socket.listening && socket.inode != 0)
+        .map(|socket| socket.inode)
+        .collect::<BTreeSet<_>>();
+    let is_ssh = |name: &str| matches!(name, "sshd" | "dropbear");
+    // A process may exit during the walk; anything else is an error.
+    let stat = |pid| match processes.stat(pid) {
+        Ok(stat) => Ok(Some(stat)),
+        Err(ProcessError::Gone(_)) => Ok(None),
+        Err(error) => Err(String::from(error)),
+    };
+    let inodes = |pid| match processes.socket_inodes(pid) {
+        Ok(inodes) => Ok(inodes),
+        Err(ProcessError::Gone(_)) => Ok(Vec::new()),
+        Err(error) => Err(String::from(error)),
+    };
+    let mut served = BTreeSet::new();
+    let mut init = BTreeSet::new();
+    for pid in processes.pids()? {
+        if pid == 1 {
+            init.extend(inodes(pid)?);
+            continue;
+        }
+        let Some(process) = stat(pid)?.filter(|process| is_ssh(&process.name)) else {
+            continue;
+        };
+        let child_of_ssh =
+            process.parent > 1 && stat(process.parent)?.is_some_and(|parent| is_ssh(&parent.name));
+        if child_of_ssh {
+            continue;
+        }
+        let held = inodes(pid)?;
+        if !held.iter().any(|inode| connected.contains(inode)) {
+            served.extend(held);
+        }
+    }
+    Ok(sockets
+        .iter()
+        .filter(|socket| socket.listening)
+        .map(|socket| ServedListener {
+            socket: ListeningSocket {
+                address: socket.local.ip(),
+                port: socket.local.port(),
+                v6_only: socket.v6_only,
+                device_bound: socket.device_bound,
+            },
+            ssh_server: served.contains(&socket.inode),
+            init: init.contains(&socket.inode),
+        })
+        .collect())
+}
+
 /// The listeners that serve remote access: every listener on port 22 (a
 /// socket-activated SSH server's is held by `init`) and every listener of an
 /// `sshd` or `dropbear` process.

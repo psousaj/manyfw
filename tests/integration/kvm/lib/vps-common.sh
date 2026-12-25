@@ -96,23 +96,37 @@ openrc_booted() {
     vm_ssh sh -c '[ "$(cat /run/openrc/softlevel)" = default ] && [ -z "$(ls -A /run/openrc/starting 2>/dev/null)" ] && ! pidof openrc >/dev/null'
 }
 
-# A power-cycle through QMP: guest writes are synced first.
-reboot_guest() {
-    local old new='' deadline
-    groot sync
-    old=$(boot_id) || die 'cannot read the boot ID before the reset'
+# A power-cycle through QMP.
+reset_guest() {
     python3 -B "$KVM_DIR/lib/qmp-reset.py" "$CURRENT_DIR/qmp.sock" >>"$evidence/qmp-reset.log" \
         || die 'QMP refused the reset'
-    deadline=$((SECONDS + $(scaled 150)))
+}
+
+# new_boot_within SECONDS OLD_BOOT_ID: whether SSH answers from another boot.
+new_boot_within() {
+    local deadline=$((SECONDS + $(scaled "$1"))) new
     while ((SECONDS < deadline)); do
         new=$(boot_id 2>/dev/null || true)
-        [[ -n "$new" && "$new" != "$old" ]] && break
+        [[ -n "$new" && "$new" != "$2" ]] && return 0
         sleep 2
     done
-    if [[ -z "$new" || "$new" == "$old" ]]; then
+    return 1
+}
+
+# Guest writes are synced first.
+reboot_guest() {
+    local old
+    groot sync
+    old=$(boot_id) || die 'cannot read the boot ID before the reset'
+    reset_guest
+    if ! new_boot_within 150 "$old"; then
         tail -100 "$CURRENT_DIR/serial.log" >&2 || true
         die 'the guest did not come back with a new boot ID after the reset'
     fi
+    finish_boot
+}
+
+finish_boot() {
     # Wait for the boot to finish: the services under test start during it.
     if systemd_guest; then
         wait_until 180 'systemd to finish booting (see system-state.txt)' systemd_booted
@@ -182,6 +196,12 @@ policy_allow() {
     policy_header
     policy_rule vps-management "cidr:$ssh_source/32" host:self 22 allow 5
 }
+# SSH from any address, and nothing else: a foreign drop of one address on
+# port 22 shadows part of this allow.
+policy_any_source() {
+    policy_header
+    policy_rule vps-anywhere cidr:0.0.0.0/0 host:self 22 allow 5
+}
 # The harness's SSH cut.
 policy_cut() {
     policy_header
@@ -203,7 +223,9 @@ session() {
     if [[ "$mode" != confirm ]]; then
         local policy=$1 timeout=$2
         shift 2
-        set -- "/var/tmp/vps-$policy.toml" "$timeout" "$@"
+        # A name ending in .json is a staged planner bundle.
+        [[ "$policy" == *.json ]] || policy+=.toml
+        set -- "/var/tmp/vps-$policy" "$timeout" "$@"
     fi
     groot env "MFW_PRIV=$PRIV" "MFW_USER=$GUEST_USER" "$G/vps-session.sh" "$mode" "$@"
 }

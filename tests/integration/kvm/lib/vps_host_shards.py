@@ -83,6 +83,7 @@ SHARDS = {
         "boot_restore_iptables_capabilities",
         "boot_input_destination_cidr_after_reboot",
         "boot_encapsulated_route",
+        "boot_status_ssh_port_closed",
         "boot_disable_removes_only_manyfw",
     )),
     # Ubuntu 24.04 with a virtio console added: `confirm --console` on ttyS0,
@@ -152,7 +153,11 @@ SHARDS = {
         "docker_source_daemon_stop",
         "boot_disable_removes_only_manyfw",
     )),
-    "ufw": _shard("ubuntu", "ufw", MANAGER_SCENARIOS + MANAGER_IPV6_REFUSED),
+    "ufw": _shard("ubuntu", "ufw", MANAGER_SCENARIOS + MANAGER_IPV6_REFUSED + (
+        "manager_ufw_boot_restore_shadowed_allow",
+        "manager_ufw_boot_restore_shadowed_and_unread_refused",
+        "manager_ufw_boot_restore_shadowed_dualstack",
+    )),
     # Disables cloud-init for a boot without the stock image's ordering cycle;
     # the last scenario enables it again and takes that boot as it is.
     "firewalld": _shard("ubuntu", "firewalld", MANAGER_SCENARIOS + MANAGER_IPV6_REFUSED
@@ -174,7 +179,19 @@ SHARDS = {
     "fail2ban": _shard("ubuntu", "fail2ban", (
         "boot_enable_is_read_only",
         "fail2ban_default_action",
+        "fail2ban_confirm_window",
         "fail2ban_iptables_action",
+        "fail2ban_boot_restore_shadowed_allow",
+        "boot_disable_removes_only_manyfw",
+    )),
+    # The same package, for what its bans do while a confirmation is pending:
+    # a shard of its own, as the other's deadlines leave no room.
+    "fail2ban-pending": _shard("ubuntu", "fail2ban", (
+        "boot_enable_is_read_only",
+        "fail2ban_pending_new_table",
+        "fail2ban_pending_iptables_bans",
+        "fail2ban_pending_ban_reaches_allow",
+        "fail2ban_pending_foreign_accept",
         "boot_disable_removes_only_manyfw",
     )),
     # Alpine/OpenRC, no foreign manager: lifecycle, lockout and reboot.

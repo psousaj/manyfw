@@ -12,8 +12,8 @@
 //! (conflict-analysis decisions) for the soundness arguments.
 
 use super::{
-    AddressFamily, ConflictDiagnostic, Hook, ObservedFirewallRule, ObservedRuleVerdict, PacketPath,
-    PlanOperation,
+    AddressFamily, ConflictDiagnostic, ConflictSubject, Hook, ObservedFirewallRule,
+    ObservedRuleVerdict, PacketPath, PlanOperation,
 };
 use crate::{Action, InterfaceSelector, PortRange, PortScope, Protocol};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,26 @@ const MAX_DEPTH: usize = 32;
 const MAX_STEPS: usize = 200_000;
 /// Bound on the main pass's evaluations over all its widening rounds.
 const MAX_MAIN_STEPS: usize = 4 * MAX_STEPS;
+/// Prefixes a class may carry on one side. A longer complement of a list is
+/// not carried: that side keeps the whole class.
+const MAX_CLASS_PREFIXES: usize = 16_384;
+/// Prefixes that one evaluation counts as one more step of [`MAX_STEPS`], so
+/// that the bound holds for the work, not only for the number of evaluations.
+const PREFIXES_PER_STEP: usize = 256;
+
+#[cfg(test)]
+thread_local! {
+    /// Prefixes and port ranges the set arithmetic read, for the tests that
+    /// bound it.
+    static SET_WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn count_set_work(items: usize) {
+    #[cfg(test)]
+    SET_WORK.with(|work| work.set(work.get() + items as u64));
+    #[cfg(not(test))]
+    let _ = items;
+}
 
 /// Ordered, structured foreign firewall state for path analysis.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -590,6 +610,22 @@ pub enum Condition {
         negated: bool,
         types: Vec<AddressType>,
     },
+    /// A lookup in a foreign named set, read as the literal `condition` its
+    /// elements make (a `SourceAddress`, `DestinationAddress`, `Protocol`,
+    /// or `DestinationPort`); an empty list there is an empty set, which
+    /// nothing is in. Only a listing of the live ruleset produces it, and only
+    /// where the snapshot is safe to judge by: see the adapter's set rules.
+    NamedSet {
+        name: String,
+        /// The set cannot be edited (`constant`). Any other one can change
+        /// after this listing, so it never shields what a deny must hold
+        /// against.
+        constant: bool,
+        /// Elements can expire: what matches may stop matching, so the whole
+        /// class may also pass to what follows.
+        expires: bool,
+        condition: Box<Condition>,
+    },
     /// A read-only predicate whose truth for the allowed traffic is unknown.
     Opaque {
         detail: String,
@@ -653,6 +689,10 @@ pub enum Statement {
     /// A lookup whose miss ends the rule; each entry's key is a condition.
     /// Adapters emit it only as the last item of a rule.
     VerdictMap {
+        /// A named map without the `constant` flag: its entries can change
+        /// after this listing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        editable: bool,
         entries: Vec<VerdictMapEntry>,
     },
     /// Network address translation; terminal for its base chain.
@@ -732,7 +772,7 @@ impl ForeignRuleset {
         let unreadable_item = |item: &RuleItem| {
             match item {
             RuleItem::Statement(Statement::Unknown { .. }) => true,
-            RuleItem::Statement(Statement::VerdictMap { entries }) => entries.iter().any(|entry| {
+            RuleItem::Statement(Statement::VerdictMap { entries, .. }) => entries.iter().any(|entry| {
                 matches!(entry.verdict, Statement::Unknown { .. })
                     || matches!(&entry.key, Condition::Opaque { detail } if detail.starts_with("an unreadable"))
             }),
@@ -1015,6 +1055,13 @@ struct Class {
     /// Set once an unknown predicate or a widening narrowed this class: a
     /// finding it reaches is then a possible, not a proven, conflict.
     uncertain: bool,
+    /// The doubt is not only an unread match: a rewritten field, a hook the
+    /// model cannot place, or a host observation that is unknown. A drop such
+    /// a class reaches is not one a boot restore may proceed beside.
+    unproved: bool,
+    /// A mark, state or similar was changed before: a later unread match may
+    /// be decided by that change.
+    marked: bool,
     /// Pre-image traffic a relevant rewrite has turned (possibly) into the
     /// allowed traffic: any drop it reaches before ManyFW's chain matters.
     converted: bool,
@@ -1023,6 +1070,13 @@ struct Class {
 impl Class {
     fn uncertain(mut self) -> Self {
         self.uncertain = true;
+        self
+    }
+
+    /// Uncertain because a match could not be decided.
+    fn undecided(mut self) -> Self {
+        self.uncertain = true;
+        self.unproved |= self.marked;
         self
     }
 
@@ -1045,6 +1099,8 @@ impl Class {
             ct,
             dtype,
             uncertain: self.uncertain || other.uncertain,
+            unproved: self.unproved || other.unproved,
+            marked: self.marked || other.marked,
             converted: self.converted || other.converted,
         })
     }
@@ -1078,78 +1134,113 @@ fn contains_network(outer: &ipnet::IpNet, inner: &ipnet::IpNet) -> bool {
     outer.prefix_len() <= inner.prefix_len() && outer.contains(&inner.network())
 }
 
+/// The maximal prefixes of a list, sorted. Prefixes nest or are disjoint and
+/// a containing one sorts first, so only the last kept one can contain the
+/// next. Sets may hold thousands of elements: all three operations here stay
+/// near linear.
 fn normalize_networks(mut networks: Vec<ipnet::IpNet>) -> Vec<ipnet::IpNet> {
+    count_set_work(networks.len());
     networks = networks.into_iter().map(|net| net.trunc()).collect();
     networks.sort();
-    networks.dedup();
-    let snapshot = networks.clone();
-    networks.retain(|candidate| {
-        !snapshot
-            .iter()
-            .any(|other| other != candidate && contains_network(other, candidate))
-    });
-    networks
+    let mut kept: Vec<ipnet::IpNet> = Vec::with_capacity(networks.len());
+    for network in networks {
+        let covered = kept.last().is_some_and(|last| {
+            network_family(last) == network_family(&network) && contains_network(last, &network)
+        });
+        if !covered {
+            kept.push(network);
+        }
+    }
+    kept
 }
 
 fn intersect_networks(left: &[ipnet::IpNet], right: &[ipnet::IpNet]) -> Vec<ipnet::IpNet> {
+    let (left, right) = (
+        normalize_networks(left.to_vec()),
+        normalize_networks(right.to_vec()),
+    );
     let mut result = Vec::new();
-    for a in left {
-        for b in right {
-            if network_family(a) != network_family(b) {
-                continue;
-            }
-            if contains_network(a, b) {
-                result.push(*b);
-            } else if contains_network(b, a) {
-                result.push(*a);
-            }
+    let (mut i, mut j) = (0, 0);
+    while let (Some(a), Some(b)) = (left.get(i), right.get(j)) {
+        let same = network_family(a) == network_family(b);
+        if same && contains_network(a, b) {
+            result.push(*b);
+            j += 1;
+        } else if same && contains_network(b, a) {
+            result.push(*a);
+            i += 1;
+        } else if a < b {
+            i += 1;
+        } else {
+            j += 1;
         }
     }
     normalize_networks(result)
 }
 
-fn subtract_one(piece: ipnet::IpNet, removed: &ipnet::IpNet) -> Vec<ipnet::IpNet> {
-    if network_family(&piece) != network_family(removed) {
-        return vec![piece];
+/// The maximal prefixes of `piece` outside `removed`, which lists, sorted,
+/// the disjoint prefixes inside `piece`. `false` once `result` would pass
+/// `limit`.
+fn subtract_inside(
+    piece: ipnet::IpNet,
+    removed: &[ipnet::IpNet],
+    limit: usize,
+    result: &mut Vec<ipnet::IpNet>,
+) -> bool {
+    count_set_work(1);
+    let Some(first) = removed.first() else {
+        result.push(piece);
+        return result.len() <= limit;
+    };
+    if contains_network(first, &piece) {
+        return true;
     }
-    if contains_network(removed, &piece) {
-        return Vec::new();
-    }
-    if !contains_network(&piece, removed) {
-        return vec![piece];
-    }
+    let halves = piece
+        .subnets(piece.prefix_len() + 1)
+        .ok()
+        .and_then(|mut halves| Some((halves.next()?, halves.next()?)));
+    let Some((low, high)) = halves else {
+        result.push(piece);
+        return result.len() <= limit;
+    };
+    let split = removed.partition_point(|net| net.network() < high.network());
+    subtract_inside(low, &removed[..split], limit, result)
+        && subtract_inside(high, &removed[split..], limit, result)
+}
+
+/// `left` outside `right`; `None` when that takes more than `limit` prefixes.
+fn subtract_networks_within(
+    left: &[ipnet::IpNet],
+    right: &[ipnet::IpNet],
+    limit: usize,
+) -> Option<Vec<ipnet::IpNet>> {
+    let removed = normalize_networks(right.to_vec());
     let mut result = Vec::new();
-    let mut current = piece;
-    while current.prefix_len() < removed.prefix_len() {
-        let Ok(mut halves) = current.subnets(current.prefix_len() + 1) else {
-            return vec![piece];
-        };
-        let (Some(first), Some(second)) = (halves.next(), halves.next()) else {
-            return vec![piece];
-        };
-        if contains_network(&first, removed) {
-            result.push(second);
-            current = first;
-        } else {
-            result.push(first);
-            current = second;
+    for piece in normalize_networks(left.to_vec()) {
+        // A removed prefix covering the piece starts at or before it.
+        let start = removed.partition_point(|net| net.network() < piece.network());
+        let covered = removed[..removed.partition_point(|net| net.network() <= piece.network())]
+            .last()
+            .is_some_and(|net| {
+                network_family(net) == network_family(&piece) && contains_network(net, &piece)
+            });
+        if covered {
+            continue;
+        }
+        let end = removed.partition_point(|net| net.network() <= piece.broadcast());
+        if !subtract_inside(piece, &removed[start..end], limit, &mut result) {
+            return None;
         }
     }
-    result
+    Some(normalize_networks(result))
 }
 
 fn subtract_networks(left: &[ipnet::IpNet], right: &[ipnet::IpNet]) -> Vec<ipnet::IpNet> {
-    let mut pieces = left.to_vec();
-    for removed in right {
-        pieces = pieces
-            .into_iter()
-            .flat_map(|piece| subtract_one(piece, removed))
-            .collect();
-    }
-    normalize_networks(pieces)
+    subtract_networks_within(left, right, usize::MAX).expect("no list is longer than usize::MAX")
 }
 
 fn normalize_ports(mut ranges: Vec<(u16, u16)>) -> Vec<(u16, u16)> {
+    count_set_work(ranges.len());
     ranges.sort();
     let mut merged: Vec<(u16, u16)> = Vec::new();
     for (start, end) in ranges {
@@ -1165,37 +1256,47 @@ fn normalize_ports(mut ranges: Vec<(u16, u16)>) -> Vec<(u16, u16)> {
 }
 
 fn intersect_ports(left: &[(u16, u16)], right: &[(u16, u16)]) -> Vec<(u16, u16)> {
+    let (left, right) = (
+        normalize_ports(left.to_vec()),
+        normalize_ports(right.to_vec()),
+    );
     let mut result = Vec::new();
-    for &(a, b) in left {
-        for &(c, d) in right {
-            let (start, end) = (a.max(c), b.min(d));
-            if start <= end {
-                result.push((start, end));
-            }
+    let (mut i, mut j) = (0, 0);
+    while let (Some(&(a, b)), Some(&(c, d))) = (left.get(i), right.get(j)) {
+        let (start, end) = (a.max(c), b.min(d));
+        if start <= end {
+            result.push((start, end));
+        }
+        if b <= d {
+            i += 1;
+        } else {
+            j += 1;
         }
     }
-    normalize_ports(result)
+    result
 }
 
 fn subtract_ports(left: &[(u16, u16)], right: &[(u16, u16)]) -> Vec<(u16, u16)> {
-    let mut pieces = left.to_vec();
-    for &(c, d) in right {
-        let mut next = Vec::new();
-        for (a, b) in pieces {
-            if d < a || c > b {
-                next.push((a, b));
-                continue;
-            }
-            if c > a {
-                next.push((a, c - 1));
-            }
-            if d < b {
-                next.push((d + 1, b));
-            }
+    let removed = normalize_ports(right.to_vec());
+    let mut result = Vec::new();
+    let mut from = 0;
+    for (a, b) in normalize_ports(left.to_vec()) {
+        while removed.get(from).is_some_and(|&(_, d)| d < a) {
+            from += 1;
         }
-        pieces = next;
+        // The first port of this range not yet removed or kept.
+        let mut start = Some(a);
+        for &(c, d) in removed[from..].iter().take_while(|&&(c, _)| c <= b) {
+            if let Some(first) = start.filter(|&first| c > first) {
+                result.push((first, c - 1));
+            }
+            start = d.checked_add(1).filter(|&next| next <= b);
+        }
+        if let Some(first) = start {
+            result.push((first, b));
+        }
     }
-    normalize_ports(pieces)
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -1229,6 +1330,9 @@ struct Allow<'a> {
     protocol: Protocol,
     source_any: bool,
     destination_known: bool,
+    /// The allow names no destination and what this host delivers to itself
+    /// is unknown, so no destination match can be told apart from it.
+    delivery_unknown: bool,
     /// The allowed traffic as the packet enters the stack: for a FORWARD
     /// allow to a published Docker service, the publication tuple before
     /// Docker's DNAT (the conntrack original the allow matches).
@@ -1443,6 +1547,8 @@ impl<'a> Allow<'a> {
             ct: analysed_conntrack_states(*protocol),
             dtype,
             uncertain: false,
+            unproved: false,
+            marked: false,
             converted: false,
         };
         let targets = container_targets
@@ -1474,6 +1580,7 @@ impl<'a> Allow<'a> {
             protocol: *protocol,
             source_any,
             destination_known,
+            delivery_unknown: false,
             initial,
             translated,
             expected_dnat,
@@ -1572,6 +1679,8 @@ impl<'a> Allow<'a> {
                 TYPE_ALL
             },
             uncertain: false,
+            unproved: false,
+            marked: false,
             converted: false,
         };
         let input = *path == PacketPath::Input;
@@ -1601,6 +1710,7 @@ impl<'a> Allow<'a> {
             protocol: *protocol,
             source_any,
             destination_known: !original_destinations.is_empty(),
+            delivery_unknown: false,
             initial,
             translated: Some(translated),
             expected_dnat: None,
@@ -1669,6 +1779,8 @@ struct Taint {
     /// change after ManyFW's chain may reroute the packet (`ip_route_me_harder`),
     /// so later chains may see another output interface.
     oif: bool,
+    /// A mark, state or similar that a later match may read.
+    mark: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1834,6 +1946,96 @@ struct Flow {
     returned: Vec<Class>,
 }
 
+/// How many addresses and ports the matches of a rule list.
+fn listed_entries(rule: &ForeignRule) -> usize {
+    rule.items
+        .iter()
+        .map(|item| {
+            let RuleItem::Match(condition) = item else {
+                return 0;
+            };
+            let condition = match condition {
+                Condition::NamedSet { condition, .. } => condition,
+                literal => literal,
+            };
+            match condition {
+                Condition::SourceAddress { networks, .. }
+                | Condition::DestinationAddress { networks, .. } => networks.len(),
+                Condition::DestinationPort { ranges, .. } => ranges.len(),
+                _ => 0,
+            }
+        })
+        .sum()
+}
+
+/// What the named sets of a dropping rule matched of the class it drops: one
+/// element is named, never the whole set.
+fn set_notes(items: &[RuleItem], class: &Class) -> Vec<String> {
+    let address = |net: &ipnet::IpNet| {
+        if net.prefix_len() == net.max_prefix_len() {
+            net.addr().to_string()
+        } else {
+            net.to_string()
+        }
+    };
+    // One intersection with the whole list, never one per element: an element
+    // is looked for only when the match is not negated.
+    let note = |name: &str, what: &str, negated: bool, example: &dyn Fn() -> Option<String>| {
+        if negated {
+            return format!(" ({what} outside set {name})");
+        }
+        example().map_or_else(
+            || format!(" ({what} in set {name})"),
+            |example| format!(" ({what} in set {name}, for example {example})"),
+        )
+    };
+    let first_address = |own: &[ipnet::IpNet], listed: &[ipnet::IpNet]| {
+        intersect_networks(own, listed).first().map(address)
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let RuleItem::Match(Condition::NamedSet {
+                name, condition, ..
+            }) = item
+            else {
+                return None;
+            };
+            Some(match condition.as_ref() {
+                Condition::SourceAddress { negated, networks } => {
+                    note(name, "source address", *negated, &|| {
+                        first_address(&class.saddr, networks)
+                    })
+                }
+                Condition::DestinationAddress { negated, networks } => {
+                    note(name, "destination address", *negated, &|| {
+                        first_address(&class.daddr, networks)
+                    })
+                }
+                Condition::DestinationPort { negated, ranges } => {
+                    note(name, "destination port", *negated, &|| {
+                        let listed = ranges
+                            .iter()
+                            .map(|range| (range.start, range.end))
+                            .collect::<Vec<_>>();
+                        intersect_ports(&class.ports, &listed)
+                            .first()
+                            .map(|&(start, end)| {
+                                if start == end {
+                                    start.to_string()
+                                } else {
+                                    format!("{start}-{end}")
+                                }
+                            })
+                    })
+                }
+                Condition::Protocol { negated, .. } => note(name, "protocol", *negated, &|| None),
+                _ => return None,
+            })
+        })
+        .collect()
+}
+
 fn dedup(classes: Vec<Class>) -> Vec<Class> {
     classes
         .into_iter()
@@ -1888,11 +2090,16 @@ impl<'a> Exec<'a> {
     }
 
     fn finding(&mut self, definite: bool, detail: String) {
+        self.finding_about(ConflictSubject::Other, definite, detail);
+    }
+
+    fn finding_about(&mut self, subject: ConflictSubject, definite: bool, detail: String) {
         if self.mode != Mode::Main || self.allow.bypass {
             return;
         }
         self.findings.push(ConflictDiagnostic {
             notes: Vec::new(),
+            subject,
             code: if definite {
                 "foreign_drop_conflict".into()
             } else {
@@ -1979,6 +2186,7 @@ impl<'a> Exec<'a> {
         let id = self.allow.rule_id;
         self.findings.push(ConflictDiagnostic {
             notes: Vec::new(),
+            subject: ConflictSubject::Other,
             code: OPENED_BY_REWRITE.into(),
             detail: format!(
                 "{REDIRECTED_TRAFFIC}: {location} rewrites {family} {protocol} {original} to {target} before ManyFW's INPUT chain, which judges the rewritten connection, so traffic to {original} still reaches the service that allow rule {id} opens on {reached}, from the sources that rule allows. ManyFW does not manage that rule"
@@ -2011,6 +2219,7 @@ impl<'a> Exec<'a> {
         };
         self.findings.push(ConflictDiagnostic {
             notes: Vec::new(),
+            subject: ConflictSubject::Other,
             code: "foreign_translation_bypass".into(),
             detail,
         });
@@ -2037,6 +2246,7 @@ impl<'a> Exec<'a> {
         let id = self.allow.rule_id;
         self.findings.push(ConflictDiagnostic {
             notes: Vec::new(),
+            subject: ConflictSubject::Other,
             code: "foreign_translation_bypass".into(),
             detail: format!(
                 "deny rule {id} may be bypassed by {location}: {what} may change the source the process chose before ManyFW's OUTPUT chain decides it; resolve the foreign rule in its owning tool, or make it provably disjoint from the denied traffic, before applying"
@@ -2073,6 +2283,7 @@ impl<'a> Exec<'a> {
         };
         self.findings.push(ConflictDiagnostic {
             notes: Vec::new(),
+            subject: ConflictSubject::Other,
             code: "foreign_translation_bypass".into(),
             detail,
         });
@@ -2105,6 +2316,7 @@ impl<'a> Exec<'a> {
         let id = self.allow.rule_id;
         self.findings.push(ConflictDiagnostic {
             notes: Vec::new(),
+            subject: ConflictSubject::Other,
             code: "foreign_drop_possible_conflict".into(),
             detail: format!(
                 "allow rule {id} may conflict with {location}: it may drop traffic an earlier rewrite turned into the allowed traffic; resolve it in its owning tool before applying"
@@ -2125,16 +2337,34 @@ impl<'a> Exec<'a> {
             });
             return;
         }
+        // A policy drop (no statement) is its base chain's.
+        let statement = if id == 0 {
+            std::ptr::from_ref(self.base) as usize
+        } else {
+            id
+        };
         let id = self.allow.rule_id;
+        // The accept derived from a NAT entry is not an allow rule: with
+        // ManyFW's translation in place a drop does not only refuse more.
+        let subject = if self.allow.own_translation.is_none() {
+            ConflictSubject::ShadowedAllow {
+                rule_id: id.into(),
+                statements: BTreeMap::from([((statement, self.allow.family), !class.unproved)]),
+            }
+        } else {
+            ConflictSubject::Other
+        };
         if class.uncertain {
-            self.finding(
+            self.finding_about(
+                subject,
                 false,
                 format!(
                     "allow rule {id} may conflict with {location}; the foreign rule cannot be fully analyzed, so resolve it in its owning tool before applying"
                 ),
             );
         } else {
-            self.finding(
+            self.finding_about(
+                subject,
                 true,
                 format!(
                     "allow rule {id} conflicts with {location}; resolve the foreign rule in its owning tool before applying"
@@ -2217,15 +2447,15 @@ impl<'a> Exec<'a> {
     fn split(&self, condition: &Condition, class: &Class) -> (Option<Class>, Option<Class>) {
         let opaque = || {
             (
-                Some(class.clone().uncertain()),
-                Some(class.clone().uncertain()),
+                Some(class.clone().undecided()),
+                Some(class.clone().undecided()),
             )
         };
         // A match on a field another hook may still change: it proves an
         // overlap when every packet of the class matches, never a difference.
         let one_sided = |matching: bool, other: bool| {
             if matching && !other {
-                (Some(class.clone()), Some(class.clone().uncertain()))
+                (Some(class.clone()), Some(class.clone().undecided()))
             } else {
                 opaque()
             }
@@ -2240,6 +2470,38 @@ impl<'a> Exec<'a> {
         let observed = self.ruleset.statements_observed;
         match condition {
             Condition::Opaque { .. } => opaque(),
+            // What could carry traffic past a deny is shielded only by
+            // what cannot be edited later: removing an element would open
+            // the deny without anything being asked.
+            Condition::NamedSet {
+                constant: false, ..
+            } if self.allow.bypass => opaque(),
+            Condition::NamedSet {
+                expires, condition, ..
+            } => {
+                let (matching, other) = match condition.as_ref() {
+                    // Nothing is in an empty set: its negation matches
+                    // everything.
+                    Condition::SourceAddress { negated, networks }
+                    | Condition::DestinationAddress { negated, networks }
+                        if networks.is_empty() =>
+                    {
+                        decided(*negated)
+                    }
+                    Condition::Protocol { negated, protocols } if protocols.is_empty() => {
+                        decided(*negated)
+                    }
+                    Condition::DestinationPort { negated, ranges } if ranges.is_empty() => {
+                        decided(*negated)
+                    }
+                    listed => self.split(listed, class),
+                };
+                if *expires {
+                    (matching, Some(class.clone()))
+                } else {
+                    (matching, other)
+                }
+            }
             Condition::Family(family) => decided(*family == self.allow.family),
             Condition::Protocol { negated, protocols } => {
                 // A named set or variable is not a literal protocol.
@@ -2441,15 +2703,15 @@ impl<'a> Exec<'a> {
     ) -> (Option<Class>, Option<Class>) {
         if networks.is_empty() {
             return (
-                Some(class.clone().uncertain()),
-                Some(class.clone().uncertain()),
+                Some(class.clone().undecided()),
+                Some(class.clone().undecided()),
             );
         }
         let families = networks.iter().map(network_family).collect::<BTreeSet<_>>();
         if families.len() > 1 {
             return (
-                Some(class.clone().uncertain()),
-                Some(class.clone().uncertain()),
+                Some(class.clone().undecided()),
+                Some(class.clone().undecided()),
             );
         }
         if !families.contains(&self.allow.family) {
@@ -2459,11 +2721,12 @@ impl<'a> Exec<'a> {
         let current = if source { &class.saddr } else { &class.daddr };
         let listed = normalize_networks(networks.to_vec());
         let inside = intersect_networks(current, &listed);
-        let outside = subtract_networks(current, &listed);
-        let (matching, other) = if negated {
-            (outside, inside)
+        // `None`: too many prefixes to carry, so that side keeps the whole
+        // class.
+        let outside = if inside.is_empty() {
+            Some(current.clone())
         } else {
-            (inside, outside)
+            subtract_networks_within(current, &listed, MAX_CLASS_PREFIXES)
         };
         let with = |set: Vec<ipnet::IpNet>| {
             if set.is_empty() {
@@ -2480,11 +2743,20 @@ impl<'a> Exec<'a> {
                 // may not concern this host.
                 if narrowed && !self.allow.destination_known {
                     next.uncertain = true;
+                    next.unproved |= self.allow.delivery_unknown;
                 }
             }
             Some(next)
         };
-        (with(matching), with(other))
+        let outside = match outside {
+            Some(outside) => with(outside),
+            None => Some(class.clone().undecided()),
+        };
+        if negated {
+            (outside, with(inside))
+        } else {
+            (with(inside), outside)
+        }
     }
 
     fn run_chain(
@@ -2500,9 +2772,11 @@ impl<'a> Exec<'a> {
                 break;
             }
             let mut flow = Flow::default();
+            let listed = listed_entries(rule);
             for class in live {
                 self.position.step += 1;
-                self.steps += 1;
+                self.steps +=
+                    1 + (listed + class.saddr.len() + class.daddr.len()) / PREFIXES_PER_STEP;
                 if self.steps > MAX_STEPS {
                     self.exhausted = true;
                     break;
@@ -2574,7 +2848,10 @@ impl<'a> Exec<'a> {
             Statement::Continue => Some(class),
             Statement::Accept => None,
             Statement::Drop | Statement::Reject => {
-                let location = self.location(chain, rule.handle);
+                let mut location = self.location(chain, rule.handle);
+                for note in set_notes(&rule.items, &class) {
+                    location.push_str(&note);
+                }
                 self.report_drop(std::ptr::from_ref(statement) as usize, &class, location);
                 None
             }
@@ -2625,7 +2902,12 @@ impl<'a> Exec<'a> {
                 }
                 None
             }
-            Statement::VerdictMap { entries } => {
+            Statement::VerdictMap { editable, entries } => {
+                // As with an editable set: an entry's verdict never shields
+                // what a deny must hold against.
+                if *editable && self.allow.bypass {
+                    flow.next.push(class.clone().uncertain());
+                }
                 let mut remaining = Some(class);
                 for entry in entries {
                     let Some(current) = remaining.take() else {
@@ -3048,6 +3330,12 @@ impl<'a> Exec<'a> {
             return None;
         }
         let mut next = class.uncertain();
+        if field == RewriteField::Other {
+            next.marked = true;
+            self.taint.mark = true;
+        } else {
+            next.unproved = true;
+        }
         match field {
             RewriteField::SourceAddress => {
                 self.taint.saddr = true;
@@ -3260,6 +3548,7 @@ fn analyze_allow(
         && path == PacketPath::Input
     {
         if let Some(delivery) = ruleset.local_delivery.as_ref() {
+            allow.delivery_unknown = delivery.of(allow.family).is_err();
             if let Ok(mut reachable) = delivery.of(allow.family) {
                 if !reachable.is_empty() {
                     reachable.extend(delivery.unresolved(allow.family));
@@ -3276,6 +3565,7 @@ fn analyze_allow(
         for reason in &ruleset.unanalysable {
             findings.push(ConflictDiagnostic {
                 notes: Vec::new(),
+                subject: ConflictSubject::Other,
                 code: "foreign_drop_possible_conflict".into(),
                 detail: format!(
                     "allow rule {} may conflict with foreign firewall state: {reason}; resolve it in its owning tool before applying",
@@ -3359,6 +3649,7 @@ fn analyze_allow(
                 right.3.key(),
             ))
         });
+        let unknown_sources = matches!(&observed, Some(Err(_))) && !unrestricted_sources;
         let exec = |mode: Mode,
                     index: usize,
                     steps: usize,
@@ -3456,6 +3747,14 @@ fn analyze_allow(
                                 class.saddr = sources.clone();
                             }
                             class.uncertain |= stage == Stage::Unknown;
+                            // Without this host's sources every allowed one
+                            // is taken for locally generated.
+                            class.unproved |= stage == Stage::Unknown || unknown_sources;
+                            class.marked |= exec.taint.mark;
+                            class.unproved |= exec.taint.saddr
+                                || exec.taint.daddr
+                                || exec.taint.ports
+                                || exec.taint.oif;
                             if exec.taint.saddr {
                                 class.saddr = vec![any_network(allow.family)];
                                 class.uncertain = true;
@@ -3583,6 +3882,7 @@ fn analyze_allow(
                             taint.daddr |= produced.daddr;
                             taint.ports |= produced.ports;
                             taint.oif |= produced.oif;
+                            taint.mark |= produced.mark;
                         }
                     }
                     let done = exec(
@@ -3600,11 +3900,13 @@ fn analyze_allow(
                         daddr: produced[index].daddr || done.taint.daddr,
                         ports: produced[index].ports || done.taint.ports,
                         oif: produced[index].oif || done.taint.oif,
+                        mark: produced[index].mark || done.taint.mark,
                     };
                     changed |= grown.saddr != produced[index].saddr
                         || grown.daddr != produced[index].daddr
                         || grown.ports != produced[index].ports
-                        || grown.oif != produced[index].oif;
+                        || grown.oif != produced[index].oif
+                        || grown.mark != produced[index].mark;
                     produced[index] = grown;
                     round.extend(done.findings);
                 }
@@ -3665,6 +3967,7 @@ fn analyze_allow(
                 {
                     findings.push(ConflictDiagnostic {
                         notes: Vec::new(),
+                        subject: ConflictSubject::Other,
                         code: "foreign_drop_possible_conflict".into(),
                         detail: format!(
                             "allow rule {} may conflict with {}: it may drop traffic that {} rewrites into the allowed traffic; resolve it in its owning tool before applying",
@@ -3677,6 +3980,7 @@ fn analyze_allow(
         if exhausted {
             findings.push(ConflictDiagnostic {
                 notes: Vec::new(),
+                subject: ConflictSubject::Other,
                 code: "foreign_drop_possible_conflict".into(),
                 detail: format!(
                     "allow rule {} may conflict with foreign rules: the path analysis exceeded its bound of {MAX_STEPS} evaluations; resolve the foreign rules in their owning tools before applying",
@@ -3807,6 +4111,7 @@ fn analyze_deny_bypass(
             .iter()
             .map(|reason| ConflictDiagnostic {
                 notes: Vec::new(),
+                subject: ConflictSubject::Other,
                 code: "foreign_translation_bypass".into(),
                 detail: if output {
                     format!(
@@ -3829,6 +4134,7 @@ fn analyze_deny_bypass(
     if !ruleset.statements_observed {
         return vec![ConflictDiagnostic {
             notes: Vec::new(),
+            subject: ConflictSubject::Other,
             code: "foreign_translation_bypass".into(),
             detail: format!(
                 "deny rule {} may be bypassed: the foreign rules were observed without their statements (a flat projection), so a {} {place} cannot be ruled out; discover with the structured ruleset before planning",
@@ -3845,6 +4151,7 @@ fn analyze_deny_bypass(
     if exhausted {
         findings.push(ConflictDiagnostic {
             notes: Vec::new(),
+            subject: ConflictSubject::Other,
             code: "foreign_translation_bypass".into(),
             detail: format!(
                 "deny rule {} may be bypassed: the path analysis exceeded its bound of {MAX_STEPS} evaluations {place}; resolve the foreign rules in their owning tools before applying",
@@ -4390,6 +4697,7 @@ pub(super) fn own_translation_collisions(
         };
         let finding = |location: String, detail: &str| ConflictDiagnostic {
             notes: Vec::new(),
+            subject: ConflictSubject::Other,
             code: "own_translation_collision".into(),
             detail: format!(
                 "NAT entry {nat_id} collides with {location}: {detail}; ManyFW's translation runs first and would shadow it, so resolve it in its owning tool, or remove the entry, before applying"
@@ -4528,7 +4836,7 @@ pub(super) fn own_translation_collisions(
                                 "a transfer to an unobserved chain (it may translate)".to_owned()
                             })
                         }
-                        Statement::VerdictMap { entries } => entries
+                        Statement::VerdictMap { entries, .. } => entries
                             .iter()
                             .any(|entry| match &entry.verdict {
                                 Statement::Unknown { .. } => true,
@@ -4691,6 +4999,7 @@ pub(super) fn own_nat_deny_bypasses(
             if overlap {
                 findings.push(ConflictDiagnostic {
                     notes: Vec::new(),
+                    subject: ConflictSubject::Other,
                     code: "own_translation_bypass".into(),
                     detail: format!(
                         "deny rule {rule_id} ({path:?}) may be bypassed by ManyFW NAT entry {nat_id}: the entry translates traffic the deny names on PREROUTING, before ManyFW's {path:?} chain decides it, so the deny would see the translated destination instead; change the policy so that NAT entry is provably disjoint from the denied traffic"
@@ -4841,6 +5150,9 @@ impl OwnMatch {
             } => !self.dstnat && names(&self.oif, *negated, listed),
             Condition::ConntrackState { .. }
             | Condition::DestinationType { .. }
+            // Only drop, reject, accept, and return rules hold one, and those
+            // end the walk that asks this.
+            | Condition::NamedSet { .. }
             | Condition::Opaque { .. } => false,
         }
     }
@@ -4848,3 +5160,113 @@ impl OwnMatch {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod network_set_tests {
+    use super::*;
+
+    /// The addresses of a set inside 10.0.0.0/24, one bit each.
+    fn bits(networks: &[ipnet::IpNet]) -> Vec<bool> {
+        (0..=255_u8)
+            .map(|host| {
+                let address = IpAddr::from([10, 0, 0, host]);
+                networks.iter().any(|net| net.contains(&address))
+            })
+            .collect()
+    }
+
+    /// The port sweeps agree with counting ports, and stay canonical.
+    #[test]
+    fn port_arithmetic_matches_brute_force() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        let held = |ranges: &[(u16, u16)]| {
+            (0..=300_u16)
+                .map(|port| ranges.iter().any(|&(a, b)| a <= port && port <= b))
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..2000 {
+            let mut list = || {
+                (0..next(12))
+                    .map(|_| {
+                        let start = u16::try_from(next(260)).unwrap();
+                        (start, start + u16::try_from(next(20)).unwrap())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (left, right) = (list(), list());
+            let both = intersect_ports(&left, &right);
+            let only = subtract_ports(&left, &right);
+            let expected = held(&left).into_iter().zip(held(&right));
+            assert_eq!(
+                held(&both),
+                expected.clone().map(|(a, b)| a && b).collect::<Vec<_>>(),
+                "{left:?} & {right:?}"
+            );
+            assert_eq!(
+                held(&only),
+                expected.map(|(a, b)| a && !b).collect::<Vec<_>>(),
+                "{left:?} - {right:?}"
+            );
+            assert_eq!(both, normalize_ports(both.clone()));
+            assert_eq!(only, normalize_ports(only.clone()));
+        }
+    }
+
+    /// The set arithmetic agrees with counting addresses, and its results are
+    /// canonical: sorted, with no prefix inside another.
+    #[test]
+    fn network_arithmetic_matches_brute_force() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for _ in 0..2000 {
+            let mut list = || {
+                (0..next(12))
+                    .map(|_| {
+                        let length = 24 + u8::try_from(next(9)).unwrap();
+                        let host = u8::try_from(next(256)).unwrap();
+                        ipnet::IpNet::new(IpAddr::from([10, 0, 0, host]), length)
+                            .unwrap()
+                            .trunc()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (left, right) = (list(), list());
+            let both = intersect_networks(&left, &right);
+            let only = subtract_networks(&left, &right);
+            let expected = bits(&left).into_iter().zip(bits(&right));
+            assert_eq!(
+                bits(&both),
+                expected.clone().map(|(a, b)| a && b).collect::<Vec<_>>(),
+                "{left:?} & {right:?}"
+            );
+            assert_eq!(
+                bits(&only),
+                expected.map(|(a, b)| a && !b).collect::<Vec<_>>(),
+                "{left:?} - {right:?}"
+            );
+            for result in [&both, &only, &normalize_networks(left.clone())] {
+                assert!(
+                    result.windows(2).all(|pair| pair[0] < pair[1]),
+                    "{result:?}"
+                );
+                assert!(
+                    result.iter().all(|net| result
+                        .iter()
+                        .all(|other| other == net || !contains_network(other, net))),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+}
