@@ -1390,3 +1390,74 @@ fn an_untrusted_restore_executable_is_a_blocker_of_its_own() {
         assert_eq!(found.restore_blocker.state, "none", "{enabled:?}");
     }
 }
+
+/// Only a translation that brings another TCP port to SSH's reaches it
+/// without an allow of its own.
+#[test]
+fn only_a_tcp_translation_from_another_port_hides_the_note() {
+    let listeners = || vec![served("192.0.2.1:2222", true, false)];
+    let udp = {
+        let mut plan = redirecting(denying("deny", ""), 22, 2222);
+        if let Some(PlanOperation::EnsureTranslation { protocol, .. }) = plan
+            .operations
+            .last_mut()
+            .and_then(|operation| operation.planned_operation.as_mut())
+        {
+            *protocol = Some(manyfw_core::Protocol::Udp);
+        }
+        plan
+    };
+    for (name, plan) in [
+        ("udp", udp),
+        ("same port", redirecting(denying("deny", ""), 2222, 2222)),
+    ] {
+        let report = ssh_status(plan, evidence(listeners()));
+        assert_eq!(report.ssh_access.state, "closed_by_policy", "{name}");
+    }
+}
+
+/// [`evidence`] of a host that holds `addresses` beside loopback.
+fn holding(listeners: Vec<ServedListener>, addresses: &[&str]) -> SshEvidence {
+    let mut evidence = evidence(listeners);
+    evidence.addresses.retain(|held| held.interface == "lo");
+    evidence
+        .addresses
+        .extend(addresses.iter().map(|address| HeldAddress {
+            interface: "eth0".into(),
+            address: address.parse().unwrap(),
+        }));
+    evidence
+}
+
+/// A family the host has only a link-local address in does not open a port
+/// that is closed where the host is reached; a host with nothing else is
+/// judged by what it has.
+#[test]
+fn a_link_local_address_alone_does_not_open_a_port() {
+    let pair = || {
+        vec![
+            served("0.0.0.0:22", true, false),
+            served("[::]:22", true, false),
+        ]
+    };
+    let v4_allow = || denying("deny", &allow(22, "cidr:198.51.100.0/24"));
+    // IPv4 is only the autoconfigured address: SSH is closed where it is
+    // reached, over IPv6.
+    for listeners in [pair(), vec![dual_stack("[::]:22")]] {
+        let report = ssh_status(
+            v4_allow(),
+            holding(listeners, &["169.254.7.7", "2001:db8::1", "fe80::1"]),
+        );
+        assert_eq!(report.ssh_access.state, "closed_by_policy");
+        assert_eq!(
+            report.ssh_access.details,
+            [closed_line("[::]:22", "IPv6", 22)]
+        );
+    }
+    // The common host: IPv4 allowed, IPv6 link-local only.
+    let report = ssh_status(v4_allow(), holding(pair(), &["192.0.2.1", "fe80::1"]));
+    assert_eq!(report.ssh_access.state, "none", "{:?}", report.ssh_access);
+    // Nothing but link-local addresses: open through one is open.
+    let report = ssh_status(v4_allow(), holding(pair(), &["169.254.7.7", "fe80::1"]));
+    assert_eq!(report.ssh_access.state, "none", "{:?}", report.ssh_access);
+}

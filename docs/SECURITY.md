@@ -660,7 +660,11 @@ may care about:
 
   A foreign change that lands while the batch runs is judged the same way, from
   the foreign objects alone before and after it; one made and undone between two
-  listings is not seen.
+  listings is not seen. The compared listing and the capture that is admitted
+  again are separate reads, so a ban that comes and goes in step with them can
+  be confirmed without having been judged. Only drop or reject objects and set
+  elements can differ that way, so nothing opens, and `status` still reports the
+  conflict while such a ban is loaded.
 
   A pending transaction is meant to be finished by the build that started it. An
   older build does not read `restrict-v1:`: its `confirm` rolls such a
@@ -926,7 +930,10 @@ Residual risks, stated plainly:
   foreign change landing during the batch became the expected state unjudged,
   and a named quota's changed limit was invisible. The second, and the panic on
   an unexpected `xt` object, predate or sit beside that change; the repairs are
-  **not re-reviewed** and have no KVM evidence. A command that hangs while ManyFW reads the ruleset (`nft`,
+  **not re-reviewed** and have no KVM evidence. The closing review of
+  e5af99c..6c60614 found no fail-open and nothing above low: its two lows about
+  the `ssh_access` note are repaired, and the one about the timing of the
+  admitted capture is documented above. A command that hangs while ManyFW reads the ruleset (`nft`,
   `iptables-save`) is not timed out: it holds the transaction lock past the
   deadline, and the rollback waits until it ends.
 - **A manual rollback of another build's record can be refused while ban lists

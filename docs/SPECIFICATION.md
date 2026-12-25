@@ -2041,7 +2041,10 @@ there is no repository-relative default policy path.
   be deliberate. It is judged by port. A port is closed only when, for every
   address and family an SSH listener serves it on, the confirmed INPUT policy
   has a deny or reject default for the family, blocks new connections from every
-  source, and ManyFW's own NAT brings no other port to it; an SSH port reached
+  source, and ManyFW's own NAT brings no other TCP port to it. For a wildcard
+  listener, a family the host has only link-local addresses (`fe80::/10`,
+  `169.254.0.0/16`) in is not counted, unless the host has no other address. An
+  SSH port reached
   in one family (an IPv4-only allow for sshd on `0.0.0.0` and `[::]`) has no
   detail. A partial allow (a source, interface or destination restriction)
   counts as allowed. Each detail then names one listener and family of a closed

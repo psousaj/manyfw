@@ -2720,3 +2720,15 @@ no KVM evidence:
 - Documented, not changed: stateful statements after an added drop, and what
   still rolls back (a rule added through firewalld, the first `ipset` ban,
   extensions other than `multiport`).
+
+## 2026-12-25: closing review (`e5af99c..6c60614`)
+
+No fail-open and nothing above low; the ten audit findings are closed.
+
+- Repaired: the `ssh_access` note was hidden by a translation that is not TCP or
+  does not bring another port, and by a family the host has only a link-local
+  address in.
+- Documented, not changed: the comparison listing and the admitted capture are
+  separate reads. A ban that comes and goes in step with them can be confirmed
+  unjudged. Only drop or reject objects and set elements can differ, so nothing
+  opens, and `status` still reports the conflict while the ban is loaded.

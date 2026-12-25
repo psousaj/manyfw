@@ -11,7 +11,7 @@ use crate::service::{self, System as _};
 use manyfw_core::backend::{AddressFamily, PlanOperation};
 use manyfw_core::lockout::{CutListener, HeldAddress, Listener, cut_listeners};
 use manyfw_core::transaction::TransactionPlan;
-use manyfw_core::{Action, NatAction, NatChain};
+use manyfw_core::{Action, NatAction, NatChain, PortScope, Protocol};
 use manyfw_linux::management::{self, Procfs, ServedListener, SockDiag};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -205,16 +205,30 @@ pub(super) fn ssh_item(
     }
 }
 
-/// The families a listener bound to `address` may serve remote clients in.
+/// The families a listener bound to `address` may serve remote clients in. A
+/// wildcard one does not count a family the host has only link-local addresses
+/// in, unless it has no other address at all.
 fn served_families(
     address: IpAddr,
     v6_only: Option<bool>,
     addresses: &[HeldAddress],
 ) -> Vec<AddressFamily> {
     let bound = address.to_canonical();
+    let link_local = |address: IpAddr| match address {
+        IpAddr::V4(address) => address.is_link_local(),
+        IpAddr::V6(address) => address.is_unicast_link_local(),
+    };
+    let remote = || {
+        addresses
+            .iter()
+            .map(|held| held.address)
+            .filter(|address| !address.is_loopback())
+    };
+    let routable = remote().any(|address| !link_local(address));
     let held = |family: AddressFamily| {
-        addresses.iter().any(|held| {
-            !held.address.is_loopback() && held.address.is_ipv4() == (family == AddressFamily::Ipv4)
+        remote().any(|address| {
+            address.is_ipv4() == (family == AddressFamily::Ipv4)
+                && !(routable && link_local(address))
         })
     };
     [AddressFamily::Ipv4, AddressFamily::Ipv6]
@@ -234,7 +248,7 @@ fn served_families(
         .collect()
 }
 
-/// Whether the plan's own translations bring another port of this host to
+/// Whether the plan's own translations bring another TCP port of this host to
 /// `port`, so what listens there is reached without an allow of its own.
 fn translated_to(operations: &[&PlanOperation], port: u16, addresses: &[HeldAddress]) -> bool {
     operations.iter().any(|operation| match operation {
@@ -243,9 +257,19 @@ fn translated_to(operations: &[&PlanOperation], port: u16, addresses: &[HeldAddr
             action,
             to_address,
             to_port: Some(to_port),
+            protocol: Some(Protocol::Tcp),
+            ports,
             ..
         } => {
-            (to_port.start..=to_port.end).contains(&port)
+            let from_another = match ports {
+                PortScope::Specific(ranges) => ranges
+                    .iter()
+                    .any(|range| range.start != port || range.end != port),
+                PortScope::Any => true,
+                PortScope::NotApplicable => false,
+            };
+            from_another
+                && (to_port.start..=to_port.end).contains(&port)
                 && (*action == NatAction::Redirect
                     || to_address.is_some_and(|to| {
                         addresses.iter().any(|held| held.address == IpAddr::V4(to))
