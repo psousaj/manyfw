@@ -1054,25 +1054,40 @@ fn any_other_change_is_not_readmitted() {
         with_fail2ban(host(), &[]),
         map(json!([["192.0.2.2", {"accept": null}]])),
     )));
-    // A set's declaration, beside its elements.
-    let mut redeclared = with_fail2ban(host(), &["203.0.113.9"]);
-    let text = String::from_utf8(redeclared.outputs["nft"].clone()).unwrap();
-    redeclared.outputs.insert(
-        "nft".into(),
-        text.replace(
-            "\"type\":\"ipv4_addr\"",
-            "\"flags\":[\"interval\"],\"type\":\"ipv4_addr\"",
+    // The declaration of a set that another rule than a drop reads.
+    let allowing = |declaration: Value| {
+        with_entries(
+            host(),
+            json!([
+                {"table": {"family": "inet", "name": "other"}},
+                {"set": declaration},
+                {"chain": {"family": "inet", "table": "other", "name": "in", "type": "filter",
+                    "hook": "input", "prio": 0, "policy": "accept"}},
+                {"rule": {"family": "inet", "table": "other", "chain": "in", "handle": 9,
+                    "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "ip",
+                        "field": "saddr"}}, "right": "@ok"}}, {"accept": null}]}},
+            ]),
         )
-        .into_bytes(),
+    };
+    let declared = json!({"family": "inet", "table": "other", "name": "ok", "type": "ipv4_addr"});
+    let mut flagged = declared.clone();
+    flagged["flags"] = json!(["interval"]);
+    assert!(
+        !readmitted(
+            &fingerprint_of(&allowing(declared)),
+            &allowing(flagged),
+            |_| { panic!("not judged") }
+        )
+        .unwrap()
     );
-    assert!(never(&with_entries(
-        redeclared,
-        map(json!([["192.0.2.1", {"accept": null}]])),
-    )));
     // A rule.
     assert!(never(&with_fail2ban(host(), &[])));
-    // Without a foreign set nothing carries a second fingerprint.
-    let plain = fingerprint_of(&host());
+    // A fingerprint of an older build, of the whole ruleset only.
+    let plain = fingerprint_of(&host())
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .to_owned();
     assert_eq!(plain.len(), 64, "{plain}");
     assert!(!readmitted(&plain, &before, |_| panic!("not judged")).unwrap());
 }
@@ -1168,4 +1183,190 @@ fn an_editable_map_of_docker_or_firewalld_refuses_no_deny() {
         let fixed = refusals(constant(crossed), policy);
         assert!(!fixed.contains(bypassed), "{name}: {fixed}");
     }
+}
+
+/// The checkpoint's answer about a ruleset that moved since planning.
+#[test]
+fn a_moved_ruleset_is_checkpointed_only_when_admitted_again() {
+    use super::still_bound;
+    use manyfw_core::transaction::{NOT_READMITTED, TransactionError};
+    let expected = fingerprint_of(&hand_written(0, json!([])));
+    let moved = fingerprint_of(&with_fail2ban(hand_written(0, json!([])), &["203.0.113.9"]));
+    assert!(!super::state_is(&moved, &expected));
+    assert!(still_bound(&expected, &expected, || panic!("unchanged")).is_ok());
+    assert!(still_bound(&moved, &expected, || Ok(true)).is_ok());
+    assert!(matches!(
+        still_bound(&moved, &expected, || Ok(false)),
+        Err(TransactionError::OwnershipChanged)
+    ));
+    let refused = still_bound(&moved, &expected, || {
+        Err(TransactionError::Backend("allow rule ssh conflicts".into()))
+    })
+    .unwrap_err();
+    let TransactionError::Backend(reason) = refused else {
+        panic!("{refused}");
+    };
+    assert!(reason.starts_with(NOT_READMITTED), "{reason}");
+    assert!(reason.contains("allow rule ssh conflicts"), "{reason}");
+}
+
+fn quota_host(quota: Value, statement: Value) -> CapturedFirewall {
+    with_entries(
+        hand_written(0, json!([])),
+        json!([
+            {"table": {"family": "inet", "name": "other"}},
+            {"quota": quota},
+            {"chain": {"family": "inet", "table": "other", "name": "out", "type": "filter",
+                "hook": "output", "prio": 0, "policy": "accept"}},
+            {"rule": {"family": "inet", "table": "other", "chain": "out", "handle": 4,
+                "expr": [{"quota": statement}, {"counter": {"packets": 1, "bytes": 2}},
+                         {"accept": null}]}},
+        ]),
+    )
+}
+
+fn named_quota(bytes: u64, used: u64) -> Value {
+    json!({"family": "inet", "table": "other", "name": "cap", "handle": 2,
+        "bytes": bytes, "used": used, "inv": false})
+}
+
+fn inline_quota(val: u64, used: u64) -> Value {
+    json!({"val": val, "val_unit": "mbytes", "used": used, "used_unit": "bytes"})
+}
+
+/// What a quota has counted is no state; what it allows is (audit 2, M2).
+#[test]
+fn a_quota_limit_is_state_and_its_use_is_not() {
+    let of = |quota, statement| fingerprint_of(&quota_host(quota, statement));
+    let base = of(named_quota(100, 5), inline_quota(1, 5));
+    assert_eq!(of(named_quota(100, 90), inline_quota(1, 900)), base);
+    assert_ne!(of(named_quota(200, 5), inline_quota(1, 5)), base);
+    assert_ne!(of(named_quota(100, 5), inline_quota(2, 5)), base);
+    let foreign = |quota, statement| {
+        foreign_ruleset_fingerprint(&quota_host(quota, statement).listing().unwrap()).unwrap()
+    };
+    assert_ne!(
+        foreign(named_quota(200, 5), inline_quota(1, 5)),
+        foreign(named_quota(100, 5), inline_quota(1, 5))
+    );
+}
+
+/// Counters never are, wherever nft puts them.
+#[test]
+fn counter_values_are_no_state_anywhere() {
+    let host = |count: u64| {
+        with_entries(
+            hand_written(0, json!([])),
+            json!([
+                {"table": {"family": "inet", "name": "other"}},
+                {"counter": {"family": "inet", "table": "other", "name": "hits", "handle": 2,
+                    "packets": count, "bytes": count}},
+                {"set": {"family": "inet", "table": "other", "name": "seen", "type": "ipv4_addr",
+                    "elem": [{"elem": {"val": "192.0.2.1",
+                        "counter": {"packets": count, "bytes": count}}}]}},
+                {"map": {"family": "inet", "table": "other", "name": "seen-map",
+                    "type": "ipv4_addr", "map": "mark",
+                    "elem": [[{"elem": {"val": "192.0.2.1",
+                        "counter": {"packets": count, "bytes": count}}}, 1]]}},
+            ]),
+        )
+    };
+    assert_eq!(fingerprint_of(&host(1)), fingerprint_of(&host(99)));
+}
+
+/// What the ManyFW batch does to a listing: its own table appears, listed at
+/// the end, with a base chain beside the foreign ones.
+fn with_manyfw(captured: CapturedFirewall) -> CapturedFirewall {
+    with_entries(
+        captured,
+        json!([
+            {"table": {"family": "inet", "name": "manyfw", "handle": 77}},
+            {"chain": {"family": "inet", "table": "manyfw", "name": "input", "type": "filter",
+                "hook": "input", "prio": 0, "policy": "accept", "handle": 1}},
+            {"rule": {"family": "inet", "table": "manyfw", "chain": "input", "handle": 2,
+                "expr": [{"accept": null}]}},
+        ]),
+    )
+}
+
+/// What moved between the last listing compared before the batch and the one
+/// after it is judged before the latter becomes what `confirm` expects
+/// (audit 2, M1).
+#[test]
+fn a_foreign_change_across_the_batch_is_judged() {
+    use super::{foreign_entries, foreign_since_checkpoint};
+    use manyfw_core::transaction::{ForeignMove, TransactionError};
+    let host = || with_fail2ban(hand_written(0, json!([])), &[]);
+    let listing = |captured: CapturedFirewall| captured.listing().unwrap();
+    let recorded = BTreeSet::from(foreign_entries(&listing(host())).unwrap());
+    let judged = |after: CapturedFirewall, admitted: fn() -> TxResult<bool>| {
+        foreign_since_checkpoint(&recorded, &listing(after), admitted).unwrap()
+    };
+    let never: fn() -> TxResult<bool> = || panic!("not judged");
+    // Only ManyFW's own table moved.
+    assert_eq!(judged(with_manyfw(host()), never), ForeignMove::Unchanged);
+    // Another manager's accept.
+    let opened = with_entries(
+        with_manyfw(host()),
+        json!([{"rule": {"family": "ip", "table": "filter", "chain": "INPUT", "handle": 99,
+            "expr": [{"accept": null}]}}]),
+    );
+    assert_eq!(judged(opened, never), ForeignMove::Changed(None));
+    // A ban.
+    let banned = || with_manyfw(with_fail2ban(hand_written(0, json!([])), &["203.0.113.9"]));
+    assert_eq!(judged(banned(), || Ok(true)), ForeignMove::Readmitted);
+    assert_eq!(judged(banned(), || Ok(false)), ForeignMove::Changed(None));
+    let ForeignMove::Changed(Some(why)) = judged(banned(), || {
+        Err(TransactionError::Backend("allow rule ssh conflicts".into()))
+    }) else {
+        panic!("no reason");
+    };
+    assert!(why.contains("allow rule ssh conflicts"), "{why}");
+    // A checkpoint without the entries says nothing about the foreign state.
+    assert_eq!(
+        foreign_since_checkpoint(&BTreeSet::new(), &listing(with_manyfw(host())), never).unwrap(),
+        ForeignMove::Changed(None)
+    );
+}
+
+/// The checkpoint is made of a listing that is the plan's but for what may
+/// move, and holds what that listing's foreign part is.
+#[test]
+fn a_checkpoint_is_bound_to_the_plan() {
+    use super::{bound_checkpoint, foreign_entries};
+    use manyfw_core::transaction::TransactionError;
+    let text = policy_text(2, "cidr:10.0.0.0/8", 22);
+    let (_, mut plan) = accepted(hand_written(0, json!([])), &text);
+    plan.ownership_fingerprint = fingerprint_of(&hand_written(0, json!([])));
+    let checkpoint = |captured: CapturedFirewall, admitted: bool| {
+        bound_checkpoint(
+            &plan,
+            BTreeMap::new(),
+            &captured.listing().unwrap(),
+            || Ok("document".into()),
+            || Ok(admitted),
+        )
+    };
+    let banned = || with_fail2ban(hand_written(0, json!([])), &["203.0.113.9"]);
+    assert_eq!(
+        checkpoint(banned(), false).map(drop),
+        Err(TransactionError::OwnershipChanged)
+    );
+    let made = checkpoint(banned(), true).unwrap();
+    assert!(made.is_intact());
+    assert_eq!(made.owner_fingerprint, plan.ownership_fingerprint);
+    for entry in foreign_entries(&banned().listing().unwrap()).unwrap() {
+        assert!(made.foreign_resources.contains(&entry), "{entry}");
+    }
+    // Whatever was admitted meanwhile, a listing that moved in anything else
+    // is not the state the plan was made for.
+    let opened = with_entries(
+        hand_written(0, json!([])),
+        json!([{"rule": {"family": "ip", "table": "filter", "chain": "INPUT", "handle": 99,
+            "expr": [{"accept": null}]}}]),
+    );
+    assert_eq!(
+        checkpoint(opened, true).map(drop),
+        Err(TransactionError::OwnershipChanged)
+    );
 }

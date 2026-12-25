@@ -1,7 +1,7 @@
 use super::{
     Connection, ProcessError, ProcessSource, ProcessStat, Procfs, SocketSource, TcpSocket,
     console_terminal, is_console_name, listening_sockets, management_connections, open_connections,
-    remote_access_listeners,
+    remote_access_listeners, served_listeners,
 };
 use manyfw_core::lockout::ListeningSocket;
 use std::collections::BTreeMap;
@@ -403,4 +403,57 @@ fn listening_sockets_are_every_listener_with_its_restrictions() {
     );
     let failed = Sockets(Err("the dump failed".into()));
     assert!(listening_sockets(&failed).is_err());
+}
+
+/// An SSH server is told by its process: a session's forwarded port and a
+/// per-session child are not one. What only `init` holds is marked as such.
+#[test]
+fn served_listeners_say_which_ssh_server_or_init_holds_them() {
+    let processes = Processes::default()
+        .with(1, "systemd", 0, &[100])
+        .with(10, "sshd", 1, &[101])
+        // A session of an older OpenSSH: a child of the listener.
+        .with(20, "sshd", 10, &[102, 200])
+        // A forwarded port of a session whose parent exited.
+        .with(30, "sshd", 999, &[103, 201])
+        .with(40, "sshd-session", 10, &[104])
+        .with(50, "dropbear", 1, &[105])
+        .with(60, "nginx", 1, &[106]);
+    let sockets = Sockets(Ok(vec![
+        listening("0.0.0.0:22", 100),
+        listening("0.0.0.0:2222", 101),
+        listening("0.0.0.0:8001", 102),
+        listening("0.0.0.0:8002", 103),
+        listening("0.0.0.0:8003", 104),
+        listening("0.0.0.0:2200", 105),
+        listening("0.0.0.0:443", 106),
+        connected("192.0.2.10:22", "203.0.113.5:50000", 200),
+        connected("192.0.2.10:22", "203.0.113.9:40000", 201),
+    ]));
+    let served = served_listeners(&processes, &sockets)
+        .unwrap()
+        .into_iter()
+        .map(|one| (one.socket.port, one.ssh_server, one.init))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        served,
+        [
+            (22, false, true),
+            (2222, true, false),
+            (8001, false, false),
+            (8002, false, false),
+            (8003, false, false),
+            (2200, true, false),
+            (443, false, false),
+        ]
+    );
+    let mut unreadable =
+        Processes::default()
+            .with(1, "systemd", 0, &[])
+            .with(10, "sshd", 1, &[101]);
+    unreadable
+        .inode_failures
+        .insert(1, ProcessError::Unreadable("permission denied".into()));
+    let error = served_listeners(&unreadable, &sockets).unwrap_err();
+    assert!(error.contains("permission denied"), "{error}");
 }

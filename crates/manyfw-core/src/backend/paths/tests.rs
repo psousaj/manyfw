@@ -2222,4 +2222,26 @@ fn equal_shadows_of_both_families_stay_shadows() {
             analysis.blocking
         );
     }
+
+    // The same where what drops is the chain's policy, no statement of it:
+    // an unread accept after a mark change leaves it in doubt for the marked
+    // family.
+    let by_policy = |marked_source: Option<&str>| {
+        let mut chains = inet(marked_source);
+        let drop = chains.last_mut().unwrap();
+        drop.rules = vec![rule(2, vec![opaque(), s(Statement::Accept)])];
+        drop.base.as_mut().unwrap().policy_drop = true;
+        chains
+    };
+    let analysis = judge(by_policy(None));
+    assert_eq!(analysis.only_shadowed_allows().expect("policy").len(), 1);
+    for network in ["2001:db8::/32", "198.51.100.0/24"] {
+        let analysis = judge(by_policy(Some(network)));
+        assert_eq!(
+            analysis.only_shadowed_allows(),
+            None,
+            "{network}: {:?}",
+            analysis.blocking
+        );
+    }
 }

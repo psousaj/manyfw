@@ -1541,15 +1541,18 @@ fn an_unsynced_confirmation_is_reported_as_confirmed_with_uncertain_durability()
     .unwrap();
     assert!(warning.contains("is confirmed"), "{warning}");
     assert!(!warning.contains("roll"), "{warning}");
-    let report = crate::confirmation_report("mfw-1", Some(&warning));
+    let report = crate::confirmation_report("mfw-1", Some(&warning), false);
     assert_eq!(report["status"], "confirmed_durability_uncertain");
     assert_eq!(report["detail"], warning.as_str());
 
     assert_eq!(crate::confirmation_outcome(Ok(())), Ok(None));
-    assert_eq!(
-        crate::confirmation_report("mfw-1", None)["status"],
-        "confirmed"
-    );
+    let report = crate::confirmation_report("mfw-1", None, false);
+    assert_eq!(report["status"], "confirmed");
+    assert_eq!(report.get("foreign_rules"), None);
+    // A readmission is one more key beside the same status.
+    let report = crate::confirmation_report("mfw-1", None, true);
+    assert_eq!(report["status"], "confirmed");
+    assert_eq!(report["foreign_rules"], "changed_and_readmitted");
     assert_eq!(
         crate::confirmation_outcome(Err(TransactionError::Busy)),
         Err(TransactionError::Busy)

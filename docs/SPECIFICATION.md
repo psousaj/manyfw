@@ -1117,7 +1117,9 @@ elements are not. One canonical form, shared by the owned-state binding,
 the checkpoint, rollback's comparisons, live and interrupted verification,
 and the ruleset fingerprints, removes the elements of `inet manyfw`'s
 `docker_src_*` sets (and only those; the fingerprints and the capture's
-consistency check also ignore every timed element's countdown). A checkpoint therefore never holds
+consistency check also ignore every timed element's countdown, and what counters
+and quotas have counted: a counter's `packets` and `bytes`, a quota's `used`,
+never a quota's limit). A checkpoint therefore never holds
 elements, and restoring it declares the sets empty. The ownership check
 accepts such a set only in the v2 layout and only as Apply declares it
 (family, table, a pair's `_a` or `_b` name, type, `flags timeout`, the fixed
@@ -1981,7 +1983,9 @@ there is no repository-relative default policy path.
   (`running`, `not_running`, `not_enabled` when running but not enabled, which
   Apply refuses too, `unknown`), `restore_blocker` (`none`, with a detail for
   each superseded damaged confirmation and each record file others can read, one of `enable`'s blocker states, found
-  by the same read-only check, or `unknown`; any blocker makes the report not
+  by the same read-only check, `untrusted_executable` when the restore is enabled
+  and `/usr/bin/manyfw`, the executable its unit runs, cannot be inspected or is
+  one other users could replace, or `unknown`; any blocker makes the report not
   healthy), `boot_restore` (this boot's outcome,
   `pending_next_boot` when `enable` enabled it in this boot and it has not run,
   `restored_with_shadowed_allows` when it restored beside foreign rules that
@@ -1992,7 +1996,11 @@ there is no repository-relative default policy path.
   `superseded_by_later_confirmation` when it was `refused`, `failed` or
   restored with shadowed allows and a
   policy confirmed afterwards is `in_sync`, `never_run`, `not_run_this_boot`,
-  `not_enabled`, `unknown`), `docker_sync` (`healthy`, `not_needed`,
+  `not_enabled`, `unknown`; under systemd the restore is enabled only when
+  `systemctl is-enabled` prints `enabled`, so `enabled-runtime` is
+  `not_enabled`, and a state not understood, a signal or an unreachable manager
+  is `unknown`; the same holds for `recovery_supervisor`, and Apply refuses
+  unless it prints `enabled` for `manyfw-recovery.service`), `docker_sync` (`healthy`, `not_needed`,
   `not_running`, `unsynced`, `drifted`, `docker_source_replan_required` when a
   planned `docker:` source network has another ID, bridge or subnets, another
   ifindex within one boot, or cannot be proven to be the planned one after a
@@ -2005,10 +2013,12 @@ there is no repository-relative default policy path.
   that is in sync is `healthy`), `nat_host_addresses`
   (`none`, `current`, `changed`, `unknown`), `conflicts` (when `refused`, a
   second detail says what the next boot restore would do. When manyfw-restore is
-  not enabled, `restore_blocker` names a blocker, or a transaction is pending
-  past its checkpoint (the restore defers to recovery), it says that the restore
-  will not restore the policy and names the item; when one of those cannot be
-  read, that this cannot be told. Otherwise it says whether the restore would
+  not enabled, `restore_blocker` names a blocker, or a transaction's
+  rollback failed (the restore defers to recovery), it says that the restore
+  will not restore the policy and why. For another transaction pending past its
+  checkpoint it says that the restore will not restore the policy `if the host
+  reboots while transaction <id> is still pending`. When what would stop it
+  cannot be read, it says that this cannot be told. Otherwise it says whether the restore would
   restore the policy with a warning, restore it, or refuse (with the reason, at
   most 600 characters), on the rules loaded now without the confirmed plan's
   table; where the outcome differs between the host's current addresses and
@@ -2017,12 +2027,35 @@ there is no repository-relative default policy path.
   is loaded, it says the outcome cannot be told; Apply's admission of
   the confirmed plan now: `clear`, `refused` with the reason, `unknown` when it
   refuses while evidence is missing, such as Docker unreachable or unreadable
-  legacy tables, addresses or links, `not_checked`) and `docker_publications`
+  legacy tables, addresses or links, `not_checked`), `ssh_access` (a note, see
+  [below](#ssh-ports-the-confirmed-policy-closes)) and `docker_publications`
   (the `forward-check` report, which `forward-check` still prints alone). Each
   item carries `details`. `overall` is `healthy`, `degraded`, `unknown` or
   `no_confirmed_plan`; anything that cannot be observed is `unknown`, never
   healthy, and a recovery supervisor that is not running is never healthy. It
   exits 0 only for `healthy`; without root it exits 1 with `stage: status`.
+
+  <a id="ssh-ports-the-confirmed-policy-closes"></a>`ssh_access` is
+  `closed_by_policy`, `none`, `unknown`, or `not_checked` without a readable
+  confirmed plan. It never changes `overall` or the exit code: closing SSH may
+  be deliberate. It is judged by port. A port is closed only when, for every
+  address and family an SSH listener serves it on, the confirmed INPUT policy
+  has a deny or reject default for the family, blocks new connections from every
+  source, and ManyFW's own NAT brings no other port to it; an SSH port reached
+  in one family (an IPv4-only allow for sshd on `0.0.0.0` and `[::]`) has no
+  detail. A partial allow (a source, interface or destination restriction)
+  counts as allowed. Each detail then names one listener and family of a closed
+  port, never loopback or a socket bound to a device. A listener is
+  SSH's when an `sshd` or `dropbear` process holds it that is not the child of
+  one and holds no connected TCP socket (so a session's forwarded port is not),
+  or when only PID 1 is known to hold it and an active `ssh.socket` or
+  `sshd.socket` lists it (`systemctl show`). Each detail reads `SSH listens on
+  <address>:<port>, and the confirmed policy blocks new <IPv4|IPv6> connections
+  from every source to it while it is loaded, now and after a reboot: to reach
+  SSH there, apply a policy that allows TCP port <port>`. `unknown` says that
+  the listeners, their holders or this host's addresses cannot be read, or that
+  whether a closed port PID 1 holds is SSH's cannot be told; the same rule by
+  port applies to it.
 - `manyfw apply --file <planner-bundle.json> --experimental --dry-run [-t|--timeout N]`
   runs every Apply admission check below without mutating anything: the
   experimental opt-in and timeout bounds, root with a root-owned
@@ -2109,10 +2142,21 @@ there is no repository-relative default policy path.
   later translation or a publication moved to another host port or address
   needs re-plan, bind, and Apply (`manyfw forward-check` reports both). Apply
   returns a one-time confirmation token and automatically rolls back
-  unconfirmed changes at the bounded deadline. Where another manager declares a
-  set, the ruleset fingerprint is `sets-v1:<without foreign set elements>:<whole>`
-  (both SHA-256), otherwise the whole-ruleset SHA-256. When only those elements
-  moved, before the batch, after it, during verification or at `confirm`, one
+  unconfirmed changes at the bounded deadline. The ruleset fingerprint is
+  `restrict-v1:<residual>:<whole>` (both SHA-256): `whole` of the canonical
+  ruleset, `residual` of the same without foreign set elements and without the
+  [restrict-only objects](#restrict-only-objects). The canonical form removes
+  handles, timed elements' countdowns, counters' `packets` and `bytes` and
+  quotas' `used`. Records of main and v0.5.0 hold `whole` alone, taken of a form
+  that removed every `packets` and `bytes`: they are compared with this form, so
+  they match only where no quota is listed, and otherwise `confirm` rolls back.
+  The checkpoint also holds both digests of the foreign objects alone (`inet
+  manyfw` left out), of a listing whose residual is the plan's, and after the
+  batch they are taken again of the listing the post-Apply fingerprint is read
+  from: without this, a change landing between the last comparison and that
+  listing would become the expected state. A different residual rolls back.
+  When the residual is unchanged but the whole is
+  not, before the batch, after it, during verification or at `confirm`, one
   capture is admitted again as Apply admits, and the change proceeds only if it
   passes; `confirm` checks the deadline again afterwards. An admission that
   could not be made or refused is recorded on the transaction and follows the
@@ -2120,7 +2164,8 @@ there is no repository-relative default policy path.
   (`…; the changed ruleset was not admitted again: <reason>`; the reason may
   be that it could not be captured). The
   recorded post-Apply fingerprint is the one read right after the batch.
-  Recovery never admits again. After reboot, if the ManyFW
+  A change made and undone between two of these listings is not seen. Recovery
+  never admits again. After reboot, if the ManyFW
   table is already absent and the recorded checkpoint expected no ManyFW table,
   recovery may mark the scoped transaction restored without modifying foreign
   ruleset state. For a nonempty checkpoint, recreation of an absent table
@@ -2146,7 +2191,7 @@ there is no repository-relative default policy path.
   owned table/chain/rule state, including `type filter` and `policy accept`,
   and an unchanged foreign-ruleset fingerprint persisted in the integrity-bound
   checkpoint. This fingerprint excludes only `inet manyfw` objects and volatile
-  handles/counters. Forwarding/NAT divergence is refused before rollback writes;
+  handles, countdowns, counter values and quota use. Forwarding/NAT divergence is refused before rollback writes;
   older checkpoints missing this fingerprint cannot authorize that ordinary
   interrupted path. The separately authorized reboot exception is unchanged.
   Inspected disposable-KVM run `mfw-20261107T233747Z-573265` supports
@@ -2321,6 +2366,37 @@ Experimental Apply is documented separately from ordinary read-only CLI use
 (`--experimental`, an operator on a real host, by owner decision of 2026-12-09;
 agents and this repository's tests never run it on a development or WSL host).
 
+### Restrict-only objects
+
+What a fingerprint's residual leaves out besides foreign set elements, from the
+`nft -j list ruleset` listing alone. Only in `ip`, `ip6` and `inet` tables other
+than `inet manyfw` that carry no key beyond their name (a `dormant` one does)
+and hold no base chain but `filter` ones:
+
+- a rule, with no key beyond its place, handle and comment, whose statements are
+  matches of `payload`, `meta` or `ct` fields (or a bit mask of one) against
+  literal values, anonymous sets, prefixes, ranges or a named set; anonymous
+  counters; an `xt` match named `multiport`; and one final `drop`, `reject`, `xt`
+  target `REJECT`, or `jump` to a chain left out by the next rule;
+- a regular chain, or a `filter` base chain with policy `accept` on `input`,
+  `forward`, `output`, `prerouting` or `postrouting`, whose every rule is such a
+  rule or a `return` preceded by counters only, and that nothing but such a
+  `jump` refers to: the chain and its rules, such a `return` included. A chain
+  that a `goto`, a verdict map or a rule that does more refers to stays whole,
+  as does a cycle or a chain nested deeper than 16 jumps;
+- the declaration of a set with flags at most `constant`, `interval` and
+  `timeout` that no remaining object names;
+- a table left with nothing.
+
+Everything else stays: maps, flowtables, stateful objects, other families, `nat`
+and `route` chains with their whole table, and any statement or key not listed.
+So two rulesets with the same residual differ only in which packets are also
+dropped or rejected, and in set elements. One exception follows from that: a
+packet dropped earlier never reaches what counts it, so an added drop changes
+what a later `limit`, `quota`, `ct count` or `numgen` statement, or a rule that
+records addresses, has seen, and with it what those later decide, for other
+packets too (a `limit` that accepts up to a rate accepts more of the rest).
+
 ## Testing contract
 
 Core tests use `parse_and_normalize` as the primary seam and verify observable
@@ -2407,6 +2483,10 @@ unchanged, so the recovery semantics are not bumped: rollback never reads the
 snapshot.
 
 `confirm` prints `{"status":"confirmed","transaction_id"}` and exits 0. When
+another manager's rules moved after the batch, during verification or at
+`confirm` and were admitted again, it also prints a note on stderr to run
+`manyfw status`, and the JSON has `"foreign_rules":"changed_and_readmitted"`
+(the key is otherwise absent). When
 the record was replaced but syncing it failed, the status is
 `confirmed_durability_uncertain`, with a `detail` also warned on stderr, and it
 exits 0: the transaction is confirmed.

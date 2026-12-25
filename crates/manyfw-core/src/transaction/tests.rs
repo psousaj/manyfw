@@ -812,6 +812,8 @@ struct Backend {
     read_error: Arc<Mutex<Option<String>>>,
     /// Reason the backend blocks automatic recovery of every record.
     automatic_block: Arc<Mutex<Option<String>>>,
+    /// What `apply` reports other managers' state did.
+    foreign: Arc<Mutex<Option<ForeignMove>>>,
     /// What `readmits` answers, and what it was asked about.
     readmitted: Arc<Mutex<Option<bool>>>,
     checkpoint_error: Arc<Mutex<Option<String>>>,
@@ -847,6 +849,7 @@ impl Backend {
             read_error: Arc::new(Mutex::new(None)),
             automatic_block: Arc::new(Mutex::new(None)),
             checkpoint_error: Arc::default(),
+            foreign: Arc::new(Mutex::new(None)),
             readmitted: Arc::new(Mutex::new(Some(false))),
             readmissions: Arc::default(),
             readmission_seconds: Arc::default(),
@@ -978,6 +981,12 @@ impl TransactionBackend for Backend {
         Ok(ApplyReport {
             complete: !self.partial.load(Ordering::Relaxed),
             ownership_fingerprint: "after".into(),
+            foreign: self
+                .foreign
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(ForeignMove::Unchanged),
         })
     }
     fn verify(&self, _: &TransactionPlan) -> Result<()> {
@@ -1072,6 +1081,17 @@ fn a_moved_state_proceeds_only_when_the_backend_readmits_it() {
                 proceeds,
                 "{moment} {answer:?}: {state:?}"
             );
+            // What moved while the change was pending and was admitted
+            // again is noted; a move before it was applied is not.
+            let progress = store.load("tx").unwrap().unwrap().progress;
+            assert_eq!(
+                progress
+                    .iter()
+                    .filter(|step| *step == FOREIGN_READMITTED)
+                    .count(),
+                usize::from(proceeds && moment != "before"),
+                "{moment} {answer:?}: {progress:?}"
+            );
             // An admission that could not be made says why, beside the
             // error that keeps its meaning.
             let diagnostics = store.load("tx").unwrap().unwrap().diagnostics;
@@ -1161,6 +1181,48 @@ fn a_state_that_moved_during_verify_is_judged_not_recorded() {
             assert!(started.is_err(), "{answer:?}");
             assert_eq!(record.state, TransactionState::RolledBack, "{answer:?}");
         }
+    }
+}
+
+/// What the backend says moved across the change itself never becomes what
+/// `confirm` expects unless it was admitted (audit 2, M1).
+#[test]
+fn a_foreign_move_across_the_change_rolls_back_unless_admitted() {
+    let why = || "allow rule ssh conflicts".to_owned();
+    for (moved, proceeds) in [
+        (ForeignMove::Unchanged, true),
+        (ForeignMove::Readmitted, true),
+        (ForeignMove::Changed(None), false),
+        (ForeignMove::Changed(Some(why())), false),
+    ] {
+        let store = Arc::new(MemoryStore::default());
+        let backend = Backend::new();
+        *backend.foreign.lock().unwrap() = Some(moved.clone());
+        *backend.owned_state.lock().unwrap() = Some(OwnedRollbackState::AsApplied);
+        let runner =
+            TransactionRunner::new(backend.clone(), store.clone(), TestClock::at(1), TestTokens);
+        let started = runner.start(plan("tx"));
+        let record = store.load("tx").unwrap().unwrap();
+        assert_eq!(started.is_ok(), proceeds, "{moved:?}");
+        assert_eq!(
+            record.state == TransactionState::RolledBack,
+            !proceeds,
+            "{moved:?}: {:?}",
+            record.state
+        );
+        assert_eq!(
+            record.progress.contains(&FOREIGN_READMITTED.to_owned()),
+            moved == ForeignMove::Readmitted,
+            "{moved:?}"
+        );
+        assert_eq!(
+            record
+                .diagnostics
+                .contains(&format!("{NOT_READMITTED}{}", why())),
+            moved == ForeignMove::Changed(Some(why())),
+            "{moved:?}: {:?}",
+            record.diagnostics
+        );
     }
 }
 

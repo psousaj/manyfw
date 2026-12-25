@@ -3021,7 +3021,8 @@ fn capture_firewall_with(
     Ok(captured)
 }
 
-/// A listing without its volatile parts (counter values, `metainfo`, the
+/// A listing without its volatile parts (counter values, what a quota has
+/// used, `metainfo`, the
 /// countdown of every timed element, and the elements of ManyFW's own
 /// `docker:` source sets).
 ///
@@ -3065,6 +3066,13 @@ fn canonical_listing(bytes: &[u8]) -> Option<serde_json::Value> {
                 {
                     counter.remove("packets");
                     counter.remove("bytes");
+                }
+                if let Some(quota) = object
+                    .get_mut("quota")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    quota.remove("used");
+                    quota.remove("used_unit");
                 }
                 for nested in object.values_mut() {
                     strip(nested);

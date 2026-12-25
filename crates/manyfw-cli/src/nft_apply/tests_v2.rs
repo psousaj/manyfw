@@ -16,7 +16,7 @@ const DOCKER_GOLDEN: &str =
 
 /// The transaction of a v2 planner golden. The planner's own local-source
 /// advisories are cleared: the raw converter takes a plan as given.
-fn golden_plan(golden: &str) -> TransactionPlan {
+pub(super) fn golden_plan(golden: &str) -> TransactionPlan {
     let mut plan: DiagnosticPlan = serde_json::from_str(golden).unwrap();
     plan.unknowns.clear();
     plan.local_source_advisories.clear();

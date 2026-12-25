@@ -570,7 +570,7 @@ and `recover --rollback`, `docker-sync` and `forward-check`. Host enforcement
 is experimental and opt-in: `--experimental` stays on `apply` and
 `plan --observe`, and what protected the guest case is unchanged: root (ManyFW
 never elevates itself), a root-owned executable others cannot replace, an
-enabled and active recovery supervisor, the transaction lock, the one-time
+enabled (not merely `enabled-runtime`) and active recovery supervisor, the transaction lock, the one-time
 confirmation token with its deadline and **automatic rollback** (including
 after a crash, lost SSH or reboot), the owned-state binding, the live
 conflict analysis and admission checks, and the recovery semantics. The
@@ -627,22 +627,47 @@ may care about:
 
   Safety there rests on that analysis and its repeat on the live ruleset at
   Apply, the confirmation over a new connection, and the deadline rollback.
-- **A ban while a change waits for `confirm` is judged, not rolled back.** When
-  only the elements of foreign sets (never of maps, never a set's declaration)
-  moved between Apply's fingerprint and `confirm`, Apply and `confirm` run the
-  live admission again on one capture: they proceed if it passes, and refuse or
-  roll back as for any other change if it does not, or cannot be made. A ban
-  that reaches an allow still ends the change. A timed element's countdown is
-  never a change. A ban that **adds a rule** (fail2ban's
-  `iptables-multiport`) or **creates a set, chain or table** (the first ban of
-  its nftables action) is not an element change: it still rolls the change
-  back. The fingerprint also does not cover iptables-legacy tables or the
-  options of an opaque xt match or target, so a change to those alone goes
-  unnoticed between Apply and `confirm`. A pending transaction is meant to be
-  finished by the build that started it. An older build's `confirm` rolls back
-  one that declares a foreign set (it does not read `sets-v1:`); this build
-  recognises an older record's unchanged ruleset only where it holds no timed
-  element, and rolls back anything else.
+- **A ban while a change waits for `confirm` is judged, not rolled back** (owner
+  decision, 2026-12-25, [ADR-0007](adr/0007-host-enforcement.md)). Between
+  Apply's fingerprint and `confirm`, a change proceeds only when both hold: all
+  that moved is the elements of foreign sets (never of maps) and foreign objects
+  that [can only drop or reject](SPECIFICATION.md#restrict-only-objects), and
+  the live admission passes on that same capture. A ban that reaches an allow
+  ends the change; so does every other change, an added `accept`, a translation,
+  a mark, a `log`, a policy, ManyFW's own table and a `flush ruleset` included.
+  A timed element's countdown is never a change. What this means:
+  - an unban, and any other removal of a drop or reject, is admitted the same
+    way: it loosens the other manager's rules, never ManyFW's policy;
+  - a dropped packet never reaches what would have counted it: a drop added
+    ahead of a rule that records addresses changes what that rule learns from
+    then on, a later foreign block included, and one ahead of a `limit`,
+    `quota`, `ct count` or `numgen` statement changes what those later decide,
+    so another packet may be accepted that was not before;
+  - an `iptables-nft` rule is listed with its extensions by name only. One whose
+    only extension is `multiport` (fail2ban's `iptables-multiport`) is admitted;
+    any other (`-m comment`, `recent`, `set` for `ipset`, a `LOG` target) rolls
+    the change back, as does an `nft` that lists an extension without its name;
+  - so these still roll back: a ban that adds a rule through firewalld (its
+    table holds `nat` chains, so nothing of it is left out; elements added to
+    one of its existing sets are elements), the first ban of an `ipset`-based
+    action (it adds an `-m set` rule), and any `iptables` extension other than
+    `multiport`;
+  - the fingerprint does not cover `ipset` contents, iptables-legacy tables, or
+    the options of an opaque xt match or target, so a change to those alone goes
+    unnoticed between Apply and `confirm`;
+  - recovery of an Apply that was interrupted before its post-Apply fingerprint
+    was stored still refuses when anything foreign moved, a ban included.
+
+  A foreign change that lands while the batch runs is judged the same way, from
+  the foreign objects alone before and after it; one made and undone between two
+  listings is not seen.
+
+  A pending transaction is meant to be finished by the build that started it. An
+  older build does not read `restrict-v1:`: its `confirm` rolls such a
+  transaction back and its Apply refuses such a bundle before any change. A
+  record of main or v0.5.0 holds the whole ruleset's fingerprint, and this build
+  compares it only with the unchanged ruleset; where a quota is listed the two
+  builds no longer agree on that form, so it rolls back.
 - **That manager's rules can change after Apply, and nothing watches them.**
   `manyfw status` (`conflicts`), the next Apply and the next boot restore
   re-run the checks above, so run `manyfw status` after changing that manager.
@@ -823,12 +848,15 @@ chain not observed, a rewrite, translation or possible diversion, a foreign
 chain where Apply refuses it, incomplete host observations, unproved `docker:`
 sources, and the accept derived from a NAT entry. A policy with `[[nat]]`
 entries has no exception. Apply, the dry run and `confirm` are unchanged and
-refuse a shadowed allow. **Named limit:** restoring is tighter, so it can cut a
-path that not restoring would leave: after confirmation, an operator who moves
-`sshd` to a port only the other manager allows, while that manager drops a port
-the policy allows, comes up after a reboot with neither. Lockout protection
-does not run at boot. Use the console, or Apply a new policy after such a
-change. It judges the rules loaded when it runs: it is ordered after the nftables,
+refuse a shadowed allow. **Named limit:** restoring is tighter than not restoring. An
+operator who, after confirmation, moves `sshd` to a port the policy does not
+allow has already closed it to new connections, before any reboot, while the
+policy is loaded; the restore brings that back, where not restoring would leave
+the port to the other manager's rules. `manyfw status` notes such a port
+([`ssh_access`](SPECIFICATION.md#ssh-ports-the-confirmed-policy-closes)) and
+does not count it against the host's health. Lockout protection does not run at
+boot, and nothing checks after Apply. Use the console, or Apply a policy that
+allows the port. It judges the rules loaded when it runs: it is ordered after the nftables,
 netfilter-persistent, iptables, UFW and firewalld units, and rules another
 service loads later are not judged at boot. Unit ordering is all that list
 claims, and for firewalld it is not enough: `firewalld.service` is `Type=dbus`
@@ -891,8 +919,14 @@ Residual risks, stated plainly:
   new fail-open. That review's findings are repaired
   ([ADR-0007](adr/0007-host-enforcement.md)), and those later repairs are not
   re-audited. A further independent review of `b633745..944450f` found no
-  fail-open and nothing critical or high; the repairs of its findings are not
-  re-reviewed. A command that hangs while ManyFW reads the ruleset (`nft`,
+  fail-open and nothing critical or high, and a fourth, of `944450f..0aa7b87`,
+  no fail-open and nothing above low; the repairs of the latter's findings are
+  not re-reviewed. An audit of the change that judges restrict-only objects
+  found no fail-open in what is left out, but two medium gaps beside it: a
+  foreign change landing during the batch became the expected state unjudged,
+  and a named quota's changed limit was invisible. The second, and the panic on
+  an unexpected `xt` object, predate or sit beside that change; the repairs are
+  **not re-reviewed** and have no KVM evidence. A command that hangs while ManyFW reads the ruleset (`nft`,
   `iptables-save`) is not timed out: it holds the transaction lock past the
   deadline, and the rollback waits until it ends.
 - **A manual rollback of another build's record can be refused while ban lists

@@ -4943,3 +4943,28 @@ fn a_countdown_is_not_a_change_between_two_reads() {
         super::canonical_listing(&listing(599, "203.0.113.10"))
     );
 }
+
+/// An active quota counts up between the two listings of a capture; its limit
+/// is compared.
+#[test]
+fn what_a_quota_has_used_does_not_break_a_capture() {
+    let listing = |bytes: u64, used: u64| {
+        serde_json::to_vec(&serde_json::json!({"nftables": [
+            {"quota": {"family": "inet", "table": "other", "name": "cap",
+                "bytes": bytes, "used": used, "inv": false}},
+            {"rule": {"family": "inet", "table": "other", "chain": "out", "expr": [
+                {"quota": {"val": 1, "val_unit": "mbytes", "used": used, "used_unit": "bytes"}},
+                {"accept": null}
+            ]}}
+        ]}))
+        .unwrap()
+    };
+    assert_eq!(
+        super::canonical_listing(&listing(100, 5)),
+        super::canonical_listing(&listing(100, 90))
+    );
+    assert_ne!(
+        super::canonical_listing(&listing(100, 5)),
+        super::canonical_listing(&listing(200, 5))
+    );
+}

@@ -1,0 +1,11 @@
+{"nftables": [
+{"metainfo": {"version": "1.0.9", "json_schema_version": 1}},
+{"table": {"family": "inet", "name": "vps_foreign", "handle": 1}},
+{"chain": {"family": "inet", "table": "vps_foreign", "name": "preserved", "handle": 1}},
+{"rule": {"family": "inet", "table": "vps_foreign", "chain": "preserved", "handle": 2, "comment": "vps-foreign", "expr": [{"counter": {"packets": 0, "bytes": 0}}]}},
+{"table": {"family": "ip", "name": "filter", "handle": 5}},
+{"chain": {"family": "ip", "table": "filter", "name": "f2b-sshd", "handle": 1}},
+{"chain": {"family": "ip", "table": "filter", "name": "INPUT", "handle": 3, "type": "filter", "hook": "input", "prio": 0, "policy": "accept"}},
+{"rule": {"family": "ip", "table": "filter", "chain": "f2b-sshd", "handle": 2, "expr": [{"counter": {"packets": 1394, "bytes": 262701}}, {"return": null}]}},
+{"rule": {"family": "ip", "table": "filter", "chain": "INPUT", "handle": 4, "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "protocol"}}, "right": "tcp"}}, {"xt": {"type": "match", "name": "multiport"}}, {"counter": {"packets": 1394, "bytes": 262701}}, {"jump": {"target": "f2b-sshd"}}]}}
+]}

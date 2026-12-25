@@ -1,0 +1,6 @@
+{"nftables": [
+{"metainfo": {"version": "1.0.9", "json_schema_version": 1}},
+{"table": {"family": "inet", "name": "vps_foreign", "handle": 1}},
+{"chain": {"family": "inet", "table": "vps_foreign", "name": "preserved", "handle": 1}},
+{"rule": {"family": "inet", "table": "vps_foreign", "chain": "preserved", "handle": 2, "comment": "vps-foreign", "expr": [{"counter": {"packets": 0, "bytes": 0}}]}}
+]}

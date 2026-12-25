@@ -1299,6 +1299,45 @@ fn a_forecast_takes_away_only_the_confirmed_plans_table() {
     assert!(forecast(with_table(shape(UFW), beside)).is_ok());
 }
 
+/// The live table of a `docker:` source plan holds its sets' elements, which
+/// `docker-sync` keeps: it is still the confirmed plan's table.
+#[test]
+fn a_forecast_takes_away_a_docker_source_table_with_its_elements() {
+    use super::super::coexistence_tests::shape;
+    use super::super::tests_v2::golden_plan;
+    use crate::observe::tests::as_live;
+    let plan = golden_plan(include_str!(
+        "../../../../manyfw-core/tests/golden/planner/v2-docker-source-input-allow-default.json"
+    ));
+    let mut table = listed(&plan);
+    let mut sets = 0;
+    for object in table["nftables"].as_array_mut().unwrap() {
+        if let Some(set) = object.get_mut("set") {
+            set["handle"] = json!(3);
+            set["elem"] = json!([{"elem": {"val": "172.18.0.2", "expires": 21}}]);
+            sets += 1;
+        }
+    }
+    assert_eq!(sets, 2);
+    let forecast = |table| {
+        boot_forecast(
+            &plan,
+            &as_live(with_table(shape("ufw-with-docker-iptables"), table)),
+            &configured(),
+            &configured(),
+        )
+        .map_err(|error| error.to_string())
+    };
+    forecast(table.clone()).expect("the confirmed plan's table");
+    for object in table["nftables"].as_array_mut().unwrap() {
+        if let Some(set) = object.get_mut("set") {
+            set["type"] = json!("ipv6_addr");
+        }
+    }
+    let error = forecast(table).expect_err("another set declaration");
+    assert!(error.contains("not the confirmed plan's"), "{error}");
+}
+
 /// `captured` with the objects of an owned-table listing loaded.
 fn with_table(
     mut captured: manyfw_linux::CapturedFirewall,

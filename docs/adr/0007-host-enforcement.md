@@ -2633,3 +2633,91 @@ only: the NAT refusal at boot, the `constant` rule for denies, a change during
 `verify`, a forecast that cannot be told or a restore that will not run, and one
 family's drop beside the other's doubt. The repairs after the third review
 remain not re-reviewed. Guests only, no real host.
+
+## Owner decision, 2026-12-25: a foreign change that only restricts
+
+A ban that adds a rule, or a jail's first one, rolled back a pending
+transaction. The owner asked for the safest design that does not: a change
+proceeds only when **both** all that moved is foreign set elements and objects
+that [can only drop or reject](../SPECIFICATION.md#restrict-only-objects),
+**and** the live admission passes on that same capture. It is a new fingerprint
+format, `restrict-v1:`, so earlier records keep their meaning.
+
+The invariant: every object left out either drops a packet or leaves its
+evaluation going as it would without it. A `return` can skip a later `accept`,
+so it goes only with a chain that holds nothing else; `goto` skips the rest of
+its caller, so it is never left out.
+
+Rejected:
+
+- **Admit any foreign change that passes admission.** Admission reads the state
+  it judges, not what moved: an added `accept`, a translation or a removed
+  control it does not model would be confirmed unnoticed.
+- **Admit every `xt` match, since the verdict is still a drop.** True of the
+  packet, but `recent`, `set` and the like keep or edit state. `multiport` is
+  what fail2ban needs.
+- **Strip any empty or unfamiliar object.** Anything not read exactly stays.
+
+Accepted with it: removing a drop or reject is admitted like removing a set
+element, and a set declaration that only such rules read may change.
+
+Not reviewed independently. No KVM evidence yet.
+
+## 2026-12-25: `status` notes an SSH port the confirmed policy closes
+
+`ssh_access` in `status` names the listeners of an SSH port that the confirmed
+INPUT policy, with a deny default, blocks for every source in every address
+family SSH serves that port in. It reuses #67's cut-listener judgement. A port
+reached in one family is not named: with the common IPv4-only allow and sshd on
+`0.0.0.0` and `[::]`, SSH works, and Apply and `plan --observe` already warn
+about the missing IPv6 allow. It is a note: it changes neither `overall` nor the exit code, because
+closing SSH may be deliberate. SSH is told by process (`sshd`, `dropbear`) or,
+for a socket only PID 1 holds, by an active `ssh.socket`/`sshd.socket`; port 22
+alone is not evidence. It prefers silence to a false note: partial allows count
+as allowed, as does a port ManyFW's own NAT brings another to. It also corrects
+the named limit of the boot restore beside a shadowed allow, which read as if a
+moved `sshd` were reachable until the reboot. No KVM evidence yet.
+
+## 2026-12-25: fourth source review (`944450f..0aa7b87`)
+
+No fail-open and nothing above low. Repaired, not re-reviewed:
+
+- `status` took `systemctl is-enabled` exiting zero for enabled, which
+  `enabled-runtime` does too though it is gone after a reboot. It now judges the
+  printed state.
+- The next-boot line was firm for any pending transaction. It is conditional
+  unless a rollback failed.
+- The forecast ignored the restore's refusal to run from an executable other
+  users could replace. It now judges `/usr/bin/manyfw`.
+- Tests of the `checkpoint` error, of one family's doubt about a chain's drop
+  policy, and of a forecast beside a `docker:` table with elements.
+
+**Known limit, unchanged:** for one rule with INPUT and FORWARD operations, the
+proof that a foreign drop stands is pooled across the two hooks. It concerns
+extra drops only.
+
+## 2026-12-25: audit of the restrict-only change (`b39850c`, `e5af99c`)
+
+No fail-open in what the fingerprint leaves out. Repaired, **not re-reviewed**,
+no KVM evidence:
+
+- **A change during the batch was never judged** (medium). The post-Apply
+  fingerprint was the first listing after it. The checkpoint now holds the
+  digests of the foreign objects alone, of a listing that is the plan's state,
+  and the post-Apply listing is compared with them: ManyFW's table is left out,
+  so its own batch cannot differ. What stays unseen is a change made and undone
+  between those two listings, and what the listing omits.
+- **A quota's limit was invisible** (medium, predates this work): every `bytes`
+  and `packets` was removed. Only counters' values and quotas' `used` are now.
+  A record of main or v0.5.0 on a host with a quota no longer matches and rolls
+  back; keeping a second canonical form for it was not worth its code.
+- `sets-v1:`, which no release and no `main` build wrote, is gone.
+- Lows: an unexpected `xt` object panicked; the named-set lookup was quadratic;
+  a readmission is now said at `confirm`; `status` and Apply's gate took
+  `enabled-runtime` for enabled for the recovery supervisor (predates the
+  change); an untrusted `/usr/bin/manyfw` was told only beside a refused
+  conflict; `enable` swallowed an unreadable enabled state.
+- Documented, not changed: stateful statements after an added drop, and what
+  still rolls back (a rule added through firewalld, the first `ipset` ban,
+  extensions other than `multiport`).
+

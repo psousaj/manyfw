@@ -1548,6 +1548,20 @@ pub trait TransactionBackend: Send + Sync {
 pub struct ApplyReport {
     pub complete: bool,
     pub ownership_fingerprint: String,
+    /// What other managers' state did between the last comparison before the
+    /// change and `ownership_fingerprint`, which alone cannot say.
+    pub foreign: ForeignMove,
+}
+
+/// What other managers' state did while a change was applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForeignMove {
+    Unchanged,
+    /// Only in what the backend tolerates, and the plan was admitted again.
+    Readmitted,
+    /// Anything else: the change is rolled back. Says why when an admission
+    /// could not be made.
+    Changed(Option<String>),
 }
 
 /// Where a backend's owned state stands for a rollback; see
@@ -1616,6 +1630,10 @@ pub enum TransactionError {
 /// [`TransactionError::OwnershipChanged`]. A backend's `checkpoint` reports
 /// such a reason as a [`TransactionError::Backend`] that starts with it.
 pub const NOT_READMITTED: &str = "the changed ruleset was not admitted again: ";
+
+/// The `progress` entry of a transaction during which another manager's state
+/// moved and was admitted again.
+pub const FOREIGN_READMITTED: &str = "foreign-readmitted-v1";
 
 /// Prefix of the diagnostic that keeps the whole-state fingerprint observed
 /// after a failed or ambiguous apply. It is evidence for the operator only,
@@ -2025,6 +2043,18 @@ where
         {
             return self.recover_record(record, TransactionError::OwnershipChanged);
         }
+        match report.foreign {
+            ForeignMove::Unchanged => {}
+            ForeignMove::Readmitted => note_readmission(&mut record),
+            ForeignMove::Changed(reason) => {
+                if let Some(reason) = reason {
+                    record
+                        .diagnostics
+                        .push(sanitize(&format!("{NOT_READMITTED}{reason}")));
+                }
+                return self.recover_record(record, TransactionError::OwnershipChanged);
+            }
+        }
         if let Some(capture) = &self.committed_snapshot {
             let id = record.plan.transaction_id.clone();
             match capture().and_then(|snapshot| {
@@ -2046,7 +2076,12 @@ where
                     &current,
                     &applied,
                     &mut record.diagnostics,
-                ) => {}
+                ) =>
+            {
+                if !self.backend.state_is(&current, &applied) {
+                    note_readmission(&mut record);
+                }
+            }
             Ok(_) => return self.recover_record(record, TransactionError::OwnershipChanged),
             Err(error) => return self.recover_record(record, error),
         }
@@ -2076,7 +2111,12 @@ where
                     &current,
                     &applied,
                     &mut record.diagnostics,
-                ) => {}
+                ) =>
+            {
+                if !self.backend.state_is(&current, &applied) {
+                    note_readmission(&mut record);
+                }
+            }
             Ok(_) => return self.recover_record(record, TransactionError::OwnershipChanged),
             Err(error) => return self.recover_record(record, error),
         }
@@ -2267,6 +2307,9 @@ where
                 // Admitting it again takes time.
                 if let Err(error) = self.require_unexpired_deadline(&record) {
                     return self.recover_record(record, error).map(|_| ());
+                }
+                if !self.backend.state_is(&current, &expected) {
+                    note_readmission(&mut record);
                 }
             }
             Ok(_) => {
@@ -2680,6 +2723,18 @@ where
     record.state = TransactionState::RolledBack;
     store.save(record)?;
     Ok(())
+}
+
+/// Records, once, that another manager's state moved while the change was
+/// pending and was admitted again, so that `confirm` can say so.
+fn note_readmission(record: &mut TransactionRecord) {
+    if !record
+        .progress
+        .iter()
+        .any(|step| step == FOREIGN_READMITTED)
+    {
+        record.progress.push(FOREIGN_READMITTED.into());
+    }
 }
 
 fn token_hash(id: &str, token: &str) -> String {

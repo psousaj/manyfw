@@ -21,10 +21,14 @@ use manyfw_core::backend::{PacketPath, PlanOperation, ShadowedAllow};
 use manyfw_core::transaction::{
     TransactionPlan, TransactionRecord, TransactionState, confirmation_sequence,
 };
+use manyfw_linux::executable_trust_violation;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
+
+mod ssh;
+use ssh::{SshEvidence, ssh_item};
 
 /// The host, as `status` reads it. Every method only reads; an `Err` is
 /// something that could not be observed.
@@ -63,6 +67,11 @@ pub(super) trait StatusProbe {
     fn restore_check(&self) -> Result<RestoreCheck, String>;
     /// The `forward-check` report.
     fn publications(&self) -> ForwardReport;
+    /// Why the restore would not run from the executable its unit starts,
+    /// `None` when it would.
+    fn restore_executable(&self) -> Option<String>;
+    /// The listening sockets and who holds them.
+    fn ssh_evidence(&self) -> Result<SshEvidence, String>;
 }
 
 /// Why the confirmed plan is not admitted now.
@@ -241,6 +250,10 @@ pub(crate) struct StatusReport {
     /// Apply's admission of the confirmed plan now: `clear`, `refused`,
     /// `unknown`, or `not_checked`.
     pub(crate) conflicts: Item,
+    /// SSH listeners the confirmed INPUT policy closes: `none`,
+    /// `closed_by_policy`, `unknown`, or `not_checked`. A note only: closing
+    /// SSH may be deliberate, so it does not count towards `overall`.
+    pub(crate) ssh_access: Item,
     /// The `forward-check` report; absent without a confirmed plan.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) docker_publications: Option<ForwardReport>,
@@ -284,26 +297,30 @@ fn next_boot_obstacle(
     blocker: &str,
     pending: &Result<Vec<(String, TransactionState)>, String>,
 ) -> Option<String> {
-    // The restore first fails an Apply that never started.
-    let deferring = pending
-        .iter()
-        .flatten()
-        .filter(|(_, state)| {
-            !matches!(
-                state,
-                TransactionState::Preflight | TransactionState::Checkpoint
-            )
-        })
-        .map(|(id, _)| id.as_str())
-        .collect::<Vec<_>>();
+    // The restore first fails an Apply that never started. A failed rollback
+    // stays until someone recovers it; any other may end before the reboot.
+    let ids = |failed: bool| {
+        pending
+            .iter()
+            .flatten()
+            .filter(|(_, state)| {
+                !matches!(
+                    state,
+                    TransactionState::Preflight | TransactionState::Checkpoint
+                ) && (*state == TransactionState::RollbackFailure) == failed
+            })
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (failed, waiting) = (ids(true), ids(false));
     let stops = if matches!(enabled, Ok(false)) {
         Some("manyfw-restore is not enabled (see `boot restore`)".to_owned())
     } else if !matches!(blocker, "none" | "unknown") {
         Some(format!("see `restore blocker: {blocker}`"))
-    } else if !deferring.is_empty() {
+    } else if !failed.is_empty() {
         Some(format!(
-            "it defers to the recovery supervisor while transaction {} is pending (see `pending transaction`)",
-            deferring.join(", ")
+            "it defers to the recovery supervisor while transaction {failed} is pending (see `pending transaction`)"
         ))
     } else {
         None
@@ -311,6 +328,11 @@ fn next_boot_obstacle(
     if let Some(stops) = stops {
         return Some(format!(
             "whatever the rules loaded, the next boot's restore will not restore the policy: {stops}"
+        ));
+    }
+    if !waiting.is_empty() {
+        return Some(format!(
+            "if the host reboots while transaction {waiting} is still pending, the next boot's restore will not restore the policy: it defers to the recovery supervisor (see `pending transaction`)"
         ));
     }
     let untold = [
@@ -425,6 +447,7 @@ impl StatusReport {
             ("docker-sync", &self.docker_sync),
             ("NAT host addresses", &self.nat_host_addresses),
             ("conflicts", &self.conflicts),
+            ("SSH access", &self.ssh_access),
         ] {
             let _ = writeln!(text, "{name}: {}", item.state);
             for detail in &item.details {
@@ -565,6 +588,10 @@ pub(super) fn status<P: StatusProbe>(probe: &P) -> StatusReport {
         ),
         None => (no_plan(), no_plan(), Item::new("not_checked"), None),
     };
+    let ssh_access = match plan {
+        Some(plan) => ssh_item(plan, || probe.ssh_evidence()),
+        None => Item::new("not_checked"),
+    };
     let overall = match &confirmed {
         Ok(None) if pending.state == "none" && owned_table.state == "none" => {
             Overall::NoConfirmedPlan
@@ -612,6 +639,7 @@ pub(super) fn status<P: StatusProbe>(probe: &P) -> StatusReport {
         docker_sync,
         nat_host_addresses,
         conflicts,
+        ssh_access,
         docker_publications,
     }
 }
@@ -634,7 +662,40 @@ fn supervisor_item<P: StatusProbe>(probe: &P) -> Item {
     }
 }
 
+/// What makes the next boot's restore refuse whatever rules it finds: the
+/// recovery storage, or the executable its unit starts.
 fn restore_blocker_item<P: StatusProbe>(probe: &P) -> Item {
+    let stored = stored_blocker_item(probe);
+    // Without an enabled restore nothing runs it; one that cannot be told is
+    // `boot restore`'s to say.
+    let violation = matches!(probe.restore_enabled(), Ok(true))
+        .then(|| probe.restore_executable())
+        .flatten();
+    let Some(violation) = violation else {
+        return stored;
+    };
+    let refuses = format!(
+        "it refuses to run from {}: {violation}",
+        service::INSTALLED_EXECUTABLE
+    );
+    let remedy = "reinstall the system copy (`install.sh`, without --user or --dir) so that only root can replace it";
+    if matches!(stored.state, "none" | "unknown") {
+        Item {
+            state: "untrusted_executable",
+            details: [refuses, remedy.into()]
+                .into_iter()
+                .chain(stored.details)
+                .collect(),
+        }
+    } else {
+        Item {
+            state: stored.state,
+            details: stored.details.into_iter().chain([refuses]).collect(),
+        }
+    }
+}
+
+fn stored_blocker_item<P: StatusProbe>(probe: &P) -> Item {
     match probe.restore_check() {
         Err(error) => Item::with("unknown", error),
         Ok(RestoreCheck {
@@ -1138,16 +1199,8 @@ impl StatusProbe for LiveProbe<'_> {
         let manager = system
             .manager()
             .ok_or("no supported service manager is running")?;
-        // The queries Apply's own check makes.
-        match manager {
-            service::ServiceManager::Systemd => system.succeeds(
-                "systemctl",
-                &["is-enabled", "--quiet", "manyfw-recovery.service"],
-            ),
-            service::ServiceManager::OpenRc => {
-                Ok(system.exists(Path::new("/etc/runlevels/default/manyfw-recovery")))
-            }
-        }
+        // The query Apply's own check makes.
+        service::recovery_enabled(&system, manager)
     }
 
     fn restore_check(&self) -> Result<RestoreCheck, String> {
@@ -1156,6 +1209,19 @@ impl StatusProbe for LiveProbe<'_> {
 
     fn publications(&self) -> ForwardReport {
         forward_check()
+    }
+
+    fn restore_executable(&self) -> Option<String> {
+        let installed = Path::new(service::INSTALLED_EXECUTABLE);
+        // As the restore judges itself: by the file the path leads to.
+        match std::fs::canonicalize(installed) {
+            Ok(executable) => executable_trust_violation(&executable, Path::new("/"), 0),
+            Err(error) => Some(format!("cannot inspect {}: {error}", installed.display())),
+        }
+    }
+
+    fn ssh_evidence(&self) -> Result<SshEvidence, String> {
+        ssh::live_evidence()
     }
 }
 

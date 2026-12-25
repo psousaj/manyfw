@@ -8,8 +8,8 @@ use crate::observe::ObserveSources;
 use crate::observe::tests::{Fake, captured_listing};
 use manyfw_core::backend::ObservedFirewallRule;
 use manyfw_core::transaction::{
-    ApplyReport, Checkpoint, FileStore, Result as TxResult, TransactionBackend, TransactionPlan,
-    TransactionRecord, TransactionState, TransactionStore,
+    ApplyReport, Checkpoint, FileStore, ForeignMove, Result as TxResult, TransactionBackend,
+    TransactionPlan, TransactionRecord, TransactionState, TransactionStore,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,7 +52,12 @@ impl TransactionBackend for Backend {
         Ok(ApplyReport {
             complete: true,
             ownership_fingerprint: "after".into(),
+            foreign: ForeignMove::Unchanged,
         })
+    }
+    /// Any other state is one that moved in what may move.
+    fn readmits(&self, _: &TransactionPlan, _: &str) -> TxResult<bool> {
+        Ok(true)
     }
     fn verify(&self, _: &TransactionPlan) -> TxResult<()> {
         Ok(())
@@ -100,7 +105,7 @@ impl Host {
             .map_err(|error| error.to_string())
     }
 
-    fn confirm(&self, report: &Value, caller: FakeSurroundings) -> Result<(), String> {
+    fn confirm(&self, report: &Value, caller: FakeSurroundings) -> Result<bool, String> {
         let host = Self {
             directory: self.directory.clone(),
             calls: self.calls.clone(),
@@ -111,7 +116,7 @@ impl Host {
         crate::run_confirm_on(&host, transaction_id(report), false, || {
             Ok(format!("{token}\n"))
         })
-        .map(drop)
+        .map(|confirmed| confirmed.foreign_readmitted)
         .map_err(|error| error.to_string())
     }
 
@@ -386,5 +391,20 @@ impl CommandHost for BlockingHost<'_> {
     }
     fn store(&self) -> FileStore {
         self.host.store()
+    }
+}
+
+/// `confirm` says when another manager's rules moved while the change waited
+/// (audit 2, L6).
+#[test]
+fn confirm_says_that_a_moved_state_was_admitted_again() {
+    for moved in [false, true] {
+        let host = Host::new(&format!("readmitted-{moved}"), from("203.0.113.5:50000"));
+        let report = host.apply("203.0.113.0/24", false).unwrap();
+        if moved {
+            *host.state.lock().unwrap() = "after and a ban";
+        }
+        let readmitted = host.confirm(&report, from("203.0.113.5:50002")).unwrap();
+        assert_eq!(readmitted, moved);
     }
 }

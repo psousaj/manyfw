@@ -154,11 +154,13 @@ host IPv6 allows are refused. **A later change of the other manager's rules is
 not watched**: run `manyfw status` after changing it. With fail2ban, an allow
 restricted to addresses that are not banned keeps applying during a ban; one that
 covers a banned address (such as SSH from anywhere) makes `status` report a
-conflict and `apply` refuse until the ban ends, as a new deny does. A ban while a
-change waits for `confirm` only rolls it back if it reaches an allow, adds a rule
-(`iptables-multiport`) or is the first one of the nftables action. At boot,
-the restore works beside such a drop with a warning, and still refuses the whole
-policy for a change it cannot read or that could divert traffic. This support
+conflict and `apply` refuse until the ban ends, as a new deny does. A ban or unban
+while a change waits for `confirm`, a jail's first one included, rolls it back
+only if it reaches an allow or changes more than what is dropped or rejected.
+A ban that adds a rule through firewalld, the first ban of an `ipset`-based
+action, and an `iptables` extension other than `multiport` still roll it back.
+At boot, the restore works beside such a drop with a warning, and still refuses
+the whole policy for a change it cannot read or that could divert traffic. This support
 has KVM guest evidence ([run 51746310523](docs/TEST-MATRIX.md#run-51746310523-0aa7b87-passed)),
 none from a real host, and one source-review audit, whose repairs are not
 re-audited; the boot exception and the reading of named sets (as fail2ban's) had
