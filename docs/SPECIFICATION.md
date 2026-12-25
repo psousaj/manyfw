@@ -1853,12 +1853,18 @@ there is no repository-relative default policy path.
   lock from the pending check to the last service change.
 
   Under systemd it then runs, starting no unit and without the lock,
-  `systemd-analyze verify --man=no --generators=yes default.target` (debug
-  logging, so that the computed boot transaction is named; 30 s for all runs
-  together) and reads the ordering-cycle lines, in the form of systemd 255 and
-  of later releases, and the jobs that show what was computed.
+  `systemd-analyze unit-paths` and then `systemd-analyze verify --man=no
+  default.target` (debug logging, so that the computed boot transaction is
+  named; 30 s for all of it together) and reads the ordering-cycle lines, in the
+  form of systemd 255 and of later releases, and the jobs that show what was
+  computed. `verify` gets the listed directories, in their order, as
+  `SYSTEMD_UNIT_PATH` with no trailing colon, so that it reads the units the
+  running manager's generators wrote; a list without `/run/systemd/generator`,
+  or with a line that is not one absolute path, means the check could not run.
+  Both commands inherit no `SYSTEMD_*` variable and start in `/`.
   A cycle whose members or deleted jobs include `manyfw-restore.service` or
-  `manyfw-recovery.service` makes the report
+  `manyfw-recovery.service`, or a line saying that the job of one is deleted as
+  a dependency of another job, makes the report
   `"status":"enabled_restore_blocked"` with
   `"restore_ordering_cycle":{"state":"restore_ordering_cycle",
   "cycles":[{"members":["<unit>/<job>",...],"deleted_jobs":["<unit>/<job>",...]}],
@@ -1872,16 +1878,18 @@ there is no repository-relative default policy path.
   `manyfw-docker-sync.service` (`docker:` sources stay unadmitted if the boot
   skips it), or else that it is between other units and no ManyFW unit was
   named. The transaction counts as computed only when systemd logs the enqueued
-  start job, an installed `manyfw-restore.service/start` job and no `Failed to
-  create <unit>/start`. When `systemd-analyze` is
+  start job and no `Failed to create <unit>/start`. A computed transaction
+  without an installed `manyfw-restore.service/start` job adds the note `the
+  boot transaction does not include manyfw-restore.service: it will not run at
+  boot`; it changes neither status nor exit code. When `systemd-analyze` is
   missing, is ended by a signal, writes more than 32 MiB, does not finish in
   time or does not show a computed transaction, a note says that the check could
   not run; the status and exit code do not change (the check is advisory, and a
-  failure none of these shows reads as an answer). The command starts no unit
-  but runs the host's systemd unit and environment generators, as root; their
-  units go to temporary directories under `/tmp`. Without `--generators=yes` it
-  reads no generated unit, and a cycle through one goes unseen. A generator that
-  fails there is not noticed. OpenRC has no such check: it resolves dependency
+  failure none of these shows reads as an answer). The commands start no unit
+  and no unit generator; `verify` runs the host's systemd environment
+  generators, as root. The result reflects the units as of the last
+  daemon-reload, which `enable` has just run, and the order in which systemd
+  reports cycles is sampled. OpenRC has no such check: it resolves dependency
   loops itself, deleting no service.
 - `manyfw disable` (#68, root) stops and disables ManyFW's services, deletes
   only the verified marked `inet manyfw` table by kernel handle under the
@@ -1908,7 +1916,11 @@ there is no repository-relative default policy path.
   `FAILED` and otherwise refuses (`firewalld has not reported that its rules
   are loaded (...)`, or `cannot tell whether firewalld.service is part of this
   boot (...)`); with a pending transaction, no confirmed one, the table already
-  present, firewalld not running, or OpenRC, it does not wait. A wait adds
+  present, firewalld `inactive` or `failed` with no job, or OpenRC, it does not
+  wait. While the unit is `deactivating` or has a job pending it is looked at
+  again within the same 30 s, and refused if it has not settled (`firewalld.service
+  was still ... after 30 s`); one that was stopping and ends with no job and not
+  running is left out, with no `waited_for`. A wait adds
   `"waited_for":[{"manager":"firewalld","state":"RUNNING","waited_ms":N}]` to
   the result (`state`: `RUNNING`, `FAILED`, or `unreported` with a refusal);
   the field is absent otherwise, and records without it stay valid.

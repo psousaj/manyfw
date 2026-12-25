@@ -4,16 +4,18 @@
 //! verify` computes the default target's transaction in a manager of its own,
 //! starting no unit, and reports the cycles it breaks.
 //!
-//! That manager reads none of the running boot's generated units, and runs no
-//! unit generator unless asked: without them what only a generator pulls into
-//! the boot (`cloud-init.target`) is missing, and so is every cycle through it.
-//! So the host's unit and environment generators run, as root like `enable`
-//! itself. Their units go to temporary directories under `/tmp`, not
-//! `/run/systemd/generator*`; anything else they write they write, as at the
-//! daemon-reload `enable` has just run.
+//! That manager looks for generated units in temporary directories of its own,
+//! and a cycle through `cloud-init.target` exists only with what a generator
+//! wrote. Running the generators there does not help: before the release that
+//! exempts a test run, systemd forks them into a private `/tmp` when it runs as
+//! root, and their units are lost (255; seen in KVM run 51688354305). So the
+//! check is given the search path of the running system manager
+//! (`systemd-analyze unit-paths`), which holds what its generators wrote at the
+//! last daemon-reload, the one `enable` has just run. No unit generator is
+//! started; `verify` does run the host's environment generators, as root like
+//! `enable` itself.
 //!
-//! Advisory: whatever cannot be read changes no result. A generator that fails
-//! or answers differently here leaves its units out unnoticed, and a failure of
+//! Advisory: whatever cannot be read changes no result, and a failure of
 //! `systemd-analyze` that neither its output, a signal nor the output's size
 //! shows cannot be told from an answer.
 
@@ -22,7 +24,9 @@ use serde::Serialize;
 use std::time::{Duration, Instant};
 
 const PROGRAM: &str = "systemd-analyze";
-const ARGUMENTS: [&str; 4] = ["verify", "--man=no", "--generators=yes", "default.target"];
+const ARGUMENTS: [&str; 3] = ["verify", "--man=no", "default.target"];
+/// Where PID 1's generators write; a search path without it lacks their units.
+const GENERATED: &str = "/run/systemd/generator";
 /// Debug logging makes systemd say which jobs it installed and enqueued, which
 /// shows what was computed: the exit status does not (a cycle leaves it zero,
 /// an unrelated warning makes it non-zero).
@@ -73,11 +77,11 @@ pub(crate) struct OrderingCycleBlocker {
     pub(crate) details: Vec<String>,
 }
 
-pub(super) enum Finding {
-    Clear,
-    /// Nothing to block on, but something to say.
-    Note(String),
-    Involved(OrderingCycleBlocker),
+/// What the check has to say: nothing when the boot is clear.
+#[derive(Default)]
+pub(super) struct Finding {
+    pub(super) notes: Vec<String>,
+    pub(super) blocker: Option<OrderingCycleBlocker>,
 }
 
 fn is_job(token: &str) -> bool {
@@ -117,14 +121,34 @@ fn add(list: &mut Vec<String>, job: &str) {
     }
 }
 
+/// The ManyFW boot job a line says was deleted along with a job it requires.
+fn dropped(line: &str) -> Option<&str> {
+    let (_, rest) = line.split_once("Deleting job ")?;
+    let (job, _) = rest.split_once(" as dependency of job ")?;
+    BOOT_UNITS
+        .iter()
+        .any(|unit| job.strip_suffix("/start") == Some(unit))
+        .then_some(job)
+}
+
 /// The cycles of one run. systemd 255 prints one line per member (`Found
 /// ordering cycle on`, then `Found dependency on`), later releases the whole
 /// chain on the `Found ordering cycle:` line; both end with the deleted job,
-/// or with `Unable to break cycle`.
+/// or with `Unable to break cycle`. A boot job deleted along with that one
+/// (`Deleting job .../start as dependency of job`) is deleted too.
 fn parse(log: &str) -> Vec<OrderingCycle> {
     let mut cycles: Vec<OrderingCycle> = Vec::new();
     let mut open = false;
     for line in log.lines() {
+        if let Some(job) = dropped(line) {
+            if cycles.is_empty() {
+                cycles.push(OrderingCycle::default());
+            }
+            if let Some(cycle) = cycles.last_mut() {
+                add(&mut cycle.deleted_jobs, job);
+            }
+            continue;
+        }
         let found = line.find("Found ordering cycle");
         let member = found
             .or_else(|| line.find("Found dependency on "))
@@ -169,9 +193,8 @@ fn failure(log: &str) -> Option<&str> {
     })
 }
 
-/// Why this answer does not show a boot transaction that could clear the
-/// restore. It does when systemd enqueued the job it was asked for, failed to
-/// create none and installed the restore's start job in it;
+/// Why this answer does not show a computed boot transaction. It does when
+/// systemd enqueued the job it was asked for and failed to create none;
 /// `Creating .../start job` is logged before it tries, so shows nothing.
 fn unusable(answer: &Result<String, String>) -> Option<String> {
     let log = match answer {
@@ -185,11 +208,30 @@ fn unusable(answer: &Result<String, String>) -> Option<String> {
         ));
     }
     let enqueued = |line: &str| line.contains("Enqueued job ") && line.contains("/start as ");
-    if !log.lines().any(enqueued) {
-        return Some("it did not report the boot transaction".into());
+    (!log.lines().any(enqueued)).then(|| "it did not report the boot transaction".into())
+}
+
+/// The search path of the running system manager, as `verify` takes it: with
+/// no trailing colon, which would append the temporary generator directories.
+fn unit_path<S: System>(system: &S) -> Result<String, String> {
+    let listed = system
+        .read_output(PROGRAM, &["unit-paths"], BUDGET)
+        .map_err(|error| format!("it could not list the unit search path: {error}"))?;
+    let directories: Vec<&str> = listed.lines().collect();
+    if let Some(line) = directories
+        .iter()
+        .find(|line| !line.starts_with('/') || line.contains(':'))
+    {
+        return Err(format!(
+            "`{PROGRAM} unit-paths` printed an unusable line: {line:?}"
+        ));
     }
-    (!log.contains(&format!("Installed new job {RESTORE_UNIT}/start as ")))
-        .then(|| format!("the boot transaction did not include {RESTORE_UNIT}"))
+    if !directories.contains(&GENERATED) {
+        return Err(format!(
+            "the unit search path of `{PROGRAM} unit-paths` does not include {GENERATED}"
+        ));
+    }
+    Ok(directories.join(":"))
 }
 
 fn listed(jobs: &[String]) -> String {
@@ -202,26 +244,39 @@ fn listed(jobs: &[String]) -> String {
 
 pub(super) fn check<S: System>(system: &S) -> Finding {
     let started = Instant::now();
+    let path = match unit_path(system) {
+        Ok(path) => path,
+        Err(why) => return unavailable(&why),
+    };
+    let mut environment = ENVIRONMENT.to_vec();
+    environment.push(("SYSTEMD_UNIT_PATH", &path));
     let mut foreign: Vec<String> = Vec::new();
     let mut docker_sync: Option<Vec<String>> = None;
+    let mut absent = false;
     let mut seen = 0;
     for run in 0..RUNS {
         let Some(left) = BUDGET
             .checked_sub(started.elapsed())
             .filter(|left| !left.is_zero())
         else {
+            if run == 0 {
+                return unavailable(&format!("it did not finish within {BUDGET:?}"));
+            }
             break;
         };
-        let answer = system.inspect(PROGRAM, &ARGUMENTS, &ENVIRONMENT, left);
+        let answer = system.inspect(PROGRAM, &ARGUMENTS, &environment, left);
         let cycles = answer.as_ref().map(|log| parse(log)).unwrap_or_default();
         // What names the restore counts even if the rest failed.
         if cycles.iter().any(OrderingCycle::names_boot_unit) {
-            return Finding::Involved(blocker(
-                cycles
-                    .into_iter()
-                    .filter(|cycle| cycle.names_boot_unit() || cycle.names(DOCKER_SYNC_UNIT))
-                    .collect(),
-            ));
+            return Finding {
+                notes: Vec::new(),
+                blocker: Some(blocker(
+                    cycles
+                        .into_iter()
+                        .filter(|cycle| cycle.names_boot_unit() || cycle.names(DOCKER_SYNC_UNIT))
+                        .collect(),
+                )),
+            };
         }
         if let Some(why) = unusable(&answer) {
             if run == 0 {
@@ -229,8 +284,10 @@ pub(super) fn check<S: System>(system: &S) -> Finding {
             }
             break;
         }
+        let installed = format!("Installed new job {RESTORE_UNIT}/start as ");
+        absent |= answer.is_ok_and(|log| !log.contains(&installed));
         if run == 0 && cycles.is_empty() {
-            return Finding::Clear;
+            break;
         }
         seen += 1;
         for cycle in &cycles {
@@ -244,22 +301,36 @@ pub(super) fn check<S: System>(system: &S) -> Finding {
             }
         }
     }
-    Finding::Note(match docker_sync {
-        Some(deleted) => format!(
+    let mut notes = Vec::new();
+    if absent {
+        notes.push(format!(
+            "`systemd-analyze verify default.target`: the boot transaction does not include {RESTORE_UNIT}: it will not run at boot; check `systemctl get-default`, and after a boot `manyfw status`"
+        ));
+    }
+    if let Some(deleted) = docker_sync {
+        notes.push(format!(
             "`systemd-analyze verify default.target` reports an ordering cycle through {DOCKER_SYNC_UNIT} (deleted jobs: {}); neither the boot restore nor the recovery supervisor was named in {seen} run(s). systemd picks the job it deletes at random, so a boot may skip docker-sync and leave `docker:` sources unadmitted until it runs: after a boot check `manyfw status` and `journalctl -b | grep 'ordering cycle'`",
             listed(&deleted)
-        ),
-        None => format!(
+        ));
+    } else if seen > 0 {
+        notes.push(format!(
             "`systemd-analyze verify default.target` reports an ordering cycle between other units (deleted jobs: {}); no ManyFW unit was named in {seen} run(s). systemd reports one cycle at a time and picks the job it deletes at random, so this does not prove that the boot restore is safe from it: after a boot check `manyfw status` and `journalctl -b | grep 'ordering cycle'`",
             listed(&foreign)
-        ),
-    })
+        ));
+    }
+    Finding {
+        notes,
+        blocker: None,
+    }
 }
 
 fn unavailable(why: &str) -> Finding {
-    Finding::Note(format!(
-        "the boot ordering cycle check could not run ({why}); it is advisory and changes nothing: after a boot check `manyfw status` and `journalctl -b | grep 'ordering cycle'`"
-    ))
+    Finding {
+        notes: vec![format!(
+            "the boot ordering cycle check could not run ({why}); it is advisory and changes nothing: after a boot check `manyfw status` and `journalctl -b | grep 'ordering cycle'`"
+        )],
+        blocker: None,
+    }
 }
 
 fn blocker(cycles: Vec<OrderingCycle>) -> OrderingCycleBlocker {

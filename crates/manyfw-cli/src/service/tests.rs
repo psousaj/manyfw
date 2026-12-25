@@ -39,6 +39,8 @@ struct Host {
     /// the end finds no cycle.
     inspections: RefCell<VecDeque<Result<String, String>>>,
     inspected: RefCell<Vec<Inspected>>,
+    /// What `systemd-analyze unit-paths` prints.
+    unit_paths: Result<String, String>,
 }
 
 struct Lock(Rc<RefCell<Vec<String>>>);
@@ -71,6 +73,7 @@ impl Host {
             checked_locked: RefCell::default(),
             inspections: RefCell::default(),
             inspected: RefCell::default(),
+            unit_paths: Ok(UNIT_PATHS.into()),
         }
     }
 
@@ -196,6 +199,17 @@ impl System for Host {
             .unwrap_or_else(|| Ok(analysis("")))
     }
 
+    fn read_output(
+        &self,
+        program: &str,
+        arguments: &[&str],
+        timeout: Duration,
+    ) -> Result<String, String> {
+        self.log(format!("{program} {}", arguments.join(" ")));
+        assert!(timeout > Duration::ZERO && timeout <= Duration::from_secs(30));
+        self.unit_paths.clone()
+    }
+
     fn prepare_storage(&self) -> Result<(), String> {
         self.log("prepare storage");
         Ok(())
@@ -319,6 +333,7 @@ fn enable_installs_the_embedded_systemd_units_and_only_enables_the_restore() {
     expected.push("unlock".into());
     // Read-only and last: after the units are enabled, so that they are part
     // of the boot transaction, and without the transaction lock.
+    expected.push(UNIT_PATH_QUERY.into());
     expected.push(VERIFY.into());
     assert_eq!(host.entries(), expected);
 }
@@ -819,7 +834,10 @@ fn enable_holds_the_transaction_lock_from_the_pending_check_to_the_end() {
     let entries = host.entries();
     assert_eq!(entries.first().map(String::as_str), Some("lock"));
     // Only the read-only cycle check follows the unlock.
-    assert_eq!(&entries[entries.len() - 2..], ["unlock", VERIFY]);
+    assert_eq!(
+        &entries[entries.len() - 3..],
+        ["unlock", UNIT_PATH_QUERY, VERIFY]
+    );
     assert_eq!(entries.iter().filter(|entry| *entry == "unlock").count(), 1);
 
     let mut host = Host::new(ServiceManager::Systemd);
@@ -901,7 +919,24 @@ fn enable_says_what_the_next_boot_can_restore() {
     }
 }
 
-const VERIFY: &str = "systemd-analyze verify --man=no --generators=yes default.target";
+const VERIFY: &str = "systemd-analyze verify --man=no default.target";
+const UNIT_PATH_QUERY: &str = "systemd-analyze unit-paths";
+
+/// What `systemd-analyze unit-paths` printed on a booted systemd 259.
+const UNIT_PATHS: &str = "\
+/etc/systemd/system.control
+/run/systemd/system.control
+/run/systemd/transient
+/run/systemd/generator.early
+/etc/systemd/system
+/etc/systemd/system.attached
+/run/systemd/system
+/run/systemd/system.attached
+/run/systemd/generator
+/usr/local/lib/systemd/system
+/usr/lib/systemd/system
+/run/systemd/generator.late
+";
 
 /// The job `systemd-analyze verify` is about to create, logged before it tries.
 const CREATING: &str = "graphical.target: Creating graphical.target/start job\n";
@@ -1116,8 +1151,6 @@ fn a_cycle_check_that_cannot_run_is_only_a_note() {
         Ok(cyclic),
         // It stopped before it could enqueue the job.
         Ok(CREATING.to_owned()),
-        // A computed transaction without the restore proves nothing about it.
-        Ok(format!("{CREATING}{ENQUEUED}")),
         // A success line beside a failure one is not a success.
         Ok(analysis(
             "graphical.target: Failed to create graphical.target/start: Unit a.service is masked.\n",
@@ -1203,25 +1236,108 @@ fn a_failed_later_run_keeps_the_foreign_cycle_note() {
     assert_eq!(runs(&host), 2);
 }
 
+const ABSENT: &str =
+    "the boot transaction does not include manyfw-restore.service: it will not run at boot";
+
+/// A computed transaction without the restore is its own finding, not a check
+/// that could not run, and what it says about cycles is kept.
 #[test]
-fn a_transaction_without_the_restore_cannot_clear_it() {
+fn a_transaction_without_the_restore_says_it_will_not_run() {
     for lines in ["", CYCLE_FOREIGN] {
-        let host = inspecting([Ok(format!("{CREATING}{lines}{ENQUEUED}"))]);
+        let answer = Ok(format!("{CREATING}{lines}{ENQUEUED}"));
+        let host = inspecting(std::iter::repeat_with(|| answer.clone()).take(20));
         let report = enable(&host).unwrap();
         assert_eq!(report.status, "enabled");
-        assert!(
-            report.notes.iter().any(|note| note.contains(
-                "ordering cycle check could not run (the boot transaction did not include manyfw-restore.service)"
-            )),
+        let said = |words: &str| report.notes.iter().filter(|n| n.contains(words)).count();
+        assert_eq!(said(ABSENT), 1, "{:?}", report.notes);
+        assert_eq!(said("could not run"), 0, "{:?}", report.notes);
+        assert_eq!(
+            said("ordering cycle between other units"),
+            usize::from(!lines.is_empty()),
             "{:?}",
             report.notes
         );
+        assert_eq!(runs(&host), if lines.is_empty() { 1 } else { 8 });
+    }
+}
+
+const DROPPED: &str = "\
+manyfw-restore.service: Deleting job manyfw-restore.service/start as dependency of job firewalld.service/start
+";
+
+/// Deleting a job takes the jobs that require it along: a restore dropped that
+/// way is as skipped as one deleted to break a cycle.
+#[test]
+fn a_restore_job_dropped_as_a_dependency_blocks() {
+    let recovery = DROPPED.replace("manyfw-restore", "manyfw-recovery");
+    for (lines, deleted) in [
+        (
+            format!("{CYCLE_FOREIGN}{DROPPED}"),
+            vec!["firewalld.service/start", "manyfw-restore.service/start"],
+        ),
+        (DROPPED.to_owned(), vec!["manyfw-restore.service/start"]),
+        (recovery, vec!["manyfw-recovery.service/start"]),
+    ] {
+        // The restore's own job is gone from that transaction.
+        let host = inspecting([Ok(format!("{CREATING}{lines}{ENQUEUED}"))]);
+        let report = enable(&host).unwrap();
+        assert_eq!(report.status, "enabled_restore_blocked", "{lines}");
+        let cycles = report.restore_ordering_cycle.unwrap().cycles;
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].deleted_jobs, deleted);
+    }
+
+    // Another unit dropped that way is not the restore's.
+    let other = "a.service: Deleting job a.service/start as dependency of job b.service/start\n";
+    let report = enable(&inspecting([Ok(analysis(other))])).unwrap();
+    assert_eq!(report.status, "enabled");
+    assert!(report.notes.iter().all(|note| !note.contains("cycle")));
+}
+
+/// PID 1's search path holds what its generators wrote. Handed to `verify`
+/// with no trailing colon, which would append the test manager's own,
+/// empty, generator directories.
+#[test]
+fn verify_reads_the_running_managers_unit_search_path() {
+    let host = Host::new(ServiceManager::Systemd);
+    enable(&host).unwrap();
+    let (environment, _) = host.inspected.borrow()[0].clone();
+    let path = &environment
+        .iter()
+        .find(|(name, _)| name == "SYSTEMD_UNIT_PATH")
+        .unwrap()
+        .1;
+    assert_eq!(path, &UNIT_PATHS.lines().collect::<Vec<_>>().join(":"));
+    assert!(!path.ends_with(':'));
+}
+
+#[test]
+fn without_the_generated_units_in_the_search_path_nothing_is_cleared() {
+    let without = UNIT_PATHS.replace("/run/systemd/generator\n", "");
+    let relative = format!("relative/directory\n{UNIT_PATHS}");
+    let colon = format!("/etc/a:b\n{UNIT_PATHS}");
+    for (answer, why) in [
+        (
+            Err("`systemd-analyze` exited with exit status: 1".to_owned()),
+            "it could not list the unit search path: `systemd-analyze` exited",
+        ),
+        (Ok(String::new()), "does not include /run/systemd/generator"),
+        (Ok(without), "does not include /run/systemd/generator"),
+        (Ok(relative), "unusable line"),
+        (Ok(colon), "unusable line"),
+    ] {
+        let mut host = Host::new(ServiceManager::Systemd);
+        host.unit_paths = answer;
+        let report = enable(&host).unwrap();
+        assert_eq!(report.status, "enabled");
         assert!(
-            report
-                .notes
-                .iter()
-                .all(|note| !note.contains("between other units"))
+            report.notes.iter().any(|note| {
+                note.contains("ordering cycle check could not run") && note.contains(why)
+            }),
+            "{why}: {:?}",
+            report.notes
         );
+        assert_eq!(runs(&host), 0, "{why}");
     }
 }
 
@@ -1342,11 +1458,69 @@ fn the_live_inspection_is_bounded() {
     assert!(error.contains("ended by a signal"), "{error}");
     let print = ["-c", "printf 12345 >&2"];
     assert_eq!(
-        inspect_limited("sh", &print, &[], limit, 5).unwrap(),
+        inspect_limited(Stream::Stderr, "sh", &print, &[], limit, 5).unwrap(),
         "12345"
     );
-    let error = inspect_limited("sh", &print, &[], limit, 4).unwrap_err();
+    let error = inspect_limited(Stream::Stderr, "sh", &print, &[], limit, 4).unwrap_err();
     assert!(error.contains("more than 4 bytes"), "{error}");
+    // A query is read from stdout, and only an answer that succeeded counts.
+    let output = LiveSystem
+        .read_output("sh", &["-c", "echo listed; echo noise >&2"], limit)
+        .unwrap();
+    assert_eq!(output, "listed\n");
+    let error = LiveSystem
+        .read_output("sh", &["-c", "echo listed; exit 1"], limit)
+        .unwrap_err();
+    assert!(error.contains("exited with"), "{error}");
+}
+
+/// Nothing of the caller's environment changes what either command reads, and
+/// no unit file of its working directory joins the search path. The test runs
+/// itself as a child, which carries such an environment.
+#[test]
+fn an_inspection_inherits_no_systemd_override() {
+    const CHILD: &str = "MANYFW_TEST_INSPECTION_ENVIRONMENT";
+    const NAME: &str = "service::tests::an_inspection_inherits_no_systemd_override";
+    const INHERITED: [&str; 5] = [
+        "SYSTEMD_UNIT_PATH",
+        "SYSTEMD_GENERATOR_PATH",
+        "SYSTEMD_ENVIRONMENT_GENERATOR_PATH",
+        "SYSTEMD_PROC_CMDLINE",
+        "SYSTEMD_IN_INITRD",
+    ];
+    if std::env::var_os(CHILD).is_some() {
+        let limit = Duration::from_secs(10);
+        let script = ["-c", "pwd; env >&1"];
+        let queried = LiveSystem.read_output("sh", &script, limit).unwrap();
+        let inspected = LiveSystem
+            .inspect(
+                "sh",
+                &["-c", "{ pwd; env; } >&2"],
+                &[("SYSTEMD_UNIT_PATH", "/given")],
+                limit,
+            )
+            .unwrap();
+        for output in [&queried, &inspected] {
+            assert_eq!(output.lines().next(), Some("/"), "{output}");
+            for name in &INHERITED[1..] {
+                assert!(!output.contains(name), "{name}: {output}");
+            }
+            assert!(!output.contains("/inherited"), "{output}");
+        }
+        assert!(!queried.contains("SYSTEMD_UNIT_PATH"), "{queried}");
+        assert!(
+            inspected.contains("SYSTEMD_UNIT_PATH=/given\n"),
+            "{inspected}"
+        );
+        return;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .envs(INHERITED.map(|name| (name, "/inherited")))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
 }
 
 /// The bounded query of the boot restore: both streams and the exit status,

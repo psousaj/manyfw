@@ -6,6 +6,9 @@
 //! it started too early. A D-Bus call made while the rules load is answered
 //! once they are loaded.
 //!
+//! A unit that is stopping, or has a job pending, is looked at again until it
+//! has settled: its rules are about to change.
+//!
 //! Only firewalld is waited for. The oneshot units (nftables,
 //! netfilter-persistent, iptables, UFW) finish once their rules are loaded,
 //! and a daemon such as fail2ban adds bans at any time, so `status` is what
@@ -27,7 +30,7 @@ const PROGRAM: &str = "busctl";
 const UNIT_STATE: [&str; 4] = [
     "show",
     "--property=ActiveState",
-    "--value",
+    "--property=Job",
     "firewalld.service",
 ];
 const MANAGER: &str = "firewalld";
@@ -56,9 +59,13 @@ pub(super) fn failed_note(waited: &[ManagerWait]) -> Option<&'static str> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Unit {
+    /// Up, with no job pending.
     Active,
     /// Its bus name may not be taken yet.
     Activating,
+    /// Stopping, or with a job pending; `starting` when it is `activating`.
+    Unsettled { starting: bool },
+    /// Down, with no job pending.
     NotRunning,
 }
 
@@ -102,22 +109,39 @@ fn answered<H: BootHost>(
 
 fn unit_state<H: BootHost>(host: &H, timeout: Duration) -> Result<Unit, String> {
     let output = answered(host, "systemctl", &UNIT_STATE, timeout)??;
-    match output.trim() {
-        "active" | "reloading" | "refreshing" => Ok(Unit::Active),
-        "activating" => Ok(Unit::Activating),
-        "inactive" | "failed" | "deactivating" => Ok(Unit::NotRunning),
-        _ => Err(unexpected("systemctl", &output)),
-    }
+    let property = |name: &str| {
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+    };
+    let pending = property("Job").is_some_and(|job| !job.is_empty());
+    let unit = match property("ActiveState") {
+        Some("active" | "reloading" | "refreshing") => Unit::Active,
+        Some("activating") => Unit::Activating,
+        Some("inactive" | "failed") => Unit::NotRunning,
+        Some("deactivating") => Unit::Unsettled { starting: false },
+        _ => return Err(unexpected("systemctl", &output)),
+    };
+    Ok(if pending {
+        Unit::Unsettled {
+            starting: unit == Unit::Activating,
+        }
+    } else {
+        unit
+    })
 }
 
-/// Asks for firewalld's `state` until it is `RUNNING` or `FAILED`; an error
-/// says why that was not learnt.
+/// Asks a settled firewalld for its `state` until it is `RUNNING` or
+/// `FAILED`; `None` when it stopped without having been up or starting here, so
+/// it is not part of this boot. An error says why neither was learnt.
 fn poll<H: BootHost>(
     host: &H,
     mut unit: Unit,
     remaining: impl Fn() -> Option<Duration>,
-) -> Result<&'static str, String> {
+) -> Result<Option<&'static str>, String> {
     let deadline = DEADLINE.as_secs();
+    // Whether it has been up, or starting: stopping then refuses.
+    let mut seen_up = false;
     // What the latest answer was, for the refusal at the deadline.
     let mut last = None::<String>;
     let expired = |last: Option<String>| {
@@ -130,49 +154,65 @@ fn poll<H: BootHost>(
         let Some(left) = remaining() else {
             return Err(expired(last));
         };
-        // `call`, not `get-property`: busctl honours `--timeout` and
-        // `--auto-start` for `call` only. Its own timeout is past ours, so
-        // only the kill at the deadline ends a call firewalld has queued.
-        let timeout = format!("--timeout={}", left.as_secs() + 1);
-        let arguments = [
-            "--system",
-            "--auto-start=no",
-            &timeout,
-            "call",
-            "org.fedoraproject.FirewallD1",
-            "/org/fedoraproject/FirewallD1",
-            "org.freedesktop.DBus.Properties",
-            "Get",
-            "ss",
-            "org.fedoraproject.FirewallD1",
-            "state",
-        ];
-        match host.run_bounded(PROGRAM, &arguments, left)? {
-            Ran::TimedOut => return Err(expired(last)),
-            Ran::Exited {
-                success: true,
-                stdout,
-                ..
-            } => match stdout.trim_end() {
-                "v s \"RUNNING\"" => return Ok("RUNNING"),
-                "v s \"FAILED\"" => return Ok(FAILED),
-                "v s \"INIT\"" => last = Some("it still reported INIT".into()),
-                _ => return Err(unexpected(PROGRAM, &stdout)),
-            },
-            Ran::Exited { stderr, .. } => {
-                let error = format!("{PROGRAM} failed: {}", last_line(&stderr));
-                // The unit was looked at before this call: an active one had
-                // its bus name, so the error is no matter of timing.
-                if unit != Unit::Activating {
-                    return Err(error);
+        seen_up |= matches!(
+            unit,
+            Unit::Active | Unit::Activating | Unit::Unsettled { starting: true }
+        );
+        if let Unit::Unsettled { starting } = unit {
+            let what = if starting {
+                "starting"
+            } else {
+                "stopping, restarting or reloading"
+            };
+            last = Some(format!("firewalld.service was still {what}"));
+        } else {
+            // `call`, not `get-property`: busctl honours `--timeout` and
+            // `--auto-start` for `call` only. Its own timeout is past ours, so
+            // only the kill at the deadline ends a call firewalld has queued.
+            let timeout = format!("--timeout={}", left.as_secs() + 1);
+            let arguments = [
+                "--system",
+                "--auto-start=no",
+                &timeout,
+                "call",
+                "org.fedoraproject.FirewallD1",
+                "/org/fedoraproject/FirewallD1",
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                "ss",
+                "org.fedoraproject.FirewallD1",
+                "state",
+            ];
+            match host.run_bounded(PROGRAM, &arguments, left)? {
+                Ran::TimedOut => return Err(expired(last)),
+                Ran::Exited {
+                    success: true,
+                    stdout,
+                    ..
+                } => match stdout.trim_end() {
+                    "v s \"RUNNING\"" => return Ok(Some("RUNNING")),
+                    "v s \"FAILED\"" => return Ok(Some(FAILED)),
+                    "v s \"INIT\"" => last = Some("it still reported INIT".into()),
+                    _ => return Err(unexpected(PROGRAM, &stdout)),
+                },
+                Ran::Exited { stderr, .. } => {
+                    let error = format!("{PROGRAM} failed: {}", last_line(&stderr));
+                    // The unit was looked at before this call: an active one had
+                    // its bus name, so the error is no matter of timing.
+                    if unit != Unit::Activating {
+                        return Err(error);
+                    }
+                    last = Some(error);
                 }
-                last = Some(error);
             }
         }
         host.pause();
         if let Some(left) = remaining() {
             unit = unit_state(host, left)?;
             if unit == Unit::NotRunning {
+                if !seen_up {
+                    return Ok(None);
+                }
                 return Err("firewalld.service stopped running while it was waited for".into());
             }
         }
@@ -203,11 +243,18 @@ pub(super) fn wait<H: BootHost>(host: &H, waited: &mut Vec<ManagerWait>) -> TxRe
         return Ok(());
     }
     let outcome = poll(host, unit, remaining);
-    waited.push(ManagerWait {
-        manager: MANAGER.into(),
-        state: outcome.as_ref().map_or(UNREPORTED, |state| *state).into(),
-        waited_ms: u64::try_from(elapsed().as_millis()).unwrap_or(u64::MAX),
-    });
+    // Nothing is recorded of one that turned out not to be part of this boot.
+    if outcome != Ok(None) {
+        waited.push(ManagerWait {
+            manager: MANAGER.into(),
+            state: match outcome {
+                Ok(Some(state)) => state,
+                _ => UNREPORTED,
+            }
+            .into(),
+            waited_ms: u64::try_from(elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+    }
     outcome.map(drop).map_err(|what| {
         backend_error(&format!(
             "firewalld has not reported that its rules are loaded ({what}); the boot restore validates beside its rules and will not guess"

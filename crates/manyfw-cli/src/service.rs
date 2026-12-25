@@ -175,6 +175,15 @@ pub(crate) trait System {
         environment: &[(&str, &str)],
         timeout: Duration,
     ) -> Result<String, String>;
+    /// Runs a query command for what it writes to stdout; an error when it
+    /// cannot run, exits non-zero, is ended by a signal, writes more than the
+    /// query limit, or takes longer than `timeout`.
+    fn read_output(
+        &self,
+        program: &str,
+        arguments: &[&str],
+        timeout: Duration,
+    ) -> Result<String, String>;
     /// Creates ManyFW's private recovery storage, so that the boot restore
     /// can record its result from the first run.
     fn prepare_storage(&self) -> Result<(), String>;
@@ -410,16 +419,10 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
     let ordering = if manager == ServiceManager::Systemd {
         cycle::check(system)
     } else {
-        cycle::Finding::Clear
+        cycle::Finding::default()
     };
-    let ordering_cycle = match ordering {
-        cycle::Finding::Clear => None,
-        cycle::Finding::Note(note) => {
-            notes.push(note);
-            None
-        }
-        cycle::Finding::Involved(found) => Some(found),
-    };
+    notes.extend(ordering.notes);
+    let ordering_cycle = ordering.blocker;
     let next_boot = if blocker.is_some() {
         "the units are installed and enabled, but the restore at the next boot will REFUSE and leave this host without ManyFW's policy (see restore_blocker)"
     } else if ordering_cycle.is_some() {
@@ -755,8 +758,20 @@ fn drain(
 /// This host.
 pub(crate) struct LiveSystem;
 
-/// [`System::inspect`] on this host, with at most `limit` bytes of stderr.
+/// The stream an inspection reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stream {
+    /// Of a command that must also exit zero.
+    Stdout,
+    Stderr,
+}
+
+/// [`System::inspect`] and [`System::read_output`] on this host, with at most
+/// `limit` bytes of the stream read. The command inherits no `SYSTEMD_*`
+/// variable, which would change the units, generators or command line it reads,
+/// and starts in `/`, so that no unit file of the caller's directory is read.
 fn inspect_limited(
+    stream: Stream,
     program: &str,
     arguments: &[&str],
     environment: &[(&str, &str)],
@@ -766,18 +781,32 @@ fn inspect_limited(
     let cannot = |error: std::io::Error| format!("cannot run {program}: {error}");
     let unfinished = || format!("`{program}` did not finish within {timeout:?}");
     let deadline = Instant::now() + timeout;
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"SYSTEMD_") {
+            command.env_remove(name);
+        }
+    }
+    let piped = |wanted: Stream| {
+        if wanted == stream {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        }
+    };
+    let mut child = command
         .args(arguments)
         .envs(environment.iter().copied())
-        // The units of this host, from no directory of the caller's.
-        .env_remove("SYSTEMD_UNIT_PATH")
         .current_dir("/")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdout(piped(Stream::Stdout))
+        .stderr(piped(Stream::Stderr))
         .spawn()
         .map_err(cannot)?;
-    let pipe = child.stderr.take();
+    let pipe: Option<Box<dyn std::io::Read + Send>> = match stream {
+        Stream::Stdout => child.stdout.take().map(|pipe| Box::new(pipe) as _),
+        Stream::Stderr => child.stderr.take().map(|pipe| Box::new(pipe) as _),
+    };
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -807,7 +836,7 @@ fn inspect_limited(
             return Err(cannot(error));
         }
     };
-    // It may have closed stderr and go on running.
+    // It may have closed the stream and go on running.
     let status = loop {
         if let Some(status) = child.try_wait().map_err(cannot)? {
             break status;
@@ -820,6 +849,9 @@ fn inspect_limited(
     };
     if status.code().is_none() {
         return Err(format!("`{program}` was ended by a signal"));
+    }
+    if stream == Stream::Stdout && !status.success() {
+        return Err(format!("`{program}` exited with {status}"));
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -918,7 +950,30 @@ impl System for LiveSystem {
         environment: &[(&str, &str)],
         timeout: Duration,
     ) -> Result<String, String> {
-        inspect_limited(program, arguments, environment, timeout, INSPECTION_LIMIT)
+        inspect_limited(
+            Stream::Stderr,
+            program,
+            arguments,
+            environment,
+            timeout,
+            INSPECTION_LIMIT,
+        )
+    }
+
+    fn read_output(
+        &self,
+        program: &str,
+        arguments: &[&str],
+        timeout: Duration,
+    ) -> Result<String, String> {
+        inspect_limited(
+            Stream::Stdout,
+            program,
+            arguments,
+            &[],
+            timeout,
+            QUERY_LIMIT,
+        )
     }
 
     fn prepare_storage(&self) -> Result<(), String> {

@@ -2302,3 +2302,46 @@ unit not ordered after firewalld), docker-sync (reads no foreign rules) and
 `enable` (operator-run; judges recovery storage only).
 
 **Not audited, and no KVM evidence yet.**
+
+### 2026-12-24: the ordering-cycle check reads the running manager's unit paths (#68)
+
+Run 51688354305 (`0a5bf24`, systemd 255) passed, and its artifacts show that
+`verify --generators=yes`, added by `f86451e`, did not help: the stock image
+with firewalld had an ordering cycle on the boot before and on the boot after
+`enable`, and `enable` reported a clean transaction that held the restore.
+
+Cause, from systemd's source. A test run makes temporary generator directories
+under `/tmp`. In v255 `manager_run_generators` forks the generators with a
+private `/tmp` for the system manager, test run or not
+(`src/core/manager.c`, `is_dir("/tmp") > 0` adds `FORK_PRIVATE_TMP`): as root
+the units are written where the parent never sees them. v259 adds
+`&& !MANAGER_IS_TEST_RUN(m)`. The local reproduction of `f86451e` ran
+unprivileged on 259, where the mount namespace cannot be made and the
+generators run unsandboxed, so it could not show this.
+
+The check no longer depends on generators run by the test manager. It asks
+`systemd-analyze unit-paths` for the search path, which holds
+`/run/systemd/generator*` with what PID 1's generators wrote at the
+daemon-reload `enable` has just run, and hands it to `verify` as
+`SYSTEMD_UNIT_PATH` with no trailing colon. No unit generator runs any more.
+Reproduced on 259 with synthetic units: a unit reachable only through a
+directory standing for `/run/systemd/generator.early` is absent, and the
+boot clean, without that directory in the path; with it the cycle is found.
+**Neither root nor systemd 255 has run it.** A computed transaction without the
+restore is now a finding of its own, and a restore job deleted as a dependency
+of another blocks as one deleted to break a cycle.
+
+### 2026-12-24: a stopping firewalld was taken for an absent one (#68)
+
+A source review of `f86451e` and `89e26b2` found no critical, high or medium
+defect. L1: a firewalld `deactivating`, or `inactive` with a start job queued,
+read as not part of the boot, so the restore validated beside rules about to
+change. The restore now reads `ActiveState` and `Job` together and waits,
+within the same 30 s, for a unit that is `deactivating` or has any job pending
+to settle. `inactive` or `failed` with no job is still not waited for. L2,
+**not repaired**: firewalld is not looked at again after it reported `RUNNING`,
+so a restart or reload that begins between that answer and the submission of
+the restore's batch is validated against the earlier rules. L3 (the cycle check
+and a transaction without the restore) is repaired by the entry above. Run
+51688354305 ran the wait of `89e26b2`; these repairs have no KVM evidence and
+are not reviewed.

@@ -271,7 +271,7 @@ impl BootHost for Host {
                 self.unit
                     .borrow_mut()
                     .pop_front()
-                    .unwrap_or_else(|| says("inactive\n"))
+                    .unwrap_or_else(|| unit_is("inactive"))
             }
             "busctl" => {
                 self.order.borrow_mut().push("busctl");
@@ -327,14 +327,18 @@ fn reports(state: &str) -> (Duration, Result<Ran, String>) {
     (Duration::ZERO, says(&format!("v s \"{state}\"\n")))
 }
 
-/// A booted host whose firewalld.service is `states`, one per look (the last
-/// repeats), and whose bus answers `answers`.
+/// `systemctl show` of firewalld.service: `state`, or `state job` for a unit
+/// with that job pending.
+fn unit_is(state: &str) -> Result<Ran, String> {
+    let (state, job) = state.split_once(' ').unwrap_or((state, ""));
+    says(&format!("ActiveState={state}\nJob={job}\n"))
+}
+
+/// A booted host whose firewalld.service is `states` (as `unit_is` takes
+/// them), one per look (the last repeats), and whose bus answers `answers`.
 fn beside_firewalld(states: &[&str], answers: &[(Duration, Result<Ran, String>)]) -> Host {
     let host = Host::booted("mfw-1");
-    let looks = (0..1000).map(|look| {
-        let state = states.get(look).or(states.last()).unwrap();
-        says(&format!("{state}\n"))
-    });
+    let looks = (0..1000).map(|look| unit_is(states.get(look).or(states.last()).unwrap()));
     *host.unit.borrow_mut() = looks.collect();
     *host.bus.borrow_mut() = answers.iter().cloned().collect();
     host
@@ -1374,7 +1378,7 @@ fn waited(result: &BootResult) -> (&str, u64) {
 
 #[test]
 fn firewalld_that_is_not_running_is_not_waited_for() {
-    for state in ["inactive", "failed", "deactivating"] {
+    for state in ["inactive", "failed"] {
         let storage = confirmed_storage();
         let host = beside_firewalld(&[state], &[]);
 
@@ -1389,7 +1393,7 @@ fn firewalld_that_is_not_running_is_not_waited_for() {
                 "systemctl",
                 "show",
                 "--property=ActiveState",
-                "--value",
+                "--property=Job",
                 "firewalld.service"
             ]
         );
@@ -1634,14 +1638,93 @@ fn only_busctls_exact_answer_is_believed() {
 
 #[test]
 fn a_firewalld_that_stops_while_waited_for_refuses() {
-    for state in ["failed", "inactive"] {
+    for start in ["activating", "activating 7", "active"] {
+        for state in ["failed", "inactive"] {
+            let storage = confirmed_storage();
+            let host = beside_firewalld(&[start, state], &[reports("INIT")]);
+            unreported(
+                &host,
+                &storage,
+                "firewalld.service stopped running while it was waited for",
+            );
+        }
+    }
+}
+
+/// A unit that is stopping, or has a job pending, is about to change its
+/// rules: it is looked at again until it has settled, and only then asked.
+#[test]
+fn a_firewalld_that_is_stopping_or_restarting_is_waited_for() {
+    for first in [
+        "deactivating 5",
+        "deactivating",
+        "activating 5",
+        "active 5",
+        "reloading 5",
+        "inactive 5",
+        "failed 5",
+    ] {
         let storage = confirmed_storage();
-        let host = beside_firewalld(&["activating", state], &[reports("INIT")]);
+        let host = beside_firewalld(&[first, first, "active"], &[reports("RUNNING")]);
+
+        let result = run(&host, &storage).unwrap();
+
+        assert_eq!(result.status, BootOutcome::Restored, "{first}");
+        assert_eq!(
+            *host.order.borrow(),
+            [
+                "systemctl",
+                "systemctl",
+                "systemctl",
+                "busctl",
+                "admit",
+                "submit"
+            ],
+            "{first}"
+        );
+        assert_eq!(waited(&result), ("RUNNING", 200), "{first}");
+    }
+}
+
+/// Once stopped, with no job left, it is not part of this boot.
+#[test]
+fn a_firewalld_that_finishes_stopping_is_no_longer_waited_for() {
+    for (first, last) in [
+        ("deactivating 5", "inactive"),
+        ("deactivating", "failed"),
+        ("inactive 5", "inactive"),
+    ] {
+        let storage = confirmed_storage();
+        let host = beside_firewalld(&[first, last], &[]);
+
+        let result = run(&host, &storage).unwrap();
+
+        assert_eq!(result.status, BootOutcome::Restored, "{first}");
+        assert!(result.waited_for.is_empty());
+        assert_eq!(
+            *host.order.borrow(),
+            ["systemctl", "systemctl", "admit", "submit"]
+        );
+    }
+}
+
+#[test]
+fn a_firewalld_that_never_settles_refuses_at_the_deadline() {
+    for (state, what) in [
+        ("deactivating 5", "stopping, restarting or reloading"),
+        ("active 5", "stopping, restarting or reloading"),
+        ("inactive 5", "stopping, restarting or reloading"),
+        ("activating 5", "starting"),
+    ] {
+        let storage = confirmed_storage();
+        let host = beside_firewalld(&[state], &[]);
         unreported(
             &host,
             &storage,
-            "firewalld.service stopped running while it was waited for",
+            &format!("firewalld.service was still {what} after 30 s"),
         );
+        assert_eq!(busctl_calls(&host), 0, "{state}");
+        assert_eq!(waited(&storage.result().unwrap()).1, 30_000, "{state}");
     }
 }
 
@@ -1659,6 +1742,11 @@ fn an_unreadable_unit_state_refuses_without_asking_firewalld() {
         ),
         (says(""), "unexpected systemctl output \"\""),
         (says("odd\n"), "unexpected systemctl output \"odd\""),
+        (says("Job=\n"), "unexpected systemctl output \"Job=\""),
+        (
+            unit_is("odd"),
+            "unexpected systemctl output \"ActiveState=odd\\nJob=\"",
+        ),
     ];
     for (answer, what) in cases {
         let storage = confirmed_storage();

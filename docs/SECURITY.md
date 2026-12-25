@@ -500,9 +500,16 @@ What this does **not** cover:
   comparison, unrecorded and refused re-correlations, recovery arm read errors)
   are **not re-audited** and have no KVM evidence. One independent audit of
   431d4dc..71b8388 (the ordering-cycle check, encapsulated routes, listening
-  sockets and dump deadlines) found no critical or high defect; its findings
-  M1–M3 and L1–L5 are repaired. Those repairs are **not re-audited**, and
-  neither that range nor its repairs has KVM evidence.
+  sockets and dump deadlines, as they then were) found no critical or high
+  defect; its findings M1–M3 and L1–L5 are repaired. Those repairs were **not
+  re-audited** then. f86451e (generators in the cycle check) and 89e26b2 (the
+  wait for firewalld) then had one independent source review: no critical, high
+  or medium defect; of its lows, L1 (a stopping or restarting firewalld read as
+  absent) and L3 (a boot transaction without the restore) are repaired, and L2
+  (no second look at firewalld after it reported) is recorded. KVM run
+  51688354305 then showed the reviewed cycle check finding nothing. The
+  ordering-cycle check as it now stands, which reads the running manager's unit
+  paths, and the repair of L1 are **not reviewed** and have no KVM evidence.
 
 ## Host enforcement on real hosts
 
@@ -732,12 +739,20 @@ and firewalld takes its bus name before it loads its rules, so systemd calls it
 started too early. Under systemd, when `firewalld.service` is active or
 activating, the restore therefore also asks firewalld for its D-Bus `state`
 (`busctl`, without auto-activation; it starts and changes nothing) before it
-validates, for at most 30 seconds altogether. `RUNNING` proceeds. `FAILED`
+validates, for at most 30 seconds altogether. A unit that is `deactivating` or
+has a job pending (`systemctl show`, `ActiveState` and `Job`) is looked at
+again, within the same 30 seconds, until it has settled; one that was stopping
+and ends `inactive` or `failed` with no job is not part of this boot. `RUNNING`
+proceeds. `FAILED`
 (firewalld could not load its rules) is validated beside what is loaded, and the
 result says so. Anything else refuses the restore with `firewalld has not
 reported that its rules are loaded (...)`: no answer in time, no `busctl`,
-unreadable output, a D-Bus error from an active unit, or a unit that stops
-while being waited for. A unit state `systemctl` cannot tell refuses too. That
+unreadable output, a D-Bus error from an active unit, a unit still starting,
+stopping, restarting or reloading at the deadline, or one that stops after it
+was seen up or starting. A unit state `systemctl` cannot tell refuses too. A
+restart or reload that begins after firewalld reported `RUNNING` is not looked
+for again: that window, until the restore's batch is submitted, is narrow and
+known, and `status` judges the running host. That
 refusal, like every other, leaves the host without ManyFW's policy that boot;
 validating beside a half-loaded manager is the unknown that is not treated as
 safe. The network comes up that much later on such a boot. Only firewalld is
@@ -798,18 +813,18 @@ Residual risks, stated plainly:
   or `manyfw-recovery`, reports `restore_ordering_cycle` and exits 1
   ([contract](SPECIFICATION.md#cli-contract)). That check is advisory and a
   prediction: systemd reports one cycle at a time in a random order, so it runs
-  up to eight times and may still miss ManyFW's; it generates units now, not as
-  the next boot will; a generator that fails or answers differently leaves its
-  units out unnoticed; a check that cannot run, or whose transaction lacks
-  `manyfw-restore`, is only a note; and `status` does not run it. A failure of
-  `systemd-analyze` that neither its output, a signal nor the output's size
-  shows reads as an answer. **What this executes:** `systemd-analyze verify
-  --generators=yes` starts no unit, but runs the host's systemd unit and
-  environment generators with `enable`'s root privileges, as the
-  `daemon-reload` that `enable` runs before it does. Their units go to temporary
-  directories under `/tmp`, not `/run/systemd/generator*`; whatever else a
-  generator writes is not prevented. Without them `verify` reads no generated
-  unit and misses what only they pull into the boot, such as cloud-init. OpenRC
+  up to eight times and may still miss ManyFW's; it reads the units as of the
+  last daemon-reload, which `enable` has just run, not as the next boot will
+  generate and load them; a check that cannot run is only a note, and so is a
+  transaction without `manyfw-restore`, which says the restore will not run; and
+  `status` does not run it. A failure of `systemd-analyze` that neither its
+  output, a signal nor the output's size shows reads as an answer. **What this
+  executes:** `systemd-analyze unit-paths`, then `systemd-analyze verify` with
+  that search path, so that it reads what the running manager's generators
+  wrote. Neither starts a unit or a unit generator; `verify` runs the host's
+  systemd environment generators with `enable`'s root privileges. (The test
+  manager's own generated directories are no substitute: as root, systemd 255
+  runs generators into a private `/tmp` and their units are lost.) OpenRC
   deletes no job to break a dependency loop, so there is no check there.
 - **The restore checks less than Apply.** The network and Docker are not up, so
   routes to targets, forwarding, Docker identities and bridges, and the
