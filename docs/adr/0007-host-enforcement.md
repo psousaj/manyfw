@@ -2720,4 +2720,3 @@ no KVM evidence:
 - Documented, not changed: stateful statements after an added drop, and what
   still rolls back (a rule added through firewalld, the first `ipset` ban,
   extensions other than `multiport`).
-
