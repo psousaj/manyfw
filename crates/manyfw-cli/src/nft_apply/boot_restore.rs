@@ -827,12 +827,9 @@ fn boot_forecast(
         entries.retain(|entry| !is_owned_object(entry));
     }
     let mut captured = captured.clone();
-    captured.outputs.insert(
-        "nft".into(),
-        serde_json::to_vec(&listing).map_err(|error| {
-            backend_error(&format!("cannot encode observed nftables state: {error}"))
-        })?,
-    );
+    captured.set_listing(serde_json::to_vec(&listing).map_err(|error| {
+        backend_error(&format!("cannot encode observed nftables state: {error}"))
+    })?);
     let judge = |sources, delivery| {
         admit_captured(plan, &captured, sources, delivery).map_err(|error| error.to_string())
     };

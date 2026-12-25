@@ -2702,6 +2702,13 @@ impl CapturedFirewall {
         })
     }
 
+    /// Replaces the captured listing [`Self::listing`] returns.
+    pub fn set_listing(&mut self, listing: Vec<u8>) {
+        let key = invocation("nft", &["-j", "list", "ruleset"]);
+        self.failures.remove(&key);
+        self.outputs.insert(key, listing);
+    }
+
     /// The iptables-nft frontend dumps of this capture.
     pub fn dumps(&self) -> IptablesNftDumps {
         iptables_nft_dumps(self)

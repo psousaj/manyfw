@@ -1185,7 +1185,7 @@ fn the_forecast_judges_the_rules_as_the_boot_restore_finds_them() {
             .windows(b"\"manyfw\"".len())
             .any(|window| window == b"\"manyfw\"")
     );
-    for (name, plan, captured, rule) in [
+    for (name, plan, mut captured, rule) in [
         ("ufw deny, table live", &plan, denied(live()), "ssh"),
         ("ufw deny, no table", &plan, denied(shape(UFW)), "ssh"),
         (
@@ -1203,6 +1203,11 @@ fn the_forecast_judges_the_rules_as_the_boot_restore_finds_them() {
         ("both default drops, table live", &dual, live(), "web"),
         ("both default drops, no table", &dual, shape(UFW), "web"),
     ] {
+        // A live capture keys its outputs by the command that ran.
+        let listing = captured.outputs.remove("nft").unwrap();
+        captured
+            .outputs
+            .insert("nft -j list ruleset".into(), listing);
         let forecast = boot_forecast(plan, &captured, &configured(), &configured())
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         for (when, judged) in [
