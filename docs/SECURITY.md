@@ -553,7 +553,12 @@ What this does **not** cover:
   **those repairs are not re-reviewed**. The changes
   since bc0e849 ran in the accepted KVM [run 51720893851](TEST-MATRIX.md#run-51720893851-5b307e3-passed),
   which exercised the `UnitPath` search path and the required `Job` line, not
-  `restore_job_dropped` or a firewalld that stops.
+  `restore_job_dropped` or a firewalld that stops. The reading of foreign named
+  sets and the boot restore beside a shadowed allow (ADR-0007, 2026-12-25) had
+  three independent source reviews: no critical or high finding. Repairing the
+  third's showed that the exception could restore beside a drop still in doubt
+  for one address family. The findings are repaired or recorded, and the repairs made after the third are **not re-reviewed**. All of it ran in
+  the accepted KVM [run 51746310523](TEST-MATRIX.md#run-51746310523-0aa7b87-passed).
 
 ## Host enforcement on real hosts
 
@@ -596,7 +601,7 @@ may care about:
   [Remote-management lockout protection](#remote-management-lockout-protection).
 - **One-step Apply beside another manager's INPUT chain** (UFW, firewalld,
   iptables-nft or your own ruleset; owner decision, 2026-12-24, ADR-0007). KVM
-  [run 51720893851](TEST-MATRIX.md#run-51720893851-5b307e3-passed) ran it beside UFW,
+  [run 51746310523](TEST-MATRIX.md#run-51746310523-0aa7b87-passed) ran it beside UFW,
   firewalld, netfilter-persistent, AlmaLinux's iptables units and fail2ban, in
   guests only. One independent
   source-review audit of
@@ -664,7 +669,7 @@ may care about:
   does not model VRF, re-injected traffic, cloud security groups or upstream
   NAT, and an allow is only as good as the other managers let it be.
 - Evidence is from disposable KVM guests, not from a real VPS or provider host.
-  KVM [run 51720893851](TEST-MATRIX.md#run-51720893851-5b307e3-passed) on `5b307e3`
+  KVM [run 51746310523](TEST-MATRIX.md#run-51746310523-0aa7b87-passed) on `0aa7b87`
   passed every suite, all six production-recovery shards and all fourteen
   `vps-host` shards (#67, #68, #69). Its DHCPv6 exchange under a deny default ran
   on a test link inside the guest. Real hosts differ (other distributions, managers,
@@ -901,7 +906,7 @@ Residual risks, stated plainly:
   addresses, records and services as they are when it runs. A table, ruleset or
   unit that only the next boot loads is not in it.
 - **Boot evidence is from KVM guests only.** KVM
-  [run 51720893851](TEST-MATRIX.md#run-51720893851-5b307e3-passed) on `5b307e3` accepted the
+  [run 51746310523](TEST-MATRIX.md#run-51746310523-0aa7b87-passed) on `0aa7b87` accepted the
   reboot scenarios on Ubuntu 24.04, Debian 13, AlmaLinux 10.2 and Alpine guests
   ([#69](https://github.com/psousaj/manyfw/issues/69)). No real VPS or provider
   host has run them, nor other kernels or images. Beside UFW,

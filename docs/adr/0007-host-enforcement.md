@@ -2583,7 +2583,7 @@ keeps the reason. The unit test had faked the admission; it now goes through it.
 
 ### A skipped unit can be SSH
 
-KVM run 51732705301 on `b633745`, stock Ubuntu 24.04 cloud image with
+KVM run 51732705301 on `e001531`, stock Ubuntu 24.04 cloud image with
 firewalld: the boot after `enable` deleted `ssh.socket` among others to break
 its cycles, and the guest came up without SSH. The boot before `enable` logged
 the cycle with no ManyFW unit (`sysinit.target`, `cloud-init.service`,
@@ -2619,3 +2619,17 @@ after it, not re-reviewed, no KVM evidence of their own:
 - **Documented, not changed:** `recover --rollback` of a record with other
   recovery semantics can be refused while foreign set elements differ
   ([security model](../SECURITY.md#services-boot-restore-and-status)).
+
+### Accepted KVM run on `0aa7b87`
+
+KVM [run 51746310523](../TEST-MATRIX.md#run-51746310523-0aa7b87-passed)
+passed every suite and both evidence gates, with everything in this decision and
+its repairs in it. It supersedes the "no KVM evidence" statements of this
+decision for fail2ban's named set with and without a ban, foreign elements that
+move before `confirm`, the boot restore beside a shadowed allow (fail2ban's
+table loaded first, a UFW deny, UFW's defaults in both families), its refusal
+with an unread statement as well, and the forecast of `status`. Unit evidence
+only: the NAT refusal at boot, the `constant` rule for denies, a change during
+`verify`, a forecast that cannot be told or a restore that will not run, and one
+family's drop beside the other's doubt. The repairs after the third review
+remain not re-reviewed. Guests only, no real host.

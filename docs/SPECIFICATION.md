@@ -1673,7 +1673,7 @@ there is no repository-relative default policy path.
   another manager's base chain on the INPUT hook in the nftables listing (UFW,
   firewalld, iptables-nft's `INPUT` chain or a hand-written input chain) it is
   applicable only when all of these hold (owner decision, 2026-12-24, ADR-0007;
-  KVM guest evidence in run 51720893851; one independent source-review audit,
+  KVM guest evidence in run 51746310523; one independent source-review audit,
   repairs not re-audited):
 
   - the policy is `version = 2`;

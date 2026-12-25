@@ -1444,9 +1444,10 @@ KVM guests only, not on a real host.
 
 ## Issue #69: VPS-like host suite (`vps-host`)
 
-**Accepted run: [run 51720893851](#run-51720893851-5b307e3-passed) on
-`5b307e3`**, the last commit that changes code: fourteen shards, 133 scenario
+**Accepted run: [run 51746310523](#run-51746310523-0aa7b87-passed) on
+`0aa7b87`**, the last commit that changes code: fourteen shards, 138 scenario
 records, all `Passed`. It repeated every scenario of
+[run 51720893851](#run-51720893851-5b307e3-passed),
 [run 51688354305](#run-51688354305-0a5bf24-passed) and
 [run 51693426249](#run-51693426249-bc0e849-passed), which most `Passed` rows
 below cite. A run covers its own commit only, in KVM guests only. The earlier passed runs are 51635156964
@@ -1541,9 +1542,9 @@ first ban the scenario also plans a bound bundle of each policy, bans, and then
 applies them.
 
 The expected results are those of the owner's decision to read foreign named set
-elements. Run 51720893851, before it, saw the `nftables` action refuse both
-allows from the first ban on, also after `unbanip` and after expiry
-([below](#run-51720893851-5b307e3-passed)).
+elements, and [run 51746310523](#run-51746310523-0aa7b87-passed) met them. Run 51720893851,
+before it, saw the `nftables` action refuse both allows from the first ban on,
+also after `unbanip` and after expiry ([below](#run-51720893851-5b307e3-passed)).
 
 | Gated | Recorded and not judged |
 | --- | --- |
@@ -1828,10 +1829,10 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `docker_source_refilled_after_reboot` | docker, docker-nft | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `docker_source_replan_after_recreate` | docker, docker-nft, debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `docker_sync_busy_collection` | docker | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
-| `fail2ban_boot_restore_shadowed_allow` | fail2ban | Pending | no run yet |
-| `fail2ban_confirm_window` | fail2ban | Pending | no run yet |
-| `fail2ban_default_action` | fail2ban | Pending | gates changed (see above); run 51720893851 passed the earlier, weaker ones |
-| `fail2ban_iptables_action` | fail2ban | Pending | gates changed (see above); run 51720893851 passed the earlier, weaker ones |
+| `fail2ban_boot_restore_shadowed_allow` | fail2ban | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed` |
+| `fail2ban_confirm_window` | fail2ban | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed` |
+| `fail2ban_default_action` | fail2ban | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed`, under the gates above |
+| `fail2ban_iptables_action` | fail2ban | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed`, under the gates above |
 | `lockout_confirm_controlmaster_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_confirm_local_hop_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_confirm_new_connection` | core, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
@@ -1861,20 +1862,20 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `lockout_tampered_snapshot_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_timeout_rollback_restores_ssh` | core, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_apply_beside_manager` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `iptables-services`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
-| `manager_changed_after_apply` | ufw, firewalld, persistent | Pending | now also requires `status` to say the next boot's restore would refuse; run 51688354305 passed it without that |
-| `manager_coexistence_survives_reboot` | ufw, firewalld, persistent, iptables-services | Pending | now also requires no warning of a shadowed allow; run 51720893851 passed it without that |
+| `manager_changed_after_apply` | ufw, firewalld, persistent | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): every listed shard's record is `Passed`, the forecast of `status` included |
+| `manager_coexistence_survives_reboot` | ufw, firewalld, persistent, iptables-services | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): every listed shard's record is `Passed`, with no warning of a shadowed allow |
 | `manager_disable_after_coexistence` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `iptables-services`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
 | `manager_ipv6_allow_observed` | persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed`; observed: the dry run says `would_apply` (no saved IPv6 rules) |
 | `manager_ipv6_allow_refused` | ufw, firewalld | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_shadowed_allow_refused` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
-| `manager_ufw_boot_restore_shadowed_allow` | ufw | Pending | no run yet |
-| `manager_ufw_boot_restore_shadowed_and_unread_refused` | ufw | Pending | no run yet |
-| `manager_ufw_boot_restore_shadowed_dualstack` | ufw | Pending | no run yet |
+| `manager_ufw_boot_restore_shadowed_allow` | ufw | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed` |
+| `manager_ufw_boot_restore_shadowed_and_unread_refused` | ufw | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed` |
+| `manager_ufw_boot_restore_shadowed_dualstack` | ufw | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed` |
 | `manager_unread_rule_refused` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_boot_ordering_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_disable_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_enable_without_policy` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `iptables-services`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
-| `manager_stock_image_foreign_cycle` | firewalld | Pending | now also resets again after a boot that the image's cycle left without SSH (above). Earlier passes had no such boot: [run 51693426249](#run-51693426249-bc0e849-passed), under the gate that requires `enable` to report the cycle: `restore_ordering_cycle`, exit 1; its pass in run 51688354305 was under an older gate and proved nothing about the report |
+| `manager_stock_image_foreign_cycle` | firewalld | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed`; `enable` reported the cycle (`restore_ordering_cycle`, exit 1), and the boot after it kept SSH, so the extra reset was not needed. In run 51732705301 that boot had no SSH |
 
 Not covered by this suite, and still open:
 
@@ -1914,6 +1915,59 @@ Not covered by this suite, and still open:
 - Any real VPS or provider host: every run is in KVM guests.
 - Kernels other than the guests' (Ubuntu 24.04's, Debian 13's 6.12,
   AlmaLinux 10.2's and Alpine's).
+
+### Run 51746310523 (0aa7b87): passed
+
+Candidate `0aa7b87b363ab8a4181f0231d45516adc39c825e`, hosted-runner run
+[51746310523](https://github.com/psousaj/manyfw/actions/runs/51746310523),
+`kvm_suites=all`. Every suite passed, both evidence gates included, in
+disposable KVM guests only; this is not production authorization. The commit
+after it changes Markdown only.
+
+The `vps-host` receipt has `evidence_gates_passed: true`, no blockers and
+`not_applicable: []`; the production-recovery receipt has no blockers. Reviewed
+here: both receipts, the status of the 138 records of the fourteen shards, and
+the evidence named below; of the other suites only the result. The binaries are:
+
+- `x86_64-unknown-linux-gnu`: `7fa2b572a481e79ab4a522e50fe65ee9a3c6770ba7cbabd59696d94ee25b0d14`
+- `x86_64-unknown-linux-musl`: `d5eb09fcdd66bcef77043889f22df6af618425c4280c62e92545f97b155958ef`
+
+What it adds:
+
+- **fail2ban's named set is read.** With either ban action:
+
+  | State | Allow from anywhere | Allow from the harness only |
+  | --- | --- | --- |
+  | No ban yet | applies | applies |
+  | One address banned, not the harness; also after a reboot | refused | applies |
+  | Unbanned, and after expiry | applies | applies |
+
+- **Bans between Apply and `confirm`** (`fail2ban_confirm_window`): a ban and an
+  unban of another address, and a timed element that only aged, confirm; a ban
+  that reaches the allow does not, and the confirmed table comes back.
+- **A boot restore beside a shadowed allow** restores with the warning: with
+  fail2ban's table loaded 7 ms before the restore started, beside a UFW deny,
+  and beside UFW's deny defaults for an allow of both families. With an unread
+  statement as well, it refuses.
+- **What `status` said of the next boot is what the reboot then did**, in those
+  four scenarios and in `manager_changed_after_apply`.
+
+What it does **not** show: a policy with NAT entries beside a shadowed allow; a
+ban that adds a rule or creates fail2ban's table while a confirmation is
+pending; the refusal to forecast (restore not enabled, blocked or deferring, or
+an `inet manyfw` that is not the confirmed plan's); one family's proven drop
+beside the other's doubt; a change during `verify`; and what
+[run 51720893851](#run-51720893851-5b307e3-passed) lists, except a boot restore
+that finds fail2ban's rules loaded.
+
+The runs before it, on the same branch:
+
+| Run | Candidate | Result |
+| --- | --- | --- |
+| 51732705301 (`vps-host` only) | `e001531` | failed: `status` forecast a refusal where the reboot restored; two harness defects; the stock firewalld image came up without SSH after systemd broke its ordering cycle |
+| 51737472389 | `45f49d0` | failed: the repair of the forecast had no effect on a live capture |
+| 51740925990 | `3969938` | failed: the Docker bridge got the same ifindex after the reboot, a precondition of the harness, which now prevents it |
+| 51743436365 | `944450f` | passed; superseded by the repairs of the third review |
 
 ### Run 51720893851 (5b307e3): passed
 
@@ -2356,9 +2410,10 @@ The `vps-host` manager shards (`ufw`, `firewalld`, `persistent`) carry the
 coexistence scenarios.
 
 The rows about shadowed allows and named sets are the owner's decision of
-2026-12-25 (ADR-0007): not independently reviewed, with no KVM run yet. The
-fail2ban results of [run 51720893851](#run-51720893851-5b307e3-passed) predate
-it.
+2026-12-25 (ADR-0007): three independent source reviews, the repairs made after
+the last not re-reviewed; KVM evidence in [run 51746310523](#run-51746310523-0aa7b87-passed).
+The fail2ban results of [run 51720893851](#run-51720893851-5b307e3-passed)
+predate it.
 
 | Scenario | Status | Evidence |
 | --- | --- | --- |
