@@ -39,7 +39,7 @@ struct Host {
     /// the end finds no cycle.
     inspections: RefCell<VecDeque<Result<String, String>>>,
     inspected: RefCell<Vec<Inspected>>,
-    /// What `systemd-analyze unit-paths` prints.
+    /// What `systemctl show --property=UnitPath` prints.
     unit_paths: Result<String, String>,
 }
 
@@ -767,10 +767,14 @@ fn a_blocked_enable_ends_the_process_with_status_one() {
         if mode == "cycle" {
             host.inspections = RefCell::new([Ok(analysis(CYCLE_255))].into());
         }
+        if mode == "dropped" {
+            let lines = deleting(RESTORE_START, "other.service/stop");
+            host.inspections = RefCell::new([Ok(analysis(&lines))].into());
+        }
         finish_enable(&enable(&host).unwrap()).unwrap();
         return;
     }
-    for (mode, code) in [("blocked", 1), ("cycle", 1), ("clear", 0)] {
+    for (mode, code) in [("blocked", 1), ("cycle", 1), ("dropped", 1), ("clear", 0)] {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
             .env(CHILD, mode)
@@ -786,6 +790,11 @@ fn a_blocked_enable_ends_the_process_with_status_one() {
         assert_eq!(
             stderr.contains("ERROR: restore_ordering_cycle: "),
             mode == "cycle",
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.contains("ERROR: restore_job_dropped: "),
+            mode == "dropped",
             "{stderr}"
         );
     }
@@ -920,23 +929,14 @@ fn enable_says_what_the_next_boot_can_restore() {
 }
 
 const VERIFY: &str = "systemd-analyze verify --man=no default.target";
-const UNIT_PATH_QUERY: &str = "systemd-analyze unit-paths";
+const UNIT_PATH_QUERY: &str = "systemctl show --property=UnitPath";
 
-/// What `systemd-analyze unit-paths` printed on a booted systemd 259.
-const UNIT_PATHS: &str = "\
-/etc/systemd/system.control
-/run/systemd/system.control
-/run/systemd/transient
-/run/systemd/generator.early
-/etc/systemd/system
-/etc/systemd/system.attached
-/run/systemd/system
-/run/systemd/system.attached
-/run/systemd/generator
-/usr/local/lib/systemd/system
-/usr/lib/systemd/system
-/run/systemd/generator.late
-";
+/// What `systemctl show --property=UnitPath` printed on a booted systemd 259.
+const UNIT_PATHS: &str = "UnitPath=/etc/systemd/system.control \
+/run/systemd/system.control /run/systemd/transient /run/systemd/generator.early \
+/etc/systemd/system /etc/systemd/system.attached /run/systemd/system \
+/run/systemd/system.attached /run/systemd/generator /usr/local/lib/systemd/system \
+/usr/lib/systemd/system /run/systemd/generator.late\n";
 
 /// The job `systemd-analyze verify` is about to create, logged before it tries.
 const CREATING: &str = "graphical.target: Creating graphical.target/start job\n";
@@ -945,6 +945,10 @@ const CREATING: &str = "graphical.target: Creating graphical.target/start job\n"
 const RESTORE_JOB: &str =
     "manyfw-restore.service: Installed new job manyfw-restore.service/start as 92\n";
 
+/// The job of the recovery supervisor in the computed transaction.
+const RECOVERY_JOB: &str =
+    "manyfw-recovery.service: Installed new job manyfw-recovery.service/start as 93\n";
+
 /// The job asked for, enqueued: the transaction was computed.
 const ENQUEUED: &str = "graphical.target: Enqueued job graphical.target/start as 1\n";
 
@@ -952,7 +956,12 @@ const ENQUEUED: &str = "graphical.target: Enqueued job graphical.target/start as
 /// computes the transaction: whatever it has to say, then the installed and
 /// enqueued jobs.
 fn analysis(lines: &str) -> String {
-    format!("{CREATING}{lines}{RESTORE_JOB}{ENQUEUED}")
+    format!("{CREATING}{lines}{RESTORE_JOB}{RECOVERY_JOB}{ENQUEUED}")
+}
+
+/// A computed transaction that has no job for the restore.
+fn without_restore(lines: &str) -> String {
+    format!("{CREATING}{lines}{RECOVERY_JOB}{ENQUEUED}")
 }
 
 /// The same when it cannot: systemd 255 and 259 log
@@ -1222,76 +1231,425 @@ fn a_cycle_through_docker_sync_alone_has_its_own_note() {
     assert_eq!(report.restore_ordering_cycle.unwrap().cycles.len(), 2);
 }
 
-/// A later run that fails does not undo what an earlier one showed.
+/// The notes of a report that contain `words`, and there must be one.
+fn note_with<'a>(report: &'a ServiceReport, words: &str) -> &'a str {
+    report
+        .notes
+        .iter()
+        .find(|note| note.contains(words))
+        .unwrap_or_else(|| panic!("{words}: {:?}", report.notes))
+}
+
+/// What the KVM suite fails a systemd guest for.
+fn assert_no_forbidden_words(note: &str) {
+    for words in [
+        "ordering cycle check could not run",
+        "the boot transaction does not include manyfw-restore.service",
+    ] {
+        assert!(!note.contains(words), "{note}");
+    }
+}
+
+/// A later run that fails does not undo what an earlier one showed, and is
+/// named.
 #[test]
 fn a_failed_later_run_keeps_the_foreign_cycle_note() {
-    let host = inspecting([Ok(analysis(CYCLE_FOREIGN)), Err("boom".into())]);
+    for (answer, why) in [
+        (Err("boom".into()), "boom"),
+        (
+            Ok(CREATING.to_owned()),
+            "did not report the boot transaction",
+        ),
+        (
+            Ok(failed_analysis("", "Unit a.service is masked.")),
+            "Unit a.service is masked.",
+        ),
+    ] {
+        let host = inspecting([Ok(analysis(CYCLE_FOREIGN)), answer]);
+        let report = enable(&host).unwrap();
+        assert_eq!(report.status, "enabled");
+        note_with(&report, "ordering cycle between other units");
+        let stopped = note_with(&report, "stopped after 1 computed run(s) of at most 8");
+        assert!(stopped.contains(why), "{stopped}");
+        assert_no_forbidden_words(stopped);
+        assert_eq!(runs(&host), 2);
+    }
+    // All runs made: nothing to say of one that stopped.
+    let host = inspecting([Ok(analysis(CYCLE_FOREIGN))]);
     let report = enable(&host).unwrap();
     assert!(
         report
             .notes
             .iter()
-            .any(|note| note.contains("ordering cycle between other units"))
+            .all(|note| !note.contains("stopped after"))
     );
-    assert_eq!(runs(&host), 2);
+}
+
+/// The count of a cycle note is of computed runs, cyclic or not.
+#[test]
+fn a_cycle_note_counts_the_computed_runs() {
+    for cycles in [CYCLE_FOREIGN, CYCLE_DOCKER_SYNC] {
+        // The other seven runs find no cycle.
+        let host = inspecting([Ok(analysis(cycles))]);
+        let report = enable(&host).unwrap();
+        let note = note_with(&report, "ordering cycle");
+        assert!(note.contains("by a cycle in 8 run(s)"), "{note}");
+        assert_eq!(runs(&host), 8);
+    }
 }
 
 const ABSENT: &str =
     "the boot transaction does not include manyfw-restore.service: it will not run at boot";
 
+/// The last note says what the next boot does.
+fn last_note(report: &ServiceReport) -> &str {
+    report.notes.last().unwrap()
+}
+
 /// A computed transaction without the restore is its own finding, not a check
-/// that could not run, and what it says about cycles is kept.
+/// that could not run, and what it says about cycles is kept. The last note
+/// then promises no restore.
 #[test]
 fn a_transaction_without_the_restore_says_it_will_not_run() {
-    for lines in ["", CYCLE_FOREIGN] {
-        let answer = Ok(format!("{CREATING}{lines}{ENQUEUED}"));
-        let host = inspecting(std::iter::repeat_with(|| answer.clone()).take(20));
-        let report = enable(&host).unwrap();
-        assert_eq!(report.status, "enabled");
-        let said = |words: &str| report.notes.iter().filter(|n| n.contains(words)).count();
-        assert_eq!(said(ABSENT), 1, "{:?}", report.notes);
-        assert_eq!(said("could not run"), 0, "{:?}", report.notes);
-        assert_eq!(
-            said("ordering cycle between other units"),
-            usize::from(!lines.is_empty()),
-            "{:?}",
-            report.notes
-        );
-        assert_eq!(runs(&host), if lines.is_empty() { 1 } else { 8 });
+    for (lines, seen) in [
+        ("", "seen in 1 of 1 run(s)"),
+        (CYCLE_FOREIGN, "seen in 8 of 8 run(s)"),
+    ] {
+        for confirmed in [false, true] {
+            let answer = Ok(without_restore(lines));
+            let mut host = inspecting(std::iter::repeat_with(|| answer.clone()).take(20));
+            host.confirmed = confirmed;
+            let report = enable(&host).unwrap();
+            assert_eq!(report.status, "enabled");
+            let said = |words: &str| report.notes.iter().filter(|n| n.contains(words)).count();
+            assert_eq!(said(ABSENT), 1, "{:?}", report.notes);
+            assert_eq!(said(seen), 1, "{:?}", report.notes);
+            assert_eq!(said("could not run"), 0, "{:?}", report.notes);
+            assert_eq!(
+                said("ordering cycle between other units"),
+                usize::from(!lines.is_empty()),
+                "{:?}",
+                report.notes
+            );
+            assert_eq!(runs(&host), if lines.is_empty() { 1 } else { 8 });
+            let last = last_note(&report);
+            assert!(
+                last.contains("is not expected to run at the next boot"),
+                "{last}"
+            );
+            assert!(!last.contains("still checks"), "{last}");
+            assert_eq!(
+                last.contains("no policy is confirmed yet"),
+                !confirmed,
+                "{last}"
+            );
+        }
     }
 }
 
-const DROPPED: &str = "\
-manyfw-restore.service: Deleting job manyfw-restore.service/start as dependency of job firewalld.service/start
-";
-
-/// Deleting a job takes the jobs that require it along: a restore dropped that
-/// way is as skipped as one deleted to break a cycle.
+/// Seen in some runs only, it is worded as that.
 #[test]
-fn a_restore_job_dropped_as_a_dependency_blocks() {
-    let recovery = DROPPED.replace("manyfw-restore", "manyfw-recovery");
-    for (lines, deleted) in [
-        (
-            format!("{CYCLE_FOREIGN}{DROPPED}"),
-            vec!["firewalld.service/start", "manyfw-restore.service/start"],
-        ),
-        (DROPPED.to_owned(), vec!["manyfw-restore.service/start"]),
-        (recovery, vec!["manyfw-recovery.service/start"]),
-    ] {
-        // The restore's own job is gone from that transaction.
-        let host = inspecting([Ok(format!("{CREATING}{lines}{ENQUEUED}"))]);
+fn a_transaction_without_the_restore_in_some_runs_says_it_may_not_run() {
+    let without = without_restore(CYCLE_FOREIGN);
+    for first_lacks in [true, false] {
+        let first = if first_lacks {
+            without.clone()
+        } else {
+            analysis(CYCLE_FOREIGN)
+        };
+        let second = if first_lacks {
+            analysis(CYCLE_FOREIGN)
+        } else {
+            without.clone()
+        };
+        let mut answers = vec![Ok(first), Ok(second)];
+        answers.extend(std::iter::repeat_with(|| Ok(analysis(CYCLE_FOREIGN))).take(6));
+        let mut host = inspecting(answers);
+        host.confirmed = true;
         let report = enable(&host).unwrap();
+        assert_eq!(report.status, "enabled");
+        let note = report
+            .notes
+            .iter()
+            .find(|note| {
+                note.contains("the boot transaction does not include manyfw-restore.service")
+            })
+            .unwrap();
+        assert!(note.contains("in 1 of 8 run(s)"), "{note}");
+        assert!(note.contains("may not run at boot"), "{note}");
+        assert!(!note.contains("will not run"), "{note}");
+        let last = last_note(&report);
+        assert!(last.contains("may not run at the next boot"), "{last}");
+        assert!(!last.contains("not expected"), "{last}");
+    }
+}
+
+/// A restore that is left out and whose storage would refuse it anyway: the
+/// last note says both.
+#[test]
+fn an_absent_restore_beside_a_storage_refusal() {
+    let mut host = inspecting([Ok(without_restore(""))]);
+    host.restore_blocker = Some(RestoreRefusal {
+        kind: RestoreBlock::RecoveryArmInvalid,
+        reason: "why".into(),
+    });
+    let report = enable(&host).unwrap();
+    assert_eq!(report.status, "enabled_restore_blocked");
+    let last = last_note(&report);
+    assert!(
+        last.contains("not expected to run at the next boot"),
+        "{last}"
+    );
+    assert!(last.contains("would refuse"), "{last}");
+}
+
+fn deleting(job: &str, required: &str) -> String {
+    let (unit, _) = job.split_once('/').unwrap();
+    format!("{unit}: Deleting job {job} as dependency of job {required}\n")
+}
+
+const RESTORE_START: &str = "manyfw-restore.service/start";
+
+/// Deleting a job takes the jobs that require it along. After a cycle's
+/// deleted job, directly or through others, that is the cycle's doing.
+/// `CYCLE_FOREIGN` deletes firewalld's job.
+#[test]
+fn a_restore_job_dropped_along_with_a_cycles_job_is_that_cycle() {
+    let direct = deleting(RESTORE_START, "firewalld.service/start");
+    let chain = format!(
+        "{}{}",
+        deleting("x.service/start", "firewalld.service/start"),
+        deleting(RESTORE_START, "x.service/start"),
+    );
+    for lines in [direct, chain] {
+        let log = format!("{CREATING}{CYCLE_FOREIGN}{lines}{ENQUEUED}");
+        let report = enable(&inspecting([Ok(log)])).unwrap();
         assert_eq!(report.status, "enabled_restore_blocked", "{lines}");
+        assert!(report.restore_job_dropped.is_none(), "{lines}");
         let cycles = report.restore_ordering_cycle.unwrap().cycles;
         assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].deleted_jobs, deleted);
+        assert_eq!(
+            cycles[0].deleted_jobs,
+            ["firewalld.service/start", RESTORE_START],
+            "{lines}"
+        );
+    }
+}
+
+/// Anything else that drops the job (systemd prints the same line when it
+/// resolves conflicting jobs) blocks as what it is, not as a cycle.
+#[test]
+fn a_restore_job_dropped_for_another_reason_is_not_called_a_cycle() {
+    let unrelated = deleting(RESTORE_START, "other.service/stop");
+    let recovery = deleting("manyfw-recovery.service/start", "other.service/stop");
+    for (lines, job) in [
+        (unrelated.clone(), RESTORE_START),
+        // Beside a cycle that did not delete what it depended on.
+        (format!("{CYCLE_FOREIGN}{unrelated}"), RESTORE_START),
+        (recovery, "manyfw-recovery.service/start"),
+    ] {
+        let log = format!("{CREATING}{lines}{ENQUEUED}");
+        let report = enable(&inspecting([Ok(log)])).unwrap();
+        assert_eq!(report.status, "enabled_restore_blocked", "{lines}");
+        assert!(report.restore_ordering_cycle.is_none(), "{lines}");
+        let json = serde_json::to_value(&report).unwrap();
+        let dropped = &json["restore_job_dropped"];
+        assert_eq!(dropped["state"], "restore_job_dropped");
+        assert_eq!(dropped["jobs"], serde_json::json!([job]));
+        let details = &report.restore_job_dropped.as_ref().unwrap().details;
+        assert!(details[0].contains("other.service/stop"), "{}", details[0]);
+        for detail in details {
+            assert!(!detail.contains("through a ManyFW unit"), "{detail}");
+        }
+        assert!(details[1].contains("no ordering cycle"), "{}", details[1]);
+        let last = last_note(&report);
+        assert!(last.contains("see restore_job_dropped"), "{last}");
+        assert!(!last.contains("ordering cycle runs"), "{last}");
     }
 
+    // The cycles of the run that dropped it are noted, after earlier ones'.
+    let docker_sync = format!("{CYCLE_DOCKER_SYNC}{unrelated}");
+    let foreign = format!("{CYCLE_FOREIGN}{unrelated}");
+    for (log, words, deleted) in [
+        (
+            foreign,
+            "ordering cycle between other units",
+            "firewalld.service/start",
+        ),
+        (
+            docker_sync,
+            "ordering cycle through manyfw-docker-sync.service",
+            "docker.service/start",
+        ),
+    ] {
+        let report = enable(&inspecting([Ok(analysis(&log))])).unwrap();
+        let note = note_with(&report, words);
+        assert!(note.contains(deleted), "{note}");
+        assert!(note.contains("by a cycle in 1 run(s)"), "{note}");
+    }
+
+    // Both in one run: a cycle through the restore and another job's drop.
+    let both = format!(
+        "{CYCLE_255}{}",
+        deleting("manyfw-recovery.service/start", "other.service/stop")
+    );
+    let report = enable(&inspecting([Ok(analysis(&both))])).unwrap();
+    assert!(report.restore_ordering_cycle.is_some());
+    assert!(report.restore_job_dropped.is_some());
+
     // Another unit dropped that way is not the restore's.
-    let other = "a.service: Deleting job a.service/start as dependency of job b.service/start\n";
-    let report = enable(&inspecting([Ok(analysis(other))])).unwrap();
+    let other = deleting("a.service/start", "b.service/start");
+    let report = enable(&inspecting([Ok(analysis(&other))])).unwrap();
     assert_eq!(report.status, "enabled");
+    assert!(report.restore_job_dropped.is_none());
     assert!(report.notes.iter().all(|note| !note.contains("cycle")));
+}
+
+#[test]
+fn a_dropped_job_blocks_after_earlier_runs() {
+    let unrelated = deleting(RESTORE_START, "other.service/stop");
+    let host = inspecting([
+        Ok(without_restore(CYCLE_FOREIGN)),
+        Ok(analysis(CYCLE_FOREIGN)),
+        Ok(analysis(&unrelated)),
+    ]);
+    let report = enable(&host).unwrap();
+    assert_eq!(report.status, "enabled_restore_blocked");
+    assert!(report.restore_ordering_cycle.is_none());
+    assert!(report.restore_job_dropped.is_some());
+    assert_eq!(runs(&host), 3);
+    let note = note_with(&report, "ordering cycle between other units");
+    assert!(note.contains("by a cycle in 3 run(s)"), "{note}");
+    // The blocking run is not one the restore's absence is counted over.
+    let note = note_with(&report, "the boot transaction does not include");
+    assert!(note.contains("in 1 of 2 run(s)"), "{note}");
+}
+
+/// Each cycle gets the jobs that went with its own deleted one.
+#[test]
+fn two_cycles_in_one_log_each_keep_their_own_dependents() {
+    let cycle = |deleted: &str, start: &str| {
+        format!(
+            "{start}: Found ordering cycle on {deleted}/start\n{start}: Found dependency on {start}/start\n{start}: Job {deleted}/start deleted to break ordering cycle starting with {start}/start\n"
+        )
+    };
+    let lines = format!(
+        "{}{}{}{}",
+        cycle("firewalld.service", "a.target"),
+        deleting(RESTORE_START, "firewalld.service/start"),
+        cycle("dbus.service", "b.target"),
+        deleting("manyfw-recovery.service/start", "dbus.service/start"),
+    );
+    let report = enable(&inspecting([Ok(analysis(&lines))])).unwrap();
+    assert!(report.restore_job_dropped.is_none());
+    let cycles = report.restore_ordering_cycle.unwrap().cycles;
+    let deleted: Vec<_> = cycles.iter().map(|cycle| &cycle.deleted_jobs).collect();
+    assert_eq!(
+        deleted,
+        [
+            &vec!["firewalld.service/start", RESTORE_START],
+            &vec!["dbus.service/start", "manyfw-recovery.service/start"],
+        ]
+    );
+}
+
+/// The line systemd logs when it resolves conflicting jobs of a unit.
+fn conflicting(unit: &str, deleted: &str) -> String {
+    format!(
+        "{unit}: Fixing conflicting jobs {unit}/start,{unit}/stop by deleting job {unit}/{deleted}\n"
+    )
+}
+
+/// Conflict resolution removes a job itself, with no dependency line.
+#[test]
+fn a_boot_job_deleted_to_resolve_conflicting_jobs_blocks() {
+    for unit in ["manyfw-restore.service", "manyfw-recovery.service"] {
+        let log = format!("{CREATING}{}{ENQUEUED}", conflicting(unit, "start"));
+        let report = enable(&inspecting([Ok(log)])).unwrap();
+        assert_eq!(report.status, "enabled_restore_blocked", "{unit}");
+        assert!(report.restore_ordering_cycle.is_none());
+        let dropped = report.restore_job_dropped.unwrap();
+        assert_eq!(dropped.jobs, [format!("{unit}/start")]);
+        assert!(
+            dropped.details[0].contains("conflicting jobs"),
+            "{}",
+            dropped.details[0]
+        );
+    }
+    // A stop job, or another unit's job, is not the boot job.
+    for lines in [
+        conflicting("manyfw-restore.service", "stop"),
+        conflicting("a.service", "start"),
+    ] {
+        let report = enable(&inspecting([Ok(analysis(&lines))])).unwrap();
+        assert_eq!(report.status, "enabled", "{lines}");
+        assert!(report.restore_job_dropped.is_none());
+    }
+}
+
+/// Without the supervisor a pending transaction is not rolled back at boot:
+/// said like the restore's absence, without changing the last note.
+#[test]
+fn a_transaction_without_the_supervisor_says_that_nothing_rolls_back_at_boot() {
+    const SUPERVISOR: &str = "the boot transaction does not include manyfw-recovery.service";
+    let without = format!("{CREATING}{RESTORE_JOB}{ENQUEUED}");
+    let host = inspecting([Ok(without.clone())]);
+    let report = enable(&host).unwrap();
+    assert_eq!(report.status, "enabled");
+    let note = note_with(&report, SUPERVISOR);
+    assert!(note.contains("will not run at boot"), "{note}");
+    assert!(
+        note.contains("pending transaction is not rolled back"),
+        "{note}"
+    );
+    assert!(note.contains("seen in 1 of 1 run(s)"), "{note}");
+    assert_no_forbidden_words(note);
+    assert!(last_note(&report).contains("no policy is confirmed yet"));
+    assert!(!last_note(&report).contains("may not run"));
+
+    let cyclic = format!("{CREATING}{CYCLE_FOREIGN}{RESTORE_JOB}{ENQUEUED}");
+    let report = enable(&inspecting([Ok(cyclic)])).unwrap();
+    let note = note_with(&report, SUPERVISOR);
+    assert!(note.contains("in 1 of 8 run(s)"), "{note}");
+    assert!(note.contains("may not run at boot"), "{note}");
+    assert!(!note.contains("will not run"), "{note}");
+
+    // Both absent: a note each.
+    let neither = format!("{CREATING}{ENQUEUED}");
+    let report = enable(&inspecting([Ok(neither)])).unwrap();
+    note_with(&report, ABSENT);
+    note_with(&report, SUPERVISOR);
+}
+
+/// What earlier runs showed is still said when a later one blocks.
+#[test]
+fn a_blocker_keeps_the_notes_of_earlier_runs() {
+    for (earlier, words) in [
+        (CYCLE_FOREIGN, "ordering cycle between other units"),
+        (
+            CYCLE_DOCKER_SYNC,
+            "ordering cycle through manyfw-docker-sync.service",
+        ),
+    ] {
+        let host = inspecting([Ok(analysis(earlier)), Ok(analysis(CYCLE_255))]);
+        let report = enable(&host).unwrap();
+        assert_eq!(report.status, "enabled_restore_blocked");
+        let note = report
+            .notes
+            .iter()
+            .find(|note| note.contains(words))
+            .unwrap();
+        assert!(note.contains("1 earlier run(s)"), "{note}");
+    }
+    let without = without_restore(CYCLE_FOREIGN);
+    let report = enable(&inspecting([Ok(without), Ok(analysis(CYCLE_255))])).unwrap();
+    let note = report
+        .notes
+        .iter()
+        .find(|note| note.contains("the boot transaction does not include"))
+        .unwrap();
+    // A later run had it, so it is not said flatly.
+    assert!(note.contains("may not run at boot"), "{note}");
 }
 
 /// PID 1's search path holds what its generators wrote. Handed to `verify`
@@ -1307,24 +1665,38 @@ fn verify_reads_the_running_managers_unit_search_path() {
         .find(|(name, _)| name == "SYSTEMD_UNIT_PATH")
         .unwrap()
         .1;
-    assert_eq!(path, &UNIT_PATHS.lines().collect::<Vec<_>>().join(":"));
+    let listed = UNIT_PATHS.trim_end().strip_prefix("UnitPath=").unwrap();
+    assert_eq!(listed.split(' ').count(), 12);
+    assert_eq!(path, &listed.replace(' ', ":"));
     assert!(!path.ends_with(':'));
 }
 
 #[test]
 fn without_the_generated_units_in_the_search_path_nothing_is_cleared() {
-    let without = UNIT_PATHS.replace("/run/systemd/generator\n", "");
-    let relative = format!("relative/directory\n{UNIT_PATHS}");
-    let colon = format!("/etc/a:b\n{UNIT_PATHS}");
+    let without = UNIT_PATHS.replace("/run/systemd/generator ", "");
+    let relative = UNIT_PATHS.replace("UnitPath=", "UnitPath=relative/directory ");
+    let colon = UNIT_PATHS.replace("UnitPath=", "UnitPath=/etc/a:b ");
+    // How systemctl prints a directory with a space in its name.
+    let quoted = UNIT_PATHS.replace("UnitPath=", "UnitPath=\"/etc/a b\" ");
     for (answer, why) in [
         (
-            Err("`systemd-analyze` exited with exit status: 1".to_owned()),
-            "it could not list the unit search path: `systemd-analyze` exited",
+            Err("`systemctl` exited with exit status: 1".to_owned()),
+            "it could not list the unit search path: `systemctl` exited",
         ),
-        (Ok(String::new()), "does not include /run/systemd/generator"),
+        (Ok(String::new()), "unusable answer"),
+        (
+            Ok("Other=/run/systemd/generator\n".into()),
+            "unusable answer",
+        ),
+        (Ok(format!("{UNIT_PATHS}{UNIT_PATHS}")), "unusable answer"),
+        (
+            Ok("UnitPath=\n".into()),
+            "does not include /run/systemd/generator",
+        ),
         (Ok(without), "does not include /run/systemd/generator"),
-        (Ok(relative), "unusable line"),
-        (Ok(colon), "unusable line"),
+        (Ok(relative), "unusable directory"),
+        (Ok(colon), "unusable directory"),
+        (Ok(quoted), "unusable directory"),
     ] {
         let mut host = Host::new(ServiceManager::Systemd);
         host.unit_paths = answer;
@@ -1481,8 +1853,9 @@ fn the_live_inspection_is_bounded() {
 fn an_inspection_inherits_no_systemd_override() {
     const CHILD: &str = "MANYFW_TEST_INSPECTION_ENVIRONMENT";
     const NAME: &str = "service::tests::an_inspection_inherits_no_systemd_override";
-    const INHERITED: [&str; 5] = [
+    const INHERITED: [&str; 6] = [
         "SYSTEMD_UNIT_PATH",
+        "DBUS_SYSTEM_BUS_ADDRESS",
         "SYSTEMD_GENERATOR_PATH",
         "SYSTEMD_ENVIRONMENT_GENERATOR_PATH",
         "SYSTEMD_PROC_CMDLINE",
@@ -1521,6 +1894,12 @@ fn an_inspection_inherits_no_systemd_override() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    // A renamed test would make the child run nothing and succeed.
+    let ran = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        ran.contains("running 1 test\n") && ran.contains("1 passed"),
+        "{ran}"
+    );
 }
 
 /// The bounded query of the boot restore: both streams and the exit status,

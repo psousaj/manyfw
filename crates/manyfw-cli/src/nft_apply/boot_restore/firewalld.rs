@@ -63,8 +63,13 @@ enum Unit {
     Active,
     /// Its bus name may not be taken yet.
     Activating,
-    /// Stopping, or with a job pending; `starting` when it is `activating`.
-    Unsettled { starting: bool },
+    /// `deactivating`, or with a job pending; `up` when it is running or
+    /// starting all the same.
+    Unsettled {
+        state: &'static str,
+        pending: bool,
+        up: bool,
+    },
     /// Down, with no job pending.
     NotRunning,
 }
@@ -114,20 +119,34 @@ fn unit_state<H: BootHost>(host: &H, timeout: Duration) -> Result<Unit, String> 
             .lines()
             .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
     };
-    let pending = property("Job").is_some_and(|job| !job.is_empty());
-    let unit = match property("ActiveState") {
-        Some("active" | "reloading" | "refreshing") => Unit::Active,
-        Some("activating") => Unit::Activating,
-        Some("inactive" | "failed") => Unit::NotRunning,
-        Some("deactivating") => Unit::Unsettled { starting: false },
-        _ => return Err(unexpected("systemctl", &output)),
+    // `systemctl show` prints an empty `Job=` for none: without the line, a
+    // pending job cannot be ruled out.
+    let (Some(state), Some(job)) = (property("ActiveState"), property("Job")) else {
+        return Err(unexpected("systemctl", &output));
     };
-    Ok(if pending {
-        Unit::Unsettled {
-            starting: unit == Unit::Activating,
-        }
+    let Some(state) = [
+        "active",
+        "reloading",
+        "refreshing",
+        "activating",
+        "deactivating",
+        "inactive",
+        "failed",
+    ]
+    .into_iter()
+    .find(|known| *known == state) else {
+        return Err(unexpected("systemctl", &output));
+    };
+    let pending = !job.is_empty();
+    let up = matches!(state, "active" | "reloading" | "refreshing" | "activating");
+    Ok(if pending || state == "deactivating" {
+        Unit::Unsettled { state, pending, up }
+    } else if state == "activating" {
+        Unit::Activating
+    } else if up {
+        Unit::Active
     } else {
-        unit
+        Unit::NotRunning
     })
 }
 
@@ -156,15 +175,11 @@ fn poll<H: BootHost>(
         };
         seen_up |= matches!(
             unit,
-            Unit::Active | Unit::Activating | Unit::Unsettled { starting: true }
+            Unit::Active | Unit::Activating | Unit::Unsettled { up: true, .. }
         );
-        if let Unit::Unsettled { starting } = unit {
-            let what = if starting {
-                "starting"
-            } else {
-                "stopping, restarting or reloading"
-            };
-            last = Some(format!("firewalld.service was still {what}"));
+        if let Unit::Unsettled { state, pending, .. } = unit {
+            let job = if pending { " with a job pending" } else { "" };
+            last = Some(format!("firewalld.service was still {state}{job}"));
         } else {
             // `call`, not `get-property`: busctl honours `--timeout` and
             // `--auto-start` for `call` only. Its own timeout is past ours, so

@@ -1638,7 +1638,14 @@ fn only_busctls_exact_answer_is_believed() {
 
 #[test]
 fn a_firewalld_that_stops_while_waited_for_refuses() {
-    for start in ["activating", "activating 7", "active"] {
+    for start in [
+        "activating",
+        "activating 7",
+        "active",
+        "active 7",
+        "reloading 7",
+        "refreshing 7",
+    ] {
         for state in ["failed", "inactive"] {
             let storage = confirmed_storage();
             let host = beside_firewalld(&[start, state], &[reports("INIT")]);
@@ -1710,18 +1717,22 @@ fn a_firewalld_that_finishes_stopping_is_no_longer_waited_for() {
 
 #[test]
 fn a_firewalld_that_never_settles_refuses_at_the_deadline() {
-    for (state, what) in [
-        ("deactivating 5", "stopping, restarting or reloading"),
-        ("active 5", "stopping, restarting or reloading"),
-        ("inactive 5", "stopping, restarting or reloading"),
-        ("activating 5", "starting"),
+    for (state, seen) in [
+        ("deactivating", "deactivating"),
+        ("deactivating 5", "deactivating with a job pending"),
+        ("active 5", "active with a job pending"),
+        ("reloading 5", "reloading with a job pending"),
+        ("refreshing 5", "refreshing with a job pending"),
+        ("inactive 5", "inactive with a job pending"),
+        ("failed 5", "failed with a job pending"),
+        ("activating 5", "activating with a job pending"),
     ] {
         let storage = confirmed_storage();
         let host = beside_firewalld(&[state], &[]);
         unreported(
             &host,
             &storage,
-            &format!("firewalld.service was still {what} after 30 s"),
+            &format!("firewalld.service was still {seen} after 30 s"),
         );
         assert_eq!(busctl_calls(&host), 0, "{state}");
         assert_eq!(waited(&storage.result().unwrap()).1, 30_000, "{state}");
@@ -1743,6 +1754,15 @@ fn an_unreadable_unit_state_refuses_without_asking_firewalld() {
         (says(""), "unexpected systemctl output \"\""),
         (says("odd\n"), "unexpected systemctl output \"odd\""),
         (says("Job=\n"), "unexpected systemctl output \"Job=\""),
+        // Without the Job line, a pending job cannot be ruled out.
+        (
+            says("ActiveState=active\n"),
+            "unexpected systemctl output \"ActiveState=active\"",
+        ),
+        (
+            says("ActiveState=inactive\n"),
+            "unexpected systemctl output \"ActiveState=inactive\"",
+        ),
         (
             unit_is("odd"),
             "unexpected systemctl output \"ActiveState=odd\\nJob=\"",

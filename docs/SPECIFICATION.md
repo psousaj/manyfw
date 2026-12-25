@@ -1853,18 +1853,18 @@ there is no repository-relative default policy path.
   lock from the pending check to the last service change.
 
   Under systemd it then runs, starting no unit and without the lock,
-  `systemd-analyze unit-paths` and then `systemd-analyze verify --man=no
-  default.target` (debug logging, so that the computed boot transaction is
+  `systemctl show --property=UnitPath` and then `systemd-analyze verify
+  --man=no default.target` (debug logging, so that the computed boot transaction is
   named; 30 s for all of it together) and reads the ordering-cycle lines, in the
   form of systemd 255 and of later releases, and the jobs that show what was
-  computed. `verify` gets the listed directories, in their order, as
-  `SYSTEMD_UNIT_PATH` with no trailing colon, so that it reads the units the
-  running manager's generators wrote; a list without `/run/systemd/generator`,
-  or with a line that is not one absolute path, means the check could not run.
-  Both commands inherit no `SYSTEMD_*` variable and start in `/`.
+  computed. `verify` gets the directories of the running manager's `UnitPath`,
+  in their order, as `SYSTEMD_UNIT_PATH` with no trailing colon, so that it
+  reads the units that manager's generators wrote; an answer that is not one
+  `UnitPath=` line of absolute paths (none quoted or holding `:`), or one without
+  `/run/systemd/generator`, means the check could not run. Both commands inherit
+  no `SYSTEMD_*` variable and no `DBUS_SYSTEM_BUS_ADDRESS`, and start in `/`.
   A cycle whose members or deleted jobs include `manyfw-restore.service` or
-  `manyfw-recovery.service`, or a line saying that the job of one is deleted as
-  a dependency of another job, makes the report
+  `manyfw-recovery.service` makes the report
   `"status":"enabled_restore_blocked"` with
   `"restore_ordering_cycle":{"state":"restore_ordering_cycle",
   "cycles":[{"members":["<unit>/<job>",...],"deleted_jobs":["<unit>/<job>",...]}],
@@ -1872,20 +1872,37 @@ there is no repository-relative default policy path.
   `ERROR: restore_ordering_cycle: ...` on stderr and exit 1, the units installed
   and enabled. It is a field of its own: `restore_blocker` may be set beside it,
   and `status` does not judge it. Such a cycle counts even from a run that then
-  fails. Other cycles block nothing; the run is then repeated up to eight times
-  in all, since systemd reports one cycle at a time and deletes a job of its
-  choosing. A note then says that a cycle runs through
+  fails, and the notes of the runs before it are kept. When systemd deletes the
+  job of one of these units along with the job a cycle's deletion named
+  (`Deleting job ... as dependency of job ...`, directly or through other such
+  lines), that job joins the cycle's `deleted_jobs`. Deleted so for anything
+  else, or to resolve conflicting jobs (`Fixing conflicting jobs ... by deleting
+  job <unit>/start`), it is not a cycle: the report has `"restore_job_dropped":
+  {"state":"restore_job_dropped","jobs":["<unit>/start",...],
+  "details":[reported,note]}`, a line `ERROR: restore_job_dropped: ...`, the same
+  status and exit 1. Both fields may be set. A run that only drops a job still
+  has its cycles noted. Other cycles block nothing; the run is then repeated up
+  to eight times in all, since systemd reports one cycle at a time and deletes a
+  job of its choosing. A note then says that a cycle runs through
   `manyfw-docker-sync.service` (`docker:` sources stay unadmitted if the boot
-  skips it), or else that it is between other units and no ManyFW unit was
-  named. The transaction counts as computed only when systemd logs the enqueued
-  start job and no `Failed to create <unit>/start`. A computed transaction
-  without an installed `manyfw-restore.service/start` job adds the note `the
-  boot transaction does not include manyfw-restore.service: it will not run at
-  boot`; it changes neither status nor exit code. When `systemd-analyze` is
-  missing, is ended by a signal, writes more than 32 MiB, does not finish in
+  skips it), or else that it is between other units, and in how many computed
+  runs no ManyFW unit was named by a cycle. The transaction counts as computed
+  only when systemd logs the enqueued start job and no `Failed to create
+  <unit>/start`. A computed transaction without an installed
+  `manyfw-restore.service/start` job adds the note `the boot transaction does
+  not include manyfw-restore.service: it will not run at boot` when every
+  computed run lacked it, and otherwise `in N of M run(s) the boot transaction
+  does not include manyfw-restore.service: it may not run at boot`; the last
+  note then promises no restore. One without
+  `manyfw-recovery.service/start` adds the same kind of note for that unit,
+  saying that a pending transaction is not, or may not be, rolled back at boot.
+  Neither changes status or exit code. When on the first run `systemd-analyze`
+  is missing, is ended by a signal, writes more than 32 MiB, does not finish in
   time or does not show a computed transaction, a note says that the check could
   not run; the status and exit code do not change (the check is advisory, and a
-  failure none of these shows reads as an answer). The commands start no unit
+  failure none of these shows reads as an answer). When a later run does so, or
+  the 30 s run out, what the earlier runs showed stands and a note says
+  `stopped after N computed run(s) of at most 8` and why. The commands start no unit
   and no unit generator; `verify` runs the host's systemd environment
   generators, as root. The result reflects the units as of the last
   daemon-reload, which `enable` has just run, and the order in which systemd
@@ -1919,8 +1936,12 @@ there is no repository-relative default policy path.
   present, firewalld `inactive` or `failed` with no job, or OpenRC, it does not
   wait. While the unit is `deactivating` or has a job pending it is looked at
   again within the same 30 s, and refused if it has not settled (`firewalld.service
-  was still ... after 30 s`); one that was stopping and ends with no job and not
-  running is left out, with no `waited_for`. A wait adds
+  was still <ActiveState>[ with a job pending] after 30 s`). One seen up or
+  starting that ends `inactive` or `failed` with no job is refused
+  (`firewalld.service stopped running while it was waited for`); one first seen
+  `deactivating`, or down with a job pending, that ends so is left out, with no
+  `waited_for`. An answer without both the `ActiveState` and the `Job` line
+  cannot be told and refuses. A wait adds
   `"waited_for":[{"manager":"firewalld","state":"RUNNING","waited_ms":N}]` to
   the result (`state`: `RUNNING`, `FAILED`, or `unreported` with a refusal);
   the field is absent otherwise, and records without it stay valid.

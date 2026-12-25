@@ -222,7 +222,7 @@ pub(crate) struct RestoreBlocker {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct ServiceReport {
-    /// `enabled`, `enabled_restore_blocked` (either of the two fields below),
+    /// `enabled`, `enabled_restore_blocked` (any of the three fields below),
     /// or `disabled`.
     pub(crate) status: &'static str,
     pub(crate) service_manager: &'static str,
@@ -233,6 +233,9 @@ pub(crate) struct ServiceReport {
     /// Only `enable` sets it, and then exits non-zero.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) restore_ordering_cycle: Option<cycle::OrderingCycleBlocker>,
+    /// Only `enable` sets it, and then exits non-zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) restore_job_dropped: Option<cycle::DroppedJobBlocker>,
     pub(crate) notes: Vec<String>,
 }
 
@@ -249,8 +252,12 @@ pub(crate) fn finish_enable(report: &ServiceReport) -> Result<(), serde_json::Er
         .restore_ordering_cycle
         .as_ref()
         .map(|blocker| (blocker.state, &blocker.details));
+    let dropped = report
+        .restore_job_dropped
+        .as_ref()
+        .map(|blocker| (blocker.state, &blocker.details));
     let mut blocked = false;
-    for (state, details) in refusal.into_iter().chain(cycle) {
+    for (state, details) in refusal.into_iter().chain(cycle).chain(dropped) {
         eprintln!(
             "ERROR: {state}: {}",
             crate::escape_terminal_text(&details.join("; "))
@@ -423,20 +430,39 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
     };
     notes.extend(ordering.notes);
     let ordering_cycle = ordering.blocker;
-    let next_boot = if blocker.is_some() {
-        "the units are installed and enabled, but the restore at the next boot will REFUSE and leave this host without ManyFW's policy (see restore_blocker)"
-    } else if ordering_cycle.is_some() {
-        "the units are installed and enabled, but an ordering cycle runs through a ManyFW unit: systemd may skip the restore at the next boot, or another unit (see restore_ordering_cycle)"
-    } else if confirmed {
-        "the stored records of the latest confirmed policy are usable; the restore at the next boot still checks this host (nft and kernel versions, the live table, foreign rules), and `manyfw status` after the boot shows the result"
+    let job_dropped = ordering.dropped;
+    let absent = ordering.restore_absent;
+    let unconfirmed = if confirmed {
+        ""
     } else {
-        "no policy is confirmed yet: nothing will be restored at the next boot until a policy is applied and confirmed"
+        "; no policy is confirmed yet"
+    };
+    let next_boot = if blocker.is_some() && absent == cycle::Absent::EveryRun {
+        "the units are installed and enabled, but the restore is not expected to run at the next boot, and would refuse if it did: this host would be left without ManyFW's policy (see restore_blocker)".to_owned()
+    } else if blocker.is_some() {
+        "the units are installed and enabled, but the restore at the next boot will REFUSE and leave this host without ManyFW's policy (see restore_blocker)".to_owned()
+    } else if ordering_cycle.is_some() {
+        "the units are installed and enabled, but an ordering cycle runs through a ManyFW unit: systemd may skip the restore at the next boot, or another unit (see restore_ordering_cycle)".to_owned()
+    } else if job_dropped.is_some() {
+        "the units are installed and enabled, but systemd drops the job of a ManyFW unit from the boot transaction: it may not run at the next boot (see restore_job_dropped)".to_owned()
+    } else if absent == cycle::Absent::EveryRun {
+        format!(
+            "the units are installed and enabled, but the restore is not expected to run at the next boot, so nothing would restore a policy then (see the note above){unconfirmed}"
+        )
+    } else if absent == cycle::Absent::SomeRuns {
+        format!(
+            "the units are installed and enabled, but the restore may not run at the next boot (see the note above): after the boot check `manyfw status`{unconfirmed}"
+        )
+    } else if confirmed {
+        "the stored records of the latest confirmed policy are usable; the restore at the next boot still checks this host (nft and kernel versions, the live table, foreign rules), and `manyfw status` after the boot shows the result".to_owned()
+    } else {
+        "no policy is confirmed yet: nothing will be restored at the next boot until a policy is applied and confirmed".to_owned()
     };
     notes.push(format!(
         "{next_boot}; `enable` did not change inet manyfw, and the live policy is changed only by `manyfw apply`, with its confirmation deadline"
     ));
     Ok(ServiceReport {
-        status: if blocker.is_none() && ordering_cycle.is_none() {
+        status: if blocker.is_none() && ordering_cycle.is_none() && job_dropped.is_none() {
             "enabled"
         } else {
             "enabled_restore_blocked"
@@ -448,6 +474,7 @@ pub(crate) fn enable<S: System>(system: &S) -> Result<ServiceReport, String> {
             details: vec![reason, kind.remedy().into()],
         }),
         restore_ordering_cycle: ordering_cycle,
+        restore_job_dropped: job_dropped,
         notes,
     })
 }
@@ -651,6 +678,7 @@ pub(crate) fn disable<S: System>(system: &S) -> Result<ServiceReport, String> {
         services,
         restore_blocker: None,
         restore_ordering_cycle: None,
+        restore_job_dropped: None,
         notes,
     })
 }
@@ -769,7 +797,7 @@ enum Stream {
 /// [`System::inspect`] and [`System::read_output`] on this host, with at most
 /// `limit` bytes of the stream read. The command inherits no `SYSTEMD_*`
 /// variable, which would change the units, generators or command line it reads,
-/// and starts in `/`, so that no unit file of the caller's directory is read.
+/// nor another system bus address, and starts in `/`, so that no unit file of the caller's directory is read.
 fn inspect_limited(
     stream: Stream,
     program: &str,
@@ -782,6 +810,8 @@ fn inspect_limited(
     let unfinished = || format!("`{program}` did not finish within {timeout:?}");
     let deadline = Instant::now() + timeout;
     let mut command = Command::new(program);
+    // The system bus of this host, whatever the caller's environment says.
+    command.env_remove("DBUS_SYSTEM_BUS_ADDRESS");
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"SYSTEMD_") {
             command.env_remove(name);

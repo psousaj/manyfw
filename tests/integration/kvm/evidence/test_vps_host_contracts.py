@@ -1350,7 +1350,8 @@ expect_no_enable_cycle {directory}/report
         self.assertFalse(self.check({"status": "enabled_restore_blocked", "notes": [],
                                      "restore_job_dropped": {"jobs": []}})[0])
         absent = "the boot transaction does not include manyfw-restore.service"
-        for note in (f"`x`: {absent}: it will not run at boot", f"in 1 of 3 runs {absent}"):
+        for note in (f"`x`: {absent}: it will not run at boot", f"in 1 of 3 runs {absent}",
+                     absent.replace("manyfw-restore", "manyfw-recovery")):
             with self.subTest(note):
                 self.assertFalse(self.check({"status": "enabled", "notes": [note]})[0])
         unchecked = "the boot ordering cycle check could not run (no systemd-analyze)"

@@ -513,7 +513,13 @@ What this does **not** cover:
   path; its lows are recorded in ADR-0007. It ran in the accepted KVM
   [run 51693426249](TEST-MATRIX.md#run-51693426249-bc0e849-passed). Of the
   repairs above that run exercised the listening-socket rule and the cycle
-  check; encapsulated routes and dump deadlines have unit evidence only.
+  check; encapsulated routes and dump deadlines have unit evidence only. The
+  lows recorded for bc0e849 were repaired afterwards (ADR-0007, 2026-12-25).
+  One independent source review of c566922..d8ebbb6 found no critical, high or
+  medium defect and no enforcement fail-open; its lows are repaired too, and
+  **those repairs are not re-reviewed**. None of the changes since bc0e849 has
+  KVM evidence yet. Among them, the cycle check now takes its search path from
+  the running manager's `UnitPath`, which the accepted run did not.
 
 ## Host enforcement on real hosts
 
@@ -752,7 +758,8 @@ result says so. Anything else refuses the restore with `firewalld has not
 reported that its rules are loaded (...)`: no answer in time, no `busctl`,
 unreadable output, a D-Bus error from an active unit, a unit still starting,
 stopping, restarting or reloading at the deadline, or one that stops after it
-was seen starting, or up with no job pending. A unit state `systemctl` cannot tell refuses too. A
+was seen up or starting. A unit state `systemctl` cannot tell refuses too, an
+answer without both the `ActiveState` and the `Job` line included. A
 restart or reload that begins after firewalld reported `RUNNING` is not looked
 for again: that window, until the restore's batch is submitted, is narrow and
 known, and `status` judges the running host. That
@@ -814,20 +821,25 @@ Residual risks, stated plainly:
   confirmed policy that is `degraded`; with none, the overall line stays
   `no confirmed plan`. Under systemd `enable` looks for such a cycle with
   `systemd-analyze verify default.target` and, when one names `manyfw-restore`
-  or `manyfw-recovery`, reports `restore_ordering_cycle` and exits 1
+  or `manyfw-recovery`, or deletes its job along with another, reports
+  `restore_ordering_cycle` and exits 1; a job of either that systemd drops for
+  another reason (with a job no cycle deleted, or to resolve conflicting jobs)
+  reports `restore_job_dropped` and exits 1 too
   ([contract](SPECIFICATION.md#cli-contract)). That check is advisory and a
   prediction: systemd reports one cycle at a time in a random order, so it runs
   up to eight times and may still miss ManyFW's; it reads the units as of the
   last daemon-reload, which `enable` has just run, not as the next boot will
-  generate and load them; a check that cannot run is only a note, and so is a
-  transaction without `manyfw-restore`, which says the restore will not run; and
-  `status` does not run it. A failure of `systemd-analyze` that neither its
-  output, a signal nor the output's size shows reads as an answer. **What this
-  executes:** `systemd-analyze unit-paths`, then `systemd-analyze verify` with
-  that search path, so that it reads what the running manager's generators
-  wrote. It is the default system search path as `systemd-analyze` computes it: a
-  manager started with a custom one is not followed. Neither starts a unit or a unit generator; `verify` runs the host's
-  systemd environment generators with `enable`'s root privileges. (The test
+  generate and load them. A check that cannot run is only a note. So is a
+  transaction without `manyfw-restore` (the restore will not, or may not, run at
+  boot) or without `manyfw-recovery` (a pending transaction is not, or may not
+  be, rolled back at boot), with exit 0; and `status` does not run the check. A
+  failure of `systemd-analyze` that neither its output, a signal nor the
+  output's size shows reads as an answer. **What this executes:** `systemctl
+  show --property=UnitPath`, then `systemd-analyze
+  verify` with that search path, the running manager's own, so that it reads
+  what that manager's generators wrote. Neither starts a unit or a unit
+  generator; `verify` runs the host's systemd environment generators with
+  `enable`'s root privileges. (The test
   manager's own generated directories are no substitute: as root, systemd 255
   runs generators into a private `/tmp` and their units are lost.) OpenRC
   deletes no job to break a dependency loop, so there is no check there.

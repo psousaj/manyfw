@@ -1258,7 +1258,23 @@ fn apply_refuses_unordered_foreign_chains_on_an_unreadable_live_ruleset() {
     // own share the hook, refused.
     let unreadable = listing(json!({"not":"a list"}));
     let error = refuse_unordered_foreign_chains(&plan, &unreadable, &dumps, &legacy).unwrap_err();
-    assert!(error.to_string().contains("cannot be ordered"), "{error}");
+    // The unread statement is the reason; the hooks it leaves unordered are
+    // named after it, so that it does not read as a fault of one of them.
+    let error = error.to_string();
+    let reason = error
+        .find("statements this analysis cannot read (nftables inet site in rule 4")
+        .unwrap_or_else(|| panic!("{error}"));
+    for words in [
+        "that is why this plan is refused",
+        "whichever chain it is in",
+        "2 base chains on the Input hook",
+        "cannot be ordered",
+    ] {
+        assert!(
+            error.find(words).is_some_and(|at| at > reason),
+            "{words}: {error}"
+        );
+    }
     // A v1 plan keeps its own gates; this check is for v2 plans only.
     let mut v1 = plan.clone();
     v1.operations.retain(|operation| {

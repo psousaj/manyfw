@@ -978,12 +978,18 @@ fn refuse_unordered_foreign_chains(
     if layout_v2::has_nat_chain(plan, manyfw_core::NatChain::Srcnat) {
         *chains_per_hook.entry("Postrouting".into()).or_default() += 1;
     }
-    if let Some((hook, count)) = chains_per_hook.iter().find(|(_, count)| **count > 1) {
+    let shared: Vec<String> = chains_per_hook
+        .iter()
+        .filter(|(_, count)| **count > 1)
+        .map(|(hook, count)| format!("{count} base chains on the {hook} hook"))
+        .collect();
+    if !shared.is_empty() {
         let mut unreadable = structured.unreadable_statements();
         unreadable.extend(structured.unanalysable.iter().cloned());
         return Err(backend_error(&format!(
-            "the live ruleset holds statements this analysis cannot read ({}), so the {count} base chains on the {hook} hook cannot be ordered; resolve them in their owning tool, then rediscover, re-plan, bind, and Apply",
-            unreadable.join("; ")
+            "the live ruleset holds statements this analysis cannot read ({}): that is why this plan is refused. Resolve them in their owning tool, then rediscover, re-plan, bind, and Apply. While any statement is unread, base chains that share a hook cannot be ordered, whichever chain it is in (here {})",
+            unreadable.join("; "),
+            shared.join(", ")
         )));
     }
     Ok(())

@@ -2375,3 +2375,47 @@ change code after the accepted run:
   or reloading;
 - `unit-paths` computes the default system search path and does not ask PID 1,
   so a manager started with a custom path is not followed.
+
+### 2026-12-25: lows of the accepted run's review repaired (#68)
+
+Of the lows listed under [the accepted KVM run on `bc0e849`](#2026-12-24-accepted-kvm-run-on-bc0e849-67-68-69),
+all five are now repaired. **No KVM evidence.** One independent source review
+of `c566922..d8ebbb6` found no critical, high or medium defect and no
+enforcement fail-open; it confirmed from systemd 255's source that `systemctl
+show` prints an empty `Job=` and prints `UnitPath` space-separated, with odd
+directories quoted. Its lows are repaired, as below. **Those repairs are not
+re-reviewed.**
+
+- A transaction without the restore: the last note no longer says what the
+  restore will check, and the note says whether every computed run or only some
+  lacked it.
+- A restore or supervisor job systemd drops for something other than a cycle's
+  deleted job is reported as `restore_job_dropped`, with exit 1, not as an
+  ordering cycle.
+- A firewalld seen up with a job pending and then stopped refuses, like any unit
+  seen up.
+- The refusal at the deadline names the `ActiveState` seen and any pending job.
+- The cycle check takes its search path from PID 1's `UnitPath` property
+  (`systemctl show`), not from `systemd-analyze unit-paths`, which the accepted
+  run used. On 259 the two listed the same twelve directories in the same
+  order, and `UnitPath` kept one that did not exist. No guest has run it: a
+  failure to read it is a check that could not run, which exits 0.
+
+Also: an answer of `systemctl show` without the `Job` line now refuses the
+restore (259 prints `Job=` for a unit with none; the review read the same in
+255's source); earlier runs' cycle notes are kept beside a blocker; and the
+refusal for unread statements gives them as the reason before naming the hooks
+left unordered.
+
+Repaired after that review:
+
+- A restore or supervisor job that conflict resolution removes itself
+  (`Fixing conflicting jobs ... by deleting job`, with no dependency line) is
+  `restore_job_dropped`. The wording is that of 259's library; 255's is not
+  checked here.
+- A transaction without `manyfw-recovery.service/start` is noted like one
+  without the restore. It does not fire for a supervisor already running: on 259
+  `verify` installed a start job for all 15 services that were running and
+  wanted by a boot target.
+- A run that only drops a job keeps its cycles in the notes; cycle notes count
+  computed runs; and a later run that cannot be used is named.

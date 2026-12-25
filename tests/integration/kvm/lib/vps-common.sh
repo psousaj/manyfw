@@ -132,7 +132,8 @@ enable_manyfw() {
 # No guest but the stock-image firewalld one has a boot ordering cycle through
 # ManyFW's units (#68), so `enable` must report no blocker: no such cycle and no
 # job systemd drops for another reason. On systemd guests its check must have
-# run and found the restore in the boot transaction; OpenRC has no such check.
+# run and found the restore and the supervisor in the boot transaction; OpenRC
+# has no such check.
 # A cycle between other units is noted.
 expect_no_enable_cycle() {
     local notes checked=no
@@ -142,7 +143,7 @@ report = json.load(open(sys.argv[1], encoding="utf-8"))
 for blocker in ("restore_ordering_cycle", "restore_job_dropped"):
     assert blocker not in report, f"{blocker}: {report[blocker]}"
 for text in report.get("notes", []):
-    assert "the boot transaction does not include manyfw-restore.service" not in text, text
+    assert "the boot transaction does not include manyfw-" not in text, text
     assert sys.argv[2] == "no" or "ordering cycle check could not run" not in text, text
     if "ordering cycle check could not run" in text or "ordering cycle between other units" in text:
         print(text)' "$1" "$checked") \
