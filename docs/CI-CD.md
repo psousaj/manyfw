@@ -287,11 +287,11 @@ Speed-ups that were measured and adopted or rejected (run 48314833973):
 #### VPS host suite (#69)
 
 `vps-host` is the VPS-like evidence for host enforcement: SSH-only guests on
-which ManyFW is installed and enabled as an operator would. Its accepted receipt
-is run 51643647738 on `c95d87d`, and covers that commit only; the
-[test matrix](TEST-MATRIX.md#run-51643647738-c95d87d-passed) says what it ran and
-lists the earlier runs, and run
-51683574382 on `4380d0b`, the first of the scenarios added since, which failed.
+which ManyFW is installed and enabled as an operator would. Its latest passed
+run is 51688354305 on `0a5bf24`, and covers that commit only; the
+[test matrix](TEST-MATRIX.md#run-51688354305-0a5bf24-passed) says what it ran and
+what it does not show (`enable`'s boot ordering cycle report among it), and lists
+the earlier runs.
 It always runs as its eleven
 shards (`core`, `boot`, `console`, `nat`, `docker`, `docker-nft`, `debian`, `ufw`, `firewalld`,
 `persistent`, `openrc`), one job and one fresh guest each, named
@@ -306,8 +306,9 @@ The `ufw`, `firewalld` and `persistent` shards require a successful one-step
 Apply beside another manager's INPUT chain, and its refusals (owner decision,
 2026-12-24, [ADR-0007](adr/0007-host-enforcement.md)). `nat`'s
 `lockout_simulator_dnat_local` and `_no_listener` require the lockout
-simulator to read listening sockets (#67), and the `enable` assertions require
-it to report boot ordering cycles (#68).
+simulator to read listening sockets (#67). On the stock firewalld image `enable`
+must report that image's boot ordering cycle; on every other guest it must report
+none through a ManyFW unit (#68).
 
 Each shard uploads `kvm-evidence-vps-host-<shard>-<sha>`. The
 `kvm-vps-host-evidence` job downloads them all and runs

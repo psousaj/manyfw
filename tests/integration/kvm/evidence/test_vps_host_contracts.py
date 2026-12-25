@@ -1042,10 +1042,12 @@ scenario_manager_boot_ordering_without_policy
             self.assertEqual("BEGIN" in result.stdout, passes)
 
     def stock(self, journal, record, state, boot_ids=("enabled", "after"), rc=1,
-              overall="no_confirmed_plan", enable=None, enable_rc=0):
-        """One run of the stock-image scenario against a scripted guest."""
+              overall="no_confirmed_plan", enable=None, enable_rc=0, before=CYCLE_LINE):
+        """One run of the stock-image scenario against a scripted guest: `before`
+        is the journal of the boot before `enable`, `journal` of the one after."""
         with tempfile.TemporaryDirectory() as directory:
             base = pathlib.Path(directory)
+            (base / "before").write_text(before + "\n")
             (base / "journal").write_text(journal + "\n")
             (base / "record").write_text(json.dumps(
                 {"status": record[0], "boot_id": record[1]}))
@@ -1054,7 +1056,7 @@ scenario_manager_boot_ordering_without_policy
                  "owned_table": {"state": "none"}}))
             (base / "boots").write_text("\n".join((boot_ids[0], boot_ids[1], boot_ids[1])) + "\n")
             (base / "enabled").write_text(json.dumps(
-                {"status": "enabled", "notes": []} if enable is None else enable))
+                {"status": "enabled", "notes": [OTHER_NOTE]} if enable is None else enable))
             result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
 scenario_dir={directory} KVM_DIR={KVM}
 remove_manyfw() {{ :; }}; foreign_begin() {{ :; }}; unit_state_checks() {{ :; }}
@@ -1064,7 +1066,12 @@ boot_result() {{ cp {directory}/record "$1"; }}
 status() {{ STATUS_FILE={directory}/report; STATUS_RC={rc}; }}
 groot() {{
     case "$1 ${{2:-}}" in
-        "journalctl "*) cat {directory}/journal ;;
+        "journalctl "*)
+            if [[ -e {directory}/before ]]; then
+                cat {directory}/before; rm {directory}/before
+            else
+                cat {directory}/journal
+            fi ;;
         "systemctl is-active") echo inactive; return 3 ;;
         "manyfw enable")
             cat {directory}/enabled
@@ -1105,58 +1112,82 @@ scenario_manager_stock_image_foreign_cycle
         ):
             with self.subTest(why):
                 self.assertFalse(self.stock(*arguments, **said)[0])
+        ran = (QUIET_LINE, ("no_confirmed_plan", "after"), "no_confirmed_plan")
+        self.assertTrue(self.stock(*ran)[0])
         arguments = (dropped, ("pending_next_boot", "enabled"), "not_run_this_boot")
         self.assertTrue(self.stock(*arguments, **reported)[0])
         self.assertFalse(self.stock(*arguments, overall="healthy", **reported)[0])
         self.assertFalse(self.stock(*arguments, rc=0, **reported)[0])
 
-    def test_a_cycle_through_manyfw_in_the_boot_must_be_reported(self):
-        silent = {"status": "enabled", "notes": []}
-        other = {"status": "enabled", "notes": [OTHER_NOTE]}
-        unchecked = {"status": "enabled", "notes": [
-            "the boot ordering cycle check could not run (no systemd-analyze)"]}
+    def test_the_boot_before_enable_must_have_the_images_cycle(self):
+        arguments = (QUIET_LINE, ("no_confirmed_plan", "after"), "no_confirmed_plan")
+        passed, log = self.stock(*arguments, before=QUIET_LINE)
+        self.assertFalse(passed, log)
+        self.assertIn("stock_image_has_no_cycle", log)
+        self.assertNotIn("enable exited", log)
+
+    def test_enable_must_report_the_images_cycle_whatever_the_next_boot_shows(self):
+        def noted(*notes):
+            return {"enable": {"status": "enabled", "notes": list(notes)}}
+
+        silent = noted()
+        other = noted(OTHER_NOTE)
+        unchecked = noted("the boot ordering cycle check could not run (unit-paths: no answer)")
+        absent = "the boot transaction does not include manyfw-restore.service: it will not run at boot"
         ran = (("no_confirmed_plan", "after"), "no_confirmed_plan")
         dropped = (("pending_next_boot", "enabled"), "not_run_this_boot")
         # Run 51683574382: the cycle through the restore, firewalld's job deleted.
         missed = OURS_CYCLE
         recovery = OURS_CYCLE.replace("manyfw-restore", "manyfw-recovery")
         reported = {"enable": REPORTED_CYCLE, "enable_rc": 1}
+
+        def cycle(*units):
+            return {"enable": reported_cycle(*units), "enable_rc": 1}
+
         for why, journal, state, arguments, passes, said in (
-            ("reported", missed, ran, reported, True, "restore_ordering_cycle reported:"),
-            ("silent", missed, ran, {"enable": silent}, False, "enable_missed_cycle: enable said nothing"),
-            ("only the other-units note", missed, ran, {"enable": other}, False,
-             "said only a cycle between other units"),
-            ("the check could not run", missed, ran, {"enable": unchecked}, True,
-             "the boot had a cycle through ManyFW's units"),
-            ("the supervisor, silent", recovery, ran, {"enable": silent}, False,
+            # Run 51688354305: exit 0, no note, a next boot with a foreign cycle.
+            ("silent, the boot's cycle foreign", CYCLE_LINE, ran, silent, False,
+             "enable_missed_cycle: enable said nothing"),
+            ("silent, no cycle after", QUIET_LINE, ran, silent, False,
+             "enable_missed_cycle: enable said nothing"),
+            ("silent, ours after", missed, ran, silent, False, "through ManyFW's units"),
+            ("only the restore's absence", QUIET_LINE, ran, noted(absent), False,
              "enable_missed_cycle"),
-            ("the restore only the deleted job", f"{CYCLE_LINE}\n{DELETED_RESTORE}", dropped,
-             {"enable": other}, False, "enable_missed_cycle"),
+            ("blocker", missed, ran, reported, True, "restore_ordering_cycle reported:"),
+            ("blocker, the boot had none", QUIET_LINE, ran, reported, True,
+             "enable_reported_cycle_boot_had_none"),
+            ("blocker, the boot's is foreign", CYCLE_LINE, ran, reported, True,
+             "enable_reported_cycle_boot_had_none"),
+            ("other units, foreign after", CYCLE_LINE, ran, other, True,
+             "enable reported a cycle between other units"),
+            ("other units, no cycle after", QUIET_LINE, ran, other, True,
+             "enable reported a cycle between other units"),
+            ("other units and the restore's absence", QUIET_LINE, ran, noted(OTHER_NOTE, absent),
+             True, "does not include manyfw-restore.service (recorded)"),
+            ("could not run", CYCLE_LINE, ran, unchecked, True, "check could not run"),
+            ("could not run, ours after", missed, ran, unchecked, True,
+             "the boot had a cycle through ManyFW's units"),
+            ("other units, ours after", missed, ran, other, False,
+             "said only a cycle between other units"),
+            ("other units, the supervisor after", recovery, ran, other, False,
+             "said only a cycle between other units"),
+            ("other units, the restore only the deleted job",
+             f"{CYCLE_LINE}\n{DELETED_RESTORE}", dropped, other, False, "enable_missed_cycle"),
             ("another ManyFW unit than the boot's", recovery, ran, reported, False,
              "is not the boot's"),
             ("another foreign unit than the boot's", missed, ran,
-             {"enable": reported_cycle("manyfw-restore.service", "x.service"), "enable_rc": 1},
-             False, "is not the boot's"),
-            ("reported, the boot had none", QUIET_LINE, ran, reported, True,
-             "enable_reported_cycle_boot_had_none"),
-            ("reported, the boot's is foreign", CYCLE_LINE, ran, reported, True,
-             "enable_reported_cycle_boot_had_none"),
-            ("a foreign cycle, noted", CYCLE_LINE, ran, {"enable": other}, True,
-             "enable reported a cycle between other units"),
-            ("a foreign cycle, silent", CYCLE_LINE, ran, {"enable": silent}, True,
-             "enable gave no `between other units` note (recorded)"),
-            ("no cycle at all", QUIET_LINE, ran, {"enable": silent}, True,
-             "no cycle through ManyFW's units"),
+             cycle("manyfw-restore.service", "systemd-networkd.service"), False,
+             "is not the boot's"),
+            ("no unit of the image's cycle", QUIET_LINE, ran,
+             cycle("manyfw-restore.service", "x.service"), False, "of the image's cycle"),
+            ("no ManyFW member", QUIET_LINE, ran, cycle("cloud-init.service"), False,
+             "does not name a ManyFW unit"),
+            ("only the ManyFW member", QUIET_LINE, ran, cycle("manyfw-restore.service"), False,
+             "does not name a ManyFW unit and a unit"),
             ("an exit status without a report", QUIET_LINE, ran,
-             {"enable": silent, "enable_rc": 1}, False, "without reporting a cycle"),
+             {**other, "enable_rc": 1}, False, "without reporting a cycle"),
             ("a report with exit 0", missed, ran, {"enable": REPORTED_CYCLE}, False,
              "left exit status 0"),
-            ("no ManyFW member", QUIET_LINE, ran,
-             {"enable": reported_cycle("cloud-init.service"), "enable_rc": 1}, False,
-             "does not name a ManyFW unit"),
-            ("no foreign member", QUIET_LINE, ran,
-             {"enable": reported_cycle("manyfw-restore.service"), "enable_rc": 1}, False,
-             "does not name a ManyFW unit and another"),
         ):
             with self.subTest(why):
                 passed, log = self.stock(journal, *state, **arguments)

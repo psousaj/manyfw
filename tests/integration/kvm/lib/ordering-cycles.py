@@ -2,7 +2,7 @@
 """Judge the ordering cycles systemd reported in a boot (#69).
 
 Usage: ordering-cycles.py BASELINE_JOURNAL BOOT_JOURNAL
-       ordering-cycles.py enable STATUS REPORT BEFORE_JOURNAL BOOT_JOURNAL
+       ordering-cycles.py enable STATUS REPORT BOOT_JOURNAL
 
 The first form. Both files are `journalctl -b -o short-monotonic`. BASELINE_JOURNAL is a boot
 with everything installed and no ManyFW unit; BOOT_JOURNAL the boot after
@@ -12,11 +12,13 @@ was not on the baseline boot. Otherwise prints one line per cycle: each is the
 guest's own, not ManyFW's. A cycle line of a form not known here is compared
 word for word.
 
-The second holds what `manyfw enable` said (exit STATUS, JSON REPORT) against
-the boot after it, on a guest with a cycle of its own that ManyFW's units join.
-Which job systemd deletes varies by boot, but a boot with a cycle through the
-restore or the supervisor is one `enable` had to report, or say it could not
-check. Prints one finding per line, or fails.
+The second judges what `manyfw enable` said (exit STATUS, JSON REPORT) on a
+guest whose own units form an ordering cycle that ManyFW's units join: the
+caller has seen it in the boot before. The ordering graph has it at every boot,
+so `enable` must report it, or say it could not check, whatever job systemd
+happens to delete. BOOT_JOURNAL, the boot after, adds one rule: with a cycle
+through the restore or the supervisor there, a cycle between other units is not
+enough. Prints one finding per line, or fails.
 """
 import json
 import re
@@ -30,6 +32,9 @@ UNIT = r"[^\s/]+\.(?:service|socket|target|mount|automount|path|timer|slice|scop
 JOB = rf"{UNIT}/[a-z-]+"
 # The units a cycle through which `enable` reports.
 REPORTABLE = {"manyfw-restore.service", "manyfw-recovery.service"}
+# The units of the stock image's cycle, one of which a reported cycle must name.
+STOCK = {"cloud-init.service", "dbus.service", "firewalld.service", "network-pre.target",
+         "sysinit.target", "systemd-networkd-wait-online.service", "systemd-networkd.service"}
 # A unit of ManyFW's. Not every `manyfw-`: the guest's hostname starts so.
 MANYFW = re.compile(rf"\bmanyfw-(?=[a-z-]+\.){UNIT}")
 # The unit a message is filed under: where systemd happened to start looking.
@@ -102,12 +107,8 @@ def named(cycle):
     return {unit for message in cycle for unit in re.findall(UNIT, message)}
 
 
-def foreign(units):
-    return {unit for unit in units if not unit.startswith("manyfw-")}
-
-
-def judge_enable(status, report, before, boot):
-    """What `enable` said, held against the boots; one line per finding."""
+def judge_enable(status, report, boot):
+    """What `enable` said; one line per finding, the verdict first."""
     notes = report.get("notes", [])
     unchecked = any("ordering cycle check could not run" in note for note in notes)
     other = any("ordering cycle between other units" in note for note in notes)
@@ -120,9 +121,9 @@ def judge_enable(status, report, before, boot):
                 or blocker.get("state") != "restore_ordering_cycle":
             raise ValueError(f"a reported cycle left exit status {status} and report {report}")
         members = {job.split("/")[0] for cycle in blocker["cycles"] for job in cycle["members"]}
-        if not (members & REPORTABLE and foreign(members)):
-            raise ValueError("the reported cycle does not name a ManyFW unit and another unit: "
-                             f"{sorted(members)}")
+        if not (members & REPORTABLE and members & STOCK):
+            raise ValueError("the reported cycle does not name a ManyFW unit and a unit of the "
+                             f"image's cycle: {sorted(members)}")
         if through and not any(members & named(cycle) & REPORTABLE
                                and members & foreign(named(cycle)) for cycle in through):
             raise ValueError(f"the reported cycle ({sorted(members)}) is not the boot's:\n{lines}")
@@ -132,21 +133,27 @@ def judge_enable(status, report, before, boot):
     else:
         if status != 0:
             raise ValueError(f"enable exited {status} without reporting a cycle")
-        if through and not unchecked:
-            said = "only a cycle between other units" if other else "nothing"
-            raise ValueError(f"enable_missed_cycle: enable said {said}, and the next boot has an "
-                             f"ordering cycle through ManyFW's units:\n{lines}")
+        if not (other or unchecked):
+            raise ValueError("enable_missed_cycle: enable said nothing of an ordering cycle, and "
+                             "this image's ordering graph has one"
+                             + (f"; the next boot has one through ManyFW's units:\n{lines}"
+                                if through else ""))
         if unchecked:
             findings.append("enable: the ordering cycle check could not run"
                             + (", and the boot had a cycle through ManyFW's units" if through else ""))
-        elif other:
-            findings.append("enable reported a cycle between other units")
+        elif through:
+            raise ValueError("enable_missed_cycle: enable said only a cycle between other units, "
+                             f"and the next boot has one through ManyFW's units:\n{lines}")
         else:
-            findings.append("no cycle through ManyFW's units in this boot, and enable reported none")
-    if any(foreign(named(cycle)) == named(cycle) for cycle in grouped(before)):
-        findings.append("the boot before enable had a cycle between other units; enable gave "
-                        + ("the" if other else "no") + " `between other units` note (recorded)")
+            findings.append("enable reported a cycle between other units")
+    if any("does not include manyfw-restore.service" in note for note in notes):
+        findings.append("enable: the boot transaction does not include manyfw-restore.service "
+                        "(recorded)")
     return findings
+
+
+def foreign(units):
+    return {unit for unit in units if not unit.startswith("manyfw-")}
 
 
 def describe(cycle):
@@ -174,16 +181,16 @@ def judge(baseline, boot):
 
 
 def main(argv):
-    if not (len(argv) == 2 or (len(argv) == 5 and argv[0] == "enable")):
+    if not (len(argv) == 2 or (len(argv) == 4 and argv[0] == "enable")):
         raise SystemExit("usage: ordering-cycles.py BASELINE_JOURNAL BOOT_JOURNAL | "
-                         "enable STATUS REPORT BEFORE_JOURNAL BOOT_JOURNAL")
+                         "enable STATUS REPORT BOOT_JOURNAL")
     try:
         if len(argv) == 2:
             found = judge(read(argv[0]), read(argv[1]))
         else:
             with open(argv[2], encoding="utf-8") as source:
                 report = json.load(source)
-            found = judge_enable(int(argv[1]), report, read(argv[3]), read(argv[4]))
+            found = judge_enable(int(argv[1]), report, read(argv[3]))
         for line in found:
             print(line)
     except (OSError, ValueError) as reason:

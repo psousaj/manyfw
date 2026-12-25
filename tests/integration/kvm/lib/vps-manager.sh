@@ -428,10 +428,11 @@ scenario_manager_disable_after_coexistence() {
 # The stock image as a user has it, foreign cycle included. Which job systemd
 # deletes is not ManyFW's to choose, so either outcome passes: the restore ran
 # and had nothing to restore, or it was deleted and status says it did not run.
-# What `enable` said must fit the boot after it: a cycle through ManyFW's units
-# there is one it had to report, or say it could not check
-# (lib/ordering-cycles.py enable). It exits 1 when it reports one, so it is not
-# run through enable_manyfw.
+# The image's ordering graph has that cycle at every boot, so the boot before
+# `enable` must log one (without it the bed has changed) and `enable` must report
+# one, or say it could not check, whatever job systemd deletes afterwards
+# (lib/ordering-cycles.py enable). It exits 1 when the cycle runs through a
+# ManyFW unit, so it is not run through enable_manyfw.
 # Last in its shard: on such a boot firewalld itself may not start.
 scenario_manager_stock_image_foreign_cycle() {
     local enabled_in restored_in recorded firewalld cycles enable_rc=0 finding findings
@@ -441,11 +442,16 @@ scenario_manager_stock_image_foreign_cycle() {
     boot_journal "$scenario_dir/pre-enable-journal.txt"
     cycles=$(ordering_cycle_lines "$scenario_dir/pre-enable-journal.txt")
     note "ordering cycle lines before enable: ${cycles:-none}"
+    if [[ -z "$cycles" ]]; then
+        note 'stock_image_has_no_cycle'
+        die 'stock_image_has_no_cycle: the boot before enable, cloud-init enabled, logged no ordering cycle: the test bed changed, and nothing here would require enable to report one'
+    fi
     # systemd may have deleted it on that boot; the comparison needs its rules.
     groot systemctl start firewalld.service || die 'cannot start firewalld'
     foreign_begin reboot
     groot manyfw enable >"$scenario_dir/enable.json" 2>"$scenario_dir/enable.err" || enable_rc=$?
     note "enable exited $enable_rc: $(cat "$scenario_dir/enable.json")"
+    note "enable stderr: $(cat "$scenario_dir/enable.err")"
     unit_state_checks
     enabled_in=$(boot_id) || die 'cannot read the boot ID'
     reboot_guest
@@ -458,8 +464,8 @@ scenario_manager_stock_image_foreign_cycle() {
     boot_result "$scenario_dir/boot-restore.json"
     note "boot restore: $(cat "$scenario_dir/boot-restore.json")"
     findings=$(python3 -I "$KVM_DIR/lib/ordering-cycles.py" enable "$enable_rc" "$scenario_dir/enable.json" \
-        "$scenario_dir/pre-enable-journal.txt" "$scenario_dir/journal.txt" 2>"$scenario_dir/enable-cycle.err") \
-        || die "what enable said does not fit the boots: $(cat "$scenario_dir/enable-cycle.err")"
+        "$scenario_dir/journal.txt" 2>"$scenario_dir/enable-cycle.err") \
+        || die "what enable said does not fit this image: $(cat "$scenario_dir/enable-cycle.err")"
     while IFS= read -r finding; do note "$finding"; done <<<"$findings"
     [[ "$enable_rc" == 0 ]] || grep -q '^ERROR: restore_ordering_cycle:' "$scenario_dir/enable.err" \
         || die "enable exited $enable_rc without its error line: $(cat "$scenario_dir/enable.err")"
