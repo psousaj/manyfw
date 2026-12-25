@@ -2345,3 +2345,33 @@ the restore's batch is validated against the earlier rules. L3 (the cycle check
 and a transaction without the restore) is repaired by the entry above. Run
 51688354305 ran the wait of `89e26b2`; these repairs have no KVM evidence and
 are not reviewed.
+
+### 2026-12-24: accepted KVM run on `bc0e849` (#67, #68, #69)
+
+KVM [run 51693426249](../TEST-MATRIX.md#run-51693426249-bc0e849-passed) passed
+every suite and both evidence gates. It supersedes the statements above that
+these had no KVM evidence: one-step Apply beside UFW, firewalld and
+netfilter-persistent; the DHCPv6 exchange under a deny default; `docker:`
+sources in Docker's native nftables mode, on Debian too; the same-socket rule
+for a changed destination address; the wait for firewalld ending in `RUNNING`;
+and the ordering-cycle check, which on the stock image with firewalld (systemd
+255, as root) reported `restore_ordering_cycle` through `manyfw-restore`.
+
+Still unit evidence only: a firewalld that is stopping, restarting, `FAILED` or
+silent; encapsulated routes; netlink dump deadlines; recovery-arm read errors;
+and the per-family re-correlation of a dual-stack Docker network.
+
+`bc0e849` had one independent source review: no critical, high or medium
+defect and no fail-open path. Its lows, **not repaired** because each would
+change code after the accepted run:
+
+- with a boot transaction that lacks the restore, `enable` says so and still
+  prints the note of what the restore will check at the next boot;
+- a restore job systemd drops for a reason other than a cycle is reported as an
+  ordering cycle (the exit status is right, the diagnosis is not);
+- a firewalld first seen up with a job pending, then stopped with none, is left
+  out rather than refused: it has stopped, so it is loading nothing;
+- one with a queued start is described at the deadline as stopping, restarting
+  or reloading;
+- `unit-paths` computes the default system search path and does not ask PID 1,
+  so a manager started with a custom path is not followed.

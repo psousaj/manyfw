@@ -1404,7 +1404,7 @@ KVM guests only, not on a real host.
 | Scenario | Status | Evidence |
 | --- | --- | --- |
 | Boot restore: exclusive create of the confirmed table, refusals, pending transaction left to recovery, Apply that never mutated failed first, held lock | Passed | `cargo test -p manyfw --locked --offline boot_restore` |
-| Beside firewalld under systemd the restore waits for `RUNNING` or `FAILED` before admission (30 s in all) and otherwise refuses without mutating; a unit `deactivating` or with a job pending is looked at until it settles and refuses at the deadline, and one that finishes stopping is left out; no query with a pending transaction, without firewalld or under OpenRC; `status` grades the refusal; old records stay readable. Fake `systemctl`/`busctl`; the settling of a stopping or restarting unit has not run on a booted guest, which has run only the wait that ends in `RUNNING` | Passed | `cargo test -p manyfw --locked --offline boot_restore`; `... a_bounded_query`; `... unreported_firewalld`; KVM run 51688354305: `manager_coexistence_survives_reboot` (`waited_ms` 302, restored), `manager_changed_after_apply` (333, refused) |
+| Beside firewalld under systemd the restore waits for `RUNNING` or `FAILED` before admission (30 s in all) and otherwise refuses without mutating; a unit `deactivating` or with a job pending is looked at until it settles and refuses at the deadline, and one that finishes stopping is left out; no query with a pending transaction, without firewalld or under OpenRC; `status` grades the refusal; old records stay readable. Fake `systemctl`/`busctl`; the settling of a stopping or restarting unit has not run on a booted guest, which has run only the wait that ends in `RUNNING` | Passed | `cargo test -p manyfw --locked --offline boot_restore`; `... a_bounded_query`; `... unreported_firewalld`; KVM run 51693426249: `manager_coexistence_survives_reboot` (`waited_ms` 173, restored), `manager_changed_after_apply` (205, refused) |
 | Confirmation order whatever the clock and file times say, earlier builds' records, altered or repeated numbers | Passed | `cargo test -p manyfw-core --locked --offline transaction::tests::boot` |
 | Interrupted `Preflight`/`Checkpoint` records: failed only with the lock free; later states untouched | Passed | `cargo test -p manyfw-core --locked --offline transaction::tests::boot` |
 | `enable`/`disable` steps, ownership of unit files, symlinks, the lock wait, the owned-table delete | Passed | `cargo test -p manyfw --locked --offline service`; `cargo test -p manyfw --locked --offline host_state` |
@@ -1424,7 +1424,7 @@ KVM guests only, not on a real host.
 | A record others can read is restored and named by `status`, keeping its mode on read-only paths; one others can write is refused by the verdict and the boot restore | Passed | `cargo test -p manyfw --locked --offline by_others`; `... loose_record_modes`; `... without_repairing_permissions` |
 | The supervisor probe drops only the child's stdout | Passed | `cargo test -p manyfw --locked --offline supervisor_probe` |
 | An rtnetlink dump receive that times out is an interrupted dump (retried, then a failure) | Passed | `cargo test -p manyfw-linux --locked --offline times_out` |
-| `enable` reports `restore_ordering_cycle` (exit 1) for a cycle naming the restore or the supervisor, in systemd 255's and 259's forms, or for its job deleted as a dependency of another; docker-sync and foreign cycles only note it after bounded repeats; a missing, slow, signalled or oversized `systemd-analyze`, or one that shows no computed transaction, only notes it; so does a unit search path that cannot be listed, is unusable or lacks `/run/systemd/generator`; a transaction without the restore notes that it will not run at boot; `verify` gets the listed search path with no trailing colon; both commands inherit no `SYSTEMD_*` variable and start in `/`; OpenRC runs none. Injected output: the lines as 259 printed them for synthetic units, the stock image's 255 cycles as KVM run 51683574382 logged them, and an older block reconstructed around two lines of run 51630276585. **No booted guest has passed it:** runs 51683574382 and 51688354305 (systemd 255) showed `enable` missing the stock image's cycles, without and then with `--generators=yes`, which as root discards what the generators write; the unit search path has not run on a guest or as root | Passed (unit) | `cargo test -p manyfw --locked --offline service::` |
+| `enable` reports `restore_ordering_cycle` (exit 1) for a cycle naming the restore or the supervisor, in systemd 255's and 259's forms, or for its job deleted as a dependency of another; docker-sync and foreign cycles only note it after bounded repeats; a missing, slow, signalled or oversized `systemd-analyze`, or one that shows no computed transaction, only notes it; so does a unit search path that cannot be listed, is unusable or lacks `/run/systemd/generator`; a transaction without the restore notes that it will not run at boot; `verify` gets the listed search path with no trailing colon; both commands inherit no `SYSTEMD_*` variable and start in `/`; OpenRC runs none. Injected output: the lines as 259 printed them for synthetic units, the stock image's 255 cycles as KVM run 51683574382 logged them, and an older block reconstructed around two lines of run 51630276585. Runs 51683574382 and 51688354305 (systemd 255) showed `enable` missing the stock image's cycles, without and then with `--generators=yes`, which as root discards what the generators write; with the unit search path run 51693426249 reported one, as root on 255. The notes and the could-not-run paths are unit evidence | Passed | `cargo test -p manyfw --locked --offline service::`; KVM run 51693426249: `manager_stock_image_foreign_cycle` |
 | `docker:` source re-correlation proof: unchanged network at a new ifindex (IPv4, IPv6-only, dual-stack); refused for another ID, driver, bridge or subnets, a non-bridge link, a missing or duplicated gateway, incomplete observation, a default `bridge` with another ID; the new index then authoritative; missing evidence told from a mismatch | Passed | `cargo test -p manyfw-core --locked --offline docker_source` |
 | After a reboot a dual-stack network the plan uses in one family (IPv4 or IPv6) is proven; a changed subnet of that family, or a gateway of either off the bridge, refuses | Passed | `cargo test -p manyfw-core --locked --offline used_by_one_family` |
 | A network whose ID or list was not observed is a gap to the same-boot check, as to the proof; a mismatch elsewhere stays one | Passed | `cargo test -p manyfw-core --locked --offline unobserved_network` |
@@ -1444,10 +1444,11 @@ KVM guests only, not on a real host.
 
 ## Issue #69: VPS-like host suite (`vps-host`)
 
-**Latest passed run: [run 51688354305](#run-51688354305-0a5bf24-passed) on
-`0a5bf24`.** A `Passed` row below is a scenario that run executed and its gate
-accepted; it covers that commit only, in KVM guests only: whatever changed after
-`0a5bf24` has no KVM evidence. The earlier passed runs are 51635156964
+**Accepted run: [run 51693426249](#run-51693426249-bc0e849-passed) on
+`bc0e849`**, the last commit that changes code. It passed the same 118 scenario
+records as [run 51688354305](#run-51688354305-0a5bf24-passed) on `0a5bf24`, which
+the `Passed` rows below cite. A run covers its own commit only, in KVM guests
+only. The earlier passed runs are 51635156964
 (`1925010`) and [run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`.
 Runs [51608494230](#run-51608494230-611b47c-gate-failed),
 [51624455707](#run-51624455707-82b23b4-gate-failed),
@@ -1751,7 +1752,7 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `manager_boot_ordering_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_disable_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_enable_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
-| `manager_stock_image_foreign_cycle` | firewalld | Pending | **not proven.** It passed in [run 51688354305](#run-51688354305-0a5bf24-passed) under a gate that did not require `enable` to report the cycle, and `enable` reported nothing; the gate changed after `0a5bf24` and no KVM run has executed it |
+| `manager_stock_image_foreign_cycle` | firewalld | Passed | [run 51693426249](#run-51693426249-bc0e849-passed), under the gate that requires `enable` to report the cycle: `restore_ordering_cycle`, exit 1. Its pass in run 51688354305 was under an older gate and proved nothing about the report |
 
 Not covered by this suite, and still open:
 
@@ -1785,6 +1786,43 @@ Not covered by this suite, and still open:
 - Any real VPS or provider host: every run is in KVM guests.
 - Kernels other than the guests' (Ubuntu 24.04's, Debian 13's 6.12 and
   Alpine's).
+
+### Run 51693426249 (bc0e849): passed
+
+Candidate `bc0e8490d3be4745f4a7b4b66ef9b834ee80985d`, hosted-runner run
+[51693426249](https://github.com/psousaj/manyfw/actions/runs/51693426249),
+`kvm_suites=all`. Every suite passed, both evidence gates included, in
+disposable KVM guests only; this is not production authorization. The commits
+after it change Markdown only.
+
+The `vps-host` receipt has `evidence_gates_passed: true`, no blockers and
+`not_applicable: []`. Reviewed here: that receipt, the status of the 118 records
+of the eleven shards (the counts and scenarios of
+[run 51688354305](#run-51688354305-0a5bf24-passed), all `Passed`), and the
+evidence named below; of the other suites only the result. The binaries are:
+
+- `x86_64-unknown-linux-gnu`: `5dd30a8ec199425dac5516d80505422153f13a26eb683a0e28e2b3fcd9461d47`
+- `x86_64-unknown-linux-musl`: `dc1738921c216e7eb3c4e04a0658703a81a2deb47fef3cdcd65d16455aa608ac`
+
+What it adds to run 51688354305:
+
+- **The ordering-cycle report**, on systemd 255 as root.
+  `manager_stock_image_foreign_cycle`: the boot before `enable` logged a cycle;
+  `enable` exited 1 with `enabled_restore_blocked` and one
+  `restore_ordering_cycle` whose members include `manyfw-restore.service`,
+  `cloud-init.service`, `firewalld.service` and `network-pre.target`, the units
+  left enabled. The next boot broke its cycles by deleting other jobs, so the
+  restore and firewalld both ran. No other guest's `enable` carried a cycle note.
+- **The firewalld wait with the `ActiveState` and `Job` query**: `RUNNING` after
+  173 ms (`manager_coexistence_survives_reboot`, restored) and 205 ms
+  (`manager_changed_after_apply`, refused for the unread statement).
+- **docker-sync margin**: 41 containers, 9 networks, 5 collections, the longest
+  125 ms, 2875 ms under the warning.
+
+What it does **not** show: a boot that skipped the restore after `enable`
+reported a cycle; that `enable` finds a cycle every time (it samples); a
+firewalld that is stopping, restarting, `FAILED` or silent at boot; and what run
+51688354305 lists, except the ordering-cycle report.
 
 ### Run 51688354305 (0a5bf24): passed
 

@@ -1672,8 +1672,8 @@ there is no repository-relative default policy path.
   another manager's base chain on the INPUT hook in the nftables listing (UFW,
   firewalld, iptables-nft's `INPUT` chain or a hand-written input chain) it is
   applicable only when all of these hold (owner decision, 2026-12-24, ADR-0007;
-  no KVM evidence yet; one independent source-review audit, repairs not
-  re-audited):
+  KVM guest evidence in run 51693426249; one independent source-review audit,
+  repairs not re-audited):
 
   - the policy is `version = 2`;
   - ManyFW's own table is established (absent or verified, with the ownership

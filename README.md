@@ -144,8 +144,9 @@ an allowed one stays reachable; the plan warns). On a default UFW or firewalld
 host IPv6 allows are refused. **A later change of the other manager's rules can
 make the boot restore refuse the whole policy** (a deny ahead of its accept of
 an allowed port, or fail2ban): run `manyfw status` after changing it. This
-support has unit evidence only so far (no KVM run; one source-review audit,
-whose repairs are not re-audited):
+support has KVM guest evidence ([run 51693426249](docs/TEST-MATRIX.md#run-51693426249-bc0e849-passed)),
+none from a real host, and one source-review audit, whose repairs are not
+re-audited:
 
 ```sh
 sudo manyfw plan -f manyfw.toml --observe --experimental --bind > bundle.json  # read-only; review this

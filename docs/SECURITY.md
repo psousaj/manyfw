@@ -498,7 +498,7 @@ What this does **not** cover:
   the re-correlation repairs then had one independent audit, which found no
   fail-open path. The repairs made from that one (per-family subnet
   comparison, unrecorded and refused re-correlations, recovery arm read errors)
-  are **not re-audited** and have no KVM evidence. One independent audit of
+  are **not re-audited** and have unit evidence only. One independent audit of
   431d4dc..71b8388 (the ordering-cycle check, encapsulated routes, listening
   sockets and dump deadlines, as they then were) found no critical or high
   defect; its findings M1–M3 and L1–L5 are repaired. Those repairs were **not
@@ -507,9 +507,13 @@ What this does **not** cover:
   or medium defect; of its lows, L1 (a stopping or restarting firewalld read as
   absent) and L3 (a boot transaction without the restore) are repaired, and L2
   (no second look at firewalld after it reported) is recorded. KVM run
-  51688354305 then showed the reviewed cycle check finding nothing. The
-  ordering-cycle check as it now stands, which reads the running manager's unit
-  paths, and the repair of L1 are **not reviewed** and have no KVM evidence.
+  51688354305 then showed the reviewed cycle check finding nothing. bc0e849 (the
+  cycle check over the system unit paths, and the repair of L1) had one
+  independent source review: no critical, high or medium defect, no fail-open
+  path; its lows are recorded in ADR-0007. It ran in the accepted KVM
+  [run 51693426249](TEST-MATRIX.md#run-51693426249-bc0e849-passed). Of the
+  repairs above that run exercised the listening-socket rule and the cycle
+  check; encapsulated routes and dump deadlines have unit evidence only.
 
 ## Host enforcement on real hosts
 
@@ -551,8 +555,10 @@ may care about:
   over and ManyFW's own chains, nothing else; its limits are listed in
   [Remote-management lockout protection](#remote-management-lockout-protection).
 - **One-step Apply beside another manager's INPUT chain** (UFW, firewalld,
-  iptables-nft or your own ruleset; owner decision, 2026-12-24, ADR-0007). This
-  has **no KVM evidence yet**. One independent source-review audit of
+  iptables-nft or your own ruleset; owner decision, 2026-12-24, ADR-0007). KVM
+  [run 51693426249](TEST-MATRIX.md#run-51693426249-bc0e849-passed) ran it beside UFW,
+  firewalld and netfilter-persistent, in guests only. One independent
+  source-review audit of
   `431d4dc..7931709` found no fail-open path in the exemption; its findings are
   repaired or recorded in ADR-0007, and the repairs are not re-audited. ManyFW
   writes only its own table: that manager's rules stay, both sets apply, and a
@@ -598,13 +604,10 @@ may care about:
   does not model VRF, re-injected traffic, cloud security groups or upstream
   NAT, and an allow is only as good as the other managers let it be.
 - Evidence is from disposable KVM guests, not from a real VPS or provider host.
-  KVM run [51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d` passed every suite, all six
-  production-recovery shards and all eleven `vps-host` shards (#67, #68, #69).
-  It does not show a DHCPv6 reply accepted under a deny default
-  (`lockout_dhcpv6_under_deny` was `NotApplicable`: the guest network answered
-  no DHCPv6 request), nor an Apply beside UFW, firewalld or netfilter-persistent
-  rules (that run showed the refusal that was lifted on 2026-12-24, not the
-  Apply that replaced it). Real hosts differ (other distributions, managers,
+  KVM [run 51693426249](TEST-MATRIX.md#run-51693426249-bc0e849-passed) on `bc0e849`
+  passed every suite, all six production-recovery shards and all eleven
+  `vps-host` shards (#67, #68, #69). Its DHCPv6 exchange under a deny default ran
+  on a test link inside the guest. Real hosts differ (other distributions, managers,
   kernels, Docker versions). v0.5.0 published host enforcement; the lockout
   protection (#67), boot restore with `enable`/`disable`/`status` (#68) and the
   VPS-like suite (#69) came after it.
@@ -749,7 +752,7 @@ result says so. Anything else refuses the restore with `firewalld has not
 reported that its rules are loaded (...)`: no answer in time, no `busctl`,
 unreadable output, a D-Bus error from an active unit, a unit still starting,
 stopping, restarting or reloading at the deadline, or one that stops after it
-was seen up or starting. A unit state `systemctl` cannot tell refuses too. A
+was seen starting, or up with no job pending. A unit state `systemctl` cannot tell refuses too. A
 restart or reload that begins after firewalld reported `RUNNING` is not looked
 for again: that window, until the restore's batch is submitted, is narrow and
 known, and `status` judges the running host. That
@@ -786,13 +789,14 @@ apply.
 
 Residual risks, stated plainly:
 
-- **Boot evidence is from KVM guests only.** KVM run
-  [51643647738](TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d` accepted the reboot scenarios on
+- **Boot evidence is from KVM guests only.** KVM
+  [run 51693426249](TEST-MATRIX.md#run-51693426249-bc0e849-passed) on `bc0e849` accepted the reboot scenarios on
   Ubuntu 24.04, Debian 13 and Alpine guests
   ([#69](https://github.com/psousaj/manyfw/issues/69)). No real VPS or provider
   host has run them, nor other kernels or images. Real `iptables.service` units
-  were stand-ins, and beside UFW, firewalld and netfilter-persistent the boot
-  ran with no confirmed policy. For the audits, see the
+  were stand-ins. Beside UFW, firewalld and netfilter-persistent the boot restored
+  a confirmed policy, and refused it after an unreadable rule was added. For the
+  audits, see the
   [audit history](#remote-management-lockout-protection).
 - **A refusal at boot leaves the host without ManyFW's policy**, including its
   deny defaults. Nothing retries it. Run `manyfw status` after a boot.
@@ -821,7 +825,8 @@ Residual risks, stated plainly:
   output, a signal nor the output's size shows reads as an answer. **What this
   executes:** `systemd-analyze unit-paths`, then `systemd-analyze verify` with
   that search path, so that it reads what the running manager's generators
-  wrote. Neither starts a unit or a unit generator; `verify` runs the host's
+  wrote. It is the default system search path as `systemd-analyze` computes it: a
+  manager started with a custom one is not followed. Neither starts a unit or a unit generator; `verify` runs the host's
   systemd environment generators with `enable`'s root privileges. (The test
   manager's own generated directories are no substitute: as root, systemd 255
   runs generators into a private `/tmp` and their units are lost.) OpenRC
