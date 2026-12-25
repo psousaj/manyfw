@@ -762,12 +762,15 @@ class AlmaProvisioningTests(unittest.TestCase):
             base = pathlib.Path(directory)
             etc, log = base / "etc", base / "log"
             (etc / "sysconfig").mkdir(parents=True)
-            sent = base / "script"
+            sent, order = base / "script", base / "order"
             result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
 {shell_function(SUITE_PATH, 'provision_alma')}
 run_id=test
+evidence={directory}
 start_alma_guest() {{ :; }}
+reboot_guest() {{ echo reboot >>{order}; }}
 vm_ssh() {{
+    case "$*" in *"dnf install"*) echo install >>{order} ;; *"systemctl enable"*) echo enable >>{order} ;; esac
     case "$*" in */usr/sbin/getenforce) echo "${{ENFORCE:-Enforcing}}" ;; esac
     local argument
     for argument; do [[ $argument != *$'\\n'* ]] || printf '%s\\n' "$argument" >>{sent}; done
@@ -779,6 +782,8 @@ true
 """)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("SELinux is not enforcing", result.stderr)
+            # The install brings a kernel; only a boot into it has iptables' modules.
+            self.assertEqual(order.read_text().split()[:3], ["install", "reboot", "enable"])
             script = sent.read_text()
             path = stub_path(directory, {
                 "iptables": f'echo "iptables $*" >>{log}',

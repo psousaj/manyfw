@@ -270,6 +270,10 @@ done' >"$evidence/iptables-frontends.txt" \
 provision_alma() {
     start_alma_guest "$run_id"
     vm_ssh sudo dnf install -y iptables-nft-services iproute nftables python3
+    # iptables' kernel modules come with a newer kernel than the image runs: until
+    # a boot into it both units fail to load their rules.
+    reboot_guest
+    vm_ssh uname -r >"$evidence/guest-kernel.txt"
     [[ "$(vm_ssh /usr/sbin/getenforce)" == Enforcing ]] \
         || die 'SELinux is not enforcing on the AlmaLinux guest'
     vm_ssh sudo sh -c 'set -e
