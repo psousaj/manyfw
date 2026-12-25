@@ -24,7 +24,7 @@ def _shard(platform, manager, scenarios):
     return {
         "platform": platform,
         "manager": manager,
-        # Debian runs the same glibc build as Ubuntu.
+        # Debian and AlmaLinux 10 (glibc 2.39) run the same glibc build as Ubuntu.
         "target": ALPINE if platform == "alpine" else UBUNTU,
         "scenarios": tuple(scenarios),
     }
@@ -82,6 +82,7 @@ SHARDS = {
         "boot_status_after_address_change",
         "boot_restore_iptables_capabilities",
         "boot_input_destination_cidr_after_reboot",
+        "boot_encapsulated_route",
         "boot_disable_removes_only_manyfw",
     )),
     # Ubuntu 24.04 with a virtio console added: `confirm --console` on ttyS0,
@@ -114,6 +115,7 @@ SHARDS = {
         "docker_published_allow_after_reboot",
         "docker_forward_default_after_reboot",
         "docker_source_refilled_after_reboot",
+        "docker_source_dualstack_refilled_after_reboot",
         "docker_source_replan_after_recreate",
         "docker_source_readdress_and_reuse",
         "docker_source_daemon_stop",
@@ -159,6 +161,22 @@ SHARDS = {
     # its iptables/ip6tables.service aliases.
     "persistent": _shard("ubuntu", "iptables-persistent",
                          MANAGER_SCENARIOS + ("manager_ipv6_allow_observed",)),
+    # AlmaLinux 10, SELinux enforcing, with its own iptables.service and
+    # ip6tables.service units.
+    "iptables-services": _shard("alma", "iptables-services", (
+        "manager_enable_without_policy",
+        "manager_apply_beside_manager",
+        "manager_coexistence_survives_reboot",
+        "manager_disable_after_coexistence",
+    )),
+    # The distribution's fail2ban with its sshd jail and no other manager: what
+    # its real rules get from Apply, `status` and the boot restore.
+    "fail2ban": _shard("ubuntu", "fail2ban", (
+        "boot_enable_is_read_only",
+        "fail2ban_default_action",
+        "fail2ban_iptables_action",
+        "boot_disable_removes_only_manyfw",
+    )),
     # Alpine/OpenRC, no foreign manager: lifecycle, lockout and reboot.
     "openrc": _shard("alpine", "none", (
         "boot_enable_is_read_only",
@@ -171,6 +189,15 @@ SHARDS = {
         "boot_restore_after_reboot",
         "boot_ordering_no_cycle",
         "boot_pending_reboot_recovery",
+        "boot_disable_removes_only_manyfw",
+    )),
+    # Alpine/OpenRC: the lockout simulator's NAT verdicts against real
+    # connections. Apart from `openrc`, whose deadlines leave no room for them.
+    "openrc-nat": _shard("alpine", "none", (
+        "boot_enable_is_read_only",
+        "lockout_simulator_redirect_port_kept",
+        "lockout_simulator_redirect_port_moved",
+        "lockout_simulator_dnat_local",
         "boot_disable_removes_only_manyfw",
     )),
 }

@@ -128,6 +128,25 @@ ensure_debian_image() {
         || die 'cached Debian cloud image did not match its pinned SHA-512'
 }
 
+ensure_alma_image() {
+    mkdir -p -- "$IMAGES_DIR"
+    local image="$IMAGES_DIR/$ALMA_IMAGE"
+    if [[ ! -f "$image" ]]; then
+        local sums="$image.sums.$$"
+        curl --fail --location --retry 3 --silent --show-error "$ALMA_SUMS_URL" -o "$sums"
+        [[ "$(awk -v f="$ALMA_IMAGE" '$2 == "*" f || $2 == f {print $1}' "$sums")" == "$ALMA_SHA256" ]] \
+            || { rm -f -- "$sums"; die 'official manifest does not match the pinned AlmaLinux image digest'; }
+        rm -f -- "$sums"
+        curl --fail --location --retry 3 --silent --show-error \
+            "$ALMA_URL" -o "$image.tmp.$$"
+        [[ "$(sha256sum "$image.tmp.$$" | awk '{print $1}')" == "$ALMA_SHA256" ]] \
+            || { rm -f -- "$image.tmp.$$"; die 'official AlmaLinux cloud image did not match its pinned SHA-256'; }
+        mv -- "$image.tmp.$$" "$image"
+    fi
+    [[ "$(sha256sum "$image" | awk '{print $1}')" == "$ALMA_SHA256" ]] \
+        || die 'cached AlmaLinux cloud image did not match its pinned SHA-256'
+}
+
 pick_loopback_port() {
     python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
 }
@@ -351,6 +370,12 @@ EOF
 }
 
 # The pinned Debian 13 guest: the same cloud-init seed as Ubuntu's.
+# RHEL 10 needs an x86-64-v3 CPU, which -cpu max passes through from the host.
+start_alma_guest() {
+    GUEST_BASE_ENSURE=ensure_alma_image GUEST_BASE_IMAGE="$IMAGES_DIR/$ALMA_IMAGE" \
+        GUEST_CLOUD_INIT_OK='0 2' start_guest "$1"
+}
+
 start_debian_guest() {
     GUEST_BASE_ENSURE=ensure_debian_image GUEST_BASE_IMAGE="$IMAGES_DIR/$DEBIAN_IMAGE" \
         GUEST_CLOUD_INIT_OK='0 2' start_guest "$1"

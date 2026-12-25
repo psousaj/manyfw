@@ -1479,7 +1479,10 @@ its pinned SHA-512 before every use.
 | `ufw` | Ubuntu 24.04 with UFW enabled, SSH and TCP 18080 allowed: lifecycle and boot ordering with no confirmed policy, then one-step Apply beside UFW's INPUT chain, its refusals, a later change of its rules and `disable` |
 | `firewalld` | Ubuntu 24.04 with firewalld (SSH and TCP 18080 in the public zone), cloud-init disabled for later boots: the same; then the stock image, cloud-init enabled again, with its own ordering cycle |
 | `persistent` | Ubuntu 24.04 with netfilter-persistent, saved INPUT rules (ACCEPT TCP 18080, DROP TCP 18081) and stand-in `iptables.service`/`ip6tables.service`: the same, with an IPv6 allow recorded and not judged |
+| `iptables-services` | AlmaLinux 10.2 (dated vault image `AlmaLinux-10-GenericCloud-10.2-20261109.0`, pinned SHA-256), SELinux enforcing (asserted), the distribution's own `iptables.service`/`ip6tables.service` from `iptables-nft-services` with the `persistent` shard's saved IPv4 rules and none for IPv6: `enable`, Apply beside them, a reboot, `disable` |
+| `fail2ban` | Ubuntu 24.04 with its own `fail2ban` package and sshd jail, no other manager: the distribution's ban action, then `iptables-multiport`, with real rules (below) |
 | `openrc` | Alpine/OpenRC, no foreign manager and no iptables frontend (asserted): lifecycle, lockout (the v1 simulator pair included) and reboot |
+| `openrc-nat` | The same guest: the simulator against real connections for a `redirect` that keeps the port, one that moves it, and a `dnat` of SSH to another local address. Its own shard because `openrc` has no deadline room left |
 
 Every scenario writes one record, `records/<scenario>.json`, with the checks
 that held and the SHA-256 of the foreign firewall state (everything but
@@ -1520,6 +1523,25 @@ leaves the ruleset byte-identical; after a reboot the restore runs after the man
 confirmed plan (`status` says `no_confirmed_plan`) and leaves the ruleset as it
 was before `enable`; `disable` removes only ManyFW's units.
 
+The `fail2ban` shard loads the distribution's sshd jail and bans the
+documentation address `203.0.113.9`; the harness's source is in the jail's
+`ignoreip`. `fail2ban_default_action` keeps the distribution's ban action,
+whatever it is, and `fail2ban_iptables_action` sets `iptables-multiport`. Both
+start from a confirmed allow of SSH from the harness source, start fail2ban,
+and then take the same phases: before any ban, banned, after a reboot with a
+remembered ban, after `unbanip`, and after a ban of 15 s expired. Every phase
+saves the real ruleset (`nft -s`, `nft --json`, `iptables-save`, jail status)
+and dry-runs two policies: an SSH allow from `0.0.0.0/0` and one from the
+harness source only.
+
+| Gated, from the [security model](SECURITY.md) | Recorded and not judged |
+| --- | --- |
+| before a ban: with no foreign INPUT base chain, both allows would apply | whether fail2ban has a chain before any ban; the jail's default action and version |
+| banned: the allow from anywhere is refused (dry run and Apply), nothing written | what the allow from the harness source alone gets, banned, after `unbanip` and after expiry |
+| every dry run either would apply, naming the foreign chain when there is one, or is refused as a (possible) conflict or an unread statement, and writes nothing | what the allow from anywhere gets after `unbanip` and after expiry (whether an empty set or chain still refuses) |
+| `status` agrees with the confirmed policy's dry run: `conflicts: refused` and `degraded`, or `conflicts: clear` | the boot restore's outcome (`restored` or `refused`), its start time against fail2ban's, and whether the ban came back |
+| Apply and `disable` leave fail2ban's rules unchanged; the harness source can always open a new SSH connection | |
+
 `manager_boot_ordering_without_policy`, `manager_coexistence_survives_reboot`
 and the other boot-order checks compare unit times. `ufw.service` and
 `netfilter-persistent.service` are oneshot units, active once their rules are
@@ -1555,24 +1577,41 @@ otherwise the restore must have run and found nothing. The image's ordering
 graph has that cycle at every boot, so the scenario judges `enable` against it
 and not against the job systemd happens to delete. The boot before `enable` must
 log an ordering cycle; one that does not is a changed test bed
-(`stock_image_has_no_cycle`) and fails. `enable` must then say one of three
+(`stock_image_has_no_cycle`) and fails. `enable` must then say one of two
 things: `restore_ordering_cycle` (exit 1, status `enabled_restore_blocked`, the
 units installed and enabled, members naming a ManyFW unit and at least one of
 `cloud-init.service`, `dbus.service`, `firewalld.service`, `network-pre.target`,
 `sysinit.target`, `systemd-networkd-wait-online.service` and
-`systemd-networkd.service`); a cycle between other units (exit 0); or that its
-ordering cycle check could not run. Exit 0 with none of them fails as
+`systemd-networkd.service`); or a cycle between other units (exit 0). Its check
+works on this image (run 51693426249), so one that could not run fails as
+`enable_check_could_not_run`, and `restore_job_dropped` fails by that name as a
+finding. Exit 0 with neither of the two answers fails as
 `enable_missed_cycle`, whatever the next boot logs. When the next boot logs a
 cycle in which `manyfw-restore.service` or `manyfw-recovery.service` is a member,
 the search start or the deleted job, a cycle between other units is not enough,
 and a reported cycle must share that ManyFW unit and another unit with it. A
 report followed by a boot with no such cycle passes and is recorded as
 `enable_reported_cycle_boot_had_none`. The note that the boot transaction does
-not include `manyfw-restore.service` is recorded and is none of the three. The
+not include `manyfw-restore.service` is recorded and is neither of the two. The
 scenario also records the cycle
-lines, which branch ran and whether firewalld started. With no confirmed policy
+lines, what `systemctl show` answers for firewalld's `ActiveState` and `Job` and
+for `UnitPath` (raw, gating nothing; the shard records the same after
+provisioning), which branch ran and whether firewalld started. With no confirmed policy
 the overall status is `no_confirmed_plan` in both branches, so only the
 `boot_restore` item tells them apart.
+
+`boot_encapsulated_route` adds a foreign INPUT drop for `198.51.100.5` port 22
+beside a confirmed SSH allow (`status` must stay `healthy`: this host does not
+hold that address), then `ip route add 198.51.100.0/24 encap ip` through an
+external-mode VXLAN device of its own. `status` must then say `conflicts:
+unknown`, naming the prefix as one that cannot be told, and `unknown` overall.
+With the drop removed and the route kept, the dry run and Apply must be refused
+by the planner (`host routes observation is incomplete or unavailable`, naming
+the prefix) with nothing changed; what `status` says then is recorded. With the
+route removed `status` must be `healthy` and the dry run `would_apply`. The
+route never covers the harness's address. A `dnat` target or a destination
+network in the prefix, an encapsulated default route, `seg6` and MPLS
+encapsulation, and a boot with such a route are not exercised.
 
 `boot_restore_after_reboot` requires a `healthy` status after the reboot. One
 exception, in a Docker guest: `docker0` has another ifindex than when the plan
@@ -1617,6 +1656,14 @@ that fails one says `test bed`, and only a datagram's verdict is judged of the
 product. The namespace, the veth pair and the lease files are then removed. It covers
 DHCPv6 replies on a test link, not SLAAC, prefix delegation, a renewal by the
 image's own network manager, or an Alpine or Debian guest.
+
+`docker_source_dualstack_refilled_after_reboot` gives the source network an
+IPv4 and an IPv6 subnet, under the same IPv4-only rules, and reboots with a
+shifted bridge ifindex: docker-sync must refill the set with the IPv4 address,
+`status` must name the re-correlation and be `healthy`, and the confirmed
+transaction must still be the one made before the reboot. The sets' elements
+are recorded. It does not cover a rule that uses IPv6, a changed subnet, or the
+native nftables backend.
 
 `docker_source_readdress_and_reuse` removes the source container, waits for its
 address to expire, then starts another container (not a source) at that address
@@ -1678,19 +1725,23 @@ connection are not exercised.
 
 `manyfw enable` samples `systemd-analyze verify default.target` for a boot
 ordering cycle through ManyFW's units (#68). Every systemd guest's `enable` in
-this suite must report no `restore_ordering_cycle`; a check that could not run,
-or a cycle between other units, is recorded in the scenario's details. OpenRC
-has no such check.
+this suite, the stock-image scenario apart, must report neither
+`restore_ordering_cycle` nor `restore_job_dropped`, no note that the boot
+transaction does not include `manyfw-restore.service`, and no check that could
+not run; a cycle between other units is recorded in the scenario's details.
+OpenRC has no such check.
 
 The worst-case sum of confirmation deadlines (every Apply's `--timeout`) stays
 under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
-`boot` 24, `nat` 25, `openrc` 23.75, `debian` 21.75, `console` 17.5, `docker`
-15.5, `docker-nft` 13.5, `ufw` and `firewalld` 12, and `persistent` 11.
+`boot` 26.5, `nat` 25, `openrc` 23.75, `debian` 21.75, `console` 17.5, `docker`
+17, `docker-nft` 13.5, `ufw` and `firewalld` 12, `fail2ban` 14,
+`persistent` 11, `openrc-nat` 10.5, and `iptables-services` 4.5.
 
 | Scenario | Shards | Status | Evidence |
 | --- | --- | --- | --- |
-| `boot_disable_removes_only_manyfw` | boot, console, nat, docker, docker-nft, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
-| `boot_enable_is_read_only` | boot, console, nat, docker, docker-nft, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `boot_disable_removes_only_manyfw` | boot, console, nat, docker, docker-nft, debian, fail2ban, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`, except `fail2ban` and `openrc-nat`, added after it: Pending |
+| `boot_enable_is_read_only` | boot, console, nat, docker, docker-nft, debian, fail2ban, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`, except `fail2ban` and `openrc-nat`, added after it: Pending |
+| `boot_encapsulated_route` | boot | Pending | no run yet |
 | `boot_input_destination_cidr_after_reboot` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_nat_restore_after_address_change` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_nat_restore_after_reboot` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
@@ -1709,10 +1760,13 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `docker_forward_default_after_reboot` | docker, docker-nft | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `docker_published_allow_after_reboot` | docker, docker-nft | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `docker_source_daemon_stop` | docker, docker-nft, debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `docker_source_dualstack_refilled_after_reboot` | docker | Pending | no run yet |
 | `docker_source_readdress_and_reuse` | docker, docker-nft, debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `docker_source_refilled_after_reboot` | docker, docker-nft | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `docker_source_replan_after_recreate` | docker, docker-nft, debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `docker_sync_busy_collection` | docker | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `fail2ban_default_action` | fail2ban | Pending | no run yet |
+| `fail2ban_iptables_action` | fail2ban | Pending | no run yet |
 | `lockout_confirm_controlmaster_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_confirm_local_hop_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_confirm_new_connection` | core, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
@@ -1732,41 +1786,47 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `lockout_override_old_session_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_plan_cut_refused` | core, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `lockout_simulator_dnat_diverted` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
-| `lockout_simulator_dnat_local` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed`; accepted without the override |
+| `lockout_simulator_dnat_local` | nat, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed`; accepted without the override; on `openrc-nat`, added after it: Pending |
 | `lockout_simulator_dnat_no_listener` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_simulator_multihomed` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
-| `lockout_simulator_redirect_port_kept` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
-| `lockout_simulator_redirect_port_moved` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_simulator_redirect_port_kept` | nat, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed`; on `openrc-nat`, added after it: Pending |
+| `lockout_simulator_redirect_port_moved` | nat, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed`; on `openrc-nat`, added after it: Pending |
 | `lockout_simulator_v1_pair` | nat, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `lockout_snapshot_failure_rolls_back` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_tampered_snapshot_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_timeout_rollback_restores_ssh` | core, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
-| `manager_apply_beside_manager` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `manager_apply_beside_manager` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `iptables-services`, added after it: Pending |
 | `manager_changed_after_apply` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
-| `manager_coexistence_survives_reboot` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; beside firewalld the restore waited for `RUNNING` |
-| `manager_disable_after_coexistence` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `manager_coexistence_survives_reboot` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; beside firewalld the restore waited for `RUNNING`; on `iptables-services`, added after it: Pending |
+| `manager_disable_after_coexistence` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `iptables-services`, added after it: Pending |
 | `manager_ipv6_allow_observed` | persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed`; observed: the dry run says `would_apply` (no saved IPv6 rules) |
 | `manager_ipv6_allow_refused` | ufw, firewalld | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_shadowed_allow_refused` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_unread_rule_refused` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_boot_ordering_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_disable_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
-| `manager_enable_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `manager_enable_without_policy` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `iptables-services`, added after it: Pending |
 | `manager_stock_image_foreign_cycle` | firewalld | Passed | [run 51693426249](#run-51693426249-bc0e849-passed), under the gate that requires `enable` to report the cycle: `restore_ordering_cycle`, exit 1. Its pass in run 51688354305 was under an older gate and proved nothing about the report |
 
 Not covered by this suite, and still open:
 
-- The lockout simulator on OpenRC beyond the v1 pair (the v2 NAT and
-  multi-homed cases run on Ubuntu only).
-- Real `iptables.service`/`ip6tables.service` units, from a distribution that
-  ships them. On Ubuntu 24.04 netfilter-persistent provides those names as
-  aliases of its own unit; the `persistent` shard replaces the aliases with
-  stand-ins, so the alias setup itself is not booted.
+- The lockout simulator on OpenRC beyond the v1 pair and `openrc-nat`'s three
+  cases, which have no result yet: the multi-homed, diverted-`dnat` and
+  no-listener cases run on Ubuntu only.
+- The netfilter-persistent aliases as booted: on Ubuntu 24.04 they are its own
+  unit, and the `persistent` shard replaces them with stand-ins.
+- Real `iptables.service`/`ip6tables.service` beyond `iptables-services`'s four
+  scenarios, and with no result yet: the package's default rules (a catch-all
+  REJECT, `-m state`), saved IPv6 rules, refusals, a later change of the rules,
+  RHEL 9 and other RHEL-family distributions.
 - Beside UFW, firewalld or netfilter-persistent: a rollback at the deadline, a
   lockout refusal and Docker beside those managers are not covered, nor are an
   early (at or before -300) foreign chain, a change between planning and Apply,
   a firewalld that does not reach `RUNNING`, or a restart of the manager after
   the restore (unit evidence only, where there is any).
+- fail2ban with another firewall manager or with Docker, its `allports` and
+  other ban actions, bans of IPv6 addresses, and a policy that allows a port no
+  jail watches.
 - netfilter-persistent with saved IPv6 rules: the guest saves none, so its IPv6
   observation says nothing of a host that has them.
 - A published port and the FORWARD default on Debian's native nftables backend.
@@ -1784,8 +1844,8 @@ Not covered by this suite, and still open:
   (`dnsmasq` and `dhclient`), not with `systemd-networkd`'s client or a
   provider's server.
 - Any real VPS or provider host: every run is in KVM guests.
-- Kernels other than the guests' (Ubuntu 24.04's, Debian 13's 6.12 and
-  Alpine's).
+- Kernels other than the guests' (Ubuntu 24.04's, Debian 13's 6.12,
+  AlmaLinux 10.2's and Alpine's).
 
 ### Run 51693426249 (bc0e849): passed
 

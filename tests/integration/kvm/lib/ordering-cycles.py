@@ -15,10 +15,11 @@ word for word.
 The second judges what `manyfw enable` said (exit STATUS, JSON REPORT) on a
 guest whose own units form an ordering cycle that ManyFW's units join: the
 caller has seen it in the boot before. The ordering graph has it at every boot,
-so `enable` must report it, or say it could not check, whatever job systemd
-happens to delete. BOOT_JOURNAL, the boot after, adds one rule: with a cycle
-through the restore or the supervisor there, a cycle between other units is not
-enough. Prints one finding per line, or fails.
+so `enable` must report it, whatever job systemd happens to delete. Its check is
+known to work on this guest, so one that could not run fails, and so does a job
+reported dropped for another reason. BOOT_JOURNAL, the boot after, adds one
+rule: with a cycle through the restore or the supervisor there, a cycle between
+other units is not enough. Prints one finding per line, or fails.
 """
 import json
 import re
@@ -110,7 +111,14 @@ def named(cycle):
 def judge_enable(status, report, boot):
     """What `enable` said; one line per finding, the verdict first."""
     notes = report.get("notes", [])
-    unchecked = any("ordering cycle check could not run" in note for note in notes)
+    dropped = report.get("restore_job_dropped")
+    if dropped is not None:
+        raise ValueError("restore_job_dropped: enable reports that systemd drops a job of "
+                         "ManyFW's for a reason other than a cycle (a finding), exit status "
+                         f"{status}: {json.dumps(dropped)}")
+    unchecked = [note for note in notes if "ordering cycle check could not run" in note]
+    if unchecked:
+        raise ValueError(f"enable_check_could_not_run: {unchecked[0]}")
     other = any("ordering cycle between other units" in note for note in notes)
     blocker = report.get("restore_ordering_cycle")
     through = [cycle for cycle in grouped(boot) if named(cycle) & REPORTABLE]
@@ -133,15 +141,12 @@ def judge_enable(status, report, boot):
     else:
         if status != 0:
             raise ValueError(f"enable exited {status} without reporting a cycle")
-        if not (other or unchecked):
+        if not other:
             raise ValueError("enable_missed_cycle: enable said nothing of an ordering cycle, and "
                              "this image's ordering graph has one"
                              + (f"; the next boot has one through ManyFW's units:\n{lines}"
                                 if through else ""))
-        if unchecked:
-            findings.append("enable: the ordering cycle check could not run"
-                            + (", and the boot had a cycle through ManyFW's units" if through else ""))
-        elif through:
+        if through:
             raise ValueError("enable_missed_cycle: enable said only a cycle between other units, "
                              f"and the next boot has one through ManyFW's units:\n{lines}")
         else:

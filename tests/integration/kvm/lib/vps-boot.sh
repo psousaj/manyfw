@@ -51,16 +51,17 @@ unit_time() {
 }
 
 # The unit that configured the network in this systemd guest: netplan's
-# systemd-networkd on the cloud images, or ifupdown's networking.service.
+# systemd-networkd on the cloud images, ifupdown's networking.service, or
+# NetworkManager on the RHEL family.
 network_unit() {
     local unit
-    for unit in systemd-networkd.service networking.service; do
+    for unit in systemd-networkd.service networking.service NetworkManager.service; do
         if groot systemctl is-active --quiet "$unit"; then
             printf '%s\n' "$unit"
             return 0
         fi
     done
-    die 'neither systemd-networkd nor networking.service is active: which unit configures the network is unknown'
+    die 'none of systemd-networkd, networking.service and NetworkManager is active: which unit configures the network is unknown'
 }
 
 # The restore finished before networking was configured.
@@ -197,6 +198,7 @@ manager_services() {
         ufw) echo ufw.service ;;
         firewalld) echo firewalld.service ;;
         iptables-persistent) echo netfilter-persistent.service iptables.service ip6tables.service ;;
+        iptables-services) echo iptables.service ip6tables.service ;;
     esac
 }
 
@@ -555,4 +557,90 @@ scenario_boot_disable_removes_only_manyfw() {
     confirm_baseline
     foreign_begin
     expect_disable_removes_only_manyfw
+}
+
+# --- an encapsulated route ---------------------------------------------------
+
+# A route that encapsulates can make this host consume packets of a prefix that
+# is not local, so the delivery of that prefix is undecided (SECURITY): the
+# planner refuses a plan over such routes, and a foreign drop requiring an
+# address in the prefix stays a possible conflict, which `status` cannot judge.
+# The route is to a documentation prefix (TEST-NET-2) through a tunnel device
+# of its own; no route the harness uses changes.
+encap_route_add() {
+    groot sh -c 'set -e
+ip link add mfw-encap type vxlan external dstport 4789
+ip link set mfw-encap up
+ip route add 198.51.100.0/24 encap ip id 100 dst 192.0.2.1 dev mfw-encap' \
+        || die 'test bed: cannot add the encapsulated route'
+    groot ip -d route show 198.51.100.0/24 >"$scenario_dir/encap-route.txt" \
+        || die 'cannot read the route'
+    grep -q 'encap ip' "$scenario_dir/encap-route.txt" \
+        || die "test bed: the route is not encapsulated: $(cat "$scenario_dir/encap-route.txt")"
+}
+
+scenario_boot_encapsulated_route() {
+    local detail diagnostic phase needle
+    confirm_baseline
+    foreign_begin
+    # A drop for one address of the prefix, which this host does not hold.
+    groot sh -c 'set -e
+/usr/sbin/nft add table inet vps_encap
+/usr/sbin/nft add chain inet vps_encap input "{ type filter hook input priority 0 ; policy accept ; }"
+/usr/sbin/nft add rule inet vps_encap input ip daddr 198.51.100.5 tcp dport 22 counter drop' \
+        || die 'test bed: cannot add the foreign drop'
+    status control
+    expect_status conflicts.state clear
+    expect_status overall healthy
+    ok 'without the route a foreign drop for an address this host does not hold is disjoint from the SSH allow'
+
+    encap_route_add
+    status encapsulated
+    [[ "$STATUS_RC" != 0 ]] || die 'status exits 0 when it cannot tell whether Apply would admit the plan'
+    expect_status conflicts.state unknown
+    expect_status overall unknown
+    detail=$(json_get "$STATUS_FILE" conflicts.details)
+    [[ "$detail" == *'cannot be told'* && "$detail" == *'198.51.100.0/24'* ]] \
+        || die "status does not say that the prefix cannot be told: $detail"
+    note "status conflicts: unknown $detail"
+    ok 'with the route the prefix is undecided, and status says it cannot be told'
+    vm_ssh true || die 'the harness source cannot open a new SSH connection'
+
+    # The route alone: the planner's refusal, and what status says of it.
+    groot /usr/sbin/nft delete table inet vps_encap || die 'cannot delete the foreign drop'
+    status route-only
+    note "status with the route and no foreign drop: overall $(json_get "$STATUS_FILE" overall), conflicts $(json_get "$STATUS_FILE" conflicts.state)"
+    ruleset_bytes "$scenario_dir/ruleset-before.nft"
+    records_listing "$scenario_dir/records-before.txt"
+    for phase in dry apply; do
+        session "$phase" baseline 60
+        fetch_session "$phase"
+        [[ "$(session_rc "$phase" "$phase")" =~ ^[1-9][0-9]*$ ]] \
+            || die "$phase was not refused: status $(session_rc "$phase" "$phase")"
+        diagnostic=$(refusal_diagnostic "$scenario_dir/$phase-$phase.err") \
+            || die "$phase left no refusal: $(tail -1 "$scenario_dir/$phase-$phase.err" 2>/dev/null)"
+        for needle in 'planner refused:' 'host routes observation is incomplete or unavailable' \
+            '198.51.100.0/24'; do
+            [[ "$diagnostic" == *"$needle"* ]] || die "$phase: the refusal does not say '$needle': $diagnostic"
+        done
+        note "$phase diagnostic: $diagnostic"
+    done
+    no_pending_transaction || die 'the refused Apply left a transaction pending'
+    records_listing "$scenario_dir/records-after.txt"
+    cmp -s "$scenario_dir/records-before.txt" "$scenario_dir/records-after.txt" \
+        || die 'the refused Apply left a transaction or arm record'
+    ruleset_bytes "$scenario_dir/ruleset-after.nft"
+    cmp -s "$scenario_dir/ruleset-before.nft" "$scenario_dir/ruleset-after.nft" \
+        || die 'the refused Apply changed the ruleset'
+    ok 'the planner refuses the dry run and Apply over the route, naming it, and nothing changes'
+
+    groot ip link delete mfw-encap || die 'cannot delete the encapsulated route'
+    expect_healthy removed
+    session dry baseline 60
+    fetch_session removed
+    [[ "$(session_rc removed dry)" == 0 \
+        && "$(json_get "$scenario_dir/removed-dry.json" status)" == would_apply ]] \
+        || die "the dry run still refuses without the route: $(tail -1 "$scenario_dir/removed-dry.err" 2>/dev/null)"
+    vm_ssh true || die 'the harness source cannot open a new SSH connection'
+    ok 'without the route status is healthy, the same policy would apply, and SSH works'
 }

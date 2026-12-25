@@ -46,6 +46,8 @@ if [[ "$platform" == alpine ]]; then
     PRIV=doas
 elif [[ "$platform" == debian ]]; then
     export MANYFW_VM_DISK_NAME=debian-overlay.qcow2
+elif [[ "$platform" == alma ]]; then
+    export MANYFW_VM_DISK_NAME=alma-overlay.qcow2
 fi
 # shellcheck source=../lib/vm-lib.sh
 source "$LIB/vm-lib.sh"
@@ -61,6 +63,8 @@ source "$LIB/vps-docker.sh"
 source "$LIB/vps-nat.sh"
 # shellcheck source=../lib/vps-manager.sh
 source "$LIB/vps-manager.sh"
+# shellcheck source=../lib/vps-fail2ban.sh
+source "$LIB/vps-fail2ban.sh"
 
 export MANYFW_VM_SSH_CONNECT_TIMEOUT=${MANYFW_VM_SSH_CONNECT_TIMEOUT:-$(scaled 5)}
 export TMPDIR=${TMPDIR:-"$VM_ROOT/tmp"}
@@ -96,6 +100,9 @@ finish() {
                 >"$evidence/guest-journal.txt" 2>&1
         else
             vm_ssh_bounded 60 sudo journalctl --no-pager >"$evidence/guest-journal.txt" 2>&1
+            # What SELinux denied, if anything; gates nothing.
+            [[ "$platform" != alma ]] \
+                || vm_ssh_bounded 60 sudo ausearch -m avc -ts boot >"$evidence/selinux-denials.txt" 2>&1
         fi
         if bash "$KVM_DIR/vm-down.sh" >"$evidence/vm-down.log" 2>&1 \
             && grep -q 'Stopped and removed disposable guest state.' "$evidence/vm-down.log"; then
@@ -153,7 +160,15 @@ provision_ubuntu() {
             ;;
         firewalld) provision_firewalld ;;
         iptables-persistent) provision_iptables_persistent ;;
+        fail2ban) provision_fail2ban ;;
     esac
+}
+
+# The distribution's fail2ban and its sshd jail. Each scenario configures and
+# starts it (lib/vps-fail2ban.sh).
+provision_fail2ban() {
+    vm_apt install -y fail2ban
+    vm_ssh sudo systemctl disable --now fail2ban
 }
 
 # firewalld, then a boot without the stock image's ordering cycle (see
@@ -169,6 +184,7 @@ provision_firewalld() {
     expect_no_ordering_cycle "$evidence/settled-boot-journal.txt"
     groot systemctl is-active --quiet firewalld.service \
         || die 'firewalld did not start on the boot with cloud-init disabled'
+    record_systemd_state "$evidence/settled"
 }
 
 provision_docker_nftables() {
@@ -245,6 +261,38 @@ done' >"$evidence/iptables-frontends.txt" \
         || die 'the Alpine guest has an iptables frontend, so the shard would not exercise the nft-only case'
 }
 
+# AlmaLinux 10 with SELinux enforcing and the distribution's own
+# iptables.service and ip6tables.service (iptables-nft-services). Their saved
+# rules are the `persistent` shard's: two ACCEPT/DROP rules under an ACCEPT
+# policy and none for IPv6, in place of the package's catch-all REJECT. A
+# drop-in slows both units, so that a restore not ordered after them would
+# finish first.
+provision_alma() {
+    start_alma_guest "$run_id"
+    vm_ssh sudo dnf install -y iptables-nft-services iproute nftables python3
+    [[ "$(vm_ssh /usr/sbin/getenforce)" == Enforcing ]] \
+        || die 'SELinux is not enforcing on the AlmaLinux guest'
+    vm_ssh sudo sh -c 'set -e
+if systemctl cat firewalld.service >/dev/null 2>&1; then systemctl disable --now firewalld; fi
+systemctl enable --now iptables.service ip6tables.service
+iptables -F
+ip6tables -F
+iptables -A INPUT -p tcp --dport '"$MANAGER_PORT"' -j ACCEPT
+iptables -A INPUT -p tcp --dport '"$DROPPED_PORT"' -j DROP
+iptables-save >/etc/sysconfig/iptables
+ip6tables-save >/etc/sysconfig/ip6tables
+for name in iptables ip6tables; do
+    mkdir -p /etc/systemd/system/$name.service.d
+    printf "%s\n" "[Service]" "ExecStartPre=/bin/sleep 3" >/etc/systemd/system/$name.service.d/mfw-vps.conf
+done
+systemctl daemon-reload
+systemctl restart iptables.service ip6tables.service
+for name in iptables ip6tables; do
+    systemctl is-active --quiet $name.service
+    [ "$(systemctl show --value -p FragmentPath $name.service)" = /usr/lib/systemd/system/$name.service ]
+done'
+}
+
 # The binary as an operator installs it, the harness helpers, the second SSH
 # key, and the state that must be there again after every boot.
 install_candidate() {
@@ -278,6 +326,8 @@ depend() {
 }
 start() {
 	ebegin "Loading the harness foreign table"
+	# A confirmed dnat of the harness's SSH needs its address at every boot.
+	[ ! -e /etc/mfw-vps/dnat-address ] || sh /usr/local/lib/mfw-vps/vps-boot-state.sh net
 	sh /usr/local/lib/mfw-vps/vps-boot-state.sh foreign
 	eend $?
 }
@@ -343,6 +393,8 @@ pkill -f "vps-listen[.]py"
 ip netns delete vpsv1 2>/dev/null
 ip link delete mfw-v1 2>/dev/null
 ip link delete mfw-pad 2>/dev/null
+ip link delete mfw-encap 2>/dev/null
+/usr/sbin/nft delete table inet vps_encap 2>/dev/null
 if [ -e /etc/sysctl.d/99-mfw-vps-nat.conf ]; then
     rm -f /etc/sysctl.d/99-mfw-vps-nat.conf
     sysctl -qw net.ipv4.ip_forward=0
@@ -352,6 +404,10 @@ if [ -e /run/mfw-vps/console.sh ]; then
     passwd -l root >/dev/null
     systemctl restart getty@tty1.service
     systemctl stop serial-getty@hvc0.service
+fi
+if [ -e /etc/fail2ban/jail.d/zz-mfw-vps.conf ]; then
+    systemctl disable --now fail2ban
+    rm -f /etc/fail2ban/jail.d/zz-mfw-vps.conf /var/lib/fail2ban/fail2ban.sqlite3
 fi
 if [ -e /etc/nftables.conf.vps-orig ]; then
     systemctl disable nftables.service

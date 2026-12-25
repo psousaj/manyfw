@@ -19,7 +19,7 @@ manager_input_chain() {
     case $manager in
         ufw) echo 'ufw: filter/INPUT' ;;
         firewalld) echo 'firewalld: firewalld/filter_INPUT' ;;
-        iptables-persistent) echo 'iptables: filter/INPUT' ;;
+        iptables-persistent | iptables-services) echo 'iptables: filter/INPUT' ;;
         *) return 1 ;;
     esac
 }
@@ -34,6 +34,14 @@ manager_input_chain() {
 # to have a boot without that cycle; the last scenario enables it again.
 disable_cloud_init() {
     groot touch /etc/cloud/cloud-init.disabled || die 'cannot disable cloud-init'
+}
+
+# record_systemd_state PREFIX: what systemd answers for firewalld's state and
+# job and for its unit search path, raw. Recorded, never judged.
+record_systemd_state() {
+    groot systemctl show --property=ActiveState --property=Job firewalld.service \
+        >"$1-firewalld-state.txt" 2>&1 || true
+    groot systemctl show --property=UnitPath >"$1-unit-path.txt" 2>&1 || true
 }
 
 # The cycle reports of the systemd boot journal FILE, one per line.
@@ -448,6 +456,7 @@ scenario_manager_stock_image_foreign_cycle() {
     fi
     # systemd may have deleted it on that boot; the comparison needs its rules.
     groot systemctl start firewalld.service || die 'cannot start firewalld'
+    record_systemd_state "$scenario_dir/pre-enable"
     foreign_begin reboot
     groot manyfw enable >"$scenario_dir/enable.json" 2>"$scenario_dir/enable.err" || enable_rc=$?
     note "enable exited $enable_rc: $(cat "$scenario_dir/enable.json")"

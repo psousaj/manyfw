@@ -46,9 +46,12 @@ enable_docker_live_restore() {
         || die "Docker's live-restore did not take effect"
 }
 
+# vps_network NAME SUBNET BRIDGE [docker network create arguments...]
 vps_network() {
-    groot docker network create --label mfw-vps --subnet "$2" \
-        -o "com.docker.network.bridge.name=$3" "$1" >/dev/null
+    local name=$1 subnet=$2 bridge=$3
+    shift 3
+    groot docker network create --label mfw-vps --subnet "$subnet" \
+        -o "com.docker.network.bridge.name=$bridge" "$@" "$name" >/dev/null
 }
 vps_container() {
     # vps_container NAME NETWORK ADDRESS SERVICE_ID [docker run arguments...]
@@ -252,11 +255,12 @@ docker_sync_journal() {
 
 # vps-src (the planned identity) and vps-other (another network), a host
 # listener on the source network's gateway, and the confirmed source policy
-# with docker-sync covering it. Sets APPLY_ID.
+# with docker-sync covering it. Arguments go to the creation of vps-src's
+# network. Sets APPLY_ID.
 confirm_source_policy() {
     docker_clean
     reset_manyfw
-    vps_network vpssrc 172.31.91.0/24 mfw-vps1
+    vps_network vpssrc 172.31.91.0/24 mfw-vps1 "$@"
     vps_network vpsother 172.31.92.0/24 mfw-vps2
     vps_container vps-src vpssrc 172.31.91.10 vps-src python:3.12-alpine sleep 86400
     vps_container vps-other vpsother 172.31.92.10 vps-other python:3.12-alpine sleep 86400
@@ -297,6 +301,19 @@ observe_default_bridge() {
     note "default bridge network ID at $1: $id"
 }
 
+# status names the re-correlation of the source bridge to its new ifindex.
+expect_recorrelation() {
+    status recorrelated
+    python3 -I -c 'import json,re,sys
+pattern = re.compile(rf"ifindex {sys.argv[2]} -> {sys.argv[3]}(?!\d)")
+details = json.load(open(sys.argv[1]))["docker_sync"].get("details", [])
+sys.exit(0 if any("re-correlated after a reboot" in line and pattern.search(line)
+                  for line in details) else 1)' \
+        "$STATUS_FILE" "$IFINDEX_BEFORE" "$IFINDEX_AFTER" \
+        || die "status names no re-correlation of ifindex $IFINDEX_BEFORE -> $IFINDEX_AFTER: $(cat "$STATUS_FILE")"
+    ok "status reports the re-correlation ifindex $IFINDEX_BEFORE -> $IFINDEX_AFTER"
+}
+
 # The documented behaviour after a boot with an unchanged network (same ID,
 # name, subnets and bridge): the plan is re-correlated to the new ifindex.
 scenario_docker_source_refilled_after_reboot() {
@@ -323,15 +340,7 @@ scenario_docker_source_refilled_after_reboot() {
     # No new plan. Docker may still be bringing bridges up, so this is polled.
     wait_until 90 'docker-sync to be healthy without a new plan' docker_sync_state healthy
     ok 'docker-sync is healthy after a changed bridge ifindex, with no new plan'
-    status recorrelated
-    python3 -I -c 'import json,re,sys
-pattern = re.compile(rf"ifindex {sys.argv[2]} -> {sys.argv[3]}(?!\d)")
-details = json.load(open(sys.argv[1]))["docker_sync"].get("details", [])
-sys.exit(0 if any("re-correlated after a reboot" in line and pattern.search(line)
-                  for line in details) else 1)' \
-        "$STATUS_FILE" "$IFINDEX_BEFORE" "$IFINDEX_AFTER" \
-        || die "status names no re-correlation of ifindex $IFINDEX_BEFORE -> $IFINDEX_AFTER: $(cat "$STATUS_FILE")"
-    ok "status reports the re-correlation ifindex $IFINDEX_BEFORE -> $IFINDEX_AFTER"
+    expect_recorrelation
     wait_until 60 'the source set to hold the container address again' source_sets_hold 172.31.91.10
     wait_until 30 'the source container to reach the host again' \
         container_connects vps-src 172.31.91.1 18101
@@ -347,6 +356,51 @@ sys.exit(0 if any("re-correlated after a reboot" in line and pattern.search(line
 }
 
 # The network is closed: no element, no traffic, and status says why.
+# A source network with an IPv4 and an IPv6 subnet under rules of IPv4 only:
+# the plan's family is proven after a reboot and the set refills, with no new
+# plan (SECURITY, `docker:` source bridges after a reboot).
+SOURCE_SUBNET6=fd00:6d66:7791::/64
+dualstack_identity() {
+    groot docker network inspect vpssrc --format \
+        '{{.Id}} {{.Name}} {{index .Options "com.docker.network.bridge.name"}} {{range .IPAM.Config}}{{.Subnet}} {{.Gateway}} {{end}}'
+}
+scenario_docker_source_dualstack_refilled_after_reboot() {
+    local identity address
+    confirm_source_policy --ipv6 --subnet "$SOURCE_SUBNET6"
+    address=$(groot docker inspect vps-src \
+        --format '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}')
+    [[ "$address" == fd00:6d66:7791:* ]] \
+        || die "test bed: the source container has no address of the IPv6 subnet: '$address'"
+    identity=$(dualstack_identity)
+    [[ "$identity" == *"$SOURCE_SUBNET6"* ]] || die "test bed: the network is not dual-stack: $identity"
+    groot ip -6 -o address show dev mfw-vps1 scope global >"$scenario_dir/bridge-ipv6.txt"
+    grep -q 'fd00:6d66:7791:' "$scenario_dir/bridge-ipv6.txt" \
+        || die 'test bed: the bridge holds no address of the IPv6 subnet'
+    note "source sets before the reboot: $(source_set_elements | tr '\n' ' ')"
+    wait_until 30 'the source container to reach the host under the policy' \
+        container_connects vps-src 172.31.91.1 18101
+    expect_container_denied vps-other 172.31.91.1 18101
+    ok 'a dual-stack source network is admitted under an IPv4 rule'
+    foreign_begin reboot
+    reboot_with_shifted_ifindex
+    [[ "$(dualstack_identity)" == "$identity" ]] \
+        || die 'precondition: the source network is not the one the plan saw'
+    expect_boot_restored
+    start_listener 18101
+    wait_until 90 'docker-sync to be healthy without a new plan' docker_sync_state healthy
+    wait_until 60 'the source set to hold the container address again' source_sets_hold 172.31.91.10
+    wait_until 30 'the source container to reach the host again' \
+        container_connects vps-src 172.31.91.1 18101
+    expect_container_denied vps-other 172.31.91.1 18101
+    ok 'the set refilled after the reboot, and another network stays denied'
+    note "source sets after the reboot: $(source_set_elements | tr '\n' ' ')"
+    expect_recorrelation
+    expect_healthy refilled
+    [[ "$(json_get "$STATUS_FILE" confirmed_plan.transaction_id)" == "$APPLY_ID" ]] \
+        || die 'the confirmed plan is not the one made before the reboot'
+    ok 'status is healthy on the plan made before the reboot: no new plan'
+}
+
 expect_source_closed() {
     local _
     wait_until 60 'status to require a new plan' docker_sync_state docker_source_replan_required

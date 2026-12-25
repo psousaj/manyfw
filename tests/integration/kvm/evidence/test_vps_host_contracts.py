@@ -100,13 +100,15 @@ class PlanTests(unittest.TestCase):
     def test_every_shard_is_well_formed(self):
         self.assertEqual(plan.shard_names(),
                          ["core", "boot", "console", "nat", "docker", "docker-nft", "debian",
-                          "ufw", "firewalld", "persistent", "openrc"])
+                          "ufw", "firewalld", "persistent", "iptables-services", "fail2ban",
+                          "openrc", "openrc-nat"])
         for name, entry in plan.SHARDS.items():
             with self.subTest(name):
                 self.assertEqual(len(entry["scenarios"]), len(set(entry["scenarios"])))
-                self.assertIn(entry["platform"], ("ubuntu", "debian", "alpine"))
+                self.assertIn(entry["platform"], ("ubuntu", "debian", "alma", "alpine"))
                 self.assertIn(entry["manager"], ("none", "docker", "docker-nftables", "ufw",
-                                                 "firewalld", "iptables-persistent"))
+                                                 "firewalld", "iptables-persistent",
+                                                 "fail2ban", "iptables-services"))
                 # `core` is the lockout shard; every other one runs the lifecycle.
                 if name in MANAGER_SHARDS:
                     # The stock-image scenario is last: it undoes what made the
@@ -127,6 +129,13 @@ class PlanTests(unittest.TestCase):
                         "manager_disable_after_coexistence",
                         ipv6,
                         *extra,
+                    ))
+                elif name == "iptables-services":
+                    self.assertEqual(entry["scenarios"], (
+                        "manager_enable_without_policy",
+                        "manager_apply_beside_manager",
+                        "manager_coexistence_survives_reboot",
+                        "manager_disable_after_coexistence",
                     ))
                 elif name != "core":
                     self.assertIn("boot_enable_is_read_only", entry["scenarios"])
@@ -614,6 +623,13 @@ release_dnat_address
         self.assertIn("[ -e /etc/mfw-vps/dnat-address ] || ip link delete mfw-addr", body)
         self.assertIn("release_dnat_address || exit 3", body)
 
+    def test_the_openrc_boot_service_recreates_the_address_too(self):
+        # Cut by hand: the init script's own `}` ends `shell_function` early.
+        suite = SUITE_PATH.read_text(encoding="utf-8")
+        service = suite[suite.index("#!/sbin/openrc-run"):suite.index("\nGUEST\n")]
+        self.assertIn("[ ! -e /etc/mfw-vps/dnat-address ] || "
+                      "sh /usr/local/lib/mfw-vps/vps-boot-state.sh net", service)
+
     def test_the_address_returns_at_boot_while_the_scenario_needs_it(self):
         scenario = scenario_bodies()["lockout_simulator_dnat_local"]
         self.assertLess(scenario.index("/etc/mfw-vps/dnat-address"),
@@ -740,6 +756,58 @@ class ProvisioningTests(unittest.TestCase):
         self.assertFalse([c for c in calls
                           if c.startswith(("enable", "reenable")) and "netfilter" in c], calls)
 
+class AlmaProvisioningTests(unittest.TestCase):
+    def test_the_real_units_load_the_saved_rules_and_stay_the_packaged_ones(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            etc, log = base / "etc", base / "log"
+            (etc / "sysconfig").mkdir(parents=True)
+            sent = base / "script"
+            result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
+{shell_function(SUITE_PATH, 'provision_alma')}
+run_id=test
+start_alma_guest() {{ :; }}
+vm_ssh() {{
+    case "$*" in */usr/sbin/getenforce) echo "${{ENFORCE:-Enforcing}}" ;; esac
+    local argument
+    for argument; do [[ $argument != *$'\\n'* ]] || printf '%s\\n' "$argument" >>{sent}; done
+}}
+provision_alma
+ENFORCE=Permissive
+(provision_alma) && exit 9
+true
+""")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("SELinux is not enforcing", result.stderr)
+            script = sent.read_text()
+            path = stub_path(directory, {
+                "iptables": f'echo "iptables $*" >>{log}',
+                "ip6tables": f'echo "ip6tables $*" >>{log}',
+                "iptables-save": "echo saved4",
+                "ip6tables-save": "echo saved6",
+                "systemctl": f'echo "systemctl $*" >>{log}\ncase "$*" in '
+                             '"show --value -p FragmentPath "*) '
+                             'eval "u=\\${$#}"; echo "/usr/lib/systemd/system/$u" ;; '
+                             '"cat firewalld.service") exit 1 ;; esac',
+            }, real=("mkdir",))
+            run = subprocess.run(
+                ["/bin/sh", "-c", script.replace("/etc/", f"{etc}/")],
+                capture_output=True, text=True, check=False, env={"PATH": path})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual((etc / "sysconfig" / "iptables").read_text(), "saved4\n")
+            self.assertEqual((etc / "sysconfig" / "ip6tables").read_text(), "saved6\n")
+            for name in ("iptables", "ip6tables"):
+                drop_in = etc / "systemd" / "system" / f"{name}.service.d" / "mfw-vps.conf"
+                self.assertIn("ExecStartPre=/bin/sleep 3", drop_in.read_text())
+                self.assertFalse((etc / "systemd" / "system" / f"{name}.service").exists())
+            calls = log.read_text().splitlines()
+        self.assertNotIn("systemctl disable --now firewalld", calls)
+        self.assertLess(calls.index("iptables -F"),
+                        calls.index("iptables -A INPUT -p tcp --dport 18080 -j ACCEPT"))
+        self.assertIn("iptables -A INPUT -p tcp --dport 18081 -j DROP", calls)
+        self.assertIn("systemctl restart iptables.service ip6tables.service", calls)
+
+
 class AlpineProvisioningTests(unittest.TestCase):
     def test_alpine_is_proven_to_have_no_iptables_frontend(self):
         script = guest_scripts("provision_alpine")
@@ -755,6 +823,67 @@ class AlpineProvisioningTests(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, not present, result.stdout)
                 self.assertIn(f"{present[0]}: present" if present else "iptables-save: absent",
                               result.stdout)
+
+
+class ForeignInputTests(unittest.TestCase):
+    """lib/nft-input.py: what the fail2ban scenarios read of the real ruleset."""
+
+    listing = {"nftables": [
+        {"metainfo": {"version": "1"}},
+        {"table": {"family": "inet", "name": "manyfw"}},
+        {"chain": {"family": "inet", "table": "manyfw", "name": "input", "hook": "input",
+                   "prio": -300, "policy": "drop"}},
+        {"rule": {"family": "inet", "table": "manyfw", "chain": "input",
+                  "expr": [{"match": {"right": "198.51.100.1"}}]}},
+        {"table": {"family": "inet", "name": "f2b-table"}},
+        {"chain": {"family": "inet", "table": "f2b-table", "name": "f2b-chain",
+                   "hook": "input", "prio": -1, "policy": "accept"}},
+        {"set": {"family": "inet", "table": "f2b-table", "name": "addr-set-sshd",
+                 "elem": ["203.0.113.9"]}},
+        {"rule": {"family": "ip", "table": "filter", "chain": "f2b-sshd",
+                  "expr": [{"match": {"right": "203.0.113.10"}}, {"reject": None}]}},
+    ]}
+
+    def run_tool(self, *arguments, listing=None):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "listing.json"
+            path.write_text(json.dumps(listing or self.listing))
+            return subprocess.run(
+                [sys.executable, "-I", str(KVM / "lib" / "nft-input.py"), *arguments, str(path)],
+                capture_output=True, text=True, check=False)
+
+    def test_only_foreign_input_base_chains_are_named(self):
+        result = self.run_tool("chains")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout,
+                         "inet f2b-table f2b-chain priority -1 policy accept\n")
+
+    def test_a_ban_is_found_in_a_set_or_a_rule_and_never_in_manyfws_table(self):
+        for address, status in (("203.0.113.9", 0), ("203.0.113.10", 0),
+                                ("198.51.100.1", 1), ("203.0.113.1", 1)):
+            with self.subTest(address):
+                self.assertEqual(self.run_tool("holds", address).returncode, status)
+
+    def test_an_unreadable_listing_is_no_answer(self):
+        self.assertNotIn(self.run_tool("holds", "203.0.113.9", listing={"x": 1}).returncode, (0, 2))
+
+
+class Fail2banRefusalTests(unittest.TestCase):
+    def test_only_a_documented_refusal_is_accepted(self):
+        for diagnostic, passes in (
+            ("planner refused: allow rule vps-anywhere may conflict with inet/f2b-table", True),
+            ("planner refused: the foreign ruleset holds statements this analysis cannot read (x)",
+             True),
+            ("planner refused: allow rule other conflicts with inet/f2b-table", False),
+            ("planner refused: allow rule vps-anywhere conflicts with x; Ownership { x }", False),
+            ("planner refused: docker is absent", False),
+        ):
+            with self.subTest(diagnostic):
+                result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
+source {KVM / 'lib' / 'vps-fail2ban.sh'}
+fail2ban_refusal '{diagnostic}' vps-anywhere
+""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
 
 
 class DiagnosticsTests(unittest.TestCase):
@@ -1133,6 +1262,10 @@ scenario_manager_stock_image_foreign_cycle
         silent = noted()
         other = noted(OTHER_NOTE)
         unchecked = noted("the boot ordering cycle check could not run (unit-paths: no answer)")
+        job_dropped = {"enable": {"status": "enabled_restore_blocked", "notes": [],
+                                  "restore_job_dropped": {"state": "restore_job_dropped",
+                                                          "jobs": ["manyfw-restore.service/start"],
+                                                          "details": []}}, "enable_rc": 1}
         absent = "the boot transaction does not include manyfw-restore.service: it will not run at boot"
         ran = (("no_confirmed_plan", "after"), "no_confirmed_plan")
         dropped = (("pending_next_boot", "enabled"), "not_run_this_boot")
@@ -1164,9 +1297,11 @@ scenario_manager_stock_image_foreign_cycle
              "enable reported a cycle between other units"),
             ("other units and the restore's absence", QUIET_LINE, ran, noted(OTHER_NOTE, absent),
              True, "does not include manyfw-restore.service (recorded)"),
-            ("could not run", CYCLE_LINE, ran, unchecked, True, "check could not run"),
-            ("could not run, ours after", missed, ran, unchecked, True,
-             "the boot had a cycle through ManyFW's units"),
+            ("could not run", CYCLE_LINE, ran, unchecked, False, "enable_check_could_not_run"),
+            ("could not run, ours after", missed, ran, unchecked, False,
+             "enable_check_could_not_run"),
+            ("a dropped job", QUIET_LINE, ran, job_dropped, False,
+             "restore_job_dropped: enable reports"),
             ("other units, ours after", missed, ran, other, False,
              "said only a cycle between other units"),
             ("other units, the supervisor after", recovery, ran, other, False,
@@ -1196,10 +1331,11 @@ scenario_manager_stock_image_foreign_cycle
 
 
 class EnableReportTests(unittest.TestCase):
-    def check(self, report):
+    def check(self, report, systemd=True):
         with tempfile.TemporaryDirectory() as directory:
             pathlib.Path(directory, "report").write_text(json.dumps(report))
             result = bash(f"""scenario_dir={directory}
+systemd_guest() {{ {'true' if systemd else 'false'}; }}
 expect_no_enable_cycle {directory}/report
 """)
             details = pathlib.Path(directory, "details.txt")
@@ -1207,12 +1343,21 @@ expect_no_enable_cycle {directory}/report
 
     def test_a_guest_without_a_foreign_cycle_must_report_none(self):
         self.assertEqual(self.check({"status": "enabled", "notes": ["x"]}), (True, ""))
-        for note in ("the boot ordering cycle check could not run (no systemd-analyze)", OTHER_NOTE):
-            with self.subTest(note):
-                passed, details = self.check({"status": "enabled", "notes": [note]})
-                self.assertTrue(passed)
-                self.assertIn(note, details)
+        passed, details = self.check({"status": "enabled", "notes": [OTHER_NOTE]})
+        self.assertTrue(passed)
+        self.assertIn(OTHER_NOTE, details)
         self.assertFalse(self.check(REPORTED_CYCLE)[0])
+        self.assertFalse(self.check({"status": "enabled_restore_blocked", "notes": [],
+                                     "restore_job_dropped": {"jobs": []}})[0])
+        absent = "the boot transaction does not include manyfw-restore.service"
+        for note in (f"`x`: {absent}: it will not run at boot", f"in 1 of 3 runs {absent}"):
+            with self.subTest(note):
+                self.assertFalse(self.check({"status": "enabled", "notes": [note]})[0])
+        unchecked = "the boot ordering cycle check could not run (no systemd-analyze)"
+        report = {"status": "enabled", "notes": [unchecked]}
+        self.assertFalse(self.check(report)[0])
+        # OpenRC runs no check.
+        self.assertTrue(self.check(report, systemd=False)[0])
 
 
 class Dhcpv6ProbeTests(unittest.TestCase):
@@ -1842,6 +1987,30 @@ class KeyboardTests(unittest.TestCase):
 
 
 class ImageTests(unittest.TestCase):
+    def test_the_alma_image_is_a_dated_vault_build_that_the_cache_holds(self):
+        text = (KVM / "lib" / "images.env").read_text(encoding="utf-8")
+        build = "https://vault.almalinux.org/10.2/cloud/x86_64/images"
+        name = "AlmaLinux-10-GenericCloud-10.2-20261109.0.x86_64.qcow2"
+        for line in (
+            f"ALMA_IMAGE={name}",
+            f"ALMA_URL={build}/{name}",
+            f"ALMA_SUMS_URL={build}/CHECKSUM",
+            "ALMA_SHA256=0c3261d2b2d6ac47b4786bb4f0e96706b885caad760e653aac11276de283f3e3",
+        ):
+            self.assertIn(line + "\n", text)
+        self.assertIn("ensure_alma_image",
+                      (KVM / "fetch-images.sh").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as directory:
+            images = pathlib.Path(directory) / "images"
+            images.mkdir()
+            (images / name).write_text("not it")
+            result = subprocess.run(
+                ["bash", "-c", f"source {KVM / 'lib' / 'vm-lib.sh'}; ensure_alma_image"],
+                capture_output=True, text=True, check=False, timeout=30,
+                env={"PATH": "/usr/bin:/bin", "MANYFW_VM_ROOT": directory})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not match its pinned SHA-256", result.stderr)
+
     def test_the_debian_image_is_the_pinned_one(self):
         text = (KVM / "lib" / "images.env").read_text(encoding="utf-8")
         build = "https://cloud.debian.org/images/cloud/trixie/20261217-2695"
