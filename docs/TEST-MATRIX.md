@@ -1646,6 +1646,23 @@ provisioning), which branch ran and whether firewalld started. With no confirmed
 the overall status is `no_confirmed_plan` in both branches, so only the
 `boot_restore` item tells them apart.
 
+The job deleted to break that cycle can also be one SSH needs, so that a boot
+brings no SSH (run 51732705301: `ssh.socket`). Only this scenario's two resets
+allow that, and only when the serial log of that boot alone shows systemd
+deleting `ssh.socket`, `ssh.service`, `systemd-networkd.service` or `.socket`,
+`systemd-user-sessions.service`, `sockets.target`, `basic.target` or
+`sysinit.target` to break an ordering cycle. The boot is recorded as
+`boot_without_ssh_after_cycle`, with the jobs, the ManyFW units on that cycle and
+whether it closes through `firewalld.service`, and the guest is reset again, four
+boots in all at most. Any other boot without SSH fails as for every reboot, as
+does a fourth such boot. After `enable` each such boot is judged like the next
+boot above, so one `enable` did not report fails as `enable_missed_cycle`. The
+scenario judges the first boot that answers; a `boot-restore.json` of a boot
+without SSH, whose restore ran, is accepted beside a restore deleted on the
+judged one. At CI's time scale 3 a boot without SSH is given up after 240 s
+(any other after the usual 450 s), which adds at most 30 minutes to the shard's
+job of 60.
+
 `boot_encapsulated_route` adds a foreign INPUT drop for `198.51.100.5` port 22
 beside a confirmed SSH allow (`status` must stay `healthy`: this host does not
 hold that address), then `ip route add 198.51.100.0/24 encap ip` through an
@@ -1857,7 +1874,7 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `manager_boot_ordering_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_disable_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_enable_without_policy` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `iptables-services`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
-| `manager_stock_image_foreign_cycle` | firewalld | Passed | [run 51693426249](#run-51693426249-bc0e849-passed), under the gate that requires `enable` to report the cycle: `restore_ordering_cycle`, exit 1. Its pass in run 51688354305 was under an older gate and proved nothing about the report |
+| `manager_stock_image_foreign_cycle` | firewalld | Pending | now also resets again after a boot that the image's cycle left without SSH (above). Earlier passes had no such boot: [run 51693426249](#run-51693426249-bc0e849-passed), under the gate that requires `enable` to report the cycle: `restore_ordering_cycle`, exit 1; its pass in run 51688354305 was under an older gate and proved nothing about the report |
 
 Not covered by this suite, and still open:
 
@@ -2361,6 +2378,8 @@ it.
 | The boot exemption needs the whole foreign ruleset read and a shadow that depends on no rewrite, unplaced hook or unknown host observation | Passed | `cargo test -p manyfw-core --locked --offline shadow_in_doubt`; `cargo test -p manyfw-core --locked --offline shadow_that_depends`; `cargo test -p manyfw --locked --offline boot_admission_refuses_everything` |
 | A boot restore run again that refuses or defers keeps the recorded shadowed allows | Passed | `cargo test -p manyfw --locked --offline judges_nothing`; `cargo test -p manyfw --locked --offline refused_rerun` |
 | With `conflicts: refused`, `status` says what the next boot restore would do on the rules loaded now | Passed | `cargo test -p manyfw --locked --offline refused_conflict_says` |
+| That forecast is the restore's own admission of the live rules without ManyFW's table; where it depends on the host's addresses being up it gives both outcomes | Passed | `cargo test -p manyfw --locked --offline the_forecast_judges_the_rules`; `cargo test -p manyfw --locked --offline a_forecast_that_depends_on_the_addresses` |
+| Cycle reports say that the unit systemd skips can be the SSH server or the network | Passed | `cargo test -p manyfw --locked --offline enable_reports_a_boot_ordering_cycle`; `cargo test -p manyfw --locked --offline cycle_between_other_units` |
 | Elements of foreign sets that move between Apply's captures or before `confirm` are admitted again from one capture; a refusal or a late answer keeps the rollback; map elements still count as a change | Passed | `cargo test -p manyfw-core --locked --offline readmits_it`; `cargo test -p manyfw-core --locked --offline readmission_that_outlasts`; `cargo test -p manyfw --locked --offline readmitted` |
 | An element's countdown is not a change; a fingerprint written by an older build confirms only on an unchanged ruleset | Passed | `cargo test -p manyfw-linux --locked --offline countdown_is_not_a_change`; `cargo test -p manyfw --locked --offline ticking_element`; `cargo test -p manyfw --locked --offline older_fingerprint` |
 | A drop in both address families is one shadowed allow and does not block the boot restore; a mix with anything else does | Passed | `cargo test -p manyfw-core --locked --offline equal_shadows_of_both_families`; `cargo test -p manyfw --locked --offline default_drop_of_both_families` |

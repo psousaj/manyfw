@@ -83,6 +83,49 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(sorted(bodies), plan.all_scenarios())
         self.assertLessEqual(set(plan.OPTIONAL), set(bodies))
 
+    def test_every_ordering_check_has_a_baseline_of_the_same_scenario(self):
+        functions = {}
+        for path in LIBRARIES:
+            text = path.read_text(encoding="utf-8")
+            for match in re.finditer(r"(?m)^([a-z0-9_]+)\(\) \{\n(.*?)^\}\n", text, re.DOTALL):
+                functions[match.group(1)] = re.sub(r"(?m)^\s*#.*$", "", match.group(2))
+
+        def calls(body, names):
+            found = [match.start() for name in names
+                     for match in re.finditer(rf"(?<![\w-]){name}(?![\w-])", body)]
+            return min(found, default=None)
+
+        checks = {"expect_no_manyfw_ordering_cycle"}
+        while True:
+            callers = {name for name, body in functions.items()
+                       if not name.startswith("scenario_") and calls(body, checks) is not None}
+            if callers <= checks:
+                break
+            checks |= callers
+        self.assertIn("expect_boot_order", checks)
+
+        users = []
+        for name, body in functions.items():
+            if not name.startswith("scenario_"):
+                continue
+            used = calls(body, checks)
+            if used is None:
+                continue
+            users.append(name)
+            with self.subTest(name):
+                recorded = calls(body, {"record_ordering_baseline"})
+                self.assertIsNotNone(recorded, "checks the boot order without a baseline")
+                self.assertLess(recorded, used)
+                # The baseline boot has no ManyFW: it is removed, and not
+                # enabled again before the recording.
+                before = body[:recorded]
+                removed = calls(before, {"remove_manyfw"})
+                self.assertIsNotNone(removed, "the baseline boot may have ManyFW")
+                self.assertIsNone(calls(before[removed:], {"reset_manyfw", "enable_manyfw",
+                                                           "confirm_baseline"}))
+        self.assertIn("scenario_manager_ufw_boot_restore_shadowed_allow", users)
+        self.assertIn("scenario_manager_ufw_boot_restore_shadowed_dualstack", users)
+
     def test_every_scenario_records_foreign_state_and_a_check(self):
         helpers = ("ok ", "expect_refused_then_rolled_back", "expect_restored_before_network",
                    "expect_restore_refused", "expect_published_policy",
@@ -878,6 +921,45 @@ class ForeignInputTests(unittest.TestCase):
     def test_an_unreadable_listing_is_no_answer(self):
         self.assertNotIn(self.run_tool("holds", "203.0.113.9", listing={"x": 1}).returncode, (0, 2))
 
+    def test_only_an_accepting_filter_table_without_rules_is_empty(self):
+        def table(family, policy="accept", *extra):
+            return [{"table": {"family": family, "name": "filter"}},
+                    {"chain": {"family": family, "table": "filter", "name": "INPUT",
+                               "hook": "input", "prio": 0, "policy": policy}}, *extra]
+        rule = {"rule": {"family": "ip", "table": "filter", "chain": "INPUT", "expr": []}}
+        chain = {"chain": {"family": "ip", "table": "filter", "name": "f2b-sshd"}}
+        held = {"set": {"family": "ip", "table": "filter", "name": "s"}}
+        for name, entries, expected in (
+            ("empty", table("ip"), "ip\n"),
+            ("both", table("ip") + table("ip6"), "ip\nip6\n"),
+            ("a rule", table("ip", "accept", rule) + table("ip6"), "ip6\n"),
+            ("a chain of its own", table("ip", "accept", chain), ""),
+            ("a set", table("ip", "accept", held), ""),
+            ("drops by default", table("ip", "drop"), ""),
+            ("none", [{"table": {"family": "inet", "name": "filter"}}], ""),
+        ):
+            with self.subTest(name):
+                result = self.run_tool("empty-filters", listing={"nftables": entries})
+                self.assertEqual((result.returncode, result.stdout), (0, expected), result.stderr)
+
+    def test_the_empty_filter_is_dropped_before_the_boot_scenario_takes_its_state(self):
+        body = scenario_bodies()["fail2ban_boot_restore_shadowed_allow"]
+        self.assertLess(body.index("fail2ban_drop_empty_filter"), body.index("foreign_begin reboot"))
+        listing = {"nftables": [{"table": {"family": "ip", "name": "filter"}}]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "ruleset.json"
+            path.write_text(json.dumps(listing))
+            result = bash(f"""source {KVM / 'lib' / 'vps-fail2ban.sh'}
+scenario_dir={directory}
+KVM_DIR={KVM}
+die() {{ echo "$*" >&2; exit 1; }}
+note() {{ :; }}
+groot() {{ case "$*" in *"list ruleset") cat {path} ;; *) echo "$*" >>{directory}/calls ;; esac; }}
+fail2ban_drop_empty_filter""")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((pathlib.Path(directory) / "calls").read_text(),
+                             "/usr/sbin/nft delete table ip filter\n")
+
 
 class Fail2banRefusalTests(unittest.TestCase):
     """What the fail2ban scenarios accept as a refusal of an Apply."""
@@ -979,6 +1061,8 @@ groot() {{ cat {directory}/journal; }}
             ("refuses", [refuses], "expect_status_shadowed shadowed 'allow rule '", False),
             ("no line", [], "expect_status_shadowed shadowed 'allow rule '", False),
             ("unread", [refuses], 'status unread; expect_next_boot "$NEXT_BOOT_REFUSES"', True),
+            ("unread with a reason", [refuses + ": unread statements"],
+             'status unread; expect_next_boot "$NEXT_BOOT_REFUSES"', True),
             ("unread warned", [warns], 'status unread; expect_next_boot "$NEXT_BOOT_REFUSES"',
              False),
         ):
@@ -1406,7 +1490,8 @@ scenario_manager_boot_ordering_without_policy
             self.assertEqual("BEGIN" in result.stdout, passes)
 
     def stock(self, journal, record, state, boot_ids=("enabled", "after"), rc=1,
-              overall="no_confirmed_plan", enable=None, enable_rc=0, before=CYCLE_LINE):
+              overall="no_confirmed_plan", enable=None, enable_rc=0, before=CYCLE_LINE,
+              lost=0):
         """One run of the stock-image scenario against a scripted guest: `before`
         is the journal of the boot before `enable`, `journal` of the one after."""
         with tempfile.TemporaryDirectory() as directory:
@@ -1424,7 +1509,7 @@ scenario_manager_boot_ordering_without_policy
             result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
 scenario_dir={directory} KVM_DIR={KVM}
 remove_manyfw() {{ :; }}; foreign_begin() {{ :; }}; unit_state_checks() {{ :; }}
-reboot_guest() {{ :; }}; expect_no_owned_table() {{ :; }}
+reboot_stock_guest() {{ LOST_BOOTS={lost}; }}; expect_no_owned_table() {{ :; }}
 boot_id() {{ head -n 1 {directory}/boots; sed -i 1d {directory}/boots; }}
 boot_result() {{ cp {directory}/record "$1"; }}
 status() {{ STATUS_FILE={directory}/report; STATUS_RC={rc}; }}
@@ -1482,6 +1567,22 @@ scenario_manager_stock_image_foreign_cycle
         self.assertTrue(self.stock(*arguments, **reported)[0])
         self.assertFalse(self.stock(*arguments, overall="healthy", **reported)[0])
         self.assertFalse(self.stock(*arguments, rc=0, **reported)[0])
+
+    def test_a_boot_without_ssh_may_have_run_the_restore_the_judged_boot_dropped(self):
+        dropped = f"{CYCLE_LINE}\n{DELETED_RESTORE}"
+        reported = {"enable": REPORTED_CYCLE, "enable_rc": 1}
+        for why, record, lost, passes in (
+            ("what enable left", ("pending_next_boot", "enabled"), 1, True),
+            ("a lost boot's restore", ("no_confirmed_plan", "lost"), 1, True),
+            ("no boot was lost", ("no_confirmed_plan", "lost"), 0, False),
+            ("the judged boot's own", ("no_confirmed_plan", "after"), 1, False),
+            ("the boot of enable", ("no_confirmed_plan", "enabled"), 1, False),
+            ("another result", ("restored", "lost"), 1, False),
+        ):
+            with self.subTest(why):
+                passed, log = self.stock(dropped, record, "not_run_this_boot", lost=lost,
+                                         **reported)
+                self.assertEqual(passed, passes, log)
 
     def test_the_boot_before_enable_must_have_the_images_cycle(self):
         arguments = (QUIET_LINE, ("no_confirmed_plan", "after"), "no_confirmed_plan")
@@ -1937,6 +2038,160 @@ record_ordering_baseline
 """)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.split(), expected[:1])
+
+
+# Trimmed from the serial log of the boot without SSH of run 51732705301.
+BANNER = "manyfw-kvm login: [    0.000000] Linux version 6.8.0-147-generic (buildd) #147-Ubuntu\r\n"
+
+
+def serial_cycle(search, job, *members):
+    """systemd's lines on the serial console for one cycle it breaks at `job`."""
+    lines = [f"Found ordering cycle on {job}/start",
+             *(f"Found dependency on {name}/start" for name in members),
+             f"Job {job}/start deleted to break ordering cycle starting with {search}/start"]
+    return "".join(f"[    4.3] systemd[1]: {search}: {line}\r\n" for line in lines) + (
+        f"[\x1b[0;1;31m SKIP \x1b[0m] Ordering cycle found, skipping {job}\r\n")
+
+
+IMAGE_CHAIN = ("sysinit.target", "cloud-init.service", "systemd-networkd.service",
+               "network-pre.target", "manyfw-restore.service", "firewalld.service",
+               "basic.target", "sockets.target")
+SOCKET_DELETED = (BANNER + serial_cycle("sockets.target", "iscsid.socket", *IMAGE_CHAIN)
+                  + serial_cycle("sockets.target", "ssh.socket", *IMAGE_CHAIN)
+                  + "[  OK  ] Reached target network-online.target - Network is Online.\r\n")
+UNRELATED_HANG = (BANNER + "[    4.3] systemd[1]: Reached target network.target - Network.\r\n"
+                  "[   30.0] INFO: task jbd2 blocked for more than 120 seconds.\r\n")
+UNRELATED_JOB = BANNER + serial_cycle("sysinit.target", "cloud-init.service",
+                                      "systemd-networkd.service", "network-pre.target")
+
+
+class BootWithoutSshTests(unittest.TestCase):
+    """A boot of the stock image that lost SSH to its own ordering cycle."""
+
+    def judge(self, serial):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "serial.log"
+            path.write_bytes(serial.encode())
+            return subprocess.run(
+                [sys.executable, "-I", "-B", str(KVM / "lib" / "ordering-cycles.py"), "lost-ssh",
+                 str(path)], capture_output=True, text=True, check=False)
+
+    def test_a_deleted_job_ssh_needs_is_the_finding(self):
+        result = self.judge(SOCKET_DELETED)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout,
+            "boot_without_ssh_after_cycle: ssh.socket/start; ManyFW unit on the cycle: "
+            "manyfw-restore.service; closes through firewalld.service: yes; every deleted job: "
+            "iscsid.socket/start, ssh.socket/start\n")
+        without = BANNER + serial_cycle("sockets.target", "systemd-networkd.service",
+                                        "cloud-init.service", "network-pre.target")
+        result = self.judge(without)
+        self.assertIn("ManyFW unit on the cycle: none; closes through firewalld.service: no",
+                      result.stdout, result.stderr)
+
+    def test_no_other_boot_is_explained(self):
+        for why, serial, said in (
+            ("a hang", UNRELATED_HANG, "deleted jobs: none"),
+            ("an unrelated job", UNRELATED_JOB, "deleted jobs: cloud-init.service/start"),
+            ("a cycle only found", SOCKET_DELETED.replace("deleted to break", "kept despite"),
+             "deleted jobs: none"),
+            ("no kernel", SOCKET_DELETED.replace(BANNER, ""), "holds 0 kernel banners"),
+            ("two boots", SOCKET_DELETED + SOCKET_DELETED, "holds 2 kernel banners"),
+        ):
+            with self.subTest(why):
+                result = self.judge(serial)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(said, result.stderr)
+
+    def reboot(self, boots, answers, enable=None, call="reboot_stock_guest enabled 1",
+               earlier=""):
+        """One reboot against a scripted guest: each reset appends the next of
+        `boots` to the serial log, and `answers` says, wait by wait, whether SSH
+        came back."""
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            (base / "serial.log").write_bytes(earlier.encode())
+            for number, serial in enumerate(boots, 1):
+                (base / f"next{number}").write_bytes(serial.encode())
+            (base / "answers").write_text("".join(f"{int(not answer)}\n" for answer in answers))
+            (base / "enable.json").write_text(json.dumps(
+                REPORTED_CYCLE if enable is None else enable))
+            result = bash(f"""source {KVM / 'lib' / 'vps-common.sh'}
+source {KVM / 'lib' / 'vps-manager.sh'}
+scenario_dir={directory} CURRENT_DIR={directory} KVM_DIR={KVM}
+die() {{ echo "$*" >&2; exit 1; }}
+note() {{ echo "$*"; }}
+groot() {{ :; }}; boot_id() {{ echo old; }}; finish_boot() {{ echo BOOTED; }}
+reset_guest() {{
+    echo x >>{directory}/resets
+    local next={directory}/next$(wc -l <{directory}/resets)
+    [[ ! -e $next ]] || cat $next >>{directory}/serial.log
+}}
+new_boot_within() {{
+    local answer=$(head -n 1 {directory}/answers)
+    sed -i 1d {directory}/answers
+    echo "WAIT $1"
+    return "${{answer:-1}}"
+}}
+{call}
+echo "LOST $LOST_BOOTS"
+""")
+            resets = base / "resets"
+            count = len(resets.read_text().split()) if resets.exists() else 0
+        return result.returncode == 0, result.stdout, result.stderr, count
+
+    def test_a_boot_without_ssh_after_a_cycle_is_recorded_and_reset_again(self):
+        passed, out, err, resets = self.reboot([SOCKET_DELETED, ""], (False, True))
+        self.assertTrue(passed, err)
+        self.assertEqual(resets, 2)
+        self.assertIn("enabled, boot 1: boot_without_ssh_after_cycle: ssh.socket/start", out)
+        self.assertIn("BOOTED", out)
+        self.assertIn("LOST 1", out)
+        passed, out, err, resets = self.reboot([""], (True,))
+        self.assertEqual((passed, resets), (True, 1), err)
+        self.assertIn("LOST 0", out)
+
+    def test_the_boots_are_bounded(self):
+        passed, _, err, resets = self.reboot([SOCKET_DELETED] * 5, (False,) * 8)
+        self.assertEqual((passed, resets), (False, 4), err)
+        self.assertIn("boot_without_ssh_after_cycle: none of 4 boots answered SSH", err)
+
+    def test_any_other_boot_without_ssh_gets_the_full_wait_and_fails(self):
+        for why, serial, earlier in (
+            ("a hang", UNRELATED_HANG, ""),
+            ("an unrelated job", UNRELATED_JOB, ""),
+            # Only this boot's serial log is read.
+            ("an earlier boot's cycle", UNRELATED_HANG, SOCKET_DELETED),
+            ("no boot at all", "", SOCKET_DELETED),
+        ):
+            with self.subTest(why):
+                passed, out, err, resets = self.reboot([serial], (False, False), earlier=earlier)
+                self.assertEqual((passed, resets), (False, 1), err)
+                self.assertIn("did not come back with a new boot ID", err)
+                self.assertEqual(re.findall(r"WAIT (\d+)", out), ["80", "70"])
+        passed, out, err, _ = self.reboot([UNRELATED_HANG], (False, True))
+        self.assertTrue(passed, err)
+        self.assertIn("LOST 0", out)
+
+    def test_after_enable_a_lost_boot_must_be_one_enable_reported(self):
+        silent = {"status": "enabled", "notes": []}
+        passed, _, err, resets = self.reboot([SOCKET_DELETED, ""], (False, True), enable=silent,
+                                             call="reboot_stock_guest enabled 0")
+        self.assertEqual((passed, resets), (False, 1), err)
+        self.assertIn("enable_missed_cycle", err)
+        # Before `enable` there is no report to ask.
+        passed, _, err, _ = self.reboot([SOCKET_DELETED, ""], (False, True), enable=silent,
+                                        call="reboot_stock_guest pre-enable")
+        self.assertTrue(passed, err)
+
+    def test_only_the_stock_image_scenario_may_lose_ssh(self):
+        users = [name for name, body in scenario_bodies().items() if "reboot_stock_guest" in body]
+        self.assertEqual(users, ["manager_stock_image_foreign_cycle"])
+        self.assertNotIn("reboot_guest\n", scenario_bodies()[users[0]])
+        strict = shell_function(KVM / "lib" / "vps-common.sh", "reboot_guest")
+        self.assertIn("new_boot_within 150", strict)
+        self.assertNotIn("lost-ssh", strict)
 
 
 class DebianNexthopTests(unittest.TestCase):

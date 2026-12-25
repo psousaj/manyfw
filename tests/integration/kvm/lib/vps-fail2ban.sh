@@ -38,6 +38,19 @@ fail2ban_remove() {
 }
 # fail2ban_configure default|BANACTION: the harness's source is never banned,
 # and a ban outlasts the scenario unless it says otherwise.
+# The iptables action leaves the `filter` table iptables-nft made for it, empty,
+# until the next boot. Deleted only while it holds nothing, so that the state
+# compared across a reboot is one a boot makes.
+fail2ban_drop_empty_filter() {
+    local families family
+    groot /usr/sbin/nft --json list ruleset >"$scenario_dir/leftover.json" || die 'cannot list the ruleset'
+    families=$(python3 -I "$KVM_DIR/lib/nft-input.py" empty-filters "$scenario_dir/leftover.json") \
+        || die 'cannot read the ruleset'
+    for family in $families; do
+        groot /usr/sbin/nft delete table "$family" filter || die "cannot delete the empty $family filter table"
+        note "deleted the empty $family filter table left by the iptables action"
+    done
+}
 fail2ban_configure() {
     {
         printf '[DEFAULT]\nignoreip = 127.0.0.1/8 ::1 %s\nbantime = 3600\n' "$ssh_source"
@@ -451,6 +464,7 @@ scenario_fail2ban_confirm_window() {
 scenario_fail2ban_boot_restore_shadowed_allow() {
     local loaded restore_start finding
     fail2ban_stop
+    fail2ban_drop_empty_filter
     fail2ban_configure default
     reset_manyfw
     foreign_begin reboot

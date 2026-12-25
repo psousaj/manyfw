@@ -3,6 +3,7 @@
 
 Usage: ordering-cycles.py BASELINE_JOURNAL BOOT_JOURNAL
        ordering-cycles.py enable STATUS REPORT BOOT_JOURNAL
+       ordering-cycles.py lost-ssh SERIAL_LOG
 
 The first form. Both files are `journalctl -b -o short-monotonic`. BASELINE_JOURNAL is a boot
 with everything installed and no ManyFW unit; BOOT_JOURNAL the boot after
@@ -20,6 +21,10 @@ known to work on this guest, so one that could not run fails, and so does a job
 reported dropped for another reason. BOOT_JOURNAL, the boot after, adds one
 rule: with a cycle through the restore or the supervisor there, a cycle between
 other units is not enough. Prints one finding per line, or fails.
+
+The third judges a boot that brought no SSH, by the serial log of that boot
+alone. It fails unless systemd deleted a job SSH needs to break an ordering
+cycle, and otherwise prints the finding.
 """
 import json
 import re
@@ -46,6 +51,14 @@ MEMBER = re.compile(rf"^Found dependency on ({JOB})$")
 # Later releases: every member on one line.
 PATH = re.compile(rf"^Found ordering cycle: ({JOB}(?: (?:- )?after {JOB})+)$")
 DELETED = re.compile(rf"^Job ({JOB}) deleted to break ordering cycle starting with {JOB}$")
+# Once a boot, on the serial console.
+KERNEL = re.compile(r"\[ *0\.000000\] Linux version ")
+ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# Units without whose start this image takes no SSH login: its socket-activated
+# server, its network, the targets they start under, and the end of the boot's
+# refusal of logins.
+SSH_NEEDS = {"ssh.socket", "ssh.service", "systemd-networkd.service", "systemd-networkd.socket",
+             "systemd-user-sessions.service", "sockets.target", "basic.target", "sysinit.target"}
 
 
 def read(path):
@@ -185,12 +198,37 @@ def judge(baseline, boot):
     return [describe(cycle) for cycle in after]
 
 
+def judge_lost_ssh(serial):
+    """The finding for a boot without SSH whose own serial log explains it."""
+    banners = len(KERNEL.findall(serial))
+    if banners != 1:
+        raise ValueError(f"the serial log of the boot holds {banners} kernel banners, not one")
+    found = cycles([match.group(1) for match in
+                    map(SYSTEMD.search, ESCAPE.sub("", serial).splitlines()) if match])
+    deleted = sorted(set().union(*(jobs for _, jobs, _ in found)))
+    lost = [job for job in deleted
+            if job.endswith("/start") and job.split("/")[0] in SSH_NEEDS]
+    if not lost:
+        raise ValueError("no job SSH needs was deleted to break an ordering cycle (deleted "
+                         f"jobs: {', '.join(deleted) or 'none'})")
+    members = set().union(*(members for members, jobs, _ in found if jobs & set(lost)))
+    ours = sorted(job.split("/")[0] for job in members if job.startswith("manyfw-"))
+    firewalld = "yes" if "firewalld.service/start" in members else "no"
+    return (f"boot_without_ssh_after_cycle: {', '.join(lost)}; ManyFW unit on the cycle: "
+            f"{', '.join(ours) or 'none'}; closes through firewalld.service: {firewalld}; "
+            f"every deleted job: {', '.join(deleted)}")
+
+
 def main(argv):
+    lost_ssh = len(argv) == 2 and argv[0] == "lost-ssh"
     if not (len(argv) == 2 or (len(argv) == 4 and argv[0] == "enable")):
         raise SystemExit("usage: ordering-cycles.py BASELINE_JOURNAL BOOT_JOURNAL | "
-                         "enable STATUS REPORT BOOT_JOURNAL")
+                         "enable STATUS REPORT BOOT_JOURNAL | lost-ssh SERIAL_LOG")
     try:
-        if len(argv) == 2:
+        if lost_ssh:
+            with open(argv[1], encoding="utf-8", errors="replace") as source:
+                found = [judge_lost_ssh(source.read())]
+        elif len(argv) == 2:
             found = judge(read(argv[0]), read(argv[1]))
         else:
             with open(argv[2], encoding="utf-8") as source:

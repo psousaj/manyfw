@@ -414,6 +414,8 @@ confirm_any_source() {
 }
 
 scenario_manager_ufw_boot_restore_shadowed_allow() {
+    remove_manyfw
+    record_ordering_baseline
     reset_manyfw
     start_listener "$MANAGER_PORT"
     expect_manager_port_open before-apply
@@ -522,6 +524,9 @@ rm -f /etc/mfw-vps/ufw-disabled' || die 'test bed: cannot enable UFW with IPv6 a
 # obstacle, and the restore proceeds with a warning.
 scenario_manager_ufw_boot_restore_shadowed_dualstack() {
     local finding='allow rule vps-dual '
+    # With UFW enabled, as on the boot whose order is checked.
+    remove_manyfw
+    record_ordering_baseline
     ufw_deactivate
     reset_manyfw
     {
@@ -612,6 +617,47 @@ scenario_manager_disable_after_coexistence() {
     expect_manager_port_open disabled
 }
 
+# A boot of the stock image can delete a job SSH needs to break its cycle, and
+# which job differs from boot to boot.
+STOCK_BOOTS=4
+# reboot_stock_guest NAME [ENABLE_STATUS]: reboot_guest for that image. A boot
+# that brings no SSH, and whose own serial log shows such a deletion, is a
+# recorded finding and is reset again, up to STOCK_BOOTS boots in all; after
+# `enable`, which exited ENABLE_STATUS, only when `enable` reported a cycle that
+# fits it (lib/ordering-cycles.py). Such a boot is given up after 80 of the 150 s
+# any reboot gets; every other one keeps them all. Sets LOST_BOOTS.
+reboot_stock_guest() {
+    local name=$1 enable_rc=${2:-} old boot offset serial finding
+    LOST_BOOTS=0
+    groot sync
+    old=$(boot_id) || die 'cannot read the boot ID before the reset'
+    for ((boot = 1; boot <= STOCK_BOOTS; boot++)); do
+        offset=$(stat -c %s "$CURRENT_DIR/serial.log") || die 'there is no serial log'
+        reset_guest
+        if new_boot_within 80 "$old"; then
+            finish_boot
+            return 0
+        fi
+        serial="$scenario_dir/$name-boot$boot-serial.log"
+        tail -c +$((offset + 1)) "$CURRENT_DIR/serial.log" >"$serial" || die 'cannot read the serial log'
+        if ! finding=$(python3 -I "$KVM_DIR/lib/ordering-cycles.py" lost-ssh "$serial" \
+            2>"$scenario_dir/$name-lost-ssh.err"); then
+            if new_boot_within 70 "$old"; then
+                finish_boot
+                return 0
+            fi
+            die "the guest did not come back with a new boot ID after the reset ($name): $(cat "$scenario_dir/$name-lost-ssh.err")"
+        fi
+        note "$name, boot $boot: $finding"
+        LOST_BOOTS=$boot
+        [[ -z "$enable_rc" ]] \
+            || python3 -I "$KVM_DIR/lib/ordering-cycles.py" enable "$enable_rc" "$scenario_dir/enable.json" \
+                "$serial" >"$scenario_dir/$name-boot$boot-enable.txt" 2>"$scenario_dir/$name-enable.err" \
+            || die "what enable said does not fit the boot that lost SSH: $(cat "$scenario_dir/$name-enable.err")"
+    done
+    die "boot_without_ssh_after_cycle: none of $STOCK_BOOTS boots answered SSH ($name)"
+}
+
 # The stock image as a user has it, foreign cycle included. Which job systemd
 # deletes is not ManyFW's to choose, so either outcome passes: the restore ran
 # and had nothing to restore, or it was deleted and status says it did not run.
@@ -625,7 +671,7 @@ scenario_manager_stock_image_foreign_cycle() {
     local enabled_in restored_in recorded firewalld cycles enable_rc=0 finding findings
     remove_manyfw
     groot rm -f /etc/cloud/cloud-init.disabled || die 'cannot enable cloud-init again'
-    reboot_guest
+    reboot_stock_guest pre-enable
     boot_journal "$scenario_dir/pre-enable-journal.txt"
     cycles=$(ordering_cycle_lines "$scenario_dir/pre-enable-journal.txt")
     note "ordering cycle lines before enable: ${cycles:-none}"
@@ -642,7 +688,7 @@ scenario_manager_stock_image_foreign_cycle() {
     note "enable stderr: $(cat "$scenario_dir/enable.err")"
     unit_state_checks
     enabled_in=$(boot_id) || die 'cannot read the boot ID'
-    reboot_guest
+    reboot_stock_guest enabled "$enable_rc"
     boot_journal "$scenario_dir/journal.txt"
     cycles=$(ordering_cycle_lines "$scenario_dir/journal.txt")
     note "ordering cycle lines after enable: ${cycles:-none}"
@@ -670,8 +716,12 @@ scenario_manager_stock_image_foreign_cycle() {
     if grep -qE 'systemd\[[0-9]+\]: .*Job manyfw-restore\.service/start deleted to break ordering cycle' \
         "$scenario_dir/journal.txt"; then
         note 'restore branch: systemd deleted manyfw-restore.service'
+        # What enable left, or the result of a boot without SSH whose restore
+        # did run.
         [[ "$(json_get "$scenario_dir/boot-restore.json" status)" == pending_next_boot \
             && "$recorded" == "$enabled_in" ]] \
+            || [[ "$LOST_BOOTS" != 0 && "$(json_get "$scenario_dir/boot-restore.json" status)" == no_confirmed_plan \
+                && "$recorded" != "$enabled_in" && "$recorded" != "$restored_in" ]] \
             || die "a deleted restore left another result: $(cat "$scenario_dir/boot-restore.json")"
         expect_status boot_restore.state not_run_this_boot
         ok 'systemd deleted the restore job, and status reports that it did not run this boot'
