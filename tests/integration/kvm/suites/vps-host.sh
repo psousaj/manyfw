@@ -396,7 +396,7 @@ pkill -f "vps-listen[.]py"
 [ -e /etc/mfw-vps/dnat-address ] || ip link delete mfw-addr 2>/dev/null
 ip netns delete vpsv1 2>/dev/null
 ip link delete mfw-v1 2>/dev/null
-ip link delete mfw-pad 2>/dev/null
+for link in /sys/class/net/mfw-pad*; do [ ! -e "$link" ] || ip link delete "${link##*/}"; done
 ip link delete mfw-encap 2>/dev/null
 /usr/sbin/nft delete table inet vps_encap 2>/dev/null
 /usr/sbin/nft delete table inet vps_timeout 2>/dev/null

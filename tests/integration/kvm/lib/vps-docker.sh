@@ -16,7 +16,7 @@ while True:
 docker_clean() {
     groot sh -c 'docker ps -aq --filter label=mfw-vps | xargs -r docker rm --force >/dev/null
 docker network ls -q --filter label=mfw-vps | xargs -r docker network rm >/dev/null
-rm -f /etc/mfw-vps/pad; ip link delete mfw-pad 2>/dev/null || true'
+rm -f /etc/mfw-vps/pad; for link in /sys/class/net/mfw-pad*; do [ ! -e "$link" ] || ip link delete "${link##*/}"; done'
 }
 
 # Docker's native nftables backend, with the forwarding it requires persisted,
@@ -279,11 +279,14 @@ confirm_source_policy() {
     wait_until 60 'the source set to hold the container address' source_sets_hold 172.31.91.10
 }
 
-# A dummy interface created before Docker at boot shifts the bridge's ifindex.
+# As many interfaces as the bridge's ifindex are created before Docker at boot, so
+# that the bridge cannot get the same one again, whatever order Docker creates its
+# bridges in (one interface was not enough: run 51740925990 gave 6 twice).
 # Sets IFINDEX_BEFORE and IFINDEX_AFTER.
 reboot_with_shifted_ifindex() {
     IFINDEX_BEFORE=$(groot cat /sys/class/net/mfw-vps1/ifindex)
-    groot sh -c 'mkdir -p /etc/mfw-vps && touch /etc/mfw-vps/pad'
+    [[ "$IFINDEX_BEFORE" =~ ^[1-9][0-9]*$ ]] || die 'cannot read the ifindex of the source bridge'
+    groot sh -c "mkdir -p /etc/mfw-vps && echo $IFINDEX_BEFORE >/etc/mfw-vps/pad"
     reboot_guest
     wait_until 90 'Docker after the reboot' groot docker info
     wait_until 60 'the source bridge after the reboot' groot test -e /sys/class/net/mfw-vps1

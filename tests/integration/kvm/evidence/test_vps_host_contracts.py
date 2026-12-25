@@ -805,6 +805,27 @@ class ProvisioningTests(unittest.TestCase):
         self.assertFalse([c for c in calls
                           if c.startswith(("enable", "reenable")) and "netfilter" in c], calls)
 
+class ShiftedIfindexTests(unittest.TestCase):
+    def test_the_boot_state_takes_every_index_up_to_the_old_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            (base / "etc").mkdir()
+            (base / "etc" / "pad").write_text("6\n")
+            log = base / "log"
+            path = stub_path(directory, {
+                "ip": f'echo "$*" >>{log}\ncase "$*" in "link show "*) exit 1 ;; '
+                      '"netns list") echo vpsclient ;; esac',
+            }, real=("cat", "grep"))
+            script = (KVM / "guest" / "vps-boot-state.sh").read_text()
+            script = script.replace("/etc/mfw-vps/", f"{base}/etc/").replace(
+                "PATH=/usr/sbin:/usr/bin:/sbin:/bin\n", f"PATH={path}\n")
+            run = subprocess.run(["/bin/sh", "-c", script, "sh", "net"],
+                                 capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            added = [c for c in log.read_text().splitlines() if c.startswith("link add ")]
+        self.assertEqual(added, [f"link add mfw-pad{n} type dummy" for n in range(6, 0, -1)])
+
+
 class AlmaProvisioningTests(unittest.TestCase):
     def test_the_real_units_load_the_saved_rules_and_stay_the_packaged_ones(self):
         with tempfile.TemporaryDirectory() as directory:
