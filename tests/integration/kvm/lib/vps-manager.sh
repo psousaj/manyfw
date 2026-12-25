@@ -359,8 +359,9 @@ scenario_manager_changed_after_apply() {
     detail=$(json_get "$STATUS_FILE" conflicts.details)
     [[ "$detail" == *'statements this analysis cannot read'* ]] \
         || die "status does not say why: $detail"
+    expect_next_boot "$NEXT_BOOT_REFUSES"
     note "status conflicts: refused $detail"
-    ok 'status reports conflicts refused for the unread statement, and is degraded'
+    ok 'status reports conflicts refused for the unread statement and a restore that would refuse, and is degraded'
     snapshot_foreign "$scenario_dir/reboot-manager-before.json" reboot
     reboot_guest
     # The refusal is what shows that the restore saw the manager's whole ruleset.
@@ -460,6 +461,7 @@ scenario_manager_ufw_boot_restore_shadowed_and_unread_refused() {
     [[ "$STATUS_RC" != 0 ]] || die 'status exits 0 beside a rule it cannot read'
     expect_status overall degraded
     expect_status conflicts.state refused
+    expect_next_boot "$NEXT_BOOT_REFUSES"
     note "status conflicts: refused $(json_get "$STATUS_FILE" conflicts.details)"
     snapshot_foreign "$scenario_dir/reboot-manager-before.json" reboot
     reboot_guest
@@ -480,6 +482,83 @@ scenario_manager_ufw_boot_restore_shadowed_and_unread_refused() {
     ufw_shadow_remove
     # UFW's own changes: the foreign state is compared from here.
     foreign_begin
+}
+
+# An allow of both families of a port UFW does not open.
+DUAL_PORT=18082
+# UFW disabled, and a boot that never loaded it, so that no chain of it is
+# left. The cleanup enables it again while the marker is there.
+ufw_deactivate() {
+    local tables
+    groot sh -c 'touch /etc/mfw-vps/ufw-disabled && ufw disable' || die 'test bed: cannot disable UFW'
+    reboot_guest
+    groot ufw status >"$scenario_dir/ufw-inactive.txt" || die 'cannot read the status of UFW'
+    grep -qx 'Status: inactive' "$scenario_dir/ufw-inactive.txt" \
+        || die "test bed: UFW is not inactive: $(cat "$scenario_dir/ufw-inactive.txt")"
+    tables=$(groot /usr/sbin/nft list tables) || die 'cannot list the nftables tables'
+    ! grep -qxE 'table ip6? filter' <<<"$tables" \
+        || die "test bed: UFW is disabled, yet its filter table is there: $tables"
+}
+# UFW as provisioned again, SSH allowed before it is enabled; both families
+# must drop by default, or the test bed changed.
+ufw_activate() {
+    local family
+    groot sh -c 'set -e
+grep -qx IPV6=yes /etc/default/ufw
+ufw allow 22/tcp
+ufw default deny incoming
+ufw --force enable
+rm -f /etc/mfw-vps/ufw-disabled' || die 'test bed: cannot enable UFW with IPv6 and a deny default'
+    for family in ip ip6; do
+        groot /usr/sbin/nft list chain "$family" filter INPUT >"$scenario_dir/ufw-$family-input.nft" \
+            || die "test bed changed: there is no $family filter INPUT chain"
+        grep -qF 'hook input priority filter; policy drop;' "$scenario_dir/ufw-$family-input.nft" \
+            || die "test bed changed: $family filter INPUT does not drop by default"
+    done
+}
+
+# UFW enabled after the policy was confirmed drops the allow by default in both
+# families: the findings about the two are one shadowed allow, not another
+# obstacle, and the restore proceeds with a warning.
+scenario_manager_ufw_boot_restore_shadowed_dualstack() {
+    local finding='allow rule vps-dual '
+    ufw_deactivate
+    reset_manyfw
+    {
+        policy_allow
+        policy_rule vps-dual any host:self "$DUAL_PORT" allow 10
+    } | stage_policy dual
+    apply_policy dual dual 90
+    confirm_new dual
+    expect_confirmed dual
+    expect_healthy before
+    ok 'with UFW disabled an allow of both families is confirmed and healthy'
+    ufw_activate
+    vm_ssh true || die 'the harness source cannot open a new SSH connection'
+    # UFW's own changes are over: the foreign state is compared from here.
+    foreign_begin reboot
+    expect_status_shadowed enabled "$finding"
+    owned_table "$scenario_dir/owned-before.json"
+    snapshot_foreign "$scenario_dir/reboot-manager-before.json" reboot
+    reboot_guest
+    record_restore_order rebooted
+    expect_boot_restored
+    [[ "$(json_get "$scenario_dir/boot-restore.json" transaction_id)" == "$APPLY_ID" ]] \
+        || die 'the restore used another transaction than the confirmed one'
+    owned_table "$scenario_dir/owned-after.json"
+    expect_same_owned_table "$scenario_dir/owned-before.json" "$scenario_dir/owned-after.json"
+    ok "the reboot restored the confirmed table beside UFW's deny defaults"
+    expect_restore_warning vps-dual "$finding"
+    expect_boot_order
+    start_listener "$MANAGER_PORT"
+    expect_manager_port_closed rebooted
+    vm_ssh true || die 'the harness source cannot open a new SSH connection'
+    expect_status_shadowed rebooted "$finding"
+    expect_status_shadowed_restore "$finding"
+    snapshot_foreign "$scenario_dir/reboot-manager-after.json" reboot
+    cmp -s "$scenario_dir/reboot-manager-before.json" "$scenario_dir/reboot-manager-after.json" \
+        || die "UFW's rules differ after the reboot"
+    ok "SSH works and UFW's rules are unchanged"
 }
 
 scenario_manager_ipv6_allow_refused() {

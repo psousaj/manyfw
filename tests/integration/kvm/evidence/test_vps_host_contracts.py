@@ -118,7 +118,8 @@ class PlanTests(unittest.TestCase):
                     extra = {
                         "firewalld": ("manager_stock_image_foreign_cycle",),
                         "ufw": ("manager_ufw_boot_restore_shadowed_allow",
-                                "manager_ufw_boot_restore_shadowed_and_unread_refused"),
+                                "manager_ufw_boot_restore_shadowed_and_unread_refused",
+                                "manager_ufw_boot_restore_shadowed_dualstack"),
                     }.get(name, ())
                     self.assertEqual(entry["scenarios"], (
                         "manager_enable_without_policy",
@@ -695,6 +696,8 @@ remove_harness_xtables
     def test_the_cleanup_deletes_no_rule_and_an_unclean_guest_stops_the_shard(self):
         body = shell_function(SUITE_PATH, "cleanup_scenario")
         self.assertIn("remove_harness_xtables || exit 3", body)
+        self.assertIn("ufw allow 22/tcp && ufw --force enable && rm -f /etc/mfw-vps/ufw-disabled' "
+                      "|| exit 3", body)
         self.assertNotRegex(body, r"iptables(-legacy)? -[DFX]")
         runner = shell_function(SUITE_PATH, "run_scenario")
         self.assertRegex(runner, r"== 3")
@@ -965,6 +968,28 @@ groot() {{ cat {directory}/journal; }}
                 result = self.run_helper(record, "", "expect_no_restore_warning")
                 self.assertEqual(result.returncode == 0, passes, result.stderr)
 
+    def test_status_beside_a_shadow_says_what_the_next_boot_would_do(self):
+        refused = "Apply would refuse the confirmed plan now: " + self.finding
+        line = "on the rules loaded now, the next boot's restore "
+        warns = line + ("would restore the policy with a warning, since only drops or rejects "
+                        "of allowed traffic stand in the way")
+        refuses = line + "would refuse to restore it"
+        for name, extra, call, passes in (
+            ("warns", [warns], "expect_status_shadowed shadowed 'allow rule '", True),
+            ("refuses", [refuses], "expect_status_shadowed shadowed 'allow rule '", False),
+            ("no line", [], "expect_status_shadowed shadowed 'allow rule '", False),
+            ("unread", [refuses], 'status unread; expect_next_boot "$NEXT_BOOT_REFUSES"', True),
+            ("unread warned", [warns], 'status unread; expect_next_boot "$NEXT_BOOT_REFUSES"',
+             False),
+        ):
+            report = {"overall": "degraded", "owned_table": {"state": "in_sync"},
+                      "conflicts": {"state": "refused", "details": [refused, *extra]}}
+            with self.subTest(name):
+                result = self.run_helper({}, json.dumps(report), f"""
+groot() {{ cat "$scenario_dir/journal"; return 1; }}
+{call}""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
     def test_after_the_foreign_rule_status_is_healthy_and_keeps_the_boot_state(self):
         def report(overall, conflicts, restore, detail=f"at boot: {self.finding}"):
             return {"overall": overall, "conflicts": {"state": conflicts},
@@ -993,6 +1018,51 @@ groot() {{ printf '%s\n' "$@"; }}
 session apply {name} 60
 """)
                 self.assertIn(path, result.stdout.split(), result.stderr)
+
+
+class UfwStateTests(unittest.TestCase):
+    """The test bed of the scenario that enables UFW after the Apply."""
+
+    def run_library(self, directory, call, stubs):
+        return bash(f"""source {KVM / 'lib' / 'vps-common.sh'}
+source {KVM / 'lib' / 'vps-manager.sh'}
+scenario_dir={directory}
+die() {{ echo "$*" >&2; exit 1; }}
+reboot_guest() {{ :; }}
+groot() {{
+{stubs}
+}}
+{call}
+""")
+
+    def test_an_enabled_ufw_must_drop_by_default_in_both_families(self):
+        def chain(policy):
+            return f"type filter hook input priority filter; policy {policy};"
+        for name, ip, ip6, passes in (("both drop", "drop", "drop", True),
+                                      ("IPv4 accepts", "accept", "drop", False),
+                                      ("IPv6 accepts", "drop", "accept", False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                result = self.run_library(directory, "ufw_activate", f"""
+case "$*" in
+    *"chain ip filter"*) echo '{chain(ip)}' ;;
+    *"chain ip6 filter"*) echo '{chain(ip6)}' ;;
+esac""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_a_disabled_ufw_must_leave_no_filter_table(self):
+        for name, status, table, passes in (
+            ("gone", "inactive", "table inet vps_foreign", True),
+            ("still active", "active", "table inet vps_foreign", False),
+            ("IPv4 table left", "inactive", "table ip filter", False),
+            ("IPv6 table left", "inactive", "table ip6 filter", False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                result = self.run_library(directory, "ufw_deactivate", f"""
+case "$*" in
+    "ufw status") echo 'Status: {status}' ;;
+    *"list tables") echo '{table}' ;;
+esac""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
 
 
 class ConfirmationWindowTests(unittest.TestCase):

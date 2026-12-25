@@ -155,6 +155,7 @@ SHARDS = {
     "ufw": _shard("ubuntu", "ufw", MANAGER_SCENARIOS + MANAGER_IPV6_REFUSED + (
         "manager_ufw_boot_restore_shadowed_allow",
         "manager_ufw_boot_restore_shadowed_and_unread_refused",
+        "manager_ufw_boot_restore_shadowed_dualstack",
     )),
     # Disables cloud-init for a boot without the stock image's ordering cycle;
     # the last scenario enables it again and takes that boot as it is.

@@ -384,6 +384,16 @@ assert sys.argv[2] not in record["detail"], record["detail"]' "$record" "$SHADOW
         || die "the restore warns of a shadowed allow: $(cat "$record")"
 }
 
+# The line `status` adds to a refused `conflicts`: what the next boot's restore
+# would make of the rules loaded now.
+NEXT_BOOT_WARNS="on the rules loaded now, the next boot's restore would restore the policy with a warning, since only drops or rejects of allowed traffic stand in the way"
+NEXT_BOOT_REFUSES="on the rules loaded now, the next boot's restore would refuse to restore it"
+expect_next_boot() {
+    local detail
+    detail=$(json_get "$STATUS_FILE" conflicts.details)
+    [[ "$detail" == *"$1"* ]] || die "status does not say '$1': $detail"
+}
+
 # `status` beside a confirmed policy with a shadowed allow: never healthy.
 expect_status_shadowed() {
     local name=$1 finding=$2 detail
@@ -394,8 +404,9 @@ expect_status_shadowed() {
     expect_status conflicts.state refused
     detail=$(json_get "$STATUS_FILE" conflicts.details)
     [[ "$detail" == *"$finding"* ]] || die "status does not say '$finding': $detail"
+    expect_next_boot "$NEXT_BOOT_WARNS"
     note "$name: status conflicts: refused $detail"
-    ok "$name: status is degraded and reports the conflict"
+    ok "$name: status is degraded, reports the conflict and says the next boot would restore with a warning"
 }
 
 # The boot restore as `status` reports it for the whole boot after a restore

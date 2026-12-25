@@ -1477,7 +1477,7 @@ its pinned SHA-512 before every use.
 | `docker` | Ubuntu 24.04 with Docker Engine (iptables backend): published ports and FORWARD default deny, `docker:` sources (reboot, recreate, readdress, reuse, Docker stopped), docker-sync |
 | `docker-nft` | Ubuntu 24.04 with Docker Engine's native nftables backend: published port and FORWARD default deny across a reboot, `docker:` sources (reboot, recreate, readdress, reuse, Docker stopped), `enable`/`disable` |
 | `debian` | Debian 13 with Docker Engine: core lifecycle, kernel and nft versions, an IPv6 default route through a nexthop object, docker-sync's `create element`; then Docker switched to its native nftables backend for the `docker:` source recreate, readdress, reuse and Docker-stopped scenarios |
-| `ufw` | Ubuntu 24.04 with UFW enabled, SSH and TCP 18080 allowed: lifecycle and boot ordering with no confirmed policy, then one-step Apply beside UFW's INPUT chain, its refusals, a later change of its rules and `disable`; the boot restore beside a deny that shadows an allow, alone and with an unread rule |
+| `ufw` | Ubuntu 24.04 with UFW enabled, SSH and TCP 18080 allowed: lifecycle and boot ordering with no confirmed policy, then one-step Apply beside UFW's INPUT chain, its refusals, a later change of its rules and `disable`; the boot restore beside a deny that shadows an allow, alone and with an unread rule, and beside the deny defaults of both families of a UFW enabled after the Apply |
 | `firewalld` | Ubuntu 24.04 with firewalld (SSH and TCP 18080 in the public zone), cloud-init disabled for later boots: the same; then the stock image, cloud-init enabled again, with its own ordering cycle |
 | `persistent` | Ubuntu 24.04 with netfilter-persistent, saved INPUT rules (ACCEPT TCP 18080, DROP TCP 18081) and stand-in `iptables.service`/`ip6tables.service`: the same, with an IPv6 allow recorded and not judged |
 | `iptables-services` | AlmaLinux 10.2 (dated vault image `AlmaLinux-10-GenericCloud-10.2-20261109.0`, pinned SHA-256), SELinux enforcing (asserted), the distribution's own `iptables.service`/`ip6tables.service` from `iptables-nft-services` with the `persistent` shard's saved IPv4 rules and none for IPv6: `enable`, Apply beside them, a reboot, `disable` |
@@ -1514,10 +1514,11 @@ allows, and drops TCP 18081. Probes of 18080 come from the client namespace.
 | `manager_coexistence_survives_reboot` | the same Apply, then a reboot: the restore `restored` the same table after the manager with no warning of a shadowed allow, no ordering cycle of ManyFW's, 18080 still dropped, SSH accepted, `healthy` |
 | `manager_shadowed_allow_refused` | an allow of 18081 refused (dry run and Apply) as `conflicts with` or `may conflict with`, with no ownership reason; no transaction, record or table, ruleset byte-identical |
 | `manager_unread_rule_refused` | a rule with xtables `recent`, added through the manager (`ufw limit 2222/tcp`, a firewalld direct rule, an iptables rule saved by netfilter-persistent): refused with `statements this analysis cannot read`, nothing changed; removed, the policy applies |
-| `manager_changed_after_apply` | with a confirmed policy, the same rule added: `status` `degraded` with `conflicts: refused`; after a reboot the restore `refused`, no ManyFW table, the manager active with the rules it had; removed, Apply and confirm return `healthy` |
+| `manager_changed_after_apply` | with a confirmed policy, the same rule added: `status` `degraded` with `conflicts: refused` and the next boot's restore `would refuse to restore it`; after a reboot the restore `refused`, no ManyFW table, the manager active with the rules it had; removed, Apply and confirm return `healthy` |
 | `manager_ipv6_allow_refused` (ufw, firewalld) | the SSH allow plus an IPv6 SSH allow refused as a (possible) conflict; the diagnostic is recorded |
-| `manager_ufw_boot_restore_shadowed_allow` (ufw) | with an any-source SSH allow confirmed and `healthy`, `ufw insert 1 deny from 203.0.113.9`: `status` `degraded` with `conflicts: refused`; after a reboot the restore `restored` the same table and records and warns that `vps-anywhere` is shadowed, 18080 (allowed by UFW, not by ManyFW) is dropped, SSH works, `status` stays `degraded` and `refused` with `boot_restore: restored_with_shadowed_allows`, UFW's rules unchanged; the deny deleted, `healthy` with `boot_restore` still saying so |
-| `manager_ufw_boot_restore_shadowed_and_unread_refused` (ufw) | the same deny plus the `recent` rule: after a reboot the restore `refused` with `statements this analysis cannot read` and no `shadowed_allows`, no ManyFW table, UFW's rules unchanged, SSH works |
+| `manager_ufw_boot_restore_shadowed_allow` (ufw) | with an any-source SSH allow confirmed and `healthy`, `ufw insert 1 deny from 203.0.113.9`: `status` `degraded` with `conflicts: refused`, saying that the next boot's restore would restore the policy with a warning; after a reboot the restore `restored` the same table and records and warns that `vps-anywhere` is shadowed, 18080 (allowed by UFW, not by ManyFW) is dropped, SSH works, `status` stays `degraded` and `refused` with `boot_restore: restored_with_shadowed_allows`, UFW's rules unchanged; the deny deleted, `healthy` with `boot_restore` still saying so |
+| `manager_ufw_boot_restore_shadowed_and_unread_refused` (ufw) | the same deny plus the `recent` rule: `status` says the next boot's restore would refuse to restore it; after a reboot the restore `refused` with `statements this analysis cannot read` and no `shadowed_allows`, no ManyFW table, UFW's rules unchanged, SSH works |
+| `manager_ufw_boot_restore_shadowed_dualstack` (ufw) | UFW disabled and the guest rebooted, so that no `ip filter` or `ip6 filter` table is left: SSH from the harness source and TCP 18082, which UFW never opens, from `any` (both families) confirmed and `healthy`. Then UFW enabled, SSH allowed first, `IPV6=yes`, deny incoming; both INPUT chains must drop by default, or the test bed changed. `status` `degraded` with `conflicts: refused`, saying the next boot's restore would restore the policy with a warning; after a reboot the restore `restored` the same table and records and warns that `vps-dual` alone is shadowed, 18080 is dropped, SSH works, `status` `degraded` with `boot_restore: restored_with_shadowed_allows`, UFW's rules unchanged |
 | `manager_ipv6_allow_observed` (persistent) | the same policy's dry run: the outcome is recorded and not judged (the product did not test it), and nothing changes |
 | `manager_disable_after_coexistence` | `disable` removes only ManyFW's units and table: the ruleset is byte-identical to the one before Apply and 18080 is reachable again |
 
@@ -1779,7 +1780,7 @@ OpenRC has no such check.
 The worst-case sum of confirmation deadlines (every Apply's `--timeout`) stays
 under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 `boot` 26.5, `nat` 25, `openrc` 23.75, `debian` 21.75, `console` 17.5, `docker`
-17, `ufw` 15, `docker-nft` 13.5, `firewalld` 12, `fail2ban` 28,
+17, `ufw` 16.5, `docker-nft` 13.5, `firewalld` 12, `fail2ban` 28,
 `persistent` 11, `openrc-nat` 10.5, and `iptables-services` 4.5.
 
 | Scenario | Shards | Status | Evidence |
@@ -1843,7 +1844,7 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `lockout_tampered_snapshot_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_timeout_rollback_restores_ssh` | core, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_apply_beside_manager` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `iptables-services`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
-| `manager_changed_after_apply` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `manager_changed_after_apply` | ufw, firewalld, persistent | Pending | now also requires `status` to say the next boot's restore would refuse; run 51688354305 passed it without that |
 | `manager_coexistence_survives_reboot` | ufw, firewalld, persistent, iptables-services | Pending | now also requires no warning of a shadowed allow; run 51720893851 passed it without that |
 | `manager_disable_after_coexistence` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `iptables-services`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
 | `manager_ipv6_allow_observed` | persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed`; observed: the dry run says `would_apply` (no saved IPv6 rules) |
@@ -1851,6 +1852,7 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `manager_shadowed_allow_refused` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_ufw_boot_restore_shadowed_allow` | ufw | Pending | no run yet |
 | `manager_ufw_boot_restore_shadowed_and_unread_refused` | ufw | Pending | no run yet |
+| `manager_ufw_boot_restore_shadowed_dualstack` | ufw | Pending | no run yet |
 | `manager_unread_rule_refused` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_boot_ordering_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `manager_disable_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
@@ -2361,6 +2363,11 @@ it.
 | With `conflicts: refused`, `status` says what the next boot restore would do on the rules loaded now | Passed | `cargo test -p manyfw --locked --offline refused_conflict_says` |
 | Elements of foreign sets that move between Apply's captures or before `confirm` are admitted again from one capture; a refusal or a late answer keeps the rollback; map elements still count as a change | Passed | `cargo test -p manyfw-core --locked --offline readmits_it`; `cargo test -p manyfw-core --locked --offline readmission_that_outlasts`; `cargo test -p manyfw --locked --offline readmitted` |
 | An element's countdown is not a change; a fingerprint written by an older build confirms only on an unchanged ruleset | Passed | `cargo test -p manyfw-linux --locked --offline countdown_is_not_a_change`; `cargo test -p manyfw --locked --offline ticking_element`; `cargo test -p manyfw --locked --offline older_fingerprint` |
+| A drop in both address families is one shadowed allow and does not block the boot restore; a mix with anything else does | Passed | `cargo test -p manyfw-core --locked --offline equal_shadows_of_both_families`; `cargo test -p manyfw --locked --offline default_drop_of_both_families` |
+| A foreign change that lands while Apply verifies is judged, not recorded as the expected state | Passed | `cargo test -p manyfw-core --locked --offline moved_during_verify` |
+| A refused readmission says why | Passed | `cargo test -p manyfw-core --locked --offline readmits_it`; `cargo test -p manyfw --locked --offline ownership_change_says` |
+| A restore that leaves ManyFW's own state at the checkpoint is a rollback, whatever foreign elements did | Passed | `cargo test -p manyfw-core --locked --offline left_the_owned_state` |
+| Docker's and firewalld's captured maps, editable or not, refuse no FORWARD or OUTPUT deny | Passed | `cargo test -p manyfw --locked --offline refuses_no_deny` |
 | Named sets are read by type; changed, unreadable or oversized sets stay undecided | Passed | `cargo test -p manyfw-linux --locked --offline named_set` |
 | Sets are judged element by element, including 4096 elements | Passed | `cargo test -p manyfw-core --locked --offline named_set` |
 | An expiring element does not shield later rules | Passed | `cargo test -p manyfw-core --locked --offline expiring` |

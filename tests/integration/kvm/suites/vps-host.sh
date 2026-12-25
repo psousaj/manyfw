@@ -448,6 +448,10 @@ sh /usr/local/lib/mfw-vps/vps-boot-state.sh foreign'
     if groot test -e /etc/mfw-vps/iptables; then
         remove_harness_xtables || exit 3
     fi
+    # SSH allowed before UFW is enabled again.
+    if groot test -e /etc/mfw-vps/ufw-disabled; then
+        groot sh -c 'ufw allow 22/tcp && ufw --force enable && rm -f /etc/mfw-vps/ufw-disabled' || exit 3
+    fi
     if groot test -e /etc/mfw-vps/unread-rule; then
         groot sh "$G/vps-unread-rule.sh" remove || exit 3
     fi
