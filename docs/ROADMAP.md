@@ -1,8 +1,9 @@
 # Roadmap and release gates
 
-The latest published release is **v0.5.0**, Experimental Host Enforcement
-([#65](https://github.com/psousaj/manyfw/issues/65), ADR-0007): Apply runs on
-real hosts behind `--experimental`. v0.4.0 (Experimental Guarded Enforcement)
+The latest published release is **v0.6.0**: boot restore, lockout protection and
+Apply beside other firewall managers. v0.5.0, Experimental Host Enforcement
+([#65](https://github.com/psousaj/manyfw/issues/65), ADR-0007), first ran Apply
+on real hosts behind `--experimental`. v0.4.0 (Experimental Guarded Enforcement)
 ran Apply only in marked disposable KVM guests. The
 [v0.2.0 GitHub Release](https://github.com/psousaj/manyfw/releases/tag/v0.2.0)
 was published on 2026-11-05 from commit `07cbf3e`, and the
@@ -51,7 +52,7 @@ gates. v0.3.0 remains read-only and does not include or authorize
 `apply`; the bounded loopback UDP verdict fixture is not evidence of external
 reachability or complete behavior for every firewall manager and packet path.
 
-## Next release (on `main`, not published)
+## v0.6.0 — Boot restore, lockout protection and coexistence (published)
 
 KVM guest evidence for all of it is in [run 51796052408](TEST-MATRIX.md#run-51796052408-3921427-passed); none is from a real host.
 
@@ -63,7 +64,6 @@ KVM guest evidence for all of it is in [run 51796052408](TEST-MATRIX.md#run-5179
 - [x] Boot restore with a warning beside foreign rules that only drop allowed traffic (ADR-0007)
 - [x] Bans between Apply and `confirm` judged instead of rolled back (ADR-0007)
 - [x] `status` notes an SSH port the confirmed policy closes (ADR-0007)
-- [ ] Publish the release
 
 ## v0.5.0 — Experimental Host Enforcement (published)
 

@@ -700,12 +700,12 @@ may care about:
   NAT, and an allow is only as good as the other managers let it be.
 - Evidence is from disposable KVM guests, not from a real VPS or provider host.
   KVM [run 51796052408](TEST-MATRIX.md#run-51796052408-3921427-passed) on `3921427`
-  passed every suite, all six production-recovery shards and all fourteen
+  passed every suite, all six production-recovery shards and all fifteen
   `vps-host` shards (#67, #68, #69). Its DHCPv6 exchange under a deny default ran
   on a test link inside the guest. Real hosts differ (other distributions, managers,
   kernels, Docker versions). v0.5.0 published host enforcement; the lockout
   protection (#67), boot restore with `enable`/`disable`/`status` (#68) and the
-  VPS-like suite (#69) came after it.
+  VPS-like suite (#69) came with v0.6.0.
 - The refusals of ADR-0007 §1.1 for a Docker container or a non-initial network
   namespace went away with host authorization: ManyFW assumes it runs in the
   host's initial network namespace, as root, on the host it observes. Run inside a

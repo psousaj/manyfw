@@ -7,7 +7,7 @@ exposes and why (`audit`, `explain`), and is designed to coexist with Docker,
 UFW and firewalld instead of overwriting their rules.
 
 > **Status.** The latest release,
-> [v0.5.0](https://github.com/psousaj/manyfw/releases/tag/v0.5.0), runs the
+> [v0.6.0](https://github.com/psousaj/manyfw/releases/tag/v0.6.0), runs the
 > opt-in **experimental** Apply (`--experimental`) on real hosts such as a VPS:
 > a RouterOS-style policy (schema v2: INPUT, FORWARD, OUTPUT, IPv4 NAT,
 > `docker:` sources) planned from the live host in one step
@@ -18,14 +18,11 @@ UFW and firewalld instead of overwriting their rules.
 > and the [security model](docs/SECURITY.md) before using it on a host you care
 > about.
 >
-> **This page describes `main`, which is ahead of v0.5.0.** The installer below
-> installs v0.5.0, which does not have `enable`, `disable`, `status`,
-> `confirm --console`, the lockout checks, the boot restore, Apply beside UFW or
-> firewalld, or the reading of fail2ban's ban list: with it, re-apply the policy
-> after every reboot and follow
-> [its own README](https://github.com/psousaj/manyfw/blob/v0.5.0/README.md).
-> To use them before the next release, build from `main`
-> ([Development](#development)).
+> **New in v0.6.0:** `enable`, `disable` and `status`, restoring the confirmed
+> policy at boot, checks against locking yourself out, and Apply beside UFW,
+> firewalld and fail2ban. Tested in disposable KVM guests only, not on a real
+> VPS. Coming from v0.5.0, follow the [upgrade steps](docs/SECURITY.md#upgrading-from-v050)
+> before the first reboot.
 
 ## A policy
 
@@ -71,7 +68,7 @@ resolves (it warns if an older copy shadows the new one). It only replaces a
 previous ManyFW binary. Review the script before piping it to a shell.
 
 ```sh
-bash scripts/install.sh 0.5.0                  # a specific release
+bash scripts/install.sh 0.6.0                  # a specific release
 bash scripts/install.sh --uninstall            # remove only the binary
 bash scripts/install.sh --user                 # ~/.local/bin, no sudo
 bash scripts/install.sh --dir "$HOME/bin"      # another directory, no sudo
@@ -108,7 +105,7 @@ paths, upstream security groups and other firewall managers.
 ## Experimental Apply
 
 Available since v0.4.0; on real hosts since v0.5.0. This section describes
-`main`, not v0.5.0 ([differences](#manyfw)). It is opt-in
+v0.6.0. It is opt-in
 (`--experimental`) and refuses to run unless all of these hold:
 
 - root. ManyFW never elevates itself: run `sudo manyfw …` using the root-owned copy from the

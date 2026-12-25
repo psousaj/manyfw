@@ -1962,8 +1962,9 @@ Not covered by this suite, and still open:
 Candidate `3921427479c8f5c4d97776144827b0f9a84ca07e`, hosted-runner run
 [51796052408](https://github.com/psousaj/manyfw/actions/runs/51796052408),
 `kvm_suites=all`. Every suite passed, both evidence gates included, in
-disposable KVM guests only; this is not production authorization. The commit
-after it changes Markdown only.
+disposable KVM guests only; this is not production authorization. The commits
+after it change Markdown and raise the version to 0.6.0, with no other code
+change, so the released binaries are not the ones hashed below.
 
 The `vps-host` receipt has `evidence_gates_passed: true`, no blockers and
 `not_applicable: []`; the production-recovery receipt has no blockers. Reviewed
