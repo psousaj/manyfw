@@ -53,7 +53,7 @@ reachability or complete behavior for every firewall manager and packet path.
 
 ## Next release (on `main`, not published)
 
-KVM guest evidence for all of it is in [run 51746310523](TEST-MATRIX.md#run-51746310523-0aa7b87-passed); none is from a real host.
+KVM guest evidence for all of it is in [run 51796052408](TEST-MATRIX.md#run-51796052408-3921427-passed); none is from a real host.
 
 - [x] Automatic lockout protection ([#67](https://github.com/psousaj/manyfw/issues/67))
 - [x] Boot restore, `enable`/`disable`/`status` ([#68](https://github.com/psousaj/manyfw/issues/68))
@@ -61,6 +61,8 @@ KVM guest evidence for all of it is in [run 51746310523](TEST-MATRIX.md#run-5174
 - [x] One-step Apply beside UFW, firewalld and other INPUT filters (ADR-0007)
 - [x] Foreign nftables sets read by element, such as fail2ban's bans (ADR-0007)
 - [x] Boot restore with a warning beside foreign rules that only drop allowed traffic (ADR-0007)
+- [x] Bans between Apply and `confirm` judged instead of rolled back (ADR-0007)
+- [x] `status` notes an SSH port the confirmed policy closes (ADR-0007)
 - [ ] Publish the release
 
 ## v0.5.0 — Experimental Host Enforcement (published)
@@ -170,7 +172,7 @@ stage 8, boot restore with `enable`/`disable` and `status`
 ([#68](https://github.com/psousaj/manyfw/issues/68); host authorization was
 dropped by the owner), are implemented. Their KVM evidence
 ([#69](https://github.com/psousaj/manyfw/issues/69)) is
-[run 51746310523](TEST-MATRIX.md#run-51746310523-0aa7b87-passed) on `0aa7b87`: disposable
+[run 51796052408](TEST-MATRIX.md#run-51796052408-3921427-passed) on `3921427`: disposable
 guests only, no real host.
 
 ## Later

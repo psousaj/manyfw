@@ -161,10 +161,10 @@ A ban that adds a rule through firewalld, the first ban of an `ipset`-based
 action, and an `iptables` extension other than `multiport` still roll it back.
 At boot, the restore works beside such a drop with a warning, and still refuses
 the whole policy for a change it cannot read or that could divert traffic. This support
-has KVM guest evidence ([run 51746310523](docs/TEST-MATRIX.md#run-51746310523-0aa7b87-passed)),
+has KVM guest evidence ([run 51796052408](docs/TEST-MATRIX.md#run-51796052408-3921427-passed)),
 none from a real host, and one source-review audit, whose repairs are not
 re-audited; the boot exception and the reading of named sets (as fail2ban's) had
-three source reviews, and the fixes after the last are not re-reviewed:
+several source reviews, and the small fixes after the last are not re-reviewed:
 
 ```sh
 sudo manyfw plan -f manyfw.toml --observe --experimental --bind > bundle.json  # read-only; review this

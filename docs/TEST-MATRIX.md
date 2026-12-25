@@ -1444,14 +1444,14 @@ KVM guests only, not on a real host.
 
 ## Issue #69: VPS-like host suite (`vps-host`)
 
-**Accepted run: [run 51746310523](#run-51746310523-0aa7b87-passed) on
-`0aa7b87`**, the last commit that changes code: fourteen shards, 138 scenario
+**Accepted run: [run 51796052408](#run-51796052408-3921427-passed) on
+`3921427`**, the last commit that changes code: fifteen shards, 145 scenario
 records, all `Passed`. It repeated every scenario of
+[run 51746310523](#run-51746310523-0aa7b87-passed),
 [run 51720893851](#run-51720893851-5b307e3-passed),
 [run 51688354305](#run-51688354305-0a5bf24-passed) and
 [run 51693426249](#run-51693426249-bc0e849-passed), which most `Passed` rows
-below cite. A run covers its own commit only, in KVM guests only. Added after it, and `Pending`: the `fail2ban-pending` shard and
-`boot_status_ssh_port_closed`. The earlier passed runs are 51635156964
+below cite. A run covers its own commit only, in KVM guests only. The earlier passed runs are 51635156964
 (`1925010`) and [run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`.
 Runs [51608494230](#run-51608494230-611b47c-gate-failed),
 [51624455707](#run-51624455707-82b23b4-gate-failed),
@@ -1839,8 +1839,8 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 
 | Scenario | Shards | Status | Evidence |
 | --- | --- | --- | --- |
-| `boot_disable_removes_only_manyfw` | boot, console, nat, docker, docker-nft, debian, fail2ban, fail2ban-pending, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `fail2ban` and `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed); on `fail2ban-pending`: `Pending`, not run |
-| `boot_enable_is_read_only` | boot, console, nat, docker, docker-nft, debian, fail2ban, fail2ban-pending, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `fail2ban` and `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed); on `fail2ban-pending`: `Pending`, not run |
+| `boot_disable_removes_only_manyfw` | boot, console, nat, docker, docker-nft, debian, fail2ban, fail2ban-pending, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `fail2ban` and `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed); on `fail2ban-pending`, added after it: [run 51796052408](#run-51796052408-3921427-passed) |
+| `boot_enable_is_read_only` | boot, console, nat, docker, docker-nft, debian, fail2ban, fail2ban-pending, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `fail2ban` and `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed); on `fail2ban-pending`, added after it: [run 51796052408](#run-51796052408-3921427-passed) |
 | `boot_encapsulated_route` | boot | Passed | [run 51720893851](#run-51720893851-5b307e3-passed): record `Passed` |
 | `boot_input_destination_cidr_after_reboot` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_nat_restore_after_address_change` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
@@ -1849,11 +1849,11 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `boot_pending_reboot_recovery` | boot, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `boot_refusal_damaged_artifact` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_refusal_foreign_table` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
-| `boot_restore_after_reboot` | boot, debian, openrc | Pending | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record was `Passed`, on `debian` by the `docker_publications: drifted` branch, which now also expects `ssh_access: none` |
+| `boot_restore_after_reboot` | boot, debian, openrc | Passed | [run 51796052408](#run-51796052408-3921427-passed): every listed shard's record is `Passed`, with `ssh_access` in the `debian` branch |
 | `boot_restore_iptables_capabilities` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_status_after_address_change` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_status_after_flush` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
-| `boot_status_ssh_port_closed` | boot | Pending | Not run |
+| `boot_status_ssh_port_closed` | boot | Passed | [run 51796052408](#run-51796052408-3921427-passed): record `Passed` |
 | `boot_unstarted_apply_does_not_block_restore` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `debian_docker_nftables_backend` | debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `debian_docker_source_create_element` | debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
@@ -1867,13 +1867,13 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `docker_source_replan_after_recreate` | docker, docker-nft, debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `docker_sync_busy_collection` | docker | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `fail2ban_boot_restore_shadowed_allow` | fail2ban | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed` |
-| `fail2ban_confirm_window` | fail2ban | Pending | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed`, before it also required the rollback to leave foreign state as it was |
+| `fail2ban_confirm_window` | fail2ban | Passed | [run 51796052408](#run-51796052408-3921427-passed): record `Passed`, foreign state unchanged by the rollback included |
 | `fail2ban_default_action` | fail2ban | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed`, under the gates above |
 | `fail2ban_iptables_action` | fail2ban | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed`, under the gates above |
-| `fail2ban_pending_ban_reaches_allow` | fail2ban-pending | Pending | Not run |
-| `fail2ban_pending_foreign_accept` | fail2ban-pending | Pending | Not run |
-| `fail2ban_pending_iptables_bans` | fail2ban-pending | Pending | Not run |
-| `fail2ban_pending_new_table` | fail2ban-pending | Pending | Not run |
+| `fail2ban_pending_ban_reaches_allow` | fail2ban-pending | Passed | [run 51796052408](#run-51796052408-3921427-passed): record `Passed` |
+| `fail2ban_pending_foreign_accept` | fail2ban-pending | Passed | [run 51796052408](#run-51796052408-3921427-passed): record `Passed` |
+| `fail2ban_pending_iptables_bans` | fail2ban-pending | Passed | [run 51796052408](#run-51796052408-3921427-passed): record `Passed` |
+| `fail2ban_pending_new_table` | fail2ban-pending | Passed | [run 51796052408](#run-51796052408-3921427-passed): record `Passed` |
 | `lockout_confirm_controlmaster_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_confirm_local_hop_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_confirm_new_connection` | core, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
@@ -1956,6 +1956,42 @@ Not covered by this suite, and still open:
 - Any real VPS or provider host: every run is in KVM guests.
 - Kernels other than the guests' (Ubuntu 24.04's, Debian 13's 6.12,
   AlmaLinux 10.2's and Alpine's).
+
+### Run 51796052408 (3921427): passed
+
+Candidate `3921427479c8f5c4d97776144827b0f9a84ca07e`, hosted-runner run
+[51796052408](https://github.com/psousaj/manyfw/actions/runs/51796052408),
+`kvm_suites=all`. Every suite passed, both evidence gates included, in
+disposable KVM guests only; this is not production authorization. The commit
+after it changes Markdown only.
+
+The `vps-host` receipt has `evidence_gates_passed: true`, no blockers and
+`not_applicable: []`; the production-recovery receipt has no blockers. Reviewed
+here: both receipts, the status of the 145 records of the fifteen shards, and
+the evidence named below; of the other suites only the result. The binaries are:
+
+- `x86_64-unknown-linux-gnu`: `9cc4bc963a04fd986b767968386fdb7e1512c351d76fdcf6d19084e614b0623e`
+- `x86_64-unknown-linux-musl`: `0bffc58340c565429f86c7cd0699fa3b79111b5e19e9ce73fa3ddf00084b5d1b`
+
+What it adds:
+
+- **Bans that add rules between Apply and `confirm`** (`fail2ban-pending`
+  shard). The first `nftables` ban, which creates fail2ban's table, and with
+  `iptables-multiport` the first ban, a second one and an unban, all confirm. A
+  ban that reaches the allow does not: the confirmed table comes back.
+- **A foreign `accept` added in that window still rolls the change back**,
+  although the policy would be admitted beside it.
+- **The note of a closed SSH port**: `status` stays healthy and names port 2222
+  alone, for an `sshd` of its own and for `ssh.socket`, and stops when the
+  listener is gone.
+
+What it does **not** show: a foreign change during the batch itself or during
+`verify`; a changed quota limit; an untrusted `/usr/bin/manyfw`; an SSH port only
+systemd holds, before `sshd` first starts; an SSH port open in one address
+family only through NAT; and what [run 51746310523](#run-51746310523-0aa7b87-passed)
+lists, except bans that add rules. [Run 51793548752](https://github.com/psousaj/manyfw/actions/runs/51793548752)
+on `b0579ce` passed every suite too; the repair of the SSH note after it made
+this one necessary.
 
 ### Run 51746310523 (0aa7b87): passed
 
@@ -2451,8 +2487,9 @@ The `vps-host` manager shards (`ufw`, `firewalld`, `persistent`) carry the
 coexistence scenarios.
 
 The rows about shadowed allows and named sets are the owner's decision of
-2026-12-25 (ADR-0007): three independent source reviews, the repairs made after
-the last not re-reviewed; KVM evidence in [run 51746310523](#run-51746310523-0aa7b87-passed).
+2026-12-25 (ADR-0007), as are those about foreign changes that only restrict.
+Independent source reviews: five of the work and a closing one of the repairs,
+whose own small repairs are not re-reviewed. KVM evidence in [run 51796052408](#run-51796052408-3921427-passed).
 The fail2ban results of [run 51720893851](#run-51720893851-5b307e3-passed)
 predate it.
 

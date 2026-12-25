@@ -557,8 +557,9 @@ What this does **not** cover:
   sets and the boot restore beside a shadowed allow (ADR-0007, 2026-12-25) had
   three independent source reviews: no critical or high finding. Repairing the
   third's showed that the exception could restore beside a drop still in doubt
-  for one address family. The findings are repaired or recorded, and the repairs made after the third are **not re-reviewed**. All of it ran in
-  the accepted KVM [run 51746310523](TEST-MATRIX.md#run-51746310523-0aa7b87-passed).
+  for one address family. The findings are repaired or recorded. Later work and
+  repairs had a fourth review, an audit and a closing review (below). All of it ran in
+  the accepted KVM [run 51796052408](TEST-MATRIX.md#run-51796052408-3921427-passed).
 
 ## Host enforcement on real hosts
 
@@ -601,7 +602,7 @@ may care about:
   [Remote-management lockout protection](#remote-management-lockout-protection).
 - **One-step Apply beside another manager's INPUT chain** (UFW, firewalld,
   iptables-nft or your own ruleset; owner decision, 2026-12-24, ADR-0007). KVM
-  [run 51746310523](TEST-MATRIX.md#run-51746310523-0aa7b87-passed) ran it beside UFW,
+  [run 51796052408](TEST-MATRIX.md#run-51796052408-3921427-passed) ran it beside UFW,
   firewalld, netfilter-persistent, AlmaLinux's iptables units and fail2ban, in
   guests only. One independent
   source-review audit of
@@ -698,7 +699,7 @@ may care about:
   does not model VRF, re-injected traffic, cloud security groups or upstream
   NAT, and an allow is only as good as the other managers let it be.
 - Evidence is from disposable KVM guests, not from a real VPS or provider host.
-  KVM [run 51746310523](TEST-MATRIX.md#run-51746310523-0aa7b87-passed) on `0aa7b87`
+  KVM [run 51796052408](TEST-MATRIX.md#run-51796052408-3921427-passed) on `3921427`
   passed every suite, all six production-recovery shards and all fourteen
   `vps-host` shards (#67, #68, #69). Its DHCPv6 exchange under a deny default ran
   on a test link inside the guest. Real hosts differ (other distributions, managers,
@@ -917,22 +918,22 @@ apply.
 Residual risks, stated plainly:
 
 - **The boot exception and the reading of named sets have KVM guest evidence
-  only** ([run 51746310523](TEST-MATRIX.md#run-51746310523-0aa7b87-passed)), none
+  only** ([run 51796052408](TEST-MATRIX.md#run-51796052408-3921427-passed)), none
   from a real host; policies with NAT are not exercised there. One independent source audit of `fd48d39..538b56d`
   found no critical or high issue, and a focused review of its repairs found no
   new fail-open. That review's findings are repaired
   ([ADR-0007](adr/0007-host-enforcement.md)), and those later repairs are not
   re-audited. A further independent review of `b633745..944450f` found no
   fail-open and nothing critical or high, and a fourth, of `944450f..0aa7b87`,
-  no fail-open and nothing above low; the repairs of the latter's findings are
-  not re-reviewed. An audit of the change that judges restrict-only objects
+  no fail-open and nothing above low; the repairs of the latter's findings were
+  part of the audit that follows. An audit of the change that judges restrict-only objects
   found no fail-open in what is left out, but two medium gaps beside it: a
   foreign change landing during the batch became the expected state unjudged,
   and a named quota's changed limit was invisible. The second, and the panic on
-  an unexpected `xt` object, predate or sit beside that change; the repairs are
-  **not re-reviewed** and have no KVM evidence. The closing review of
+  an unexpected `xt` object, predate or sit beside that change; both are repaired,
+  with unit evidence only. The closing review of
   e5af99c..6c60614 found no fail-open and nothing above low: its two lows about
-  the `ssh_access` note are repaired, and the one about the timing of the
+  the `ssh_access` note are repaired (**not re-reviewed**), and the one about the timing of the
   admitted capture is documented above. A command that hangs while ManyFW reads the ruleset (`nft`,
   `iptables-save`) is not timed out: it holds the transaction lock past the
   deadline, and the rollback waits until it ends.
@@ -948,7 +949,7 @@ Residual risks, stated plainly:
   addresses, records and services as they are when it runs. A table, ruleset or
   unit that only the next boot loads is not in it.
 - **Boot evidence is from KVM guests only.** KVM
-  [run 51746310523](TEST-MATRIX.md#run-51746310523-0aa7b87-passed) on `0aa7b87` accepted the
+  [run 51796052408](TEST-MATRIX.md#run-51796052408-3921427-passed) on `3921427` accepted the
   reboot scenarios on Ubuntu 24.04, Debian 13, AlmaLinux 10.2 and Alpine guests
   ([#69](https://github.com/psousaj/manyfw/issues/69)). No real VPS or provider
   host has run them, nor other kernels or images. Beside UFW,

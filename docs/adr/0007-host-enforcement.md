@@ -2732,3 +2732,15 @@ No fail-open and nothing above low; the ten audit findings are closed.
   separate reads. A ban that comes and goes in step with them can be confirmed
   unjudged. Only drop or reject objects and set elements can differ, so nothing
   opens, and `status` still reports the conflict while the ban is loaded.
+
+## 2026-12-25: accepted KVM run on `3921427`
+
+KVM [run 51796052408](../TEST-MATRIX.md#run-51796052408-3921427-passed)
+passed every suite and both evidence gates. It supersedes "no KVM evidence" in
+the sections since the run on `0aa7b87` for bans that add rules while a change is
+pending (confirmed, or rolled back where they reach an allow), a foreign `accept`
+that is still refused, and the note of a closed SSH port. The closing review
+covered what those sections call not reviewed; only its own repairs are not
+re-reviewed. Unit evidence only: a foreign change during the batch, a quota's
+limit, an untrusted executable, and the states `status` says it cannot tell.
+Guests only, no real host.
