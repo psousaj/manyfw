@@ -144,7 +144,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan.shard_names(),
                          ["core", "boot", "console", "nat", "docker", "docker-nft", "debian",
                           "ufw", "firewalld", "persistent", "iptables-services", "fail2ban",
-                          "openrc", "openrc-nat"])
+                          "fail2ban-pending", "openrc", "openrc-nat"])
         for name, entry in plan.SHARDS.items():
             with self.subTest(name):
                 self.assertEqual(len(entry["scenarios"]), len(set(entry["scenarios"])))
@@ -1226,6 +1226,242 @@ wait_until() { shift 2; echo "$*" >>"$scenario_dir/calls"; }""")
             ])
 
 
+class PendingBanTests(unittest.TestCase):
+    """Bans that add rules, chains or tables while a confirmation is pending."""
+
+    # `nft -s list table ip filter` as fail2ban 1.0.2 left it in run 51746310523.
+    filter_table = """table ip filter {{
+\tchain f2b-sshd {{
+{rejects}\t\tcounter return
+\t}}
+
+\tchain INPUT {{
+\t\ttype filter hook input priority filter; policy accept;
+\t\tip protocol tcp tcp dport 22 counter {jump}
+\t}}
+}}"""
+
+    def library(self, directory, call, stubs=""):
+        return bash(f"""source {KVM / 'lib' / 'vps-common.sh'}
+source {KVM / 'lib' / 'vps-manager.sh'}
+source {KVM / 'lib' / 'vps-fail2ban.sh'}
+scenario_dir={directory}
+KVM_DIR={KVM}
+die() {{ echo "$*" >&2; exit 1; }}
+ok() {{ :; }}
+note() {{ :; }}
+{stubs}
+{call}
+""")
+
+    def test_the_iptables_ban_is_a_chain_a_jump_and_a_reject_of_exactly_these(self):
+        def reject(address):
+            return f"\t\tip saddr {address} counter reject\n"
+        first, second = "203.0.113.9", "198.51.100.23"
+        for name, rejects, jump, wanted, passes in (
+            ("first", reject(first), "jump f2b-sshd", '"$F2B_ADDRESS"', True),
+            ("both", reject(first) + reject(second), "jump f2b-sshd",
+             '"$F2B_ADDRESS" "$F2B_SECOND"', True),
+            ("second missing", reject(first), "jump f2b-sshd",
+             '"$F2B_ADDRESS" "$F2B_SECOND"', False),
+            ("second left", reject(first) + reject(second), "jump f2b-sshd",
+             '"$F2B_ADDRESS"', False),
+            ("no jump", reject(first), "accept", '"$F2B_ADDRESS"', False),
+            ("a drop", reject(first).replace("reject", "drop"), "jump f2b-sshd",
+             '"$F2B_ADDRESS"', False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory) / "filter.nft"
+                path.write_text(self.filter_table.format(rejects=rejects, jump=jump))
+                result = self.library(directory, f"expect_f2b_chain {wanted}",
+                                      f"groot() {{ cat {path}; }}")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_a_table_the_ban_should_create_must_be_absent_before(self):
+        for name, tables, passes in (("absent", "table inet vps_foreign", True),
+                                     ("present", "table inet f2b-table", False),
+                                     ("another family", "table ip f2b-table", True)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                result = self.library(directory, "expect_no_table inet f2b-table",
+                                      f"groot() {{ echo '{tables}'; }}")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_a_rollback_must_be_complete_and_leave_the_foreign_rules(self):
+        for name, status, diagnostic, moved, passes in (
+            ("rolled back", "1", "ownership changed outside the transaction", False, True),
+            ("confirmed", "0", "ownership changed outside the transaction", False, False),
+            ("deadline", "1", "confirmation deadline has expired", False, False),
+            ("foreign touched", "1", "ownership changed outside the transaction", True, False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                base = pathlib.Path(directory)
+                (base / "w-confirm.rc").write_text(status + "\n")
+                (base / "w-confirm.err").write_text(
+                    json.dumps({"status": "error", "diagnostic": diagnostic}) + "\n")
+                (base / "w-changed.json").write_text("changed\n")
+                after = "other" if moved else "changed"
+                result = self.library(directory, "APPLY_ID=tx; fail2ban_rolled_back w previous", f"""
+wait_state() {{ :; }}
+snapshot_foreign() {{ echo {after} >"$1"; }}
+owned_table() {{ :; }}
+expect_same_owned_table() {{ :; }}
+expect_healthy() {{ :; }}
+expect_status() {{ :; }}
+vm_ssh() {{ :; }}""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def run_scenario(self, name, diagnostic, verdict="accepted"):
+        with tempfile.TemporaryDirectory() as directory:
+            return self.library(directory, f"scenario_{name}", f"""
+for f in fail2ban_clean fail2ban_pending_start fail2ban_window fail2ban_confirmed \\
+    fail2ban_unban expect_no_table expect_f2b_table expect_f2b_chain foreign_begin \\
+    stage_policy confirm_baseline owned_table expect_healthy; do
+    eval "$f() {{ :; }}"
+done
+policy_allow() {{ :; }}
+groot() {{ :; }}
+BASELINE_ID=previous
+fail2ban_rolled_back() {{ F2B_DIAGNOSTIC='{diagnostic}'; }}
+fail2ban_dry() {{ F2B_VERDICT={verdict}; F2B_DIAGNOSTIC=; }}""")
+
+    def test_a_reaching_ban_and_the_control_are_told_apart_by_their_refusals(self):
+        foreign = "ownership changed outside the transaction"
+        reached = (f"{foreign}; the changed ruleset was not admitted again: backend: "
+                   "allow rule vps-anywhere conflicts with foreign rule x")
+        for name, scenario, diagnostic, verdict, passes in (
+            ("reached", "fail2ban_pending_ban_reaches_allow", reached, "accepted", True),
+            ("rolled back unjudged", "fail2ban_pending_ban_reaches_allow", foreign,
+             "accepted", False),
+            ("control", "fail2ban_pending_foreign_accept", foreign, "accepted", True),
+            ("control judged", "fail2ban_pending_foreign_accept", reached, "accepted", False),
+            ("control not admitted", "fail2ban_pending_foreign_accept", foreign, "refused", False),
+        ):
+            with self.subTest(name):
+                result = self.run_scenario(scenario, diagnostic, verdict)
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+
+def closed_ssh(listener="0.0.0.0:2222", family="IPv4", port=2222):
+    """The product's line for one listener (`status/ssh.rs`)."""
+    return (f"SSH listens on {listener}, and the confirmed policy blocks new {family} connections "
+            "from every source to it while it is loaded, now and after a reboot: to reach SSH "
+            f"there, apply a policy that allows TCP port {port}")
+
+
+class ClosedSshPortTests(unittest.TestCase):
+    """What the boot shard reads of `status` beside an SSH listener it closes."""
+
+    closed = {"state": "closed_by_policy", "details": [closed_ssh()]}
+
+    def library(self, directory, call, stubs=""):
+        return bash(f"""source {KVM / 'lib' / 'vps-common.sh'}
+source {KVM / 'lib' / 'vps-boot.sh'}
+scenario_dir={directory}
+G=/g
+die() {{ echo "$*" >&2; exit 1; }}
+{stubs}
+{call}
+""")
+
+    def test_the_item_is_exactly_that_of_the_closed_listener_or_none(self):
+        closed = self.closed
+        for name, item, wanted, noted in (
+            ("closed", closed, "2222", True),
+            ("closed, expected none", closed, "none", False),
+            ("another port", closed, "2200", False),
+            ("22 too", {**closed, "details": [closed_ssh(),
+                                              closed_ssh("0.0.0.0:22", port=22)]}, "2222", False),
+            ("22 over IPv6 too", {**closed, "details": [
+                closed_ssh(), closed_ssh("[::]:22", "IPv6", 22)]}, "2222", False),
+            ("another family", {**closed, "details": [closed_ssh(family="IPv6")]}, "2222", False),
+            ("another state", {**closed, "state": "unknown"}, "2222", False),
+            ("none", {"state": "none"}, "none", True),
+            ("none, expected closed", {"state": "none"}, "2222", False),
+            ("none with details", {"state": "none", "details": []}, "none", False),
+            ("unknown", {"state": "unknown", "details": ["x"]}, "none", False),
+            ("no item", None, "none", False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory) / "status.json"
+                path.write_text(json.dumps({} if item is None else {"ssh_access": item}))
+                result = self.library(directory, f"ssh_port_noted {wanted} {path}")
+                self.assertEqual(result.returncode, 0 if noted else 1, result.stderr)
+
+    def test_a_closed_listener_must_be_an_sshd_dropped_and_noted(self):
+        sshd = 'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=9,fd=3))'
+        only_init = 'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("systemd",pid=1,fd=3))'
+        for name, listener, client, item, passes in (
+            ("as required", sshd, "echo timed out; return 1", self.closed, True),
+            ("held by init only", only_init, "echo timed out; return 1", self.closed, False),
+            ("admitted", sshd, "return 0", self.closed, False),
+            ("refused, not dropped", sshd, "echo refused; return 1", self.closed, False),
+            ("nothing said", sshd, "echo timed out; return 1", {"state": "none"}, False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory) / "report.json"
+                path.write_text(json.dumps({"ssh_access": item}))
+                result = self.library(directory, "expect_closed_ssh_listener x", f"""
+ok() {{ :; }}
+vm_ssh() {{ :; }}
+expect_healthy() {{ STATUS_FILE={path}; }}
+groot() {{
+    case "$*" in
+        "ss "*) echo '{listener}' ;;
+        "ip netns exec "*) {client} ;;
+    esac
+}}""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_the_socket_keeps_its_marker_until_it_is_restored(self):
+        for name, restart, passes in (("restarted", "true", True), ("failed", "false", False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                base = pathlib.Path(directory)
+                (base / "marker").touch()
+                (base / "dropin").touch()
+                path = stub_path(directory, {
+                    "systemctl": f'echo "$*" >>{base}/calls\n'
+                                 f'[ "$1 $2" != "restart ssh.socket" ] || {restart}',
+                }, real=("rm",))
+                result = self.library(directory, "ssh_socket_restore", f"""
+SSH_SOCKET_DROPIN={base}/dropin SSH_SOCKET_MARKER={base}/marker
+groot() {{ PATH={path} /bin/sh -c "$3"; }}""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+                self.assertFalse((base / "dropin").exists())
+                self.assertEqual((base / "marker").exists(), not passes)
+                calls = (base / "calls").read_text().splitlines()
+                self.assertEqual(calls[:3], ["daemon-reload", "stop ssh.service",
+                                             "restart ssh.socket"])
+                # Port 22 is not left without a server.
+                self.assertEqual("start ssh.service" in calls, not passes)
+
+    def test_the_cleanup_restores_the_socket_or_stops_the_shard(self):
+        body = shell_function(SUITE_PATH, "cleanup_scenario")
+        self.assertIn('if groot test -e "$SSH_SOCKET_MARKER"; then\n'
+                      "        ssh_socket_restore && wait_ssh || exit 3", body)
+
+    def test_the_probe_reads_the_greeting_it_is_told_to_expect(self):
+        for greeting, prefix, passes in ((b"ok", (), True), (b"SSH-2.0-x\r\n", ("SSH-",), True),
+                                         (b"SSH-2.0-x\r\n", (), False), (b"ok", ("SSH-",), False)):
+            with self.subTest((greeting, prefix)), socket.socket() as server:
+                server.bind(("127.0.0.1", 0))
+                server.listen()
+                server.settimeout(10)
+
+                def serve():
+                    connection, _ = server.accept()
+                    with connection:
+                        connection.sendall(greeting)
+
+                thread = threading.Thread(target=serve)
+                thread.start()
+                result = subprocess.run(
+                    [sys.executable, "-I", str(KVM / "guest" / "vps-connect.py"), "127.0.0.1",
+                     "127.0.0.1", str(server.getsockname()[1]), *prefix],
+                    capture_output=True, text=True, check=False)
+                thread.join()
+                self.assertEqual(result.returncode == 0, passes, result.stdout)
+
+
 class DiagnosticsTests(unittest.TestCase):
     def test_the_network_capture_is_read_only_bounded_and_best_effort(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1815,6 +2051,8 @@ DOCKER0_DRIFT = {
         "confirmed policy"]},
     "restore_blocker": {"state": "none"}, "docker_sync": {"state": "not_needed"},
     "nat_host_addresses": {"state": "none"}, "conflicts": {"state": "clear"},
+    # Added to the report after that run.
+    "ssh_access": {"state": "none"},
     "docker_publications": {"status": "drifted", "details": [
         "Docker's container bridges or their links changed since planning (planned docker0 "
         "(ifindex 3), live docker0 (ifindex 5)); a FORWARD default would cut the containers of a "
@@ -1893,6 +2131,8 @@ scenario_boot_restore_after_reboot
             ("unknown publications", self.changed(docker_publications={
                 "status": "unknown", "details": [detail]}), {}),
             ("another bad item", self.changed(conflicts={"state": "refused"}), {}),
+            ("a closed SSH port", self.changed(ssh_access={"state": "closed_by_policy",
+                                                           "details": ["x"]}), {}),
             ("an item this check does not know", self.changed(novel={"state": "bad"}), {}),
             ("no FORWARD default deny", self.changed(confirmed_plan=summary), {}),
             ("another transaction", self.changed(confirmed_plan={

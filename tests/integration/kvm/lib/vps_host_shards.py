@@ -83,6 +83,7 @@ SHARDS = {
         "boot_restore_iptables_capabilities",
         "boot_input_destination_cidr_after_reboot",
         "boot_encapsulated_route",
+        "boot_status_ssh_port_closed",
         "boot_disable_removes_only_manyfw",
     )),
     # Ubuntu 24.04 with a virtio console added: `confirm --console` on ttyS0,
@@ -181,6 +182,16 @@ SHARDS = {
         "fail2ban_confirm_window",
         "fail2ban_iptables_action",
         "fail2ban_boot_restore_shadowed_allow",
+        "boot_disable_removes_only_manyfw",
+    )),
+    # The same package, for what its bans do while a confirmation is pending:
+    # a shard of its own, as the other's deadlines leave no room.
+    "fail2ban-pending": _shard("ubuntu", "fail2ban", (
+        "boot_enable_is_read_only",
+        "fail2ban_pending_new_table",
+        "fail2ban_pending_iptables_bans",
+        "fail2ban_pending_ban_reaches_allow",
+        "fail2ban_pending_foreign_accept",
         "boot_disable_removes_only_manyfw",
     )),
     # Alpine/OpenRC, no foreign manager: lifecycle, lockout and reboot.

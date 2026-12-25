@@ -400,6 +400,7 @@ for link in /sys/class/net/mfw-pad*; do [ ! -e "$link" ] || ip link delete "${li
 ip link delete mfw-encap 2>/dev/null
 /usr/sbin/nft delete table inet vps_encap 2>/dev/null
 /usr/sbin/nft delete table inet vps_timeout 2>/dev/null
+/usr/sbin/nft delete table inet vps_accept 2>/dev/null
 if [ -e /etc/sysctl.d/99-mfw-vps-nat.conf ]; then
     rm -f /etc/sysctl.d/99-mfw-vps-nat.conf
     sysctl -qw net.ipv4.ip_forward=0
@@ -442,6 +443,9 @@ if [ -e /etc/mfw-vps/docker-daemon.json.saved ]; then
 fi
 sh /usr/local/lib/mfw-vps/vps-boot-state.sh foreign'
     # Status 3: the guest is not clean, and no later scenario can be trusted.
+    if groot test -e "$SSH_SOCKET_MARKER"; then
+        ssh_socket_restore && wait_ssh || exit 3
+    fi
     if groot test -e /etc/mfw-vps/dnat-address; then
         release_dnat_address || exit 3
     fi

@@ -7,10 +7,12 @@
 # fail2ban's rules are never written, and the harness is never cut off. A ban
 # landing between plan and Apply invalidates no bundle: the live elements judge
 # it. A ban or unban while a confirmation is pending is judged by the same
-# rules. The boot restore is judged with fail2ban's table loaded before it. What
-# the contract does not decide is recorded: whether fail2ban has a chain before
-# any ban, and whether a ban is loaded again after a reboot. Provisioning leaves
-# fail2ban installed and disabled.
+# rules, also where it adds a rule, a chain or a table that can only drop or
+# reject; any other foreign change still rolls back. The boot restore is judged
+# with fail2ban's table loaded before it. What the contract does not decide is
+# recorded: whether fail2ban has a chain before any ban, and whether a ban is
+# loaded again after a reboot. Provisioning leaves fail2ban installed and
+# disabled.
 
 # A documentation address (TEST-NET-3), never the harness's source.
 F2B_ADDRESS=203.0.113.9
@@ -375,6 +377,30 @@ fail2ban_confirmed() {
     vm_ssh true || die "the harness source cannot open a new SSH connection ($1)"
 }
 
+# The change made in the window NAME was not admitted: `confirm` was refused,
+# the transaction rolled back to the table confirmed as PREVIOUS (saved as
+# previous.json), which is healthy, and nothing foreign was touched. Sets
+# F2B_DIAGNOSTIC.
+fail2ban_rolled_back() {
+    local name=$1 previous=$2
+    [[ "$(session_rc "$name" confirm)" =~ ^[1-9][0-9]*$ ]] \
+        || die "confirm was not refused ($name): status $(session_rc "$name" confirm)"
+    F2B_DIAGNOSTIC=$(refusal_diagnostic "$scenario_dir/$name-confirm.err") \
+        || die "confirm left no refusal: $(tail -1 "$scenario_dir/$name-confirm.err" 2>/dev/null)"
+    [[ "$F2B_DIAGNOSTIC" != *'deadline has expired'* ]] \
+        || die "confirm was refused for its deadline, not for the change ($name): $F2B_DIAGNOSTIC"
+    note "confirm refused ($name): $F2B_DIAGNOSTIC"
+    wait_state rolled_back 120 "$APPLY_ID"
+    snapshot_foreign "$scenario_dir/$name-rolled-back.json" ordered
+    cmp -s "$scenario_dir/$name-changed.json" "$scenario_dir/$name-rolled-back.json" \
+        || die "the rollback changed the foreign rules ($name)"
+    owned_table "$scenario_dir/restored.json"
+    expect_same_owned_table "$scenario_dir/previous.json" "$scenario_dir/restored.json"
+    expect_healthy rolled-back
+    expect_status confirmed_plan.transaction_id "$previous"
+    vm_ssh true || die "the harness source cannot open a new SSH connection ($name)"
+}
+
 # The harness's own drop of SSH from one address, held in a set whose element
 # ages: its `expires` differs in every listing.
 timed_table_add() {
@@ -407,7 +433,7 @@ timed_wait() {
 # nothing; a ban that reaches an allow of it does, and the confirmed table comes
 # back. An element that merely ages is no change at all.
 scenario_fail2ban_confirm_window() {
-    local previous diagnostic
+    local previous
     fail2ban_remove
     foreign_begin
     fail2ban_configure default
@@ -433,19 +459,7 @@ scenario_fail2ban_confirm_window() {
     previous=$APPLY_ID
     owned_table "$scenario_dir/previous.json"
     fail2ban_window reached any fail2ban_ban
-    [[ "$(session_rc reached confirm)" =~ ^[1-9][0-9]*$ ]] \
-        || die "confirm was not refused after a ban that reaches the allow: status $(session_rc reached confirm)"
-    diagnostic=$(refusal_diagnostic "$scenario_dir/reached-confirm.err") \
-        || die "confirm left no refusal: $(tail -1 "$scenario_dir/reached-confirm.err" 2>/dev/null)"
-    [[ "$diagnostic" != *'deadline has expired'* ]] \
-        || die "confirm was refused for its deadline, not for the ban: $diagnostic"
-    note "confirm after a ban that reaches the allow: $diagnostic"
-    wait_state rolled_back 120 "$APPLY_ID"
-    owned_table "$scenario_dir/restored.json"
-    expect_same_owned_table "$scenario_dir/previous.json" "$scenario_dir/restored.json"
-    expect_healthy rolled-back
-    expect_status confirmed_plan.transaction_id "$previous"
-    vm_ssh true || die 'the harness source cannot open a new SSH connection'
+    fail2ban_rolled_back reached "$previous"
     ok 'a ban that reaches the allow while pending: not confirmed, the confirmed table is back and SSH works'
 
     timed_table_add
@@ -455,6 +469,149 @@ scenario_fail2ban_confirm_window() {
     groot /usr/sbin/nft delete table inet vps_timeout || die 'cannot delete the set with a timeout'
     expect_healthy removed
     fail2ban_remove
+}
+
+# --- a ban that adds rules, a chain or a table while pending -------------------
+
+# No table of fail2ban's: its own, and the empty `filter` tables its iptables
+# action leaves.
+fail2ban_clean() {
+    fail2ban_remove
+    fail2ban_drop_empty_filter
+}
+# fail2ban_pending_start ACTION: a confirmed allow of the harness's SSH, and
+# fail2ban running with that ban action and nothing banned.
+fail2ban_pending_start() {
+    fail2ban_configure "$1"
+    policy_any_source | stage_policy any
+    policy_allow | stage_policy harness
+    confirm_baseline
+    fail2ban_start
+}
+# Test bed: no table FAMILY NAME, so that what follows makes it.
+expect_no_table() {
+    local tables
+    tables=$(groot /usr/sbin/nft list tables) || die 'cannot list the nftables tables'
+    ! grep -qx "table $1 $2" <<<"$tables" || die "test bed: table $1 $2 exists before the change"
+}
+# Test bed: the nftables action made its table, set and chain with the ban.
+expect_f2b_table() {
+    local listing
+    listing=$(groot /usr/sbin/nft -s list table inet f2b-table) \
+        || die 'test bed: the ban made no inet f2b-table'
+    [[ "$listing" == *'set addr-set-sshd '* && "$listing" == *'hook input'* \
+        && "$listing" == *reject* && "$listing" == *"$F2B_ADDRESS"* ]] \
+        || die "test bed: inet f2b-table does not ban $F2B_ADDRESS as expected: $listing"
+}
+# expect_f2b_chain ADDRESS...: the iptables action's chain, the jump to it from
+# INPUT, and its reject of exactly these of the two addresses the harness bans.
+expect_f2b_chain() {
+    local listing address
+    listing=$(groot /usr/sbin/nft -s list table ip filter) \
+        || die 'test bed: the ban made no ip filter table'
+    [[ "$listing" == *'chain f2b-sshd '* && "$listing" == *'hook input'* \
+        && "$listing" == *'jump f2b-sshd'* ]] \
+        || die "test bed: the iptables action made no chain and jump: $listing"
+    for address in "$F2B_ADDRESS" "$F2B_SECOND"; do
+        if [[ " $* " == *" $address "* ]]; then
+            grep -qE "ip saddr ${address//./\\.} .*reject" <<<"$listing" \
+                || die "test bed: no reject of $address: $listing"
+        else
+            [[ "$listing" != *"$address"* ]] || die "test bed: $address is still banned: $listing"
+        fi
+    done
+}
+
+# The first ban of the nftables action makes a table, a set, a chain and a
+# rule, none of which can admit anything.
+scenario_fail2ban_pending_new_table() {
+    fail2ban_clean
+    foreign_begin
+    fail2ban_pending_start default
+    expect_no_table inet f2b-table
+    fail2ban_window first harness fail2ban_ban
+    expect_f2b_table
+    fail2ban_confirmed first
+    ok 'the first ban, which creates inet f2b-table, while pending: confirmed and healthy'
+    fail2ban_clean
+    expect_healthy removed
+}
+
+# The iptables action adds rules, and with its first ban a table and chains.
+scenario_fail2ban_pending_iptables_bans() {
+    fail2ban_clean
+    foreign_begin
+    fail2ban_pending_start iptables-multiport
+    expect_no_table ip filter
+    fail2ban_window first harness fail2ban_ban
+    expect_f2b_chain "$F2B_ADDRESS"
+    fail2ban_confirmed first
+    ok 'the first ban, which creates the chain, its jump and reject, while pending: confirmed and healthy'
+    fail2ban_window second harness fail2ban_ban "$F2B_SECOND"
+    expect_f2b_chain "$F2B_ADDRESS" "$F2B_SECOND"
+    fail2ban_confirmed second
+    ok 'a second ban, one more reject, while pending: confirmed and healthy'
+    fail2ban_window unban harness fail2ban_unban "$F2B_SECOND"
+    expect_f2b_chain "$F2B_ADDRESS"
+    fail2ban_confirmed unban
+    ok 'an unban, one reject less, while pending: confirmed and healthy'
+    fail2ban_clean
+    expect_healthy removed
+}
+
+# The same kind of change reaching an allow of the pending policy.
+scenario_fail2ban_pending_ban_reaches_allow() {
+    local previous
+    fail2ban_clean
+    foreign_begin
+    fail2ban_pending_start iptables-multiport
+    expect_no_table ip filter
+    previous=$BASELINE_ID
+    owned_table "$scenario_dir/previous.json"
+    fail2ban_window reached any fail2ban_ban
+    expect_f2b_chain "$F2B_ADDRESS"
+    fail2ban_rolled_back reached "$previous"
+    conflict_refusal "$F2B_DIAGNOSTIC" vps-anywhere
+    ok 'a ban that reaches the allow while pending: not confirmed, the confirmed table is back and SSH works'
+    fail2ban_unban
+    expect_healthy unbanned
+    ok 'after unban the previous confirmed policy is healthy'
+    fail2ban_clean
+    expect_healthy removed
+}
+
+accept_table_add() {
+    groot sh -c 'set -e
+/usr/sbin/nft add table inet vps_accept
+/usr/sbin/nft add chain inet vps_accept input "{ type filter hook input priority 0 ; policy accept ; }"
+/usr/sbin/nft add rule inet vps_accept input ip saddr "$1" accept' sh "$F2B_ADDRESS" \
+        || die 'test bed: cannot add the table with an accept'
+}
+
+# The control: a harmless `accept` is not a change that can only drop or
+# reject, so it rolls back although the policy would still be admitted.
+scenario_fail2ban_pending_foreign_accept() {
+    local previous
+    fail2ban_clean
+    foreign_begin
+    policy_allow | stage_policy harness
+    confirm_baseline
+    previous=$BASELINE_ID
+    owned_table "$scenario_dir/previous.json"
+    expect_no_table inet vps_accept
+    fail2ban_window accept harness accept_table_add
+    fail2ban_rolled_back accept "$previous"
+    [[ "$F2B_DIAGNOSTIC" == *'ownership changed outside the transaction'* \
+        && "$F2B_DIAGNOSTIC" != *'conflicts with'* && "$F2B_DIAGNOSTIC" != *'may conflict with'* ]] \
+        || die "the accept was not refused as a foreign change: $F2B_DIAGNOSTIC"
+    # The same policy beside the same accept is admitted.
+    F2B_CHAINS='inet vps_accept input'
+    fail2ban_dry accept-admitted harness vps-management
+    [[ "$F2B_VERDICT" == accepted ]] \
+        || die "test bed: the policy is not admitted beside the accept: $F2B_DIAGNOSTIC"
+    ok 'a foreign accept added while pending: not confirmed although the policy is admitted beside it'
+    groot /usr/sbin/nft delete table inet vps_accept || die 'cannot delete the table with an accept'
+    expect_healthy removed
 }
 
 # fail2ban's rules in the kernel BEFORE the boot restore, which the shard's real

@@ -1450,7 +1450,8 @@ records, all `Passed`. It repeated every scenario of
 [run 51720893851](#run-51720893851-5b307e3-passed),
 [run 51688354305](#run-51688354305-0a5bf24-passed) and
 [run 51693426249](#run-51693426249-bc0e849-passed), which most `Passed` rows
-below cite. A run covers its own commit only, in KVM guests only. The earlier passed runs are 51635156964
+below cite. A run covers its own commit only, in KVM guests only. Added after it, and `Pending`: the `fail2ban-pending` shard and
+`boot_status_ssh_port_closed`. The earlier passed runs are 51635156964
 (`1925010`) and [run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`.
 Runs [51608494230](#run-51608494230-611b47c-gate-failed),
 [51624455707](#run-51624455707-82b23b4-gate-failed),
@@ -1483,6 +1484,7 @@ its pinned SHA-512 before every use.
 | `persistent` | Ubuntu 24.04 with netfilter-persistent, saved INPUT rules (ACCEPT TCP 18080, DROP TCP 18081) and stand-in `iptables.service`/`ip6tables.service`: the same, with an IPv6 allow recorded and not judged |
 | `iptables-services` | AlmaLinux 10.2 (dated vault image `AlmaLinux-10-GenericCloud-10.2-20261109.0`, pinned SHA-256), SELinux enforcing (asserted), the distribution's own `iptables.service`/`ip6tables.service` from `iptables-nft-services` with the `persistent` shard's saved IPv4 rules and none for IPv6: `enable`, Apply beside them, a reboot, `disable` |
 | `fail2ban` | Ubuntu 24.04 with its own `fail2ban` package and sshd jail, no other manager: the distribution's ban action, then `iptables-multiport`, with real rules; bans while a confirmation is pending; the boot restore with fail2ban's table loaded before it (below) |
+| `fail2ban-pending` | The same guest as `fail2ban`: bans that add rules, a chain or a table while a confirmation is pending, and a foreign `accept` as the control (below). Its own shard because `fail2ban` has no deadline room left |
 | `openrc` | Alpine/OpenRC, no foreign manager and no iptables frontend (asserted): lifecycle, lockout (the v1 simulator pair included) and reboot |
 | `openrc-nat` | The same guest: the simulator against real connections for a `redirect` that keeps the port, one that moves it, and a `dnat` of SSH to another local address. Its own shard because `openrc` has no deadline room left |
 
@@ -1565,6 +1567,39 @@ the change, and a `confirm` over a new connection, and neither Apply nor
 | harness-only allow, with `203.0.113.9` already banned: a ban of `198.51.100.23`, then, in another Apply, its unban | confirmed, the table in the kernel, `healthy` |
 | allow from anywhere, the set empty: a ban of `203.0.113.9` | `confirm` refused, not for the deadline (the diagnostic is recorded); the transaction `rolled_back`, the previously confirmed table back and still the confirmed one, `healthy`, SSH works |
 | harness-only allow beside the harness's own `flags timeout` set holding `203.0.113.50` with `timeout 1h` in a drop of port 22 at priority 0: at least 3 s of the element's timeout pass | confirmed and `healthy` |
+
+The `fail2ban-pending` shard changes more than elements while a confirmation is
+pending. A change made only of objects that can only drop or reject (rules,
+chains holding only those and `return`, jumps to them, plain sets, and a table
+and accept-policy filter base chain holding nothing else) is judged by the live
+admission; any other foreign change rolls back. Each window is an Apply, the
+change and a `confirm` over a new connection, from a confirmed allow of SSH from
+the harness source; neither Apply, `confirm` nor a rollback may change foreign
+state. Each scenario first asserts that the table its change creates is absent,
+and after the change that the ban made it; a failure of either is a changed test
+bed, not a product result.
+
+| Scenario | While pending | Required |
+| --- | --- | --- |
+| `fail2ban_pending_new_table` | harness-only allow, the `nftables` action, no `inet f2b-table`: the first ban of `203.0.113.9` creates the table, its set, chain and rule | confirmed and `healthy` |
+| `fail2ban_pending_iptables_bans` | harness-only allow, `iptables-multiport`, no `ip filter` table: the first ban (chain, jump, reject), then in another Apply a ban of `198.51.100.23`, then in a third its unban | each confirmed and `healthy` |
+| `fail2ban_pending_ban_reaches_allow` | allow from anywhere, `iptables-multiport`, no `ip filter` table: the first ban of `203.0.113.9` | `confirm` refused as a (possible) conflict of `vps-anywhere`, `rolled_back`, the previous confirmed table back, `healthy` (also after the unban), SSH works |
+| `fail2ban_pending_foreign_accept` | harness-only allow: a table of the harness's own with one `accept` of `203.0.113.9` on an accept-policy INPUT chain | `confirm` refused as `ownership changed outside the transaction` with no conflict, `rolled_back` to the previous table, although a dry run of the same policy beside that table `would_apply` |
+
+`boot_status_ssh_port_closed` (`boot`) confirms an allow of port 22 from the
+harness and then adds an SSH listener on port 2222, which no rule allows: first
+an `sshd` of its own, then `ssh.socket` with a further `ListenStream`, the
+service restarted so that `sshd` holds both sockets. Each time an SSH greeting
+is read on 2222 from the guest itself, a connection from the client namespace is
+dropped, a new connection to 22 works, `status` stays `healthy` (exit 0) and its
+`ssh_access` is `closed_by_policy` with one detail, that of `0.0.0.0:2222` over
+IPv4: nothing of port 22, whose `[::]` listener serves only the family the
+policy has no allow for. Without the extra listener `ssh_access` is `none` with
+no details. The expected item is defined in one place (`ssh_port_noted`,
+`lib/vps-boot.sh`). The `ssh.socket` drop-in is a runtime one (`/run`), and the
+runner restores the socket after a scenario that failed before doing so, or
+stops the shard. A port held by systemd alone, before `sshd` first starts, is
+not exercised.
 
 `fail2ban_boot_restore_shadowed_allow` puts fail2ban's rules in the kernel
 before the restore, which the shard's start order never does: it saves
@@ -1797,14 +1832,15 @@ OpenRC has no such check.
 
 The worst-case sum of confirmation deadlines (every Apply's `--timeout`) stays
 under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
-`boot` 26.5, `nat` 25, `openrc` 23.75, `debian` 21.75, `console` 17.5, `docker`
+`boot` 28, `nat` 25, `openrc` 23.75, `debian` 21.75, `console` 17.5, `docker`
 17, `ufw` 16.5, `docker-nft` 13.5, `firewalld` 12, `fail2ban` 28,
-`persistent` 11, `openrc-nat` 10.5, and `iptables-services` 4.5.
+`fail2ban-pending` 16.5, `persistent` 11, `openrc-nat` 10.5, and
+`iptables-services` 4.5.
 
 | Scenario | Shards | Status | Evidence |
 | --- | --- | --- | --- |
-| `boot_disable_removes_only_manyfw` | boot, console, nat, docker, docker-nft, debian, fail2ban, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `fail2ban` and `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
-| `boot_enable_is_read_only` | boot, console, nat, docker, docker-nft, debian, fail2ban, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `fail2ban` and `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
+| `boot_disable_removes_only_manyfw` | boot, console, nat, docker, docker-nft, debian, fail2ban, fail2ban-pending, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `fail2ban` and `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed); on `fail2ban-pending`: `Pending`, not run |
+| `boot_enable_is_read_only` | boot, console, nat, docker, docker-nft, debian, fail2ban, fail2ban-pending, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `fail2ban` and `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed); on `fail2ban-pending`: `Pending`, not run |
 | `boot_encapsulated_route` | boot | Passed | [run 51720893851](#run-51720893851-5b307e3-passed): record `Passed` |
 | `boot_input_destination_cidr_after_reboot` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_nat_restore_after_address_change` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
@@ -1813,10 +1849,11 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `boot_pending_reboot_recovery` | boot, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `boot_refusal_damaged_artifact` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_refusal_foreign_table` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
-| `boot_restore_after_reboot` | boot, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `debian` by the `docker_publications: drifted` branch |
+| `boot_restore_after_reboot` | boot, debian, openrc | Pending | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record was `Passed`, on `debian` by the `docker_publications: drifted` branch, which now also expects `ssh_access: none` |
 | `boot_restore_iptables_capabilities` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_status_after_address_change` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `boot_status_after_flush` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `boot_status_ssh_port_closed` | boot | Pending | Not run |
 | `boot_unstarted_apply_does_not_block_restore` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `debian_docker_nftables_backend` | debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `debian_docker_source_create_element` | debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
@@ -1830,9 +1867,13 @@ under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
 | `docker_source_replan_after_recreate` | docker, docker-nft, debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
 | `docker_sync_busy_collection` | docker | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `fail2ban_boot_restore_shadowed_allow` | fail2ban | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed` |
-| `fail2ban_confirm_window` | fail2ban | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed` |
+| `fail2ban_confirm_window` | fail2ban | Pending | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed`, before it also required the rollback to leave foreign state as it was |
 | `fail2ban_default_action` | fail2ban | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed`, under the gates above |
 | `fail2ban_iptables_action` | fail2ban | Passed | [run 51746310523](#run-51746310523-0aa7b87-passed): record `Passed`, under the gates above |
+| `fail2ban_pending_ban_reaches_allow` | fail2ban-pending | Pending | Not run |
+| `fail2ban_pending_foreign_accept` | fail2ban-pending | Pending | Not run |
+| `fail2ban_pending_iptables_bans` | fail2ban-pending | Pending | Not run |
+| `fail2ban_pending_new_table` | fail2ban-pending | Pending | Not run |
 | `lockout_confirm_controlmaster_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_confirm_local_hop_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
 | `lockout_confirm_new_connection` | core, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |

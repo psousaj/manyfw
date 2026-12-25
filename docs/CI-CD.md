@@ -292,9 +292,10 @@ run is 51688354305 on `0a5bf24`, and covers that commit only; the
 [test matrix](TEST-MATRIX.md#run-51688354305-0a5bf24-passed) says what it ran and
 what it does not show (`enable`'s boot ordering cycle report among it), and lists
 the earlier runs.
-It always runs as its fourteen
+It always runs as its fifteen
 shards (`core`, `boot`, `console`, `nat`, `docker`, `docker-nft`, `debian`, `ufw`, `firewalld`,
-`persistent`, `iptables-services`, `fail2ban`, `openrc`, `openrc-nat`), one job and one fresh guest each, named
+`persistent`, `iptables-services`, `fail2ban`,
+`fail2ban-pending`, `openrc`, `openrc-nat`), one job and one fresh guest each, named
 `KVM vps-host-<shard>`, within the same 60-minute limit; the image cache key
 covers the Ubuntu, Alpine, Debian and AlmaLinux pins of `lib/images.env`. The
 plan is `tests/integration/kvm/lib/vps_host_shards.py`, described in the
@@ -331,7 +332,7 @@ such package may end it `NotApplicable`
 ([test matrix](TEST-MATRIX.md#issue-69-vps-like-host-suite-vps-host)).
 
 Locally, on an authorized KVM runner only,
-`tests/integration/kvm/run-suite.sh vps-host [shard]` runs one shard, or all fourteen
+`tests/integration/kvm/run-suite.sh vps-host [shard]` runs one shard, or all fifteen
 one after another. It needs the `x86_64-unknown-linux-musl` target for the
 `openrc` and `openrc-nat` shards.
 

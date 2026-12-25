@@ -119,7 +119,8 @@ report = json.load(open(sys.argv[1], encoding="utf-8"))
 planned, live, transaction = sys.argv[2:]
 items = {"confirmed_plan": "confirmed", "pending_transaction": "none", "owned_table": "in_sync",
          "recovery_supervisor": "running", "boot_restore": "restored", "restore_blocker": "none",
-         "docker_sync": "not_needed", "nat_host_addresses": "none", "conflicts": "clear"}
+         "docker_sync": "not_needed", "nat_host_addresses": "none", "conflicts": "clear",
+         "ssh_access": "none"}
 assert set(report) == {"version", "overall", "docker_publications", *items}, sorted(report)
 assert report["overall"] == "degraded", report["overall"]
 for name, state in items.items():
@@ -618,6 +619,122 @@ foreign_units() {
     else
         groot sh -c "rc-update show -v | grep -v manyfw-; ls /etc/init.d | grep -v manyfw-" >"$1"
     fi
+}
+
+# --- an SSH listener on a port the confirmed policy closes ---------------------
+
+CLOSED_SSH_PORT=2222
+# A runtime drop-in: a reboot, the runner's power cycle included, drops it. The
+# marker says until when ssh.socket may hold the port.
+SSH_SOCKET_DROPIN=/run/systemd/system/ssh.socket.d/zz-mfw-vps.conf
+SSH_SOCKET_MARKER=/run/mfw-vps/ssh-socket
+# A socket is not started while its service runs; the service is stopped, which
+# keeps open sessions, and the next connection starts it with every socket. A
+# failure puts it back, so that port 22 is not lost.
+SSH_SOCKET_RELOAD='systemctl daemon-reload
+systemctl stop ssh.service
+systemctl restart ssh.socket || { systemctl start ssh.service; exit 1; }'
+
+ssh_socket_listen() {
+    groot sh -c "set -e
+mkdir -p /run/mfw-vps ${SSH_SOCKET_DROPIN%/*}
+touch $SSH_SOCKET_MARKER
+printf '%s\n' '[Socket]' 'ListenStream=0.0.0.0:$CLOSED_SSH_PORT' >$SSH_SOCKET_DROPIN
+$SSH_SOCKET_RELOAD"
+}
+# Also the runner's cleanup after a scenario that did not get this far.
+ssh_socket_restore() {
+    groot sh -c "set -e
+rm -f $SSH_SOCKET_DROPIN
+$SSH_SOCKET_RELOAD
+rm -f $SSH_SOCKET_MARKER"
+}
+
+# The one definition of what `status` says of SSH ports the confirmed policy
+# closes, its `ssh_access`. `ssh_port_noted PORT FILE`: exactly the one line of
+# an IPv4 listener on every address at PORT. `ssh_port_noted none FILE`: state
+# `none`, without details.
+ssh_port_noted() {
+    python3 -I -c 'import json,sys
+port, path = sys.argv[1:]
+expected = {"state": "none"}
+if port != "none":
+    expected = {"state": "closed_by_policy", "details": [
+        f"SSH listens on 0.0.0.0:{port}, and the confirmed policy blocks new IPv4 connections "
+        "from every source to it while it is loaded, now and after a reboot: to reach SSH there, "
+        f"apply a policy that allows TCP port {port}"]}
+sys.exit(0 if json.load(open(path, encoding="utf-8")).get("ssh_access") == expected else 1)' \
+        "$1" "$2"
+}
+# expect_ssh_access NAME PORT|none, in the status report NAME took.
+expect_ssh_access() {
+    ssh_port_noted "$2" "$STATUS_FILE" \
+        || die "status ($1): ssh_access is not that of '$2': $(cat "$STATUS_FILE")"
+}
+
+closed_port_probe() {
+    groot ip netns exec vpsclient python3 -I "$G/vps-connect.py" 198.18.51.2 198.18.51.1 \
+        "$CLOSED_SSH_PORT" SSH-
+}
+# expect_closed_ssh_listener NAME: an sshd answers on CLOSED_SSH_PORT on this
+# host, the policy drops it from the client, and `status` stays healthy and
+# says so, of that port alone.
+expect_closed_ssh_listener() {
+    local name=$1 listener
+    listener=$(groot ss -Hltnp "sport = :$CLOSED_SSH_PORT") || die 'cannot list the listeners'
+    printf '%s\n' "$listener" >"$scenario_dir/$name-listener.txt"
+    [[ "$listener" == *'"sshd"'* ]] \
+        || die "test bed: no sshd holds port $CLOSED_SSH_PORT ($name): $listener"
+    groot python3 -I "$G/vps-connect.py" 198.18.51.1 198.18.51.1 "$CLOSED_SSH_PORT" SSH- \
+        || die "test bed: no SSH server answers on port $CLOSED_SSH_PORT ($name)"
+    guest_fails closed_port_probe >"$scenario_dir/$name-client.txt" 2>&1 \
+        || die "the confirmed policy admits port $CLOSED_SSH_PORT ($name)"
+    grep -q 'timed out' "$scenario_dir/$name-client.txt" \
+        || die "the client was not refused by a drop: $(cat "$scenario_dir/$name-client.txt")"
+    expect_healthy "$name"
+    expect_ssh_access "$name" "$CLOSED_SSH_PORT"
+    vm_ssh true || die "the harness source cannot open a new SSH connection ($name)"
+}
+# Healthy and nothing said, once nothing listens on CLOSED_SSH_PORT.
+expect_no_closed_ssh_listener() {
+    local listener
+    listener=$(groot ss -Hltn "sport = :$CLOSED_SSH_PORT") || die 'cannot list the listeners'
+    [[ -z "$listener" ]] || die "test bed: port $CLOSED_SSH_PORT is still listening ($1): $listener"
+    vm_ssh true || die "the harness source cannot open a new SSH connection ($1)"
+    expect_healthy "$1"
+    expect_ssh_access "$1" none
+}
+
+port_free() {
+    local listener
+    listener=$(groot ss -Hltn "sport = :$1") || return 1
+    [[ -z "$listener" ]]
+}
+# A second SSH listener beside port 22, on a port no rule allows: an sshd of
+# its own, then the distribution's ssh.socket with one more address.
+scenario_boot_status_ssh_port_closed() {
+    foreign_begin
+    confirm_baseline
+    groot systemctl is-active --quiet ssh.socket || die 'test bed: SSH is not socket-activated'
+    expect_no_closed_ssh_listener before
+
+    alt_sshd_start 0.0.0.0 "$CLOSED_SSH_PORT"
+    expect_closed_ssh_listener process
+    ok 'an sshd on a closed port: status is healthy and names it alone'
+    groot sh -c 'kill "$(cat /run/mfw-vps/sshd.pid)" && rm -f /run/mfw-vps/sshd.pid' \
+        || die 'cannot stop the second sshd'
+    wait_until 30 'the second sshd to stop listening' port_free "$CLOSED_SSH_PORT"
+    expect_no_closed_ssh_listener process-gone
+    ok 'with that sshd gone there is no note'
+
+    ssh_socket_listen || die 'cannot add the port to ssh.socket'
+    wait_ssh || die 'SSH was lost when ssh.socket got another port'
+    expect_closed_ssh_listener socket
+    ok 'ssh.socket on a closed port: status is healthy and names it alone'
+    ssh_socket_restore || die 'cannot restore ssh.socket'
+    wait_ssh || die 'SSH was lost when ssh.socket was restored'
+    expect_no_closed_ssh_listener socket-gone
+    ok 'with the port gone from ssh.socket there is no note'
 }
 
 # `disable` removes ManyFW's units and table, keeps its history and changes no

@@ -173,13 +173,14 @@ assert "not known" not in json.dumps(management), management' "$scenario_dir/loc
 # other address of this host has a listener on that port. The system's sshd and
 # ssh.socket, and so the harness's SSH, are not touched.
 ALT_SSH_PORT=2200
-# alt_sshd_start LISTEN-ADDRESS: it and no other.
+# alt_sshd_start LISTEN-ADDRESS [PORT]: it and no other; port ALT_SSH_PORT
+# unless PORT says otherwise.
 alt_sshd_start() {
     groot sh -c 'set -e
 mkdir -p /run/mfw-vps /run/sshd
-printf "%s\n" "Port 2200" "ListenAddress $1" "PidFile /run/mfw-vps/sshd.pid" \
+printf "%s\n" "Port $2" "ListenAddress $1" "PidFile /run/mfw-vps/sshd.pid" \
     "UsePAM yes" "PasswordAuthentication no" >/run/mfw-vps/sshd_config
-/usr/sbin/sshd -f /run/mfw-vps/sshd_config' alt-sshd "$1"
+/usr/sbin/sshd -f /run/mfw-vps/sshd_config' alt-sshd "$1" "${2:-$ALT_SSH_PORT}"
 }
 # alt_peer COMMAND: a new SSH connection from 198.18.51.2 to that server.
 alt_peer() {
