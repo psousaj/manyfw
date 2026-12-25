@@ -3,7 +3,8 @@
 //! be observed is reported as unknown, never as healthy.
 
 use super::boot_restore::{
-    BootHost, BootOutcome, BootResult, RESULT_FILE, RestoreBlock, RestoreRefusal, trusted_storage,
+    BootForecast, BootOutcome, BootResult, RESULT_FILE, RestoreBlock, RestoreRefusal,
+    forecast_boot_restore, trusted_storage,
 };
 use super::forward_check::{
     Report as ForwardReport, SetHealth, check_source_sets_in, forward_check,
@@ -47,7 +48,7 @@ pub(super) trait StatusProbe {
     fn admission(&self, plan: &TransactionPlan) -> Result<(), AdmissionFailure>;
     /// The boot restore's admission of the confirmed plan against the live
     /// host: the allows it would find shadowed, or why it would refuse.
-    fn boot_admission(&self, plan: &TransactionPlan) -> Result<Vec<ShadowedAllow>, String>;
+    fn boot_forecast(&self, plan: &TransactionPlan) -> Result<BootForecast, String>;
     /// Why a planned `docker:` source network no longer stands as planned,
     /// `None` when all do; an `Err` when that cannot be told.
     fn source_networks(&self, plan: &TransactionPlan) -> Result<Option<String>, String>;
@@ -276,17 +277,52 @@ fn boot_grade(boot_restore: &str, conflicts: &str) -> Grade {
 }
 
 /// What the next boot's restore would make of the rules that refuse an Apply
-/// now, by the restore's own admission of them. It runs before the network is
-/// up, so this judges the rules loaded now, not that moment.
-fn next_boot_line(boot: &Result<Vec<ShadowedAllow>, String>) -> String {
-    let outcome = match boot {
-        Ok(shadowed) if !shadowed.is_empty() => {
-            "would restore the policy with a warning, since only drops or rejects of allowed traffic stand in the way"
+/// now, by the restore's own admission of them. The restore may run before the
+/// network is up: where that changes the outcome, both are said.
+fn next_boot_line(forecast: &Result<BootForecast, String>) -> String {
+    let forecast = match forecast {
+        Ok(forecast) => forecast,
+        Err(error) => {
+            return format!(
+                "on the rules loaded now, what the next boot's restore would do cannot be told: {}",
+                bounded_reason(error)
+            );
         }
-        Ok(_) => "would restore it: it does not make that check",
-        Err(_) => "would refuse to restore it",
     };
-    format!("on the rules loaded now, the next boot's restore {outcome}")
+    let outcome = |judged: &Result<Vec<ShadowedAllow>, String>| {
+        match judged {
+        Ok(shadowed) if !shadowed.is_empty() => (
+            0,
+            "would restore the policy with a warning, since only drops or rejects of allowed traffic stand in the way".to_owned(),
+        ),
+        Ok(_) => (
+            1,
+            "would restore it: it does not make that check".to_owned(),
+        ),
+        Err(reason) => (
+            2,
+            format!("would refuse to restore it: {}", bounded_reason(reason)),
+        ),
+    }
+    };
+    let (kind, configured) = outcome(&forecast.configured);
+    let (early_kind, before_network) = outcome(&forecast.before_network);
+    if kind == early_kind {
+        return format!("on the rules loaded now, the next boot's restore {configured}");
+    }
+    format!(
+        "on the rules loaded now, what the next boot's restore does depends on whether the host's addresses are configured when it runs: if they are, it {configured}; before the network is up, it {before_network}"
+    )
+}
+
+/// The longest refusal reason a status line repeats.
+const REASON_LIMIT: usize = 600;
+
+fn bounded_reason(reason: &str) -> String {
+    match reason.char_indices().nth(REASON_LIMIT) {
+        Some((end, _)) => format!("{}...", &reason[..end]),
+        None => reason.to_owned(),
+    }
 }
 
 impl StatusReport {
@@ -456,7 +492,7 @@ pub(super) fn status<P: StatusProbe>(probe: &P) -> StatusReport {
                         format!("Apply would refuse the confirmed plan now: {error}"),
                     );
                     item.details
-                        .push(next_boot_line(&probe.boot_admission(plan)));
+                        .push(next_boot_line(&probe.boot_forecast(plan)));
                     item
                 }
                 Err(AdmissionFailure::Unknown(error)) => Item::with(
@@ -1000,8 +1036,8 @@ impl StatusProbe for LiveProbe<'_> {
         )
     }
 
-    fn boot_admission(&self, plan: &TransactionPlan) -> Result<Vec<ShadowedAllow>, String> {
-        text(BootHost::admit(&NftBackend, plan))
+    fn boot_forecast(&self, plan: &TransactionPlan) -> Result<BootForecast, String> {
+        text(forecast_boot_restore(plan))
     }
 
     fn source_networks(&self, plan: &TransactionPlan) -> Result<Option<String>, String> {

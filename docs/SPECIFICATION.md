@@ -1879,7 +1879,9 @@ there is no repository-relative default policy path.
   `"status":"enabled_restore_blocked"` with
   `"restore_ordering_cycle":{"state":"restore_ordering_cycle",
   "cycles":[{"members":["<unit>/<job>",...],"deleted_jobs":["<unit>/<job>",...]}],
-  "details":[reported,note]}` (only the cycles naming a ManyFW unit), a line
+  "details":[reported,note]}` (only the cycles naming a ManyFW unit; `note`, as
+  the note for cycles between other units, says that the skipped unit can be the
+  SSH server or the network), a line
   `ERROR: restore_ordering_cycle: ...` on stderr and exit 1, the units installed
   and enabled. It is a field of its own: `restore_blocker` may be set beside it,
   and `status` does not judge it. Such a cycle counts even from a run that then
@@ -2002,8 +2004,12 @@ there is no repository-relative default policy path.
   <boot ID>, by <writer>, at unix time <seconds>)`, and a re-correlated source
   that is in sync is `healthy`), `nat_host_addresses`
   (`none`, `current`, `changed`, `unknown`), `conflicts` (when `refused`, a
-second detail says whether the next boot restore would restore the policy with a
-warning, restore it, or refuse, on the rules loaded now; Apply's admission of
+  second detail says whether the next boot restore would restore the policy with
+  a warning, restore it, or refuse (with the reason, at most 600 characters), on
+  the rules loaded now without ManyFW's own table; where the outcome differs
+  between the host's current addresses and loopback alone, as before the network
+  is up, it says both; when the rules cannot be captured it says the outcome
+  cannot be told; Apply's admission of
   the confirmed plan now: `clear`, `refused` with the reason, `unknown` when it
   refuses while evidence is missing, such as Docker unreachable or unreadable
   legacy tables, addresses or links, `not_checked`) and `docker_publications`

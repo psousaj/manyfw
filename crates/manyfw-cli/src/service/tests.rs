@@ -281,6 +281,9 @@ const RECOVERY_SERVICE: &str = "/etc/systemd/system/manyfw-recovery.service";
 const RESTORE_SERVICE: &str = "/etc/systemd/system/manyfw-restore.service";
 const SYNC_SERVICE: &str = "/etc/systemd/system/manyfw-docker-sync.service";
 
+/// What an operator must know of any ordering cycle before rebooting.
+const UNREACHABLE: &str = "With or without ManyFW, the unit systemd skips can be the SSH server or the network, so the host can boot unreachable: fix the cycle or have console access before rebooting";
+
 #[test]
 fn enable_installs_the_embedded_systemd_units_and_only_enables_the_restore() {
     let host = Host::new(ServiceManager::Systemd);
@@ -1038,6 +1041,7 @@ fn enable_reports_a_boot_ordering_cycle_through_the_restore() {
     for words in [
         "may skip the boot restore or another unit",
         "cannot fix a cycle between other units",
+        UNREACHABLE,
         "journalctl -b | grep 'ordering cycle'",
         "not_run_this_boot",
     ] {
@@ -1121,6 +1125,7 @@ fn a_cycle_between_other_units_is_noted_and_blocks_nothing() {
         .unwrap();
     assert!(note.contains("firewalld.service/start"), "{note}");
     assert!(note.contains("does not prove"), "{note}");
+    assert!(note.contains(UNREACHABLE), "{note}");
     let json = serde_json::to_value(&report).unwrap();
     assert!(json.get("restore_ordering_cycle").is_none());
 }

@@ -1115,6 +1115,149 @@ fn the_default_drop_of_both_families_shadows_a_dual_family_allow() {
     }
 }
 
+/// Loopback and two addresses of the KVM guests, as local sources and local
+/// delivery of a running host.
+fn configured() -> manyfw_core::backend::LocalSources {
+    manyfw_core::backend::LocalSources::from(
+        [
+            "127.0.0.0/8",
+            "::1/128",
+            "10.0.2.15/32",
+            "2001:db8:77::1/128",
+        ]
+        .map(|network| network.parse().unwrap())
+        .to_vec(),
+    )
+}
+
+/// `status` forecasts the boot restore on a running host, where ManyFW's table
+/// is loaded; the restore runs without it. Both judge the same rules the same
+/// way, with the host's addresses and before the network is up.
+#[test]
+fn the_forecast_judges_the_rules_as_the_boot_restore_finds_them() {
+    use super::super::coexistence_tests::{accepted, shape, ssh, with_fail2ban};
+    use crate::observe::tests::{SHAPES, captured_shape};
+    const UFW: &str = "ufw-with-docker-iptables";
+    // The capture as the guest had it, ManyFW's table included.
+    let live = || captured_shape(SHAPES.iter().find(|one| one.name == UFW).unwrap());
+    let denied = |mut captured: manyfw_linux::CapturedFirewall| {
+        let mut listing: Value = serde_json::from_slice(&captured.outputs["nft"]).unwrap();
+        let entries = listing["nftables"].as_array_mut().unwrap();
+        let first = entries
+            .iter()
+            .position(|entry| {
+                entry["rule"]["family"] == json!("ip")
+                    && entry["rule"]["chain"] == json!("ufw-user-input")
+            })
+            .unwrap();
+        entries.insert(
+            first,
+            json!({"rule": {"family": "ip", "table": "filter", "chain": "ufw-user-input",
+            "handle": 901, "expr": [
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}},
+                           "right": "203.0.113.9"}},
+                {"counter": {"packets": 0, "bytes": 0}},
+                {"drop": null}
+            ]}}),
+        );
+        captured
+            .outputs
+            .insert("nft".into(), serde_json::to_vec(&listing).unwrap());
+        let save = String::from_utf8(captured.outputs["iptables-save"].clone()).unwrap();
+        let accept = "[4:176] -A ufw-user-input -p tcp -m tcp --dport 22 -j ACCEPT\n";
+        let deny = "[0:0] -A ufw-user-input -s 203.0.113.9/32 -j DROP\n";
+        assert!(save.contains(accept));
+        captured.outputs.insert(
+            "iptables-save".into(),
+            save.replace(accept, &format!("{deny}{accept}"))
+                .into_bytes(),
+        );
+        captured
+    };
+    let (_, plan) = accepted(shape(UFW), &ssh(22));
+    let web = "version = 2\ndefault_action = \"deny\"\n\n[[rules]]\nid = \"web\"\nsource = \"any\"\ndestination = \"host:self\"\nprotocol = \"tcp\"\nports = [80]\naction = \"allow\"\npriority = 10\n";
+    let empty = crate::observe::tests::captured_listing(
+        &json!({"nftables": [{"metainfo": {"version": "1.1.3"}}]}),
+    );
+    let (_, dual) = accepted(empty, web);
+    assert!(
+        live().outputs["nft"]
+            .windows(b"\"manyfw\"".len())
+            .any(|window| window == b"\"manyfw\"")
+    );
+    for (name, plan, captured, rule) in [
+        ("ufw deny, table live", &plan, denied(live()), "ssh"),
+        ("ufw deny, no table", &plan, denied(shape(UFW)), "ssh"),
+        (
+            "f2b set, table live",
+            &plan,
+            with_fail2ban(live(), &["203.0.113.9"]),
+            "ssh",
+        ),
+        (
+            "f2b set, no table",
+            &plan,
+            with_fail2ban(shape(UFW), &["203.0.113.9"]),
+            "ssh",
+        ),
+        ("both default drops, table live", &dual, live(), "web"),
+        ("both default drops, no table", &dual, shape(UFW), "web"),
+    ] {
+        let forecast = boot_forecast(plan, &captured, &configured(), &configured())
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        for (when, judged) in [
+            ("configured", forecast.configured),
+            ("before the network", forecast.before_network),
+        ] {
+            let shadowed = judged.unwrap_or_else(|error| panic!("{name}, {when}: {error}"));
+            assert_eq!(shadowed.len(), 1, "{name}, {when}: {shadowed:?}");
+            assert_eq!(shadowed[0].rule, rule, "{name}, {when}");
+        }
+    }
+    // The restore itself stays strict: it never runs beside a table.
+    let listing = denied(live()).listing().unwrap();
+    let captured = denied(live());
+    let refused = admit_ruleset(
+        &plan,
+        &listing,
+        &captured.legacy(),
+        &captured.dumps(),
+        configured(),
+        configured(),
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(refused, TransactionError::OwnershipChanged);
+}
+
+/// A drop of one of the host's own addresses reaches the allow only where the
+/// host has that address: the forecast says so, not one of the two outcomes.
+#[test]
+fn a_forecast_that_depends_on_the_addresses_has_both_outcomes() {
+    use super::super::coexistence_tests::{accepted, shape, ssh};
+    const UFW: &str = "ufw-with-docker-iptables";
+    let mut captured = shape(UFW);
+    let mut listing: Value = serde_json::from_slice(&captured.outputs["nft"]).unwrap();
+    listing["nftables"].as_array_mut().unwrap().extend([
+        json!({"table": {"family": "inet", "name": "site"}}),
+        json!({"chain": {"family": "inet", "table": "site", "name": "input",
+            "type": "filter", "hook": "input", "prio": 10, "policy": "accept"}}),
+        json!({"rule": {"family": "inet", "table": "site", "chain": "input", "handle": 3,
+        "expr": [
+            {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}},
+                       "right": "10.0.2.15"}},
+            {"drop": null}
+        ]}}),
+    ]);
+    captured
+        .outputs
+        .insert("nft".into(), serde_json::to_vec(&listing).unwrap());
+    let (_, plan) = accepted(shape(UFW), &ssh(22));
+    let forecast = boot_forecast(&plan, &captured, &configured(), &configured()).unwrap();
+    assert_eq!(forecast.configured.unwrap()[0].rule, "ssh");
+    assert_eq!(forecast.before_network.unwrap(), []);
+}
+
 /// What `enable` records when it newly enables the restore without running
 /// it, so that `status` does not call that boot unrestored.
 #[test]

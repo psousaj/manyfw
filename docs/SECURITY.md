@@ -899,6 +899,28 @@ Residual risks, stated plainly:
   [audit history](#remote-management-lockout-protection).
 - **A refusal at boot leaves the host without ManyFW's policy**, including its
   deny defaults. Nothing retries it. Run `manyfw status` after a boot.
+- **An ordering cycle can leave the host unreachable, with or without
+  ManyFW.** The unit systemd deletes to break one need not be a firewall's: it
+  can be the SSH server or the network. Measured on the stock Ubuntu 24.04
+  cloud image with firewalld (KVM run 51732705301, on `b633745`): the boot
+  after `enable` broke its cycles by deleting `ssh.socket`, `dbus.socket`,
+  `polkit.service`, `iscsid.socket` and others, and the guest came up without
+  SSH. The cycle is the image's own (`cloud-init.service` runs before
+  `sysinit.target` and `firewalld.service` before `network-pre.target`), logged
+  on the boot before `enable` with no ManyFW unit in it. ManyFW's restore then
+  sits on the path too. Fix such a cycle, or have console access, before
+  rebooting.
+- **ManyFW's ordering can itself close a cycle** on a host that has none, only
+  where a unit the restore runs after (`nftables`, `netfilter-persistent`,
+  `iptables`, `ip6tables`, `ufw`, `firewalld`) is ordered after the network and
+  is not ordered before `network-pre.target`, as a hand-written unit of one of
+  those names may be. The units of `ufw`, `netfilter-persistent`, `nftables`
+  and `firewalld` in Ubuntu 26.04, and Fedora's `iptables.service`, are ordered
+  before it. `systemd-analyze verify` (systemd 259) on those Ubuntu units with
+  modelled cloud-init and networkd units showed no cycle with ufw,
+  netfilter-persistent and nftables, with or without ManyFW; a unit named
+  `iptables.service` ordered `After=network.target` had a cycle only with it.
+  `enable` reports a cycle through its units.
 - **An ordering cycle of the host's own can keep the restore from running.**
   Where a boot already has a cycle through `network-pre.target` (observed: the
   stock Ubuntu 24.04 cloud image with firewalld and cloud-init), systemd breaks

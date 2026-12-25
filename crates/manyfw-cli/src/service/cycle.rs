@@ -27,6 +27,10 @@ use super::System;
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
+/// What an operator must know of any ordering cycle before rebooting: the job
+/// systemd deletes to break it need not be a firewall's.
+const UNREACHABLE: &str = "With or without ManyFW, the unit systemd skips can be the SSH server or the network, so the host can boot unreachable: fix the cycle or have console access before rebooting";
+
 const PROGRAM: &str = "systemd-analyze";
 const ARGUMENTS: [&str; 3] = ["verify", "--man=no", "default.target"];
 const MANAGER: &str = "systemctl";
@@ -408,7 +412,7 @@ impl Earlier {
             ));
         } else if self.cyclic {
             notes.push(format!(
-                "{check} reports an ordering cycle between other units (deleted jobs: {}); no ManyFW unit was named by a cycle in {runs} {kind}. systemd reports one cycle at a time and picks the job it deletes at random, so this does not prove that the boot restore is safe from it: after a boot check `manyfw status` and `journalctl -b | grep 'ordering cycle'`",
+                "{check} reports an ordering cycle between other units (deleted jobs: {}); no ManyFW unit was named by a cycle in {runs} {kind}. systemd reports one cycle at a time and picks the job it deletes at random, so this does not prove that the boot restore is safe from it: after a boot check `manyfw status` and `journalctl -b | grep 'ordering cycle'`. {UNREACHABLE}",
                 listed(&self.foreign)
             ));
         }
@@ -518,7 +522,9 @@ fn blocker(cycles: Vec<OrderingCycle>) -> OrderingCycleBlocker {
             format!(
                 "`systemd-analyze verify default.target` reports an ordering cycle through a ManyFW unit ({reported})"
             ),
-            "systemd breaks such a cycle at boot by deleting a job of its choosing, not always the same one: it may skip the boot restore or another unit of the cycle. ManyFW cannot fix a cycle between other units. The units stay installed and enabled. See the cycle with `journalctl -b | grep 'ordering cycle'`; after a boot that skipped the restore, `manyfw status` reports boot_restore: not_run_this_boot".into(),
+            format!(
+                "systemd breaks such a cycle at boot by deleting a job of its choosing, not always the same one: it may skip the boot restore or another unit of the cycle. ManyFW cannot fix a cycle between other units. {UNREACHABLE}. The units stay installed and enabled. See the cycle with `journalctl -b | grep 'ordering cycle'`; after a boot that skipped the restore, `manyfw status` reports boot_restore: not_run_this_boot"
+            ),
         ],
         cycles,
     }

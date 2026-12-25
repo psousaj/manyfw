@@ -207,7 +207,9 @@ other recovery semantics, a damaged record or artifact, a bad recovery arm):
 Under systemd `enable` also computes the next boot with `systemd-analyze
 verify`. It exits 1 with `restore_ordering_cycle` when an ordering cycle
 involves the restore or the recovery supervisor (systemd breaks such a cycle at
-boot by deleting a job of its choosing, which may be theirs), and with
+boot by deleting a job of its choosing, which may be theirs, the SSH server's or
+the network's: with any ordering cycle, ManyFW's or not, fix it or have console
+access before rebooting), and with
 `restore_job_dropped` when systemd drops one of their jobs for another reason.
 A boot transaction that lacks either unit is only a note. The check is advisory
 and can miss, so run `sudo manyfw status` after a reboot.

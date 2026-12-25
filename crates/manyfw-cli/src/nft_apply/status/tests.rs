@@ -23,6 +23,16 @@ fn plan(golden: &str) -> TransactionPlan {
     .unwrap()
 }
 
+fn forecast(
+    configured: Result<Vec<manyfw_core::backend::ShadowedAllow>, String>,
+    before_network: Result<Vec<manyfw_core::backend::ShadowedAllow>, String>,
+) -> BootForecast {
+    BootForecast {
+        configured,
+        before_network,
+    }
+}
+
 /// The plan with one operation replaced by a `docker:` source rule, or by a
 /// NAT accept, as far as `status` reads them.
 fn plan_with(operation: serde_json::Value) -> TransactionPlan {
@@ -91,7 +101,7 @@ struct Probe {
     sets: Result<SetHealth, String>,
     addresses: Result<Vec<ipnet::IpNet>, String>,
     admission: Result<(), AdmissionFailure>,
-    boot_admission: Result<Vec<manyfw_core::backend::ShadowedAllow>, String>,
+    boot_forecast: Result<BootForecast, String>,
     networks: Result<Option<String>, String>,
     recorrelated: Vec<String>,
     supervisor: Result<bool, String>,
@@ -112,7 +122,7 @@ impl Probe {
             sets: Ok(SetHealth::Synced),
             addresses: Ok(vec!["192.0.2.1/32".parse().unwrap()]),
             admission: Ok(()),
-            boot_admission: Ok(Vec::new()),
+            boot_forecast: Ok(forecast(Ok(Vec::new()), Ok(Vec::new()))),
             networks: Ok(None),
             recorrelated: Vec::new(),
             supervisor: Ok(true),
@@ -154,11 +164,8 @@ impl StatusProbe for Probe {
     fn admission(&self, _plan: &TransactionPlan) -> Result<(), AdmissionFailure> {
         self.admission.clone()
     }
-    fn boot_admission(
-        &self,
-        _plan: &TransactionPlan,
-    ) -> Result<Vec<manyfw_core::backend::ShadowedAllow>, String> {
-        self.boot_admission.clone()
+    fn boot_forecast(&self, _plan: &TransactionPlan) -> Result<BootForecast, String> {
+        self.boot_forecast.clone()
     }
     fn source_networks(&self, _plan: &TransactionPlan) -> Result<Option<String>, String> {
         self.networks.clone()
@@ -871,39 +878,56 @@ fn a_refused_rerun_shows_as_refused_with_the_boot_history() {
 }
 
 /// A refused `conflicts` also says what the next boot restore would make of
-/// the same rules, in one more line.
+/// the same rules, in one more line, with why it would refuse.
 #[test]
 fn a_refused_conflict_says_what_the_next_boot_restore_would_do() {
-    let shadowed = manyfw_core::backend::ShadowedAllow {
-        rule: "ssh".into(),
-        finding: "shadowed".into(),
+    let shadowed = || {
+        Ok(vec![manyfw_core::backend::ShadowedAllow {
+            rule: "ssh".into(),
+            finding: "shadowed".into(),
+        }])
     };
-    for (boot, words) in [
-        (
-            Ok(vec![shadowed]),
-            "would restore the policy with a warning",
-        ),
-        (
-            Ok(Vec::new()),
-            "would restore it: it does not make that check",
-        ),
-        (
-            Err("refused at boot".to_owned()),
-            "would refuse to restore it",
-        ),
-    ] {
+    let refused = || Err("refused at boot".to_owned());
+    let line = |boot: Result<BootForecast, String>| {
         let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
         probe.admission = Err(AdmissionFailure::Refused("a foreign rule".into()));
-        probe.boot_admission = boot;
+        probe.boot_forecast = boot;
         let report = status(&probe);
         assert_eq!(report.conflicts.state, "refused");
         assert_eq!(report.conflicts.details.len(), 2);
-        assert!(
-            report.conflicts.details[1].contains(words),
-            "{:?}",
-            report.conflicts.details
-        );
-    }
+        report.conflicts.details[1].clone()
+    };
+    const AT_NEXT: &str = "on the rules loaded now, the next boot's restore ";
+    const WARNS: &str = "would restore the policy with a warning, since only drops or rejects of allowed traffic stand in the way";
+    const CLEAN: &str = "would restore it: it does not make that check";
+    assert_eq!(
+        line(Ok(forecast(shadowed(), shadowed()))),
+        format!("{AT_NEXT}{WARNS}")
+    );
+    assert_eq!(
+        line(Ok(forecast(Ok(Vec::new()), Ok(Vec::new())))),
+        format!("{AT_NEXT}{CLEAN}")
+    );
+    assert_eq!(
+        line(Ok(forecast(refused(), refused()))),
+        format!("{AT_NEXT}would refuse to restore it: refused at boot")
+    );
+    // Before the network the restore judges fewer addresses.
+    assert_eq!(
+        line(Ok(forecast(shadowed(), Ok(Vec::new())))),
+        format!(
+            "on the rules loaded now, what the next boot's restore does depends on whether the host's addresses are configured when it runs: if they are, it {WARNS}; before the network is up, it {CLEAN}"
+        )
+    );
+    assert_eq!(
+        line(Err("cannot capture".into())),
+        "on the rules loaded now, what the next boot's restore would do cannot be told: cannot capture"
+    );
+    let long = line(Ok(forecast(Err("é".repeat(5000)), Err("é".repeat(5000)))));
+    assert!(
+        long.ends_with("é...") && long.chars().count() < 750,
+        "{long}"
+    );
     for admission in [
         Ok(()),
         Err(AdmissionFailure::Unknown("Docker is unreachable".into())),

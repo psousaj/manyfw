@@ -2569,3 +2569,32 @@ after it, not re-audited, no KVM evidence of their own:
 - **Not changed:** reading the ruleset has no time limit. The fingerprint reads
   that precede any admission have none either, and the existing bounded runners
   cut output at sizes a large ruleset exceeds.
+
+### The forecast that always refused
+
+KVM, on both guests: `status` said the next boot restore would refuse, and the
+reboot restored. The forecast ran the restore's admission on the running host's
+listing, ManyFW's table included, and that admission is for a host without it
+(the restore leaves a present table alone before it admits anything), so it
+refused every time the table was loaded, and `status` dropped the reason. The
+restore was not affected. The forecast now removes ManyFW's table from the
+capture, judges it both with the current addresses and with loopback alone, and
+keeps the reason. The unit test had faked the admission; it now goes through it.
+
+### A skipped unit can be SSH
+
+KVM run 51732705301 on `b633745`, stock Ubuntu 24.04 cloud image with
+firewalld: the boot after `enable` deleted `ssh.socket` among others to break
+its cycles, and the guest came up without SSH. The boot before `enable` logged
+the cycle with no ManyFW unit (`sysinit.target`, `cloud-init.service`,
+networkd, `network-pre.target`, `firewalld.service`, `polkit.service`,
+`basic.target`, `sockets.target`). `enable`'s cycle report and note now say
+that the skipped unit can be the SSH server or the network.
+
+**The unit's ordering stays.** `Before=network-pre.target` is what leaves no
+window without the policy, and `After=` each firewall manager is what keeps a
+`flush ruleset` from removing the table and lets the admission read the foreign
+rules. Dropping them would not remove the image's cycle. A cycle that ManyFW
+closes needs a unit of one of those names ordered after the network
+([security model](../SECURITY.md#services-boot-restore-and-status)), and
+`enable` reports it.

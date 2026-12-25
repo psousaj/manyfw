@@ -17,14 +17,15 @@ use super::{
     delete_owned_table_command,
     forward_check::{latest_confirmed_record, read_records_unrepaired},
     host_state::{acquire_retrying, remove_arms},
-    judge_foreign_rules_for_restore, nft_runtime_ready, record_has_current_recovery_semantics,
-    recovery_directory_metadata, refuse_forward_bypass_chains, refuse_legacy_forward_diversion,
-    refuse_unordered_foreign_chains, require_trusted_executable, run_nft_json,
-    validate_plan_structure_against, verified_allow_dnat, verify_change_artifact_binding,
-    verify_recovery_arms_except_finished, with_unverified_reasons, write_atomic,
+    is_owned_object, judge_foreign_rules_for_restore, nft_runtime_ready,
+    record_has_current_recovery_semantics, recovery_directory_metadata,
+    refuse_forward_bypass_chains, refuse_legacy_forward_diversion, refuse_unordered_foreign_chains,
+    require_trusted_executable, run_nft_json, validate_plan_structure_against, verified_allow_dnat,
+    verify_change_artifact_binding, verify_recovery_arms_except_finished, with_unverified_reasons,
+    write_atomic,
 };
 use crate::service::{self, Ran, ServiceManager, System as _};
-use manyfw_core::backend::ShadowedAllow;
+use manyfw_core::backend::{AddressFamily, PlanOperation, ShadowedAllow};
 use manyfw_core::transaction::{
     ChangeArtifact, Clock, FileStore, LinuxClock, TransactionPlan, TransactionRecord,
     TransactionState, TransactionStore, fail_if_unstarted, latest_confirmed,
@@ -32,6 +33,7 @@ use manyfw_core::transaction::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
@@ -752,6 +754,124 @@ fn admit_ruleset(
     )
 }
 
+fn planned_operations(plan: &TransactionPlan) -> Vec<PlanOperation> {
+    plan.operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.clone())
+        .collect()
+}
+
+/// The capture the boot admission of `plan` reads.
+fn capture_for_admission(plan: &TransactionPlan) -> TxResult<manyfw_linux::CapturedFirewall> {
+    capture(manyfw_linux::CaptureScope {
+        nat: !allow_nat_mappings(&planned_operations(plan)).is_empty(),
+        observation: false,
+    })
+}
+
+/// [`admit_ruleset`] of one capture.
+fn admit_captured(
+    plan: &TransactionPlan,
+    captured: &manyfw_linux::CapturedFirewall,
+    local_sources: manyfw_core::backend::LocalSources,
+    local_delivery: manyfw_core::backend::LocalSources,
+) -> TxResult<Vec<ShadowedAllow>> {
+    let mappings = allow_nat_mappings(&planned_operations(plan));
+    let ruleset = captured.listing().map_err(capture_error)?;
+    // Docker's DNAT is normally absent at boot; when it is present (a later
+    // manual run) only a verified one is excused, as in Apply.
+    let (verified, unverified) = verified_allow_dnat(&mappings, |mapping| {
+        manyfw_linux::verify_docker_nat_captured(mapping, captured)
+    })?;
+    admit_ruleset(
+        plan,
+        &ruleset,
+        &captured.legacy(),
+        &captured.dumps(),
+        local_sources,
+        local_delivery,
+        &verified,
+    )
+    .map_err(|error| with_unverified_reasons(error, &unverified))
+}
+
+/// What the next boot's restore would make of the rules loaded now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BootForecast {
+    /// With the addresses and routes this host has now.
+    pub(super) configured: Result<Vec<ShadowedAllow>, String>,
+    /// With loopback alone, as before the network is up.
+    pub(super) before_network: Result<Vec<ShadowedAllow>, String>,
+}
+
+/// [`BootHost::admit`] of the running host's rules as the restore will find
+/// them: without ManyFW's own table, which is not loaded when it runs.
+pub(super) fn forecast_boot_restore(plan: &TransactionPlan) -> TxResult<BootForecast> {
+    boot_forecast(
+        plan,
+        &capture_for_admission(plan)?,
+        &manyfw_linux::local_addresses(),
+        &manyfw_linux::local_delivery(),
+    )
+}
+
+/// [`forecast_boot_restore`] of already-read inputs.
+fn boot_forecast(
+    plan: &TransactionPlan,
+    captured: &manyfw_linux::CapturedFirewall,
+    local_sources: &manyfw_core::backend::LocalSources,
+    local_delivery: &manyfw_core::backend::LocalSources,
+) -> TxResult<BootForecast> {
+    let mut listing = captured.listing().map_err(capture_error)?;
+    if let Some(entries) = listing.get_mut("nftables").and_then(Value::as_array_mut) {
+        entries.retain(|entry| !is_owned_object(entry));
+    }
+    let mut captured = captured.clone();
+    captured.outputs.insert(
+        "nft".into(),
+        serde_json::to_vec(&listing).map_err(|error| {
+            backend_error(&format!("cannot encode observed nftables state: {error}"))
+        })?,
+    );
+    let judge = |sources, delivery| {
+        admit_captured(plan, &captured, sources, delivery).map_err(|error| error.to_string())
+    };
+    let loopback = vec![
+        ipnet::IpNet::from(ipnet::Ipv4Net::new_assert(Ipv4Addr::new(127, 0, 0, 0), 8)),
+        ipnet::IpNet::from(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+    ];
+    Ok(BootForecast {
+        configured: judge(local_sources.clone(), local_delivery.clone()),
+        before_network: judge(
+            before_network(local_sources, loopback),
+            before_network(
+                local_delivery,
+                [AddressFamily::Ipv4, AddressFamily::Ipv6]
+                    .into_iter()
+                    .flat_map(manyfw_core::backend::always_local_delivery)
+                    .collect(),
+            ),
+        ),
+    })
+}
+
+/// `known` for the families `now` could observe; the others stay unknown.
+fn before_network(
+    now: &manyfw_core::backend::LocalSources,
+    mut known: Vec<ipnet::IpNet>,
+) -> manyfw_core::backend::LocalSources {
+    known.retain(|network| {
+        !now.unknown
+            .iter()
+            .any(|(family, _)| (*family == AddressFamily::Ipv4) == network.addr().is_ipv4())
+    });
+    manyfw_core::backend::LocalSources {
+        networks: known,
+        unknown: now.unknown.clone(),
+        unresolved: Vec::new(),
+    }
+}
+
 impl BootHost for NftBackend {
     fn require_privileged(&self) -> TxResult<()> {
         NftBackend::require_privileged()?;
@@ -767,32 +887,12 @@ impl BootHost for NftBackend {
     }
 
     fn admit(&self, plan: &TransactionPlan) -> TxResult<Vec<ShadowedAllow>> {
-        let operations = plan
-            .operations
-            .iter()
-            .filter_map(|operation| operation.planned_operation.clone())
-            .collect::<Vec<_>>();
-        let mappings = allow_nat_mappings(&operations);
-        let captured = capture(manyfw_linux::CaptureScope {
-            nat: !mappings.is_empty(),
-            observation: false,
-        })?;
-        let ruleset = captured.listing().map_err(capture_error)?;
-        // Docker's DNAT is normally absent at boot; when it is present (a
-        // later manual run) only a verified one is excused, as in Apply.
-        let (verified, unverified) = verified_allow_dnat(&mappings, |mapping| {
-            manyfw_linux::verify_docker_nat_captured(mapping, &captured)
-        })?;
-        admit_ruleset(
+        admit_captured(
             plan,
-            &ruleset,
-            &captured.legacy(),
-            &captured.dumps(),
+            &capture_for_admission(plan)?,
             manyfw_linux::local_addresses(),
             manyfw_linux::local_delivery(),
-            &verified,
         )
-        .map_err(|error| with_unverified_reasons(error, &unverified))
     }
 
     fn submit(&self, document: &str) -> TxResult<()> {
