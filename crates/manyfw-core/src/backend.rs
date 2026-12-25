@@ -1728,13 +1728,12 @@ pub enum ConflictSubject {
     /// rule can only make the host refuse more.
     ShadowedAllow {
         rule_id: String,
-        /// Which foreign drop, or which chain's policy.
-        statement: usize,
-        /// The drop reached that traffic without depending on a rewrite, a
-        /// hook the analysis cannot place, or a host observation it lacks.
-        /// A boot restore needs that of every shadow it names, from this
-        /// path or another.
-        stands: bool,
+        /// Each foreign drop, or chain policy, the finding speaks of (the
+        /// `ip` and `ip6` ones read the same), and whether it reached that
+        /// traffic without depending on a rewrite, a hook the analysis cannot
+        /// place, or a host observation it lacks. A boot restore needs that
+        /// of every one, from this path or another.
+        statements: std::collections::BTreeMap<usize, bool>,
     },
     /// Anything else, an unknown effect included.
     Other,
@@ -1777,21 +1776,30 @@ impl ConflictAnalysis {
             .filter_map(|finding| match &finding.subject {
                 ConflictSubject::ShadowedAllow {
                     rule_id,
-                    statement,
-                    stands: true,
-                } => Some((rule_id.as_str(), *statement)),
-                _ => None,
+                    statements,
+                } => Some(
+                    statements
+                        .iter()
+                        .filter(|(_, stands)| **stands)
+                        .map(move |(statement, _)| (rule_id.as_str(), *statement)),
+                ),
+                ConflictSubject::Other => None,
             })
+            .flatten()
             .collect::<std::collections::BTreeSet<_>>();
         let mut shadowed: Vec<ShadowedAllow> = Vec::new();
         for finding in &self.blocking {
             let ConflictSubject::ShadowedAllow {
-                rule_id, statement, ..
+                rule_id,
+                statements,
             } = &finding.subject
             else {
                 return None;
             };
-            if !standing.contains(&(rule_id.as_str(), *statement)) {
+            if statements
+                .keys()
+                .any(|statement| !standing.contains(&(rule_id.as_str(), *statement)))
+            {
                 return None;
             }
             if !shadowed.iter().any(|allow| allow.rule == *rule_id) {
@@ -3483,22 +3491,25 @@ pub fn analyze_foreign_state(
     analysis
 }
 
-/// The subject of one finding reached twice: a shadow stands when either
-/// reach does; two different subjects are not a shadow.
+/// The subject of findings that read the same: shadows of one allow rule keep
+/// every statement, and each stands when any reach of it does. Anything else
+/// mixed in is not a shadow.
 fn merge_subject(kept: &mut ConflictSubject, other: ConflictSubject) {
     match (kept, other) {
         (
             ConflictSubject::ShadowedAllow {
                 rule_id,
-                statement,
-                stands,
+                statements,
             },
             ConflictSubject::ShadowedAllow {
                 rule_id: other_rule,
-                statement: other_statement,
-                stands: other_stands,
+                statements: other_statements,
             },
-        ) if *rule_id == other_rule && *statement == other_statement => *stands |= other_stands,
+        ) if *rule_id == other_rule => {
+            for (statement, stands) in other_statements {
+                *statements.entry(statement).or_default() |= stands;
+            }
+        }
         (kept, other) => {
             if *kept != other {
                 *kept = ConflictSubject::Other;

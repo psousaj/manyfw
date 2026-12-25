@@ -2101,9 +2101,14 @@ warning, restore it, or refuse, on the rules loaded now; Apply's admission of
   unconfirmed changes at the bounded deadline. Where another manager declares a
   set, the ruleset fingerprint is `sets-v1:<without foreign set elements>:<whole>`
   (both SHA-256), otherwise the whole-ruleset SHA-256. When only those elements
-  moved, before the batch, after it or at `confirm`, one capture is admitted
-  again as Apply admits, and the change proceeds only if it passes; `confirm`
-  checks the deadline again afterwards. Recovery never does this. After reboot, if the ManyFW
+  moved, before the batch, after it, during verification or at `confirm`, one
+  capture is admitted again as Apply admits, and the change proceeds only if it
+  passes; `confirm` checks the deadline again afterwards. An admission that
+  could not be made or refused is recorded on the transaction and follows the
+  ownership error that `apply` or `confirm` print
+  (`…; the moved foreign set elements were not admitted again: <reason>`). The
+  recorded post-Apply fingerprint is the one read right after the batch.
+  Recovery never admits again. After reboot, if the ManyFW
   table is already absent and the recorded checkpoint expected no ManyFW table,
   recovery may mark the scoped transaction restored without modifying foreign
   ruleset state. For a nonempty checkpoint, recreation of an absent table

@@ -2117,3 +2117,71 @@ fn an_unresolved_prefix_may_be_delivered_here() {
         &unresolved,
     ));
 }
+
+/// `ip` and `ip6` chains of one table and name read the same in a finding, and
+/// the planner gives both families' operations one rule id: two shadows that
+/// read the same are still two shadows.
+#[test]
+fn equal_shadows_of_both_families_stay_shadows() {
+    let operations = [
+        allow(Protocol::Tcp, 22, "198.51.100.0/24", Some("192.0.2.10")),
+        allow(Protocol::Tcp, 22, "2001:db8::/32", None),
+    ];
+    let both = |name: &str, rules: fn() -> Vec<ForeignRule>, drop_v6: fn() -> Vec<ForeignRule>| {
+        let v4 = base(name, Hook::Input, 0, rules());
+        let v6 = ForeignChain {
+            family: "ip6".into(),
+            ..base(name, Hook::Input, 0, drop_v6())
+        };
+        vec![v4, v6]
+    };
+    let judge = |chains: Vec<ForeignChain>| {
+        let mut ruleset = ruleset(chains);
+        ruleset.local_sources = Some(LocalSources::default());
+        ruleset.local_delivery = Some(LocalSources::default());
+        crate::backend::analyze_foreign_state(&operations, &[], Some(&ruleset))
+    };
+    let policy = |mut chains: Vec<ForeignChain>| {
+        for chain in &mut chains {
+            chain.base.as_mut().unwrap().policy_drop = true;
+        }
+        chains
+    };
+    let none: fn() -> Vec<ForeignRule> = Vec::new;
+    let plain: fn() -> Vec<ForeignRule> = || vec![rule(1, vec![s(Statement::Drop)])];
+    for (name, chains) in [
+        ("policy drops", policy(both("INPUT", none, none))),
+        ("rule drops", both("INPUT", plain, plain)),
+    ] {
+        let analysis = judge(chains);
+        assert_eq!(
+            analysis.blocking.len(),
+            1,
+            "{name}: {:?}",
+            analysis.blocking
+        );
+        let shadowed = analysis.only_shadowed_allows().expect(name);
+        assert_eq!(shadowed.len(), 1, "{name}: {shadowed:?}");
+        assert_eq!(shadowed[0].rule, "a1");
+    }
+
+    // One of the two is in doubt because of a mark change: the other's
+    // standing drop does not cover it, though both read the same.
+    let undecided: fn() -> Vec<ForeignRule> = || vec![rule(2, vec![opaque(), s(Statement::Drop)])];
+    let marked: fn() -> Vec<ForeignRule> = || {
+        vec![
+            rule(1, vec![changes(RewriteField::Other)]),
+            rule(2, vec![opaque(), s(Statement::Drop)]),
+        ]
+    };
+    let analysis = judge(both("INPUT", undecided, marked));
+    assert_eq!(analysis.blocking.len(), 1, "{:?}", analysis.blocking);
+    assert_eq!(analysis.only_shadowed_allows(), None);
+    let analysis = judge(both("INPUT", marked, undecided));
+    assert_eq!(analysis.only_shadowed_allows(), None);
+    assert!(
+        judge(both("INPUT", undecided, undecided))
+            .only_shadowed_allows()
+            .is_some()
+    );
+}

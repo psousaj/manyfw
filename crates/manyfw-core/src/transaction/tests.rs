@@ -819,6 +819,11 @@ struct Backend {
     readmission_seconds: Arc<std::sync::atomic::AtomicU64>,
     /// The state moves again between the batch and the comparison after it.
     moves_after_apply: Arc<AtomicBool>,
+    /// The state `verify` leaves behind, having only read it.
+    moves_in_verify: Arc<Mutex<Option<String>>>,
+    /// The whole-state restore leaves the state other than the plan's, with
+    /// the owned state as given.
+    restored_beside_a_move: Arc<Mutex<Option<OwnedRollbackState>>>,
 }
 impl Backend {
     fn new() -> Self {
@@ -844,6 +849,8 @@ impl Backend {
             readmissions: Arc::default(),
             readmission_seconds: Arc::default(),
             moves_after_apply: Arc::default(),
+            moves_in_verify: Arc::default(),
+            restored_beside_a_move: Arc::default(),
         }
     }
 }
@@ -917,6 +924,11 @@ impl TransactionBackend for Backend {
         // Operator path through an unverifiable owned state: the whole state
         // returns to `before`, whatever the owned-scope view says.
         self.rollback_calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(owned) = *self.restored_beside_a_move.lock().unwrap() {
+            *self.current.lock().unwrap() = "before and more".into();
+            *self.owned_state.lock().unwrap() = Some(owned);
+            return Ok(());
+        }
         *self.current.lock().unwrap() = "before".into();
         Ok(())
     }
@@ -964,6 +976,9 @@ impl TransactionBackend for Backend {
         })
     }
     fn verify(&self, _: &TransactionPlan) -> Result<()> {
+        if let Some(moved) = self.moves_in_verify.lock().unwrap().clone() {
+            *self.current.lock().unwrap() = moved;
+        }
         Ok(())
     }
     fn rollback(&self, _: &Checkpoint) -> Result<()> {
@@ -1052,6 +1067,18 @@ fn a_moved_state_proceeds_only_when_the_backend_readmits_it() {
                 proceeds,
                 "{moment} {answer:?}: {state:?}"
             );
+            // An admission that could not be made says why, beside the
+            // error that keeps its meaning.
+            let diagnostics = store.load("tx").unwrap().unwrap().diagnostics;
+            let reason = format!("{NOT_READMITTED}backend: not admitted");
+            assert_eq!(
+                diagnostics.contains(&reason),
+                answer.is_none(),
+                "{moment} {answer:?}: {diagnostics:?}"
+            );
+            if !proceeds {
+                assert_eq!(outcome, Err(TransactionError::OwnershipChanged), "{moment}");
+            }
             let asked = backend.readmissions.lock().unwrap().clone();
             let expected = if moment == "before" {
                 "before"
@@ -1063,6 +1090,42 @@ fn a_moved_state_proceeds_only_when_the_backend_readmits_it() {
                 Some(expected),
                 "{moment}"
             );
+        }
+    }
+}
+
+/// What moved while the applied rules were being verified was compared with
+/// nothing yet: it is admitted like any later move, and never becomes the
+/// state `confirm` expects.
+#[test]
+fn a_state_that_moved_during_verify_is_judged_not_recorded() {
+    for answer in [Some(true), Some(false), None] {
+        let store = Arc::new(MemoryStore::default());
+        let backend = Backend::new();
+        *backend.readmitted.lock().unwrap() = answer;
+        *backend.moves_in_verify.lock().unwrap() = Some("after and more".into());
+        *backend.owned_state.lock().unwrap() = Some(OwnedRollbackState::AsApplied);
+        let runner =
+            TransactionRunner::new(backend.clone(), store.clone(), TestClock::at(1), TestTokens);
+        let started = runner.start(plan("tx"));
+        let record = store.load("tx").unwrap().unwrap();
+        assert_eq!(
+            record.post_apply_fingerprint.as_deref(),
+            Some("after"),
+            "{answer:?}"
+        );
+        assert_eq!(
+            *backend.readmissions.lock().unwrap(),
+            ["after"],
+            "{answer:?}"
+        );
+        if answer == Some(true) {
+            // `confirm` judges the same move again, against the same state.
+            runner.confirm("tx", &started.unwrap()).unwrap();
+            assert_eq!(*backend.readmissions.lock().unwrap(), ["after", "after"]);
+        } else {
+            assert!(started.is_err(), "{answer:?}");
+            assert_eq!(record.state, TransactionState::RolledBack, "{answer:?}");
         }
     }
 }
@@ -1086,6 +1149,35 @@ fn a_readmission_that_outlasts_the_deadline_rolls_back() {
         store.load("tx").unwrap().unwrap().state,
         TransactionState::Confirmed
     );
+}
+
+/// An operator's rollback of an unverifiable owned state goes by the whole
+/// state. Set elements admitted since the plan leave it other than the plan's
+/// after a restore that worked: the owned state says that it did.
+#[test]
+fn a_restore_that_left_the_owned_state_at_the_checkpoint_is_a_rollback() {
+    for (after, restored) in [
+        (OwnedRollbackState::AtCheckpoint, true),
+        (OwnedRollbackState::AsApplied, false),
+        (OwnedRollbackState::Changed, false),
+        (OwnedRollbackState::Unsupported, false),
+    ] {
+        let store = Arc::new(MemoryStore::default());
+        let backend = Backend::new();
+        let runner =
+            TransactionRunner::new(backend.clone(), store.clone(), TestClock::at(1), TestTokens);
+        runner.start(plan("tx")).unwrap();
+        *backend.owned_state.lock().unwrap() = Some(OwnedRollbackState::Unsupported);
+        *backend.restored_beside_a_move.lock().unwrap() = Some(after);
+        let outcome = runner.rollback_by_operator("tx");
+        let state = store.load("tx").unwrap().unwrap().state;
+        assert_eq!(outcome.is_ok(), restored, "{after:?}: {outcome:?}");
+        assert_eq!(
+            state == TransactionState::RolledBack,
+            restored,
+            "{after:?}: {state:?}"
+        );
+    }
 }
 
 #[test]

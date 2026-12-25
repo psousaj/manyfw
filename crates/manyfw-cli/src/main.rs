@@ -1141,7 +1141,7 @@ fn run_apply_on<H: command_host::CommandHost>(
                 CONFIRM_BUSY_LIMIT,
                 CONFIRM_BUSY_INTERVAL,
             )
-            .map_err(Into::into)
+            .map_err(|error| with_readmission_reason(error, &host.store(), &transaction_id))
         })?;
     let mut report = awaiting_confirmation_report(
         &bundle,
@@ -1966,7 +1966,27 @@ fn run_confirm_on<H: command_host::CommandHost>(
         CONFIRM_BUSY_LIMIT,
         CONFIRM_BUSY_INTERVAL,
     );
-    Ok(confirmation_outcome(confirmed)?)
+    confirmation_outcome(confirmed)
+        .map_err(|error| with_readmission_reason(error, &store, transaction_id))
+}
+
+/// `error`, followed by why moved foreign set elements were not admitted
+/// again when the transaction's record says so.
+fn with_readmission_reason(
+    error: manyfw_core::transaction::TransactionError,
+    store: &impl manyfw_core::transaction::TransactionStore,
+    transaction_id: &str,
+) -> Box<dyn std::error::Error> {
+    use manyfw_core::transaction::{NOT_READMITTED, TransactionError};
+    if error == TransactionError::OwnershipChanged {
+        let record = store.load(transaction_id).ok().flatten();
+        let reason = record.iter().flat_map(|record| &record.diagnostics).rev();
+        let mut reason = reason.filter(|diagnostic| diagnostic.starts_with(NOT_READMITTED));
+        if let Some(reason) = reason.next() {
+            return format!("{error}; {reason}").into();
+        }
+    }
+    error.into()
 }
 
 fn run_recovery_worker(

@@ -1610,6 +1610,11 @@ pub enum TransactionError {
     RecoveryBlocked(String),
 }
 
+/// Starts the record diagnostic of why a state that moved in foreign set
+/// elements only was not admitted again. Additive: the transaction's error
+/// stays [`TransactionError::OwnershipChanged`].
+pub const NOT_READMITTED: &str = "the moved foreign set elements were not admitted again: ";
+
 /// Prefix of the diagnostic that keeps the whole-state fingerprint observed
 /// after a failed or ambiguous apply. It is evidence for the operator only,
 /// never post-Apply proof.
@@ -1812,10 +1817,23 @@ where
 
     /// Whether the live `current` state still is `expected`, or differs from
     /// it only in what the backend tolerates and admits the plan again. An
-    /// admission that cannot be made is a change.
-    fn still_admitted(&self, plan: &TransactionPlan, current: &str, expected: &str) -> bool {
+    /// admission that cannot be made is a change, and why it could not is
+    /// kept in `diagnostics`.
+    fn still_admitted(
+        &self,
+        plan: &TransactionPlan,
+        current: &str,
+        expected: &str,
+        diagnostics: &mut Vec<String>,
+    ) -> bool {
         self.backend.state_is(current, expected)
-            || matches!(self.backend.readmits(plan, expected), Ok(true))
+            || self
+                .backend
+                .readmits(plan, expected)
+                .unwrap_or_else(|error| {
+                    diagnostics.push(sanitize(&format!("{NOT_READMITTED}{error}")));
+                    false
+                })
     }
 
     fn start_locked(&self, mut plan: TransactionPlan) -> Result<ConfirmationToken> {
@@ -1916,7 +1934,12 @@ where
             Ok(value) => value,
             Err(error) => return self.fail_before_mutation(record, error),
         };
-        if !self.still_admitted(&record.plan, &current, &record.plan.ownership_fingerprint) {
+        if !self.still_admitted(
+            &record.plan,
+            &current,
+            &record.plan.ownership_fingerprint,
+            &mut record.diagnostics,
+        ) {
             return self.fail_before_mutation(record, TransactionError::OwnershipChanged);
         }
         let persisted_artifact = if change_artifact.is_some() {
@@ -2008,7 +2031,13 @@ where
             .backend
             .current_fingerprint(&record.plan.ownership_domain)
         {
-            Ok(current) if self.still_admitted(&record.plan, &current, &applied) => {}
+            Ok(current)
+                if self.still_admitted(
+                    &record.plan,
+                    &current,
+                    &applied,
+                    &mut record.diagnostics,
+                ) => {}
             Ok(_) => return self.recover_record(record, TransactionError::OwnershipChanged),
             Err(error) => return self.recover_record(record, error),
         }
@@ -2025,14 +2054,23 @@ where
         if let Err(error) = self.backend.verify(&record.plan) {
             return self.recover_record(record, error);
         }
-        record.post_apply_fingerprint = match self
+        // `verify` only reads, so what moved meanwhile is not what this
+        // transaction applied: it is judged like any later change, and the
+        // post-Apply fingerprint stays the one taken after the batch.
+        match self
             .backend
             .current_fingerprint(&record.plan.ownership_domain)
         {
-            Ok(fingerprint) if !fingerprint.is_empty() => Some(fingerprint),
+            Ok(current)
+                if self.still_admitted(
+                    &record.plan,
+                    &current,
+                    &applied,
+                    &mut record.diagnostics,
+                ) => {}
             Ok(_) => return self.recover_record(record, TransactionError::OwnershipChanged),
             Err(error) => return self.recover_record(record, error),
-        };
+        }
         let token = match self.tokens.token() {
             Ok(token) => token,
             Err(error) => return self.recover_record(record, error),
@@ -2209,7 +2247,14 @@ where
             .backend
             .current_fingerprint(&record.plan.ownership_domain)
         {
-            Ok(current) if self.still_admitted(&record.plan, &current, &expected) => {
+            Ok(current)
+                if self.still_admitted(
+                    &record.plan,
+                    &current,
+                    &expected,
+                    &mut record.diagnostics,
+                ) =>
+            {
                 // Admitting it again takes time.
                 if let Err(error) = self.require_unexpired_deadline(&record) {
                     return self.recover_record(record, error).map(|_| ());
@@ -2613,10 +2658,14 @@ where
     } else {
         backend.rollback_interrupted(&record.plan, checkpoint)?;
     }
+    // Foreign set elements admitted since the plan leave the whole state other
+    // than the plan's after a restore that worked: ManyFW's own state at the
+    // checkpoint says so too.
     if !backend.state_is(
         &backend.current_fingerprint(&record.plan.ownership_domain)?,
         &record.plan.ownership_fingerprint,
-    ) {
+    ) && backend.owned_rollback_state(record)? != Some(OwnedRollbackState::AtCheckpoint)
+    {
         return Err(TransactionError::OwnershipChanged);
     }
     record.state = TransactionState::RolledBack;

@@ -2535,8 +2535,8 @@ evidence:
   of foreign sets are admitted again on one capture, before the batch, after it
   and at `confirm`. **Rejected:** excluding set elements from the fingerprint
   without judging them (a ban of the operator's source would be confirmed). A
-  fingerprint recorded by an older build still names an unchanged ruleset;
-  moved elements roll such a transaction back.
+  fingerprint recorded by an older build still names an unchanged ruleset
+  without timed elements; anything else rolls such a transaction back.
 - **Large sets cost about 30 million operations for one finding.** The cost is
   bounded, and an evaluation that reads many prefixes counts as more steps of
   the analysis bound. **No `TimeoutStartSec`:** a `oneshot` unit has none, and
@@ -2547,3 +2547,25 @@ evidence:
 - A rerun in the same boot keeps the record of the shadowed allows; a set that
   counts elements it does not list, and an update of an unnamed set, stay
   undecided.
+
+### The review of the repairs
+
+A focused independent review of the repairs found no new fail-open. Repaired
+after it, not re-audited, no KVM evidence of their own:
+
+- **A change during verification was confirmed unjudged** (already so before
+  this branch). The post-Apply fingerprint was read again after `verify`, which
+  only reads, and compared with nothing. The one taken after the batch stays;
+  a later move is admitted again or rolls back, then and at `confirm`.
+- **A default-deny host with both families refused every boot restore beside a
+  dual-family allow.** The `ip` and `ip6` chains read the same in a finding, and
+  merging them lost the shadow. A merged finding keeps each statement and
+  whether it stands, so one family's standing drop never covers the other's
+  doubt. The text is unchanged.
+- **An operator's rollback could report failure after a restore that worked**,
+  where set elements had been admitted since the plan. ManyFW's state being
+  back at the checkpoint is accepted too.
+- **The reason of a refused admission was lost.** It is recorded and printed.
+- **Not changed:** reading the ruleset has no time limit. The fingerprint reads
+  that precede any admission have none either, and the existing bounded runners
+  cut output at sizes a large ruleset exceeds.

@@ -149,8 +149,8 @@ policy for a change it cannot read or that could divert traffic. This support
 has KVM guest evidence ([run 51720893851](docs/TEST-MATRIX.md#run-51720893851-5b307e3-passed)),
 none from a real host, and one source-review audit, whose repairs are not
 re-audited; the boot exception and the reading of named sets (as fail2ban's)
-have no KVM evidence, and one source-review audit whose repairs are not
-re-audited:
+have no KVM evidence, and a source-review audit plus a focused review of its
+repairs; the fixes after that review are not re-audited:
 
 ```sh
 sudo manyfw plan -f manyfw.toml --observe --experimental --bind > bundle.json  # read-only; review this

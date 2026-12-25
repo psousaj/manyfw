@@ -628,9 +628,16 @@ may care about:
   live admission again on one capture: they proceed if it passes, and refuse or
   roll back as for any other change if it does not, or cannot be made. A ban
   that reaches an allow still ends the change. A timed element's countdown is
-  never a change. A transaction confirmed or recovered by another build than
-  the one that started it has no such admission: an unchanged ruleset is still
-  recognised, and moved elements roll it back.
+  never a change. A ban that **adds a rule** (fail2ban's
+  `iptables-multiport`) or **creates a set, chain or table** (the first ban of
+  its nftables action) is not an element change: it still rolls the change
+  back. The fingerprint also does not cover iptables-legacy tables or the
+  options of an opaque xt match or target, so a change to those alone goes
+  unnoticed between Apply and `confirm`. A pending transaction is meant to be
+  finished by the build that started it. An older build's `confirm` rolls back
+  one that declares a foreign set (it does not read `sets-v1:`); this build
+  recognises an older record's unchanged ruleset only where it holds no timed
+  element, and rolls back anything else.
 - **That manager's rules can change after Apply, and nothing watches them.**
   `manyfw status` (`conflicts`), the next Apply and the next boot restore
   re-run the checks above, so run `manyfw status` after changing that manager.
@@ -874,9 +881,12 @@ Residual risks, stated plainly:
 
 - **The boot exception and the reading of named sets have no KVM or
   real-host evidence.** One independent source audit of `fd48d39..538b56d`
-  found no critical or high issue. Its findings are repaired
-  ([ADR-0007](adr/0007-host-enforcement.md)); the repairs, the admission of
-  moved set elements at `confirm` among them, are not re-audited.
+  found no critical or high issue, and a focused review of its repairs found no
+  new fail-open. That review's findings are repaired
+  ([ADR-0007](adr/0007-host-enforcement.md)), and those later repairs are not
+  re-audited. A command that hangs while ManyFW reads the ruleset (`nft`,
+  `iptables-save`) is not timed out: it holds the transaction lock past the
+  deadline, and the rollback waits until it ends.
 - **Boot evidence is from KVM guests only.** KVM
   [run 51720893851](TEST-MATRIX.md#run-51720893851-5b307e3-passed) on `5b307e3` accepted the
   reboot scenarios on Ubuntu 24.04, Debian 13, AlmaLinux 10.2 and Alpine guests

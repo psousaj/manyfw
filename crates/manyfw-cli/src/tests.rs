@@ -2019,3 +2019,49 @@ fn a_failed_acknowledgement_does_not_end_the_pass_and_can_be_retried() {
     super::write_worker_file(&ack, b"{}".to_vec()).unwrap();
     assert_eq!(std::fs::read(&ack).unwrap(), b"{}");
 }
+
+/// The record's reason why moved set elements were not admitted again follows
+/// the error that ends `apply` or `confirm`; other errors stay as they are.
+#[test]
+fn an_ownership_change_says_why_moved_elements_were_not_admitted() {
+    use manyfw_core::transaction::{FileStore, NOT_READMITTED, TransactionError, TransactionStore};
+    let directory = std::env::temp_dir().join(format!("manyfw-readmission-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let store = FileStore::new(&directory);
+    let mut record = TransactionRecord {
+        plan: TransactionPlan {
+            transaction_id: "mfw-moved".into(),
+            ownership_domain: "nft:inet:input".into(),
+            operations: vec![],
+            preconditions: vec![],
+            ownership_fingerprint: "before".into(),
+            deadline_seconds: 1,
+        },
+        state: TransactionState::RolledBack,
+        checkpoint: None,
+        confirmation_token_hash: None,
+        confirmed_deadline: None,
+        post_apply_fingerprint: None,
+        progress: vec![],
+        diagnostics: vec![],
+    };
+    store.save(&record).unwrap();
+    let said = |error: TransactionError| {
+        crate::with_readmission_reason(error, &store, "mfw-moved").to_string()
+    };
+    let changed = TransactionError::OwnershipChanged.to_string();
+    assert_eq!(said(TransactionError::OwnershipChanged), changed);
+
+    let reason = format!("{NOT_READMITTED}backend: allow rule ssh conflicts with a ban");
+    record.diagnostics = vec![reason.clone(), changed.clone()];
+    store.save(&record).unwrap();
+    assert_eq!(
+        said(TransactionError::OwnershipChanged),
+        format!("{changed}; {reason}")
+    );
+    assert_eq!(
+        said(TransactionError::Expired),
+        TransactionError::Expired.to_string()
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}

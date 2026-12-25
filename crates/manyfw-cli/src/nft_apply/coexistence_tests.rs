@@ -1114,3 +1114,30 @@ fn an_older_fingerprint_names_only_the_unchanged_ruleset() {
     assert!(!state_is(&older, &current));
     assert!(!readmitted(&older, &with_sets, |_| panic!("not judged")).unwrap());
 }
+
+/// Neither captured host with a container engine or firewalld reads a set or
+/// map that a deny's bypass walk crosses, so their lacking `constant` changes
+/// no verdict about a FORWARD or OUTPUT deny (audit M1).
+#[test]
+fn an_editable_map_of_docker_or_firewalld_refuses_no_deny() {
+    let policy = "version = 2\ndefault_action = \"deny\"\n\n[[rules]]\nid = \"no-egress\"\nsource = \"cidr:172.17.0.0/16\"\ndestination = \"cidr:198.51.100.0/24\"\nprotocol = \"tcp\"\nports = [25]\naction = \"deny\"\npriority = 10\n\n[[rules]]\nid = \"no-smtp\"\nsource = \"host:self\"\ndestination = \"cidr:203.0.113.0/24\"\nprotocol = \"tcp\"\nports = [25]\naction = \"deny\"\npriority = 20\n";
+    let constant = |mut captured: CapturedFirewall| {
+        let mut listing: Value = serde_json::from_slice(&captured.outputs["nft"]).unwrap();
+        for entry in listing["nftables"].as_array_mut().unwrap() {
+            for kind in ["set", "map"] {
+                if let Some(object) = entry.get_mut(kind) {
+                    object["flags"] = json!(["constant"]);
+                }
+            }
+        }
+        captured
+            .outputs
+            .insert("nft".into(), serde_json::to_vec(&listing).unwrap());
+        captured
+    };
+    for name in ["docker-nftables-published", FIREWALLD] {
+        let editable = refusals(shape(name), policy);
+        assert_eq!(editable, refusals(constant(shape(name)), policy), "{name}");
+        assert!(!editable.contains("may be bypassed"), "{name}: {editable}");
+    }
+}
