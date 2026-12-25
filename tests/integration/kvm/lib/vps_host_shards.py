@@ -152,7 +152,10 @@ SHARDS = {
         "docker_source_daemon_stop",
         "boot_disable_removes_only_manyfw",
     )),
-    "ufw": _shard("ubuntu", "ufw", MANAGER_SCENARIOS + MANAGER_IPV6_REFUSED),
+    "ufw": _shard("ubuntu", "ufw", MANAGER_SCENARIOS + MANAGER_IPV6_REFUSED + (
+        "manager_ufw_boot_restore_shadowed_allow",
+        "manager_ufw_boot_restore_shadowed_and_unread_refused",
+    )),
     # Disables cloud-init for a boot without the stock image's ordering cycle;
     # the last scenario enables it again and takes that boot as it is.
     "firewalld": _shard("ubuntu", "firewalld", MANAGER_SCENARIOS + MANAGER_IPV6_REFUSED
@@ -174,7 +177,9 @@ SHARDS = {
     "fail2ban": _shard("ubuntu", "fail2ban", (
         "boot_enable_is_read_only",
         "fail2ban_default_action",
+        "fail2ban_confirm_window",
         "fail2ban_iptables_action",
+        "fail2ban_boot_restore_shadowed_allow",
         "boot_disable_removes_only_manyfw",
     )),
     # Alpine/OpenRC, no foreign manager: lifecycle, lockout and reboot.

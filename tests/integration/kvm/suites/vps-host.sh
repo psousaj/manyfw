@@ -399,6 +399,7 @@ ip link delete mfw-v1 2>/dev/null
 ip link delete mfw-pad 2>/dev/null
 ip link delete mfw-encap 2>/dev/null
 /usr/sbin/nft delete table inet vps_encap 2>/dev/null
+/usr/sbin/nft delete table inet vps_timeout 2>/dev/null
 if [ -e /etc/sysctl.d/99-mfw-vps-nat.conf ]; then
     rm -f /etc/sysctl.d/99-mfw-vps-nat.conf
     sysctl -qw net.ipv4.ip_forward=0
@@ -409,6 +410,15 @@ if [ -e /run/mfw-vps/console.sh ]; then
     systemctl restart getty@tty1.service
     systemctl stop serial-getty@hvc0.service
 fi
+if [ -e /etc/mfw-vps/shadow-deny ]; then
+    ufw delete deny from 203.0.113.9
+    rm -f /etc/mfw-vps/shadow-deny
+fi
+if [ -e /etc/mfw-vps/f2b.nft ]; then
+    rm -f /etc/mfw-vps/f2b.nft
+    /usr/sbin/nft delete table inet f2b-table 2>/dev/null
+fi
+rm -f /tmp/mfw-vps-f2b.nft
 if [ -e /etc/fail2ban/jail.d/zz-mfw-vps.conf ]; then
     systemctl disable --now fail2ban
     rm -f /etc/fail2ban/jail.d/zz-mfw-vps.conf /var/lib/fail2ban/fail2ban.sqlite3

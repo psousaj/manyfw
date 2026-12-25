@@ -7,7 +7,9 @@
 #            an interface first, which shifts later interface indexes.
 #            /etc/mfw-vps/dnat-address holds 192.0.2.77 on mfw-addr, which a
 #            confirmed dnat of the harness's SSH needs at every boot.
-#   foreign  a foreign nftables table that ManyFW must preserve, and, with
+#   foreign  a foreign nftables table that ManyFW must preserve; with
+#            /etc/mfw-vps/f2b.nft that table of fail2ban's, so that it is loaded
+#            before the boot restore; and, with
 #            /etc/mfw-vps/iptables, one iptables-nft and one iptables-legacy
 #            rule present when the boot restore runs.
 set -eu
@@ -42,6 +44,9 @@ case $1 in
             nft add chain inet vps_foreign preserved
             nft add rule inet vps_foreign preserved counter comment '"vps-foreign"'
         }
+        if [ -e /etc/mfw-vps/f2b.nft ] && ! nft list table inet f2b-table >/dev/null 2>&1; then
+            nft -f /etc/mfw-vps/f2b.nft
+        fi
         if [ -e /etc/mfw-vps/iptables ]; then
             iptables -C INPUT -p tcp --dport 18099 -j ACCEPT 2>/dev/null \
                 || iptables -A INPUT -p tcp --dport 18099 -j ACCEPT

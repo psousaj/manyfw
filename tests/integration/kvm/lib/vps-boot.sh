@@ -341,6 +341,82 @@ for path in glob.glob("/var/lib/manyfw/transactions/*.json"):
     enable_manyfw recovery-again
 }
 
+# --- a restore beside a shadowed allow ---------------------------------------
+
+# How the boot restore records that it restored beside foreign drops or rejects
+# that shadow allows (docs/SPECIFICATION.md): boot-restore.json keeps
+# `restored` and adds `shadowed_allows`, an allow's ID and the finding about it
+# each, absent when there are none; its `detail` and the restore unit's journal
+# carry one warning naming the IDs.
+SHADOW_WARNING='WARNING: foreign rules drop or reject traffic that these allow rules accept: '
+
+# expect_restore_warning RULE FINDING, after expect_boot_restored: RULE alone is
+# recorded as shadowed, its finding says FINDING, and the record and the journal
+# warn of it.
+expect_restore_warning() {
+    local rule=$1 finding=$2 found warning
+    found=$(python3 -I -c 'import json,sys
+record = json.load(open(sys.argv[1], encoding="utf-8"))
+allows = record["shadowed_allows"]
+assert [allow["rule"] for allow in allows] == [sys.argv[2]], allows
+assert sys.argv[3] in allows[0]["finding"], allows[0]["finding"]
+print(allows[0]["finding"])' "$scenario_dir/boot-restore.json" "$rule" "$finding") \
+        || die "the restore does not record $rule alone as shadowed, found as '$finding': $(cat "$scenario_dir/boot-restore.json")"
+    warning="$SHADOW_WARNING$rule. The policy was restored"
+    [[ "$(json_get "$scenario_dir/boot-restore.json" detail)" == *"; $warning"* ]] \
+        || die "the detail of the restore does not warn of $rule: $(cat "$scenario_dir/boot-restore.json")"
+    groot journalctl -b --no-pager -o cat -u manyfw-restore.service >"$scenario_dir/restore-journal.txt" \
+        || die 'cannot read the journal of the restore'
+    grep -qF "$warning" "$scenario_dir/restore-journal.txt" \
+        || die "the journal of the restore does not warn that $rule is shadowed"
+    note "restore finding: $found"
+    ok "the restore records $rule as shadowed, and its detail and journal warn of it"
+}
+
+# A boot restore that shadows nothing, a refusal included, records no allow and
+# warns of none.
+expect_no_restore_warning() {
+    local record=${1:-$scenario_dir/boot-restore.json}
+    python3 -I -c 'import json,sys
+record = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "shadowed_allows" not in record, record["shadowed_allows"]
+assert sys.argv[2] not in record["detail"], record["detail"]' "$record" "$SHADOW_WARNING" \
+        || die "the restore warns of a shadowed allow: $(cat "$record")"
+}
+
+# `status` beside a confirmed policy with a shadowed allow: never healthy.
+expect_status_shadowed() {
+    local name=$1 finding=$2 detail
+    status "$name"
+    [[ "$STATUS_RC" != 0 ]] || die 'status exits 0 beside a shadowed allow'
+    expect_status overall degraded
+    expect_status owned_table.state in_sync
+    expect_status conflicts.state refused
+    detail=$(json_get "$STATUS_FILE" conflicts.details)
+    [[ "$detail" == *"$finding"* ]] || die "status does not say '$finding': $detail"
+    note "$name: status conflicts: refused $detail"
+    ok "$name: status is degraded and reports the conflict"
+}
+
+# The boot restore as `status` reports it for the whole boot after a restore
+# beside a shadowed allow, the foreign rule gone or not: what was shadowed, told
+# as what happened at boot.
+expect_status_shadowed_restore() {
+    local finding=${1:-} detail
+    expect_status boot_restore.state restored_with_shadowed_allows
+    detail=$(json_get "$STATUS_FILE" boot_restore.details)
+    [[ "$detail" == *'at boot: allow rule '* && "$detail" == *"$finding"* ]] \
+        || die "the boot restore item does not say what was shadowed at boot ('$finding'): $detail"
+}
+
+# The foreign rule gone: healthy, with that state still shown.
+expect_healthy_after_shadow() {
+    expect_healthy "$1"
+    expect_status conflicts.state clear
+    expect_status_shadowed_restore
+    ok 'without the foreign rule status is healthy and still says how the boot restored'
+}
+
 expect_restore_refused() {
     local name=$1
     boot_result "$scenario_dir/$name-boot-restore.json"

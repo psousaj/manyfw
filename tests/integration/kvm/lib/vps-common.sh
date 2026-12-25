@@ -182,6 +182,12 @@ policy_allow() {
     policy_header
     policy_rule vps-management "cidr:$ssh_source/32" host:self 22 allow 5
 }
+# SSH from any address, and nothing else: a foreign drop of one address on
+# port 22 shadows part of this allow.
+policy_any_source() {
+    policy_header
+    policy_rule vps-anywhere cidr:0.0.0.0/0 host:self 22 allow 5
+}
 # The harness's SSH cut.
 policy_cut() {
     policy_header
@@ -203,7 +209,9 @@ session() {
     if [[ "$mode" != confirm ]]; then
         local policy=$1 timeout=$2
         shift 2
-        set -- "/var/tmp/vps-$policy.toml" "$timeout" "$@"
+        # A name ending in .json is a staged planner bundle.
+        [[ "$policy" == *.json ]] || policy+=.toml
+        set -- "/var/tmp/vps-$policy" "$timeout" "$@"
     fi
     groot env "MFW_PRIV=$PRIV" "MFW_USER=$GUEST_USER" "$G/vps-session.sh" "$mode" "$@"
 }

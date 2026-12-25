@@ -115,8 +115,11 @@ class PlanTests(unittest.TestCase):
                     # firewalld guest a sound bed for the others.
                     ipv6 = ("manager_ipv6_allow_observed" if name == "persistent"
                             else "manager_ipv6_allow_refused")
-                    extra = (("manager_stock_image_foreign_cycle",)
-                             if name == "firewalld" else ())
+                    extra = {
+                        "firewalld": ("manager_stock_image_foreign_cycle",),
+                        "ufw": ("manager_ufw_boot_restore_shadowed_allow",
+                                "manager_ufw_boot_restore_shadowed_and_unread_refused"),
+                    }.get(name, ())
                     self.assertEqual(entry["scenarios"], (
                         "manager_enable_without_policy",
                         "manager_boot_ordering_without_policy",
@@ -874,21 +877,178 @@ class ForeignInputTests(unittest.TestCase):
 
 
 class Fail2banRefusalTests(unittest.TestCase):
-    def test_only_a_documented_refusal_is_accepted(self):
-        for diagnostic, passes in (
-            ("planner refused: allow rule vps-anywhere may conflict with inet/f2b-table", True),
-            ("planner refused: the foreign ruleset holds statements this analysis cannot read (x)",
-             True),
-            ("planner refused: allow rule other conflicts with inet/f2b-table", False),
-            ("planner refused: allow rule vps-anywhere conflicts with x; Ownership { x }", False),
-            ("planner refused: docker is absent", False),
-        ):
-            with self.subTest(diagnostic):
-                result = bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
+    """What the fail2ban scenarios accept as a refusal of an Apply."""
+
+    def passes(self, call):
+        return bash(f"""source {KVM / 'lib' / 'vps-manager.sh'}
 source {KVM / 'lib' / 'vps-fail2ban.sh'}
-fail2ban_refusal '{diagnostic}' vps-anywhere
+{call}
+""").returncode == 0
+
+    def test_the_default_action_must_name_a_definite_conflict_and_the_banned_address(self):
+        note = "(source address in set addr-set-sshd, for example 203.0.113.9)"
+        definite = "planner refused: allow rule vps-anywhere conflicts with foreign rule x"
+        for action, diagnostic, passes in (
+            ("default", f"{definite} {note}", True),
+            ("default", definite, False),
+            ("default", f"{definite.replace('conflicts', 'may conflict')} {note}", False),
+            ("default", f"{definite} {note.replace('203.0.113.9', '203.0.113.8')}", False),
+            ("iptables-multiport", "planner refused: allow rule vps-anywhere may conflict with x", True),
+        ):
+            with self.subTest((action, diagnostic)):
+                self.assertEqual(self.passes(f"""die() {{ exit 1; }}
+F2B_ACTION={action}
+fail2ban_definite '{diagnostic}'"""), passes)
+
+
+class ShadowedRestoreTests(unittest.TestCase):
+    """The helpers that read a restore beside shadowed allows, in the product's format."""
+
+    finding = ("allow rule vps-anywhere conflicts with foreign rule table f2b-table chain "
+               "f2b-chain handle 3 (source address in set addr-set-sshd, for example 203.0.113.9); "
+               "resolve the foreign rule in its owning tool before applying")
+    warning = ("foreign rules drop or reject traffic that these allow rules accept: vps-anywhere. "
+               "The policy was restored, so those allows are not fully effective while the foreign "
+               "rules stand; `manyfw status` names each")
+
+    def record(self, **changed):
+        record = {"status": "restored", "transaction_id": "tx", "boot_id": "b", "unix_time": 1,
+                  "detail": f"recreated inet manyfw from the confirmed policy; WARNING: {self.warning}",
+                  "confirmation_head": 1,
+                  "shadowed_allows": [{"rule": "vps-anywhere", "finding": self.finding}]}
+        record.update(changed)
+        return {key: value for key, value in record.items() if value is not None}
+
+    def run_helper(self, record, journal, call):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            (base / "boot-restore.json").write_text(json.dumps(record))
+            (base / "journal").write_text(journal)
+            return bash(f"""source {KVM / 'lib' / 'vps-common.sh'}
+source {KVM / 'lib' / 'vps-boot.sh'}
+scenario_dir={directory}
+die() {{ echo "$*" >&2; exit 1; }}
+ok() {{ :; }}
+note() {{ :; }}
+groot() {{ cat {directory}/journal; }}
+{call}
 """)
+
+    def test_the_record_its_detail_and_the_journal_must_all_name_the_shadowed_allow(self):
+        journal = f"WARNING: {self.warning}\n"
+        note = "(source address in set addr-set-sshd, for example 203.0.113.9)"
+        other = {"rule": "other", "finding": "allow rule other conflicts with x"}
+        ours = {"rule": "vps-anywhere", "finding": self.finding}
+        for name, record, text, passes in (
+            ("as recorded", self.record(), journal, True),
+            ("no field", self.record(shadowed_allows=None), journal, False),
+            ("another allow too", self.record(shadowed_allows=[other, ours]), journal, False),
+            ("another finding",
+             self.record(shadowed_allows=[{"rule": "vps-anywhere", "finding": "x"}]), journal, False),
+            ("detail without warning", self.record(detail="recreated inet manyfw"), journal, False),
+            ("silent journal", self.record(), "restored\n", False),
+            ("journal of another allow", self.record(), journal.replace("vps-anywhere", "x"), False),
+        ):
+            with self.subTest(name):
+                result = self.run_helper(record, text,
+                                         f"expect_restore_warning vps-anywhere '{note}'")
                 self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_a_restore_with_nothing_shadowed_records_and_warns_nothing(self):
+        clear = self.record(shadowed_allows=None, detail="recreated inet manyfw")
+        for name, record, passes in (
+            ("clear", clear, True),
+            ("an allow recorded", dict(clear, shadowed_allows=[]), False),
+            ("warned", self.record(shadowed_allows=None), False),
+        ):
+            with self.subTest(name):
+                result = self.run_helper(record, "", "expect_no_restore_warning")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_after_the_foreign_rule_status_is_healthy_and_keeps_the_boot_state(self):
+        def report(overall, conflicts, restore, detail=f"at boot: {self.finding}"):
+            return {"overall": overall, "conflicts": {"state": conflicts},
+                    "boot_restore": {"state": restore, "details": [detail]}}
+        kept = "restored_with_shadowed_allows"
+        for name, status, code, passes in (
+            ("healthy and kept", report("healthy", "clear", kept), 0, True),
+            ("degraded", report("degraded", "clear", kept), 1, False),
+            ("state dropped", report("healthy", "clear", "restored"), 0, False),
+            ("still refused", report("healthy", "refused", kept), 0, False),
+            ("findings dropped", report("healthy", "clear", kept, "last recorded"), 0, False),
+        ):
+            with self.subTest(name):
+                result = self.run_helper({}, json.dumps(status), f"""
+groot() {{ cat "$scenario_dir/journal"; return {code}; }}
+expect_healthy_after_shadow removed""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_a_staged_bundle_keeps_its_name_and_a_policy_gets_toml(self):
+        for name, path in (("any", "/var/tmp/vps-any.toml"),
+                           ("planned-any.json", "/var/tmp/vps-planned-any.json")):
+            with self.subTest(name):
+                result = bash(f"""{shell_function(KVM / 'lib' / 'vps-common.sh', 'session')}
+PRIV=sudo GUEST_USER=u G=/g
+groot() {{ printf '%s\n' "$@"; }}
+session apply {name} 60
+""")
+                self.assertIn(path, result.stdout.split(), result.stderr)
+
+
+class ConfirmationWindowTests(unittest.TestCase):
+    """What the fail2ban scenario does while a confirmation is pending."""
+
+    def run_library(self, directory, call, stubs=""):
+        return bash(f"""source {KVM / 'lib' / 'vps-common.sh'}
+source {KVM / 'lib' / 'vps-fail2ban.sh'}
+scenario_dir={directory}
+KVM_DIR={KVM}
+die() {{ echo "$*" >&2; exit 1; }}
+note() {{ :; }}
+{stubs}
+{call}
+""")
+
+    def test_the_time_an_element_has_left_is_read_from_the_listing(self):
+        listing = {"nftables": [{"metainfo": {"version": "1.0.9"}}, {"set": {
+            "family": "inet", "name": "banned", "table": "vps_timeout", "type": "ipv4_addr",
+            "flags": ["timeout"],
+            "elem": [{"elem": {"val": "203.0.113.50", "timeout": 3600, "expires": 3590}}]}}]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "set.json"
+            path.write_text(json.dumps(listing))
+            stubs = f"groot() {{ cat {path}; }}"
+            self.assertEqual(self.run_library(directory, "timed_expires", stubs).stdout, "3590\n")
+            for since, passes in ((3593, True), (3592, False), (3590, False)):
+                with self.subTest(since):
+                    result = self.run_library(directory, f"timed_ticked {since}", stubs)
+                    self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_a_window_changes_no_foreign_state_at_apply_or_confirm(self):
+        for name, moved, passes in (("untouched", "", True), ("apply", "apply", False),
+                                    ("confirm", "confirm", False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                result = self.run_library(directory, f"""
+echo start >"$scenario_dir/state"
+snapshot_foreign() {{ cp "$scenario_dir/state" "$1"; }}
+apply_policy() {{ [[ {moved or 'none'} != apply ]] || echo moved >"$scenario_dir/state"; }}
+change() {{ echo banned >"$scenario_dir/state"; }}
+confirm_new() {{ [[ {moved or 'none'} != confirm ]] || echo moved >"$scenario_dir/state"; }}
+fail2ban_window w harness change""")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_a_ban_and_an_unban_wait_for_the_address_they_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_library(directory, """fail2ban_ban 198.51.100.23
+fail2ban_unban""", stubs="""groot() { echo "$*" >>"$scenario_dir/calls"; }
+wait_until() { shift 2; echo "$*" >>"$scenario_dir/calls"; }""")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((pathlib.Path(directory) / "calls").read_text().splitlines(), [
+                "fail2ban-client set sshd banip 198.51.100.23",
+                "fail2ban_holds 198.51.100.23",
+                "fail2ban-client set sshd unbanip 203.0.113.9",
+                "fail2ban_released 203.0.113.9",
+            ])
 
 
 class DiagnosticsTests(unittest.TestCase):
