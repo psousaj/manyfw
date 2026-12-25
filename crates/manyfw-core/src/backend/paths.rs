@@ -2349,7 +2349,7 @@ impl<'a> Exec<'a> {
         let subject = if self.allow.own_translation.is_none() {
             ConflictSubject::ShadowedAllow {
                 rule_id: id.into(),
-                statements: BTreeMap::from([(statement, !class.unproved)]),
+                statements: BTreeMap::from([((statement, self.allow.family), !class.unproved)]),
             }
         } else {
             ConflictSubject::Other

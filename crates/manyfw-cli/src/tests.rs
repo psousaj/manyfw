@@ -2020,7 +2020,7 @@ fn a_failed_acknowledgement_does_not_end_the_pass_and_can_be_retried() {
     assert_eq!(std::fs::read(&ack).unwrap(), b"{}");
 }
 
-/// The record's reason why moved set elements were not admitted again follows
+/// The record's reason why the changed ruleset was not admitted again follows
 /// the error that ends `apply` or `confirm`; other errors stay as they are.
 #[test]
 fn an_ownership_change_says_why_moved_elements_were_not_admitted() {

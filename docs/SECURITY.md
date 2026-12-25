@@ -884,9 +884,22 @@ Residual risks, stated plainly:
   found no critical or high issue, and a focused review of its repairs found no
   new fail-open. That review's findings are repaired
   ([ADR-0007](adr/0007-host-enforcement.md)), and those later repairs are not
-  re-audited. A command that hangs while ManyFW reads the ruleset (`nft`,
+  re-audited. A further independent review of `b633745..944450f` found no
+  fail-open and nothing critical or high; the repairs of its findings are not
+  re-reviewed. A command that hangs while ManyFW reads the ruleset (`nft`,
   `iptables-save`) is not timed out: it holds the transaction lock past the
   deadline, and the rollback waits until it ends.
+- **A manual rollback of another build's record can be refused while ban lists
+  change.** Where this build cannot verify the `inet manyfw` table of a record
+  with other recovery semantics as either what it applied or its checkpoint,
+  `recover --rollback` writes only while the whole ruleset is the one recorded
+  after the Apply. It therefore refuses while the elements of foreign sets
+  differ from the recorded ones, as under fail2ban. Where the checkpoint had no
+  ManyFW table, deleting `inet manyfw` by hand after inspecting it lets the next
+  run record the rollback; where it had one, nothing does that for the operator.
+- **What `status` says of the next boot is a forecast**, from the rules,
+  addresses, records and services as they are when it runs. A table, ruleset or
+  unit that only the next boot loads is not in it.
 - **Boot evidence is from KVM guests only.** KVM
   [run 51720893851](TEST-MATRIX.md#run-51720893851-5b307e3-passed) on `5b307e3` accepted the
   reboot scenarios on Ubuntu 24.04, Debian 13, AlmaLinux 10.2 and Alpine guests

@@ -1136,10 +1136,8 @@ fn configured() -> manyfw_core::backend::LocalSources {
 #[test]
 fn the_forecast_judges_the_rules_as_the_boot_restore_finds_them() {
     use super::super::coexistence_tests::{accepted, shape, ssh, with_fail2ban};
-    use crate::observe::tests::{SHAPES, captured_shape};
+    use crate::observe::tests::as_live;
     const UFW: &str = "ufw-with-docker-iptables";
-    // The capture as the guest had it, ManyFW's table included.
-    let live = || captured_shape(SHAPES.iter().find(|one| one.name == UFW).unwrap());
     let denied = |mut captured: manyfw_linux::CapturedFirewall| {
         let mut listing: Value = serde_json::from_slice(&captured.outputs["nft"]).unwrap();
         let entries = listing["nftables"].as_array_mut().unwrap();
@@ -1180,18 +1178,14 @@ fn the_forecast_judges_the_rules_as_the_boot_restore_finds_them() {
         &json!({"nftables": [{"metainfo": {"version": "1.1.3"}}]}),
     );
     let (_, dual) = accepted(empty, web);
-    assert!(
-        live().outputs["nft"]
-            .windows(b"\"manyfw\"".len())
-            .any(|window| window == b"\"manyfw\"")
-    );
-    for (name, plan, mut captured, rule) in [
-        ("ufw deny, table live", &plan, denied(live()), "ssh"),
+    let live = |plan| with_table(shape(UFW), listed(plan));
+    for (name, plan, captured, rule) in [
+        ("ufw deny, table live", &plan, denied(live(&plan)), "ssh"),
         ("ufw deny, no table", &plan, denied(shape(UFW)), "ssh"),
         (
             "f2b set, table live",
             &plan,
-            with_fail2ban(live(), &["203.0.113.9"]),
+            with_fail2ban(live(&plan), &["203.0.113.9"]),
             "ssh",
         ),
         (
@@ -1200,15 +1194,10 @@ fn the_forecast_judges_the_rules_as_the_boot_restore_finds_them() {
             with_fail2ban(shape(UFW), &["203.0.113.9"]),
             "ssh",
         ),
-        ("both default drops, table live", &dual, live(), "web"),
+        ("both default drops, table live", &dual, live(&dual), "web"),
         ("both default drops, no table", &dual, shape(UFW), "web"),
     ] {
-        // A live capture keys its outputs by the command that ran.
-        let listing = captured.outputs.remove("nft").unwrap();
-        captured
-            .outputs
-            .insert("nft -j list ruleset".into(), listing);
-        let forecast = boot_forecast(plan, &captured, &configured(), &configured())
+        let forecast = boot_forecast(plan, &as_live(captured), &configured(), &configured())
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         for (when, judged) in [
             ("configured", forecast.configured),
@@ -1220,8 +1209,8 @@ fn the_forecast_judges_the_rules_as_the_boot_restore_finds_them() {
         }
     }
     // The restore itself stays strict: it never runs beside a table.
-    let listing = denied(live()).listing().unwrap();
-    let captured = denied(live());
+    let listing = denied(live(&plan)).listing().unwrap();
+    let captured = denied(live(&plan));
     let refused = admit_ruleset(
         &plan,
         &listing,
@@ -1258,9 +1247,75 @@ fn a_forecast_that_depends_on_the_addresses_has_both_outcomes() {
         .outputs
         .insert("nft".into(), serde_json::to_vec(&listing).unwrap());
     let (_, plan) = accepted(shape(UFW), &ssh(22));
+    let captured = crate::observe::tests::as_live(captured);
     let forecast = boot_forecast(&plan, &captured, &configured(), &configured()).unwrap();
     assert_eq!(forecast.configured.unwrap()[0].rule, "ssh");
     assert_eq!(forecast.before_network.unwrap(), []);
+}
+
+/// The restore leaves a table that is not the confirmed plan's as it finds it
+/// and refuses. Whether one loaded now is loaded again at boot cannot be told,
+/// so the forecast never judges the rules as if it were not there.
+#[test]
+fn a_forecast_takes_away_only_the_confirmed_plans_table() {
+    use super::super::coexistence_tests::{accepted, shape, ssh};
+    use crate::observe::tests::as_live;
+    const UFW: &str = "ufw-with-docker-iptables";
+    let (_, plan) = accepted(shape(UFW), &ssh(22));
+    let empty = crate::observe::tests::captured_listing(
+        &json!({"nftables": [{"metainfo": {"version": "1.1.3"}}]}),
+    );
+    let (_, other) = accepted(empty, &ssh(2222));
+    let forecast = |captured| {
+        boot_forecast(&plan, &as_live(captured), &configured(), &configured())
+            .map_err(|error| error.to_string())
+    };
+    let judged = forecast(with_table(shape(UFW), listed(&plan))).unwrap();
+    assert_eq!(judged.configured, Ok(Vec::new()));
+
+    let mut unmarked = listed(&plan);
+    for entry in unmarked["nftables"].as_array_mut().unwrap() {
+        if let Some(table) = entry.get_mut("table") {
+            table.as_object_mut().unwrap().remove("comment");
+        }
+    }
+    let foreign = json!({"nftables": [
+        {"table": {"family": "inet", "name": "manyfw"}},
+        {"chain": {"family": "inet", "table": "manyfw", "name": "vps_foreign"}},
+    ]});
+    for (name, table) in [
+        ("another plan's", listed(&other)),
+        ("unmarked", unmarked),
+        ("foreign", foreign),
+    ] {
+        let error = forecast(with_table(shape(UFW), table)).expect_err(name);
+        assert!(
+            error.contains("not the confirmed plan's"),
+            "{name}: {error}"
+        );
+    }
+    // The other family's table of that name is not ManyFW's to take away.
+    let beside = json!({"nftables": [{"table": {"family": "ip", "name": "manyfw"}}]});
+    assert!(forecast(with_table(shape(UFW), beside)).is_ok());
+}
+
+/// `captured` with the objects of an owned-table listing loaded.
+fn with_table(
+    mut captured: manyfw_linux::CapturedFirewall,
+    table: Value,
+) -> manyfw_linux::CapturedFirewall {
+    let mut listing: Value = serde_json::from_slice(&captured.outputs["nft"]).unwrap();
+    let objects = table["nftables"].as_array().unwrap();
+    listing["nftables"].as_array_mut().unwrap().extend(
+        objects
+            .iter()
+            .filter(|object| object.get("metainfo").is_none())
+            .cloned(),
+    );
+    captured
+        .outputs
+        .insert("nft".into(), serde_json::to_vec(&listing).unwrap());
+    captured
 }
 
 /// What `enable` records when it newly enables the restore without running

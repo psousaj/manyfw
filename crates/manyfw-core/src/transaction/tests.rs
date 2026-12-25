@@ -814,6 +814,7 @@ struct Backend {
     automatic_block: Arc<Mutex<Option<String>>>,
     /// What `readmits` answers, and what it was asked about.
     readmitted: Arc<Mutex<Option<bool>>>,
+    checkpoint_error: Arc<Mutex<Option<String>>>,
     readmissions: Arc<Mutex<Vec<String>>>,
     /// Seconds the clock moves inside `readmits`.
     readmission_seconds: Arc<std::sync::atomic::AtomicU64>,
@@ -845,6 +846,7 @@ impl Backend {
             fingerprint_rollback_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             read_error: Arc::new(Mutex::new(None)),
             automatic_block: Arc::new(Mutex::new(None)),
+            checkpoint_error: Arc::default(),
             readmitted: Arc::new(Mutex::new(Some(false))),
             readmissions: Arc::default(),
             readmission_seconds: Arc::default(),
@@ -951,6 +953,9 @@ impl TransactionBackend for Backend {
         Ok(())
     }
     fn checkpoint(&self, _: &TransactionPlan) -> Result<Checkpoint> {
+        if let Some(error) = self.checkpoint_error.lock().unwrap().clone() {
+            return Err(TransactionError::Backend(error));
+        }
         Ok(Checkpoint::new(
             BTreeMap::from([("owned".into(), "old".into())]),
             BTreeSet::from(["foreign".into()]),
@@ -1091,6 +1096,35 @@ fn a_moved_state_proceeds_only_when_the_backend_readmits_it() {
                 "{moment}"
             );
         }
+    }
+}
+
+/// A checkpoint that could not admit the changed state again ends as the
+/// same change does at the other gates, with why; any other failure of it
+/// stays itself.
+#[test]
+fn a_checkpoint_that_is_not_readmitted_says_why() {
+    let readmission = format!("{NOT_READMITTED}backend: not admitted");
+    for (failure, ends) in [
+        (readmission.as_str(), TransactionError::OwnershipChanged),
+        ("nft failed", TransactionError::Backend("nft failed".into())),
+    ] {
+        let store = Arc::new(MemoryStore::default());
+        let backend = Backend::new();
+        *backend.checkpoint_error.lock().unwrap() = Some(failure.into());
+        let runner =
+            TransactionRunner::new(backend.clone(), store.clone(), TestClock::at(1), TestTokens);
+        assert_eq!(runner.start(plan("tx")).map(|_| ()), Err(ends.clone()));
+        assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 0);
+        let record = store.load("tx").unwrap().unwrap();
+        assert_eq!(record.state, TransactionState::Failure);
+        assert_eq!(
+            record.diagnostics.contains(&readmission),
+            ends == TransactionError::OwnershipChanged,
+            "{:?}",
+            record.diagnostics
+        );
+        assert_eq!(record.diagnostics.last(), Some(&ends.to_string()));
     }
 }
 

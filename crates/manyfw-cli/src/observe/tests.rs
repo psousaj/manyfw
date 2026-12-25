@@ -66,6 +66,43 @@ pub(crate) const SHAPES: [Shape; 6] = [
     shape!("ufw-with-docker-iptables"),
 ];
 
+/// `captured` keyed as `capture_firewall` records a host: every output by the
+/// command that ran. Hand-made captures key them by the program alone, which
+/// no live capture does.
+pub(crate) fn as_live(mut captured: CapturedFirewall) -> CapturedFirewall {
+    for (program, arguments) in [
+        ("nft", "-j list ruleset"),
+        ("iptables-save", "-c"),
+        ("ip6tables-save", "-c"),
+        ("iptables", "--version"),
+        ("ip6tables", "--version"),
+    ] {
+        let Some(output) = captured.outputs.remove(program) else {
+            continue;
+        };
+        if program.ends_with("-save") {
+            let nft = String::from_utf8_lossy(&output).contains("(nf_tables)");
+            let variant = if nft { "nf_tables" } else { "legacy" };
+            captured.outputs.insert(
+                format!("{program} --version"),
+                format!("{program} v1.8.10 ({variant})\n").into_bytes(),
+            );
+        }
+        captured
+            .outputs
+            .insert(format!("{program} {arguments}"), output);
+    }
+    assert!(
+        captured
+            .outputs
+            .keys()
+            .all(|key| key == "kernel" || key.contains(' ')),
+        "{:?}",
+        captured.outputs.keys()
+    );
+    captured
+}
+
 /// The capture a `capture_firewall` of that host reads, as the harness
 /// producers' own tests assemble it.
 pub(crate) fn captured_shape(shape: &Shape) -> CapturedFirewall {

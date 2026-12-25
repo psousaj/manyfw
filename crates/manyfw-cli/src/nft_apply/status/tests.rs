@@ -944,6 +944,82 @@ fn a_refused_conflict_says_what_the_next_boot_restore_would_do() {
     }
 }
 
+/// What keeps the restore from restoring whatever rules it finds is said
+/// instead of what it would make of them.
+#[test]
+fn a_refused_conflict_promises_no_restore_that_will_not_happen() {
+    let shadowed = || {
+        Ok(vec![manyfw_core::backend::ShadowedAllow {
+            rule: "ssh".into(),
+            finding: "shadowed".into(),
+        }])
+    };
+    let line = |change: &dyn Fn(&mut Probe)| {
+        let mut probe = Probe::healthy(plan(DOCKER_GOLDEN));
+        probe.admission = Err(AdmissionFailure::Refused("a foreign rule".into()));
+        probe.boot_forecast = Ok(forecast(shadowed(), shadowed()));
+        change(&mut probe);
+        let report = status(&probe);
+        assert_eq!(report.conflicts.details.len(), 2);
+        report.conflicts.details[1].clone()
+    };
+    let blocked = |probe: &mut Probe| {
+        probe.order = Ok(RestoreCheck {
+            blocker: Some(RestoreRefusal {
+                kind: RestoreBlock::RecoverySemanticsMismatch,
+                reason: "another build's record".into(),
+            }),
+            ..RestoreCheck::default()
+        });
+    };
+    let pending =
+        |state| move |probe: &mut Probe| probe.pending = Ok(vec![("mfw-9".into(), state)]);
+    const NOT: &str =
+        "whatever the rules loaded, the next boot's restore will not restore the policy: ";
+    const UNTOLD: &str = "whether the next boot's restore restores the policy cannot be told: see ";
+    assert_eq!(
+        line(&|probe| probe.enabled = Ok(false)),
+        format!("{NOT}manyfw-restore is not enabled (see `boot restore`)")
+    );
+    assert_eq!(
+        line(&blocked),
+        format!("{NOT}see `restore blocker: recovery_semantics_mismatch`")
+    );
+    assert_eq!(
+        line(&pending(TransactionState::Confirmation)),
+        format!(
+            "{NOT}it defers to the recovery supervisor while transaction mfw-9 is pending (see `pending transaction`)"
+        )
+    );
+    assert_eq!(
+        line(&|probe| probe.enabled = Err("no systemd".into())),
+        format!("{UNTOLD}`boot restore`")
+    );
+    assert_eq!(
+        line(&|probe| probe.order = Err("unreadable".into())),
+        format!("{UNTOLD}`restore blocker`")
+    );
+    assert_eq!(
+        line(&|probe| probe.pending = Err("unreadable".into())),
+        format!("{UNTOLD}`pending transaction`")
+    );
+    // What is known to stop it outweighs what cannot be told.
+    assert!(
+        line(&|probe| {
+            probe.enabled = Err("no systemd".into());
+            blocked(probe);
+        })
+        .starts_with(NOT)
+    );
+    // The restore fails an Apply that never started and restores.
+    for state in [TransactionState::Preflight, TransactionState::Checkpoint] {
+        assert!(
+            line(&pending(state)).starts_with("on the rules loaded now, "),
+            "{state:?}"
+        );
+    }
+}
+
 #[test]
 fn a_later_confirmation_in_sync_makes_a_shadowed_restore_historical() {
     let store = manyfw_core::transaction::MemoryStore::default();

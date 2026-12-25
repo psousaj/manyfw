@@ -1139,5 +1139,33 @@ fn an_editable_map_of_docker_or_firewalld_refuses_no_deny() {
         let editable = refusals(shape(name), policy);
         assert_eq!(editable, refusals(constant(shape(name)), policy), "{name}");
         assert!(!editable.contains("may be bypassed"), "{name}: {editable}");
+        // The control: beside the same host, an editable map the deny's walk
+        // does cross, ahead of a redirect, is what the two readings differ on.
+        let crossed = with_entries(
+            shape(name),
+            json!([
+                {"table": {"family": "inet", "name": "site"}},
+                {"map": {"family": "inet", "table": "site", "name": "verdicts",
+                    "type": "ipv4_addr", "map": "verdict", "flags": ["interval"],
+                    "elem": [[{"prefix": {"addr": "172.17.0.0", "len": 16}}, {"return": null}]]}},
+                {"chain": {"family": "inet", "table": "site", "name": "pre",
+                    "type": "nat", "hook": "prerouting", "prio": -100, "policy": "accept"}},
+                {"rule": {"family": "inet", "table": "site", "chain": "pre", "handle": 3,
+                    "expr": [{"vmap": {"key": {"payload": {"protocol": "ip", "field": "saddr"}},
+                                       "data": "@verdicts"}}]}},
+                {"rule": {"family": "inet", "table": "site", "chain": "pre", "handle": 4,
+                    "expr": [
+                        {"match": {"op": "==",
+                            "left": {"payload": {"protocol": "tcp", "field": "dport"}},
+                            "right": 25}},
+                        {"redirect": {"port": 3128}},
+                    ]}},
+            ]),
+        );
+        let bypassed = "may be bypassed by foreign rule table site";
+        let editable = refusals(crossed.clone(), policy);
+        assert!(editable.contains(bypassed), "{name}: {editable}");
+        let fixed = refusals(constant(crossed), policy);
+        assert!(!fixed.contains(bypassed), "{name}: {fixed}");
     }
 }

@@ -805,7 +805,9 @@ pub(super) struct BootForecast {
 }
 
 /// [`BootHost::admit`] of the running host's rules as the restore will find
-/// them: without ManyFW's own table, which is not loaded when it runs.
+/// them: without ManyFW's own table, which is not loaded when it runs. Only
+/// the confirmed plan's own table is taken away: any other `inet manyfw` the
+/// restore refuses, and whether one is loaded again at boot cannot be told.
 pub(super) fn forecast_boot_restore(plan: &TransactionPlan) -> TxResult<BootForecast> {
     boot_forecast(
         plan,
@@ -824,7 +826,18 @@ fn boot_forecast(
 ) -> TxResult<BootForecast> {
     let mut listing = captured.listing().map_err(capture_error)?;
     if let Some(entries) = listing.get_mut("nftables").and_then(Value::as_array_mut) {
-        entries.retain(|entry| !is_owned_object(entry));
+        let (owned, others): (Vec<_>, Vec<_>) = std::mem::take(entries)
+            .into_iter()
+            .partition(is_owned_object);
+        *entries = others;
+        if !owned.is_empty() {
+            NftBackend::verify_interrupted_plan(plan, &serde_json::json!({ "nftables": owned }))
+                .map_err(|_| {
+                    backend_error(
+                        "the inet manyfw table loaded now is not the confirmed plan's: the boot restore leaves such a table as it finds it and refuses, and whether one is loaded at boot is not known",
+                    )
+                })?;
+        }
     }
     let mut captured = captured.clone();
     captured.set_listing(serde_json::to_vec(&listing).map_err(|error| {

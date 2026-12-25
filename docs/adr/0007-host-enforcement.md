@@ -2598,3 +2598,24 @@ rules. Dropping them would not remove the image's cycle. A cycle that ManyFW
 closes needs a unit of one of those names ordered after the network
 ([security model](../SECURITY.md#services-boot-restore-and-status)), and
 `enable` reports it.
+
+### Review of `b633745..944450f`
+
+An independent review found no fail-open and nothing critical or high. Repaired
+after it, not re-reviewed, no KVM evidence of their own:
+
+- **`status` promised a restore that would not run**, with the restore not
+  enabled, blocked by the recovery storage, or deferring to a pending
+  transaction. It says so instead, or that it cannot be told.
+- **The forecast took away any `inet manyfw` table**, one the restore would
+  refuse included. It takes away only the confirmed plan's.
+- **One family's proven drop covered the other's doubt** where both are reached
+  by one `inet` statement, so the boot restore could restore beside a drop whose
+  effect on one family it could not tell. A shadow is now kept per statement and
+  family.
+- **A readmission that could not capture blamed moved set elements**, and
+  `checkpoint` dropped the reason. The reason reads `the changed ruleset was not
+  admitted again`, at `checkpoint` too.
+- **Documented, not changed:** `recover --rollback` of a record with other
+  recovery semantics can be refused while foreign set elements differ
+  ([security model](../SECURITY.md#services-boot-restore-and-status)).

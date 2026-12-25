@@ -184,8 +184,10 @@ fn listed_as_emitted(plan: &TransactionPlan) -> Value {
                 {"accept":null}
             ]);
         }
+        // One name alone is listed as it is, not as a set.
         if comment.starts_with(EXEMPTION_PREFIX) {
-            if let Some(names) = rule["expr"][1]["match"]["right"]["set"].as_array_mut() {
+            let names = rule["expr"][1]["match"]["right"].get_mut("set");
+            if let Some(names) = names.and_then(Value::as_array_mut) {
                 names.reverse();
             }
         }

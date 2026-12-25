@@ -2004,12 +2004,17 @@ there is no repository-relative default policy path.
   <boot ID>, by <writer>, at unix time <seconds>)`, and a re-correlated source
   that is in sync is `healthy`), `nat_host_addresses`
   (`none`, `current`, `changed`, `unknown`), `conflicts` (when `refused`, a
-  second detail says whether the next boot restore would restore the policy with
-  a warning, restore it, or refuse (with the reason, at most 600 characters), on
-  the rules loaded now without ManyFW's own table; where the outcome differs
-  between the host's current addresses and loopback alone, as before the network
-  is up, it says both; when the rules cannot be captured it says the outcome
-  cannot be told; Apply's admission of
+  second detail says what the next boot restore would do. When manyfw-restore is
+  not enabled, `restore_blocker` names a blocker, or a transaction is pending
+  past its checkpoint (the restore defers to recovery), it says that the restore
+  will not restore the policy and names the item; when one of those cannot be
+  read, that this cannot be told. Otherwise it says whether the restore would
+  restore the policy with a warning, restore it, or refuse (with the reason, at
+  most 600 characters), on the rules loaded now without the confirmed plan's
+  table; where the outcome differs between the host's current addresses and
+  loopback alone, as before the network is up, it says both; when the rules
+  cannot be captured, or an `inet manyfw` table that is not the confirmed plan's
+  is loaded, it says the outcome cannot be told; Apply's admission of
   the confirmed plan now: `clear`, `refused` with the reason, `unknown` when it
   refuses while evidence is missing, such as Docker unreachable or unreadable
   legacy tables, addresses or links, `not_checked`) and `docker_publications`
@@ -2112,7 +2117,8 @@ there is no repository-relative default policy path.
   passes; `confirm` checks the deadline again afterwards. An admission that
   could not be made or refused is recorded on the transaction and follows the
   ownership error that `apply` or `confirm` print
-  (`…; the moved foreign set elements were not admitted again: <reason>`). The
+  (`…; the changed ruleset was not admitted again: <reason>`; the reason may
+  be that it could not be captured). The
   recorded post-Apply fingerprint is the one read right after the batch.
   Recovery never admits again. After reboot, if the ManyFW
   table is already absent and the recorded checkpoint expected no ManyFW table,

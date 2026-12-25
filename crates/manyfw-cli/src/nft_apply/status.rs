@@ -276,6 +276,58 @@ fn boot_grade(boot_restore: &str, conflicts: &str) -> Grade {
     }
 }
 
+/// What keeps the next boot's restore from restoring whatever rules it finds,
+/// by the items that say so, or that this cannot be told; `None` when nothing
+/// of ManyFW's own stands in the way.
+fn next_boot_obstacle(
+    enabled: &Result<bool, String>,
+    blocker: &str,
+    pending: &Result<Vec<(String, TransactionState)>, String>,
+) -> Option<String> {
+    // The restore first fails an Apply that never started.
+    let deferring = pending
+        .iter()
+        .flatten()
+        .filter(|(_, state)| {
+            !matches!(
+                state,
+                TransactionState::Preflight | TransactionState::Checkpoint
+            )
+        })
+        .map(|(id, _)| id.as_str())
+        .collect::<Vec<_>>();
+    let stops = if matches!(enabled, Ok(false)) {
+        Some("manyfw-restore is not enabled (see `boot restore`)".to_owned())
+    } else if !matches!(blocker, "none" | "unknown") {
+        Some(format!("see `restore blocker: {blocker}`"))
+    } else if !deferring.is_empty() {
+        Some(format!(
+            "it defers to the recovery supervisor while transaction {} is pending (see `pending transaction`)",
+            deferring.join(", ")
+        ))
+    } else {
+        None
+    };
+    if let Some(stops) = stops {
+        return Some(format!(
+            "whatever the rules loaded, the next boot's restore will not restore the policy: {stops}"
+        ));
+    }
+    let untold = [
+        ("boot restore", enabled.is_err()),
+        ("restore blocker", blocker == "unknown"),
+        ("pending transaction", pending.is_err()),
+    ];
+    untold
+        .iter()
+        .find(|(_, unknown)| *unknown)
+        .map(|(item, _)| {
+            format!(
+                "whether the next boot's restore restores the policy cannot be told: see `{item}`"
+            )
+        })
+}
+
 /// What the next boot's restore would make of the rules that refuse an Apply
 /// now, by the restore's own admission of them. The restore may run before the
 /// network is up: where that changes the outcome, both are said.
@@ -414,16 +466,17 @@ pub(crate) fn run_status() -> TxResult<StatusReport> {
 
 pub(super) fn status<P: StatusProbe>(probe: &P) -> StatusReport {
     let confirmed = probe.confirmed();
-    let pending = match probe.pending() {
+    let unfinished = probe.pending();
+    let pending = match &unfinished {
         Ok(pending) if pending.is_empty() => Item::new("none"),
         Ok(pending) => Item {
             state: "pending",
             details: pending
-                .into_iter()
+                .iter()
                 .map(|(id, state)| format!("{id}: {state:?}"))
                 .collect(),
         },
-        Err(error) => Item::with("unknown", error),
+        Err(error) => Item::with("unknown", error.clone()),
     };
     let record = confirmed.as_ref().ok().and_then(Option::as_ref);
     let plan = record.map(|(record, _)| &record.plan);
@@ -491,8 +544,14 @@ pub(super) fn status<P: StatusProbe>(probe: &P) -> StatusReport {
                         "refused",
                         format!("Apply would refuse the confirmed plan now: {error}"),
                     );
-                    item.details
-                        .push(next_boot_line(&probe.boot_forecast(plan)));
+                    item.details.push(
+                        next_boot_obstacle(
+                            &probe.restore_enabled(),
+                            restore_blocker.state,
+                            &unfinished,
+                        )
+                        .unwrap_or_else(|| next_boot_line(&probe.boot_forecast(plan))),
+                    );
                     item
                 }
                 Err(AdmissionFailure::Unknown(error)) => Item::with(

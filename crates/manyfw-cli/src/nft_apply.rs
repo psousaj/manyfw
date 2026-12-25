@@ -3,8 +3,8 @@
 use manyfw_core::backend::{AddressFamily, PlanOperation};
 use manyfw_core::backend::{SourceLinks, Unproven};
 use manyfw_core::transaction::{
-    ApplyReport, ChangeArtifact, Checkpoint, FileStore, Result as TxResult, TransactionBackend,
-    TransactionError, TransactionPlan, TransactionRecord, TransactionStore,
+    ApplyReport, ChangeArtifact, Checkpoint, FileStore, NOT_READMITTED, Result as TxResult,
+    TransactionBackend, TransactionError, TransactionPlan, TransactionRecord, TransactionStore,
 };
 use manyfw_core::{Action, PortScope, Protocol, Selector};
 use manyfw_linux::executable_trust_violation;
@@ -3582,10 +3582,12 @@ impl TransactionBackend for NftBackend {
             owned_resources.insert(format!("inet {TABLE}"), table);
         }
         let ruleset = self.ruleset()?;
-        if !state_is(&ruleset_fingerprint(&ruleset)?, &plan.ownership_fingerprint)
-            && !matches!(self.readmits(plan, &plan.ownership_fingerprint), Ok(true))
-        {
-            return Err(TransactionError::OwnershipChanged);
+        if !state_is(&ruleset_fingerprint(&ruleset)?, &plan.ownership_fingerprint) {
+            match self.readmits(plan, &plan.ownership_fingerprint) {
+                Ok(true) => {}
+                Ok(false) => return Err(TransactionError::OwnershipChanged),
+                Err(error) => return Err(backend_error(&format!("{NOT_READMITTED}{error}"))),
+            }
         }
         // The checkpoint is bound to the state the plan was: foreign set
         // elements moved since, and were admitted again.

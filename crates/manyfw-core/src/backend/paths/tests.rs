@@ -2184,4 +2184,42 @@ fn equal_shadows_of_both_families_stay_shadows() {
             .only_shadowed_allows()
             .is_some()
     );
+
+    // One `inet` drop reached by both families, in doubt for one of them only:
+    // the other family's standing reach of the same statement does not cover
+    // it.
+    let inet = |marked_source: Option<&str>| {
+        let drop = ForeignChain {
+            family: "inet".into(),
+            ..base("INPUT", Hook::Input, 20, undecided())
+        };
+        let Some(network) = marked_source else {
+            return vec![drop];
+        };
+        let mark = vec![rule(
+            1,
+            vec![
+                m(Condition::SourceAddress {
+                    negated: false,
+                    networks: vec![network.parse().unwrap()],
+                }),
+                changes(RewriteField::Other),
+            ],
+        )];
+        let mark = ForeignChain {
+            family: "inet".into(),
+            ..base("mark", Hook::Input, 10, mark)
+        };
+        vec![mark, drop]
+    };
+    assert!(judge(inet(None)).only_shadowed_allows().is_some());
+    for network in ["2001:db8::/32", "198.51.100.0/24"] {
+        let analysis = judge(inet(Some(network)));
+        assert_eq!(
+            analysis.only_shadowed_allows(),
+            None,
+            "{network}: {:?}",
+            analysis.blocking
+        );
+    }
 }

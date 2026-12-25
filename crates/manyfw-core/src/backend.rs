@@ -1729,11 +1729,12 @@ pub enum ConflictSubject {
     ShadowedAllow {
         rule_id: String,
         /// Each foreign drop, or chain policy, the finding speaks of (the
-        /// `ip` and `ip6` ones read the same), and whether it reached that
-        /// traffic without depending on a rewrite, a hook the analysis cannot
-        /// place, or a host observation it lacks. A boot restore needs that
-        /// of every one, from this path or another.
-        statements: std::collections::BTreeMap<usize, bool>,
+        /// `ip` and `ip6` ones read the same) with the address family of the
+        /// traffic (one `inet` statement sees both), and whether it reached
+        /// that traffic without depending on a rewrite, a hook the analysis
+        /// cannot place, or a host observation it lacks. A boot restore needs
+        /// that of every one, from this path or another.
+        statements: std::collections::BTreeMap<(usize, AddressFamily), bool>,
     },
     /// Anything else, an unknown effect included.
     Other,
@@ -1781,7 +1782,7 @@ impl ConflictAnalysis {
                     statements
                         .iter()
                         .filter(|(_, stands)| **stands)
-                        .map(move |(statement, _)| (rule_id.as_str(), *statement)),
+                        .map(move |(reached, _)| (rule_id.as_str(), *reached)),
                 ),
                 ConflictSubject::Other => None,
             })
@@ -1798,7 +1799,7 @@ impl ConflictAnalysis {
             };
             if statements
                 .keys()
-                .any(|statement| !standing.contains(&(rule_id.as_str(), *statement)))
+                .any(|reached| !standing.contains(&(rule_id.as_str(), *reached)))
             {
                 return None;
             }
@@ -3506,8 +3507,8 @@ fn merge_subject(kept: &mut ConflictSubject, other: ConflictSubject) {
                 statements: other_statements,
             },
         ) if *rule_id == other_rule => {
-            for (statement, stands) in other_statements {
-                *statements.entry(statement).or_default() |= stands;
+            for (reached, stands) in other_statements {
+                *statements.entry(reached).or_default() |= stands;
             }
         }
         (kept, other) => {

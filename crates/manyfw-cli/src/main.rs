@@ -1970,8 +1970,8 @@ fn run_confirm_on<H: command_host::CommandHost>(
         .map_err(|error| with_readmission_reason(error, &store, transaction_id))
 }
 
-/// `error`, followed by why moved foreign set elements were not admitted
-/// again when the transaction's record says so.
+/// `error`, followed by why the changed ruleset was not admitted again when
+/// the transaction's record says so.
 fn with_readmission_reason(
     error: manyfw_core::transaction::TransactionError,
     store: &impl manyfw_core::transaction::TransactionStore,

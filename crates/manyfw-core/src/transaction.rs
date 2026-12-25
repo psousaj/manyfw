@@ -1610,10 +1610,12 @@ pub enum TransactionError {
     RecoveryBlocked(String),
 }
 
-/// Starts the record diagnostic of why a state that moved in foreign set
-/// elements only was not admitted again. Additive: the transaction's error
-/// stays [`TransactionError::OwnershipChanged`].
-pub const NOT_READMITTED: &str = "the moved foreign set elements were not admitted again: ";
+/// Starts the record diagnostic of why a changed state was not admitted
+/// again. The reason may be that it could not be observed, so it does not say
+/// what changed. Additive: the transaction's error stays
+/// [`TransactionError::OwnershipChanged`]. A backend's `checkpoint` reports
+/// such a reason as a [`TransactionError::Backend`] that starts with it.
+pub const NOT_READMITTED: &str = "the changed ruleset was not admitted again: ";
 
 /// Prefix of the diagnostic that keeps the whole-state fingerprint observed
 /// after a failed or ambiguous apply. It is evidence for the operator only,
@@ -1886,6 +1888,13 @@ where
         record.checkpoint = Some(match self.backend.checkpoint(&record.plan) {
             Ok(checkpoint) => checkpoint,
             Err(error) => {
+                let error = match error {
+                    TransactionError::Backend(reason) if reason.starts_with(NOT_READMITTED) => {
+                        record.diagnostics.push(sanitize(&reason));
+                        TransactionError::OwnershipChanged
+                    }
+                    other => other,
+                };
                 record.state = TransactionState::Failure;
                 record.diagnostics.push(sanitize(&error.to_string()));
                 let _ = self.store.save(&record);
