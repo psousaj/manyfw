@@ -14,6 +14,7 @@ pub mod explain;
 #[doc(hidden)]
 pub mod fixtures;
 pub mod host;
+pub mod lockout;
 pub mod planner;
 mod policy_v2;
 pub mod snapshot;

@@ -98,6 +98,33 @@ No firewall mutation is performed by ManyFW or the harness. Docker's own
 container lifecycle operations necessarily create/remove Docker-owned guest
 networking state; this is isolated to the disposable guest.
 
+## VPS-like host suite (issue #69)
+
+`kvm/run-suite.sh vps-host [shard]` creates SSH-only guests from the pinned
+images, installs ManyFW as `/usr/bin/manyfw`, removes the harness's guest
+marker and drives apply, confirm, `enable`, reboots and `disable` as an
+operator does. It changes firewalls inside those guests only. Its accepted
+receipt is run 51643647738 on `c95d87d`, and covers that commit only; see the
+[test matrix](../../docs/TEST-MATRIX.md#issue-69-vps-like-host-suite-vps-host).
+
+- Shards and scenarios: `kvm/lib/vps_host_shards.py`. Each scenario is a
+  `scenario_<name>` function in `kvm/lib/vps-{lockout,boot,docker,nat,manager}.sh`;
+  add it to both, or the offline contract fails.
+- Guests: the pinned Ubuntu, Debian 13 and Alpine images of `kvm/lib/images.env`.
+  The `console` guest also has a virtio console (`hvc0`); its `tty1` scenario types
+  on the VM keyboard through QMP (`kvm/lib/qmp-type.py`).
+- A guest command that must fail goes through `guest_fails`, never a bare
+  `! groot ...`, which an SSH failure would satisfy. Bound every wait with
+  `wait_until` or `try_until`. Stage files that must survive a reboot outside
+  `/tmp`.
+- A scenario runs in its own `set -e` subshell, records what held with `ok`,
+  and takes the foreign state with `foreign_begin`. A failure does not stop the
+  others.
+- Evidence: `$MANYFW_VM_ROOT/evidence/vps-host-<shard>-<run>/`, one record per
+  scenario under `records/`, its log under `scenarios/<name>/`, and
+  `gate.json`. The guest is always destroyed, so diagnose from the evidence.
+- Offline: `python3 -B -m unittest discover -s tests/integration/kvm/evidence -p 'test_*.py'`.
+
 ## Planner packet-verdict and no-mutation check (issue #7)
 
 The planner's privileged contract test runs only inside a separate KVM guest.

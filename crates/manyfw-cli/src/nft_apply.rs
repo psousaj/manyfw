@@ -1,6 +1,7 @@
 //! Fail-closed nftables transaction backend for the isolated experimental Apply path.
 
 use manyfw_core::backend::{AddressFamily, PlanOperation};
+use manyfw_core::backend::{SourceLinks, Unproven};
 use manyfw_core::transaction::{
     ApplyReport, ChangeArtifact, Checkpoint, FileStore, Result as TxResult, TransactionBackend,
     TransactionError, TransactionPlan, TransactionRecord, TransactionStore,
@@ -14,11 +15,25 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod admission;
+mod boot_restore;
 mod docker_sync;
 mod forward_check;
+mod host_state;
 mod layout_v2;
+mod source_links;
+mod status;
+#[cfg(test)]
+pub(crate) use boot_restore::RestoreBlock;
+pub(crate) use boot_restore::{
+    RestoreRefusal, record_restore_pending, restore_refusal, run_boot_restore,
+};
 pub(crate) use docker_sync::run_watch as run_docker_sync_watch;
 pub(crate) use forward_check::forward_check;
+pub(crate) use host_state::{
+    confirmed_needs, fail_unstarted_transactions, has_confirmed_policy, lock_transactions,
+    pending_transactions, remove_owned_table, remove_recovery_arm, require_trusted_root,
+};
+pub(crate) use status::run_status;
 
 const TABLE: &str = "manyfw";
 const TABLE_MARKER: &str = "manyfw-owner-v1";
@@ -511,6 +526,26 @@ impl NftBackend {
 
 /// Refuses orphaned, malformed, unsafe, or mismatched recovery arms. Reads only.
 fn verify_recovery_arms(arm_dir: &std::path::Path, records: &[TransactionRecord]) -> TxResult<()> {
+    check_recovery_arms(arm_dir, records, None)
+}
+
+/// The boot restore's check: the same, except that a malformed or mismatched
+/// leftover of a finished transaction, which nothing will act on, is returned
+/// as a warning. Orphaned arms and unfinished records still refuse.
+fn verify_recovery_arms_except_finished(
+    arm_dir: &std::path::Path,
+    records: &[TransactionRecord],
+) -> TxResult<Vec<String>> {
+    let mut warnings = Vec::new();
+    check_recovery_arms(arm_dir, records, Some(&mut warnings))?;
+    Ok(warnings)
+}
+
+fn check_recovery_arms(
+    arm_dir: &std::path::Path,
+    records: &[TransactionRecord],
+    mut finished: Option<&mut Vec<String>>,
+) -> TxResult<()> {
     for entry in
         std::fs::read_dir(arm_dir).map_err(|error| TransactionError::Store(error.to_string()))?
     {
@@ -530,26 +565,44 @@ fn verify_recovery_arms(arm_dir: &std::path::Path, records: &[TransactionRecord]
                 "critical recovery arm has an unsafe transaction identity".into(),
             ));
         }
+        let refuse = |problem: &str| {
+            TransactionError::Store(format!(
+                "critical {problem} recovery arm blocks new firewall transactions ({})",
+                path.display()
+            ))
+        };
         let record = records
             .iter()
             .find(|record| record.plan.transaction_id == id)
-            .ok_or_else(|| {
-                TransactionError::Store(
-                    "critical orphaned recovery arm blocks new firewall transactions".into(),
-                )
-            })?;
-        let request: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(&path).map_err(|error| TransactionError::Store(error.to_string()))?,
-        )
-        .map_err(|_| {
-            TransactionError::Store(
-                "critical malformed recovery arm blocks new firewall transactions".into(),
-            )
-        })?;
-        if !recovery_arm_matches_record(&request, record) {
-            return Err(TransactionError::Store(
-                "critical mismatched recovery arm blocks new firewall transactions".into(),
-            ));
+            .ok_or_else(|| refuse("orphaned"))?;
+        // A file that cannot be read cannot be judged, whatever its transaction.
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            // Removed since it was listed.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(TransactionError::Store(format!(
+                    "cannot read recovery arm ({}): {error}",
+                    path.display()
+                )));
+            }
+        };
+        let checked = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|_| refuse("malformed"))
+            .and_then(|request| {
+                if recovery_arm_matches_record(&request, record) {
+                    Ok(())
+                } else {
+                    Err(refuse("mismatched"))
+                }
+            });
+        if let Err(error) = checked {
+            match finished.as_deref_mut() {
+                Some(warnings) if !boot_restore::is_pending(record) => warnings.push(format!(
+                    "ignored the leftover recovery arm of finished transaction {id}: {error}"
+                )),
+                _ => return Err(error),
+            }
         }
     }
     Ok(())
@@ -925,12 +978,18 @@ fn refuse_unordered_foreign_chains(
     if layout_v2::has_nat_chain(plan, manyfw_core::NatChain::Srcnat) {
         *chains_per_hook.entry("Postrouting".into()).or_default() += 1;
     }
-    if let Some((hook, count)) = chains_per_hook.iter().find(|(_, count)| **count > 1) {
+    let shared: Vec<String> = chains_per_hook
+        .iter()
+        .filter(|(_, count)| **count > 1)
+        .map(|(hook, count)| format!("{count} base chains on the {hook} hook"))
+        .collect();
+    if !shared.is_empty() {
         let mut unreadable = structured.unreadable_statements();
         unreadable.extend(structured.unanalysable.iter().cloned());
         return Err(backend_error(&format!(
-            "the live ruleset holds statements this analysis cannot read ({}), so the {count} base chains on the {hook} hook cannot be ordered; resolve them in their owning tool, then rediscover, re-plan, bind, and Apply",
-            unreadable.join("; ")
+            "the live ruleset holds statements this analysis cannot read ({}): that is why this plan is refused. Resolve them in their owning tool, then rediscover, re-plan, bind, and Apply. While any statement is unread, base chains that share a hook cannot be ordered, whichever chain it is in (here {})",
+            unreadable.join("; "),
+            shared.join(", ")
         )));
     }
     Ok(())
@@ -1401,16 +1460,24 @@ fn refuse_stale_translations(
         else {
             continue;
         };
+        let target = std::net::IpAddr::V4(*address);
         let local = match live_delivery.of(AddressFamily::Ipv4) {
-            Ok(networks) => networks
-                .iter()
-                .any(|network| network.contains(&std::net::IpAddr::V4(*address))),
+            Ok(networks) => networks.iter().any(|network| network.contains(&target)),
             Err(reason) => {
                 return Err(backend_error(&format!(
                     "NAT entry {nat_id}: whether this host delivers its dnat target {address} locally cannot be read live ({reason}); refusing before any change"
                 )));
             }
         };
+        // As for a local hop: what is known to be held needs no route.
+        if let Some(network) = live_delivery
+            .unresolved(AddressFamily::Ipv4)
+            .find(|network| !local && network.contains(&target))
+        {
+            return Err(backend_error(&format!(
+                "NAT entry {nat_id}: whether this host delivers its dnat target {address} locally cannot be told: a route to {network} that is encapsulated, or goes through a nexthop object the kernel does not expand (`net.ipv4.nexthop_compat_mode=0`), covers it; refusing before any change"
+            )));
+        }
         let expected = if local {
             PacketPath::Input
         } else {
@@ -1579,6 +1646,35 @@ fn validate_foreign_rules_with_delivery(
     );
     if let Some(refusal) = conflicts.refusal() {
         return Err(backend_error(&refusal));
+    }
+    // The planner's decision on foreign FORWARD chains before ManyFW's.
+    if let Some(obstacle) =
+        manyfw_core::backend::foreign_forward_obstacle(planned_operations, &structured)
+    {
+        return Err(backend_error(&format!(
+            "{obstacle}; resolve it in its owning tool, then rediscover, re-plan, bind, and Apply"
+        )));
+    }
+    // The planner's decision on this host's foreign INPUT chains, repeated on
+    // the live listing (ADR-0007, owner decision 2026-12-24). Schema v2 plans
+    // only (they carry INPUT connection state): schema v1 is planned beside
+    // none, and its live admission is unchanged.
+    let v2_input = planned_operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PlanOperation::ConnectionState {
+                path: manyfw_core::backend::PacketPath::Input,
+                ..
+            }
+        )
+    });
+    if let Some(obstacle) = v2_input
+        .then(|| manyfw_core::backend::foreign_input_obstacle(&structured))
+        .flatten()
+    {
+        return Err(backend_error(&format!(
+            "another manager's INPUT chain cannot stand beside ManyFW's: {obstacle}; resolve it in its owning tool, then rediscover, re-plan, bind, and Apply"
+        )));
     }
     Ok(())
 }
@@ -2153,6 +2249,17 @@ pub(crate) fn check_source_set_networks(
     docker: &manyfw_core::docker::DockerDiscoveryResult,
     links: &LiveLinks,
 ) -> TxResult<SourceSetCheck> {
+    check_source_set_networks_in(plan, &SourceLinks::AsPlanned, docker, links)
+}
+
+/// [`check_source_set_networks`] with the source bridge ifindexes that are
+/// authoritative in this boot.
+pub(crate) fn check_source_set_networks_in(
+    plan: &TransactionPlan,
+    source: &SourceLinks,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    links: &LiveLinks,
+) -> TxResult<SourceSetCheck> {
     let operations = plan
         .operations
         .iter()
@@ -2177,14 +2284,25 @@ pub(crate) fn check_source_set_networks(
         ));
     }
     let bounds = manyfw_core::backend::docker_source_forward_bounds(&operations);
+    // Evidence that could not be read: reported only if nothing is proven wrong.
+    let mut unreadable = None;
     for set in &sets {
-        if let Err(reason) =
-            manyfw_core::backend::check_docker_source_networks(set, docker, interfaces, addresses)
-        {
-            return Ok(SourceSetCheck::Drift(format!(
+        let refused = |reason: String| {
+            format!(
                 "docker: source {} (set {}): {reason}; rediscover, re-plan, bind, and Apply",
                 set.identity, set.name
-            )));
+            )
+        };
+        match manyfw_core::backend::check_docker_source_networks_in(
+            set, source, docker, interfaces, addresses,
+        ) {
+            Ok(()) => {}
+            Err(Unproven::Mismatch(reason)) => {
+                return Ok(SourceSetCheck::Drift(refused(reason)));
+            }
+            Err(Unproven::EvidenceGap(reason)) => {
+                unreadable.get_or_insert_with(|| refused(reason));
+            }
         }
         // Each FORWARD allow's output bound must still hold: a negative
         // allow's frozen `oifname != { ... }` must list every Docker bridge
@@ -2224,10 +2342,13 @@ pub(crate) fn check_source_set_networks(
             )));
         }
     }
-    // Only now, with nothing proven wrong: a check that rests on evidence
-    // Docker could not give. A container Docker could not observe may share
+    // Only now, with nothing proven wrong: what rests on evidence that could
+    // not be read, or that Docker could not give. A container Docker could not observe may share
     // the namespace of an admitted one, and a running sharer whose target
     // names no observed container may be sharing one of ours.
+    if let Some(detail) = unreadable {
+        return Ok(SourceSetCheck::EvidenceGap(detail));
+    }
     for set in &sets {
         if let Some(reason) = manyfw_core::backend::namespace_evidence_gap(docker)
             .or_else(|| manyfw_core::backend::shared_namespace_gap(&set.identity, docker))
@@ -2280,6 +2401,18 @@ pub(crate) fn check_forward_exemptions(
     docker: &manyfw_core::docker::DockerDiscoveryResult,
     links: &LiveLinks,
 ) -> TxResult<Option<String>> {
+    check_forward_exemptions_in(plan, &SourceLinks::AsPlanned, docker, links)
+}
+
+/// [`check_forward_exemptions`] in a later boot: the exempted bridge of a
+/// `docker:` source network has the ifindex `source` proved for it; every
+/// other exempted bridge keeps its planned one (nothing identifies it).
+pub(crate) fn check_forward_exemptions_in(
+    plan: &TransactionPlan,
+    source: &SourceLinks,
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+    links: &LiveLinks,
+) -> TxResult<Option<String>> {
     use manyfw_core::backend::BridgeLink;
     let planned = plan
         .operations
@@ -2311,6 +2444,38 @@ pub(crate) fn check_forward_exemptions(
             "the planned FORWARD exemptions differ between families",
         ));
     }
+    let operations = plan
+        .operations
+        .iter()
+        .filter_map(|operation| operation.planned_operation.clone())
+        .collect::<Vec<_>>();
+    let sources = manyfw_core::backend::docker_source_sets(&operations)
+        .into_iter()
+        .flat_map(|set| set.networks)
+        .collect::<Vec<_>>();
+    // Exempted bridges whose ifindex cannot be told in this boot.
+    let mut unreadable = BTreeMap::new();
+    let mut expected_links = BTreeSet::new();
+    for link in first_links {
+        let mut ifindex = link.ifindex;
+        if let Some(network) = sources.iter().find(|network| network.bridge == *link) {
+            match source.ifindex(network) {
+                Ok(proven) => ifindex = proven,
+                Err(Unproven::Mismatch(reason)) => {
+                    return Ok(Some(format!(
+                        "{reason}; the FORWARD default's exemption cannot be shown to name its bridge. Rediscover, re-plan, bind, and Apply"
+                    )));
+                }
+                Err(Unproven::EvidenceGap(reason)) => {
+                    unreadable.insert(link.name.clone(), reason);
+                }
+            }
+        }
+        expected_links.insert(BridgeLink {
+            name: link.name.clone(),
+            ifindex,
+        });
+    }
     let render = |links: &BTreeSet<BridgeLink>| {
         if links.is_empty() {
             "none".to_owned()
@@ -2339,11 +2504,28 @@ pub(crate) fn check_forward_exemptions(
                     )));
                 }
             };
-            if &live != first_links {
+            // A bridge with no index to compare is compared by name only:
+            // drift elsewhere is still drift.
+            let comparable = |links: &BTreeSet<BridgeLink>| {
+                links
+                    .iter()
+                    .map(|link| {
+                        let ifindex =
+                            (!unreadable.contains_key(&link.name)).then_some(link.ifindex);
+                        (link.name.clone(), ifindex)
+                    })
+                    .collect::<BTreeSet<_>>()
+            };
+            if comparable(&live) != comparable(&expected_links) {
                 return Ok(Some(format!(
                     "Docker's container bridges or their links changed since planning (planned {}, live {}); a FORWARD default would cut the containers of a bridge it does not exempt, or exempt a replaced link. Rediscover, re-plan, bind, and Apply",
-                    render(first_links),
+                    render(&expected_links),
                     render(&live)
+                )));
+            }
+            if let Some(reason) = unreadable.into_values().next() {
+                return Err(backend_error(&format!(
+                    "the FORWARD default's container-bridge exemption cannot be revalidated: {reason}"
                 )));
             }
             Ok(None)
@@ -6417,9 +6599,14 @@ fn select_recovery_supervisor(
     }
 }
 
+/// The child's stdout is dropped: `rc-service <name> status` prints a status
+/// line, which must not reach this command's own stdout, where the report is
+/// JSON.
 fn command_succeeds(program: &str, args: &[&str]) -> bool {
     Command::new(program)
         .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
 }
@@ -6488,19 +6675,31 @@ fn backend_error(message: &str) -> TransactionError {
     TransactionError::Backend(message.to_owned())
 }
 fn write_atomic(path: &str, data: Vec<u8>) -> TxResult<()> {
-    let temp = format!("{path}.tmp.{}", std::process::id());
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|error| TransactionError::Store(error.to_string()))?;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // A leftover of a process that had this ID, in an earlier boot, is skipped.
+    let (temp, mut file) = loop {
+        let suffix = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = format!("{path}.tmp.{}.{suffix}", std::process::id());
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(TransactionError::Store(error.to_string())),
+        }
+    };
     file.write_all(&data)
         .and_then(|()| file.sync_all())
-        .map_err(|error| TransactionError::Store(error.to_string()))?;
-    std::fs::rename(&temp, path).map_err(|error| TransactionError::Store(error.to_string()))?;
+        .and_then(|()| std::fs::rename(&temp, path))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&temp);
+            TransactionError::Store(error.to_string())
+        })?;
     if let Some(parent) = std::path::Path::new(path).parent() {
         std::fs::File::open(parent)
             .and_then(|directory| directory.sync_all())
@@ -6581,7 +6780,11 @@ fn reject_forward_allow(operation: &PlanOperation) -> TxResult<()> {
 }
 
 #[cfg(test)]
+mod coexistence_tests;
+#[cfg(test)]
 mod conflict_fixtures;
+#[cfg(test)]
+mod lockout_parity;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

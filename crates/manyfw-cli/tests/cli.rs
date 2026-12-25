@@ -364,6 +364,8 @@ fn recover_requires_exactly_one_mode() {
     for args in [
         vec!["recover"],
         vec!["recover", "--watch", "--rollback", "x"],
+        vec!["recover", "--watch", "--boot-restore"],
+        vec!["recover", "--boot-restore", "--rollback", "x"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))
             .args(&args)
@@ -371,6 +373,45 @@ fn recover_requires_exactly_one_mode() {
             .expect("run manyfw recover");
         assert_eq!(output.status.code(), Some(2), "{args:?}");
     }
+}
+
+#[test]
+fn recover_help_states_what_a_boot_restore_may_change() {
+    let help = run_manyfw(&["recover", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--boot-restore"), "{help}");
+    assert!(help.contains("exclusive create"), "{help}");
+}
+
+/// The help of `enable` and `disable` needs no root and says what they change.
+#[test]
+fn enable_and_disable_help_state_what_they_change() {
+    let help = |command: &str| {
+        let output = run_manyfw(&[command, "--help"]);
+        assert_eq!(output.status.code(), Some(0), "{command}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let enable = help("enable");
+    assert!(enable.contains("manyfw-restore"), "{enable}");
+    assert!(enable.contains("next boot"), "{enable}");
+    assert!(enable.contains("does not change inet manyfw"), "{enable}");
+    let disable = help("disable");
+    assert!(
+        disable.contains("only the verified inet manyfw"),
+        "{disable}"
+    );
+    assert!(disable.contains("opens the host"), "{disable}");
+}
+
+#[test]
+fn status_help_states_that_unknown_is_never_healthy() {
+    let help = run_manyfw(&["status", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--format"), "{help}");
+    assert!(help.contains("never healthy"), "{help}");
+    assert!(help.contains("changes nothing"), "{help}");
 }
 
 /// `docker-sync` (#65 stage 5) takes `--watch` (the service) and nothing
@@ -847,6 +888,11 @@ fn no_guest_marker_is_needed_only_the_opt_in_and_root() {
         vec!["plan", "-f", policy, "--observe", "--experimental"],
         vec!["confirm", "mfw-none"],
         vec!["recover", "--rollback", "mfw-none"],
+        vec!["recover", "--boot-restore"],
+        vec!["enable"],
+        vec!["disable"],
+        vec!["status"],
+        vec!["status", "--format", "json"],
         vec!["forward-check"],
         vec!["docker-sync", "--watch"],
     ] {
@@ -907,6 +953,10 @@ fn a_refused_command_ends_stderr_with_one_json_diagnostic_and_prints_no_review()
             vec!["recover", "--rollback", "mfw-none"],
             "apply_or_recovery",
         ),
+        (vec!["recover", "--boot-restore"], "apply_or_recovery"),
+        (vec!["enable"], "enable"),
+        (vec!["disable"], "disable"),
+        (vec!["status"], "status"),
         (vec!["docker-sync", "--watch"], "docker_sync"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_manyfw"))

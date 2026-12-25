@@ -2,10 +2,13 @@ use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
+mod command_host;
 mod docker_engine;
 mod dry_run;
+mod lockout;
 mod nft_apply;
 mod observe;
+mod service;
 
 #[derive(Parser)]
 #[command(
@@ -115,6 +118,10 @@ Apply refuses the bundle if that owned state later changes; re-plan and review a
 (systemd or OpenRC). It changes this host's firewall: review the plan first (`plan --observe --bind`, \
 `--dry-run`). Prints a transaction ID and a one-time confirmation token; unconfirmed changes roll back \
 at the deadline.\n\n\
+Over a remote connection (an SSH session this command descends from), Apply first simulates a NEW \
+connection with the same addresses against the planned rules and refuses, before changing anything, \
+a plan that would drop or reject it or whose effect on it is unknown (--allow-management-change \
+skips this check only).\n\n\
 FILE is a bound planner bundle (JSON, from `plan --input <PLANNER_INPUT> --bind` or \
 `plan -f <POLICY> --observe --bind`) when its first non-blank character is `{`, and a TOML \
 policy otherwise. With a policy, one process reads the owned state, observes Docker, the host \
@@ -136,6 +143,9 @@ and records no transaction."
         /// Run every admission check without changing firewall state or recording a transaction.
         #[arg(long)]
         dry_run: bool,
+        /// Apply even if a new connection like the one this command runs over would be cut.
+        #[arg(long)]
+        allow_management_change: bool,
     },
     /// Bind a planner bundle to the live ManyFW-owned table (read-only).
     #[command(
@@ -156,14 +166,20 @@ Needs root to list the owned table."
     #[command(
         after_help = "Confirm only from a NEW connection opened after Apply (for example `ssh -o \
 ControlPath=none -o ControlMaster=no <host>`), never from the session that ran Apply, a tmux or \
-screen inside it, or an SSH ControlMaster. ManyFW does not check where a confirmation comes \
-from: a session the new rules would cut survives on its established connection, so confirming \
-from it makes a lockout permanent, while a new connection proves the new rules let you in. If \
-that new connection fails, do not confirm: the change rolls back at the deadline."
+screen inside it, or an SSH ControlMaster. ManyFW refuses a confirmation over a connection that \
+was already open when the change was applied: a session the new rules would cut may survive on its \
+established connection, so confirming from it would make a lockout permanent. If a new connection \
+fails, do not confirm: the change rolls back at the deadline.\n\n\
+On the physical or serial console, where no connection carries the command, use --console; it \
+needs a controlling terminal that is /dev/ttyN, /dev/ttyS*, /dev/ttyAMA* or /dev/hvc*, never a \
+pseudo-terminal (tmux, screen, or sudo's use_pty)."
     )]
     Confirm {
         /// Transaction ID printed by `apply` (`transaction_id`, for example mfw-…).
         transaction_id: String,
+        /// Confirm from the physical or serial console.
+        #[arg(long)]
+        console: bool,
     },
     /// Report drift in confirmed Docker FORWARD drops (read-only).
     #[command(
@@ -192,12 +208,52 @@ There is no --flush: nothing deletes these elements."
         #[arg(long, required = true)]
         watch: bool,
     },
-    /// Run the recovery supervisor (--watch) or retry one rollback (--rollback).
+    /// Install and enable ManyFW's systemd or OpenRC services (root).
+    #[command(
+        after_help = "Installs the unit files built into this executable; enables, starts, and \
+verifies manyfw-recovery and, only when the confirmed policy has docker: sources, \
+manyfw-docker-sync; and enables manyfw-restore without starting it, so the latest confirmed \
+policy is restored at the next boot. It does not change inet manyfw: the live policy is changed \
+only by `manyfw apply`, with its confirmation deadline. Run it again after confirming a policy \
+with docker: sources, and after upgrading ManyFW. Refuses while a transaction is pending, without \
+a running systemd or OpenRC, when this executable is not /usr/bin/manyfw, and over a unit file \
+that is not ManyFW's. Exits 0 only when every service is in that state; 1 otherwise, naming each \
+one's."
+    )]
+    Enable,
+    /// Stop and remove ManyFW's services and delete only ManyFW's own table (root).
+    #[command(
+        after_help = "Stops and disables ManyFW's services, deletes only the verified inet manyfw \
+table by its kernel handle, and removes the unit files `enable` installed. Other managers' rules \
+and services, hand-installed unit files, and /var/lib/manyfw are left alone. This opens the host \
+to whatever the other firewall managers allow. Refuses while a transaction is pending or in \
+rollback_failure."
+    )]
+    Disable,
+    /// Report the confirmed policy and whether this host still matches it (read-only, root).
+    #[command(
+        after_help = "Reports the latest confirmed transaction, any pending one, whether inet manyfw \
+still is that plan's table, the last boot restore, docker-sync health, the host addresses its NAT \
+entries froze, Apply's admission of the confirmed plan against the live host (foreign conflicts \
+included), and the forward-check report. It changes nothing. Anything that cannot be observed is \
+unknown, never healthy. Exits 0 only when the overall state is healthy; 1 otherwise (degraded, \
+unknown, or no confirmed plan), and 1 with a diagnostic on stderr without root."
+    )]
+    Status {
+        /// Output format; auto is human in a terminal and JSON otherwise.
+        #[arg(short = 'F', long, value_enum, default_value_t = OutputFormat::Auto)]
+        format: OutputFormat,
+    },
+    /// Run the recovery supervisor (--watch), retry one rollback (--rollback), or restore the confirmed policy at boot (--boot-restore).
     #[command(
         after_help = "--watch runs continuously as the independent recovery worker, normally started by the \
 packaged systemd or OpenRC service. --rollback retries a recorded ownership-scoped \
-rollback after operator remediation. Exactly one is required.",
-        group(ArgGroup::new("mode").required(true).args(["watch", "rollback"]))
+rollback after operator remediation. --boot-restore recreates inet manyfw from the latest \
+CONFIRMED transaction, once, normally started by the packaged manyfw-restore service before the \
+network is up; it needs root and the root-owned executable, submits only an exclusive create of \
+ManyFW's own table, leaves a pending transaction to --watch, and exits 1 with the reason when it \
+refuses. Exactly one is required.",
+        group(ArgGroup::new("mode").required(true).args(["watch", "rollback", "boot_restore"]))
     )]
     Recover {
         /// Run continuously as the recovery supervisor (systemd or OpenRC service).
@@ -206,6 +262,9 @@ rollback after operator remediation. Exactly one is required.",
         /// Retry a recorded ownership-scoped rollback after operator remediation.
         #[arg(long, value_name = "TRANSACTION_ID")]
         rollback: Option<String>,
+        /// Restore the latest confirmed policy once (the manyfw-restore boot service).
+        #[arg(long)]
+        boot_restore: bool,
     },
 }
 
@@ -242,6 +301,9 @@ fn main() {
             Some("apply_or_recovery")
         }
         Command::DockerSync { .. } => Some("docker_sync"),
+        Command::Enable => Some("enable"),
+        Command::Disable => Some("disable"),
+        Command::Status { .. } => Some("status"),
         _ => None,
     };
     if let Err(e) = run(cli) {
@@ -272,25 +334,64 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             experimental,
             timeout,
             dry_run: true,
+            allow_management_change,
         } => {
-            return run_apply_dry_run(file, *experimental, *timeout);
+            return run_apply_dry_run(file, *experimental, *timeout, *allow_management_change);
         }
         Command::Apply {
             file,
             experimental,
             timeout,
             dry_run: false,
+            allow_management_change,
         } => {
-            return run_apply(file, *experimental, *timeout);
+            return run_apply(file, *experimental, *timeout, *allow_management_change);
         }
         Command::Bind { file, output } => {
             nft_apply::warn_if_untrusted_executable();
             return run_bind(file, output.as_deref());
         }
-        Command::Confirm { transaction_id } => {
-            return run_confirm(transaction_id);
+        Command::Confirm {
+            transaction_id,
+            console,
+        } => {
+            return run_confirm(transaction_id, *console);
         }
-        Command::Recover { watch, rollback } => {
+        Command::Status { format } => {
+            nft_apply::warn_if_untrusted_executable();
+            let report = nft_apply::run_status()?;
+            match resolve_output_format(*format, std::io::stdout().is_terminal()) {
+                OutputFormat::Human => {
+                    for line in report.human().lines() {
+                        println!("{}", escape_terminal_text(line));
+                    }
+                }
+                _ => println!("{}", serde_json::to_string(&report)?),
+            }
+            if !report.is_healthy() {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        Command::Enable => {
+            service::finish_enable(&service::enable(&service::LiveSystem)?)?;
+            return Ok(());
+        }
+        Command::Disable => {
+            let report = service::disable(&service::LiveSystem)?;
+            println!("{}", serde_json::to_string(&report)?);
+            return Ok(());
+        }
+        Command::Recover {
+            boot_restore: true, ..
+        } => {
+            let result = nft_apply::run_boot_restore()?;
+            println!("{}", serde_json::to_string(&result)?);
+            return Ok(());
+        }
+        Command::Recover {
+            watch, rollback, ..
+        } => {
             return run_recovery_worker(*watch, rollback.as_deref());
         }
         Command::DockerSync { .. } => {
@@ -353,7 +454,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::Confirm { .. }
         | Command::ForwardCheck
         | Command::DockerSync { .. }
-        | Command::Recover { .. } => unreachable!(),
+        | Command::Recover { .. }
+        | Command::Enable
+        | Command::Disable
+        | Command::Status { .. } => unreachable!(),
         Command::Discover { .. } => unreachable!("discovery is handled before policy loading"),
     };
     let input = std::fs::read_to_string(file)?;
@@ -505,7 +609,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::Confirm { .. }
         | Command::ForwardCheck
         | Command::DockerSync { .. }
-        | Command::Recover { .. } => unreachable!(),
+        | Command::Recover { .. }
+        | Command::Enable
+        | Command::Disable
+        | Command::Status { .. } => unreachable!(),
     }
     Ok(())
 }
@@ -910,14 +1017,34 @@ fn run_apply(
     path: &std::path::Path,
     experimental: bool,
     timeout: u64,
+    allow_management_change: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let report = run_apply_on(
+        &command_host::Live,
+        path,
+        experimental,
+        timeout,
+        allow_management_change,
+    )?;
+    println!("{report}");
+    Ok(())
+}
+
+/// Apply against `host`, up to the report of a change awaiting confirmation.
+fn run_apply_on<H: command_host::CommandHost>(
+    host: &H,
+    path: &std::path::Path,
+    experimental: bool,
+    timeout: u64,
+    allow_management_change: bool,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     use manyfw_core::transaction::{
-        FileStore, LinuxClock, OsTokenSource, TokenSource, TransactionRunner,
+        LinuxClock, OsTokenSource, TokenSource, TransactionError, TransactionRunner,
     };
     check_apply_opt_in(experimental, timeout)?;
-    nft_apply::NftBackend::require_apply_ready()?;
+    host.require_apply_ready()?;
     let (bundle, owned_state_binding, plan_source) =
-        read_apply_input(&std::fs::read(path)?, &observe::LiveSources::new())?;
+        read_apply_input(&std::fs::read(path)?, host.observe_sources().as_ref())?;
     let has_forward_rules = bundle_has_forward_rules(&bundle);
     if has_forward_rules {
         #[cfg(target_os = "linux")]
@@ -932,18 +1059,27 @@ fn run_apply(
         #[cfg(not(target_os = "linux"))]
         return Err("FORWARD Apply requires live Linux Docker revalidation".into());
     }
-    let backend = nft_apply::NftBackend;
-    let mut warnings = apply_warnings(&bundle, backend.live_foreign_rules(), has_forward_rules);
+    let mut warnings = apply_warnings(&bundle, host.live_foreign_rules(), has_forward_rules);
     // ADR-0007 4.8: judged against the live /etc/resolv.conf (read-only),
     // read only for a plan with an OUTPUT deny or reject, like the dry run.
     let output_warnings = bundle_output_warnings(&bundle, manyfw_linux::resolvers);
-    let output_lines = output_warning_lines(&bundle, &output_warnings);
+    let mut output_lines = output_warning_lines(&bundle, &output_warnings);
     warnings.extend(output_lines.iter().cloned());
-    nft_apply::NftBackend::prepare_recovery_storage()?;
+    // ADR-0007 2.3: before anything changes.
+    let surroundings = host.surroundings();
+    let management = lockout::check_management_path(
+        &bundle.plan.operations,
+        surroundings.as_ref(),
+        allow_management_change,
+    )?;
+    warnings.extend(management.warnings.iter().cloned());
+    // A bundle's review shows them too.
+    output_lines.extend(management.warnings);
+    host.prepare_recovery_storage()?;
     let token_source = OsTokenSource;
     let transaction_id = token_source.token()?;
     let transaction_id = format!("mfw-{}", &transaction_id[..24]);
-    let fingerprint = backend.transaction_fingerprint()?;
+    let fingerprint = host.transaction_fingerprint()?;
     let plan = bound_transaction_plan(
         &bundle,
         &owned_state_binding,
@@ -952,8 +1088,13 @@ fn run_apply(
         timeout,
     )
     .map_err(|error| explain_transaction_refusal(&bundle, error))?;
-    let store = FileStore::new("/var/lib/manyfw/transactions");
-    let runner = TransactionRunner::new(backend, store, LinuxClock, token_source);
+    let detected = management.report.connections.clone();
+    let runner = TransactionRunner::new(host.backend(), host.store(), LinuxClock, token_source)
+        // ADR-0007 2.2: what `confirm` judges its origin against.
+        .with_committed_snapshot(Box::new(move || {
+            lockout::connection_snapshot(surroundings.as_ref(), &detected)
+                .map_err(TransactionError::Backend)
+        }));
     // The operator sees the OUTPUT warnings before the batch is submitted,
     // even when Apply then fails or is interrupted (#65 stage-3 audit,
     // item 7); the success report repeats them.
@@ -1002,7 +1143,7 @@ fn run_apply(
             )
             .map_err(Into::into)
         })?;
-    let report = awaiting_confirmation_report(
+    let mut report = awaiting_confirmation_report(
         &bundle,
         &transaction_id,
         confirmation.expose_secret(),
@@ -1011,8 +1152,8 @@ fn run_apply(
         &output_warnings,
         plan_source,
     )?;
-    println!("{report}");
-    Ok(())
+    report["management"] = serde_json::to_value(&management.report)?;
+    Ok(report)
 }
 
 /// Apply's report once the transaction awaits its confirmation. A planner
@@ -1251,11 +1392,11 @@ fn bundle_review_lines(bundle: &ApplyBundle, output_lines: &[String]) -> Vec<Str
     lines
 }
 
-/// Where to confirm from (H1 of the stage-6 final audit; owner decision,
-/// 2026-12-09: the automatic refusal is deferred, so the operator is told).
-/// A session the new rules would cut survives through its established
+/// Where to confirm from (H1 of the stage-6 final audit). `confirm` enforces
+/// it (ADR-0007 2.2).
+/// A session the new rules would cut may survive through its established
 /// connection, so a confirmation from it makes a lockout permanent.
-const CONFIRM_FROM_NEW_CONNECTION: &str = "confirm only from a NEW connection opened after Apply (for example `ssh -o ControlPath=none -o ControlMaster=no <host>`), never from the session that ran Apply, a tmux or screen inside it, or an SSH ControlMaster; ManyFW does not check where a confirmation comes from, and confirming from a session the new rules cut makes a lockout permanent; if the new connection fails, do not confirm: the change rolls back at the deadline";
+const CONFIRM_FROM_NEW_CONNECTION: &str = "confirm only from a NEW connection opened after Apply (for example `ssh -o ControlPath=none -o ControlMaster=no <host>`), never from the session that ran Apply, a tmux or screen inside it, or an SSH ControlMaster; `manyfw confirm` refuses a connection that was already open when the change was applied; on the physical or serial console use `manyfw confirm <transaction> --console`; if the new connection fails, do not confirm: the change rolls back at the deadline";
 
 /// One warning line per OUTPUT cut, then, for a plan with an OUTPUT deny,
 /// what a deny does to existing connections and to recovery.
@@ -1577,10 +1718,15 @@ fn run_apply_dry_run(
     path: &std::path::Path,
     experimental: bool,
     timeout: u64,
+    allow_management_change: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let report = dry_run::dry_run_apply(&nft_apply::NftBackend, experimental, timeout, || {
-        std::fs::read(path)
-    })?;
+    let report = dry_run::dry_run(
+        &nft_apply::NftBackend,
+        experimental,
+        timeout,
+        allow_management_change,
+        || std::fs::read(path),
+    )?;
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
@@ -1727,32 +1873,81 @@ fn retry_while_busy<T>(
     }
 }
 
-fn run_confirm(transaction_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn run_confirm(transaction_id: &str, console: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let uncertain = run_confirm_on(&command_host::Live, transaction_id, console, || {
+        let mut token = String::new();
+        std::io::stdin().read_line(&mut token)?;
+        Ok(token)
+    })?;
+    if let Some(warning) = &uncertain {
+        eprintln!("WARNING: {}", escape_terminal_text(warning));
+    }
+    println!(
+        "{}",
+        confirmation_report(transaction_id, uncertain.as_deref())
+    );
+    Ok(())
+}
+
+/// A confirmation that is in place but could not be synced to disk is still a
+/// confirmation: it is returned as the warning to print, never as a failure
+/// that would suggest the change will be rolled back.
+fn confirmation_outcome(
+    result: Result<(), manyfw_core::transaction::TransactionError>,
+) -> Result<Option<String>, manyfw_core::transaction::TransactionError> {
+    use manyfw_core::transaction::TransactionError;
+    match result {
+        Ok(()) => Ok(None),
+        Err(error @ TransactionError::ConfirmationNotDurable(_)) => Ok(Some(format!(
+            "{error}; fix the recovery storage and check `sudo manyfw status`, also after the next boot"
+        ))),
+        Err(error) => Err(error),
+    }
+}
+
+fn confirmation_report(transaction_id: &str, uncertain: Option<&str>) -> serde_json::Value {
+    match uncertain {
+        None => serde_json::json!({"status":"confirmed", "transaction_id":transaction_id}),
+        Some(detail) => serde_json::json!({
+            "status":"confirmed_durability_uncertain",
+            "transaction_id":transaction_id,
+            "detail":detail
+        }),
+    }
+}
+
+/// Confirm against `host`, with the token `read_token` reads.
+fn run_confirm_on<H: command_host::CommandHost>(
+    host: &H,
+    transaction_id: &str,
+    console: bool,
+    read_token: impl FnOnce() -> std::io::Result<String>,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
     use manyfw_core::transaction::{
-        ConfirmationToken, FileStore, LinuxClock, OsTokenSource, TransactionRunner,
+        ConfirmationToken, LinuxClock, OsTokenSource, TransactionError, TransactionRunner,
         TransactionStore,
     };
     // Privilege and environment refusals come first, before any input is read.
-    nft_apply::NftBackend::require_apply_ready()?;
-    let mut token = String::new();
-    std::io::stdin().read_line(&mut token)?;
+    host.require_apply_ready()?;
+    let token = read_token()?;
     let token = token.trim_end_matches(['\r', '\n']);
     if token.is_empty() {
         return Err("confirmation token must be provided on stdin".into());
     }
-    nft_apply::NftBackend::prepare_recovery_storage()?;
-    let store = FileStore::new("/var/lib/manyfw/transactions");
-    let runner = TransactionRunner::new(
-        nft_apply::NftBackend,
-        store.clone(),
-        LinuxClock,
-        OsTokenSource,
-    );
+    host.prepare_recovery_storage()?;
+    let store = host.store();
+    let surroundings = host.surroundings();
+    let runner = TransactionRunner::new(host.backend(), store.clone(), LinuxClock, OsTokenSource)
+        // ADR-0007 2.2, under the transaction lock.
+        .with_confirmation_guard(Box::new(move |snapshot| {
+            lockout::check_confirmation_origin(surroundings.as_ref(), console, snapshot)
+                .map_err(TransactionError::ConfirmationRefused)
+        }));
     let token = ConfirmationToken::from_secret(token.to_owned());
     // A step of docker-sync (a short, exclusive hold of the transaction
     // lock) may be running: wait for it briefly instead of failing a
     // confirmation the operator has little time for.
-    retry_while_busy(
+    let confirmed = retry_while_busy(
         || runner.confirm(transaction_id, &token),
         || {
             // Never past the confirmation deadline (nor with one that
@@ -1770,12 +1965,8 @@ fn run_confirm(transaction_id: &str) -> Result<(), Box<dyn std::error::Error>> {
         std::thread::sleep,
         CONFIRM_BUSY_LIMIT,
         CONFIRM_BUSY_INTERVAL,
-    )?;
-    println!(
-        "{}",
-        serde_json::json!({"status":"confirmed", "transaction_id":transaction_id})
     );
-    Ok(())
+    Ok(confirmation_outcome(confirmed)?)
 }
 
 fn run_recovery_worker(
@@ -1784,7 +1975,6 @@ fn run_recovery_worker(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use manyfw_core::transaction::{
         Clock, FileStore, LinuxClock, OsTokenSource, TransactionRunner, TransactionState,
-        TransactionStore,
     };
     nft_apply::warn_if_untrusted_executable();
     if let Some(transaction_id) = rollback {
@@ -1824,10 +2014,30 @@ fn run_recovery_worker(
         OsTokenSource,
     );
     let mut reported_orphans = std::collections::BTreeSet::new();
+    let mut reported_mismatches = std::collections::BTreeSet::new();
+    let mut unacknowledged = std::collections::BTreeSet::new();
+    let mut bad_arms = BadArms::default();
     let mut rollback_retry_after = std::collections::BTreeMap::new();
     let mut busy_alarms = BusyAlarms::default();
+    // Arms of finished transactions kept because the records did not sync;
+    // each is retried every pass and reported once.
+    let mut kept_arms = std::collections::BTreeSet::new();
+    let mut retire_arm = |path: &std::path::Path| match nft_apply::remove_recovery_arm(&store, path)
+    {
+        Ok(()) => {
+            kept_arms.remove(path);
+        }
+        Err(error) => {
+            if kept_arms.insert(path.to_path_buf()) {
+                eprintln!(
+                    "CRITICAL: cannot sync the transaction records ({error}); keeping the recovery arm {}",
+                    path.display()
+                );
+            }
+        }
+    };
     loop {
-        let records = match store.list() {
+        let records = match end_unstarted_then_list(&store) {
             Ok(records) => records,
             Err(error) => {
                 eprintln!(
@@ -1853,12 +2063,18 @@ fn run_recovery_worker(
             }
             let transaction_id = record.plan.transaction_id.as_str();
             let request_path = nft_apply::recovery_arm_path(&arm_dir, transaction_id);
-            if request_path.as_ref().is_none_or(|path| !path.exists())
-                && fail_closed_recovery_arm(&runner, transaction_id, record)
-            {
+            let missing = arm_is_missing(request_path.as_deref(), || {
+                unreadable_arm_expired(
+                    record.confirmed_deadline.as_ref(),
+                    LinuxClock.now(),
+                    unix_seconds(),
+                    std::time::Duration::ZERO,
+                    record.plan.deadline_seconds,
+                )
+            });
+            if missing && fail_closed_recovery_arm(&runner, transaction_id, record) {
                 if let Some(path) = request_path {
-                    let _ = std::fs::remove_file(path.with_extension("armed"));
-                    let _ = std::fs::remove_file(path);
+                    retire_arm(&path);
                 }
             }
         }
@@ -1882,26 +2098,29 @@ fn run_recovery_worker(
                 }
                 continue;
             };
-            let request: serde_json::Value = match serde_json::from_slice(&std::fs::read(&path)?) {
-                Ok(request) => request,
-                Err(error) => {
-                    eprintln!("recovery arm for {id} is malformed: {error}");
-                    let resolved = (record.state.is_terminal()
-                        && record.state != TransactionState::RollbackFailure)
-                        || fail_closed_recovery_arm(&runner, id, record);
-                    if resolved {
-                        let _ = std::fs::remove_file(path.with_extension("armed"));
-                        let _ = std::fs::remove_file(&path);
-                    }
-                    continue;
-                }
+            let request = read_recovery_arm(
+                &runner,
+                &LinuxClock,
+                &path,
+                id,
+                record,
+                &mut bad_arms,
+                &mut retire_arm,
+            );
+            for line in bad_arms.lines.drain(..) {
+                eprintln!("{line}");
+            }
+            let Some(request) = request else {
+                continue;
             };
             if record.state.is_terminal() {
                 if record.state == TransactionState::RollbackFailure {
                     if !nft_apply::recovery_arm_matches_record(&request, record) {
-                        eprintln!(
-                            "CRITICAL: rollback-failure transaction {id} has a mismatched recovery arm; operator remediation is required"
-                        );
+                        if reported_mismatches.insert(path.clone()) {
+                            eprintln!(
+                                "CRITICAL: rollback-failure transaction {id} has a mismatched recovery arm and is not retried automatically: remediate, then run `manyfw recover --rollback {id}`"
+                            );
+                        }
                     } else {
                         let retry_due =
                             rollback_retry_after
@@ -1913,8 +2132,7 @@ fn run_recovery_worker(
                             rollback_retry_after.insert(id.to_owned(), std::time::Instant::now());
                             match runner.rollback(id) {
                                 Ok(()) => {
-                                    let _ = std::fs::remove_file(path.with_extension("armed"));
-                                    let _ = std::fs::remove_file(&path);
+                                    retire_arm(&path);
                                     rollback_retry_after.remove(id);
                                     eprintln!(
                                         "INFO: independent recovery supervisor completed rollback retry for transaction {id}"
@@ -1929,8 +2147,7 @@ fn run_recovery_worker(
                         }
                     }
                 } else {
-                    let _ = std::fs::remove_file(path.with_extension("armed"));
-                    let _ = std::fs::remove_file(&path);
+                    retire_arm(&path);
                 }
                 continue;
             }
@@ -1959,15 +2176,14 @@ fn run_recovery_worker(
                 // guarded recovery path so it either restores safely or remains
                 // a durable critical failure; never silently strand it.
                 if fail_closed_recovery_arm(&runner, id, record) {
-                    let _ = std::fs::remove_file(path.with_extension("armed"));
-                    let _ = std::fs::remove_file(&path);
+                    retire_arm(&path);
                 }
                 continue;
             }
             let checkpoint = checkpoint.expect("validated checkpoint exists");
             let deadline_wall = request["deadline_wall"].as_u64().unwrap_or_default();
             let ack_path = arm_dir.join(format!("{id}.armed"));
-            let outcome = service_recovery_arm(
+            let serviced = service_recovery_arm(
                 &runner,
                 id,
                 record,
@@ -1994,10 +2210,13 @@ fn run_recovery_worker(
                     }
                     write_worker_file(&ack_path, serde_json::to_vec(&ack)?)
                 },
-            )?;
+            );
+            let (outcome, failure) = contain_arm_failure(serviced, id, &mut unacknowledged);
+            if let Some(failure) = failure {
+                eprintln!("{failure}");
+            }
             if outcome == ArmOutcome::Resolved {
-                let _ = std::fs::remove_file(&ack_path);
-                let _ = std::fs::remove_file(&path);
+                retire_arm(&path);
             }
             if let Some(alarm) = busy_alarms.observe(id, outcome, std::time::Instant::now()) {
                 eprintln!("{alarm}");
@@ -2005,6 +2224,25 @@ fn run_recovery_worker(
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+}
+
+/// What each pass of the recovery worker starts from. An Apply that stopped
+/// before it armed anything mutated nothing, and nothing else would ever end
+/// its transaction; a live one holds its lock and is left alone.
+fn end_unstarted_then_list<S: manyfw_core::transaction::TransactionStore>(
+    store: &S,
+) -> manyfw_core::transaction::Result<Vec<manyfw_core::transaction::TransactionRecord>> {
+    match manyfw_core::transaction::fail_unstarted(store) {
+        Ok(failed) => {
+            for id in failed {
+                eprintln!(
+                    "INFO: transaction {id} stopped before it changed anything; recorded as failed"
+                );
+            }
+        }
+        Err(error) => eprintln!("cannot end transactions that never mutated: {error}"),
+    }
+    store.list()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2111,6 +2349,161 @@ where
     Ok(ArmOutcome::Pending)
 }
 
+/// An arm step that failed (its acknowledgement could not be written) fails
+/// that transaction's step only, never the pass: the others still need their
+/// deadline rollback. Said once until a step of that transaction succeeds.
+fn contain_arm_failure(
+    result: std::io::Result<ArmOutcome>,
+    id: &str,
+    failed: &mut std::collections::BTreeSet<String>,
+) -> (ArmOutcome, Option<String>) {
+    match result {
+        Ok(outcome) => {
+            failed.remove(id);
+            (outcome, None)
+        }
+        Err(error) => (
+            ArmOutcome::Pending,
+            failed.insert(id.to_owned()).then(|| {
+                format!(
+                    "CRITICAL: cannot acknowledge transaction {id}; trying again every pass: {error}"
+                )
+            }),
+        ),
+    }
+}
+
+/// The arms that could not be read or parsed: since when, and what was last
+/// said of each, so each is said once.
+#[derive(Debug, Default)]
+struct BadArms {
+    seen: std::collections::BTreeMap<std::path::PathBuf, (std::time::Instant, String)>,
+    /// To be printed.
+    lines: Vec<String>,
+}
+
+impl BadArms {
+    /// Since when the arm at `path` has been unusable; `line` is queued unless
+    /// it was the last thing said of it.
+    fn report(&mut self, path: &std::path::Path, line: String) -> std::time::Instant {
+        let (since, said) = self
+            .seen
+            .entry(path.to_path_buf())
+            .or_insert_with(|| (std::time::Instant::now(), String::new()));
+        if *said != line {
+            said.clone_from(&line);
+            self.lines.push(line);
+        }
+        *since
+    }
+}
+
+/// Whether a transaction whose arm cannot be read is to be treated as past its
+/// confirmation deadline. Without a deadline it is. Without a clock (what
+/// fails a read may fail it too) the wall-clock deadline, or an error that has
+/// lasted the whole confirmation window, ends the wait.
+fn unreadable_arm_expired(
+    deadline: Option<&manyfw_core::transaction::ConfirmationDeadline>,
+    reading: manyfw_core::transaction::Result<manyfw_core::transaction::ClockReading>,
+    wall_now: u64,
+    persisted: std::time::Duration,
+    window_seconds: u64,
+) -> bool {
+    let Some(deadline) = deadline else {
+        return true;
+    };
+    match reading {
+        Ok(reading) => deadline.is_expired_at(&reading),
+        Err(_) => {
+            wall_now >= deadline.wall_clock_deadline_seconds
+                || persisted >= std::time::Duration::from_secs(window_seconds)
+        }
+    }
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(u64::MAX, |since| since.as_secs())
+}
+
+/// Whether a transaction's arm is not there. A lookup that fails tells nothing,
+/// so it counts as missing only once `expired`.
+fn arm_is_missing(path: Option<&std::path::Path>, expired: impl FnOnce() -> bool) -> bool {
+    path.is_none_or(|path| match path.try_exists() {
+        Ok(exists) => !exists,
+        Err(_) => expired(),
+    })
+}
+
+/// The request of one listed recovery arm; `None` when this pass has nothing
+/// more to do with it. An arm that was removed since it was listed is
+/// skipped. One that cannot be read or parsed is handled for its own
+/// transaction only, never ending the worker: every other pending transaction
+/// still needs its deadline rollback. Wrong content is acted on at once; a
+/// read error may pass, so the arm is read again until the confirmation
+/// deadline.
+fn read_recovery_arm<B, S, C, T>(
+    runner: &manyfw_core::transaction::TransactionRunner<B, S, C, T>,
+    clock: &impl manyfw_core::transaction::Clock,
+    path: &std::path::Path,
+    id: &str,
+    record: &manyfw_core::transaction::TransactionRecord,
+    bad_arms: &mut BadArms,
+    retire_arm: &mut impl FnMut(&std::path::Path),
+) -> Option<serde_json::Value>
+where
+    B: manyfw_core::transaction::TransactionBackend,
+    S: manyfw_core::transaction::TransactionStore,
+    C: manyfw_core::transaction::Clock,
+    T: manyfw_core::transaction::TokenSource,
+{
+    let (problem, may_pass) = match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(request) => {
+                bad_arms.seen.remove(path);
+                return Some(request);
+            }
+            Err(error) => (format!("malformed: {error}"), false),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bad_arms.seen.remove(path);
+            return None;
+        }
+        Err(error) => (format!("unreadable: {error}"), true),
+    };
+    let rollback_failed =
+        record.state == manyfw_core::transaction::TransactionState::RollbackFailure;
+    let finished = record.state.is_terminal() && !rollback_failed;
+    let since = bad_arms.report(
+        path,
+        if rollback_failed {
+            format!(
+                "CRITICAL: recovery arm for {id} is {problem}; the transaction is in rollback failure and is not retried automatically while its arm is like this: remediate, then run `manyfw recover --rollback {id}`"
+            )
+        } else if may_pass && !finished {
+            format!(
+                "recovery arm for {id} is {problem}; reading it again until the confirmation deadline, then resolving the transaction without it"
+            )
+        } else {
+            format!("recovery arm for {id} is {problem}")
+        },
+    );
+    let wait = may_pass
+        && !finished
+        && !unreadable_arm_expired(
+            record.confirmed_deadline.as_ref(),
+            clock.now(),
+            unix_seconds(),
+            since.elapsed(),
+            record.plan.deadline_seconds,
+        );
+    if !wait && (finished || fail_closed_recovery_arm(runner, id, record)) {
+        retire_arm(path);
+    }
+    None
+}
+
 fn fail_closed_recovery_arm<B, S, C, T>(
     runner: &manyfw_core::transaction::TransactionRunner<B, S, C, T>,
     id: &str,
@@ -2145,14 +2538,23 @@ fn write_worker_file(path: &std::path::Path, bytes: Vec<u8>) -> std::io::Result<
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    // One of an earlier try of this process, or of an earlier process that had
+    // its ID.
+    let _ = std::fs::remove_file(&temp);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&temp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&temp, path)?;
+    let written = file
+        .write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&temp, path));
+    if written.is_err() {
+        // Left behind, it would fail `create_new` on every later try.
+        let _ = std::fs::remove_file(&temp);
+    }
+    written?;
     if let Some(parent) = path.parent() {
         std::fs::File::open(parent)?.sync_all()?;
     }

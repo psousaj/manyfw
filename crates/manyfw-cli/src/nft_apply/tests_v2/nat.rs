@@ -614,10 +614,29 @@ fn a_new_apply_refuses_a_stale_or_unforwardable_dnat_target() {
     );
     // Unknown live delivery refuses.
     let unknown = manyfw_core::backend::LocalSources {
-        networks: Vec::new(),
         unknown: vec![(AddressFamily::Ipv4, "the route dump failed".into())],
+        ..Default::default()
     };
     assert!(refuse_stale_translations(&operations, &unknown, &on).is_err());
+    // So does a target an encapsulated route covers, whichever accept the
+    // plan holds.
+    let mut unresolved = remote.clone();
+    unresolved.unresolved = vec!["10.8.0.0/24".parse().unwrap()];
+    let error = refuse_stale_translations(&operations, &unresolved, &on)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("is encapsulated"), "{error}");
+    assert!(error.contains("nexthop_compat_mode=0"), "{error}");
+    unresolved.unresolved = vec!["10.9.0.0/24".parse().unwrap()];
+    refuse_stale_translations(&operations, &unresolved, &on).unwrap();
+    // A target this host is known to hold is judged as local, whatever
+    // else covers it.
+    let mut held = local.clone();
+    held.unresolved = vec!["10.8.0.0/24".parse().unwrap()];
+    let error = refuse_stale_translations(&operations, &held, &on)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("the plan is stale"), "{error}");
 }
 
 /// The planner's Docker rule, on live Docker and links (#65 stage-4 audit,

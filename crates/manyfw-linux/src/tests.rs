@@ -512,8 +512,12 @@ mod issue55_local_sources {
             .chain(ubuntu_ipv6_routes())
             .chain(ubuntu_host_routes())
         {
-            let (route, incomplete) = map_route(message, &Default::default()).unwrap();
-            assert_eq!(incomplete, route.destination == multipath, "{route:?}");
+            let (route, gaps) = map_route(message, &Default::default()).unwrap();
+            assert_eq!(
+                !gaps.is_empty(),
+                route.destination == multipath,
+                "{route:?}"
+            );
             types.insert(format!("{:?}", route.route_type));
             if route.destination == "0.0.0.0".parse::<IpAddr>().unwrap() {
                 assert_eq!(route.gateway, Some("10.0.2.2".parse().unwrap()));
@@ -540,12 +544,12 @@ mod issue55_local_sources {
             (RouteType::Prohibit, HostRouteType::Prohibit),
             (RouteType::Throw, HostRouteType::Throw),
         ] {
-            let (route, incomplete) = map_route(
+            let (route, gaps) = map_route(
                 route(kind, MAIN, "198.51.100.0", 24, Vec::new()),
                 &Default::default(),
             )
             .unwrap();
-            assert_eq!((route.route_type, incomplete), (expected, false));
+            assert_eq!((route.route_type, gaps.is_empty()), (expected, true));
         }
         for kind in [
             RouteType::Unspec,
@@ -553,12 +557,15 @@ mod issue55_local_sources {
             RouteType::ExternalResolve,
             RouteType::Other(42),
         ] {
-            let (route, incomplete) = map_route(
+            let (route, gaps) = map_route(
                 route(kind, MAIN, "198.51.100.0", 24, Vec::new()),
                 &Default::default(),
             )
             .unwrap();
-            assert_eq!((route.route_type, incomplete), (HostRouteType::Other, true));
+            assert_eq!(
+                (route.route_type, gaps.is_empty()),
+                (HostRouteType::Other, false)
+            );
         }
     }
 
@@ -566,14 +573,18 @@ mod issue55_local_sources {
     fn path_selecting_attributes_still_mark_routes_partial() {
         let mut hop = RouteNextHop::default();
         hop.interface_index = 2;
-        let partial = |message: RouteMessage| map_route(message, &Default::default()).unwrap().1;
+        let partial = |message: RouteMessage| {
+            !map_route(message, &Default::default())
+                .unwrap()
+                .1
+                .is_empty()
+        };
         let with =
             |extra: Vec<RouteAttribute>| route(RouteType::Unicast, MAIN, "198.51.100.0", 24, extra);
-        // Multipath next hops, a next-hop object, a gateway of the other
-        // family, encapsulation, a source prefix.
+        // Multipath next hops, a gateway of the other family, encapsulation,
+        // a source prefix.
         for extra in [
             vec![RouteAttribute::MultiPath(vec![hop.clone(), hop])],
-            vec![RouteAttribute::NhId(7)],
             vec![RouteAttribute::Via(RouteVia::Inet6(
                 "fe80::1".parse().unwrap(),
             ))],
@@ -584,6 +595,12 @@ mod issue55_local_sources {
         ] {
             assert!(partial(with(extra.clone())), "{extra:?}");
         }
+        // A next-hop object whose next hop the record does not state.
+        let mut message = with(vec![RouteAttribute::NhId(7)]);
+        message
+            .attributes
+            .retain(|attribute| !matches!(attribute, RouteAttribute::Oif(_)));
+        assert!(partial(message));
         // A TOS selector or a source prefix in the header.
         let mut message = with(Vec::new());
         message.header.tos = 0x10;
@@ -607,12 +624,12 @@ mod issue55_local_sources {
         // A route in a policy-routing table (Tailscale's 52) is represented
         // with its table, not partial; the policy-routing rules that select
         // that table stay a stated `PolicyRoutingIncomplete` limitation.
-        let (route, incomplete) = map_route(
+        let (route, gaps) = map_route(
             route(RouteType::Unicast, 52, "100.64.0.0", 10, Vec::new()),
             &Default::default(),
         )
         .unwrap();
-        assert_eq!((route.table, incomplete), (Some(52), false));
+        assert_eq!((route.table, gaps.is_empty()), (Some(52), true));
     }
 
     #[test]
@@ -691,6 +708,73 @@ mod issue55_local_sources {
             [facts(ubuntu_ipv4_routes()), facts(ubuntu_ipv6_routes())],
         );
         assert_eq!(delivery.unknown.len(), 2);
+    }
+
+    /// An encapsulated route (seg6local here) leaves the delivery of its
+    /// prefix, and of nothing else, unresolved, and counts it as no local
+    /// prefix; the local sources of its family are unknown, as the planner's
+    /// are over the partial route observation.
+    #[test]
+    fn an_encapsulated_route_is_unresolved_never_local_or_complete() {
+        use netlink_packet_route::route::RouteLwEnCapType;
+        let mut ipv4 = ubuntu_ipv4_routes();
+        ipv4.push(route(
+            RouteType::Unicast,
+            MAIN,
+            "203.0.113.0",
+            24,
+            vec![RouteAttribute::EncapType(RouteLwEnCapType::Seg6Local)],
+        ));
+        // An encapsulated default route, the same.
+        ipv4.push(route(
+            RouteType::Unicast,
+            MAIN,
+            "0.0.0.0",
+            0,
+            vec![RouteAttribute::Encap(Vec::new())],
+        ));
+        let delivery = local_delivery_from(
+            addresses(),
+            [facts(ipv4.clone()), facts(ubuntu_ipv6_routes())],
+        );
+        assert_eq!(delivery.unknown, Vec::new());
+        assert_eq!(
+            delivery.unresolved,
+            networks(&["0.0.0.0/0", "203.0.113.0/24"])
+        );
+        assert!(
+            delivery
+                .networks
+                .iter()
+                .all(|network| !delivery.unresolved.contains(network))
+        );
+
+        let sources = local_sources(
+            addresses(),
+            [facts(ipv4), facts(ubuntu_ipv6_routes())],
+            &sysctls(Ok("0"), Ok("0")),
+        );
+        assert_eq!(sources.unknown.len(), 1, "{:?}", sources.unknown);
+        assert_eq!(sources.unknown[0].0, AddressFamily::Ipv4);
+        // The reason names the first such route of the dump.
+        assert!(
+            sources.unknown[0]
+                .1
+                .contains("route to 203.0.113.0/24 that is encapsulated"),
+            "{}",
+            sources.unknown[0].1
+        );
+        assert!(
+            sources.unknown[0].1.contains("nexthop_compat_mode=0"),
+            "{}",
+            sources.unknown[0].1
+        );
+        assert!(
+            sources
+                .networks
+                .iter()
+                .all(|network| network.addr().is_ipv6())
+        );
     }
 
     #[test]

@@ -1608,3 +1608,93 @@ fn the_twins_of_a_pair_are_adjacent_a_first_in_every_reader() {
     assert_eq!(positions.len(), 2);
     assert_eq!(positions[1], positions[0] + 1);
 }
+
+/// After a reboot (#68) the FORWARD default's exemption accepts a new ifindex
+/// only for a bridge whose network the `docker:` source re-correlation proved;
+/// every other exempted bridge keeps its planned one.
+#[test]
+fn after_a_reboot_the_forward_exemption_follows_only_the_proven_source_bridges() {
+    use manyfw_core::backend::{SourceLinks, Unproven};
+    use manyfw_core::docker::{
+        CollectionOutcome, NetworkBridge, NetworkDiscovery, NetworkObservation,
+    };
+    let plan = golden_plan(FORWARD_GOLDEN);
+    let network = |name: &str, bridge: &str, subnet: &str| NetworkObservation {
+        id: Some(format!("{name}-id")),
+        name: name.into(),
+        driver: "bridge".into(),
+        bridge: NetworkBridge::Interface(bridge.into()),
+        subnets: vec![subnet.parse().unwrap()],
+        gateways: vec![subnet.replace(".0.0/16", ".0.1").parse().unwrap()],
+    };
+    let mut docker = manyfw_core::fixtures::empty_snapshot().docker();
+    docker.outcome = CollectionOutcome::Complete;
+    docker.networks = Some(NetworkDiscovery {
+        outcome: CollectionOutcome::Complete,
+        networks: vec![
+            network("bridge", "docker0", "172.20.0.0/16"),
+            network("web_net", "br-0123456789ab", "172.21.0.0/16"),
+        ],
+    });
+    let links = |docker0: u32, web: u32| -> LiveLinks {
+        let bridges = [
+            (docker0, "docker0", "172.20.0.1"),
+            (web, "br-0123456789ab", "172.21.0.1"),
+        ];
+        Ok((
+            bridges
+                .iter()
+                .map(|(index, name, _)| manyfw_core::host::NetworkInterface {
+                    index: *index,
+                    name: (*name).into(),
+                    administrative_state: manyfw_core::host::InterfaceState::Up,
+                    operational_state: manyfw_core::host::InterfaceState::Up,
+                    kind: Some("bridge".into()),
+                })
+                .collect(),
+            bridges
+                .iter()
+                .map(
+                    |(index, name, address)| manyfw_core::host::InterfaceAddress {
+                        interface_index: Some(*index),
+                        interface_name: Some((*name).into()),
+                        address: address.parse().unwrap(),
+                        prefix_length: Some(16),
+                        scope: manyfw_core::host::AddressScope::Global,
+                    },
+                )
+                .collect(),
+        ))
+    };
+    let refused =
+        |unproven: Unproven| SourceLinks::Rebooted([("web_net".to_owned(), Err(unproven))].into());
+    let proven = SourceLinks::Rebooted([("web_net".to_owned(), Ok(7))].into());
+    let unproven = refused(Unproven::Mismatch("recreated".to_owned()));
+    let gap = refused(Unproven::EvidenceGap("no boot ID".to_owned()));
+    let judge = |source: &SourceLinks, live: LiveLinks| {
+        crate::nft_apply::check_forward_exemptions_in(&plan, source, &docker, &live)
+    };
+    let check = |source: &SourceLinks, live: LiveLinks| judge(source, live).unwrap();
+    assert_eq!(check(&proven, links(100, 7)), None);
+    // Unproven, or another index than the proven one: the planned one stands.
+    assert!(
+        check(&unproven, links(100, 7))
+            .unwrap()
+            .contains("recreated")
+    );
+    // A refusal is never dropped, even where the planned index still matches.
+    assert!(
+        check(&unproven, links(100, 101))
+            .unwrap()
+            .contains("recreated")
+    );
+    // Missing evidence is not drift, and not in sync either.
+    let error = judge(&gap, links(100, 7)).unwrap_err().to_string();
+    assert!(error.contains("no boot ID"), "{error}");
+    // ... unless something else is proven different.
+    assert!(check(&gap, links(3, 7)).unwrap().contains("docker0"));
+    assert!(check(&proven, links(100, 8)).is_some());
+    assert!(check(&SourceLinks::AsPlanned, links(100, 7)).is_some());
+    // docker0 is no source network: nothing proves a new ifindex for it.
+    assert!(check(&proven, links(3, 7)).unwrap().contains("docker0"));
+}

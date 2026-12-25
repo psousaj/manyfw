@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod boot;
+
 fn fresh_test_directory(label: &str) -> PathBuf {
     for attempt in 0..100 {
         let candidate = std::env::temp_dir().join(format!(
@@ -599,6 +601,38 @@ fn deadline_passing_during_backend_revalidation_refuses_before_mutation() {
     assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 1);
 }
 
+/// A notice that blocks (a paused terminal, a stalled SSH channel) must not
+/// hand the batch over after the deadline: the deadline is checked after it.
+#[test]
+fn deadline_passing_during_the_before_submit_notice_refuses_before_mutation() {
+    let clock = SharedClock::at(100);
+    let backend = Backend::new();
+    let store = Arc::new(MemoryStore::default());
+    let stall = Arc::new(std::sync::atomic::AtomicU64::new(11));
+    let notice_clock = clock.clone();
+    let notice_stall = stall.clone();
+    let runner = TransactionRunner::new(backend.clone(), store.clone(), clock, TestTokens)
+        .with_before_submit(Box::new(move || {
+            // Blocked writing the review, modelled as time passing.
+            notice_clock.advance(notice_stall.load(Ordering::Relaxed));
+            Ok(())
+        }));
+    let mut short = plan("stalled-notice");
+    short.deadline_seconds = 10;
+    assert_eq!(runner.start(short), Err(TransactionError::Expired));
+    let record = store.load("stalled-notice").unwrap().unwrap();
+    assert_eq!(record.state, TransactionState::Failure);
+    assert_eq!(record.post_apply_fingerprint, None);
+    assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 0);
+    // A notice that returns inside the deadline still applies.
+    stall.store(3, Ordering::Relaxed);
+    let mut in_time = plan("prompt-notice");
+    in_time.deadline_seconds = 10;
+    runner.start(in_time).unwrap();
+    assert_eq!(backend.apply_calls.load(Ordering::Relaxed), 1);
+}
+
 #[test]
 fn backend_apply_error_of_unknown_extent_is_still_recovered() {
     // Contrast: an ordinary apply error may have changed something, so it
@@ -755,6 +789,8 @@ struct Backend {
     partial: Arc<AtomicBool>,
     fail_rollback: Arc<AtomicBool>,
     reboot_recovery: Arc<AtomicBool>,
+    /// The boot changed and the recovery arm cannot be read.
+    reboot_arm_missing: Arc<AtomicBool>,
     /// `apply_record` refuses before changing anything, while foreign state
     /// has moved since the checkpoint.
     refuse_before_mutation: Arc<AtomicBool>,
@@ -784,6 +820,7 @@ impl Backend {
             current: Arc::new(Mutex::new("before".into())),
             partial: Arc::new(AtomicBool::new(false)),
             fail_rollback: Arc::new(AtomicBool::new(false)),
+            reboot_arm_missing: Arc::default(),
             reboot_recovery: Arc::new(AtomicBool::new(false)),
             refuse_before_mutation: Arc::new(AtomicBool::new(false)),
             fail_apply: Arc::new(AtomicBool::new(false)),
@@ -866,6 +903,9 @@ impl TransactionBackend for Backend {
         self.automatic_block.lock().unwrap().clone()
     }
     fn restore_checkpoint_after_reboot(&self, record: &TransactionRecord) -> Result<bool> {
+        if self.reboot_arm_missing.load(Ordering::Relaxed) {
+            return Err(TransactionError::Store("No such file or directory".into()));
+        }
         if !self.reboot_recovery.load(Ordering::Relaxed) {
             return Ok(false);
         }
@@ -1627,6 +1667,7 @@ fn file_store_round_trips_durable_record() {
 #[cfg(unix)]
 #[test]
 fn file_store_rejects_symlinked_records_and_lock_files() {
+    let _serial = fork_and_flock_guard();
     use std::os::unix::fs::symlink;
 
     let directory = fresh_test_directory("symlink-store");
@@ -1659,6 +1700,7 @@ fn file_store_rejects_symlinked_records_and_lock_files() {
 #[cfg(unix)]
 #[test]
 fn file_store_creates_private_locks_and_tightens_existing_lock_modes() {
+    let _serial = fork_and_flock_guard();
     use std::os::unix::fs::PermissionsExt;
 
     let directory = fresh_test_directory("lock-mode");
@@ -1805,6 +1847,20 @@ fn the_before_submit_notice_runs_once_at_the_last_guard_and_never_for_a_refusal(
     assert!(runner.start(invalid).is_err());
     assert_eq!(notices.load(Ordering::Relaxed), 0);
 
+    // A deadline already gone when the backend reaches its last guard: a
+    // refusal like the others, so no notice.
+    let clock = SharedClock::at(100);
+    let mut backend = Backend::new();
+    backend.revalidation_advances = Some(clock.clone());
+    backend.revalidation_seconds.store(11, Ordering::Relaxed);
+    let runner =
+        TransactionRunner::new(backend, Arc::new(MemoryStore::default()), clock, TestTokens)
+            .with_before_submit(notice(&notices));
+    let mut short = plan("expired-before-notice");
+    short.deadline_seconds = 10;
+    assert_eq!(runner.start(short), Err(TransactionError::Expired));
+    assert_eq!(notices.load(Ordering::Relaxed), 0);
+
     // The notice failing (a review that cannot be written) refuses before any
     // mutation: nothing applied, the transaction failed.
     let backend = Backend::new();
@@ -1823,5 +1879,322 @@ fn the_before_submit_notice_runs_once_at_the_last_guard_and_never_for_a_refusal(
     assert_eq!(
         store.load("unwritable").unwrap().unwrap().state,
         TransactionState::Failure
+    );
+}
+
+/// A runner that snapshots `taken` after the commit, and whose guard records
+/// what it was given and refuses when `refuse` is set (ADR-0007 2.2).
+fn guarded_runner<S: TransactionStore>(
+    backend: Backend,
+    store: S,
+    taken: Result<&'static str>,
+    refuse: Arc<AtomicBool>,
+    seen: Arc<Mutex<Vec<String>>>,
+) -> TransactionRunner<Backend, S, TestClock, TestTokens> {
+    let taken = taken.map_err(|error| error.to_string());
+    TransactionRunner::new(backend, store, TestClock::at(1), TestTokens)
+        .with_committed_snapshot(Box::new(move || {
+            taken
+                .clone()
+                .map(str::to_owned)
+                .map_err(TransactionError::Backend)
+        }))
+        .with_confirmation_guard(Box::new(move |snapshot| {
+            seen.lock().unwrap().push(snapshot.to_owned());
+            if refuse.load(Ordering::Relaxed) {
+                return Err(TransactionError::ConfirmationRefused("old session".into()));
+            }
+            Ok(())
+        }))
+}
+
+#[test]
+fn a_refused_confirmation_leaves_the_transaction_pending_for_another() {
+    let store = Arc::new(MemoryStore::default());
+    let refuse = Arc::new(AtomicBool::new(true));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let runner = guarded_runner(
+        Backend::new(),
+        store.clone(),
+        Ok("open connections"),
+        refuse.clone(),
+        seen.clone(),
+    );
+    let token = runner.start(plan("guarded")).unwrap();
+    assert!(matches!(
+        runner.confirm("guarded", &token),
+        Err(TransactionError::ConfirmationRefused(_))
+    ));
+    assert_eq!(
+        store.load("guarded").unwrap().unwrap().state,
+        TransactionState::Confirmation
+    );
+    // A wrong token never reaches the guard.
+    assert!(matches!(
+        runner.confirm("guarded", &ConfirmationToken("wrong".into())),
+        Err(TransactionError::InvalidToken)
+    ));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    refuse.store(false, Ordering::Relaxed);
+    runner.confirm("guarded", &token).unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["open connections"; 2]);
+    assert_eq!(
+        store.load("guarded").unwrap().unwrap().state,
+        TransactionState::Confirmed
+    );
+}
+
+#[test]
+fn a_missing_altered_or_unreadable_snapshot_refuses_before_the_guard() {
+    let _serial = fork_and_flock_guard();
+    use std::os::unix::fs::symlink;
+    let directory = fresh_test_directory("snapshot");
+    let store = FileStore::new(&directory);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let runner = guarded_runner(
+        Backend::new(),
+        store.clone(),
+        Ok("open connections"),
+        Arc::new(AtomicBool::new(false)),
+        seen.clone(),
+    );
+    let token = runner.start(plan("sidecar")).unwrap();
+    let path = store.connection_snapshot_path("sidecar");
+    let outside = directory.with_extension("outside");
+    fs::write(&outside, "open connections").unwrap();
+    let refused = |expected: &str| {
+        let error = runner.confirm("sidecar", &token).unwrap_err().to_string();
+        assert!(
+            error.starts_with("confirmation refused") && error.contains(expected),
+            "{error}"
+        );
+    };
+    fs::write(&path, "no connections").unwrap();
+    refused("does not match");
+    fs::remove_file(&path).unwrap();
+    refused("is missing");
+    symlink(&outside, &path).unwrap();
+    refused("cannot be read");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    refused("cannot be read");
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(
+        store.load("sidecar").unwrap().unwrap().state,
+        TransactionState::Confirmation
+    );
+    // The restored snapshot, private, confirms.
+    fs::remove_dir(&path).unwrap();
+    store
+        .save_connection_snapshot("sidecar", "open connections")
+        .unwrap();
+    runner.confirm("sidecar", &token).unwrap();
+    assert_eq!(store.list().unwrap().len(), 1, "the sidecar is no record");
+    let _ = fs::remove_dir_all(directory);
+    let _ = fs::remove_file(outside);
+}
+
+#[test]
+fn a_record_without_a_snapshot_cannot_pass_a_guarded_confirmation() {
+    // A transaction an earlier build started.
+    let store = Arc::new(MemoryStore::default());
+    let token = TransactionRunner::new(Backend::new(), store.clone(), TestClock::at(1), TestTokens)
+        .start(plan("earlier"))
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let runner = guarded_runner(
+        Backend::new(),
+        store,
+        Ok("open connections"),
+        Arc::new(AtomicBool::new(false)),
+        seen.clone(),
+    );
+    assert!(runner.confirm("earlier", &token).is_err());
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_failed_snapshot_rolls_the_change_back() {
+    let store = Arc::new(MemoryStore::default());
+    let backend = Backend::new();
+    let runner = guarded_runner(
+        backend.clone(),
+        store.clone(),
+        Err(TransactionError::Backend("sock_diag denied".into())),
+        Arc::new(AtomicBool::new(false)),
+        Arc::default(),
+    );
+    let error = runner.start(plan("unrecorded")).unwrap_err().to_string();
+    assert!(error.contains("sock_diag denied"), "{error}");
+    assert_eq!(
+        store.load("unrecorded").unwrap().unwrap().state,
+        TransactionState::RolledBack
+    );
+    assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 1);
+}
+
+/// The guard reads `/proc` and dumps sockets: a deadline that passes while it
+/// runs expires the confirmation, whatever it answered.
+#[test]
+fn a_deadline_passing_during_the_confirmation_guard_rolls_back() {
+    for refuses in [false, true] {
+        let clock = SharedClock::at(100);
+        let backend = Backend::new();
+        let store = Arc::new(MemoryStore::default());
+        let slow = clock.clone();
+        let runner = TransactionRunner::new(backend.clone(), store.clone(), clock, TestTokens)
+            .with_committed_snapshot(Box::new(|| Ok("open connections".into())))
+            .with_confirmation_guard(Box::new(move |_| {
+                slow.advance(10_000);
+                if refuses {
+                    return Err(TransactionError::ConfirmationRefused("old session".into()));
+                }
+                Ok(())
+            }));
+        let token = runner.start(plan("slow-guard")).unwrap();
+        assert_eq!(
+            runner.confirm("slow-guard", &token),
+            Err(TransactionError::Expired)
+        );
+        assert_eq!(
+            store.load("slow-guard").unwrap().unwrap().state,
+            TransactionState::RolledBack
+        );
+        assert_eq!(backend.rollback_calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn a_terminal_state_removes_the_connection_snapshot() {
+    let _serial = fork_and_flock_guard();
+    let directory = fresh_test_directory("snapshot-cleanup");
+    let store = FileStore::new(&directory);
+    let refuse = Arc::new(AtomicBool::new(true));
+    let runner = guarded_runner(
+        Backend::new(),
+        store.clone(),
+        Ok("open connections"),
+        refuse.clone(),
+        Arc::default(),
+    );
+    let token = runner.start(plan("confirmed")).unwrap();
+    let path = store.connection_snapshot_path("confirmed");
+    assert!(runner.confirm("confirmed", &token).is_err());
+    assert!(path.exists(), "a pending transaction keeps it");
+    refuse.store(false, Ordering::Relaxed);
+    runner.confirm("confirmed", &token).unwrap();
+    assert!(!path.exists());
+
+    let runner = guarded_runner(
+        Backend::new(),
+        store.clone(),
+        Ok("open connections"),
+        Arc::new(AtomicBool::new(false)),
+        Arc::default(),
+    );
+    runner.start(plan("rolled-back")).unwrap();
+    let path = store.connection_snapshot_path("rolled-back");
+    assert!(path.exists());
+    runner.rollback("rolled-back").unwrap();
+    assert!(!path.exists());
+    // A sidecar that cannot be removed does not fail the save.
+    let runner = guarded_runner(
+        Backend::new(),
+        store.clone(),
+        Ok("open connections"),
+        Arc::new(AtomicBool::new(false)),
+        Arc::default(),
+    );
+    runner.start(plan("stuck")).unwrap();
+    let path = store.connection_snapshot_path("stuck");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    runner.rollback("stuck").unwrap();
+    assert_eq!(
+        store.load("stuck").unwrap().unwrap().state,
+        TransactionState::RolledBack
+    );
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn a_connection_snapshot_must_be_a_private_file_of_this_user() {
+    let _serial = fork_and_flock_guard();
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let directory = fresh_test_directory("snapshot-owner");
+    let store = FileStore::new(&directory);
+    store
+        .save_connection_snapshot("private", "open connections")
+        .unwrap();
+    let path = store.connection_snapshot_path("private");
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    // As for records: a loose mode is tightened before the content is used.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    store.load_connection_snapshot("private").unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    // Another owner (modelled by reading as another user).
+    let other = fs::metadata(&path).unwrap().uid().wrapping_add(1);
+    assert!(matches!(
+        read_secure_record_owned_by(&path, other, true),
+        Err(TransactionError::Store(_))
+    ));
+    // A second name for the file.
+    fs::hard_link(&path, directory.join("second-name")).unwrap();
+    assert!(store.load_connection_snapshot("private").is_err());
+    let _ = fs::remove_dir_all(directory);
+}
+
+/// `enable` and `status` judge an artifact without writing: a loose mode is
+/// left as it is, and the other file checks still refuse.
+#[test]
+fn an_artifact_is_read_without_repair_by_the_read_only_load() {
+    let _serial = fork_and_flock_guard();
+    use std::os::unix::fs::PermissionsExt;
+    let directory = fresh_test_directory("artifact-unrepaired");
+    let store = FileStore::new(&directory);
+    assert!(
+        store
+            .load_change_artifact_unrepaired("read")
+            .unwrap()
+            .is_none()
+    );
+    let artifact = ChangeArtifact {
+        format: "nftables-json".into(),
+        version: 1,
+        document: "{}".into(),
+    };
+    store.save_change_artifact("read", &artifact).unwrap();
+    let path = store.change_artifact_path("read");
+    let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        store.load_change_artifact_unrepaired("read").unwrap(),
+        Some(artifact)
+    );
+    assert_eq!(mode(), 0o644);
+    fs::hard_link(&path, directory.join("second-name")).unwrap();
+    assert!(store.load_change_artifact_unrepaired("read").is_err());
+    let _ = fs::remove_dir_all(directory);
+}
+
+/// Why an arm outlives a record that may not be durable: a pending record
+/// that returns after a boot without its arm cannot be rolled back by anyone.
+#[test]
+fn a_pending_record_without_its_arm_after_a_boot_stays_in_rollback_failure() {
+    let backend = Backend::new();
+    let arm_missing = backend.reboot_arm_missing.clone();
+    let store = Arc::new(MemoryStore::default());
+    let runner = TransactionRunner::new(backend, store.clone(), TestClock::at(100), TestTokens);
+    runner.start(plan("one")).unwrap();
+    arm_missing.store(true, Ordering::Relaxed);
+    let state = || store.load("one").unwrap().unwrap().state;
+
+    assert!(runner.rollback("one").is_err());
+    assert_eq!(state(), TransactionState::RollbackFailure);
+    assert!(runner.rollback_by_operator("one").is_err());
+    assert_eq!(state(), TransactionState::RollbackFailure);
+    assert_eq!(
+        runner.start(plan("two")).unwrap_err(),
+        TransactionError::Busy
     );
 }

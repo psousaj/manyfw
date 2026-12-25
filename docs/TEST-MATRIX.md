@@ -626,7 +626,9 @@ captures lack) and `crates/manyfw-core/src/backend/paths/tests.rs`.
 (run [47832348314](https://github.com/psousaj/manyfw/actions/runs/47832348314)),
 including every scenario below in both Docker modes. `869b873` changed only
 the analysis (unit-tested), and stage 3 bumped the recovery semantics to
-`chains-v5`, so acceptance still needs the final candidate run.
+`chains-v5`, so acceptance still needed the final candidate run (since done:
+run 48446287139 on `1d0ee88`, recorded in ADR-0007, and
+[run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`).
 
 ADR-0007 requires candidate-bound KVM evidence for every stage. Stage 2
 (chain derivation, FORWARD allows and default, connection state) adds the
@@ -636,7 +638,8 @@ the contract labels stay `issue24-linux-packets-v5`/`-v4`, and a report
 without them fails acceptance). They passed with the later stages in KVM run
 48420781855 (12856be) and run 48424360921 (b06c1a2), all suites and all six
 production-recovery shards; an earlier candidate's pass does not satisfy
-acceptance, and the changes after b06c1a2 (below) need a re-run.
+acceptance. The changes after b06c1a2 (below) have run since: 48446287139 on
+`1d0ee88` and [run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`.
 
 | Scenario | Suite | Proves | Status |
 | --- | --- | --- | --- |
@@ -797,14 +800,17 @@ the suite's test baseline (policy ACCEPT) is in place.
 (run [47859579428](https://github.com/psousaj/manyfw/actions/runs/47859579428)),
 including the three v2 OUTPUT marks and the stage-2 scenarios under
 `chains-v5`. Later commits change recovery semantics again, so acceptance
-still needs the final candidate run.
+still needed the final candidate run (since done: 48446287139 on `1d0ee88` and
+[run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`).
 
 Stage 3 (`host:` sources and `any` destinations on OUTPUT, the owned output
-chain at -180, the 4.8 warnings) adds the scenarios below. They are
-registered (`issue24-acceptance.py`: `V2_OUTPUT_RECOVERY`; critical in
-`production-recovery.sh`; marked by `lib/v2-output.sh`, which the suite
-sources and runs after the iptables-mode v2 FORWARD scenarios). No candidate
-has evidence for them yet.
+chain at -180, the 4.8 warnings) adds the scenarios below. They are registered
+(`issue24-acceptance.py`: `V2_OUTPUT_RECOVERY`; critical in
+`production-recovery.sh`; marked by `lib/v2-output.sh`, which the suite sources
+and runs after the iptables-mode v2 FORWARD scenarios). No candidate had
+evidence for them then; they passed since, latest in
+[run 51688354305](#run-51688354305-0a5bf24-passed) on `0a5bf24`, which passed
+every suite.
 
 KVM run 47845070654 (7399e14) passed every scenario up to and including
 `v2_wildcard_docker_allow_iptables`, then failed at the first OUTPUT Apply
@@ -835,7 +841,7 @@ the bundle binding were not involved.
 
 | Scenario | Suite | Proves | Status |
 | --- | --- | --- | --- |
-| `v2_output_timeout_rollback` | production-recovery | `output-deny-bundle` plans a v2 policy (allow default) whose one rule denies `host:self` -> `cidr:198.18.51.2/32` TCP 53 and 18090: the plan is applicable, plans the deny on OUTPUT only (no OUTPUT default) and warns that it may cut DNS (the guest's resolver is the local stub); an unconfirmed Apply reports the warning (typed and in its warnings, with the recovery note), installs the output chain at -180 in its emitted layout, makes the guest's connection to 198.18.51.2:18090 time out at its connect stage while 198.18.51.2:18091, 198.18.51.3:18090 (connected, answered), and a new SSH connection keep working; at the deadline the checkpoint (the confirmed v1 baseline) is restored exactly and egress to 198.18.51.2:18090 works again | Failed on 7399e14 (run 47845070654, verification of nft's listed form; fixed); pending |
+| `v2_output_timeout_rollback` | production-recovery | `output-deny-bundle` plans a v2 policy (allow default) whose one rule denies `host:self` -> `cidr:198.18.51.2/32` TCP 53 and 18090: the plan is applicable, plans the deny on OUTPUT only (no OUTPUT default) and warns that it may cut DNS (the guest's resolver is the local stub); an unconfirmed Apply reports the warning (typed and in its warnings, with the recovery note), installs the output chain at -180 in its emitted layout, makes the guest's connection to 198.18.51.2:18090 time out at its connect stage while 198.18.51.2:18091, 198.18.51.3:18090 (connected, answered), and a new SSH connection keep working; at the deadline the checkpoint (the confirmed v1 baseline) is restored exactly and egress to 198.18.51.2:18090 works again | Failed on 7399e14 (run 47845070654, verification of nft's listed form; fixed); Passed (KVM run 51643647738 on c95d87d) |
 | `v2_output_deny_with_warning` | production-recovery | The same plan applied again reports the warning, is in force before and after a confirmation over a new SSH connection with the same egress verdicts, and leaves foreign nftables state unchanged | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
 | `v2_output_checkpoint_rollback` | production-recovery | With that deny confirmed (the checkpoint now holds the output chain), a replacement (the suite's v1 baseline plan, no output chain) left unconfirmed lifts it while pending (no output chain listed, egress to 198.18.51.2:18090 answered); at its deadline the confirmed table, output chain included, is restored exactly, keeps the emitted layout, and the deny is in force again (connect-stage timeout); the suite then returns to its v1 baseline and egress is open again | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
 
@@ -892,7 +898,8 @@ Owned tables with an output chain are recovery semantics
 `publication-v1+fence-v1+chains-v5`; `chains-v4` records (869b873, the
 stage-2 head) are not recovered automatically by this build
 (`recovery_semantics_mark_the_stage_two_audit_boundary`), and the stage-2
-scenarios above must run again on this candidate.
+scenarios above must run again on this candidate (they have since:
+[run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d` ran the whole `production-recovery` suite).
 
 ## Issue #65 stage 4: schema v2 NAT (KVM evidence: runs 48420781855 and 48424360921)
 
@@ -997,7 +1004,8 @@ Owned tables with nat chains are recovery semantics
 stage-4 audit, whose records are not recovered automatically either);
 `chains-v5` records (eeacc74, the
 stage-3 head) are not recovered automatically by this build, and the stage
-2 and 3 scenarios above must run again on this candidate.
+2 and 3 scenarios above must run again on this candidate (they have since:
+[run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d` ran the whole `production-recovery` suite).
 
 ## Issue #65 stage 5: schema v2 `docker:` sources (KVM evidence: runs 48420781855 and 48424360921)
 
@@ -1057,7 +1065,9 @@ the suite's cleanup) so the containers survive the daemon stop.
 | `observed_apply_docker_published_allow_iptables` / `_nftables` | production-recovery (`observed-apply`; the nftables one in Docker's native bracket) | A `docker run -p` labelled service allowed by a v2 rule through `apply -f POLICY` (no bundle builder), beside an UNLABELLED publishing container: the plan lists it as `container:<id>` closed, the allowed port is reachable from the planned source only, the unlabelled one from nobody (positive controls first), Docker's iptables and foreign nftables state unchanged | Passed (KVM run 48420781855 on 12856be; run 48424360921 on b06c1a2) |
 | `host:self` beside Docker's per-container raw drops (local-delivery rule) | cargo | KVM run 48409859852 on the real Docker captures: `a_host_self_allow_passes_dockers_per_container_raw_drops_on_the_real_captures` (both Docker captures pass with the host's local delivery; refused without it, with an incomplete observation, when the container address equals a host address or an AnyIP route covers it, and for a drop with no destination restriction), `derived_docker_raw_drop_is_disjoint_from_allows_without_a_destination`, `v2_docker_sources_on_the_real_captures` (`docker:` to `host:self`), and at the planner/analysis `a_host_self_allow_is_planned_beside_dockers_per_container_raw_drops`, `a_host_self_allow_is_disjoint_from_a_drop_of_addresses_this_host_does_not_deliver`, `a_host_self_allow_still_meets_a_drop_that_can_reach_this_host`, `the_host_delivery_set_never_narrows_a_forward_allow`, `a_nat_derived_accept_is_never_narrowed_by_the_hosts_local_delivery` (redirect and local-target dnat, destination `any`, beside a raw drop, a notrack and an unknown statement), `the_unspecified_ipv4_address_is_always_delivered_locally`; both-family deny default (owner decision 2026-12-09): `an_ipv4_only_deny_policy_closes_ipv6_input_with_the_whole_baseline`, `an_ipv6_rule_does_not_change_the_both_families_default`, `an_allow_default_plans_no_input_default_for_either_family`, `a_family_the_host_cannot_enforce_is_refused_not_skipped`, `the_ipv6_closed_warning_is_given_only_when_it_can_matter`, `a_schema_v1_ipv4_only_deny_policy_closes_ipv6_input_too`, `apply_repeats_the_plans_ipv6_input_closed_warning`, `a_bundle_planned_before_the_ipv6_input_default_is_refused_as_stale`; no guest requirement: `no_guest_marker_is_needed_only_the_opt_in_and_root`, `the_product_and_its_packaging_have_no_guest_gate` |
 
-Stage-6 final audit (after b06c1a2; **needs a KVM re-run**, not yet run): the IPv6
+Stage-6 final audit (after b06c1a2; the KVM re-run it needed has happened:
+48446287139 on `1d0ee88` and [run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`; neither shows a
+DHCPv6 reply accepted under a deny default): the IPv6
 INPUT baseline's DHCPv6 accept (`chains-v12`, M1): `managed_default_deny_exceptions_precede_family_drops`,
 `dhcpv6_client_expression_verification_rejects_every_widening`,
 `reboot_checkpoint_accepts_the_dhcpv6_exception_only_as_emitted`,
@@ -1069,7 +1079,8 @@ validator); confirm from a new connection (H1): `the_operator_is_told_where_to_c
 (`confirm --help`, both reviews, the report's `confirm_instructions`, the bundle's IPv6 warning before the start, L1),
 the apply-report golden, and in `test_observed_plan.py` the review and report checks; `watch_refuses_an_executable_other_users_could_replace` (L2).
 
-KVM run 48438977300 (907be98) follow-up (needs a KVM re-run, not yet run): a bundle Apply's review is
+KVM run 48438977300 (907be98) follow-up (the KVM re-run it needed has happened: 48446287139 on
+`1d0ee88` and [run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`): a bundle Apply's review is
 printed at the runner's last guard, never ahead of a refusal
 (`the_before_submit_notice_runs_once_at_the_last_guard_and_never_for_a_refusal`,
 `a_bundle_review_is_written_only_at_the_last_guard_and_a_policy_review_before_the_start`,
@@ -1348,4 +1359,947 @@ source), `chains-v9` records (the sets without
 `flags timeout`), `chains-v8` records (1573ec9 and
 09db78d, before the output-interface exclusion) and `chains-v7` records
 (1664ae5, the stage-4 head) are not recovered automatically by this build,
-and the stage 2 to 4 scenarios above must run again on this candidate.
+and the stage 2 to 4 scenarios above must run again on this candidate (they
+have since: [run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`).
+
+## Issue #67: remote-management lockout protection (ADR-0007 section 2)
+
+The `cargo` and `python3` rows are unit and fixture tests on injected `/proc`,
+sock_diag, terminal and backend data. The rows that name `vps-host` scenarios
+([#69](https://github.com/psousaj/manyfw/issues/69)) passed in
+[run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d` and again in
+[run 51688354305](#run-51688354305-0a5bf24-passed) on `0a5bf24`, in disposable
+KVM guests only, not on a real host.
+
+| Scenario | Status | Evidence |
+| --- | --- | --- |
+| New-connection simulation: first match, defaults, loopback per layout, ambiguous interface, ManyFW `dstnat`, listener cuts per family | Passed | `cargo test -p manyfw-core --locked --offline lockout` |
+| Snapshot bound to the record; refused or altered sidecar; owner, link and mode checks; deadline passing during the guard; sidecar removal; failed snapshot rolls back | Passed | `cargo test -p manyfw-core --locked --offline transaction` |
+| Management connection detection, listener scan errors, console device names | Passed | `cargo test -p manyfw-linux --locked --offline management` |
+| Refusal, override, local hops, confirmation origin; simulator against the emitted v1 and v2 rules; `apply` and `confirm` wiring with a fake host and a real `FileStore` | Passed | `cargo test -p manyfw --locked --offline lockout` |
+| A client only a local route delivers here is a local hop; unreadable local routes of its family refuse | Passed | `cargo test -p manyfw --locked --offline a_client_a_local_route_delivers_here_is_a_local_hop` |
+| `confirm` whose write fails after the record was replaced reports uncertain durability, not a rollback | Passed | `cargo test -p manyfw-core --locked --offline not_synced_says_so`; `cargo test -p manyfw --locked --offline unsynced_confirmation` |
+| A changed destination address, or a redirect with unknown ingress, is never accepted | Passed | `cargo test -p manyfw-core --locked --offline lockout`; `cargo test -p manyfw --locked --offline lockout_parity` |
+| An interface's addresses keep the netlink dump's order | Passed | `cargo test -p manyfw-linux --locked --offline kernel_dump_order`; `cargo test -p manyfw --locked --offline dump_order` |
+| A netlink dump marked interrupted, or without its `Done`, is not accepted | Passed | `cargo test -p manyfw-linux --locked --offline marked_interrupted` |
+| Dry-run refusal before the change artifact, and the listener warning | Passed | `cargo test -p manyfw --locked --offline management` |
+| KVM harness: confirmation over a second SSH connection, `--allow-management-change` in detached applies (offline contract only) | Passed | `python3 -B -m unittest discover -s tests/integration/kvm/evidence -p 'test_*.py'` |
+| Detection over OpenSSH and Dropbear, through `sudo`, IPv4, IPv6, dual-stack, `ssh.socket` | Passed | KVM run 51643647738: `lockout_management_detected_through_sudo` (recorded `ssh.socket` and `ssh.service` active), `lockout_ipv6_management`, `lockout_dropbear_detection` |
+| Confirm refused from the applying session, a ControlMaster session, `tmux`/`screen` and a local hop; accepted from a new connection; refusal leaves it pending until rollback | Passed | KVM run 51643647738: `lockout_confirm_same_session_refused`, `lockout_confirm_controlmaster_refused`, `lockout_confirm_tmux_refused`, `lockout_confirm_screen_refused`, `lockout_confirm_local_hop_refused`, `lockout_confirm_new_connection` |
+| Lockout plan refused with ruleset unchanged and no record; override applies and the old session still cannot confirm | Passed | KVM run 51643647738: `lockout_plan_cut_refused`, `lockout_override_old_session_refused` |
+| `--console` on `ttyS0`, `tty1`, `hvc`; refused over SSH and under `sudo` `use_pty` | Passed | KVM run 51643647738 (`console` job): `lockout_console_serial_confirm`, `lockout_console_tty1_confirm`, `lockout_console_hvc_confirm`, `lockout_console_over_ssh_refused` |
+| Snapshot failure rolls back; tampered sidecar refuses | Passed | KVM run 51643647738: `lockout_snapshot_failure_rolls_back`, `lockout_tampered_snapshot_refused` |
+| Simulator verdicts against real new connections (v1, v2, redirect, dnat, multi-homed), systemd and OpenRC | Passed | KVM run 51643647738: `lockout_simulator_redirect_port_kept`, `lockout_simulator_redirect_port_moved`, `lockout_simulator_dnat_local`, `lockout_simulator_dnat_diverted`, `lockout_simulator_multihomed` (Ubuntu, v2), `lockout_simulator_v1_pair` (v1, Ubuntu and OpenRC). On OpenRC only the v1 pair runs. `lockout_simulator_dnat_local` expected a refusal in that run; run 51688354305 accepted it without the override, and ran `lockout_simulator_dnat_no_listener`'s three verdicts |
+
+## Issue #68: boot restore, enable/disable and status (unit fakes; KVM run 51643647738)
+
+The `cargo` rows exercise no reboot, service manager or live firewall: they come
+from fakes, a temporary directory and the embedded unit files. The cases that
+need a booted guest are `vps-host` scenarios
+([#69](https://github.com/psousaj/manyfw/issues/69)); they passed in
+[run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d` and again in
+[run 51688354305](#run-51688354305-0a5bf24-passed) on `0a5bf24`, in disposable
+KVM guests only, not on a real host.
+
+| Scenario | Status | Evidence |
+| --- | --- | --- |
+| Boot restore: exclusive create of the confirmed table, refusals, pending transaction left to recovery, Apply that never mutated failed first, held lock | Passed | `cargo test -p manyfw --locked --offline boot_restore` |
+| Beside firewalld under systemd the restore waits for `RUNNING` or `FAILED` before admission (30 s in all) and otherwise refuses without mutating; a unit `deactivating` or with a job pending is looked at until it settles and refuses at the deadline, naming the state seen; one seen up or starting that then stops refuses, job pending or not; one first seen stopping, or down with a job pending, that ends down is left out; an answer without the `ActiveState` and `Job` lines refuses; no query with a pending transaction, without firewalld or under OpenRC; `status` grades the refusal; old records stay readable. Fake `systemctl`/`busctl`. **Run 51693426249 covered** only the wait that ends in `RUNNING`; run 51720893851 repeated it with the `Job` line required. **Neither covered** a stopping, restarting, `FAILED` or silent firewalld, the refusal of one that stops or the deadline text | Passed | `cargo test -p manyfw --locked --offline boot_restore`; `... a_bounded_query`; `... unreported_firewalld`; KVM run 51693426249: `manager_coexistence_survives_reboot` (`waited_ms` 173, restored), `manager_changed_after_apply` (205, refused); KVM run 51720893851: the same (289 and 299) |
+| Confirmation order whatever the clock and file times say, earlier builds' records, altered or repeated numbers | Passed | `cargo test -p manyfw-core --locked --offline transaction::tests::boot` |
+| Interrupted `Preflight`/`Checkpoint` records: failed only with the lock free; later states untouched | Passed | `cargo test -p manyfw-core --locked --offline transaction::tests::boot` |
+| `enable`/`disable` steps, ownership of unit files, symlinks, the lock wait, the owned-table delete | Passed | `cargo test -p manyfw --locked --offline service`; `cargo test -p manyfw --locked --offline host_state` |
+| `status` items and grading, including supervisor, `docker:` re-plan, evidence gaps and a superseded refused boot | Passed | `cargo test -p manyfw --locked --offline status` |
+| Damaged confirmation stamps: superseded only by a later confirmation that saw them; repaired record; equal sequences; exhausted sequence | Passed | `cargo test -p manyfw-core --locked --offline transaction::tests::boot` |
+| `enable` exits non-zero with `restore_blocker`, holds the lock from the pending check; `status` names the blocker and a not-enabled supervisor | Passed | `cargo test -p manyfw --locked --offline service`; `cargo test -p manyfw --locked --offline status`; `cargo test -p manyfw --locked --offline restore_order` |
+| Every refusal the recovery storage decides (orphaned arm, order, missing fingerprint or checkpoint, other semantics, missing, truncated or altered artifact) is named by the verdict `enable` and `status` share with the boot restore, word for word and writing nothing; fresh storage and a superseded damaged record block nothing | Passed | `cargo test -p manyfw --locked --offline boot_restore`; `cargo test -p manyfw-core --locked --offline read_only_load` |
+| Each blocker makes `enable` report `enabled_restore_blocked` (the process exits 1, run as a child against a fake host) and `status` degraded | Passed | `cargo test -p manyfw --locked --offline ends_the_process`; `cargo test -p manyfw --locked --offline boot_restore_refusal` |
+| Malformed or mismatched arms of finished transactions do not block the restore, one that cannot be read refuses; the atomic writer survives leftovers and removes its own | Passed | `cargo test -p manyfw --locked --offline boot_restore` |
+| A finished transaction's arm is kept until its record is synced; one that matches its record blocks nothing while kept | Passed | `cargo test -p manyfw --locked --offline arm_is_kept`; `cargo test -p manyfw --locked --offline kept_arm` |
+| A repeated `confirm` syncs before reporting success; a stamped record that is not `Confirmed` leaves the order unknown until a later confirmation names it | Passed | `cargo test -p manyfw-core --locked --offline transaction::tests::boot` |
+| The recovery worker's own pass fails unstarted records with a free lock only | Passed | `cargo test -p manyfw --locked --offline recovery_worker_pass` |
+| Unit and OpenRC script contents and ordering | Passed | `cargo test -p manyfw --locked --offline --test packaging_units` |
+| An unreadable or malformed recovery arm rolls back its own transaction and not the worker; another pending one is still rolled back; an arm removed since it was listed does nothing | Passed | `cargo test -p manyfw --locked --offline unreadable_recovery_arm` |
+| The recovery supervisor is restarted without a limit (`StartLimitIntervalSec=0`, OpenRC `respawn_max=0`) | Passed | `cargo test -p manyfw --locked --offline restarted_without_a_limit` |
+| `enable` promises no restore with nothing confirmed, and only usable stored records otherwise | Passed | `cargo test -p manyfw --locked --offline next_boot_can_restore` |
+| A record others can read is restored and named by `status`, keeping its mode on read-only paths; one others can write is refused by the verdict and the boot restore | Passed | `cargo test -p manyfw --locked --offline by_others`; `... loose_record_modes`; `... without_repairing_permissions` |
+| The supervisor probe drops only the child's stdout | Passed | `cargo test -p manyfw --locked --offline supervisor_probe` |
+| An rtnetlink dump receive that times out is an interrupted dump (retried, then a failure) | Passed | `cargo test -p manyfw-linux --locked --offline times_out` |
+| `enable` reports `restore_ordering_cycle` (exit 1) for a cycle naming the restore or the supervisor, in systemd 255's and 259's forms, including their jobs deleted along with the cycle's deleted job; such a job deleted for anything else, or to resolve conflicting jobs, reports `restore_job_dropped` (exit 1); docker-sync and foreign cycles only note it after bounded repeats, counting computed runs, and earlier runs' notes are kept beside a blocker; a later run that fails is named; a missing, slow, signalled or oversized `systemd-analyze`, or one that shows no computed transaction, only notes it, as does a `UnitPath` that cannot be read, is unusable or lacks `/run/systemd/generator`; a transaction without the restore or the supervisor notes that it will not (every run) or may not (some) run; without the restore the last note promises none; `verify` gets the `UnitPath` directories with no trailing colon; both commands inherit no `SYSTEMD_*` variable or `DBUS_SYSTEM_BUS_ADDRESS` and start in `/`; OpenRC runs none. Injected output. Runs 51683574382 and 51688354305 (systemd 255) showed `enable` missing the stock image's cycles. **Run 51693426249 covered** a `restore_ordering_cycle` report on the stock firewalld image, as root on 255, with the search path from `systemd-analyze unit-paths`. **Run 51720893851 covered** the same with the `UnitPath` source. **Neither covered** `restore_job_dropped`, the absence of either unit, the could-not-run paths or a failed later run | Passed | `cargo test -p manyfw --locked --offline service::`; KVM run 51693426249: `manager_stock_image_foreign_cycle` (the earlier path source); KVM run 51720893851: the same (`UnitPath`) |
+| `docker:` source re-correlation proof: unchanged network at a new ifindex (IPv4, IPv6-only, dual-stack); refused for another ID, driver, bridge or subnets, a non-bridge link, a missing or duplicated gateway, incomplete observation, a default `bridge` with another ID; the new index then authoritative; missing evidence told from a mismatch | Passed | `cargo test -p manyfw-core --locked --offline docker_source` |
+| After a reboot a dual-stack network the plan uses in one family (IPv4 or IPv6) is proven; a changed subnet of that family, or a gateway of either off the bridge, refuses | Passed | `cargo test -p manyfw-core --locked --offline used_by_one_family` |
+| A network whose ID or list was not observed is a gap to the same-boot check, as to the proof; a mismatch elsewhere stays one | Passed | `cargo test -p manyfw-core --locked --offline unobserved_network` |
+| A proven but unrecorded re-correlation is `unknown` to `status` and `forward-check`; a refused stored entry is never erased by another proof | Passed | `cargo test -p manyfw --locked --offline has_not_recorded`; `cargo test -p manyfw --locked --offline never_erased` |
+| Recovery arm read errors wait for the confirmation deadline (also without a clock), malformed content does not; a rollback failure with a bad arm is reported once; a failed lookup is not a missing arm; a failed acknowledgement neither ends the pass nor blocks its retry | Passed | `cargo test -p manyfw --locked --offline arm_`; `cargo test -p manyfw --locked --offline failed_acknowledgement` |
+| Boot of the Apply recorded by `confirm`; correlation record digest, ownership, mode, hard link and symlink refusals | Passed | `cargo test -p manyfw-core --locked --offline transaction` |
+| docker-sync refills after a reboot and records first, idempotent; same-boot change, record of an earlier build, pending Apply, doubt, empty boot ID, unwritable or tampered record, entry disagreeing with the plan, damaged newer confirmation admit nothing; a deleted record keeps the accepted link while the watcher runs (a restarted one proves anew); a second network proven later | Passed | `cargo test -p manyfw --locked --offline docker_sync` |
+| `forward-check` exemption and source networks under the same rule; unreadable evidence `unknown`, mismatch drift; `status` grading and detail | Passed | `cargo test -p manyfw --locked --offline reboot`; `cargo test -p manyfw --locked --offline status` |
+| Reboot restore on Ubuntu 24.04, Debian 13 and Alpine | Passed | KVM run 51643647738: `boot_restore_after_reboot` (Ubuntu 24.04, Debian 13, Alpine; Debian 13 by the documented `docker0` branch), `boot_input_destination_cidr_after_reboot` (Ubuntu 24.04) |
+| Ordering against nftables, netfilter-persistent, iptables, UFW and firewalld services at boot | Passed | KVM run 51643647738: `boot_ordering_no_cycle` (nftables) and `manager_boot_ordering_without_policy` (netfilter-persistent, UFW, firewalld, with no confirmed policy; harness stand-in units in place of the `iptables.service` and `ip6tables.service` aliases that Ubuntu's netfilter-persistent package creates, so real units of those names are not covered). It shows unit order only: for firewalld that is not the order of its rules (run 51683574382); run 51688354305 ran the restore's wait for `RUNNING` |
+| Restore unit capabilities with iptables-nft and iptables-legacy | Passed | KVM run 51643647738: `boot_restore_iptables_capabilities` |
+| Reboot with Docker in both firewall modes, `docker:` sources and changed bridge ifindex | Passed | KVM run 51643647738: `docker_published_allow_after_reboot` and `docker_source_refilled_after_reboot` (iptables and nftables modes), `docker_forward_default_after_reboot` (iptables and nftables modes), `docker_source_replan_after_recreate` (iptables mode only in that run; native nftables and Debian 13 passed in run 51688354305) |
+| Reboot with NAT entries and changed host addresses | Passed | KVM run 51643647738: `boot_nat_restore_after_reboot`, `boot_nat_restore_after_address_change`; `boot_status_after_address_change` grades a changed address without a reboot |
+| Reboot during preflight, checkpoint and a pending confirmation | Passed | KVM run 51643647738: `boot_unstarted_apply_does_not_block_restore` (Apply killed before its first change, then reboot), `boot_pending_reboot_recovery` |
+| Boot refusals leave the host as found | Passed | KVM run 51643647738: `boot_refusal_foreign_table`, `boot_refusal_damaged_artifact` |
+| `enable`/`disable` lifecycle on systemd and OpenRC; ruleset unchanged across `enable` | Passed | KVM run 51643647738: `boot_enable_is_read_only`, `boot_disable_removes_only_manyfw` |
+
+## Issue #69: VPS-like host suite (`vps-host`)
+
+**Accepted run: [run 51720893851](#run-51720893851-5b307e3-passed) on
+`5b307e3`**, the last commit that changes code: fourteen shards, 133 scenario
+records, all `Passed`. It repeated every scenario of
+[run 51688354305](#run-51688354305-0a5bf24-passed) and
+[run 51693426249](#run-51693426249-bc0e849-passed), which most `Passed` rows
+below cite. A run covers its own commit only, in KVM guests only. The earlier passed runs are 51635156964
+(`1925010`) and [run 51643647738](#run-51643647738-c95d87d-passed) on `c95d87d`.
+Runs [51608494230](#run-51608494230-611b47c-gate-failed),
+[51624455707](#run-51624455707-82b23b4-gate-failed),
+[51630276585](#run-51630276585-c2ef7d9-gate-failed) and
+[51683574382](#run-51683574382-4380d0b-gate-failed) failed the gate. The offline
+tests exercise only the plan, the records, the validator and the harness's
+helpers against stand-ins.
+
+Each shard runs on its own fresh guest built from a pinned image with
+cloud-init, one NIC and SSH-only management through a forwarded port. ManyFW is
+installed as `/usr/bin/manyfw` and set up with `manyfw enable`; the harness
+removes its guest marker before the first scenario. The plan is
+`tests/integration/kvm/lib/vps_host_shards.py`; the images are pinned in
+`tests/integration/kvm/lib/images.env`. The Debian 13 image (kernel 6.12) is
+`debian-13-genericcloud-amd64-20261217-2695.qcow2` from
+`https://cloud.debian.org/images/cloud/trixie/20261217-2695/`, verified against
+its pinned SHA-512 before every use.
+
+| Shard | Guest and contents |
+| --- | --- |
+| `core` | Ubuntu 24.04, no foreign manager: remote-management lockout (#67), DHCPv6 under a deny default, the nft version gate, a killed confirm |
+| `boot` | Ubuntu 24.04, no foreign manager: boot restore, lifecycle, status (#68), a destination-CIDR allow on INPUT across a reboot |
+| `console` | Ubuntu 24.04 with a virtio console added: `confirm --console` on `ttyS0`, `tty1` and `hvc0`, refused over SSH and under `sudo` `use_pty` |
+| `nat` | Ubuntu 24.04, no foreign manager: the lockout simulator against real connections (v2 and v1), NAT entries across reboots |
+| `docker` | Ubuntu 24.04 with Docker Engine (iptables backend): published ports and FORWARD default deny, `docker:` sources (reboot, recreate, readdress, reuse, Docker stopped), docker-sync |
+| `docker-nft` | Ubuntu 24.04 with Docker Engine's native nftables backend: published port and FORWARD default deny across a reboot, `docker:` sources (reboot, recreate, readdress, reuse, Docker stopped), `enable`/`disable` |
+| `debian` | Debian 13 with Docker Engine: core lifecycle, kernel and nft versions, an IPv6 default route through a nexthop object, docker-sync's `create element`; then Docker switched to its native nftables backend for the `docker:` source recreate, readdress, reuse and Docker-stopped scenarios |
+| `ufw` | Ubuntu 24.04 with UFW enabled, SSH and TCP 18080 allowed: lifecycle and boot ordering with no confirmed policy, then one-step Apply beside UFW's INPUT chain, its refusals, a later change of its rules and `disable` |
+| `firewalld` | Ubuntu 24.04 with firewalld (SSH and TCP 18080 in the public zone), cloud-init disabled for later boots: the same; then the stock image, cloud-init enabled again, with its own ordering cycle |
+| `persistent` | Ubuntu 24.04 with netfilter-persistent, saved INPUT rules (ACCEPT TCP 18080, DROP TCP 18081) and stand-in `iptables.service`/`ip6tables.service`: the same, with an IPv6 allow recorded and not judged |
+| `iptables-services` | AlmaLinux 10.2 (dated vault image `AlmaLinux-10-GenericCloud-10.2-20261109.0`, pinned SHA-256), SELinux enforcing (asserted), the distribution's own `iptables.service`/`ip6tables.service` from `iptables-nft-services` with the `persistent` shard's saved IPv4 rules and none for IPv6: `enable`, Apply beside them, a reboot, `disable` |
+| `fail2ban` | Ubuntu 24.04 with its own `fail2ban` package and sshd jail, no other manager: the distribution's ban action, then `iptables-multiport`, with real rules (below) |
+| `openrc` | Alpine/OpenRC, no foreign manager and no iptables frontend (asserted): lifecycle, lockout (the v1 simulator pair included) and reboot |
+| `openrc-nat` | The same guest: the simulator against real connections for a `redirect` that keeps the port, one that moves it, and a `dnat` of SSH to another local address. Its own shard because `openrc` has no deadline room left |
+
+Every scenario writes one record, `records/<scenario>.json`, with the checks
+that held and the SHA-256 of the foreign firewall state (everything but
+`inet manyfw`) before and after it. A scenario is `Passed` only with at least
+one check and identical foreign state; across a reboot the order of rules
+within a chain is not compared. `evidence/issue69-acceptance.py` accepts the
+suite only with every shard from one clean commit, one binary per target and
+each guest destroyed. Every scenario is required. The one exception:
+`lockout_dhcpv6_under_deny` may be `NotApplicable` only when the guest's
+repositories offer no `dnsmasq-base` or `isc-dhcp-client` package, and the
+validator accepts no other recorded reason. Each shard also records
+the guest's routes, nexthops, rules, addresses and `manyfw discover` output
+after provisioning and after each failed scenario, which gates nothing.
+
+On a host where another manager owns an INPUT base chain (UFW, firewalld,
+netfilter-persistent with saved rules), one-step Apply stands beside it only on
+the conditions of the [security model](SECURITY.md) and the
+[CLI contract](SPECIFICATION.md#cli-contract) (owner decision, 2026-12-24,
+ADR-0007): the `manager_*` scenarios cover ADR-0007 section 6's UFW and
+firewalld variants as **coexistence**; they passed in
+[run 51688354305](#run-51688354305-0a5bf24-passed). The harness source's SSH is
+accepted by every manager, and each accepts TCP 18080, which no policy here
+allows, and drops TCP 18081. Probes of 18080 come from the client namespace.
+
+| Scenario | What it requires |
+| --- | --- |
+| `manager_apply_beside_manager` | 18080 reachable before Apply; the dry run `would_apply` with the notice naming the manager and saying a deny default closes its ports, and Apply prints it as `warning:`; confirm over a new connection; then 18080 dropped, SSH accepted, the manager's rules unchanged, `status` `healthy` |
+| `manager_coexistence_survives_reboot` | the same Apply, then a reboot: the restore `restored` the same table after the manager, no ordering cycle of ManyFW's, 18080 still dropped, SSH accepted, `healthy` |
+| `manager_shadowed_allow_refused` | an allow of 18081 refused (dry run and Apply) as `conflicts with` or `may conflict with`, with no ownership reason; no transaction, record or table, ruleset byte-identical |
+| `manager_unread_rule_refused` | a rule with xtables `recent`, added through the manager (`ufw limit 2222/tcp`, a firewalld direct rule, an iptables rule saved by netfilter-persistent): refused with `statements this analysis cannot read`, nothing changed; removed, the policy applies |
+| `manager_changed_after_apply` | with a confirmed policy, the same rule added: `status` `degraded` with `conflicts: refused`; after a reboot the restore `refused`, no ManyFW table, the manager active with the rules it had; removed, Apply and confirm return `healthy` |
+| `manager_ipv6_allow_refused` (ufw, firewalld) | the SSH allow plus an IPv6 SSH allow refused as a (possible) conflict; the diagnostic is recorded |
+| `manager_ipv6_allow_observed` (persistent) | the same policy's dry run: the outcome is recorded and not judged (the product did not test it), and nothing changes |
+| `manager_disable_after_coexistence` | `disable` removes only ManyFW's units and table: the ruleset is byte-identical to the one before Apply and 18080 is reachable again |
+
+The other `manager_*` scenarios apply nothing: `enable`
+leaves the ruleset byte-identical; after a reboot the restore runs after the manager, finds no
+confirmed plan (`status` says `no_confirmed_plan`) and leaves the ruleset as it
+was before `enable`; `disable` removes only ManyFW's units.
+
+The `fail2ban` shard loads the distribution's sshd jail and bans the
+documentation address `203.0.113.9`; the harness's source is in the jail's
+`ignoreip`. `fail2ban_default_action` keeps the distribution's ban action,
+whatever it is, and `fail2ban_iptables_action` sets `iptables-multiport`. Both
+start from a confirmed allow of SSH from the harness source, start fail2ban,
+and then take the same phases: before any ban, banned, after a reboot with a
+remembered ban, after `unbanip`, and after a ban of 15 s expired. Every phase
+saves the real ruleset (`nft -s`, `nft --json`, `iptables-save`, jail status)
+and dry-runs two policies: an SSH allow from `0.0.0.0/0` and one from the
+harness source only.
+
+| Gated, from the [security model](SECURITY.md) | Recorded and not judged |
+| --- | --- |
+| before a ban: with no foreign INPUT base chain, both allows would apply | whether fail2ban has a chain before any ban; the jail's default action and version |
+| banned: the allow from anywhere is refused (dry run and Apply), nothing written | what the allow from the harness source alone gets, banned, after `unbanip` and after expiry |
+| every dry run either would apply, naming the foreign chain when there is one, or is refused as a (possible) conflict or an unread statement, and writes nothing | what the allow from anywhere gets after `unbanip` and after expiry (whether an empty set or chain still refuses) |
+| `status` agrees with the confirmed policy's dry run: `conflicts: refused` and `degraded`, or `conflicts: clear` | the boot restore's outcome (`restored` or `refused`), its start time against fail2ban's, and whether the ban came back |
+| Apply and `disable` leave fail2ban's rules unchanged; the harness source can always open a new SSH connection | |
+
+`manager_boot_ordering_without_policy`, `manager_coexistence_survives_reboot`
+and the other boot-order checks compare unit times. `ufw.service` and
+`netfilter-persistent.service` are oneshot units, active once their rules are
+loaded. `firewalld.service` is `Type=dbus`: it is active once firewalld has its
+bus name, which it takes before loading its rules, so for firewalld unit order
+does **not** show that the rules preceded the restore. The coexistence and
+changed-rules scenarios keep the journals of the restore and the manager of that
+boot (`*-restore-order.txt`) and judge nothing from them; the refusal of
+`manager_changed_after_apply` is what shows that the restore saw the whole
+ruleset.
+
+The unread rule of netfilter-persistent is removed by its position in
+`iptables -S` and `ip6tables -S`, every copy, then saved.
+
+`boot_ordering_no_cycle` and `manager_boot_ordering_without_policy` reboot once
+with everything installed and no ManyFW unit, before `enable`, and keep that
+boot's journal. After the next boot, an ordering-cycle line naming a `manyfw-`
+unit fails the scenario, and so does a cycle whose member jobs or deleted jobs
+differ from every cycle of the earlier boot (`lib/ordering-cycles.py`). A cycle
+that was there before is recorded in the scenario's details. Any cycle that
+`systemd-analyze verify` reports fails as before. OpenRC has no such comparison:
+any dependency cycle in `rc.log` fails.
+
+The stock Ubuntu 24.04 cloud image with firewalld has an ordering cycle of its
+own, broken by deleting a job that varies by boot. The `firewalld` shard
+therefore disables cloud-init after provisioning (`/etc/cloud/cloud-init.disabled`),
+reboots, and fails provisioning if that boot logs any cycle or does not start
+firewalld; `manager_boot_ordering_without_policy` requires the same of its
+earlier boot. The last scenario, `manager_stock_image_foreign_cycle`, enables
+cloud-init again and reboots after `enable`: if systemd deleted
+`manyfw-restore.service`, `status` must say `boot_restore: not_run_this_boot`;
+otherwise the restore must have run and found nothing. The image's ordering
+graph has that cycle at every boot, so the scenario judges `enable` against it
+and not against the job systemd happens to delete. The boot before `enable` must
+log an ordering cycle; one that does not is a changed test bed
+(`stock_image_has_no_cycle`) and fails. `enable` must then say one of two
+things: `restore_ordering_cycle` (exit 1, status `enabled_restore_blocked`, the
+units installed and enabled, members naming a ManyFW unit and at least one of
+`cloud-init.service`, `dbus.service`, `firewalld.service`, `network-pre.target`,
+`sysinit.target`, `systemd-networkd-wait-online.service` and
+`systemd-networkd.service`); or a cycle between other units (exit 0). Its check
+works on this image (run 51693426249), so one that could not run fails as
+`enable_check_could_not_run`, and `restore_job_dropped` fails by that name as a
+finding. Exit 0 with neither of the two answers fails as
+`enable_missed_cycle`, whatever the next boot logs. When the next boot logs a
+cycle in which `manyfw-restore.service` or `manyfw-recovery.service` is a member,
+the search start or the deleted job, a cycle between other units is not enough,
+and a reported cycle must share that ManyFW unit and another unit with it. A
+report followed by a boot with no such cycle passes and is recorded as
+`enable_reported_cycle_boot_had_none`. The note that the boot transaction does
+not include `manyfw-restore.service` is recorded and is neither of the two. The
+scenario also records the cycle
+lines, what `systemctl show` answers for firewalld's `ActiveState` and `Job` and
+for `UnitPath` (raw, gating nothing; the shard records the same after
+provisioning), which branch ran and whether firewalld started. With no confirmed policy
+the overall status is `no_confirmed_plan` in both branches, so only the
+`boot_restore` item tells them apart.
+
+`boot_encapsulated_route` adds a foreign INPUT drop for `198.51.100.5` port 22
+beside a confirmed SSH allow (`status` must stay `healthy`: this host does not
+hold that address), then `ip route add 198.51.100.0/24 encap ip` through an
+external-mode VXLAN device of its own. `status` must then say `conflicts:
+unknown`, naming the prefix as one that cannot be told, and `unknown` overall.
+With the drop removed and the route kept, the dry run and Apply must be refused
+by the planner (`host routes observation is incomplete or unavailable`, naming
+the prefix) with nothing changed; what `status` says then is recorded. With the
+route removed `status` must be `healthy` and the dry run `would_apply`. The
+route never covers the harness's address. A `dnat` target or a destination
+network in the prefix, an encapsulated default route, `seg6` and MPLS
+encapsulation, and a boot with such a route are not exercised.
+
+`boot_restore_after_reboot` requires a `healthy` status after the reboot. One
+exception, in a Docker guest: `docker0` has another ifindex than when the plan
+was made, and the only item not good is `docker_publications: drifted`, naming
+`docker0` and both indexes, with a FORWARD default deny. The scenario then also
+requires real probes (a new SSH connection accepted, another client dropped)
+and that a new plan, Apply and confirm return `status` to `healthy`, and records
+which branch ran. The Ubuntu Docker shards do not observe this limit, for want
+of an assertion, not of the condition:
+`docker_forward_default_after_reboot` reads no `status` after its reboot, the
+`docker_source_*` policies have no FORWARD default, and those shards do not run
+`boot_restore_after_reboot`. `boot_ordering_no_cycle` on `debian` asserts
+`healthy` under a FORWARD default and passed: its plan is made on a boot that
+already gave `docker0` the index every later boot gives it.
+
+`debian_kernel_and_nft_versions` also fails unless the IPv6 default route
+carries a nexthop ID (`nhid`), so the shard keeps covering that host shape. The
+guest session fails when `manyfw apply` writes anything but one JSON document to
+stdout.
+
+The `docker_source_*` scenarios record, without gating on it, whether Docker's
+default `bridge` network keeps its ID across a daemon restart and a reboot.
+They use a policy with no FORWARD default deny: with one, an exempted
+non-source bridge whose ifindex changed keeps `status` degraded until a new
+plan.
+
+`lockout_dhcpv6_under_deny` needs nothing from the outer network. A network
+namespace on a veth pair is the upstream link: `dnsmasq` serves stateful DHCPv6
+there and `dhclient -6` on the host end runs Solicit to Reply, so the server
+answers from a link-local address, udp/547 to udp/546. With no ManyFW table the
+exchange must complete and four probe datagrams from the namespace must arrive
+(a test bed that does not work fails the scenario). Under a confirmed deny
+default with no DHCPv6 rule in the policy, the table must hold exactly
+`ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept`, a new exchange must
+complete, and of the probes only the link-local 547 to 546 one may arrive:
+another destination port, another source port and a global source are dropped.
+Ubuntu's `dhclient` script flushes the permanent global addresses of its
+interface before an exchange, so the global destination is added for the probes
+and removed after them. Each probe requires that destination to be usable, the
+receiver to be listening and the namespace to resolve the address anew; a bed
+that fails one says `test bed`, and only a datagram's verdict is judged of the
+product. The namespace, the veth pair and the lease files are then removed. It covers
+DHCPv6 replies on a test link, not SLAAC, prefix delegation, a renewal by the
+image's own network manager, or an Alpine or Debian guest.
+
+`docker_source_dualstack_refilled_after_reboot` gives the source network an
+IPv4 and an IPv6 subnet, under the same IPv4-only rules, and reboots with a
+shifted bridge ifindex: docker-sync must refill the set with the IPv4 address,
+`status` must name the re-correlation and be `healthy`, and the confirmed
+transaction must still be the one made before the reboot. The sets' elements
+are recorded. It does not cover a rule that uses IPv6, a changed subnet, or the
+native nftables backend.
+
+`docker_source_readdress_and_reuse` removes the source container, waits for its
+address to expire, then starts another container (not a source) at that address
+and recreates the source at another one. The old address must stay out of the set
+for 40 s (longer than a lease) and be denied, the new one admitted. The reuse
+comes after the expiry on purpose: SECURITY documents that an address taken
+within a lease is admitted.
+
+`docker_source_daemon_stop` stops `docker.socket` and `docker.service` with
+Docker's `live-restore` on (restored by the scenario's cleanup), so the source
+container keeps running. As SPECIFICATION and SECURITY document, docker-sync
+renews and deletes nothing: the sets must empty on their own, the container must
+then be denied by a drop, `status` must report `docker_sync: unknown` and overall
+`unknown` with a non-zero exit, and docker-sync must stay active. With Docker
+started again the sets are filled, the container is admitted and `status` is
+`healthy`. It does not measure the lease (production-recovery's
+`v2_docker_source_service_kill_expires` does).
+
+`docker_sync_busy_collection` and `debian_docker_source_create_element` read
+docker-sync's journal only from a cursor taken before the scenario's own Apply:
+the journal of the boot also holds earlier scenarios', and the collections made
+while their cleanup restarted Docker. The 3000 ms margin is unchanged.
+
+`debian_docker_nftables_backend` removes ManyFW and the containers, switches the
+Debian guest's Docker to the native nftables backend with a reboot and requires
+Docker's `docker-bridges` table; the three `docker_source_*` scenarios after it
+run on that backend.
+
+`docker_forward_default_after_reboot` allows one of two published ports under
+the FORWARD default deny and, before and after a reboot, requires the allowed
+one to answer the client namespace, the other one not to, and container egress
+and container-to-container traffic to work. `lockout_simulator_v1_pair`
+applies a plan that keeps a management peer and one that cuts it: the dry run's
+verdict must equal what a new connection from that peer gets, the cutting plan
+must be refused without `--allow-management-change`, and with it a verdict
+counts only while the drop rule stays listed.
+
+`lockout_simulator_dnat_local` dnats SSH to another address this host holds.
+The simulator reads the listening sockets and SSH listens on the wildcard, so
+the dry run must judge a new connection accepted and say nothing `not known`,
+Apply must succeed without the override, and a new connection to the dialled
+address must be accepted and confirm the transaction.
+
+`lockout_simulator_dnat_no_listener` needs an address with no listener, which
+the system's SSH (listening everywhere) does not leave on port 22. It starts a
+second sshd on 198.18.51.1:2200 alone and leaves the system's SSH untouched.
+The client's connections to it are dnatted to the guest's primary address, port
+2200. As in `dnat_local`, the NAT policy has no allow for that traffic: the
+derived accept admits it, and the planner refuses an allow of `host:self` beside
+its own `dnat` as a conflict. The control, with an allow and no NAT entry, must
+be judged accepted. With the NAT entry the dry run must be refused with
+`nothing listens on <address>:2200`, and Apply without the override refused with
+no transaction, record, table or ruleset change. With a listener of its own on
+that address the dry run must still refuse (`a different listening socket than
+the one serving 198.18.51.1:2200 may answer on <address>:2200`). With the second
+sshd restarted on the one wildcard socket `0.0.0.0:2200`, which serves both
+addresses, the same plan must be judged accepted. The override and the delivered
+connection are not exercised.
+
+`manyfw enable` samples `systemd-analyze verify default.target` for a boot
+ordering cycle through ManyFW's units (#68). Every systemd guest's `enable` in
+this suite, the stock-image scenario apart, must report neither
+`restore_ordering_cycle` nor `restore_job_dropped`, no note that the boot
+transaction does not include `manyfw-restore.service`, and no check that could
+not run; a cycle between other units is recorded in the scenario's details.
+OpenRC has no such check.
+
+The worst-case sum of confirmation deadlines (every Apply's `--timeout`) stays
+under 30 minutes in every shard, within the 60-minute job limit: `core` 29.5,
+`boot` 26.5, `nat` 25, `openrc` 23.75, `debian` 21.75, `console` 17.5, `docker`
+17, `docker-nft` 13.5, `ufw` and `firewalld` 12, `fail2ban` 14,
+`persistent` 11, `openrc-nat` 10.5, and `iptables-services` 4.5.
+
+| Scenario | Shards | Status | Evidence |
+| --- | --- | --- | --- |
+| `boot_disable_removes_only_manyfw` | boot, console, nat, docker, docker-nft, debian, fail2ban, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `fail2ban` and `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
+| `boot_enable_is_read_only` | boot, console, nat, docker, docker-nft, debian, fail2ban, openrc, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `fail2ban` and `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
+| `boot_encapsulated_route` | boot | Passed | [run 51720893851](#run-51720893851-5b307e3-passed): record `Passed` |
+| `boot_input_destination_cidr_after_reboot` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `boot_nat_restore_after_address_change` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `boot_nat_restore_after_reboot` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `boot_ordering_no_cycle` | boot, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `boot_pending_reboot_recovery` | boot, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `boot_refusal_damaged_artifact` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `boot_refusal_foreign_table` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `boot_restore_after_reboot` | boot, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `debian` by the `docker_publications: drifted` branch |
+| `boot_restore_iptables_capabilities` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `boot_status_after_address_change` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `boot_status_after_flush` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `boot_unstarted_apply_does_not_block_restore` | boot | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `debian_docker_nftables_backend` | debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `debian_docker_source_create_element` | debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `debian_kernel_and_nft_versions` | debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `docker_forward_default_after_reboot` | docker, docker-nft | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `docker_published_allow_after_reboot` | docker, docker-nft | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `docker_source_daemon_stop` | docker, docker-nft, debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `docker_source_dualstack_refilled_after_reboot` | docker | Passed | [run 51720893851](#run-51720893851-5b307e3-passed): record `Passed` |
+| `docker_source_readdress_and_reuse` | docker, docker-nft, debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `docker_source_refilled_after_reboot` | docker, docker-nft | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `docker_source_replan_after_recreate` | docker, docker-nft, debian | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `docker_sync_busy_collection` | docker | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `fail2ban_default_action` | fail2ban | Passed | [run 51720893851](#run-51720893851-5b307e3-passed): record `Passed` |
+| `fail2ban_iptables_action` | fail2ban | Passed | [run 51720893851](#run-51720893851-5b307e3-passed): record `Passed` |
+| `lockout_confirm_controlmaster_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_confirm_local_hop_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_confirm_new_connection` | core, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `lockout_confirm_same_session_refused` | core, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `lockout_confirm_screen_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_confirm_sigkill_keeps_pending` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_confirm_tmux_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_console_hvc_confirm` | console | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_console_over_ssh_refused` | console | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_console_serial_confirm` | console | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_console_tty1_confirm` | console | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_dhcpv6_under_deny` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed`; not `NotApplicable`: the exchange completed under the deny default |
+| `lockout_dropbear_detection` | openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_ipv6_management` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_management_detected_through_sudo` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_nft_older_than_minimum_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_override_old_session_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_plan_cut_refused` | core, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `lockout_simulator_dnat_diverted` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_simulator_dnat_local` | nat, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed`; accepted without the override; on `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
+| `lockout_simulator_dnat_no_listener` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_simulator_multihomed` | nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_simulator_redirect_port_kept` | nat, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed`; on `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
+| `lockout_simulator_redirect_port_moved` | nat, openrc-nat | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed`; on `openrc-nat`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
+| `lockout_simulator_v1_pair` | nat, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `lockout_snapshot_failure_rolls_back` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_tampered_snapshot_refused` | core | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed` |
+| `lockout_timeout_rollback_restores_ssh` | core, debian, openrc | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `manager_apply_beside_manager` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `iptables-services`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
+| `manager_changed_after_apply` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `manager_coexistence_survives_reboot` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; beside firewalld the restore waited for `RUNNING`; on `iptables-services`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
+| `manager_disable_after_coexistence` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `iptables-services`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
+| `manager_ipv6_allow_observed` | persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): record `Passed`; observed: the dry run says `would_apply` (no saved IPv6 rules) |
+| `manager_ipv6_allow_refused` | ufw, firewalld | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `manager_shadowed_allow_refused` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `manager_unread_rule_refused` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `manager_boot_ordering_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `manager_disable_without_policy` | ufw, firewalld, persistent | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed` |
+| `manager_enable_without_policy` | ufw, firewalld, persistent, iptables-services | Passed | [run 51688354305](#run-51688354305-0a5bf24-passed): every listed shard's record is `Passed`; on `iptables-services`, added after it: [run 51720893851](#run-51720893851-5b307e3-passed) |
+| `manager_stock_image_foreign_cycle` | firewalld | Passed | [run 51693426249](#run-51693426249-bc0e849-passed), under the gate that requires `enable` to report the cycle: `restore_ordering_cycle`, exit 1. Its pass in run 51688354305 was under an older gate and proved nothing about the report |
+
+Not covered by this suite, and still open:
+
+- The lockout simulator on OpenRC beyond the v1 pair and `openrc-nat`'s three
+  cases, which have no result yet: the multi-homed, diverted-`dnat` and
+  no-listener cases run on Ubuntu only.
+- The netfilter-persistent aliases as booted: on Ubuntu 24.04 they are its own
+  unit, and the `persistent` shard replaces them with stand-ins.
+- Real `iptables.service`/`ip6tables.service` beyond `iptables-services`'s four
+  scenarios, and with no result yet: the package's default rules (a catch-all
+  REJECT, `-m state`), saved IPv6 rules, refusals, a later change of the rules,
+  RHEL 9 and other RHEL-family distributions.
+- Beside UFW, firewalld or netfilter-persistent: a rollback at the deadline, a
+  lockout refusal and Docker beside those managers are not covered, nor are an
+  early (at or before -300) foreign chain, a change between planning and Apply,
+  a firewalld that does not reach `RUNNING`, or a restart of the manager after
+  the restore (unit evidence only, where there is any).
+- fail2ban with another firewall manager or with Docker, its `allports` and
+  other ban actions, bans of IPv6 addresses, and a policy that allows a port no
+  jail watches.
+- netfilter-persistent with saved IPv6 rules: the guest saves none, so its IPv6
+  observation says nothing of a host that has them.
+- A published port and the FORWARD default on Debian's native nftables backend.
+- A `dnat` to an address with no listener is judged on a second sshd's port
+  2200 only, not on the system's SSH port 22, and without the override.
+- `enable`'s boot ordering cycle report, on any guest: it is unit evidence only.
+  In runs 51683574382 and 51688354305 `enable` reported nothing on the stock
+  image, whose ordering graph has a cycle at every boot.
+- The other new rule shapes of ADR-0007 section 6 are production-recovery and
+  packet-verdicts scenarios, not repeated here.
+- ADR-0007 section 6 refusals without authorization, with another machine-id,
+  in a container or in a non-initial namespace: dropped with host authorization
+  by the owner decision of 2026-12-09.
+- DHCPv6 under a deny default is shown on the `core` guest's own test link only
+  (`dnsmasq` and `dhclient`), not with `systemd-networkd`'s client or a
+  provider's server.
+- Any real VPS or provider host: every run is in KVM guests.
+- Kernels other than the guests' (Ubuntu 24.04's, Debian 13's 6.12,
+  AlmaLinux 10.2's and Alpine's).
+
+### Run 51720893851 (5b307e3): passed
+
+Candidate `5b307e3849b404410bfb29f59e34030c37374b6d`, hosted-runner run
+[51720893851](https://github.com/psousaj/manyfw/actions/runs/51720893851),
+`kvm_suites=all`. Every suite passed, both evidence gates included, in
+disposable KVM guests only; this is not production authorization. The commit
+after it changes Markdown only.
+
+The `vps-host` receipt has `evidence_gates_passed: true`, no blockers and
+`not_applicable: []`; the production-recovery receipt has no blockers. Reviewed
+here: both receipts, the status of the 133 records of the fourteen shards, and
+the evidence named below; of the other suites only the result. The binaries are:
+
+- `x86_64-unknown-linux-gnu`: `b0b555578984d6d2e1e9f9e2b85d4b9a786775ff5f481565d50bb4401e9256be`
+- `x86_64-unknown-linux-musl`: `b2e3eb83cf82dde494e0e4f47043cacd0f586bb7b897900c82e47cff0182524e`
+
+What it adds:
+
+- **The distribution's fail2ban on Ubuntu 24.04** (`fail2ban` shard; its default
+  ban action there is `nftables`). Before any ban fail2ban has no INPUT chain and
+  Apply works. fail2ban's rules were unchanged by Apply and `disable`, and SSH
+  from the harness kept working. Recorded, not gated: what the allow restricted
+  to the harness gets.
+
+  | State | `nftables`: allow from anywhere / harness only | `iptables-multiport`: the same |
+  | --- | --- | --- |
+  | No ban yet | applies / applies | applies / applies |
+  | One address banned, not the harness | refused / **refused** | refused / applies |
+  | Unbanned, and after expiry | **refused / refused** | applies / applies |
+
+  With `nftables` the ban set's elements are not read, so its rule stays a
+  possible conflict even when the set is empty, and `status` reports `conflicts:
+  refused` for the live policy. **The boot restore restored in both cases**: it
+  started about 4 s before fail2ban was active, so there was no ban rule to judge.
+- **Real `iptables.service` and `ip6tables.service`** (`iptables-services` shard:
+  AlmaLinux 10.2, SELinux enforcing, no denial logged): `enable`, Apply beside
+  them, a reboot with the restore after both units, `disable`.
+- **An encapsulated route** (`boot_encapsulated_route`): the planner refuses and
+  names it; with a foreign drop inside that prefix `status` says the conflict
+  cannot be told, and with the route alone it stays healthy.
+- **A dual-stack Docker network used in one family**: refilled after a reboot,
+  no new plan.
+- **The simulator on OpenRC** for `dnat` to a local address and for redirects
+  that keep or move the port (`openrc-nat` shard).
+- **`enable`'s cycle check reading PID 1's `UnitPath`** and **the firewalld wait
+  requiring the `Job` line**, both on systemd 255: the stock image's cycle was
+  reported, and `RUNNING` came after 289 ms (restored) and 299 ms (refused for
+  the unread statement).
+- **docker-sync margin**: 41 containers, 9 networks, 5 collections, the longest
+  176 ms, 2824 ms under the warning.
+
+What it does **not** show: `restore_job_dropped` or a missing supervisor on a
+guest; a firewalld that is stopping, restarting, `FAILED` or silent at boot; a
+boot restore that finds fail2ban's rules already loaded; and what
+[run 51693426249](#run-51693426249-bc0e849-passed) lists otherwise.
+
+A rehearsal of the `vps-host` suite, run 51718927041 on `fa1132d`, passed every
+shard but `iptables-services`, which failed before any scenario: installing the
+package brought a newer kernel holding iptables' modules, and the guest was still
+running the old one. The harness now boots into it first.
+
+### Run 51693426249 (bc0e849): passed
+
+Candidate `bc0e8490d3be4745f4a7b4b66ef9b834ee80985d`, hosted-runner run
+[51693426249](https://github.com/psousaj/manyfw/actions/runs/51693426249),
+`kvm_suites=all`. Every suite passed, both evidence gates included, in
+disposable KVM guests only; this is not production authorization. The commits
+after it change Markdown only.
+
+The `vps-host` receipt has `evidence_gates_passed: true`, no blockers and
+`not_applicable: []`. Reviewed here: that receipt, the status of the 118 records
+of the eleven shards (the counts and scenarios of
+[run 51688354305](#run-51688354305-0a5bf24-passed), all `Passed`), and the
+evidence named below; of the other suites only the result. The binaries are:
+
+- `x86_64-unknown-linux-gnu`: `5dd30a8ec199425dac5516d80505422153f13a26eb683a0e28e2b3fcd9461d47`
+- `x86_64-unknown-linux-musl`: `dc1738921c216e7eb3c4e04a0658703a81a2deb47fef3cdcd65d16455aa608ac`
+
+What it adds to run 51688354305:
+
+- **The ordering-cycle report**, on systemd 255 as root.
+  `manager_stock_image_foreign_cycle`: the boot before `enable` logged a cycle;
+  `enable` exited 1 with `enabled_restore_blocked` and one
+  `restore_ordering_cycle` whose members include `manyfw-restore.service`,
+  `cloud-init.service`, `firewalld.service` and `network-pre.target`, the units
+  left enabled. The next boot broke its cycles by deleting other jobs, so the
+  restore and firewalld both ran. No other guest's `enable` carried a cycle note.
+- **The firewalld wait with the `ActiveState` and `Job` query**: `RUNNING` after
+  173 ms (`manager_coexistence_survives_reboot`, restored) and 205 ms
+  (`manager_changed_after_apply`, refused for the unread statement).
+- **docker-sync margin**: 41 containers, 9 networks, 5 collections, the longest
+  125 ms, 2875 ms under the warning.
+
+What it does **not** show: a boot that skipped the restore after `enable`
+reported a cycle; that `enable` finds a cycle every time (it samples); a
+firewalld that is stopping, restarting, `FAILED` or silent at boot; and what run
+51688354305 lists, except the ordering-cycle report.
+
+### Run 51688354305 (0a5bf24): passed
+
+Candidate `0a5bf24b8ce968d4b77bcfd3688aab9f58e98c14`, hosted-runner run
+[51688354305](https://github.com/psousaj/manyfw/actions/runs/51688354305). Every
+suite passed, both evidence gates included. Every firewall mutation happened
+inside a disposable KVM guest; this is not production authorization, and it
+covers this commit only.
+
+The `vps-host` receipt has contract `issue69-vps-v1`, `evidence_gates_passed:
+true`, no blockers and `not_applicable: []`. It names the binaries
+`x86_64-unknown-linux-gnu`
+`a2293163356e68f74f4518199390c91252d240906bffa31976b37a9834524acb` and
+`x86_64-unknown-linux-musl`
+`acf3cbe8460e5dabb3ec3623b0d40ac3a6a6947fadeb71b66f1d35fcc7af5d52`. Reviewed
+here: that receipt, the 118 records of the eleven shards, all `Passed` with
+no reason, and the evidence of the scenarios named below; of the other suites
+only the result.
+
+| Shard | Records | Scenarios `Passed` |
+| --- | --- | --- |
+| `core` | 16 | `lockout_confirm_controlmaster_refused`, `lockout_confirm_local_hop_refused`, `lockout_confirm_new_connection`, `lockout_confirm_same_session_refused`, `lockout_confirm_screen_refused`, `lockout_confirm_sigkill_keeps_pending`, `lockout_confirm_tmux_refused`, `lockout_dhcpv6_under_deny`, `lockout_ipv6_management`, `lockout_management_detected_through_sudo`, `lockout_nft_older_than_minimum_refused`, `lockout_override_old_session_refused`, `lockout_plan_cut_refused`, `lockout_snapshot_failure_rolls_back`, `lockout_tampered_snapshot_refused`, `lockout_timeout_rollback_restores_ssh` |
+| `boot` | 12 | `boot_disable_removes_only_manyfw`, `boot_enable_is_read_only`, `boot_input_destination_cidr_after_reboot`, `boot_ordering_no_cycle`, `boot_pending_reboot_recovery`, `boot_refusal_damaged_artifact`, `boot_refusal_foreign_table`, `boot_restore_after_reboot`, `boot_restore_iptables_capabilities`, `boot_status_after_address_change`, `boot_status_after_flush`, `boot_unstarted_apply_does_not_block_restore` |
+| `console` | 6 | `boot_disable_removes_only_manyfw`, `boot_enable_is_read_only`, `lockout_console_hvc_confirm`, `lockout_console_over_ssh_refused`, `lockout_console_serial_confirm`, `lockout_console_tty1_confirm` |
+| `nat` | 11 | `boot_disable_removes_only_manyfw`, `boot_enable_is_read_only`, `boot_nat_restore_after_address_change`, `boot_nat_restore_after_reboot`, `lockout_simulator_dnat_diverted`, `lockout_simulator_dnat_local`, `lockout_simulator_dnat_no_listener`, `lockout_simulator_multihomed`, `lockout_simulator_redirect_port_kept`, `lockout_simulator_redirect_port_moved`, `lockout_simulator_v1_pair` |
+| `docker` | 9 | `boot_disable_removes_only_manyfw`, `boot_enable_is_read_only`, `docker_forward_default_after_reboot`, `docker_published_allow_after_reboot`, `docker_source_daemon_stop`, `docker_source_readdress_and_reuse`, `docker_source_refilled_after_reboot`, `docker_source_replan_after_recreate`, `docker_sync_busy_collection` |
+| `docker-nft` | 8 | `boot_disable_removes_only_manyfw`, `boot_enable_is_read_only`, `docker_forward_default_after_reboot`, `docker_published_allow_after_reboot`, `docker_source_daemon_stop`, `docker_source_readdress_and_reuse`, `docker_source_refilled_after_reboot`, `docker_source_replan_after_recreate` |
+| `debian` | 14 | `boot_disable_removes_only_manyfw`, `boot_enable_is_read_only`, `boot_ordering_no_cycle`, `boot_restore_after_reboot`, `debian_docker_nftables_backend`, `debian_docker_source_create_element`, `debian_kernel_and_nft_versions`, `docker_source_daemon_stop`, `docker_source_readdress_and_reuse`, `docker_source_replan_after_recreate`, `lockout_confirm_new_connection`, `lockout_confirm_same_session_refused`, `lockout_plan_cut_refused`, `lockout_timeout_rollback_restores_ssh` |
+| `ufw` | 10 | `manager_apply_beside_manager`, `manager_boot_ordering_without_policy`, `manager_changed_after_apply`, `manager_coexistence_survives_reboot`, `manager_disable_after_coexistence`, `manager_disable_without_policy`, `manager_enable_without_policy`, `manager_ipv6_allow_refused`, `manager_shadowed_allow_refused`, `manager_unread_rule_refused` |
+| `firewalld` | 11 | `manager_apply_beside_manager`, `manager_boot_ordering_without_policy`, `manager_changed_after_apply`, `manager_coexistence_survives_reboot`, `manager_disable_after_coexistence`, `manager_disable_without_policy`, `manager_enable_without_policy`, `manager_ipv6_allow_refused`, `manager_shadowed_allow_refused`, `manager_stock_image_foreign_cycle`, `manager_unread_rule_refused` |
+| `persistent` | 10 | `manager_apply_beside_manager`, `manager_boot_ordering_without_policy`, `manager_changed_after_apply`, `manager_coexistence_survives_reboot`, `manager_disable_after_coexistence`, `manager_disable_without_policy`, `manager_enable_without_policy`, `manager_ipv6_allow_observed`, `manager_shadowed_allow_refused`, `manager_unread_rule_refused` |
+| `openrc` | 11 | `boot_disable_removes_only_manyfw`, `boot_enable_is_read_only`, `boot_ordering_no_cycle`, `boot_pending_reboot_recovery`, `boot_restore_after_reboot`, `lockout_confirm_new_connection`, `lockout_confirm_same_session_refused`, `lockout_dropbear_detection`, `lockout_plan_cut_refused`, `lockout_simulator_v1_pair`, `lockout_timeout_rollback_restores_ssh` |
+
+What the evidence shows:
+
+- **Coexistence.** Beside UFW, firewalld and netfilter-persistent: a one-step
+  Apply and confirm (`manager_apply_beside_manager`), the restore after a reboot
+  (`manager_coexistence_survives_reboot`), refusal of a shadowed allow and of an
+  unread rule (`manager_shadowed_allow_refused`, `manager_unread_rule_refused`),
+  a rule added after Apply degrading `status` and refusing the boot restore
+  without a ManyFW table (`manager_changed_after_apply`), and `disable` leaving
+  the ruleset as before Apply (`manager_disable_after_coexistence`).
+- **IPv6 allow.** Refused beside UFW and firewalld (`manager_ipv6_allow_refused`,
+  `conflict_refusal vps-management-v6`). Beside netfilter-persistent
+  `manager_ipv6_allow_observed` recorded `would_apply`, the notice naming
+  `iptables: filter/INPUT` only; the guest saves no IPv6 rules, and nothing was
+  applied.
+- **firewalld wait.** `boot-restore.json` of
+  `manager_coexistence_survives_reboot` has `waited_for` firewalld `RUNNING`,
+  `waited_ms` 302, and `restored`; `changed-boot-restore.json` of
+  `manager_changed_after_apply` has `RUNNING`, 333, and `refused` for the unread
+  statement in `ip filter INPUT`. The restore waits for that report instead of
+  racing firewalld's rule loading, as it did in run 51683574382.
+- **DHCPv6.** `lockout_dhcpv6_under_deny` passed, with these checks: with no
+  ManyFW table the exchange completes and all four probe datagrams arrive; the
+  confirmed deny table accepts only link-local UDP sport 547 to dport 546; under
+  the deny default, with no DHCPv6 rule of the policy, the exchange completes;
+  another port, another source port and a global source are dropped.
+- **Listener verdicts.** `lockout_simulator_dnat_no_listener`: with nothing on
+  `10.0.2.15:2200` refused (dry run, and Apply without the override); with a
+  socket of its own there refused (`a different listening socket than the one
+  serving 198.18.51.1:2200`); with one wildcard socket serving both addresses
+  accepted by the dry run. `lockout_simulator_dnat_local` was accepted without
+  the override and confirmed over the new path.
+- **`docker:` sources** with the native nftables backend (`docker-nft`):
+  re-correlation after a reboot, recreate, readdress and reuse, Docker stopped.
+  On Debian 13 switched to that backend (`debian_docker_nftables_backend`):
+  recreate, readdress and reuse, Docker stopped.
+- **docker-sync margin.** `docker_sync_busy_collection` (iptables backend): 41
+  containers on 9 networks, 5 collections, the longest 194 ms, 2806 ms under the
+  3000 ms warning, no warning.
+
+What it does **not** show:
+
+- **The ordering-cycle report.** `manager_stock_image_foreign_cycle` passed, and
+  its check did not detect the cycle. The boot before `enable` had one, `enable`
+  exited 0 with no cycle note, and the boot after had one too, broken by deleting
+  `cloud-init.service`'s job, naming no ManyFW unit, so the gate of that commit
+  accepted the silence. Cause, found after the run: on systemd 255,
+  `systemd-analyze verify --generators=yes` run as root loses the generators'
+  output, so cloud-init is not in the computed transaction. No `enable` of the
+  run carried a cycle report or note. The scenario now fails on this.
+- Audit repairs that no scenario reaches stay unit evidence: the per-family
+  re-correlation of a dual-stack source network (the suite's networks are IPv4),
+  an unrecorded or refused re-correlation entry, recovery arm read errors, a
+  failed acknowledgement, encapsulated routes, a netlink dump that stalls,
+  listener cases beyond one other socket and one IPv4 wildcard socket, and a
+  firewalld wait that fails or times out.
+
+### Run 51643647738 (c95d87d): passed
+
+Candidate `c95d87d4acaf6d8327e209244bdfeb49bf44cf3c`, manually dispatched
+`compatibility.yml`, hosted-runner run [51643647738](https://github.com/psousaj/manyfw/actions/runs/51643647738)
+(`kvm_suites=all`). Every firewall mutation happened inside a disposable KVM
+guest. This is the acceptance evidence for #67, #68, #69 and the #70 harness
+timing; it is not production authorization.
+
+| Suite | Result |
+| --- | --- |
+| `docker-discovery` | Passed |
+| `apply-confirmation` | Passed |
+| `planner` | Passed |
+| `packet-verdicts` | Passed |
+| `openrc-recovery` | Passed; its firewall-loss probe counts a failed connection only while the drop rule is listed (`lib/rule-window.py`, #70) |
+| `production-recovery` | Passed, all six shards and the union gate: `recovery_evidence_gates_passed: true`, no blockers |
+| `vps-host` | Passed, all eleven shards and the `KVM vps-host evidence (all shards)` gate: contract `issue69-vps-v1`, `evidence_gates_passed: true`, no blockers, `not_applicable: ["core/lockout_dhcpv6_under_deny"]` |
+
+The `vps-host` receipt names the binaries: `x86_64-unknown-linux-gnu`
+`86d1d3ee1d1819329a8633a06d49b43c330a94a92b25304e3ded1f1a3684ef72`,
+`x86_64-unknown-linux-musl`
+`89d3916042207a99323ae352e750a239651075dcee6b77d57732dd58b2f05ded`.
+Reviewed here: the two receipts and the evidence of the `core`, `debian` and
+`firewalld` shards. For the other eight `vps-host` shards only the job results
+and the receipt were read: every required scenario of each passed
+(`vps_host_shards.py` lists them).
+
+- **`debian`** (kernel `6.12.122+deb13-cloud-amd64`, nftables 1.1.3).
+  `boot_restore_after_reboot` took the documented `docker_publications:
+  drifted` branch: `docker0` was planned at ifindex 3 and live at 5, the
+  restore ran before networking, every other `status` item was good, a new SSH
+  connection was accepted and a client no rule allows was dropped, and a new
+  plan, Apply and confirm returned `status` to `healthy`. The IPv6 default
+  route carried a nexthop ID and the shard applied, so neither the partial-route
+  refusal nor the `raw PREROUTING` conflicts of run 51624455707 recurred.
+- **`firewalld`.** The boot with cloud-init disabled after provisioning, and
+  the boots before and after `enable` in
+  `manager_boot_ordering_without_policy`, logged no ordering cycle and started
+  firewalld. In `manager_stock_image_foreign_cycle`, with cloud-init enabled
+  again, the boots before and after `enable` each had a cycle and systemd
+  deleted the start job of `cloud-init.service`: `manyfw-restore` was not
+  dropped, it ran and found nothing to restore, and `firewalld.service` was
+  active. Run 51630276585 shows that another boot can choose otherwise.
+- **`core`.** `lockout_dhcpv6_under_deny` is `NotApplicable`: the guest network
+  answered no DHCPv6 Information-Request with no ManyFW table.
+
+### Run 51608494230 (611b47c): gate failed
+
+The first run of the suite, on a hosted KVM runner, from commit `611b47c` with
+a clean worktree. Every guest was destroyed, the acceptance receipt is not
+passed and **this is no release evidence**. It predates the `manager_*`
+scenarios and the suite repairs that followed it.
+
+| Shard | Result | Scenarios that passed in it |
+| --- | --- | --- |
+| `core` | every required scenario passed; `lockout_dhcpv6_under_deny` `NotApplicable` | `lockout_confirm_controlmaster_refused`, `lockout_confirm_local_hop_refused`, `lockout_confirm_new_connection`, `lockout_confirm_same_session_refused`, `lockout_confirm_screen_refused`, `lockout_confirm_sigkill_keeps_pending`, `lockout_confirm_tmux_refused`, `lockout_ipv6_management`, `lockout_management_detected_through_sudo`, `lockout_nft_older_than_minimum_refused`, `lockout_override_old_session_refused`, `lockout_plan_cut_refused`, `lockout_snapshot_failure_rolls_back`, `lockout_tampered_snapshot_refused`, `lockout_timeout_rollback_restores_ssh` |
+| `console` | failed | `boot_enable_is_read_only`, `lockout_console_over_ssh_refused`, `lockout_console_serial_confirm`, `lockout_console_tty1_confirm`, `lockout_console_hvc_confirm` |
+| `boot` | failed | `boot_enable_is_read_only`, `boot_restore_after_reboot`, `boot_ordering_no_cycle`, `boot_pending_reboot_recovery`, `boot_unstarted_apply_does_not_block_restore`, `boot_refusal_foreign_table`, `boot_refusal_damaged_artifact`, `boot_status_after_flush`, `boot_status_after_address_change`, `boot_restore_iptables_capabilities` |
+| `docker` | failed | `boot_enable_is_read_only`, `docker_published_allow_after_reboot`, `docker_forward_default_after_reboot`, `docker_source_refilled_after_reboot`, `docker_source_replan_after_recreate`, `docker_sync_busy_collection` |
+| `docker-nft` | failed | `boot_enable_is_read_only`, `docker_published_allow_after_reboot`, `docker_forward_default_after_reboot`, `docker_source_refilled_after_reboot` |
+| `nat` | failed; the guest was lost after the fourth scenario | `boot_enable_is_read_only`, `lockout_simulator_redirect_port_kept`, `lockout_simulator_redirect_port_moved`, `lockout_simulator_dnat_local` |
+| `debian`, `ufw`, `firewalld`, `openrc` | failed | none |
+| `persistent` | failed in provisioning | none |
+
+Observed in the passing scenarios:
+
+- The DHCPv6 control request got no reply with no ManyFW table, so
+  `lockout_dhcpv6_under_deny` is no coverage.
+- `status` reported the re-correlation of the `docker:` source after a reboot
+  with the bridge's interface index changed from 19 to 6 (`docker`) and from 19
+  to 7 (`docker-nft`).
+- For the redirect that keeps the port, the simulator said refused and a real
+  new connection was refused.
+- `confirm --console` was accepted as root on `ttyS0`, `tty1` and `hvc0`.
+
+### Run 51624455707 (82b23b4): gate failed
+
+The second run, on hosted KVM runners, from commit `82b23b4`. All the other
+(pre-existing) suites passed. The `vps-host` gate failed because of the
+`firewalld`, `debian` and `openrc` shards, so **this is no release evidence**.
+
+The jobs of `core`, `boot`, `console`, `nat`, `docker`, `docker-nft`, `ufw` and
+`persistent` succeeded, which means every required scenario of those shards
+passed (`vps_host_shards.py` lists them; their logs and records were not
+reviewed here). The three failed shards each destroyed their guest and, from
+their records:
+
+| Shard | Records | Cause |
+| --- | --- | --- |
+| `firewalld` | `manager_enable_without_policy`, `manager_apply_refused_foreign_input`, `manager_disable_without_policy` `Passed`; `manager_boot_ordering_without_policy` `Failed` | the harness failed on any ordering cycle; the one logged names no ManyFW unit |
+| `debian` | all ten `Failed` | Apply and its dry run refused the host routes: `route ::/0 table 254 type Unicast (IPv6): attribute RTA_NH_ID (30)` |
+| `openrc` | all eleven `Failed` | `manyfw apply` wrote ` * status: started` to stdout before its JSON |
+
+- **OpenRC, a product defect.** `recovery_supervisor_ready` runs `rc-service
+  manyfw-recovery status` with the CLI's own stdout
+  (`crates/manyfw-cli/src/nft_apply.rs`), so `apply` and `apply --dry-run` put
+  OpenRC's status line before the report (by the code, `confirm` too). The dry
+  run of
+  `lockout_simulator_v1_pair` shows the line followed by a `would_apply` report
+  with every check passed. The harness skips nothing on stdout; the product now
+  captures the probe's output. The `openrc` shard passed with that fix in run
+  51630276585 and in [run 51643647738](#run-51643647738-c95d87d-passed).
+- **Debian.** systemd-networkd installs the route-advertisement default route
+  through a nexthop object (`nhid` in the guest's `ip -j -6 route`). The later
+  refusals also list Docker's `raw PREROUTING` drops as possible conflicts
+  "because the host route observation is incomplete". That they disappear with
+  complete routes is shown by [run 51643647738](#run-51643647738-c95d87d-passed): the `debian` shard applied.
+- **firewalld with cloud-init.** The boot after `enable` logged the cycle
+  `cloud-init.service`, `systemd-networkd-wait-online.service`,
+  `systemd-networkd.service`, `network-pre.target`, `firewalld.service`,
+  `dbus.service`, `basic.target`, `sockets.target`, `lxd-installer.socket`,
+  `sysinit.target`, and deleted the start job of
+  `systemd-networkd-wait-online.service`. It is treated as a property of the
+  Ubuntu 24.04 cloud image with firewalld, not an effect of ManyFW. This run has
+  no boot of that guest with firewalld and without ManyFW (firewalld was
+  installed without a reboot), so **the run itself does not show that**: the
+  scenario was then changed to take that boot and require the same cycle on it
+  (changed again after run 51630276585, as above).
+
+After the run the suite gained the two checks above, the nexthop assertion and
+the stdout check of the guest session, which only changes how a failing Apply or
+dry run is reported. Later runs booted all of this; see [run 51643647738](#run-51643647738-c95d87d-passed).
+
+### Run 51630276585 (c2ef7d9): gate failed
+
+The third run, on hosted KVM runners, from commit `c2ef7d9`. Every
+pre-existing suite passed. The jobs of `core`, `boot`, `console`, `nat`,
+`docker`, `docker-nft`, `ufw`, `persistent` and `openrc` succeeded, so every
+required scenario of those shards passed, `openrc`'s eleven for the first time.
+The `vps-host` gate failed on `debian` and `firewalld`, one scenario each, so
+**this is no release evidence**. Only the `debian`, `firewalld` and `docker`
+artifacts were reviewed here.
+
+| Shard | Failed scenario | Cause |
+| --- | --- | --- |
+| `debian` | `boot_restore_after_reboot` | `status` was `degraded` by one item: `docker_publications: drifted`, `docker0` planned at ifindex 3 and live at 5. The restore, the table, the conflicts and the other items were good. This is the documented limit; the scenario wrongly required `healthy` of a Docker guest |
+| `firewalld` | `manager_boot_ordering_without_policy` | the recorded boot result was still `enable`'s `pending_next_boot`: systemd deleted `manyfw-restore.service`, and then `firewalld.service`, to break an ordering cycle through `network-pre.target` |
+
+- **The cycle is the image's.** The boot of that guest before `enable` already
+  had it, through `cloud-init.service`, which systemd deleted then. The restore
+  lies on it after `enable` through `Before=network-pre.target` and
+  `After=firewalld.service`, and systemd chose other jobs to delete.
+- **Docker's default `bridge` network** had ID `45187464…` at the start of the
+  `docker` shard's source scenario, `9e5eb7d1…` after a daemon restart and
+  `d55ae2ad…` after a reboot.
+- Every `debian` scenario but the failed one was recorded `Passed`, those on
+  the nexthop-object default route included; the failed job makes none of them
+  accepted evidence.
+
+After the run the `debian` cause changed `boot_restore_after_reboot`, and the
+`firewalld` cause the shard's provisioning, the ordering scenario and a new
+last scenario, described above. All of it ran in [run 51643647738](#run-51643647738-c95d87d-passed).
+
+### Run 51683574382 (4380d0b): gate failed
+
+Candidate `4380d0ba8c16912c57557eb2566055a7d09a4204`, the first hosted run of
+the coexistence, native-nftables `docker:` source, DHCPv6 test bed, `enable`
+cycle report and listener verdict scenarios. Every pre-existing suite passed.
+The jobs of `boot`, `console`, `openrc`, `debian`, `docker-nft` and `ufw`
+succeeded, so every required scenario of those shards passed (their artifacts
+were not reviewed). `core`, `nat`, `docker`, `firewalld` and `persistent` failed
+one scenario each, their other executed scenarios `Passed`, and the gate is
+`evidence_gates_passed: false`: **this is no release evidence**. The artifacts
+of the five failed shards were reviewed.
+
+| Shard | Failed scenario | Cause |
+| --- | --- | --- |
+| `core` | `lockout_dhcpv6_under_deny` | Test bed. `dhclient`'s script flushed the static global address of the test link before the exchange, so the receiver of the global-source precondition probe could not bind. With no ManyFW table the exchange and the three link-local probes passed; nothing under the deny default ran |
+| `nat` | `lockout_simulator_dnat_no_listener` | Harness policy. The planner refused an allow of `host:self` beside the policy's own `dnat` of the same traffic as a conflict. The control passed |
+| `docker` | `docker_sync_busy_collection` | Harness measurement. It read the journal of the whole boot; the 3002 ms collection and its WARNING were logged while the cleanup of `docker_source_daemon_stop` restarted Docker, before this scenario began |
+| `firewalld` | `manager_changed_after_apply` | **Product.** The boot restore restored instead of refusing: `firewalld.service` is `Type=dbus` and was started before firewalld had loaded its rules. So `manager_coexistence_survives_reboot`, which passed, does not show a restore validated beside firewalld's rules either |
+| `persistent` | `manager_changed_after_apply` | Harness. Every product assertion passed; then `iptables -D` with the words that had added the rule did not match the rule netfilter-persistent had loaded again. `manager_disable_after_coexistence` and `manager_ipv6_allow_observed` did not run |
+
+One more **product** defect passed the gate of its scenario:
+`manager_stock_image_foreign_cycle` recorded `enable_missed_cycle`. `enable`
+exited 0 and said nothing of any cycle, and the next boot had one through
+`manyfw-restore.service`, broken by deleting `firewalld.service`'s job. The
+scenario failed only if systemd dropped the restore; it now fails on this.
+
+Passed for the first time:
+
+| Shard | Scenarios |
+| --- | --- |
+| `docker` | `docker_source_readdress_and_reuse`, `docker_source_daemon_stop` |
+| `docker-nft` (job succeeded) | those two, `docker_source_replan_after_recreate` |
+| `debian` (job succeeded) | those three, `debian_docker_nftables_backend` |
+| `ufw` (job succeeded) | `manager_apply_beside_manager`, `manager_coexistence_survives_reboot`, `manager_shadowed_allow_refused`, `manager_unread_rule_refused`, `manager_changed_after_apply`, `manager_disable_after_coexistence`, `manager_ipv6_allow_refused` |
+| `firewalld` | `manager_apply_beside_manager`, `manager_coexistence_survives_reboot` (see above), `manager_shadowed_allow_refused`, `manager_unread_rule_refused`, `manager_disable_after_coexistence`, `manager_ipv6_allow_refused` |
+| `persistent` | `manager_apply_beside_manager`, `manager_coexistence_survives_reboot`, `manager_shadowed_allow_refused`, `manager_unread_rule_refused` |
+
+`lockout_simulator_dnat_local` (`nat`) passed with its changed expectation,
+accepted without the override. `core` and `nat` had no other new scenario that
+passed.
+
+## Issue #69: product defects found while writing the suite
+
+Found by reading the code against the KVM scenarios. The `cargo` rows are unit
+and fixture evidence; guest evidence for the fixes is
+[run 51643647738](#run-51643647738-c95d87d-passed) (the `debian` kernel release passed the runtime gate; four
+numeric fields are unit-tested only).
+
+| Scenario | Status | Evidence |
+| --- | --- | --- |
+| Distribution and vendor kernel releases (`6.12.48+deb13-cloud-amd64`, four numeric fields) pass the runtime gate; old and malformed ones are refused (WSL is not thereby a supported enforcement host) | Passed | `cargo test -p manyfw-core --locked --offline kernel_releases`; `cargo test -p manyfw-core --locked --offline the_runtime_gate` |
+| `nft --version` lines of Debian 13, Alpine and Ubuntu 24.04 are read | Passed | `cargo test -p manyfw-core --locked --offline nft_version_lines` |
+| The simulation counts a derived accept only when the translation changes the tuple: redirect to the primary or a secondary address, `dnat` to the dialled or another address, unknown interface, explicit allow, both defaults | Passed | `cargo test -p manyfw-core --locked --offline lockout` |
+| The same cases against an interpretation of the emitted batch that sets `ct status dnat` only on a changed tuple | Passed | `cargo test -p manyfw --locked --offline lockout_parity` |
+| Plan warning for a kept-port translation under an IPv4 INPUT deny default | Passed | `cargo test -p manyfw-core --locked --offline kept_port` |
+| A kept-port translation to another local address is accepted only when one wildcard socket serves both addresses; a socket of its own, several, device-bound ones, none, an unreadable dump and a VRF device (links unread included) are not accepted; `IPV6_V6ONLY`, the bound device and the `vrf` link kind are mapped from netlink. A booted guest ran one socket of its own and one IPv4 wildcard socket only | Passed | `cargo test -p manyfw-core --locked --offline lockout`; `cargo test -p manyfw --locked --offline lockout`; `cargo test -p manyfw-linux --locked --offline listening`; `cargo test -p manyfw-linux --locked --offline v6only`; `cargo test -p manyfw-linux --locked --offline vrf`; KVM run 51688354305: `lockout_simulator_dnat_no_listener` |
+| Every dump receive, rtnetlink and `sock_diag`, is bounded by 5 s and by the dump's 10 s deadline; expiry and `ENOBUFS` are an interrupted dump. No kernel that stalls has run it | Passed (unit) | `cargo test -p manyfw-linux --locked --offline dump` |
+| A real kernel leaves `ct status dnat` unset for a translation that changes nothing | Passed | KVM run 51643647738: `lockout_simulator_redirect_port_kept` (`nat` job succeeded; the scenario requires the simulation and a real connection to agree, and its record was not reviewed). Both said refused in run 51608494230, whose gate failed |
+
+## First hosted `vps-host` run (51608494230, 611b47c): product fixes
+
+The `cargo` rows are unit and fixture evidence. In guests, the Alpine `openrc`
+shard, which asserts no iptables frontend, passed in [run 51643647738](#run-51643647738-c95d87d-passed); the
+undecodable-message and partial-route diagnostics were not provoked in a guest.
+
+| Scenario | Status | Evidence |
+| --- | --- | --- |
+| A host with no iptables installed is a complete observation and plannable; one failed family, a tool outside `PATH`, active or unreadable legacy tables, leftover xtables expressions, and a capture without the record stay blocked | Passed | `cargo test -p manyfw-linux --locked --offline without_iptables`; `... may_have_xtables`; `... fixed_location`; `... xtables_tools_are_absent`; `cargo test -p manyfw --locked --offline without_iptables` |
+| An rtnetlink message that cannot be decoded (short, overrunning attribute, bad length, foreign sequence number) fails its dump | Passed | `cargo test -p manyfw-linux --locked --offline undecodable` |
+| Every condition that marks a route partial names itself; details are bounded and become host diagnostics, as does an absent interface | Passed | `cargo test -p manyfw-linux --locked --offline says_why`; `... route_details`; `cargo test -p manyfw-core --locked --offline partial_source_details` |
+| The planner's incomplete-dimension refusal names each limitation kind and the trigger, bounded | Passed | `cargo test -p manyfw-core --locked --offline names_the_kind` |
+| The Debian 13 guest's partial-route trigger | NotApplicable | named by run 51624455707: `RTA_NH_ID` (see the next section) |
+| Where a foreign INPUT base chain still refuses, the reasons name ufw, firewalld, iptables or an unrecognized manager and why. The unconditional refusal this row recorded was lifted on 2026-12-24 ([below](#one-step-apply-beside-another-managers-input-chain-adr-0007-2026-12-24)) | Passed | `cargo test -p manyfw-core --locked --offline names_the_manager` |
+| The unconditional refusal on the UFW and firewalld guests (behavior before 2026-12-24) | Passed | run 51624455707: `manager_apply_refused_foreign_input`, which requires the `Ownership` reason and the new text; the `ufw` job succeeded, and the failed `firewalld` job recorded the scenario `Passed`. Both shards passed in KVM run 51643647738 |
+
+## Second hosted KVM run (51624455707, 82b23b4): next-hop object routes
+
+The `cargo` rows are unit evidence with hand-built route messages; the last row
+is guest evidence.
+
+| Scenario | Status | Evidence |
+| --- | --- | --- |
+| An IPv4 or IPv6 default route with `RTA_NH_ID`, gateway and output interface is complete and reads as the same route without the ID | Passed | `cargo test -p manyfw-linux --locked --offline states_its_next_hop` |
+| `RTA_NH_ID` without `RTA_OIF` (compat mode off) is partial and says the next hop is not stated | Passed | `cargo test -p manyfw-linux --locked --offline states_no_next_hop` |
+| With `RTA_NH_ID`, a group (`RTA_MULTIPATH`), encapsulation and `RTA_VIA` stay partial | Passed | `cargo test -p manyfw-linux --locked --offline keeps_every_other_gap` |
+| An encapsulated route (route, next hop, or unexpanded nexthop object) leaves its prefix unresolved in the live local delivery and its family's local sources unknown; lockout check, `confirm`, dnat target, INPUT derivation, conflict analysis and `status` treat it as undecided, other addresses as before. No booted guest has an encapsulated route | Passed (unit) | `cargo test -p manyfw-linux --locked --offline encapsulated`; `cargo test -p manyfw-core --locked --offline unresolved_prefix`; `cargo test -p manyfw --locked --offline encapsulated`; `... input_derivation`; `... evidence_gaps` |
+| A blackhole, unreachable, prohibit or throw route with `RTA_NH_ID` reads as without it | Passed | `cargo test -p manyfw-linux --locked --offline discarding_route` |
+| The Debian 13 guest (systemd-networkd RA default route through a nexthop object) is complete and plannable | Passed | KVM run 51643647738: `debian_kernel_and_nft_versions` (the IPv6 default route has an `nhid`; `apply --dry-run` accepted) and the `debian` shard applied. Groups, encapsulation, `RTA_VIA` and compat mode off stay unit evidence |
+
+## One-step Apply beside another manager's INPUT chain (ADR-0007, 2026-12-24)
+
+The `cargo` rows are unit and fixture evidence; the KVM rows are
+[run 51688354305](#run-51688354305-0a5bf24-passed) on `0a5bf24`. One independent
+source-review audit of `431d4dc..7931709` found no fail-open path in the
+exemption; its findings are repaired or recorded
+([ADR-0007](adr/0007-host-enforcement.md)), and the repairs are not re-audited.
+The `vps-host` manager shards (`ufw`, `firewalld`, `persistent`) carry the
+coexistence scenarios.
+
+| Scenario | Status | Evidence |
+| --- | --- | --- |
+| An IPv4 SSH allow with a deny default plans, passes the live admission and names the manager: captured UFW and firewalld listings (with and without ManyFW's table), built iptables-nft and hand-written listings | Passed | `cargo test -p manyfw --locked --offline coexistence` |
+| Refused: a shadowed allow, an IPv6 allow on UFW and on firewalld, an unread statement, a chain at or before -300, schema v1 | Passed | `cargo test -p manyfw --locked --offline coexistence` |
+| Refused: no owned-table scope, statements not observed, unanalysable listing objects, an unknown priority | Passed | `cargo test -p manyfw-core --locked --offline stood_beside` |
+| The live admission refuses a foreign ruleset changed to conflict, to unread, or to a chain before ManyFW's | Passed | `cargo test -p manyfw --locked --offline live_admission_refuses` |
+| The boot-restore admission accepts the unchanged UFW host and refuses once UFW no longer accepts the allowed port | Passed | `cargo test -p manyfw --locked --offline boot_admission_beside` |
+| `rt` and `hl` are read as undecided; `recent` stays unread | Passed | `cargo test -p manyfw-linux --locked --offline rt_and_hl` |
+| A `set` or `map` update is undecided: the accept behind it is a possible conflict, and a redirect behind it is still seen by a FORWARD deny | Passed | `cargo test -p manyfw-linux --locked --offline set_and_map`; `cargo test -p manyfw --locked --offline behind_a_set_update` |
+| A foreign redirect or local DNAT into an allowed port warns (firewalld forward-port hand-made on the captured listing); one to a closed port does not; the notice wording | Passed | `cargo test -p manyfw --locked --offline warned_about`; `... claims_no_more` |
+| One deny ahead of UFW's accept, and fail2ban's table with or without a ban, refuse the whole boot restore; a deny behind the accept does not | Passed | `cargo test -p manyfw --locked --offline narrow_foreign_deny` |
+| FORWARD allow and deny, OUTPUT deny, srcnat, redirect and dnat on the captured UFW and firewalld hosts | Passed | `cargo test -p manyfw --locked --offline forward_output_and_nat` |
+| A foreign FORWARD chain at or before -300 refuses a v2 FORWARD deny or deny default, at planning and live | Passed | `cargo test -p manyfw --locked --offline foreign_forward_chain` |
+| iptables-legacy INPUT rules are named; a `ufw limit` ruleset (hand-made from ufw's output) is refused; `mangle` and `nat` INPUT chains; `inet` input at -310; netfilter-persistent with both families | Passed | `cargo test -p manyfw --locked --offline coexistence` |
+| Apply, confirm and a new SSH connection beside UFW, firewalld and netfilter-persistent | Passed | KVM run 51688354305: `manager_apply_beside_manager` |
+| Refusal of a shadowed allow and of an unread rule on those guests | Passed | KVM run 51688354305: `manager_shadowed_allow_refused`, `manager_unread_rule_refused`; an IPv6 allow on UFW and firewalld: `manager_ipv6_allow_refused` |
+| Boot restore, `status` and `disable` beside those managers, the manager's ruleset unchanged | Passed | KVM run 51688354305: `manager_coexistence_survives_reboot`, `manager_changed_after_apply`, `manager_disable_after_coexistence` |

@@ -1,6 +1,9 @@
+# manyfw-unit-v1: installed by `manyfw enable`, which overwrites it; `manyfw disable` removes it.
 [Unit]
 Description=ManyFW experimental firewall recovery supervisor
 After=local-fs.target
+# Never stop restarting it: it holds the only deadline rollback.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

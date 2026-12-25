@@ -8,10 +8,19 @@ import sys
 import tempfile
 from pathlib import Path
 
-if len(sys.argv) != 4:
-    raise SystemExit("usage: redacted-apply.py PLAN TIMEOUT OUTPUT")
+arguments = sys.argv[1:]
+# Passed on to Apply: for scenarios that cut the harness's own SSH connection,
+# and for detached launches whose parent may exit while Apply walks its
+# ancestors to find that connection.
+apply_flags = []
+if arguments[:1] == ["--allow-management-change"]:
+    apply_flags.append(arguments.pop(0))
+if len(arguments) != 3:
+    raise SystemExit(
+        "usage: redacted-apply.py [--allow-management-change] PLAN TIMEOUT OUTPUT"
+    )
 
-plan, timeout, output = sys.argv[1:]
+plan, timeout, output = arguments
 # Apply requires a bound bundle. Operators bind at review time
 # (`plan --input X --bind`); suites reuse fixture plans across rollbacks, so
 # this test helper re-binds each unbound plan just before Apply on purpose.
@@ -32,7 +41,7 @@ try:
         raise SystemExit(bound.returncode)
     result = subprocess.run(
         ["/usr/bin/manyfw", "apply", "--experimental", "--timeout", timeout,
-         "--file", str(bound_path)],
+         "--file", str(bound_path), *apply_flags],
         check=False,
         capture_output=True,
         text=True,

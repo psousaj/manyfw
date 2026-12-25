@@ -992,7 +992,7 @@ mark ambiguous_apply_commit_recovered Passed
 killed_cli_plan=$(bind_plan /tmp/issue24-plan-v4.json)
 clear_submission_markers
 vm_ssh sudo touch /run/manyfw-issue24/delay-apply
-vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout 24 --file "$1" >/tmp/issue24-killed-cli.log 2>&1 </dev/null & echo $! >/tmp/issue24-killed-cli.pid' \
+vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout 24 --file "$1" --allow-management-change >/tmp/issue24-killed-cli.log 2>&1 </dev/null & echo $! >/tmp/issue24-killed-cli.pid' \
     _ "$killed_cli_plan"
 kill_id=$(wait_state applying 20)
 kill_cli_after_handoff cli-kill /tmp/issue24-killed-cli.pid
@@ -1025,7 +1025,7 @@ vm_ssh sudo touch /run/manyfw-issue24/apply-commits.log
 inline_commits_before=$(vm_ssh sudo wc -l </dev/null /run/manyfw-issue24/apply-commits.log | awk '{print $1}')
 inline_kill_plan=$(bind_plan /tmp/issue24-plan-v4.json)
 vm_ssh sudo bash -c 'printf "%s\n" "$1" >/run/manyfw-issue24/delay-apply-inline' _ "$(scaled 120)"
-vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout 24 --file "$1" >/tmp/issue24-inline-kill-cli.log 2>&1 </dev/null & echo $! >/tmp/issue24-inline-kill-cli.pid' \
+vm_ssh sudo bash -c 'nohup env PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin manyfw apply --experimental --timeout 24 --file "$1" --allow-management-change >/tmp/issue24-inline-kill-cli.log 2>&1 </dev/null & echo $! >/tmp/issue24-inline-kill-cli.pid' \
     _ "$inline_kill_plan"
 inline_kill_id=$(wait_state applying 20)
 wait_guest_file /run/manyfw-issue24/apply-batch-shim 30 \
@@ -1056,7 +1056,7 @@ mark cli_kill_before_commit_kills_submitter Passed
 vm_ssh sudo rm -f "$ssh_apply_result" "$ssh_apply_log"
 vm_ssh sudo install -m 0600 /dev/null "$ssh_apply_log"
 vm_ssh sudo bash -c \
-    'nohup /usr/local/sbin/issue24-redacted-apply /tmp/issue24-plan-ssh.json 180 "$1" >>"$2" 2>&1 </dev/null &' \
+    'nohup /usr/local/sbin/issue24-redacted-apply --allow-management-change /tmp/issue24-plan-ssh.json 180 "$1" >>"$2" 2>&1 </dev/null &' \
     _ "$ssh_apply_result" "$ssh_apply_log"
 for attempt in $(seq 1 "$(scaled 15)"); do
     probe_status=0
@@ -1393,7 +1393,7 @@ mark wall_clock_rollback_monotonic_recovery Passed
 # A QEMU reset while the transaction is durably Applying kills the CLI and
 # forces the independent worker to recover the potentially changed table.
 vm_ssh sudo touch /run/manyfw-issue24/delay-apply
-vm_ssh sudo bash -c 'nohup /usr/local/sbin/issue24-redacted-apply /tmp/issue24-plan-v4.json 120 /tmp/issue24-reboot-applying.json >/tmp/issue24-reboot-applying.log 2>&1 </dev/null &'
+vm_ssh sudo bash -c 'nohup /usr/local/sbin/issue24-redacted-apply --allow-management-change /tmp/issue24-plan-v4.json 120 /tmp/issue24-reboot-applying.json >/tmp/issue24-reboot-applying.log 2>&1 </dev/null &'
 applying_id=$(wait_state applying 20)
 applying_old_boot=$(vm_ssh sudo cat /proc/sys/kernel/random/boot_id)
 reboot_guest
@@ -1408,7 +1408,7 @@ reset_remote_batch_logs
 # Pause the real nft list used by verification only after the post-apply
 # fingerprint has completed, leaving the durable record in Verifying.
 vm_ssh sudo touch /run/manyfw-issue24/pause-verification
-vm_ssh sudo bash -c 'nohup /usr/local/sbin/issue24-redacted-apply /tmp/issue24-plan-v4.json 120 /tmp/issue24-reboot-verifying.json >/tmp/issue24-reboot-verifying.log 2>&1 </dev/null &'
+vm_ssh sudo bash -c 'nohup /usr/local/sbin/issue24-redacted-apply --allow-management-change /tmp/issue24-plan-v4.json 120 /tmp/issue24-reboot-verifying.json >/tmp/issue24-reboot-verifying.log 2>&1 </dev/null &'
 verifying_id=$(wait_state verifying 20)
 verifying_old_boot=$(vm_ssh sudo cat /proc/sys/kernel/random/boot_id)
 reboot_guest

@@ -244,6 +244,13 @@ struct State {
     ownership_fails: bool,
     /// The transaction records cannot be read.
     records_fail: bool,
+    /// The kernel's boot ID, and the stored re-correlation record.
+    boot: Result<String, String>,
+    correlation: Result<Option<LinkCorrelation>, String>,
+    correlation_saves: usize,
+    correlation_save_fails: bool,
+    /// What this watcher process accepted (a restart empties it).
+    held: source_links::Held,
     /// A stop signal arrived.
     stop: bool,
     /// Set once the installed executable is no longer the one running.
@@ -378,6 +385,11 @@ impl Fake {
             lock_attempts: 0,
             ownership_fails: false,
             records_fail: false,
+            boot: Ok("boot-1".into()),
+            correlation: Ok(None),
+            correlation_saves: 0,
+            correlation_save_fails: false,
+            held: Default::default(),
             stop: false,
             exe_replaced: None,
             submit_fails: false,
@@ -536,6 +548,29 @@ impl SyncHost for Fake {
             return Err(TransactionError::Store("records unreadable".into()));
         }
         Ok(self.0.borrow().records.clone())
+    }
+    fn boot_id(&mut self) -> Result<String, String> {
+        self.0.borrow().boot.clone()
+    }
+    fn correlation(&mut self, _id: &str) -> Result<Option<LinkCorrelation>, String> {
+        assert!(self.0.borrow().locked, "read only under the lock");
+        self.0.borrow().correlation.clone()
+    }
+    fn save_correlation(&mut self, correlation: &LinkCorrelation) -> TxResult<()> {
+        let mut state = self.0.borrow_mut();
+        assert!(state.locked, "written only under the lock");
+        if state.correlation_save_fails {
+            return Err(TransactionError::Store("read-only file system".into()));
+        }
+        state.correlation_saves += 1;
+        state.correlation = Ok(Some(correlation.clone()));
+        Ok(())
+    }
+    fn held(&mut self, transaction: &str, boot: &str) -> Vec<CorrelatedNetwork> {
+        self.0.borrow().held.get(transaction, boot)
+    }
+    fn hold(&mut self, transaction: &str, boot: &str, networks: &[CorrelatedNetwork]) {
+        self.0.borrow_mut().held.insert(transaction, boot, networks);
     }
     fn submit(&mut self, document: &str) -> TxResult<()> {
         let mut state = self.0.borrow_mut();
@@ -2777,5 +2812,519 @@ fn a_sharer_in_web_s_namespace_stops_the_renewal_however_it_is_found() {
         fake.b(),
         addresses(&["172.21.0.5"]),
         "renewed into the twin"
+    );
+}
+
+// Re-correlation across a reboot (#68).
+
+/// The record as `confirm` leaves it: confirmed in boot-1.
+pub(crate) fn confirmed_record(plan: TransactionPlan) -> TransactionRecord {
+    use manyfw_core::transaction::{MemoryStore, TransactionState, save_confirmed};
+    let store = MemoryStore::default();
+    let mut record = record(plan);
+    record.state = TransactionState::Confirmation;
+    record.confirmed_deadline = Some(manyfw_core::transaction::ConfirmationDeadline {
+        wall_clock_deadline_seconds: 1,
+        monotonic_deadline_seconds: 1,
+        boot_id: "boot-1".into(),
+    });
+    store.save(&record).unwrap();
+    record.state = TransactionState::Confirmed;
+    save_confirmed(&store, &mut record).unwrap();
+    record
+}
+
+/// The host after a reboot: boot-2, the confirmed table restored with empty
+/// sets, the planned network unchanged, its bridge at ifindex 7.
+fn rebooted() -> Fake {
+    let fake = Fake::new();
+    {
+        let mut state = fake.0.borrow_mut();
+        state.records = vec![confirmed_record(plan())];
+        state.boot = Ok("boot-2".into());
+        state.links = links(7);
+    }
+    fake
+}
+
+fn assert_nothing_admitted(label: &str, fake: &Fake, reason: &str) {
+    assert!(
+        matches!(fake.sync(), Step::Synced { written: false }),
+        "{label}"
+    );
+    assert!(fake.elements().is_empty(), "{label}");
+    assert!(fake.logged(reason), "{label}: {:?}", fake.0.borrow().logs);
+}
+
+#[test]
+fn after_a_reboot_the_unchanged_network_is_re_correlated_and_its_set_refilled() {
+    let fake = rebooted();
+    assert!(matches!(fake.sync(), Step::Synced { written: true }));
+    assert_eq!(fake.a(), addresses(&["172.21.0.5"]));
+    assert_only_timed_adds(&fake);
+    let recorded = fake.0.borrow().correlation.clone().unwrap().unwrap();
+    let record = fake.0.borrow().records[0].clone();
+    assert_eq!(recorded.verify(&record), Ok(()));
+    assert_eq!(recorded.boot_id, "boot-2");
+    assert!(
+        recorded.writer.starts_with("manyfw docker-sync "),
+        "{}",
+        recorded.writer
+    );
+    let [network] = recorded.networks.as_slice() else {
+        panic!("{recorded:?}");
+    };
+    assert_eq!(
+        (
+            network.name.as_str(),
+            network.planned_ifindex,
+            network.ifindex
+        ),
+        ("web_net", 101, 7)
+    );
+    assert!(network.unix_time > 0);
+    assert!(
+        fake.logged("ifindex 101 -> 7"),
+        "{:?}",
+        fake.0.borrow().logs
+    );
+    // Again: the same elements, nothing recorded twice.
+    assert!(matches!(fake.sync(), Step::Synced { written: false }));
+    fake.advance(secs(20));
+    assert!(matches!(fake.sync(), Step::Synced { written: true }));
+    assert_eq!(fake.0.borrow().correlation_saves, 1);
+    assert_eq!(fake.0.borrow().correlation, Ok(Some(recorded)));
+}
+
+#[test]
+fn a_re_correlated_ifindex_is_authoritative_for_the_rest_of_that_boot() {
+    let fake = rebooted();
+    run(&fake, vec![Ok(VecDeque::new())]);
+    // Past the lease of what was added above.
+    fake.advance(secs(40));
+    fake.0.borrow_mut().links = links(8);
+    assert_nothing_admitted(
+        "replaced again",
+        &fake,
+        "the network or its bridge was recreated",
+    );
+    // Nothing in this boot moves the record to the new link.
+    assert_eq!(fake.0.borrow().correlation_saves, 1);
+    // The next boot proves it anew.
+    fake.advance(secs(20));
+    fake.0.borrow_mut().boot = Ok("boot-3".into());
+    assert!(matches!(fake.sync(), Step::Synced { written: true }));
+    let recorded = fake.0.borrow().correlation.clone().unwrap().unwrap();
+    assert_eq!(
+        (recorded.boot_id.as_str(), recorded.networks[0].ifindex),
+        ("boot-3", 8)
+    );
+}
+
+#[test]
+fn within_the_boot_of_the_apply_a_changed_ifindex_is_still_withheld() {
+    let fake = rebooted();
+    fake.0.borrow_mut().boot = Ok("boot-1".into());
+    assert_nothing_admitted(
+        "same boot",
+        &fake,
+        "the network or its bridge was recreated",
+    );
+    assert_eq!(fake.0.borrow().correlation_saves, 0);
+}
+
+/// An earlier build recorded no boot with the confirmation: a reboot cannot
+/// be told from a replaced link, so it stays as it was.
+#[test]
+fn a_record_without_a_boot_identity_is_not_re_correlated() {
+    let fake = rebooted();
+    fake.0.borrow_mut().records = vec![record(plan())];
+    assert_nothing_admitted("no boot", &fake, "the network or its bridge was recreated");
+    assert_eq!(fake.0.borrow().correlation_saves, 0);
+}
+
+#[test]
+fn after_a_reboot_doubt_admits_nothing_and_records_nothing() {
+    type Change = Box<dyn FnOnce(&mut State)>;
+    let cases: Vec<(&str, Change, &str)> = vec![
+        (
+            "bridge name reused by another network",
+            Box::new(|state| {
+                state.docker.networks.as_mut().unwrap().networks[0].id = Some("other-id".into())
+            }),
+            "other-id",
+        ),
+        (
+            "same ID, other subnets",
+            Box::new(|state| {
+                state.docker.networks.as_mut().unwrap().networks[0].subnets =
+                    vec!["172.21.0.0/24".parse().unwrap()]
+            }),
+            "does not hold gateway",
+        ),
+        (
+            "not a bridge link",
+            Box::new(|state| state.links.as_mut().unwrap().0[0].kind = Some("dummy".into())),
+            "is not a bridge link",
+        ),
+        (
+            "bridge without the gateway",
+            Box::new(|state| state.links.as_mut().unwrap().1.clear()),
+            "does not hold gateway",
+        ),
+        (
+            "links unreadable",
+            Box::new(|state| state.links = Err("netlink refused".into())),
+            "netlink refused",
+        ),
+        (
+            "Docker unavailable",
+            Box::new(|state| state.docker.outcome = CollectionOutcome::Unavailable),
+            "Unavailable",
+        ),
+        (
+            "networks partly observed",
+            Box::new(|state| {
+                state.docker.networks.as_mut().unwrap().outcome = CollectionOutcome::Partial
+            }),
+            "Partial",
+        ),
+        (
+            "boot unreadable",
+            Box::new(|state| state.boot = Err("no /proc".into())),
+            "no /proc",
+        ),
+        (
+            "correlation record unreadable",
+            Box::new(|state| state.correlation = Err("unsafe mode".into())),
+            "unsafe mode",
+        ),
+        (
+            "the recorded boot edited",
+            Box::new(|state| {
+                for entry in &mut state.records[0].progress {
+                    *entry = entry.replace("boot-1", "boot-0");
+                }
+            }),
+            "does not match its record",
+        ),
+        (
+            "the record cannot be written",
+            Box::new(|state| state.correlation_save_fails = true),
+            "read-only file system",
+        ),
+    ];
+    for (label, change, reason) in cases {
+        let fake = rebooted();
+        change(&mut fake.0.borrow_mut());
+        assert_nothing_admitted(label, &fake, reason);
+        assert_eq!(fake.0.borrow().correlation_saves, 0, "{label}");
+    }
+}
+
+#[test]
+fn a_tampered_correlation_record_is_refused_and_left_as_it_is() {
+    let fake = rebooted();
+    run(&fake, vec![Ok(VecDeque::new())]);
+    fake.advance(secs(40));
+    let mut tampered = fake.0.borrow().correlation.clone().unwrap().unwrap();
+    tampered.networks[0].ifindex = 8;
+    fake.0.borrow_mut().correlation = Ok(Some(tampered.clone()));
+    fake.0.borrow_mut().links = links(8);
+    assert_nothing_admitted("tampered", &fake, "does not match its transaction");
+    assert_eq!(fake.0.borrow().correlation_saves, 1);
+    assert_eq!(fake.0.borrow().correlation, Ok(Some(tampered)));
+}
+
+/// An Apply awaiting confirmation is what the live rules are: its planned
+/// ifindex stands, whatever an older confirmed record would accept.
+#[test]
+fn an_unconfirmed_apply_of_the_live_table_is_not_re_correlated() {
+    let fake = rebooted();
+    let mut pending = record(plan());
+    pending.plan.transaction_id = "mfw-pending".into();
+    pending.state = manyfw_core::transaction::TransactionState::Confirmation;
+    fake.0.borrow_mut().records.push(pending);
+    assert_nothing_admitted("pending", &fake, "the network or its bridge was recreated");
+    assert_eq!(fake.0.borrow().correlation_saves, 0);
+}
+
+/// Deleting the file does not let a running watcher accept another link.
+#[test]
+fn a_deleted_correlation_record_does_not_reopen_the_proof_for_a_running_watcher() {
+    let fake = rebooted();
+    run(&fake, vec![Ok(VecDeque::new())]);
+    fake.advance(secs(40));
+    fake.0.borrow_mut().correlation = Ok(None);
+    fake.0.borrow_mut().links = links(8);
+    assert_nothing_admitted("deleted", &fake, "the network or its bridge was recreated");
+    assert_eq!(fake.a(), BTreeSet::new());
+    // The accepted link is still admitted, and recorded again.
+    fake.0.borrow_mut().links = links(7);
+    assert!(matches!(fake.sync(), Step::Synced { written: true }));
+    let recorded = fake.0.borrow().correlation.clone().unwrap().unwrap();
+    assert_eq!(recorded.networks[0].ifindex, 7);
+}
+
+/// The limit: a restarted watcher has nothing but the file.
+#[test]
+fn a_restarted_watcher_without_the_file_proves_the_current_link() {
+    let fake = rebooted();
+    run(&fake, vec![Ok(VecDeque::new())]);
+    fake.advance(secs(40));
+    fake.0.borrow_mut().correlation = Ok(None);
+    fake.0.borrow_mut().held = Default::default();
+    fake.0.borrow_mut().links = links(8);
+    assert!(matches!(fake.sync(), Step::Synced { written: true }));
+}
+
+#[test]
+fn an_empty_boot_id_admits_nothing() {
+    let fake = rebooted();
+    fake.0.borrow_mut().boot = Ok(String::new());
+    assert_nothing_admitted("empty boot", &fake, "boot ID is empty");
+}
+
+/// The record docker-sync acts on is the one `latest_confirmed` selects, as
+/// for the boot restore and `status`: with identical plans, an older record
+/// never stands in for a newer one.
+#[test]
+fn only_the_latest_confirmed_record_is_re_correlated() {
+    use manyfw_core::transaction::{MemoryStore, TransactionState, save_confirmed};
+    // Two confirmations of one plan: the older in boot-1, the newer in this
+    // boot, so the newer's planned ifindex stands.
+    let newer = |older: &TransactionRecord| {
+        let store = MemoryStore::default();
+        store.save(older).unwrap();
+        let mut newer = record(plan());
+        newer.plan.transaction_id = "mfw-newer".into();
+        newer.state = TransactionState::Confirmation;
+        newer.confirmed_deadline = Some(manyfw_core::transaction::ConfirmationDeadline {
+            wall_clock_deadline_seconds: 1,
+            monotonic_deadline_seconds: 1,
+            boot_id: "boot-2".into(),
+        });
+        store.save(&newer).unwrap();
+        newer.state = TransactionState::Confirmed;
+        save_confirmed(&store, &mut newer).unwrap();
+        newer
+    };
+    for corrupt in [false, true] {
+        let fake = rebooted();
+        let older = fake.0.borrow().records[0].clone();
+        let mut newer = newer(&older);
+        if corrupt {
+            for entry in &mut newer.progress {
+                *entry = entry.replace("\"sequence\":2", "\"sequence\":9");
+            }
+            assert!(manyfw_core::transaction::confirmation_sequence(&newer).is_err());
+        }
+        fake.0.borrow_mut().records = vec![older, newer];
+        assert_nothing_admitted(
+            "latest",
+            &fake,
+            if corrupt {
+                "confirmation order"
+            } else {
+                "the network or its bridge was recreated"
+            },
+        );
+        assert_eq!(fake.0.borrow().correlation_saves, 0, "{corrupt}");
+    }
+}
+
+#[test]
+fn a_stored_entry_that_disagrees_with_the_plan_is_refused() {
+    use crate::nft_apply::source_links::{BootEvidence, resolve};
+    use manyfw_core::backend::Unproven;
+    let record = confirmed_record(plan());
+    let entry = CorrelatedNetwork {
+        name: "web_net".into(),
+        id: "web_net-id".into(),
+        bridge: BRIDGE.into(),
+        planned_ifindex: 101,
+        ifindex: 7,
+        unix_time: 1,
+    };
+    let judged = |entry: &CorrelatedNetwork| {
+        let stored = LinkCorrelation::seal(&record, "boot-2", "w", vec![entry.clone()]).unwrap();
+        let evidence = BootEvidence {
+            boot: Ok("boot-2".into()),
+            stored: Ok(Some(stored)),
+            held: Vec::new(),
+        };
+        resolve(&record, &evidence, &(docker(Vec::new()), links(7)), 5).links
+    };
+    assert_eq!(
+        judged(&entry),
+        SourceLinks::Rebooted([("web_net".to_owned(), Ok(7))].into())
+    );
+    let edits: [fn(&mut CorrelatedNetwork); 3] = [
+        |entry| entry.id = "other-id".into(),
+        |entry| entry.bridge = "br-other".into(),
+        |entry| entry.planned_ifindex = 100,
+    ];
+    for edit in edits {
+        let mut wrong = entry.clone();
+        edit(&mut wrong);
+        let SourceLinks::Rebooted(links) = judged(&wrong) else {
+            panic!("{wrong:?}");
+        };
+        assert!(
+            matches!(&links["web_net"], Err(Unproven::Mismatch(reason)) if reason.contains("does not match the plan")),
+            "{links:?}"
+        );
+    }
+}
+
+/// The plan, observation, and links (web's ifindex, db's bridge or none) of
+/// a source on two networks.
+fn two_networks() -> (
+    TransactionPlan,
+    manyfw_core::docker::DockerDiscoveryResult,
+    impl Fn(u32, Option<u32>) -> LiveLinks,
+) {
+    use manyfw_core::backend::{PlanOperation, plan_docker_source_sets};
+    let mut observed = docker(vec![container("docker:web", "c-web", "172.21.0.5")]);
+    observed.containers[0]
+        .addresses
+        .push(manyfw_core::docker::ContainerAddress {
+            network: "db_net".into(),
+            address: "172.22.0.5".parse().unwrap(),
+            provenance: FieldProvenance::DockerInspection,
+        });
+    observed
+        .networks
+        .as_mut()
+        .unwrap()
+        .networks
+        .push(another_network("db_net", "br-db", "172.22.0.0/16"));
+    let both = |web: u32, db: Option<u32>| -> LiveLinks {
+        let (mut interfaces, mut addresses) = links(web).unwrap();
+        if let Some(index) = db {
+            let mut link = interfaces[0].clone();
+            link.index = index;
+            link.name = "br-db".into();
+            interfaces.push(link);
+            let mut address = addresses[0].clone();
+            address.interface_index = Some(index);
+            address.interface_name = Some("br-db".into());
+            address.address = "172.22.0.1".parse().unwrap();
+            addresses.push(address);
+        }
+        Ok((interfaces, addresses))
+    };
+    let (interfaces, addresses) = both(101, Some(102)).unwrap();
+    let set = plan_docker_source_sets("web", &observed, &interfaces, &addresses)
+        .unwrap()
+        .remove(0);
+    assert_eq!(set.networks.len(), 2, "{set:?}");
+    let mut two = plan();
+    for operation in &mut two.operations {
+        if let Some(PlanOperation::EnsureRule {
+            source_set: Some(planned),
+            ..
+        }) = &mut operation.planned_operation
+        {
+            **planned = set.clone();
+        }
+    }
+    (two, observed, both)
+}
+
+/// A network that cannot be proven yet (its bridge not up) is proven and
+/// recorded later in the same boot, next to the ones already recorded.
+#[test]
+fn a_second_network_is_proven_later_in_the_same_boot() {
+    use crate::nft_apply::source_links::{BootEvidence, resolve};
+    let (two, observed, both) = two_networks();
+    let record = confirmed_record(two);
+    let step = |stored: Option<LinkCorrelation>, live: LiveLinks| {
+        let evidence = BootEvidence {
+            boot: Ok("boot-2".into()),
+            stored: Ok(stored),
+            held: Vec::new(),
+        };
+        resolve(&record, &evidence, &(observed.clone(), live), 5)
+    };
+    let first = step(None, both(7, None));
+    assert_eq!(first.unrecorded, ["web_net"]);
+    let stored = LinkCorrelation::seal(&record, "boot-2", "w", first.correlated).unwrap();
+    let second = step(Some(stored), both(7, Some(8)));
+    assert_eq!(second.unrecorded, ["db_net"]);
+    assert_eq!(
+        second.links,
+        SourceLinks::Rebooted([("db_net".to_owned(), Ok(8)), ("web_net".to_owned(), Ok(7))].into())
+    );
+    assert_eq!(second.correlated.len(), 2);
+}
+
+#[test]
+fn a_file_that_contradicts_what_the_watcher_accepted_is_refused() {
+    let fake = rebooted();
+    run(&fake, vec![Ok(VecDeque::new())]);
+    fake.advance(secs(40));
+    let record = fake.0.borrow().records[0].clone();
+    let mut networks = fake
+        .0
+        .borrow()
+        .correlation
+        .clone()
+        .unwrap()
+        .unwrap()
+        .networks;
+    networks[0].ifindex = 8;
+    let other = LinkCorrelation::seal(&record, "boot-2", "w", networks).unwrap();
+    fake.0.borrow_mut().correlation = Ok(Some(other));
+    fake.0.borrow_mut().links = links(8);
+    assert_nothing_admitted("contradicting", &fake, "accepted before");
+    assert!(fake.logged("do not delete the re-correlation record"));
+}
+
+/// A stored entry that is refused stays in the file: nothing is saved while
+/// one is, or the next step would prove that network anew and accept whatever
+/// link is there. Another network proven in the same step is withheld.
+#[test]
+fn a_refused_entry_is_never_erased_by_proving_another_network() {
+    use crate::nft_apply::source_links::{BootEvidence, resolve};
+    use manyfw_core::backend::Unproven;
+    let (two, observed, live) = two_networks();
+    let record = confirmed_record(two);
+    let refused = CorrelatedNetwork {
+        name: "web_net".into(),
+        id: "web_net-id".into(),
+        bridge: BRIDGE.into(),
+        planned_ifindex: 100,
+        ifindex: 7,
+        unix_time: 1,
+    };
+    let stored = LinkCorrelation::seal(&record, "boot-2", "w", vec![refused]).unwrap();
+    let evidence = BootEvidence {
+        boot: Ok("boot-2".into()),
+        stored: Ok(Some(stored)),
+        held: Vec::new(),
+    };
+    let resolution = resolve(&record, &evidence, &(observed, live(7, Some(8))), 5);
+    // docker-sync saves only when something is unrecorded.
+    assert!(
+        resolution.unrecorded.is_empty(),
+        "{:?}",
+        resolution.unrecorded
+    );
+    assert!(
+        resolution.correlated.is_empty(),
+        "{:?}",
+        resolution.correlated
+    );
+    let SourceLinks::Rebooted(links) = resolution.links else {
+        panic!("not rebooted");
+    };
+    assert!(
+        matches!(&links["web_net"], Err(Unproven::Mismatch(reason)) if reason.contains("does not match the plan")),
+        "{links:?}"
+    );
+    assert!(
+        matches!(&links["db_net"], Err(Unproven::EvidenceGap(reason)) if reason.contains("refused")),
+        "{links:?}"
     );
 }

@@ -109,6 +109,44 @@ ensure_alpine_image() {
         || die 'cached Alpine cloud image did not match its pinned SHA-512'
 }
 
+ensure_debian_image() {
+    mkdir -p -- "$IMAGES_DIR"
+    local image="$IMAGES_DIR/$DEBIAN_IMAGE"
+    if [[ ! -f "$image" ]]; then
+        local sums="$image.sums.$$"
+        curl --fail --location --retry 3 --silent --show-error "$DEBIAN_SUMS_URL" -o "$sums"
+        [[ "$(awk -v f="$DEBIAN_IMAGE" '$2 == "*" f || $2 == f {print $1}' "$sums")" == "$DEBIAN_SHA512" ]] \
+            || { rm -f -- "$sums"; die 'official manifest does not match the pinned Debian image digest'; }
+        rm -f -- "$sums"
+        curl --fail --location --retry 3 --silent --show-error \
+            "$DEBIAN_URL" -o "$image.tmp.$$"
+        [[ "$(sha512sum "$image.tmp.$$" | awk '{print $1}')" == "$DEBIAN_SHA512" ]] \
+            || { rm -f -- "$image.tmp.$$"; die 'official Debian cloud image did not match its pinned SHA-512'; }
+        mv -- "$image.tmp.$$" "$image"
+    fi
+    [[ "$(sha512sum "$image" | awk '{print $1}')" == "$DEBIAN_SHA512" ]] \
+        || die 'cached Debian cloud image did not match its pinned SHA-512'
+}
+
+ensure_alma_image() {
+    mkdir -p -- "$IMAGES_DIR"
+    local image="$IMAGES_DIR/$ALMA_IMAGE"
+    if [[ ! -f "$image" ]]; then
+        local sums="$image.sums.$$"
+        curl --fail --location --retry 3 --silent --show-error "$ALMA_SUMS_URL" -o "$sums"
+        [[ "$(awk -v f="$ALMA_IMAGE" '$2 == "*" f || $2 == f {print $1}' "$sums")" == "$ALMA_SHA256" ]] \
+            || { rm -f -- "$sums"; die 'official manifest does not match the pinned AlmaLinux image digest'; }
+        rm -f -- "$sums"
+        curl --fail --location --retry 3 --silent --show-error \
+            "$ALMA_URL" -o "$image.tmp.$$"
+        [[ "$(sha256sum "$image.tmp.$$" | awk '{print $1}')" == "$ALMA_SHA256" ]] \
+            || { rm -f -- "$image.tmp.$$"; die 'official AlmaLinux cloud image did not match its pinned SHA-256'; }
+        mv -- "$image.tmp.$$" "$image"
+    fi
+    [[ "$(sha256sum "$image" | awk '{print $1}')" == "$ALMA_SHA256" ]] \
+        || die 'cached AlmaLinux cloud image did not match its pinned SHA-256'
+}
+
 pick_loopback_port() {
     python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
 }
@@ -123,6 +161,13 @@ ssh_options() {
         -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes
         -o ForwardAgent=no -o ControlMaster=no
     )
+    # Opt-in: end a session whose guest stopped answering (a reset guest leaves
+    # the forwarded connection open and silent).
+    if [[ -n "${MANYFW_VM_SSH_ALIVE_INTERVAL:-}" ]]; then
+        SSH_OPTIONS+=(
+            -o "ServerAliveInterval=$MANYFW_VM_SSH_ALIVE_INTERVAL" -o ServerAliveCountMax=12
+        )
+    fi
 }
 
 vm_ssh() {
@@ -146,6 +191,9 @@ vm_ssh_bounded() {
     local hard_timeout=$1 remote
     shift
     [[ "$hard_timeout" =~ ^[1-9][0-9]*$ ]] || return 2
+    if [[ -n "${MANYFW_VM_PRIVILEGE_COMMAND:-}" && "${1:-}" == sudo ]]; then
+        set -- "$MANYFW_VM_PRIVILEGE_COMMAND" "${@:2}"
+    fi
     ssh_options
     printf -v remote '%q ' "$@"
     LC_ALL=C timeout --kill-after=1s "${hard_timeout}s" \
@@ -207,7 +255,12 @@ wait_for_guest() {
         if vm_ssh sudo test -r /etc/manyfw-disposable-vm >/dev/null 2>&1; then
             observed=$(vm_ssh sudo cat /etc/manyfw-disposable-vm)
             [[ "$observed" == "$(cat "$CURRENT_DIR/run-id")" ]] || die 'VM marker mismatch'
-            vm_ssh sudo cloud-init status --wait
+            local cloud=0
+            vm_ssh sudo cloud-init status --wait || cloud=$?
+            # Status 2 is "done with recoverable errors", accepted only where
+            # the caller says so.
+            [[ " ${GUEST_CLOUD_INIT_OK:-0} " == *" $cloud "* ]] \
+                || die "cloud-init did not finish cleanly (status $cloud)"
             [[ "$(vm_ssh systemd-detect-virt)" == kvm ]] || die 'guest is not KVM-virtualized'
             return
         fi
@@ -218,11 +271,28 @@ wait_for_guest() {
         sleep 2
     done
     [[ ! -f "$CURRENT_DIR/serial.log" ]] || tail -100 "$CURRENT_DIR/serial.log" >&2
-    die 'timed out waiting for the Ubuntu guest'
+    die 'timed out waiting for the guest'
 }
 
+# The guest's serial port: written to serial.log, and with
+# MANYFW_VM_SERIAL_SOCKET=1 also readable and writable at serial.sock, the
+# input channel of the console scenario of suites/vps-host.sh.
+serial_args() {
+    if [[ "${MANYFW_VM_SERIAL_SOCKET:-0}" == 1 ]]; then
+        SERIAL_ARGS=(
+            -chardev "socket,id=serial0,path=$CURRENT_DIR/serial.sock,server=on,wait=off,logfile=$CURRENT_DIR/serial.log"
+            -serial chardev:serial0
+        )
+    else
+        SERIAL_ARGS=( -serial "file:$CURRENT_DIR/serial.log" )
+    fi
+}
+
+# A systemd cloud guest from GUEST_BASE_IMAGE (the pinned Ubuntu image unless
+# the caller names another with GUEST_BASE_ENSURE, which verifies it).
+# MANYFW_VM_HVC_SOCKET=1 adds a virtio console, /dev/hvc0, at hvc.sock.
 start_guest() {
-    local run_id=$1
+    local run_id=$1 disk=${MANYFW_VM_DISK_NAME:-ubuntu-overlay.qcow2}
     [[ ! -e "$CURRENT_DIR" ]] || die "VM state exists at $CURRENT_DIR; run vm-down.sh first"
     mkdir -m 0700 -- "$CURRENT_DIR"
     printf '%s\n' "$run_id" >"$CURRENT_DIR/run-id"
@@ -261,22 +331,31 @@ write_files:
     content: '$run_id'
 EOF
 
-    ensure_base_image
+    "${GUEST_BASE_ENSURE:-ensure_base_image}"
     PATH="$VM_ROOT/tools/cloud-image-utils/root/usr/bin:$PATH" \
         cloud-localds "$CURRENT_DIR/seed.iso" "$CURRENT_DIR/user-data" "$CURRENT_DIR/meta-data"
-    qemu-img create -f qcow2 -F qcow2 -b "$IMAGES_DIR/$BASE_NAME" \
-        "$CURRENT_DIR/ubuntu-overlay.qcow2" "${GUEST_DISK_GB}G" >"$CURRENT_DIR/qemu-img-create.log"
+    qemu-img create -f qcow2 -F qcow2 -b "${GUEST_BASE_IMAGE:-$IMAGES_DIR/$BASE_NAME}" \
+        "$CURRENT_DIR/$disk" "${GUEST_DISK_GB}G" >"$CURRENT_DIR/qemu-img-create.log"
 
     local -a qemu_args=(
         qemu-system-x86_64 -machine q35,accel=kvm -cpu max,svm=off
         -m "$GUEST_MEMORY_MB" -smp "$GUEST_CPUS"
-        -drive "file=$CURRENT_DIR/ubuntu-overlay.qcow2,if=virtio,format=qcow2"
+        -drive "file=$CURRENT_DIR/$disk,if=virtio,format=qcow2"
         -drive "file=$CURRENT_DIR/seed.iso,if=virtio,format=raw,readonly=on"
         -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22"
         -device virtio-net-pci,netdev=net0 -device virtio-rng-pci
-        -display none -serial "file:$CURRENT_DIR/serial.log"
+        -display none
         -daemonize -pidfile "$CURRENT_DIR/qemu.pid"
     )
+    serial_args
+    qemu_args+=( "${SERIAL_ARGS[@]}" )
+    if [[ "${MANYFW_VM_HVC_SOCKET:-0}" == 1 ]]; then
+        qemu_args+=(
+            -device virtio-serial-pci
+            -chardev "socket,id=hvc0,path=$CURRENT_DIR/hvc.sock,server=on,wait=off,logfile=$CURRENT_DIR/hvc.log"
+            -device virtconsole,chardev=hvc0
+        )
+    fi
     if [[ "${MANYFW_VM_QMP:-0}" == 1 ]]; then
         qemu_args+=( -qmp "unix:$CURRENT_DIR/qmp.sock,server=on,wait=off" )
     else
@@ -288,4 +367,88 @@ EOF
     pid=$(cat "$CURRENT_DIR/qemu.pid")
     vm_pid_matches "$pid" || die 'QEMU failed KVM/user-network isolation verification'
     wait_for_guest "$pid"
+}
+
+# The pinned Debian 13 guest: the same cloud-init seed as Ubuntu's.
+# RHEL 10 needs an x86-64-v3 CPU, which -cpu max passes through from the host.
+start_alma_guest() {
+    GUEST_BASE_ENSURE=ensure_alma_image GUEST_BASE_IMAGE="$IMAGES_DIR/$ALMA_IMAGE" \
+        GUEST_CLOUD_INIT_OK='0 2' start_guest "$1"
+}
+
+start_debian_guest() {
+    GUEST_BASE_ENSURE=ensure_debian_image GUEST_BASE_IMAGE="$IMAGES_DIR/$DEBIAN_IMAGE" \
+        GUEST_CLOUD_INIT_OK='0 2' start_guest "$1"
+}
+
+# An Alpine/OpenRC cloud guest (user alpine, DHCP on its one NIC, QMP), up to
+# the first SSH login; suites/openrc-recovery.sh and suites/vps-host.sh install
+# their packages on it. The caller sets MANYFW_VM_DISK_NAME, MANYFW_GUEST_USER
+# and MANYFW_VM_PRIVILEGE_COMMAND before sourcing this file.
+start_alpine_guest() {
+    local run_id=$1 port public_key pid _ ready=no
+    ensure_alpine_image
+    [[ ! -e "$CURRENT_DIR" ]] || die "guest state exists at $CURRENT_DIR; destroy it with vm-down.sh first"
+    mkdir -m 0700 -- "$CURRENT_DIR"
+    printf '%s\n' "$run_id" >"$CURRENT_DIR/run-id"
+    printf 'ManyFW disposable Alpine/OpenRC guest\n' >"$CURRENT_DIR/.manyfw-owned"
+    chmod 0600 "$CURRENT_DIR/run-id" "$CURRENT_DIR/.manyfw-owned"
+    mkdir -m 0700 -- "$CURRENT_DIR/ssh"
+    ssh-keygen -q -t ed25519 -N '' -C "manyfw-openrc-$run_id" -f "$CURRENT_DIR/ssh/id_ed25519"
+    port=$(pick_loopback_port)
+    printf '%s\n' "$port" >"$CURRENT_DIR/ssh-port"
+    public_key=$(cat "$CURRENT_DIR/ssh/id_ed25519.pub")
+    cat >"$CURRENT_DIR/meta-data" <<EOF
+instance-id: $run_id
+local-hostname: manyfw-openrc
+dsmode: local
+public-keys:
+  - $public_key
+EOF
+    cat >"$CURRENT_DIR/user-data" <<EOF
+#cloud-config
+users:
+  - name: alpine
+    lock_passwd: false
+    ssh_authorized_keys:
+      - $public_key
+ssh_pwauth: false
+EOF
+    cat >"$CURRENT_DIR/network-config" <<'EOF'
+version: 1
+config:
+  - type: physical
+    name: eth0
+    subnets:
+      - type: dhcp
+EOF
+    PATH="$VM_ROOT/tools/cloud-image-utils/root/usr/bin:$PATH" \
+        cloud-localds --network-config "$CURRENT_DIR/network-config" \
+            "$CURRENT_DIR/seed.iso" "$CURRENT_DIR/user-data" "$CURRENT_DIR/meta-data"
+    qemu-img create -f qcow2 -F qcow2 -b "$IMAGES_DIR/$ALPINE_IMAGE" \
+        "$CURRENT_DIR/$MANYFW_VM_DISK_NAME" 8G >"$CURRENT_DIR/qemu-img-create.log"
+    local -a qemu_args=(
+        qemu-system-x86_64 -machine q35,accel=kvm -cpu max,svm=off
+        -m "${MANYFW_VM_MEMORY_MB:-1024}" -smp "${MANYFW_VM_CPUS:-1}"
+        -drive "file=$CURRENT_DIR/$MANYFW_VM_DISK_NAME,if=virtio,format=qcow2"
+        -drive "file=$CURRENT_DIR/seed.iso,if=virtio,format=raw,readonly=on"
+        -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22"
+        -device virtio-net-pci,netdev=net0 -device virtio-rng-pci
+        -display none
+        -qmp "unix:$CURRENT_DIR/qmp.sock,server=on,wait=off"
+        -daemonize -pidfile "$CURRENT_DIR/qemu.pid"
+    )
+    serial_args
+    qemu_args+=( "${SERIAL_ARGS[@]}" )
+    printf '%s\n' "${qemu_args[*]}" >"$CURRENT_DIR/qemu.cmdline"
+    run_with_kvm_access "${qemu_args[@]}"
+    pid=$(cat "$CURRENT_DIR/qemu.pid")
+    vm_pid_matches "$pid" || die 'QEMU guest failed KVM/user-mode-network isolation validation'
+    # Wait for cloud-init and SSH without opening a host-facing listener.
+    for _ in $(seq 1 "$(scaled 60)"); do
+        if vm_ssh true >/dev/null 2>&1; then ready=yes; break; fi
+        vm_pid_matches "$pid" || { tail -100 "$CURRENT_DIR/serial.log" >&2; die 'Alpine guest exited during boot'; }
+        sleep 2
+    done
+    [[ "$ready" == yes ]] || { tail -100 "$CURRENT_DIR/serial.log" >&2; die 'timed out waiting for Alpine/OpenRC cloud-init'; }
 }

@@ -1082,13 +1082,16 @@ fn apply_refuses_a_plan_whose_input_derivation_is_stale() {
     let error = refuse_stale_input_derivation(&forward_only, &delivered).unwrap_err();
     assert!(error.to_string().contains("stale"), "{error}");
     let unknown = manyfw_core::backend::LocalSources {
-        networks: Vec::new(),
         unknown: vec![
             (AddressFamily::Ipv4, "no local table".into()),
             (AddressFamily::Ipv6, "no local table".into()),
         ],
+        ..Default::default()
     };
     assert!(refuse_stale_input_derivation(&forward_only, &unknown).is_err());
+    let mut encapsulated = remote.clone();
+    encapsulated.unresolved = vec!["203.0.113.0/25".parse().unwrap()];
+    assert!(refuse_stale_input_derivation(&forward_only, &encapsulated).is_err());
     // With the INPUT operation for the same rule, family, and destination
     // the plan is current whatever the live routes say.
     let mut with_input = forward_only.clone();
@@ -1255,7 +1258,23 @@ fn apply_refuses_unordered_foreign_chains_on_an_unreadable_live_ruleset() {
     // own share the hook, refused.
     let unreadable = listing(json!({"not":"a list"}));
     let error = refuse_unordered_foreign_chains(&plan, &unreadable, &dumps, &legacy).unwrap_err();
-    assert!(error.to_string().contains("cannot be ordered"), "{error}");
+    // The unread statement is the reason; the hooks it leaves unordered are
+    // named after it, so that it does not read as a fault of one of them.
+    let error = error.to_string();
+    let reason = error
+        .find("statements this analysis cannot read (nftables inet site in rule 4")
+        .unwrap_or_else(|| panic!("{error}"));
+    for words in [
+        "that is why this plan is refused",
+        "whichever chain it is in",
+        "2 base chains on the Input hook",
+        "cannot be ordered",
+    ] {
+        assert!(
+            error.find(words).is_some_and(|at| at > reason),
+            "{words}: {error}"
+        );
+    }
     // A v1 plan keeps its own gates; this check is for v2 plans only.
     let mut v1 = plan.clone();
     v1.operations.retain(|operation| {

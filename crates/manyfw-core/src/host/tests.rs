@@ -45,6 +45,7 @@ fn data<T>(records: Vec<T>) -> Result<SourceData<T>, HostSourceError> {
         alternative_provenance: Vec::new(),
         divergent: false,
         partial: false,
+        details: Vec::new(),
     })
 }
 #[test]
@@ -581,4 +582,65 @@ fn snapshots_without_nonlocal_bind_still_read_and_are_written_unchanged() {
     );
     let read: HostNetworkObservation = serde_json::from_value(json).unwrap();
     assert_eq!(read.nonlocal_bind, observed.nonlocal_bind);
+}
+
+/// A source says why it is partial, and the observation keeps it as a
+/// bounded diagnostic of its dimension.
+#[test]
+fn partial_source_details_and_divergence_name_the_record() {
+    let route = NetworkRoute {
+        family: IpFamily::Ipv4,
+        destination: "198.51.100.0".parse().unwrap(),
+        prefix_length: 24,
+        gateway: None,
+        interface_index: Some(9),
+        interface_name: None,
+        table: Some(254),
+        metric: None,
+        route_type: RouteType::Unicast,
+    };
+    let mut routes = data(vec![route]).unwrap();
+    routes.partial = true;
+    routes.details = vec![
+        "route 203.0.113.0/24: attribute RTA_MARK (16)".into(),
+        "x".repeat(1000),
+    ];
+    let sources = (
+        Fake {
+            value: data(Vec::<NetworkInterface>::new()),
+        },
+        Fake {
+            value: data(Vec::<InterfaceAddress>::new()),
+        },
+        Fake {
+            value: data(Vec::<SocketListener>::new()),
+        },
+        Fake { value: Ok(routes) },
+        Fake {
+            value: data(vec![TailscaleObservation {
+                state: TailscaleState::Absent,
+                interface_index: None,
+                interface_name: None,
+                addresses: Vec::new(),
+            }]),
+        },
+    );
+    let result = HostDiscovery::new(sources, Time).collect();
+    let messages = result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.dimension == Dimension::Routes)
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        messages.contains(&"route 203.0.113.0/24: attribute RTA_MARK (16)"),
+        "{messages:?}"
+    );
+    assert!(messages.iter().all(|message| message.len() <= 256));
+    assert!(
+        messages.contains(
+            &"route source references an interface absent from the interface source: 198.51.100.0/24 (interface index 9)"
+        ),
+        "{messages:?}"
+    );
 }

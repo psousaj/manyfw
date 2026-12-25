@@ -468,13 +468,15 @@ publication, or a container target.
   FORWARD (a destination address or port set, a non-local `dnat`) is
   followed: every later chain is analysed with the rewritten field widened,
   so a redirect of the rewritten traffic is still refused.
-- **Named limit (pre-existing): an INPUT deny and a foreign redirect.** An
-  INPUT deny (v1, or v2 to a `cidr:` destination this host delivers
-  locally) is decided on INPUT, after PREROUTING; a foreign `redirect` (or
-  `dnat` to a local address) of the denied traffic to another local port
-  changes the port the deny matches, so the denied connection may reach
-  that other port's listener. ManyFW does not analyse INPUT denies for this
-  (only FORWARD denies, above); resolve such a translation in its owning
+- **Named limit (pre-existing): INPUT denies, the INPUT deny default, and a
+  foreign redirect.** An INPUT deny (v1, or v2 to a `cidr:` destination this
+  host delivers locally) and the deny default are decided on INPUT, after
+  PREROUTING; a foreign `redirect` (or `dnat` to a local address) changes what
+  they match. Denied traffic may so reach another port's listener, and a
+  redirect to an allowed port keeps the original port reachable from the
+  sources that port is allowed from. ManyFW does not refuse for this (only
+  FORWARD and OUTPUT denies are analysed for bypasses); it warns when a readable
+  translation reaches an INPUT allow. Resolve such a translation in its owning
   tool.
 - **INPUT for `cidr:`/`zone:` destinations.** The rule is also planned on
   INPUT unless no destination network of the family overlaps what this host
@@ -703,7 +705,7 @@ neither). Apply and `apply --dry-run`:
 `forward-check` verifies the same bindings on a confirmed plan (exempted
 links, allow bridges and targets, the INPUT derivation on live routes, the
 publications; not yet a NAT entry's live target delivery and forwarding,
-which Apply checks and `status`, #65 stage 8, will) and reports `drifted`, or `unknown` when one cannot be read;
+which Apply checks, and which `status` reports under `conflicts`) and reports `drifted`, or `unknown` when one cannot be read;
 it never reports `in_sync` for one it did not check. Owned tables in this
 layout are a new recovery semantics (`publication-v1+fence-v1+chains-v12`;
 `chains-v2` was the stage-2 build before its audit, `chains-v3` the build
@@ -918,6 +920,20 @@ chains of `inet manyfw`, and each `dnat` or `redirect` also as the
   not close it. Its scope gets the chain's connection state (FORWARD
   included); under an allow default the INPUT default of IPv4 is planned as
   for FORWARD and OUTPUT rules.
+- **Only translated connections.** `ct status dnat` is set only when the
+  translation changes the connection's address or port (Linux
+  `nf_nat_setup_info`). A redirect or `dnat` that keeps the port of a
+  connection already addressed to its target (for a redirect, the input
+  interface's primary IPv4 address) changes nothing, so the derived accept does
+  not match it: the explicit rules and the default decide. Under an IPv4 INPUT
+  deny default the plan warns (`nat_warnings`), whether or not an explicit
+  allow covers the port; the emitted rules are the same. A connection whose
+  destination address a translation changes is delivered to that address, where
+  nothing may listen: the lockout check never counts it as accepted, and
+  refuses a management connection over it. It does the same for a redirect
+  when it cannot tell the input interface, since the kernel drops a redirected
+  packet whose input interface has no IPv4 address. Read from the kernel
+  source; not yet evidenced on a real kernel.
 - **Refusals.** A dstnat to a Docker container address (an observed
   container address, a published endpoint's or any network attachment's,
   or one in a Docker network's subnets; with Docker's
@@ -1114,8 +1130,8 @@ listing verification compares every chain in order, which enforces the same
 adjacency, and docker-sync's validator holds the checkpoint's rule.
 
 **`manyfw docker-sync --watch`** (a service: `packaging/systemd/manyfw-docker-sync.service`,
-`packaging/openrc/manyfw-docker-sync`; installed by the KVM harness until
-`manyfw enable` installs it, #65 stage 8) requires root in the same
+`packaging/openrc/manyfw-docker-sync`; installed by `manyfw enable`, #68)
+requires root in the same
 environment gate as Apply and a working nft; it is the only mode (`--watch`
 is required, and there is no `--flush`). It subscribes to Docker's container
 and network events on the local socket, looks at the sets at once, then on
@@ -1483,6 +1499,19 @@ planned network is bound into the plan (and the set's name): a network
 recreated under the same name, subnets, bridge name, and link is refused by
 Apply, stops the renewal, and is `drifted`.
 
+**After a reboot** (#68) the planned bridge ifindex no longer applies. When the
+kernel's boot ID differs from the one `confirm` recorded, docker-sync accepts a
+planned network only if its ID, `bridge` driver, bridge name, full subnet set
+(both families), single `bridge` link holding every reported gateway, and the
+absence of any other holder or claimant all agree with the plan ([security
+model](SECURITY.md#docker-source-bridges-after-a-reboot)). It records the new
+ifindex in `<hex of the transaction ID>.correlation`, beside the record, before
+admitting by it, and that index is then required for the rest of the boot (a
+running docker-sync also holds it in memory, should the file disappear).
+`forward-check` and `status` use the same rule without writing. A mismatch is
+`drifted`; evidence that cannot be read is `unknown`; both withhold. Set names
+and rules do not change.
+
 `forward-check` on a confirmed plan with `docker:` sources reports
 `drifted` when a planned network changed or a set holds an address Docker
 does not justify (a stale admission), and `unknown` (never `in_sync`) while
@@ -1603,7 +1632,10 @@ there is no repository-relative default policy path.
   networks (name, driver, resolved bridge interface, and IPAM subnets and
   gateways, from the Engine's network listing) when the Engine was reached,
   and the host observation each link's kind (`IFLA_INFO_KIND`) when netlink
-  reports it; older snapshots without them stay valid.
+  reports it; older snapshots without them stay valid. A partial host
+  dimension carries diagnostics naming the failed dump or the record it could
+  not state, and the planner repeats them, with the limitation kinds, in its
+  `host <dimension> observation is incomplete or unavailable` refusal.
 - `manyfw plan --input <planner-input.json> [--bind]` emits a versioned JSON
   planner bundle (`--diagnostic-input` remains an accepted alias). Without
   `--bind` it does not inspect live firewall state, needs no privilege, and
@@ -1635,6 +1667,61 @@ there is no repository-relative default policy path.
   chain names the observed resource (`manyfw/input`); the difference is
   intended. Observation and planner failures are reported as
   `observation: ...`, `capability probe: ...` and `planner refused: ...`.
+
+  **One-step Apply preconditions.** Every plan carries an INPUT default. Beside
+  another manager's base chain on the INPUT hook in the nftables listing (UFW,
+  firewalld, iptables-nft's `INPUT` chain or a hand-written input chain) it is
+  applicable only when all of these hold (owner decision, 2026-12-24, ADR-0007;
+  KVM guest evidence in run 51720893851; one independent source-review audit,
+  repairs not re-audited):
+
+  - the policy is `version = 2`;
+  - ManyFW's own table is established (absent or verified, with the ownership
+    boundary supported), so INPUT operations are written in ManyFW's chain only;
+  - every statement of every listed foreign rule is read, in every family and
+    hook;
+  - every foreign base chain on INPUT has a readable priority strictly after
+    ManyFW's (-300);
+  - the conflict analysis reads the chain and proves every allow. A `set` or
+    `map` update statement is an undecided match: what follows it in its rule
+    may not run.
+
+  A schema v2 plan with a FORWARD deny or deny default also needs every foreign
+  base chain on FORWARD to run strictly after -300; otherwise it is refused with
+  `a foreign FORWARD chain must run after ManyFW's: chain <family> <table>
+  <chain> runs on FORWARD at priority <n>, not after ManyFW's chain (-300)`.
+
+  The plan then carries a notice in `input_warnings` and `explanations`:
+  `this host also has INPUT rules (<manager>: <table>/<chain>) that ManyFW does
+  not manage and never changes. ...`, which for a deny default says that it
+  closes the ports they allow and the policy does not. `<manager>` is `ufw`,
+  `firewalld`, `iptables` or `unrecognized manager`, a hint read from names; the
+  chain stays `owner: Unknown`. iptables-legacy INPUT rules are named
+  `iptables-legacy: <table>/INPUT`. It is printed by `plan --observe`, the Apply
+  review and the dry run. It also says that a later conflicting change of those
+  rules makes `status` report a conflict and the boot restore refuse the whole
+  policy.
+
+  Beside it, on any host, a foreign PREROUTING `redirect` or `dnat` to a local
+  address that hands an INPUT allow traffic from another port (or, for an allow
+  naming a destination, another address) adds one warning per rule and allow to
+  the same fields: `redirected traffic reaches an allowed port: <rule location>
+  rewrites <family> <protocol> port <original> to <target> before ManyFW's INPUT
+  chain, ...` (see the named limit on INPUT denies). It never refuses.
+
+  Otherwise `plan --observe` blocks, and `apply -f <policy>` refuses before any
+  change. The reasons include `Ownership { resource: "<table>/<chain>", owner:
+  Unknown }` and `one-step Apply is not supported beside another manager's INPUT
+  chain (<manager>: <table>/<chain>): <why>. Nothing was changed. ...`, where
+  `<why>` names the condition that failed; a shadowed or possibly shadowed allow
+  is refused with the conflict diagnostic (`allow rule <id> conflicts with ...`
+  or `may conflict with ...`). On a default UFW or firewalld host every IPv6
+  allow is a possible conflict (UFW's `rt` drop, firewalld's reverse-path drop).
+  Apply, the dry run, `status` and the boot restore repeat the analysis and, for
+  schema v2 plans, the fully-read and priority conditions on the live ruleset;
+  there the refusal begins `another manager's INPUT chain cannot stand beside
+  ManyFW's:`. A foreign FORWARD chain does not refuse ManyFW's own FORWARD
+  rules.
 - `manyfw apply --file <FILE> --experimental` takes a planner bundle or a TOML
   policy. The file is a bundle when its first non-blank byte, after a UTF-8 BOM,
   is `{`; otherwise it is parsed as a policy; a file that is neither is
@@ -1647,12 +1734,14 @@ there is no repository-relative default policy path.
   runs a `policy_observation` check first, then every check below on the
   bundle it produced. The Apply and dry-run reports gain `plan_source`
   (`bundle` or `policy`) and `operations_by_chain` (every operation by owned
-  chain: `input`, `forward`, `output`, `dstnat`, `srcnat`). These are the only
-  additions to those JSON reports: byte-identity covers the planner's artifacts
+  chain: `input`, `forward`, `output`, `dstnat`, `srcnat`) and `management`
+  ([the management-path check](#management-path-protection-67)). These are the
+  only additions to those JSON reports: byte-identity covers the planner's artifacts
   and the emitted rules, not the reports, and the golden
   `crates/manyfw-cli/tests/golden/apply-report-bundle.json` shows an old
-  bundle's report with just those two fields added (and `confirm_instructions`,
-  added by the stage-6 final audit).
+  bundle's report with `plan_source`, `operations_by_chain` and
+  `confirm_instructions` (added by the stage-6 final audit, its text updated
+  for #67) added; `management` is added by the live Apply only.
 
   **Streams (a contract the KVM harness tests).** `apply`, `apply --dry-run`,
   `confirm`, `recover` and `docker-sync` write **stdout: one pure JSON object on
@@ -1668,7 +1757,10 @@ there is no repository-relative default policy path.
   and `review: confirm: ...`, where to confirm from) is printed only after
   every pre-mutation check has passed, at the transaction runner's last guard,
   immediately before the batch is submitted: a refused bundle Apply prints no
-  review, only the diagnostic.
+  review, only the diagnostic. The one exception: the confirmation deadline is
+  checked again after the review is written, so an Apply whose review write
+  stalls past it is refused with nothing applied, and stderr ends with the
+  review and then the diagnostic.
 - `manyfw bind --file <planner-bundle.json> [--output <path>]` is read-only. It
   checks that the bundle is current with its input, reads the ManyFW-owned
   `inet manyfw` table (verifying its marker), and records its canonical
@@ -1724,6 +1816,175 @@ there is no repository-relative default policy path.
   `unknown`. Replace it by re-planning, binding, and Applying a new bundle
   (`manyfw plan --input <planner-input> --bind`, review, then Apply), which
   replaces the owned table.
+- `manyfw enable` (#68, root) installs the unit files built into the binary
+  (`/etc/systemd/system/*.service`, or `/etc/init.d/*` for OpenRC), then
+  enables, restarts and verifies `manyfw-recovery` and, only when the latest
+  confirmed plan has a `docker:` source (or, with no known latest one, any
+  confirmed plan has), `manyfw-docker-sync`, looking four more times, half a
+  second apart, before calling a service active. It enables
+  `manyfw-restore` (OpenRC: `boot` runlevel) and verifies that it is enabled,
+  but never starts or restarts it: `enable` does not create, replace or delete
+  `inet manyfw`, and the confirmed policy is restored at the next boot. It
+  refuses, changing nothing, without root and a
+  root-owned executable, without a running systemd or OpenRC, when the
+  executable is not `/usr/bin/manyfw`, while a transaction is pending or in
+  `rollback_failure`, when the confirmed plan cannot be read, and over a unit
+  file that is neither marked `# manyfw-unit-v1` nor a ManyFW unit of an earlier
+  release. Success prints `{"status":"enabled","service_manager",
+  "services":[{"name","state":"enabled_and_active"|"enabled_for_next_boot"}],
+  "notes":[...]}` and exits 0; `enabled_for_next_boot` is `manyfw-restore`'s. Any step that fails exits 1 with a structured error (`stage: enable`)
+  naming each service's state. When the recovery storage already shows that the
+  next boot's restore will refuse, the units are still installed and enabled,
+  but the report has `"status":"enabled_restore_blocked"` and
+  `"restore_blocker":{"state":...,"details":[reason,remedy]}`, a line goes to
+  stderr, and it exits 1. `reason` is what the boot restore would record, and
+  `state` is the first of its refusals that applies:
+  `recovery_arm_invalid` (an orphaned arm, one that cannot be read, or a bad arm
+  of an unfinished transaction), `latest_confirmation_unknown`, `confirmed_record_unusable` (no
+  post-Apply fingerprint or checkpoint, or a plan that cannot be executed),
+  `recovery_semantics_mismatch`, or `confirmed_artifact_unusable` (missing,
+  unreadable, not matching its binding, or not what this build generates).
+  Without a confirmed policy nothing blocks (a bad arm aside), so `enable`
+  before the first Apply exits 0, with a note that nothing will be restored
+  until a policy is applied and confirmed. With one and no blocker, the note
+  says only that the stored records are usable: the boot restore still judges
+  the host. The host gates of the restore (nft and kernel
+  versions, the live table, admission) are not judged. It holds the transaction
+  lock from the pending check to the last service change.
+
+  Under systemd it then runs, starting no unit and without the lock,
+  `systemctl show --property=UnitPath` and then `systemd-analyze verify
+  --man=no default.target` (debug logging, so that the computed boot transaction is
+  named; 30 s for all of it together) and reads the ordering-cycle lines, in the
+  form of systemd 255 and of later releases, and the jobs that show what was
+  computed. `verify` gets the directories of the running manager's `UnitPath`,
+  in their order, as `SYSTEMD_UNIT_PATH` with no trailing colon, so that it
+  reads the units that manager's generators wrote; an answer that is not one
+  `UnitPath=` line of absolute paths (none quoted or holding `:`), or one without
+  `/run/systemd/generator`, means the check could not run. Both commands inherit
+  no `SYSTEMD_*` variable and no `DBUS_SYSTEM_BUS_ADDRESS`, and start in `/`.
+  A cycle whose members or deleted jobs include `manyfw-restore.service` or
+  `manyfw-recovery.service` makes the report
+  `"status":"enabled_restore_blocked"` with
+  `"restore_ordering_cycle":{"state":"restore_ordering_cycle",
+  "cycles":[{"members":["<unit>/<job>",...],"deleted_jobs":["<unit>/<job>",...]}],
+  "details":[reported,note]}` (only the cycles naming a ManyFW unit), a line
+  `ERROR: restore_ordering_cycle: ...` on stderr and exit 1, the units installed
+  and enabled. It is a field of its own: `restore_blocker` may be set beside it,
+  and `status` does not judge it. Such a cycle counts even from a run that then
+  fails, and the notes of the runs before it are kept. When systemd deletes the
+  job of one of these units along with the job a cycle's deletion named
+  (`Deleting job ... as dependency of job ...`, directly or through other such
+  lines), that job joins the cycle's `deleted_jobs`. Deleted so for anything
+  else, or to resolve conflicting jobs (`Fixing conflicting jobs ... by deleting
+  job <unit>/start`), it is not a cycle: the report has `"restore_job_dropped":
+  {"state":"restore_job_dropped","jobs":["<unit>/start",...],
+  "details":[reported,note]}`, a line `ERROR: restore_job_dropped: ...`, the same
+  status and exit 1. Both fields may be set. A run that only drops a job still
+  has its cycles noted. Other cycles block nothing; the run is then repeated up
+  to eight times in all, since systemd reports one cycle at a time and deletes a
+  job of its choosing. A note then says that a cycle runs through
+  `manyfw-docker-sync.service` (`docker:` sources stay unadmitted if the boot
+  skips it), or else that it is between other units, and in how many computed
+  runs no ManyFW unit was named by a cycle. The transaction counts as computed
+  only when systemd logs the enqueued start job and no `Failed to create
+  <unit>/start`. A computed transaction without an installed
+  `manyfw-restore.service/start` job adds the note `the boot transaction does
+  not include manyfw-restore.service: it will not run at boot` when every
+  computed run lacked it, and otherwise `in N of M run(s) the boot transaction
+  does not include manyfw-restore.service: it may not run at boot`; the last
+  note then promises no restore. One without
+  `manyfw-recovery.service/start` adds the same kind of note for that unit,
+  saying that a pending transaction is not, or may not be, rolled back at boot.
+  Neither changes status or exit code. When on the first run `systemd-analyze`
+  is missing, is ended by a signal, writes more than 32 MiB, does not finish in
+  time or does not show a computed transaction, a note says that the check could
+  not run; the status and exit code do not change (the check is advisory, and a
+  failure none of these shows reads as an answer). When a later run does so, or
+  the 30 s run out, what the earlier runs showed stands and a note says
+  `stopped after N computed run(s) of at most 8` and why. The commands start no unit
+  and no unit generator; `verify` runs the host's systemd environment
+  generators, as root. The result reflects the units as of the last
+  daemon-reload, which `enable` has just run, and the order in which systemd
+  reports cycles is sampled. OpenRC has no such check: it resolves dependency
+  loops itself, deleting no service.
+- `manyfw disable` (#68, root) stops and disables ManyFW's services, deletes
+  only the verified marked `inet manyfw` table by kernel handle under the
+  transaction lock, removes the marked unit files, and keeps `/var/lib/manyfw`.
+  It refuses without root or a supported service manager and while a
+  transaction is pending or in `rollback_failure`. Success prints
+  `{"status":"disabled","service_manager","services":[{"name","state":
+  "removed"|"disabled"|"not_installed"}],"notes":[...]}`; anything not undone
+  exits 1 (`stage: disable`). After a later `enable`, the next boot restores the
+  latest confirmed policy. Both commands first record as `failure` any
+  transaction that stopped in `Preflight` or `Checkpoint` and whose lock is
+  free ([security model](SECURITY.md#services-boot-restore-and-status)).
+- "Latest confirmed" is the confirmation order written by `confirm`, never a
+  clock or a file time; `status`, `forward-check` and the boot restore refuse
+  when it cannot be told. A later confirmation supersedes records without a
+  valid order that existed when it was made ([security
+  model](SECURITY.md#services-boot-restore-and-status)).
+- `manyfw recover --boot-restore` (#68, root; run by `manyfw-restore`) recreates
+  an absent `inet manyfw` from the latest confirmed transaction with one
+  exclusive-create batch, after the integrity checks and the boot-time subset of
+  Apply's admission ([security model](SECURITY.md#services-boot-restore-and-status)).
+  Under systemd, when `firewalld.service` is active or activating, it first
+  waits up to 30 s for firewalld's D-Bus property `state` to be `RUNNING` or
+  `FAILED` and otherwise refuses (`firewalld has not reported that its rules
+  are loaded (...)`, or `cannot tell whether firewalld.service is part of this
+  boot (...)`); with a pending transaction, no confirmed one, the table already
+  present, firewalld `inactive` or `failed` with no job, or OpenRC, it does not
+  wait. While the unit is `deactivating` or has a job pending it is looked at
+  again within the same 30 s, and refused if it has not settled (`firewalld.service
+  was still <ActiveState>[ with a job pending] after 30 s`). One seen up or
+  starting that ends `inactive` or `failed` with no job is refused
+  (`firewalld.service stopped running while it was waited for`); one first seen
+  `deactivating`, or down with a job pending, that ends so is left out, with no
+  `waited_for`. An answer without both the `ActiveState` and the `Job` line
+  cannot be told and refuses. A wait adds
+  `"waited_for":[{"manager":"firewalld","state":"RUNNING","waited_ms":N}]` to
+  the result (`state`: `RUNNING`, `FAILED`, or `unreported` with a refusal);
+  the field is absent otherwise, and records without it stay valid.
+  It prints `{"status","transaction_id","detail","boot_id","unix_time",
+  "confirmation_head"}` (the newest confirmation sequence then, 0 when none) and
+  exits 0 for `restored`, `already_present`, `no_confirmed_plan` and
+  `deferred_to_recovery`. A refusal (nothing changed) or a failed verification
+  exits 1 (`stage: apply_or_recovery`). Every outcome is also recorded in
+  `/var/lib/manyfw/boot-restore.json` (`refused` and `failed` included) when the
+  storage exists and is trusted.
+- `manyfw status [-F|--format auto|human|json]` (#68, root, read-only) reports,
+  as `{"version":1,"overall",...}`: `confirmed_plan` (state, transaction,
+  `confirmed_at_unix` from the record file's time, for information only,
+  summary), `pending_transaction`, `owned_table` (`in_sync`, `differs`,
+  `missing`, `unconfirmed`, `none`, `unknown`), `recovery_supervisor`
+  (`running`, `not_running`, `not_enabled` when running but not enabled, which
+  Apply refuses too, `unknown`), `restore_blocker` (`none`, with a detail for
+  each superseded damaged confirmation and each record file others can read, one of `enable`'s blocker states, found
+  by the same read-only check, or `unknown`; any blocker makes the report not
+  healthy), `boot_restore` (this boot's outcome,
+  `pending_next_boot` when `enable` enabled it in this boot and it has not run,
+  `superseded_by_later_confirmation` when it was `refused` or `failed` and a
+  policy confirmed afterwards is `in_sync`, `never_run`, `not_run_this_boot`,
+  `not_enabled`, `unknown`), `docker_sync` (`healthy`, `not_needed`,
+  `not_running`, `unsynced`, `drifted`, `docker_source_replan_required` when a
+  planned `docker:` source network has another ID, bridge or subnets, another
+  ifindex within one boot, or cannot be proven to be the planned one after a
+  reboot, which only a new plan and Apply ends, `unknown`, also when what would
+  tell whether a source network is the planned one cannot be read, or
+  docker-sync has not recorded a re-correlation yet; its `details` also
+  hold one line per network re-correlated in this boot, `Docker network <name>
+  re-correlated after a reboot: bridge <bridge> ifindex <planned> -> <now> (boot
+  <boot ID>, by <writer>, at unix time <seconds>)`, and a re-correlated source
+  that is in sync is `healthy`), `nat_host_addresses`
+  (`none`, `current`, `changed`, `unknown`), `conflicts` (Apply's admission of
+  the confirmed plan now: `clear`, `refused` with the reason, `unknown` when it
+  refuses while evidence is missing, such as Docker unreachable or unreadable
+  legacy tables, addresses or links, `not_checked`) and `docker_publications`
+  (the `forward-check` report, which `forward-check` still prints alone). Each
+  item carries `details`. `overall` is `healthy`, `degraded`, `unknown` or
+  `no_confirmed_plan`; anything that cannot be observed is `unknown`, never
+  healthy, and a recovery supervisor that is not running is never healthy. It
+  exits 0 only for `healthy`; without root it exits 1 with `stage: status`.
 - `manyfw apply --file <planner-bundle.json> --experimental --dry-run [-t|--timeout N]`
   runs every Apply admission check below without mutating anything: the
   experimental opt-in and timeout bounds, root with a root-owned
@@ -1745,7 +2006,8 @@ there is no repository-relative default policy path.
   a refusal exits non-zero with a structured error (`stage: apply_dry_run`)
   naming the refusing check. A live race between the dry run and a later
   Apply is not excluded; Apply repeats every check.
-- `manyfw apply --file <planner-bundle.json> --experimental [-t|--timeout N]` is an
+- `manyfw apply --file <planner-bundle.json> --experimental [-t|--timeout N]
+  [--allow-management-change]` is an
   experimental operation, not a supported production firewall manager: it
   changes this host's firewall, behind the confirmation deadline and automatic
   rollback. It requires root, a root-owned executable
@@ -1865,14 +2127,16 @@ there is no repository-relative default policy path.
   also scans durable pending records for missing arm requests; orphaned arms or
   unreadable transaction storage are surfaced as critical and block new applies
   rather than being silently ignored.
-- `manyfw confirm <transaction-id>` confirms a verified pending apply by
-  reading the one-time token from stdin, so it is not exposed in process
+- `manyfw confirm <transaction-id> [--console]` confirms a verified pending apply
+  by reading the one-time token from stdin, so it is not exposed in process
   arguments or command history. The transaction ID is the `transaction_id`
-  Apply printed.
-  `manyfw recover` requires exactly one of `--watch` or `--rollback`.
+  Apply printed. It is refused from a connection that was already open when the
+  change was applied ([below](#management-path-protection-67)).
+  `manyfw recover` requires exactly one of `--watch`, `--rollback`, or
+  `--boot-restore`.
   `manyfw recover --watch` runs the separately supervised worker under the
   packaged systemd unit or OpenRC service; operators
-  must install/enable it explicitly. If an automatic rollback
+  install it explicitly, with `manyfw enable`. If an automatic rollback
   attempt fails, the worker retains the durable critical record and matching
   recovery arm, then retries at a throttled interval only while the arm and
   transaction identity still match. Each retry uses the same checkpoint and
@@ -1960,7 +2224,9 @@ there is no repository-relative default policy path.
   worker reports it as critical, naming the likely holder, and keeps
   waiting. The worker starts with only the root check, so it can
   expire (abort) waiters that never mutated even while its nft does not
-  run; it handles an expired request before, and independently of, the
+  run; on each pass it also records as `failure` a `Preflight` or `Checkpoint`
+  transaction whose lock is free (its Apply died before it could change
+  anything); it handles an expired request before, and independently of, the
   readiness check (nft runs, build identity known) that gates a new
   acknowledgement, and samples the deadline again right before writing one.
   A refusal raised by Apply's last read-only revalidation, before the nft
@@ -2021,6 +2287,81 @@ idempotence, ordering independence, and duplicate elimination. Golden tests may
 lock the normalized representation and diagnostic codes once their format is
 stable.
 
+## Management-path protection (#67)
+
+ADR-0007 §2. The *management connection* is every inbound TCP connection held by
+the nearest process among the command and its ancestors below `init` that holds
+one: a non-listening socket whose local port has a listener on this host.
+IPv4-mapped IPv6 tuples are treated as IPv4. Limits are in the
+[security model](SECURITY.md#remote-management-lockout-protection).
+
+**Dry run and Apply.** Before any mutation (dry run check `management_path`,
+after `transaction_plan`), a new connection with the same client address, local
+address and port is evaluated against the planned owned chains: ManyFW's
+`dstnat`, then INPUT in emitted order (first match, family default). The input
+interface is the one non-`lo` interface holding the local address, otherwise
+unknown (which matters only if the outcome depends on it). The check is about
+new connections and promises nothing for the running one: schema v2 accepts
+established connections before the rules, schema v1 only after its explicit
+INPUT rules, so a v1 deny also stalls the session that matches it. A *local hop*, a
+management connection whose client is loopback or an address this host holds
+(IPv4-mapped included), is undecided whatever the rules say: it does not prove
+the remote path. The refusal reason
+starts `management path:` and names the client, the local address and port and
+the deciding rule or default. A translation that keeps the port and changes the
+destination address is accepted only if one listening TCP socket, of any
+process, serves both addresses (a wildcard of the family, not bound to a
+device, with no other socket on either); none listed on the new address gives
+the `would cut` reason (`nothing listens on <address>:<port>`):
+
+| Reason | Meaning |
+| --- | --- |
+| `the planned policy would cut a new connection ...` | a drop or reject, or ManyFW's `dstnat` forwards it to another host |
+| `it cannot be told whether the planned policy accepts a new connection ...` | the plan does not decide it: an ambiguous input interface, a `docker:` source set, a translation to another port, or to another address where a different or device-bound socket may answer, the sockets cannot be read, or the host has a VRF device |
+| `it cannot be told whether the planned policy accepts a new remote connection ...` | the management connection is a local hop |
+| `cannot determine the connection this command runs over ...` / `cannot read this host's addresses ...` | detection failed |
+
+`--allow-management-change` turns each of these into a warning; it changes
+nothing else. With no management connection, each SSH listener (port 22, or any
+listener of an `sshd` or `dropbear` process) to which the plan drops new
+connections from every source is a warning, per family
+(`... drops new IPv4 connections ...`); `[::]` is judged for both. A scan that
+cannot read a process that still exists is itself a warning.
+
+The `management` field of both reports is
+`{"connections": [{"client": "<ip:port>", "local": "<ip:port>"}], "check": C}`,
+with `C` one of `new_connection_accepted`, `overridden` (a reason above was
+overridden) or `not_detected` (`connections` empty).
+
+**Snapshot.** After the batch commits, under the transaction lock, Apply writes
+`/var/lib/manyfw/transactions/<hex id>.connections` (root-only, the record file
+checks): `{"version": 1, "connections": [{"client": ..., "local": ...}]}`, every
+non-listening TCP socket and the management connections detected before the
+change. The record binds its digest in `progress`
+(`connection_snapshot:<sha256>`). If it cannot be taken or stored, the change is
+rolled back. The file is removed when the record is saved as confirmed, rolled
+back or failed; a removal failure is a warning on stderr.
+
+**Confirm.** Under the transaction lock, after the deadline, state and token
+checks, `confirm` succeeds only if the management connection is absent from the
+snapshot and is not a local hop (a loopback, held or locally routed client), or there is none, `--console` is given and the
+controlling terminal is `/dev/ttyN`, `/dev/ttyS*`, `/dev/ttyAMA*` or `/dev/hvc*`. It refuses with
+`confirmation refused: ...` (exit non-zero, the transaction stays pending): a
+connection already open at Apply; a local hop; no management connection without
+`--console`;
+`--console` with a management connection or without a console terminal; a
+missing, altered, unreadable or corrupt snapshot (including a transaction an
+earlier build started); failed detection or unreadable host addresses. The
+deadline is checked again after these, and an expired one rolls back as the
+first check does (`transaction deadline has expired`). The record format is otherwise
+unchanged, so the recovery semantics are not bumped: rollback never reads the
+snapshot.
+
+`confirm` prints `{"status":"confirmed","transaction_id"}` and exits 0. When
+the record was replaced but syncing it failed, the status is
+`confirmed_durability_uncertain`, with a `detail` also warned on stderr, and it
+exits 0: the transaction is confirmed.
+
 ## Not implemented in this issue
 
 - Docker event discovery beyond docker-sync's (#65 stage 5) use of the
@@ -2037,13 +2378,17 @@ stable.
 - General-purpose enforcement. The experimental nftables `apply`, `confirm`,
   rollback, and recovery path is opt-in (`--experimental`) and, by owner
   decision of 2026-12-09, may run on a real host (ADR-0007); it is not claimed
-  production-ready, a confirmed policy is not restored at boot, and the lockout
-  protection is the confirmation deadline (confirm from a new connection;
-  the refusal of plans and confirmations that cut the management connection is
-  deferred).
+  production-ready, a confirmed policy is restored at boot only after `manyfw
+  enable` (evidenced on KVM guests only, see docs/TEST-MATRIX.md), and the lockout
+  protection (the confirmation deadline and the
+  [management-path checks](#management-path-protection-67)) is limited as the
+  security model says.
 - Reachability proofs or claims that a policy protects a host.
-- The remaining #65 stages: lockout protection (stage 7, deferred by the owner
-  on 2026-12-09), host authorization and boot restore and `status` (stage 8).
+- KVM evidence for the remaining #65 stages (#69): the lockout protection
+  (stage 7, #67) and boot restore, `enable`/`disable` and `status` (stage 8,
+  #68) are implemented and evidenced by the `vps-host` suite on disposable KVM
+  guests (run 51643647738, see docs/TEST-MATRIX.md), not on a real VPS. Host
+  authorization was dropped by the owner on 2026-12-09.
   Stage 2 (INPUT and FORWARD derivation, FORWARD allows and default,
   connection state), stage 3 (OUTPUT), stage 4 (NAT), stage 5 (`docker:`
   sources and docker-sync) and stage 6 (live observation and the one-step

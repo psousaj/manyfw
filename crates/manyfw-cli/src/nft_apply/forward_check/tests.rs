@@ -1,5 +1,6 @@
 use super::*;
 use crate::dry_run::unidentified_tests::{GAPS, with_gap, with_unidentified};
+use crate::nft_apply::check_source_set_networks;
 use crate::nft_apply::tests::{
     explicit_forward_host, forward_target_observation, forward_target_plan, interrupted_fixture,
 };
@@ -9,6 +10,7 @@ use crate::nft_apply::{
 };
 use manyfw_core::backend::{AddressFamily, PlanOperation};
 use manyfw_core::docker::{Completeness, DockerDiscoveryResult};
+use manyfw_core::transaction::TransactionState;
 use manyfw_core::transaction::{FileStore, TransactionStore};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
@@ -493,15 +495,20 @@ fn forward_check_reads_latest_filestore_confirmation_without_repairing_permissio
     let store = FileStore::new(&directory);
     assert!(latest_confirmed_record(&root, uid).unwrap().is_none());
 
+    // Confirmed in the order z, a; their file times say the opposite.
     for (id, state, seconds_ago) in [
-        ("z", TransactionState::Confirmed, 2),
-        ("a", TransactionState::Confirmed, 1),
+        ("z", TransactionState::Confirmed, 1),
+        ("a", TransactionState::Confirmed, 2),
         ("p", TransactionState::Confirmation, 0),
     ] {
         let mut record = confirmed(forward_target_plan());
         record.plan.transaction_id = id.into();
-        record.state = state;
+        record.state = TransactionState::Confirmation;
         store.save(&record).unwrap();
+        record.state = state;
+        if state == TransactionState::Confirmed {
+            manyfw_core::transaction::save_confirmed(&store, &mut record).unwrap();
+        }
         let path = directory.join(format!("{:02x}.json", id.as_bytes()[0]));
         fs::File::open(path)
             .unwrap()
@@ -518,9 +525,19 @@ fn forward_check_reads_latest_filestore_confirmation_without_repairing_permissio
     );
 
     let path = directory.join("61.json");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(latest_confirmed_record(&root, uid).is_err());
-    assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o644);
+    // Readable by others: usable, and this read-only path leaves the mode.
+    for mode in [0o644, 0o640, 0o604, 0o611] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(latest_confirmed_record(&root, uid).is_ok(), "{mode:o}");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, mode);
+    }
+    // Writable by others: refused.
+    for mode in [0o620, 0o602, 0o666] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        let error = latest_confirmed_record(&root, uid).unwrap_err().to_string();
+        assert!(error.contains("writable by group or others"), "{error}");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, mode);
+    }
 }
 
 #[test]
@@ -1349,4 +1366,109 @@ fn an_anonymous_overlapping_publication_is_drift_in_every_mode_and_for_allows() 
     }
     // The control: with no anonymous container the drop still verifies.
     validate_forward_docker_targets_with(&drop_plan, &observed, verified).unwrap();
+}
+
+/// A `docker:` source's planned bridge no longer standing as planned is a
+/// named condition of its own: its rules match names, but nothing is
+/// admitted until a new plan.
+#[test]
+fn a_changed_source_network_is_told_apart_from_other_drift() {
+    use crate::nft_apply::docker_sync::tests::{container, docker, links, plan};
+    let plan = plan();
+    let running = docker(vec![container("docker:web", "c-web", "172.21.0.5")]);
+    let stale = |docker: &DockerDiscoveryResult, index: u32| {
+        stale_source_networks(&plan, docker, &links(index))
+    };
+    assert_eq!(stale(&running, 101), Ok(None));
+    let reason = stale(&running, 102).unwrap().unwrap();
+    assert!(reason.contains("ifindex 102"), "{reason}");
+    let mut recreated = running.clone();
+    recreated.networks.as_mut().unwrap().networks[0].id = Some("recreated-id".into());
+    assert!(
+        stale(&recreated, 101)
+            .unwrap()
+            .unwrap()
+            .contains("recreated-id")
+    );
+    let mut unobserved = running.clone();
+    unobserved.networks = None;
+    assert!(stale(&unobserved, 101).is_err(), "unobserved is not stale");
+}
+
+/// After a reboot (#68) `forward-check` and `status` judge a `docker:` source
+/// network, and the FORWARD default's exemption of its bridge, by the one
+/// re-correlation docker-sync uses.
+#[test]
+fn a_rebooted_host_is_judged_by_the_same_re_correlation() {
+    use crate::nft_apply::docker_sync::tests::{confirmed_record, container, docker, links, plan};
+    use crate::nft_apply::source_links::{BootEvidence, resolve};
+    let record = confirmed_record(plan());
+    let running = docker(vec![container("docker:web", "c-web", "172.21.0.5")]);
+    let judged = |docker: &DockerDiscoveryResult, boot: &str| {
+        let evidence = BootEvidence {
+            boot: Ok(boot.into()),
+            stored: Ok(None),
+            held: Vec::new(),
+        };
+        let resolution = resolve(&record, &evidence, &(docker.clone(), links(7)), 5);
+        stale_source_networks_in(&record.plan, &resolution.links, docker, &links(7)).unwrap()
+    };
+    assert_eq!(judged(&running, "boot-2"), None);
+    // The same boot: the planned ifindex stands.
+    assert!(judged(&running, "boot-1").unwrap().contains("ifindex 7"));
+    let mut recreated = running.clone();
+    recreated.networks.as_mut().unwrap().networks[0].id = Some("recreated-id".into());
+    let reason = judged(&recreated, "boot-2").unwrap();
+    assert!(reason.contains("recreated-id"), "{reason}");
+}
+
+/// Evidence that could not be read is `unknown` to `forward-check` and
+/// `status`, never proven drift and never in sync; a mismatch stays drift.
+#[test]
+fn unreadable_boot_evidence_is_unknown_not_drift() {
+    use crate::nft_apply::docker_sync::tests::{
+        confirmed_record, container, docker, links, listing, plan,
+    };
+    use crate::nft_apply::source_links::{BootEvidence, resolve};
+    let record = confirmed_record(plan());
+    let running = docker(vec![container("docker:web", "c-web", "172.21.0.5")]);
+    let judged = |boot: Result<&str, &str>, stored: Result<(), &str>| {
+        let evidence = BootEvidence {
+            boot: boot.map(str::to_owned).map_err(str::to_owned),
+            stored: stored.map(|()| None).map_err(str::to_owned),
+            held: Vec::new(),
+        };
+        let source = resolve(&record, &evidence, &(running.clone(), links(7)), 5).links;
+        (
+            check_source_sets_in(
+                &record.plan,
+                &source,
+                &running,
+                &links(7),
+                Ok(Some(listing(&record.plan))),
+            )
+            .unwrap(),
+            stale_source_networks_in(&record.plan, &source, &running, &links(7)),
+        )
+    };
+    for (boot, stored, reason) in [
+        (Err("no /proc"), Ok(()), "no /proc"),
+        (Ok(""), Ok(()), "boot ID is empty"),
+        (Ok("boot-2"), Err("permission denied"), "permission denied"),
+    ] {
+        let (health, stale) = judged(boot, stored);
+        assert!(
+            matches!(&health, SetHealth::Unsynced(detail) if detail.contains(reason)),
+            "{reason}: {health:?}"
+        );
+        let error = stale.expect_err(reason).to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+    // The control: proven, so only the empty set is behind.
+    let (health, stale) = judged(Ok("boot-2"), Ok(()));
+    assert!(matches!(health, SetHealth::Unsynced(_)), "{health:?}");
+    assert_eq!(stale, Ok(None));
+    let (health, stale) = judged(Ok("boot-1"), Ok(()));
+    assert!(matches!(health, SetHealth::Drift(_)), "{health:?}");
+    assert!(stale.unwrap().is_some());
 }

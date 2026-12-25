@@ -197,7 +197,7 @@ minimum as coverage grows; never lower it to make a change pass.
 
 Dispatch `compatibility.yml` manually with `kvm_suites` set to `all` or a
 comma-separated subset (`docker-discovery`, `apply-confirmation`, `planner`,
-`packet-verdicts`, `production-recovery`, `openrc-recovery`). Each suite runs
+`packet-verdicts`, `production-recovery`, `openrc-recovery`, `vps-host`). Each suite runs
 in its own `ubuntu-24.04` job (pinned: a rolling `ubuntu-latest` image once
 shipped without Ubuntu apt sources) that enables `/dev/kvm`, runs
 `tests/integration/kvm/run-suite.sh <suite> [shard]`, and uploads
@@ -283,6 +283,57 @@ Speed-ups that were measured and adopted or rejected (run 48314833973):
   delayed batch and the `docker:` source scenarios' expiry waits and 70 s
   probe are scenario semantics, not setup; they set the floor of the two
   longest shards.
+
+#### VPS host suite (#69)
+
+`vps-host` is the VPS-like evidence for host enforcement: SSH-only guests on
+which ManyFW is installed and enabled as an operator would. Its latest passed
+run is 51688354305 on `0a5bf24`, and covers that commit only; the
+[test matrix](TEST-MATRIX.md#run-51688354305-0a5bf24-passed) says what it ran and
+what it does not show (`enable`'s boot ordering cycle report among it), and lists
+the earlier runs.
+It always runs as its fourteen
+shards (`core`, `boot`, `console`, `nat`, `docker`, `docker-nft`, `debian`, `ufw`, `firewalld`,
+`persistent`, `iptables-services`, `fail2ban`, `openrc`, `openrc-nat`), one job and one fresh guest each, named
+`KVM vps-host-<shard>`, within the same 60-minute limit; the image cache key
+covers the Ubuntu, Alpine, Debian and AlmaLinux pins of `lib/images.env`. The
+plan is `tests/integration/kvm/lib/vps_host_shards.py`, described in the
+[test matrix](TEST-MATRIX.md#issue-69-vps-like-host-suite-vps-host). Dispatch
+it alone with
+`gh workflow run compatibility.yml --ref <branch> -f kvm_suites=vps-host`.
+
+The `ufw`, `firewalld` and `persistent` shards require a successful one-step
+Apply beside another manager's INPUT chain, and its refusals (owner decision,
+2026-12-24, [ADR-0007](adr/0007-host-enforcement.md)). `nat`'s
+`lockout_simulator_dnat_local` and `_no_listener` require the lockout
+simulator to read listening sockets (#67). On the stock firewalld image `enable`
+must report that image's boot ordering cycle; on every other guest it must report
+none through a ManyFW unit (#68).
+
+Each shard uploads `kvm-evidence-vps-host-<shard>-<sha>`. The
+`kvm-vps-host-evidence` job downloads them all and runs
+
+```sh
+python3 tests/integration/kvm/evidence/issue69-acceptance.py \
+  --expected-commit "$GITHUB_SHA" shard-evidence/*/
+```
+
+which fails unless every shard is present once, from the dispatched commit with
+a clean worktree and one binary per target installed in its guest, destroyed
+its guest, and passed every required scenario with unchanged foreign state. It
+runs even when a shard job failed, and keeps `kvm-receipt-vps-host-<sha>`.
+
+`lockout_dhcpv6_under_deny` builds its own DHCPv6 server and link inside the
+guest, so it depends on no DHCPv6 from the runner or QEMU; it installs
+`dnsmasq-base` and `isc-dhcp-client` in the `core` guest from the Ubuntu
+repositories. A failed install fails the scenario; only a repository with no
+such package may end it `NotApplicable`
+([test matrix](TEST-MATRIX.md#issue-69-vps-like-host-suite-vps-host)).
+
+Locally, on an authorized KVM runner only,
+`tests/integration/kvm/run-suite.sh vps-host [shard]` runs one shard, or all fourteen
+one after another. It needs the `x86_64-unknown-linux-musl` target for the
+`openrc` and `openrc-nat` shards.
 
 ### KVM runner fallback
 

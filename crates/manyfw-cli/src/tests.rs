@@ -378,10 +378,9 @@ fn the_operator_is_told_where_to_confirm_from_and_a_bundle_shows_the_ipv6_warnin
         "{help}"
     );
     assert!(help.contains("tmux or"), "{help}");
-    assert!(
-        help.contains("does not check where a confirmation comes"),
-        "{help}"
-    );
+    // ADR-0007 2.2: the refusal is enforced, with a console path.
+    assert!(help.contains("refuses a confirmation over"), "{help}");
+    assert!(help.contains("--console"), "{help}");
     let input = crate::dry_run::tests::schema_v2_input();
     let mut plan = manyfw_core::backend::Planner::plan(&input);
     plan.input_warnings = vec![manyfw_core::backend::INPUT_IPV6_CLOSED_WARNING.to_owned()];
@@ -1528,4 +1527,495 @@ fn plan_observe_needs_the_experimental_opt_in_before_it_observes_anything() {
     // The offline plan has no such gate: the opt-in flag does not even parse.
     use clap::Parser;
     assert!(crate::Cli::try_parse_from(["manyfw", "plan", "--input", "i.json", "--bind"]).is_ok());
+}
+
+/// A confirmation that is in place but not synced is reported as one, and
+/// never as a failure.
+#[test]
+fn an_unsynced_confirmation_is_reported_as_confirmed_with_uncertain_durability() {
+    use manyfw_core::transaction::TransactionError;
+    let warning = crate::confirmation_outcome(Err(TransactionError::ConfirmationNotDurable(
+        "store: directory sync failed".into(),
+    )))
+    .unwrap()
+    .unwrap();
+    assert!(warning.contains("is confirmed"), "{warning}");
+    assert!(!warning.contains("roll"), "{warning}");
+    let report = crate::confirmation_report("mfw-1", Some(&warning));
+    assert_eq!(report["status"], "confirmed_durability_uncertain");
+    assert_eq!(report["detail"], warning.as_str());
+
+    assert_eq!(crate::confirmation_outcome(Ok(())), Ok(None));
+    assert_eq!(
+        crate::confirmation_report("mfw-1", None)["status"],
+        "confirmed"
+    );
+    assert_eq!(
+        crate::confirmation_outcome(Err(TransactionError::Busy)),
+        Err(TransactionError::Busy)
+    );
+}
+
+/// The recovery worker itself ends an Apply that stopped before mutating, and
+/// leaves one whose lock is held.
+#[test]
+fn the_recovery_worker_pass_fails_only_unstarted_records_with_a_free_lock() {
+    use manyfw_core::transaction::{FileStore, TransactionStore};
+    let directory =
+        std::env::temp_dir().join(format!("manyfw-worker-unstarted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let store = FileStore::new(&directory);
+    let record = TransactionRecord {
+        plan: TransactionPlan {
+            transaction_id: "mfw-unstarted".into(),
+            ownership_domain: "nft:inet:input".into(),
+            operations: vec![],
+            preconditions: vec![],
+            ownership_fingerprint: "before".into(),
+            deadline_seconds: 1,
+        },
+        state: TransactionState::Checkpoint,
+        checkpoint: None,
+        confirmation_token_hash: None,
+        confirmed_deadline: None,
+        post_apply_fingerprint: None,
+        progress: vec![],
+        diagnostics: vec![],
+    };
+    store.save(&record).unwrap();
+    let apply = FileStore::new(&directory);
+    let domain = record.plan.ownership_domain.clone();
+    apply.acquire_domain(&domain, "running").unwrap();
+
+    let records = crate::end_unstarted_then_list(&store).unwrap();
+    assert_eq!(records[0].state, TransactionState::Checkpoint);
+
+    apply.release_domain(&domain, "running");
+    let records = crate::end_unstarted_then_list(&store).unwrap();
+    assert_eq!(records[0].state, TransactionState::Failure);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A backend that only records which checkpoints it was asked to restore.
+#[derive(Clone, Default)]
+struct Restores(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl manyfw_core::transaction::TransactionBackend for Restores {
+    fn preflight(&self, _: &TransactionPlan) -> manyfw_core::transaction::Result<()> {
+        unreachable!()
+    }
+    fn checkpoint(&self, _: &TransactionPlan) -> manyfw_core::transaction::Result<Checkpoint> {
+        unreachable!()
+    }
+    fn current_fingerprint(&self, _: &str) -> manyfw_core::transaction::Result<String> {
+        Ok("before".into())
+    }
+    // As applied until its own restore ran, then at the checkpoint.
+    fn owned_rollback_state(
+        &self,
+        record: &TransactionRecord,
+    ) -> manyfw_core::transaction::Result<Option<manyfw_core::transaction::OwnedRollbackState>>
+    {
+        use manyfw_core::transaction::OwnedRollbackState;
+        let restored = self.0.lock().unwrap().contains(&record.plan.transaction_id);
+        Ok(Some(if restored {
+            OwnedRollbackState::AtCheckpoint
+        } else {
+            OwnedRollbackState::AsApplied
+        }))
+    }
+    fn apply(
+        &self,
+        _: &TransactionPlan,
+    ) -> manyfw_core::transaction::Result<manyfw_core::transaction::ApplyReport> {
+        unreachable!()
+    }
+    fn verify(&self, _: &TransactionPlan) -> manyfw_core::transaction::Result<()> {
+        unreachable!()
+    }
+    fn rollback(&self, checkpoint: &Checkpoint) -> manyfw_core::transaction::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .push(checkpoint.owned_resources["transaction"].clone());
+        Ok(())
+    }
+}
+
+/// One arm the worker cannot read (a directory, so even root gets an error) or
+/// parse ends neither the worker nor another transaction's rollback; an arm
+/// removed since it was listed does nothing at all.
+#[test]
+fn an_unreadable_recovery_arm_does_not_stop_the_rollback_of_another_transaction() {
+    use manyfw_core::transaction::{
+        LinuxClock, MemoryStore, OsTokenSource, TransactionRunner, TransactionStore,
+    };
+    let directory = std::env::temp_dir().join(format!("manyfw-arm-read-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(directory.join("unreadable.json")).unwrap();
+    std::fs::write(directory.join("malformed.json"), b"{not json").unwrap();
+    std::fs::write(directory.join("good.json"), b"{}").unwrap();
+    let store = std::sync::Arc::new(MemoryStore::default());
+    let pending = |id: &str| {
+        let record = TransactionRecord {
+            plan: TransactionPlan {
+                transaction_id: id.into(),
+                ownership_domain: "nft:inet:input".into(),
+                operations: vec![],
+                preconditions: vec![],
+                ownership_fingerprint: "before".into(),
+                deadline_seconds: 1,
+            },
+            state: TransactionState::Confirmation,
+            checkpoint: Some(Checkpoint::new(
+                [("transaction".to_owned(), id.to_owned())].into(),
+                Default::default(),
+                "before".into(),
+            )),
+            confirmation_token_hash: None,
+            confirmed_deadline: None,
+            post_apply_fingerprint: Some("after".into()),
+            progress: vec![],
+            diagnostics: vec![],
+        };
+        store.save(&record).unwrap();
+        record
+    };
+    let backend = Restores::default();
+    let runner = TransactionRunner::new(backend.clone(), store.clone(), LinuxClock, OsTokenSource);
+    let mut retired = Vec::new();
+    let mut bad_arms = super::BadArms::default();
+    let mut read = |id: &str, record: &TransactionRecord| {
+        super::read_recovery_arm(
+            &runner,
+            &LinuxClock,
+            &directory.join(format!("{id}.json")),
+            id,
+            record,
+            &mut bad_arms,
+            &mut |path: &std::path::Path| retired.push(path.to_path_buf()),
+        )
+    };
+
+    let gone = pending("gone");
+    assert_eq!(read("gone", &gone), None);
+    assert!(backend.0.lock().unwrap().is_empty());
+
+    let unreadable = pending("unreadable");
+    let malformed = pending("malformed");
+    let good = pending("good");
+    assert_eq!(read("unreadable", &unreadable), None);
+    assert_eq!(read("malformed", &malformed), None);
+    assert_eq!(read("good", &good), Some(serde_json::json!({})));
+    let outcome = super::service_recovery_arm(
+        &runner,
+        "good",
+        &good,
+        || true,
+        true,
+        || Ok(()),
+        || panic!("an expired request is never acknowledged"),
+    )
+    .unwrap();
+    assert_eq!(outcome, super::ArmOutcome::Resolved);
+
+    assert_eq!(
+        *backend.0.lock().unwrap(),
+        ["unreadable", "malformed", "good"]
+    );
+    for id in ["unreadable", "malformed", "good"] {
+        assert_eq!(
+            store.load(id).unwrap().unwrap().state,
+            TransactionState::RolledBack,
+            "{id}"
+        );
+    }
+    assert_eq!(
+        store.load("gone").unwrap().unwrap().state,
+        TransactionState::Confirmation
+    );
+    assert_eq!(
+        retired,
+        [
+            directory.join("unreadable.json"),
+            directory.join("malformed.json")
+        ]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A clock that reads `monotonic` in boot "boot-1", or cannot be read.
+struct FixedClock(Option<u64>);
+
+impl manyfw_core::transaction::Clock for FixedClock {
+    fn now(&self) -> manyfw_core::transaction::Result<manyfw_core::transaction::ClockReading> {
+        self.0
+            .map(|monotonic| manyfw_core::transaction::ClockReading {
+                wall_clock_seconds: monotonic,
+                monotonic_seconds: monotonic,
+                boot_id: "boot-1".into(),
+            })
+            .ok_or_else(|| manyfw_core::transaction::TransactionError::Clock("EMFILE".into()))
+    }
+}
+
+/// A scratch arm directory and a transaction in `state` whose confirmation
+/// deadline is monotonic second 100 of "boot-1".
+struct ArmFixture {
+    directory: std::path::PathBuf,
+    store: std::sync::Arc<manyfw_core::transaction::MemoryStore>,
+    backend: Restores,
+    record: TransactionRecord,
+    bad_arms: super::BadArms,
+    retired: usize,
+}
+
+impl ArmFixture {
+    fn new(label: &str, state: TransactionState, wall_deadline: u64) -> Self {
+        use manyfw_core::transaction::{ConfirmationDeadline, MemoryStore, TransactionStore};
+        let directory =
+            std::env::temp_dir().join(format!("manyfw-arm-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let record = TransactionRecord {
+            plan: TransactionPlan {
+                transaction_id: label.into(),
+                ownership_domain: "nft:inet:input".into(),
+                operations: vec![],
+                preconditions: vec![],
+                ownership_fingerprint: "before".into(),
+                deadline_seconds: 120,
+            },
+            state,
+            checkpoint: Some(Checkpoint::new(
+                [("transaction".to_owned(), label.to_owned())].into(),
+                Default::default(),
+                "before".into(),
+            )),
+            confirmation_token_hash: None,
+            confirmed_deadline: Some(ConfirmationDeadline {
+                wall_clock_deadline_seconds: wall_deadline,
+                monotonic_deadline_seconds: 100,
+                boot_id: "boot-1".into(),
+            }),
+            post_apply_fingerprint: Some("after".into()),
+            progress: vec![],
+            diagnostics: vec![],
+        };
+        let store = std::sync::Arc::new(MemoryStore::default());
+        store.save(&record).unwrap();
+        Self {
+            directory,
+            store,
+            backend: Restores::default(),
+            record,
+            bad_arms: Default::default(),
+            retired: 0,
+        }
+    }
+
+    fn arm(&self) -> std::path::PathBuf {
+        self.directory.join("arm.json")
+    }
+
+    /// An arm that cannot be read: a directory, so even root gets an error.
+    fn unreadable(&self) {
+        std::fs::create_dir(self.arm()).unwrap();
+    }
+
+    fn read(&mut self, clock: Option<u64>) -> Option<serde_json::Value> {
+        use manyfw_core::transaction::{OsTokenSource, TransactionRunner};
+        let runner = TransactionRunner::new(
+            self.backend.clone(),
+            self.store.clone(),
+            FixedClock(clock),
+            OsTokenSource,
+        );
+        let retired = &mut self.retired;
+        super::read_recovery_arm(
+            &runner,
+            &FixedClock(clock),
+            &self.directory.join("arm.json"),
+            &self.record.plan.transaction_id,
+            &self.record,
+            &mut self.bad_arms,
+            &mut |_: &std::path::Path| *retired += 1,
+        )
+    }
+
+    fn state(&self) -> TransactionState {
+        use manyfw_core::transaction::TransactionStore;
+        self.store
+            .load(&self.record.plan.transaction_id)
+            .unwrap()
+            .unwrap()
+            .state
+    }
+
+    fn lines(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.bad_arms.lines)
+    }
+}
+
+impl Drop for ArmFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+/// An I/O error reading the arm of a transaction awaiting confirmation is not
+/// a reason to roll it back before its deadline, and never delays the rollback
+/// past it.
+#[test]
+fn an_arm_read_error_rolls_back_at_the_deadline_and_not_before() {
+    let mut fixture = ArmFixture::new("transient", TransactionState::Confirmation, u64::MAX);
+    fixture.unreadable();
+    for monotonic in [1, 50, 99] {
+        assert_eq!(fixture.read(Some(monotonic)), None);
+    }
+    assert_eq!(fixture.state(), TransactionState::Confirmation);
+    assert_eq!(fixture.retired, 0);
+    let lines = fixture.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("unreadable"), "{lines:?}");
+
+    // The error passes: the arm is read as ever.
+    std::fs::remove_dir(fixture.arm()).unwrap();
+    std::fs::write(fixture.arm(), b"{}").unwrap();
+    assert_eq!(fixture.read(Some(99)), Some(serde_json::json!({})));
+
+    std::fs::remove_file(fixture.arm()).unwrap();
+    fixture.unreadable();
+    assert_eq!(fixture.read(Some(100)), None);
+    assert_eq!(fixture.state(), TransactionState::RolledBack);
+    assert_eq!(fixture.retired, 1);
+}
+
+/// Without a clock (the same exhaustion that fails the read), the wall clock
+/// deadline and how long the error has lasted still bound it.
+#[test]
+fn an_arm_read_error_without_a_clock_is_bounded_by_the_wall_deadline() {
+    let mut fixture = ArmFixture::new("noclock", TransactionState::Confirmation, u64::MAX);
+    fixture.unreadable();
+    assert_eq!(fixture.read(None), None);
+    assert_eq!(fixture.state(), TransactionState::Confirmation);
+
+    let mut late = ArmFixture::new("noclock-late", TransactionState::Confirmation, 1);
+    late.unreadable();
+    assert_eq!(late.read(None), None);
+    assert_eq!(late.state(), TransactionState::RolledBack);
+
+    let deadline = fixture.record.confirmed_deadline.clone().unwrap();
+    let reading = || {
+        Err(manyfw_core::transaction::TransactionError::Clock(
+            "EMFILE".into(),
+        ))
+    };
+    let lasted = |seconds| {
+        super::unreadable_arm_expired(
+            Some(&deadline),
+            reading(),
+            1,
+            std::time::Duration::from_secs(seconds),
+            120,
+        )
+    };
+    assert!(!lasted(119));
+    assert!(lasted(120));
+    // No deadline to wait for.
+    assert!(super::unreadable_arm_expired(
+        None,
+        reading(),
+        1,
+        std::time::Duration::ZERO,
+        120
+    ));
+}
+
+/// Content that is wrong does not get better: handled at once.
+#[test]
+fn a_malformed_arm_rolls_back_at_once() {
+    let mut fixture = ArmFixture::new("malformed", TransactionState::Confirmation, u64::MAX);
+    std::fs::write(fixture.arm(), b"{not json").unwrap();
+    assert_eq!(fixture.read(Some(1)), None);
+    assert_eq!(fixture.state(), TransactionState::RolledBack);
+    assert_eq!(fixture.retired, 1);
+}
+
+/// A rollback failure whose arm cannot be used is not retried automatically:
+/// said once, with the operator's command, and the arm is kept.
+#[test]
+fn a_rollback_failure_with_a_bad_arm_is_reported_once_with_the_retry_command() {
+    for malformed in [false, true] {
+        let label = if malformed { "rf-bad" } else { "rf-unreadable" };
+        let mut fixture = ArmFixture::new(label, TransactionState::RollbackFailure, 1);
+        if malformed {
+            std::fs::write(fixture.arm(), b"{not json").unwrap();
+        } else {
+            fixture.unreadable();
+        }
+        for _ in 0..3 {
+            assert_eq!(fixture.read(Some(500)), None);
+        }
+        let lines = fixture.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(&format!("manyfw recover --rollback {label}")),
+            "{lines:?}"
+        );
+        assert_eq!(fixture.state(), TransactionState::RollbackFailure);
+        assert!(fixture.backend.0.lock().unwrap().is_empty());
+        assert_eq!(fixture.retired, 0);
+    }
+}
+
+/// A stat that fails does not make an arm missing before the deadline.
+#[test]
+fn an_arm_that_cannot_be_looked_up_is_not_missing_before_the_deadline() {
+    let fixture = ArmFixture::new("stat", TransactionState::Confirmation, u64::MAX);
+    std::fs::write(fixture.arm(), b"{}").unwrap();
+    // ENOTDIR: an error that is not "not found".
+    let unknown = fixture.arm().join("arm.json");
+    assert!(!super::arm_is_missing(Some(&unknown), || false));
+    assert!(super::arm_is_missing(Some(&unknown), || true));
+    assert!(!super::arm_is_missing(Some(&fixture.arm()), || true));
+    assert!(super::arm_is_missing(
+        Some(&fixture.directory.join("absent.json")),
+        || false
+    ));
+    assert!(super::arm_is_missing(None, || false));
+}
+
+/// An acknowledgement that cannot be written fails its own transaction's step
+/// only: the pass goes on, it is said once, and no temporary file is left to
+/// block the next try.
+#[test]
+fn a_failed_acknowledgement_does_not_end_the_pass_and_can_be_retried() {
+    let mut said = std::collections::BTreeSet::new();
+    let failed = || Err(std::io::Error::other("disk full"));
+    let (outcome, line) = super::contain_arm_failure(failed(), "tx", &mut said);
+    assert_eq!(outcome, super::ArmOutcome::Pending);
+    assert!(line.unwrap().contains("disk full"));
+    assert_eq!(
+        super::contain_arm_failure(failed(), "tx", &mut said).1,
+        None
+    );
+    assert_eq!(
+        super::contain_arm_failure(Ok(super::ArmOutcome::Resolved), "tx", &mut said),
+        (super::ArmOutcome::Resolved, None)
+    );
+    assert!(
+        super::contain_arm_failure(failed(), "tx", &mut said)
+            .1
+            .is_some()
+    );
+
+    let fixture = ArmFixture::new("ack", TransactionState::Applying, u64::MAX);
+    let ack = fixture.directory.join("tx.armed");
+    // The rename onto a directory fails after the temporary file was written.
+    std::fs::create_dir_all(ack.join("occupied")).unwrap();
+    assert!(super::write_worker_file(&ack, b"{}".to_vec()).is_err());
+    std::fs::remove_dir_all(&ack).unwrap();
+    super::write_worker_file(&ack, b"{}".to_vec()).unwrap();
+    assert_eq!(std::fs::read(&ack).unwrap(), b"{}");
 }

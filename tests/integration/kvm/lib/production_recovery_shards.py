@@ -21,7 +21,9 @@ monolithic run ("the confirmed v1 baseline" several scenarios restore).
 
 Run with `python3 -B production_recovery_shards.py names|stages|scenarios|matrix`.
 """
+import importlib.util
 import json
+import pathlib
 import sys
 
 ALL = "all"
@@ -210,14 +212,26 @@ def scenarios(shard):
     return list(SHARDS[shard]["scenarios"]) + list(COMMON)
 
 
+def vps_host_plan():
+    """The shard plan of the VPS host suite (lib/vps_host_shards.py)."""
+    path = pathlib.Path(__file__).resolve().with_name("vps_host_shards.py")
+    spec = importlib.util.spec_from_file_location("vps_host_shards", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def matrix(requested):
     """The CI job matrix for the requested KVM suites: one entry per suite, but
-    one per shard for the production recovery suite."""
+    one per shard for the production recovery and VPS host suites."""
+    vps = vps_host_plan()
     jobs = []
     for suite in sorted(set(requested)):
         if suite == SUITE:
             jobs.extend({"job": f"{SUITE}-{shard}", "suite": SUITE, "shard": shard}
                         for shard in sorted(SHARDS))
+        elif suite == vps.SUITE:
+            jobs.extend(vps.matrix_jobs())
         else:
             jobs.append({"job": suite, "suite": suite, "shard": ""})
     return sorted(jobs, key=lambda job: job["job"])

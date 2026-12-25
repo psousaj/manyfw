@@ -8,4 +8,6 @@ source "$KVM/lib/vm-lib.sh"
 for tool in curl sha256sum sha512sum qemu-img; do require_command "$tool"; done
 ensure_base_image
 ensure_alpine_image
+ensure_debian_image
+ensure_alma_image
 ls -l "$IMAGES_DIR"

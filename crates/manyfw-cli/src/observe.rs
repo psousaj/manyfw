@@ -376,4 +376,4 @@ impl ObserveSources for LiveSources {
 #[cfg(test)]
 mod policy_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

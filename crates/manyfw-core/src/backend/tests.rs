@@ -591,6 +591,81 @@ fn observed_local_host_binding_is_exact_and_missing_binding_blocks() {
 }
 
 #[test]
+fn kernel_releases_are_read_as_their_leading_three_numeric_fields() {
+    for (release, expected) in [
+        ("6.12.48+deb13-cloud-amd64", Some((6, 12, 48))),
+        ("6.12.48+deb13-amd64", Some((6, 12, 48))),
+        ("6.8.0-45-generic", Some((6, 8, 0))),
+        ("6.1.0-18-amd64", Some((6, 1, 0))),
+        ("5.10.0", Some((5, 10, 0))),
+        ("6.6.47-0-virt", Some((6, 6, 47))),
+        ("6.12.9-arch1-1", Some((6, 12, 9))),
+        ("5.15.0-1057-azure", Some((5, 15, 0))),
+        ("4.19.0+", Some((4, 19, 0))),
+        ("6.12.0~rc1", Some((6, 12, 0))),
+        ("6.12.0_1", Some((6, 12, 0))),
+        ("6.12.0rc1", Some((6, 12, 0))),
+        // Further numeric fields (WSL2, stable and vendor kernels) and any
+        // other suffix after the patch digits.
+        ("6.18.58.1-microsoft-standard-WSL2", Some((6, 18, 58))),
+        ("2.6.32.71", Some((2, 6, 32))),
+        ("6.12.48.1", Some((6, 12, 48))),
+        ("6.12.48.", Some((6, 12, 48))),
+        ("6.12.48.x", Some((6, 12, 48))),
+        ("6.12.48.4294967296", Some((6, 12, 48))),
+        // The kernel release always has three fields.
+        ("6.12", None),
+        ("6.12-rc1", None),
+        ("6", None),
+        ("", None),
+        ("abc", None),
+        ("6.x.1", None),
+        ("6a.12.1", None),
+        ("6.12.x", None),
+        ("+6.12.1", None),
+        ("4294967296.0.0", None),
+        ("6.4294967296.0", None),
+        ("6.12.4294967296+deb13", None),
+    ] {
+        assert_eq!(parse_kernel_version(release), expected, "{release:?}");
+    }
+}
+
+#[test]
+fn the_runtime_gate_accepts_a_debian_13_kernel_and_refuses_an_old_one() {
+    let healthy = input(CapabilityState::Supported)
+        .backend
+        .nft_runtime
+        .unwrap();
+    let diagnostics = |release: &str| {
+        NftRuntimeCapability {
+            kernel_version: Some(release.into()),
+            ..healthy.clone()
+        }
+        .blocking_diagnostics()
+    };
+    assert_eq!(
+        diagnostics("6.12.48+deb13-cloud-amd64"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        diagnostics("5.4.0-200-generic"),
+        [r#"kernel version Some("5.4.0-200-generic") is missing, malformed or below 5.10.0"#]
+    );
+}
+
+#[test]
+fn the_nft_version_lines_of_supported_distributions_are_read() {
+    for (line, expected) in [
+        ("nftables v1.1.3 (Commodore Bullmoose #4)\n", (1, 1, 3)),
+        ("nftables v1.1.1 (Commodore Bullmoose #2)\n", (1, 1, 1)),
+        ("nftables v1.0.9 (Old Doc Yak #3)\n", (1, 0, 9)),
+    ] {
+        assert_eq!(parse_nft_version(line), Some(expected), "{line:?}");
+    }
+}
+
+#[test]
 fn nft_runtime_capability_refuses_each_missing_or_old_component() {
     let mut fixture = input(CapabilityState::Supported);
     let healthy = fixture.backend.nft_runtime.clone().unwrap();
@@ -5034,4 +5109,83 @@ fn network_ids_change_the_input_fingerprint_and_nothing_emitted() {
         compared += 1;
     }
     assert_eq!(compared, 7);
+}
+
+/// A refusal for incomplete host data names what is incomplete: the
+/// limitation kinds and what the reader saw, never just the dimension.
+#[test]
+fn an_incomplete_host_dimension_refusal_names_the_kind_and_trigger() {
+    use crate::host::{
+        CollectionOutcome, Completeness, DiagnosticCode, Dimension, DiscoveryDiagnostic, Limitation,
+    };
+    let refusal = |limitation: Limitation, messages: &[String]| {
+        let mut input = input(CapabilityState::Supported);
+        let mut host = input.observation.host();
+        host.routes.completeness = Completeness::Partial;
+        host.routes.outcome = CollectionOutcome::Partial;
+        host.routes.limitations = vec![
+            Limitation::CurrentNamespaceOnly,
+            Limitation::PolicyRoutingIncomplete,
+            limitation,
+        ];
+        for message in messages {
+            host.diagnostics.push(DiscoveryDiagnostic {
+                code: DiagnosticCode::CollectionError,
+                message: message.clone(),
+                dimension: Dimension::Routes,
+            });
+        }
+        host.diagnostics.push(DiscoveryDiagnostic {
+            code: DiagnosticCode::CollectionError,
+            message: "about listeners".into(),
+            dimension: Dimension::Listeners,
+        });
+        input.observation =
+            crate::snapshot::ObservationSnapshot::compose(input.observation.docker(), host);
+        let PlanApplicability::Blocked { reasons } = Planner::plan(&input).applicability else {
+            panic!("incomplete routes must block");
+        };
+        reasons
+            .into_iter()
+            .find_map(|reason| match reason {
+                BlockReason::ObservationIncomplete { detail } if detail.starts_with("host ") => {
+                    Some(detail)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    for kind in [
+        Limitation::UnsupportedDimension,
+        Limitation::MalformedSource,
+        Limitation::NetlinkUnavailable,
+        Limitation::CollectionInterrupted,
+        Limitation::SourceDivergence,
+        Limitation::TemporalInconsistency,
+        Limitation::PermissionDenied,
+        Limitation::NamespaceNotVerified,
+        Limitation::ProcfsUnavailable,
+    ] {
+        let detail = refusal(kind.clone(), &[]);
+        assert_eq!(
+            detail,
+            format!("host routes observation is incomplete or unavailable (limitations: {kind:?})")
+        );
+    }
+    assert_eq!(
+        refusal(
+            Limitation::UnsupportedDimension,
+            &[
+                "route 198.51.100.0/24 table 254 type Unicast (IPv4): attribute RTA_MARK (16)"
+                    .into()
+            ]
+        ),
+        "host routes observation is incomplete or unavailable (limitations: UnsupportedDimension; route 198.51.100.0/24 table 254 type Unicast (IPv4): attribute RTA_MARK (16))"
+    );
+    let long = (0..40)
+        .map(|index| format!("route {index} {}", "y".repeat(200)))
+        .collect::<Vec<_>>();
+    let detail = refusal(Limitation::UnsupportedDimension, &long);
+    assert!(detail.len() <= 1100, "{}", detail.len());
+    assert!(detail.ends_with("...)"), "{detail}");
 }

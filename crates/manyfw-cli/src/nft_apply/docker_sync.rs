@@ -38,7 +38,14 @@
 //! aside), recorded under this build's recovery semantics; without one, or
 //! when Docker cannot be observed, a planned bridge disappears, a planned
 //! network is recreated, or a namespace is shared, the affected addresses are
-//! simply not renewed. Each step reads the live table, decides, and submits
+//! simply not renewed.
+//!
+//! After a reboot a planned bridge has another ifindex: it is re-correlated
+//! ([`source_links`], #68) and, before anything is admitted by it, recorded
+//! beside the transaction. That record is the one thing docker-sync writes
+//! besides set elements.
+//!
+//! Each step reads the live table, decides, and submits
 //! under the transaction lock, so it never interleaves with a transaction's
 //! checkpoint, apply, or rollback; when the lock is held it retries shortly
 //! instead (a step is short, and the lock is never waited for). Rollback and
@@ -48,15 +55,17 @@
 use super::{
     LiveLinks, NFT_BATCH_FAILED, NftBackend, OWNERSHIP_DOMAIN, STORE, TABLE, TxResult,
     backend_error, discover_live_docker_for_sync, record_has_current_recovery_semantics,
-    verify_owned_table_json,
+    source_links, verify_owned_table_json,
 };
-use manyfw_core::backend::{AddressFamily, DockerSourceSet, SetElements, SetSlot};
+use manyfw_core::backend::{AddressFamily, DockerSourceSet, SetElements, SetSlot, SourceLinks};
 use manyfw_core::transaction::{
-    FileStore, TransactionError, TransactionPlan, TransactionRecord, TransactionStore,
+    CorrelatedNetwork, FileStore, LinkCorrelation, TransactionError, TransactionPlan,
+    TransactionRecord, TransactionStore, latest_confirmed, read_link_correlation,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -726,16 +735,29 @@ pub(crate) fn describe_submission(document: &str) -> Vec<String> {
     lines
 }
 
-/// The plan whose layout the live owned table is, elements aside: a record
-/// created under this build's recovery semantics whose plan the listing
-/// verifies against. A set's name is the digest of its definition, so every
-/// such plan defines the live sets the same way.
-fn applied_plan(records: &[TransactionRecord], listing: &Value) -> Option<TransactionPlan> {
-    records
+/// The record whose plan's layout the live owned table is, elements aside:
+/// created under this build's recovery semantics, its plan verifying the
+/// listing. A set's name is the digest of its definition, so every such plan
+/// defines the live sets the same way. An unfinished Apply's comes first (no
+/// boot is recorded for it yet, so its planned ifindexes stand); else only
+/// the transaction confirmed last, selected as the boot restore and `status`
+/// select it, and the reason when that cannot be told: an older record never
+/// stands in for it.
+fn applied_record<'a>(
+    records: &'a [TransactionRecord],
+    listing: &Value,
+) -> Result<Option<&'a TransactionRecord>, String> {
+    let applied = |record: &TransactionRecord| {
+        record_has_current_recovery_semantics(record)
+            && NftBackend::verify_interrupted_plan(&record.plan, listing).is_ok()
+    };
+    if let Some(pending) = records
         .iter()
-        .filter(|record| record_has_current_recovery_semantics(record))
-        .find(|record| NftBackend::verify_interrupted_plan(&record.plan, listing).is_ok())
-        .map(|record| record.plan.clone())
+        .find(|record| !record.state.is_terminal() && applied(record))
+    {
+        return Ok(Some(pending));
+    }
+    Ok(latest_confirmed(records)?.filter(|record| applied(record)))
 }
 
 /// What docker-sync knows of Docker for one step: the observation and this
@@ -750,6 +772,7 @@ pub(crate) type Observation = (manyfw_core::docker::DockerDiscoveryResult, LiveL
 pub(crate) fn desired_elements(
     pairs: &BTreeMap<String, LivePair>,
     plan: Option<&TransactionPlan>,
+    source: &SourceLinks,
     observation: &Observation,
 ) -> (BTreeMap<String, BTreeSet<IpAddr>>, Vec<String>) {
     let mut notes = Vec::new();
@@ -785,8 +808,9 @@ pub(crate) fn desired_elements(
                 BTreeSet::new()
             }
             (Some(set), Ok((interfaces, addresses))) => {
-                match manyfw_core::backend::desired_set_elements(
+                match manyfw_core::backend::desired_set_elements_in(
                     set,
+                    source,
                     docker,
                     interfaces,
                     addresses,
@@ -839,6 +863,15 @@ pub(crate) trait SyncHost {
     /// observation began. A fake drives the tests.
     fn monotonic(&mut self) -> Duration;
     fn records(&mut self) -> TxResult<Vec<TransactionRecord>>;
+    /// The kernel's boot ID.
+    fn boot_id(&mut self) -> Result<String, String>;
+    /// The stored re-correlation of transaction `id`, under the lock.
+    fn correlation(&mut self, id: &str) -> Result<Option<LinkCorrelation>, String>;
+    /// Replaces it, durably, under the lock.
+    fn save_correlation(&mut self, correlation: &LinkCorrelation) -> TxResult<()>;
+    /// The networks this process accepted for `transaction` in `boot`.
+    fn held(&mut self, transaction: &str, boot: &str) -> Vec<CorrelatedNetwork>;
+    fn hold(&mut self, transaction: &str, boot: &str, networks: &[CorrelatedNetwork]);
     /// Submits a validated batch, under the lock.
     fn submit(&mut self, document: &str) -> TxResult<()>;
     fn log(&mut self, message: &str);
@@ -960,8 +993,19 @@ fn sync_pass(
         ));
         Vec::new()
     });
-    let plan = applied_plan(&records, &listing);
-    let (desired, notes) = desired_elements(&pairs, plan.as_ref(), observation);
+    let record = applied_record(&records, &listing).unwrap_or_else(|reason| {
+        host.log(&format!("{reason}: nothing is renewed"));
+        None
+    });
+    let source = record.map_or_else(SourceLinks::default, |record| {
+        recorrelate(host, record, observation)
+    });
+    let (desired, notes) = desired_elements(
+        &pairs,
+        record.map(|record| &record.plan),
+        &source,
+        observation,
+    );
     for note in &notes {
         host.log(note);
     }
@@ -1004,6 +1048,48 @@ fn sync_pass(
         host.log(&line);
     }
     Ok(true)
+}
+
+/// The source bridge ifindexes of this boot, recording what was newly
+/// proven; a proof that cannot be recorded is not used.
+fn recorrelate(
+    host: &mut impl SyncHost,
+    record: &TransactionRecord,
+    observation: &Observation,
+) -> SourceLinks {
+    let id = &record.plan.transaction_id;
+    let boot = host.boot_id();
+    let current = boot.clone().unwrap_or_default();
+    let evidence = source_links::BootEvidence {
+        boot,
+        stored: host.correlation(id),
+        held: host.held(id, &current),
+    };
+    let mut resolution =
+        source_links::resolve(record, &evidence, observation, source_links::unix_time());
+    if !resolution.unrecorded.is_empty() {
+        let saved = LinkCorrelation::seal(
+            record,
+            &current,
+            concat!("manyfw docker-sync ", env!("CARGO_PKG_VERSION")),
+            resolution.correlated.clone(),
+        )
+        .and_then(|correlation| {
+            host.save_correlation(&correlation)?;
+            Ok(correlation)
+        });
+        match saved {
+            Ok(correlation) => {
+                for line in source_links::lines(record, &current, &correlation) {
+                    host.log(&line);
+                }
+            }
+            Err(error) => resolution
+                .discard_unrecorded(&format!("the re-correlation cannot be recorded: {error}")),
+        }
+    }
+    host.hold(id, &current, &resolution.correlated);
+    resolution.links
 }
 
 /// One reading of Docker's event stream.
@@ -1248,12 +1334,14 @@ fn interruptible_sleep(duration: Duration) {
 /// The live host: Docker, links, the store's transaction lock, nft.
 struct LiveHost {
     store: FileStore,
+    held: source_links::Held,
 }
 
 impl LiveHost {
     fn new() -> Self {
         Self {
             store: FileStore::new(std::path::Path::new(STORE).join("transactions")),
+            held: source_links::Held::default(),
         }
     }
 }
@@ -1277,6 +1365,21 @@ impl SyncHost for LiveHost {
     }
     fn records(&mut self) -> TxResult<Vec<TransactionRecord>> {
         self.store.list()
+    }
+    fn boot_id(&mut self) -> Result<String, String> {
+        source_links::boot_id()
+    }
+    fn correlation(&mut self, id: &str) -> Result<Option<LinkCorrelation>, String> {
+        read_link_correlation(&Path::new(STORE).join("transactions"), id, 0)
+    }
+    fn save_correlation(&mut self, correlation: &LinkCorrelation) -> TxResult<()> {
+        self.store.save_link_correlation(correlation)
+    }
+    fn held(&mut self, transaction: &str, boot: &str) -> Vec<CorrelatedNetwork> {
+        self.held.get(transaction, boot)
+    }
+    fn hold(&mut self, transaction: &str, boot: &str, networks: &[CorrelatedNetwork]) {
+        self.held.insert(transaction, boot, networks);
     }
     fn submit(&mut self, document: &str) -> TxResult<()> {
         // The nft child inherits the lock this process holds (the

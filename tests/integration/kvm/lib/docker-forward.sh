@@ -148,6 +148,33 @@ if not any(docker_mode_explanation in explanation for explanation in plan["expla
 PY
     vm_scp_to "$evidence/$evidence_name-plan.json" "/tmp/issue51-plan-$evidence_name.json"
 }
+# Runs the guest packet scenario. Apply and its confirmation are two SSH
+# connections, because `manyfw confirm` refuses the one that ran Apply: the
+# scenario asserts that refusal, keeps its packet client alive, and waits for
+# the `--confirm` call below.
+issue51_run_forward_packet() {
+    local plan=$1 address=$2 planned_source=$3 outside_source=$4
+    local result=$5 errors=$6 confirmation=$7
+    local handoff=/run/manyfw-issue24/packet-confirm.json
+    local attempt session status=0 confirm_status=0
+    vm_ssh sudo rm -f "$handoff"
+    vm_ssh sudo /usr/local/bin/issue51-forward-packet \
+        "$plan" "$address" "$planned_source" "$outside_source" \
+        >"$result" 2>"$errors" &
+    session=$!
+    for attempt in $(seq 1 "$(scaled 180)"); do
+        if vm_ssh sudo test -s "$handoff"; then
+            vm_ssh sudo /usr/local/bin/issue51-forward-packet --confirm \
+                >"$confirmation" 2>&1 || confirm_status=$?
+            break
+        fi
+        kill -0 "$session" 2>/dev/null || break
+        sleep 1
+    done
+    wait "$session" || status=$?
+    [[ $status != 0 ]] || status=$confirm_status
+    return "$status"
+}
 issue51_apply_forward_packet_plan() {
     local mode=$1 name=$2 family=${3:-ipv4}
     local address=198.18.51.1 planned_source=198.18.51.2 outside_source=198.18.51.3
@@ -167,10 +194,10 @@ issue51_apply_forward_packet_plan() {
             _ "$capture_log" "$capture_pid" "$(scaled 30)"
     fi
     set +e
-    vm_ssh sudo /usr/local/bin/issue51-forward-packet \
+    issue51_run_forward_packet \
         "/tmp/issue51-plan-$name.json" "$address" "$planned_source" "$outside_source" \
-        >"$evidence/$name-packet-result.json" \
-        2>"$evidence/$name-packet-error.txt"
+        "$evidence/$name-packet-result.json" "$evidence/$name-packet-error.txt" \
+        "$evidence/$name-packet-confirm.txt"
     packet_status=$?
     set -e
     if [[ "$mode" == nftables ]]; then
@@ -351,10 +378,11 @@ while True:
     vm_ssh sudo nft --json list ruleset \
         >"$evidence/$name-ruleset-before.json"
     issue51_snapshot_iptables "$name-initial" before
-    vm_ssh sudo /usr/local/bin/issue51-forward-packet \
+    issue51_run_forward_packet \
         "/tmp/issue51-plan-$name-before.json" 198.18.51.1 \
         198.18.51.2 198.18.51.3 \
-        >"$evidence/$name-initial-packet.json"
+        "$evidence/$name-initial-packet.json" "$evidence/$name-initial-packet-error.txt" \
+        "$evidence/$name-initial-packet-confirm.txt"
     issue51_snapshot_iptables "$name-initial" after
     issue51_assert_iptables_unchanged "$name-initial"
     vm_ssh sudo docker network disconnect "$network_a" issue51-forward

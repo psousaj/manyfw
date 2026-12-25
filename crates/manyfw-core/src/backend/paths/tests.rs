@@ -1496,6 +1496,7 @@ fn a_host_self_allow_is_disjoint_from_a_drop_of_addresses_this_host_does_not_del
                 AddressFamily::Ipv4,
                 "the host address observation is incomplete".into(),
             )],
+            ..Default::default()
         }),
     ] {
         let refused = analyze_allows(
@@ -1514,6 +1515,7 @@ fn a_host_self_allow_is_disjoint_from_a_drop_of_addresses_this_host_does_not_del
         Some(LocalSources {
             networks: delivery(&HOST_DELIVERY).networks,
             unknown: vec![(AddressFamily::Ipv6, "unknown".into())],
+            ..Default::default()
         }),
     );
     assert!(analyze_allows(&[host_self_tcp(22)], &v6_unknown).is_empty());
@@ -1751,4 +1753,39 @@ fn the_unspecified_ipv4_address_is_always_delivered_locally() {
         Some(delivery(&networks)),
     );
     assert!(!analyze_allows(&[host_self_tcp(22)], &drop_unspecified).is_empty());
+}
+
+/// An address under an encapsulated route may be delivered here (seg6local,
+/// ILA): a drop that requires it stays a possible conflict, and a destination
+/// overlapping it needs INPUT. Addresses outside are judged as before.
+#[test]
+fn an_unresolved_prefix_may_be_delivered_here() {
+    let mut unresolved = delivery(&HOST_DELIVERY);
+    unresolved.unresolved = vec!["172.31.70.0/24".parse().unwrap()];
+    let judged = |address: &str| {
+        analyze_allows(
+            &[host_self_tcp(22)],
+            &with_delivery(
+                vec![container_drop(address, false)],
+                Some(unresolved.clone()),
+            ),
+        )
+    };
+    assert_eq!(
+        codes(&judged("172.31.70.10/32")),
+        BTreeSet::from(["foreign_drop_possible_conflict"])
+    );
+    assert!(judged("172.31.71.10/32").is_empty());
+
+    let needs_input = |subnet: &str| {
+        super::destination_needs_input(&[subnet.parse().unwrap()], AddressFamily::Ipv4, &unresolved)
+    };
+    assert!(needs_input("172.31.70.128/25"));
+    assert!(needs_input("172.31.0.0/16"));
+    assert!(!needs_input("172.31.71.0/24"));
+    assert!(!super::destination_needs_input(
+        &["2001:db8::/64".parse().unwrap()],
+        AddressFamily::Ipv6,
+        &unresolved,
+    ));
 }

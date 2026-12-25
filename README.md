@@ -120,9 +120,9 @@ What it does:
   refused and the report names the rule to fix;
 - every change needs confirmation within a deadline, otherwise an independent
   supervisor rolls it back (also after a crash, lost SSH, or a reboot while the
-  change is still unconfirmed). **Confirm from a new connection, never from the
-  session that ran Apply** (see below); a confirmed policy is **not restored at
-  boot**: re-apply it after every reboot until boot restore exists.
+  change is still unconfirmed). Confirmation must come from a **new connection**
+  or the console (see below); a confirmed policy is restored at boot only after
+  `sudo manyfw enable` (below).
 
 ```sh
 manyfw plan --input planner-input.json --bind > bundle.json  # review this
@@ -132,8 +132,23 @@ sudo manyfw confirm <transaction-id>                         # token on stdin
 ```
 
 On a real host the product observes the host itself, so a policy file needs no
-planner input (a VPS with Docker, UFW or firewalld included; ManyFW writes only
-its own `inet manyfw` table):
+planner input (ManyFW writes only its own `inet manyfw` table).
+
+**Beside UFW, firewalld or another INPUT filter** (any nftables INPUT base
+chain, iptables-nft's included), a `version = 2` policy applies only if ManyFW
+can read the whole foreign ruleset and prove every allow past it
+([preconditions](docs/SPECIFICATION.md#cli-contract)); otherwise the plan is
+blocked and nothing is changed. The other manager's rules stay: both apply, and
+a ManyFW deny default closes ports that manager allows (a port it redirects to
+an allowed one stays reachable; the plan warns). On a default UFW or firewalld
+host IPv6 allows are refused. **A later change of the other manager's rules can
+make the boot restore refuse the whole policy** (a deny ahead of its accept of
+an allowed port): run `manyfw status` after changing it. **Once fail2ban has
+banned an address with its nftables action** (Ubuntu 24.04's default), `apply`
+refuses every SSH allow, even after the ban expires; the live policy stays. This
+support has KVM guest evidence ([run 51720893851](docs/TEST-MATRIX.md#run-51720893851-5b307e3-passed)),
+none from a real host, and one source-review audit, whose repairs are not
+re-audited:
 
 ```sh
 sudo manyfw plan -f manyfw.toml --observe --experimental --bind > bundle.json  # read-only; review this
@@ -148,25 +163,77 @@ an IPv6 rule for SSH first (for example `source = "cidr:2001:db8::/32"`,
 `destination = "host:self"`, `ports = [22]`); `plan --observe` and Apply warn
 when the policy has no IPv6 INPUT allow and the host has IPv6 addresses.
 
-Install the recovery supervisor first (the systemd or OpenRC unit in
-[`packaging/`](packaging/); Apply refuses without it), keep a second way in
+Install the services first with `sudo manyfw enable` (it installs the systemd or
+OpenRC units of [`packaging/`](packaging/) built into the binary; Apply refuses
+without the recovery supervisor), keep a second way in
 (console access) when you change a remote host, and confirm within the
 deadline (`-t`, default 60 s, at most 300 s): an unconfirmed change rolls back
 on its own (deadline, crash, lost SSH, or a reboot while it is pending).
 
-**Confirm only from a NEW connection** opened after Apply, for example
+**Confirm from a NEW connection** opened after Apply, for example
 `ssh -o ControlPath=none -o ControlMaster=no <host>`, and only if it works.
-Never confirm from the session that ran Apply, from a tmux or screen inside it,
-or through an SSH ControlMaster: a session the new rules would cut survives on
-its established connection, so confirming from it ends the automatic rollback
-and the lockout is permanent (until you remove the `inet manyfw` table from the
-console). ManyFW does not check where a confirmation comes from; that check is
-deferred to a follow-up. If the new connection fails, do not confirm: the
-change rolls back at the deadline.
+`confirm` refuses a connection that was already open when the change was applied
+(the session that ran Apply, an SSH ControlMaster): a session the new rules cut
+may survive on its established connection (under schema v1 an explicit deny
+stalls it too). On the physical or serial console use
+`manyfw confirm <transaction-id> --console` (from a root login, not through a
+pseudo-terminal such as tmux or `sudo`'s `use_pty`). If the new connection
+fails, do not confirm: the change rolls back at the deadline.
 
-**A confirmed policy does not survive a reboot.** There is no boot restore yet:
-ManyFW writes nothing that reloads the table, so re-apply the policy after every
-boot until it exists (the host is unprotected by ManyFW from boot until then).
+Before changing anything, Apply and `--dry-run` also simulate a new connection
+like the one you are on against the planned rules, and refuse a plan that would
+cut it or whose effect is unknown; `--allow-management-change` skips that check
+only. A connection from this host itself (loopback or one of its own addresses:
+`ssh localhost`, a tunnel agent, a forward over an old connection) proves nothing
+about the remote path: it cannot confirm. **If you reach SSH only through a
+tunnel agent on the host, confirm at the console** with `--console`, after
+applying with `--allow-management-change`. A relay with an address of its own (a
+container, a jump host) is not detected. These checks are tested on injected
+data and in disposable KVM guests ([KVM run 51643647738](docs/TEST-MATRIX.md#run-51643647738-c95d87d-passed) on
+`c95d87d`), not on a real host: see the
+[security model](docs/SECURITY.md#remote-management-lockout-protection).
+
+**Surviving a reboot needs `sudo manyfw enable`.** It installs ManyFW's units,
+enables and starts `manyfw-recovery` and, when the confirmed policy has
+`docker:` sources, `manyfw-docker-sync`, and enables `manyfw-restore` for the
+next boot without starting it, so `enable` never loads a stored policy into the
+running host. Run it again after confirming a `docker:` policy and after
+upgrading. It exits 1 with `enabled_restore_blocked` when its storage already
+shows that the next boot's restore will refuse (confirmation order unknown,
+other recovery semantics, a damaged record or artifact, a bad recovery arm):
+`restore_blocker` names the cause and the remedy, and `status` reports it too.
+Under systemd `enable` also computes the next boot with `systemd-analyze
+verify`. It exits 1 with `restore_ordering_cycle` when an ordering cycle
+involves the restore or the recovery supervisor (systemd breaks such a cycle at
+boot by deleting a job of its choosing, which may be theirs), and with
+`restore_job_dropped` when systemd drops one of their jobs for another reason.
+A boot transaction that lacks either unit is only a note. The check is advisory
+and can miss, so run `sudo manyfw status` after a reboot.
+At boot, before the network is configured,
+`manyfw-restore` recreates `inet manyfw` from the latest confirmed transaction,
+or refuses and leaves the host as it found it (then ManyFW does not protect it:
+check `sudo manyfw status`). Where firewalld runs under systemd, the restore
+first waits up to 30 seconds for it to report its rules loaded, and refuses if
+it does not; under OpenRC it does not wait. With `docker:` sources, docker-sync fills the sets
+again after a reboot when it can prove each Docker network is the planned one
+(same ID, driver, bridge, subnets and gateways, even with a new interface
+index). If it cannot, for example because a network was recreated, `status` says
+`docker_source_replan_required` and the traffic allowed only from those
+containers is denied until you plan and apply again ([what is
+proven](docs/SECURITY.md#docker-source-bridges-after-a-reboot)). A transaction
+confirmed by an earlier build needs that once. Without `enable`, re-apply after every
+boot. The
+evidence for this boot path is from disposable KVM guests only
+([KVM run 51643647738](docs/TEST-MATRIX.md#run-51643647738-c95d87d-passed) on `c95d87d`: Ubuntu 24.04, Debian 13 and Alpine), none
+from a real host.
+
+`sudo manyfw status` (read-only) reports the confirmed plan, a pending
+transaction, the last boot restore, docker-sync health, the host addresses the
+NAT entries froze, whether Apply would still admit the confirmed plan, and
+Docker publication drift; it exits 0 only when all of it is healthy.
+`sudo manyfw disable` stops and removes ManyFW's services and deletes only
+`inet manyfw`, which opens the host to whatever the other managers allow. Run it
+before uninstalling the binary.
 
 The IPv6 baseline of a deny default accepts established/related, loopback,
 ICMPv6 neighbour discovery and DHCPv6 server replies (link-local source, UDP
@@ -194,7 +261,10 @@ Current limits:
   address; `manyfw forward-check` reports when the publication itself moves or
   disappears, and then you re-plan. The [specification](docs/SPECIFICATION.md)
   lists what each rule can express and what is refused;
-- no boot restore, no `status`/enable/disable yet (stage 8): re-apply after boot;
+- boot restore has reboot evidence from KVM guests only, none from a real host,
+  and `manyfw-restore` runs before
+  the network and Docker are up, so it does not re-check addresses, routes or
+  Docker; `manyfw status` does;
 - no interface gets its own validation: Tailscale, WireGuard, veth or any
   other interface is treated like the rest, and its manager's rules like any
   other foreign rules; there is no interface-specific support claim;
@@ -214,11 +284,16 @@ Current limits:
   the observed host (a planner-input file is still how the offline `plan
   --input` and the integration harness work);
 - upgrade only with no pending transaction: Apply refuses a recovery worker
-  of another build, and a pending transaction from another build is not
-  rolled back automatically (`manyfw recover --rollback <id>` still works);
-- after upgrading, re-apply the policy: a table confirmed by an earlier build
-  lacks the DHCPv6 client accept, so `forward-check` reports `unknown` and
-  `docker-sync` renews nothing until it is re-applied (both fail closed).
+  of another build. A pending v0.5.0 transaction cannot be confirmed by this
+  build (it has no connection snapshot) and is rolled back automatically. One
+  recorded under other recovery semantics (builds before v0.5.0) is not rolled
+  back automatically (`manyfw recover --rollback <id>` still works);
+- upgrading from v0.5.0, which recorded no confirmation order: upgrade, then
+  `sudo manyfw enable` (exit 1 with `enabled_restore_blocked` is expected after
+  two or more confirmations; the services are installed), `sudo manyfw apply`
+  the policy, `sudo manyfw confirm` it from a new connection, check that
+  `sudo manyfw status` is healthy, and only then reboot. Skipping the Apply can
+  leave the host without its policy after the reboot.
 
 The reasoning and evidence are in
 [ADR-0005](docs/adr/0005-scoped-experimental-nftables-apply.md),

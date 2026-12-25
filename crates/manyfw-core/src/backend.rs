@@ -16,11 +16,12 @@ mod docker_source;
 pub use docker_source::{
     DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS, DOCKER_SOURCE_MAX_OBSERVATION_AGE_SECS,
     DOCKER_SOURCE_RENEW_THRESHOLD_SECS, DOCKER_SOURCE_SET_PREFIX, DOCKER_SOURCE_STEP_SECS,
-    DockerSourceNetwork, DockerSourceSet, ForwardOutputBound, SetElements, SetSlot,
-    check_docker_source_networks, desired_set_elements, docker_source_base_family,
-    docker_source_identity, docker_source_set_family, docker_source_set_name,
-    docker_source_slot_name, docker_source_split_name, forward_bound_violations,
-    namespace_evidence_gap, plan_docker_source_sets, proven_shared_namespace_conflicts,
+    DockerSourceNetwork, DockerSourceSet, ForwardOutputBound, SetElements, SetSlot, SourceLinks,
+    Unproven, check_docker_source_networks, check_docker_source_networks_in, desired_set_elements,
+    desired_set_elements_in, docker_source_base_family, docker_source_identity,
+    docker_source_set_family, docker_source_set_name, docker_source_slot_name,
+    docker_source_split_name, forward_bound_violations, namespace_evidence_gap,
+    plan_docker_source_sets, prove_docker_source_link, proven_shared_namespace_conflicts,
     shared_namespace_conflicts, shared_namespace_gap, unlisted_docker_bridges,
 };
 mod paths;
@@ -28,7 +29,8 @@ pub use paths::{
     AddressType, BaseChainHook, Condition, ConntrackState, ForeignChain, ForeignRule,
     ForeignRuleset, LocalSources, MANAGED_INPUT_CHAIN_PRIORITY, RewriteField, RuleItem, Statement,
     TranslationKind, VerdictMapEntry, VerifiedDnat, always_local_delivery, destination_needs_input,
-    normalize_protocol, plan_local_delivery, plan_local_sources,
+    foreign_forward_obstacle, foreign_input_obstacle, normalize_protocol, plan_local_delivery,
+    plan_local_sources,
 };
 
 pub const PLAN_VERSION: u32 = 1;
@@ -143,15 +145,22 @@ fn parse_nft_version(version: &str) -> Option<(u32, u32, u32)> {
     })
 }
 
+/// The leading `major.minor.patch` of a kernel release (`uname -r`). Each field
+/// is its leading ASCII digits, and whatever follows the patch digits is a
+/// suffix of the distribution or vendor: `6.12.48+deb13-cloud-amd64`,
+/// `4.19.0+`, or further numeric fields (`6.18.58.1-microsoft-standard-WSL2`).
+/// Reading a release says nothing about the host being supported.
 fn parse_kernel_version(version: &str) -> Option<(u32, u32, u32)> {
-    let numeric = version.split_once('-').map_or(version, |(first, _)| first);
-    let mut parts = numeric.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
+    fn field(text: &str) -> Option<(u32, &str)> {
+        let end = text
+            .find(|character: char| !character.is_ascii_digit())
+            .unwrap_or(text.len());
+        let (digits, rest) = text.split_at(end);
+        Some((digits.parse().ok()?, rest))
     }
+    let (major, rest) = field(version)?;
+    let (minor, rest) = field(rest.strip_prefix('.')?)?;
+    let (patch, _suffix) = field(rest.strip_prefix('.')?)?;
     Some((major, minor, patch))
 }
 
@@ -996,9 +1005,11 @@ pub struct DiagnosticPlan {
     /// refusals. Absent from plans without one, so their JSON is unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output_warnings: Vec<OutputCutWarning>,
-    /// Warnings of the plan's NAT entries (#65 stage-4 audit, L4): a srcnat
-    /// entry whose match covers connections this host originates (they
-    /// cross postrouting too). Absent without one, so other plans' JSON is
+    /// Warnings of the plan's NAT entries: a srcnat entry whose match covers
+    /// connections this host originates (they cross postrouting too; #65
+    /// stage-4 audit, L4), and a redirect or dnat whose derived accept cannot
+    /// admit every connection to a port it keeps (see
+    /// [`kept_port_warnings`]). Absent without one, so other plans' JSON is
     /// unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nat_warnings: Vec<String>,
@@ -1880,7 +1891,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             unknowns.push(FORWARD_DROP_HOST_ROUTES_LIMITATION.into());
         } else if incomplete {
             reasons.push(BlockReason::ObservationIncomplete {
-                detail: format!("host {dimension} observation is incomplete or unavailable"),
+                detail: incomplete_host_detail(dimension, &host_snapshot),
             });
             unknowns.push(format!("host {dimension} coverage is incomplete"));
         }
@@ -2834,6 +2845,12 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
     // The typed operation remains the source of truth; the debug strings are
     // only deterministic sort keys, never commands or backend syntax.
     operations.sort_by_key(operation_sort_key);
+    // Foreign INPUT base chains that refuse the plan and why, for the
+    // plain-words reason after the loop; and those it may stand beside, for
+    // the operator's notice.
+    let mut foreign_input_chains = BTreeSet::new();
+    let mut foreign_input_obstacles = BTreeSet::new();
+    let mut coexisting_input_chains = BTreeSet::new();
     for resource in &backend.observation.resources {
         let matching_operations = operations
             .iter()
@@ -2853,10 +2870,33 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         // A chain of the verified `inet manyfw` table is ManyFW's, whatever
         // the listing parser could say of a chain comment (#65 stage 6).
         let verified_own_chain = is_owned_table_resource(&backend.observation, resource);
+        // A foreign INPUT base chain (ADR-0007, owner decision 2026-12-24):
+        // ManyFW writes its INPUT operations in its own chain only, and the
+        // conflict analysis below decides the allows. Its owner stays unknown.
+        let input_chain = resource.path == PacketPath::Input && resource.hook == Some(Hook::Input);
+        let input_obstacle = input_chain
+            .then(|| {
+                input_coexistence_obstacle(
+                    input.policy.version,
+                    owned_table_scope,
+                    backend.observation.ruleset.as_ref(),
+                    resource,
+                )
+            })
+            .flatten();
+        let coexisting_input = input_chain && input_obstacle.is_none();
+        if coexisting_input
+            && resource.ownership != Ownership::Manyfw
+            && !verified_own_chain
+            && !matching_operations.is_empty()
+        {
+            coexisting_input_chains.insert(resource.name.as_str());
+        }
         if resource.ownership != Ownership::Manyfw
             && !verified_own_chain
             && !matching_operations.is_empty()
             && !drop_only_forward_scope
+            && !coexisting_input
         {
             reasons.push(BlockReason::Ownership {
                 resource: resource.name.clone(),
@@ -2866,6 +2906,7 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         if resource.ownership == Ownership::Unknown
             && !verified_own_chain
             && !drop_only_forward_scope
+            && !coexisting_input
             && !matching_operations.is_empty()
         {
             unknowns.push(format!("ownership of {} is unknown", resource.name));
@@ -2873,7 +2914,21 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                 resource: resource.name.clone(),
                 owner: Ownership::Unknown,
             });
+            // An unverified `manyfw` table is not another manager's.
+            if resource.path == PacketPath::Input && !resource.name.starts_with("manyfw") {
+                foreign_input_chains.insert(resource.name.as_str());
+                foreign_input_obstacles.extend(input_obstacle);
+            }
         }
+    }
+    if !foreign_input_chains.is_empty() {
+        reasons.push(BlockReason::Unknown {
+            detail: foreign_input_refusal(
+                &backend.observation,
+                &foreign_input_chains,
+                &foreign_input_obstacles,
+            ),
+        });
     }
     for operation in &operations {
         if let Some((path, family)) = operation_scope(operation) {
@@ -3015,6 +3070,12 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
         &backend.observation.rules,
         Some(&foreign_ruleset),
     );
+    // Foreign redirects that reach an INPUT allow from a port it does not
+    // open: warnings, with the manager notice below.
+    let rewritten_into_allows = paths::input_allow_rewrites(&operations, &foreign_ruleset);
+    if let Some(detail) = foreign_forward_obstacle(&operations, &foreign_ruleset) {
+        reasons.push(BlockReason::Unknown { detail });
+    }
     for diagnostic in conflict_analysis.blocking {
         let detail = diagnostic.rendered();
         operations.push(PlanOperation::Diagnostic {
@@ -3222,8 +3283,31 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
             .map(|record| record.address)
             .collect::<Vec<_>>(),
     );
-    let nat_warnings = srcnat_host_warnings(&operations, &host_snapshot);
-    let input_warnings = input_default_warnings(&operations, &host_snapshot);
+    let mut nat_warnings = srcnat_host_warnings(&operations, &host_snapshot);
+    nat_warnings.extend(kept_port_warnings(&operations));
+    let mut input_warnings = input_default_warnings(&operations, &host_snapshot);
+    let mut coexistence = Vec::new();
+    let mut managers = Vec::new();
+    if !coexisting_input_chains.is_empty() {
+        managers.push(named_managers(
+            &backend.observation,
+            &coexisting_input_chains,
+        ));
+    }
+    if operations.iter().any(|operation| {
+        operation_scope(operation).is_some_and(|(path, _)| path == PacketPath::Input)
+    }) {
+        managers.extend(legacy_input_chains(&backend.observation));
+    }
+    if !managers.is_empty() {
+        coexistence.push(foreign_input_notice(
+            &managers.join(", "),
+            input.policy.default_action,
+        ));
+    }
+    coexistence.extend(rewritten_into_allows);
+    explanations.extend(coexistence.iter().cloned());
+    input_warnings.extend(coexistence);
     // The required hooks that have no observed foreign chain and rest on the
     // adapter's evidence of a bare hook (a hook the planner refused the
     // evidence of was blocked above); Apply's live recheck needs them.
@@ -4515,6 +4599,173 @@ fn managed_resource_for_scope(
     (matching.len() == 1).then(|| matching.remove(0))
 }
 
+/// Why this foreign INPUT base chain still blocks the plan; `None` when it may
+/// stand beside ManyFW's own INPUT chain: a schema v2 policy, ManyFW's table
+/// established, [`foreign_input_obstacle`] satisfied, and the chain one the
+/// conflict analysis reads.
+fn input_coexistence_obstacle(
+    version: u32,
+    owned_table_scope: bool,
+    ruleset: Option<&ForeignRuleset>,
+    resource: &ResourceObservation,
+) -> Option<String> {
+    if version != 2 {
+        return Some(format!(
+            "the policy is schema version {version}, and only a version = 2 policy can be applied there"
+        ));
+    }
+    if !owned_table_scope {
+        return Some("ManyFW's own INPUT chain is not established by this observation".into());
+    }
+    let Some(ruleset) = ruleset else {
+        return Some("the foreign rules were not observed rule by rule".into());
+    };
+    if let Some(obstacle) = foreign_input_obstacle(ruleset) {
+        return Some(obstacle);
+    }
+    let families: &[&str] = match resource.family {
+        AddressFamily::Ipv4 => &["ip", "inet"],
+        AddressFamily::Ipv6 => &["ip6", "inet"],
+    };
+    let analysed = ruleset.chains.iter().any(|chain| {
+        families.contains(&chain.family.as_str())
+            && resource.name == format!("{}/{}", chain.table, chain.name)
+            && chain
+                .base
+                .as_ref()
+                .is_some_and(|base| base.hook == Hook::Input)
+    });
+    (!analysed).then(|| format!("the conflict analysis does not read {}", resource.name))
+}
+
+/// The managers of `chains` as `<manager>: <table>/<chain>`. The name is a
+/// hint read from table and chain names, never an ownership decision.
+fn named_managers(observation: &BackendObservation, chains: &BTreeSet<&str>) -> String {
+    // UFW's chains sit in the iptables `filter` table beside `INPUT`.
+    let ufw = observation.ruleset.as_ref().is_some_and(|ruleset| {
+        ruleset
+            .chains
+            .iter()
+            .any(|chain| chain.name.starts_with("ufw-") || chain.name.starts_with("ufw6-"))
+    });
+    chains
+        .iter()
+        .map(|resource| {
+            let manager = match resource.split_once('/') {
+                Some(("firewalld", _)) => "firewalld",
+                Some(("filter", "INPUT")) if ufw => "ufw",
+                Some(("filter", "INPUT")) => "iptables",
+                _ => "unrecognized manager",
+            };
+            format!("{manager}: {resource}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The iptables-legacy INPUT chains holding a rule or a drop policy, as
+/// `iptables-legacy: <table>/INPUT`. The nftables listing does not show them,
+/// so they are no resource of the plan; their rules are analysed like any
+/// foreign rule.
+fn legacy_input_chains(observation: &BackendObservation) -> BTreeSet<String> {
+    observation
+        .ruleset
+        .iter()
+        .flat_map(|ruleset| &ruleset.chains)
+        .filter(|chain| {
+            chain.source == "iptables-legacy"
+                && chain.base.as_ref().is_some_and(|base| {
+                    base.hook == Hook::Input && (base.policy_drop || !chain.rules.is_empty())
+                })
+        })
+        .map(|chain| {
+            let table = chain.table.rsplit('/').next().unwrap_or(&chain.table);
+            format!("iptables-legacy: {table}/{}", chain.name)
+        })
+        .collect()
+}
+
+/// What the `Ownership` reason of a foreign INPUT chain means for the
+/// operator, and why it could not be stood beside.
+fn foreign_input_refusal(
+    observation: &BackendObservation,
+    chains: &BTreeSet<&str>,
+    obstacles: &BTreeSet<String>,
+) -> String {
+    let named = named_managers(observation, chains);
+    let why = obstacles.iter().cloned().collect::<Vec<_>>().join("; ");
+    format!(
+        "one-step Apply is not supported beside another manager's INPUT chain ({named}): {why}. Nothing was changed. Manage this host's INPUT rules with the tool that owns that chain; ManyFW's discover, audit and plan stay read-only here (docs/SPECIFICATION.md, one-step Apply preconditions)"
+    )
+}
+
+/// What the operator must know of a plan that stands beside another
+/// manager's INPUT chain. The KVM suite reads the start of the first sentence
+/// and `deny default closes the ports they allow`.
+fn foreign_input_notice(named: &str, default_action: Action) -> String {
+    let closes = if default_action == Action::Deny {
+        ", and the ManyFW deny default closes the ports they allow unless this policy allows them or they redirect them to a port it allows"
+    } else {
+        ""
+    };
+    format!(
+        "this host also has INPUT rules ({named}) that ManyFW does not manage and never changes. Both sets of rules apply: what they drop stays closed{closes}. The management-path check simulates ManyFW's chains only. Nothing watches their rules: a later change that conflicts with this policy (even one narrow deny, or a fail2ban ban) makes `manyfw status` report a conflict and makes the boot restore refuse the whole policy until a new plan is applied, so check `manyfw status` after changing them"
+    )
+}
+
+/// The longest trigger text an incomplete-dimension refusal carries.
+const HOST_DETAIL_BYTES: usize = 1024;
+
+/// Why `host {dimension}` blocks the plan: the limitation kinds that can make
+/// it incomplete and what the reader saw, bounded.
+fn incomplete_host_detail(dimension: &str, host: &crate::host::HostNetworkObservation) -> String {
+    use crate::host::{Dimension, Limitation};
+    let (kind, limitations) = match dimension {
+        "interfaces" => (Dimension::Interfaces, &host.interfaces.limitations),
+        "addresses" => (Dimension::Addresses, &host.addresses.limitations),
+        "listeners" => (Dimension::Listeners, &host.listeners.limitations),
+        _ => (Dimension::Routes, &host.routes.limitations),
+    };
+    // Every observation states these; none makes a dimension incomplete.
+    let limitations = limitations
+        .iter()
+        .filter(|limitation| {
+            !matches!(
+                limitation,
+                Limitation::CurrentNamespaceOnly
+                    | Limitation::PolicyRoutingIncomplete
+                    | Limitation::ProcessOwnershipUnknown
+                    | Limitation::TailscaleDaemonNotQueried
+            )
+        })
+        .map(|limitation| format!("{limitation:?}"))
+        .collect::<Vec<_>>();
+    let mut parts = Vec::new();
+    if !limitations.is_empty() {
+        parts.push(format!("limitations: {}", limitations.join(", ")));
+    }
+    parts.extend(
+        host.diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.dimension == kind)
+            .map(|diagnostic| diagnostic.message.clone()),
+    );
+    let summary = format!("host {dimension} observation is incomplete or unavailable");
+    if parts.is_empty() {
+        return summary;
+    }
+    let mut triggers = parts.join("; ");
+    if triggers.len() > HOST_DETAIL_BYTES {
+        let mut end = HOST_DETAIL_BYTES;
+        while !triggers.is_char_boundary(end) {
+            end -= 1;
+        }
+        triggers.truncate(end);
+        triggers.push_str("...");
+    }
+    format!("{summary} ({triggers})")
+}
+
 /// The planner's operation order (and so the order the layout emits rules
 /// in: priority, then rule id, then the rest of the key). Apply refuses a
 /// schema v2 plan whose rule operations are not in this order.
@@ -5642,6 +5893,100 @@ pub fn srcnat_host_warnings(
                 ))
             }
             _ => None,
+        })
+        .collect()
+}
+
+/// The `dnat` and `redirect` entries that keep a port open to fewer
+/// connections than their derived INPUT accept suggests, under an IPv4 INPUT
+/// deny or reject default. The kernel sets `ct status dnat` only when a
+/// translation changes the connection's address or port (read from
+/// `nf_nat_setup_info`), so a connection already addressed to the target, with
+/// its port kept, is not matched by the accept. A warning, not a refusal, and
+/// given whether or not an explicit allow covers the port.
+pub fn kept_port_warnings(operations: &[PlanOperation]) -> Vec<String> {
+    let closing = operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PlanOperation::SetManagedDefault {
+                path: PacketPath::Input,
+                family: AddressFamily::Ipv4,
+                action: Action::Deny | Action::Reject,
+                ..
+            }
+        )
+    });
+    if !closing {
+        return Vec::new();
+    }
+    operations
+        .iter()
+        .filter_map(|operation| {
+            let PlanOperation::EnsureTranslationAccept {
+                nat_id,
+                path: PacketPath::Input,
+                original_destinations,
+                original_ports,
+                to_address,
+                redirect_targets,
+                translated_ports,
+                ..
+            } = operation
+            else {
+                return None;
+            };
+            let targets = match to_address {
+                Some(address) => vec![IpAddr::V4(*address)],
+                None => redirect_targets.iter().map(ipnet::IpNet::addr).collect(),
+            };
+            // A destination that cannot be the target is always changed.
+            if !original_destinations.is_empty()
+                && !targets.iter().any(|target| {
+                    original_destinations
+                        .iter()
+                        .any(|network| network.contains(target))
+                })
+            {
+                return None;
+            }
+            // The identity mapping keeps every port; one target port keeps
+            // itself; a shifted range keeps none.
+            let kept = if original_ports == translated_ports {
+                original_ports.clone()
+            } else {
+                match translated_ports.as_slice() {
+                    [one]
+                        if one.start == one.end
+                            && original_ports
+                                .iter()
+                                .any(|range| (range.start..=range.end).contains(&one.start)) =>
+                    {
+                        vec![*one]
+                    }
+                    _ => return None,
+                }
+            };
+            let ports = kept
+                .iter()
+                .map(|range| {
+                    if range.start == range.end {
+                        range.start.to_string()
+                    } else {
+                        format!("{}-{}", range.start, range.end)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let (action, target) = match to_address {
+                Some(address) => ("dnat", address.to_string()),
+                None => (
+                    "redirect",
+                    "the redirect's target, the primary address of its input interface".to_owned(),
+                ),
+            };
+            Some(format!(
+                "NAT entry {nat_id} ({action}) keeps port {ports}: a connection already addressed to {target} is not changed by it, so ct status dnat stays unset, its derived accept does not match, and the IPv4 INPUT default closes it unless an explicit allow covers it; a connection addressed elsewhere is delivered to the target, where the lockout check does not know what listens"
+            ))
         })
         .collect()
 }

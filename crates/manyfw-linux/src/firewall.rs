@@ -2515,6 +2515,58 @@ trait ReadOnlyRunner {
         let _ = family;
         Ok(None)
     }
+    /// Whether no iptables frontend is installed in the distribution
+    /// directories, whatever `PATH` says. A runner that cannot tell answers
+    /// `false`: absence has to be proven.
+    fn xtables_tools_absent(&self) -> bool {
+        false
+    }
+}
+
+/// Where distributions install the iptables frontends.
+const XTABLES_DIRECTORIES: [&str; 6] = [
+    "/usr/sbin",
+    "/sbin",
+    "/usr/bin",
+    "/bin",
+    "/usr/local/sbin",
+    "/usr/local/bin",
+];
+
+/// Every name an installed iptables has one of.
+const XTABLES_TOOLS: [&str; 21] = [
+    "iptables",
+    "ip6tables",
+    "iptables-save",
+    "ip6tables-save",
+    "iptables-nft-save",
+    "ip6tables-nft-save",
+    "iptables-legacy-save",
+    "ip6tables-legacy-save",
+    "xtables-nft-multi",
+    "xtables-legacy-multi",
+    "xtables-multi",
+    "iptables-nft",
+    "iptables-legacy",
+    "ip6tables-nft",
+    "ip6tables-legacy",
+    "iptables-restore",
+    "ip6tables-restore",
+    "iptables-nft-restore",
+    "iptables-legacy-restore",
+    "ip6tables-nft-restore",
+    "ip6tables-legacy-restore",
+];
+
+/// True only when every tool name is positively not there in every directory:
+/// a lookup that fails for another reason proves nothing.
+fn xtables_tools_absent_in(directories: &[&std::path::Path]) -> bool {
+    directories.iter().all(|directory| {
+        XTABLES_TOOLS.iter().all(|tool| {
+            std::fs::symlink_metadata(directory.join(tool))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+    })
 }
 
 /// What a failure to start `program` means. Only a program that is not there
@@ -2579,6 +2631,10 @@ impl ReadOnlyRunner for ProcessRunner {
             }
             Err(_) => Err(FirewallObservationError::Unavailable { program: path }),
         }
+    }
+
+    fn xtables_tools_absent(&self) -> bool {
+        xtables_tools_absent_in(&XTABLES_DIRECTORIES.map(std::path::Path::new))
     }
 }
 
@@ -2671,6 +2727,18 @@ impl CapturedFirewall {
         }
     }
 
+    /// Records whether the captured host has no iptables frontend installed
+    /// anywhere a distribution puts one. Without this record the capture
+    /// proves no absence.
+    pub fn set_xtables_tools_absent(&mut self, absent: bool) {
+        if absent {
+            self.outputs
+                .insert(XTABLES_TOOLS_ABSENT_KEY.into(), Vec::new());
+        } else {
+            self.outputs.remove(XTABLES_TOOLS_ABSENT_KEY);
+        }
+    }
+
     /// The iptables-legacy observation of this capture.
     pub fn legacy(&self) -> LegacyFirewallObservation {
         let (rules, chains, limitations, diverting_targets) = collect_iptables_legacy(self);
@@ -2729,7 +2797,14 @@ impl ReadOnlyRunner for CapturedFirewall {
         }
         Ok(self.legacy_tables[usize::from(family == AddressFamily::Ipv6)].clone())
     }
+
+    fn xtables_tools_absent(&self) -> bool {
+        self.outputs.contains_key(XTABLES_TOOLS_ABSENT_KEY)
+    }
 }
+
+/// The capture key that records [`ReadOnlyRunner::xtables_tools_absent`].
+const XTABLES_TOOLS_ABSENT_KEY: &str = "xtables-tools absent";
 
 /// The capture key of a family's failed legacy table-name read.
 fn legacy_tables_key(family: AddressFamily) -> &'static str {
@@ -2811,6 +2886,12 @@ impl ReadOnlyRunner for Recorder<'_> {
         }
         self.legacy_read.borrow_mut()[slot] = true;
         tables
+    }
+
+    fn xtables_tools_absent(&self) -> bool {
+        let absent = self.inner.xtables_tools_absent();
+        self.captured.borrow_mut().set_xtables_tools_absent(absent);
+        absent
     }
 }
 
@@ -3077,6 +3158,25 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
         iptables_material.extend_from_slice(b"ipv6\0");
         iptables_material.extend_from_slice(bytes);
     }
+    // ADR-0007 D9: a frontend that is not installed has no rules to show. A
+    // host has no iptables at all only when neither save command is there,
+    // no distribution directory holds one (a restricted `PATH` hides no
+    // installation), no legacy table is active, and the listing was read and
+    // holds no xtables expression whose parameters only a dump could give.
+    let iptables_not_installed = [&ip4, &ip6]
+        .iter()
+        .all(|read| matches!(read, Err(FirewallObservationError::Unavailable { .. })))
+        && [AddressFamily::Ipv4, AddressFamily::Ipv6]
+            .iter()
+            .all(|family| match runner.legacy_table_names(*family) {
+                Ok(tables) => tables.is_none_or(|tables| tables.is_empty()),
+                Err(_) => false,
+            })
+        && nft.as_ref().is_ok_and(|listing| {
+            serde_json::from_slice::<serde_json::Value>(listing)
+                .is_ok_and(|document| !holds_xt_expression(&document))
+        })
+        && runner.xtables_tools_absent();
     let mut observations = Vec::new();
     let mut collection_complete = limitations.is_empty();
     let mut family_completeness = BTreeMap::from([
@@ -3220,9 +3320,10 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
             }
         }
     }
-    if family_completeness
-        .values()
-        .all(|state| *state == CapabilityState::Unknown)
+    if !iptables_not_installed
+        && family_completeness
+            .values()
+            .all(|state| *state == CapabilityState::Unknown)
     {
         collection_complete = false;
         limitations.push("neither iptables address family was completely observed".into());
@@ -3254,6 +3355,17 @@ fn observe_with(runner: &dyn ReadOnlyRunner) -> BackendObservationSet {
         family_completeness,
         family_limitations,
         limitations,
+    }
+}
+
+/// Whether any statement in the listing is an xtables extension.
+fn holds_xt_expression(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.contains_key("xt") || map.values().any(holds_xt_expression)
+        }
+        serde_json::Value::Array(items) => items.iter().any(holds_xt_expression),
+        _ => false,
     }
 }
 

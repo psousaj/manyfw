@@ -770,7 +770,6 @@ dependencies = [
 name = "manyfw-linux"
 version = "0.5.0"
 dependencies = [
- "futures-util",
  "ipnet",
  "libc",
  "manyfw-core",
@@ -782,7 +781,6 @@ dependencies = [
  "rtnetlink",
  "serde_json",
  "sha2",
- "tokio",
 ]
 
 [[package]]

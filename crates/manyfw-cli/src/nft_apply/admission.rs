@@ -72,6 +72,10 @@ impl AdmissionProbe for NftBackend {
     fn observed_bundle(&self, policy: &manyfw_core::NormalizedPolicy) -> Result<Vec<u8>, String> {
         crate::policy_bundle_bytes(&crate::observe::LiveSources::new(), policy.clone())
     }
+
+    fn surroundings(&self) -> &dyn crate::lockout::Surroundings {
+        &crate::lockout::Host
+    }
 }
 
 /// Read-only counterpart of Apply's recovery-storage preparation, arm
@@ -144,7 +148,7 @@ fn inspect_recovery_directory(
 /// Lists durable transaction records with the same filters and safety checks
 /// as the transaction store, but reports permissions Apply would tighten
 /// instead of changing them.
-fn read_transaction_records(
+pub(super) fn read_transaction_records(
     directory: &std::path::Path,
     expected_uid: u32,
     warnings: &mut Vec<String>,

@@ -6,9 +6,17 @@ all six production-recovery shards and the union gate green) and a clean final
 Architecture/Security audit by a same-family reviewer under the owner-approved
 exception (the cross-family reviewer was unavailable). Deferred by owner
 decision and tracked as follow-up issues: automatic lockout protection (§2 /
-stage 7), boot restore with `enable`/`disable`/`status`, the VPS-like KVM
+stage 7; implemented since by #67, see §2), boot restore with
+`enable`/`disable`/`status`, the VPS-like KVM
 suite, and the deadline check after the bundle review. Release through the
 version-bump trigger (#59) follows the merge.
+Note (2026-12-24): the list above is the 2026-12-10 state. Since then #67, #68,
+the #69 suite (written, never executed) and the deadline check (#70) have been
+implemented. #67 and #68 each had one independent audit and one independent
+re-audit of its repairs at d86cef5 (source review only); the fixes made after
+that re-audit are not audited, and no KVM evidence exists for #67, #68 or #69.
+Note (2026-12-24, accepted run): the KVM and later audit statements above are
+superseded; see [the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
 Once accepted, this ADR replaces the guest-only *scope* of
 [ADR-0005](0005-scoped-experimental-nftables-apply.md). It keeps every
 transaction, recovery, ownership and conflict mechanism of ADR-0004, ADR-0005
@@ -140,7 +148,37 @@ On a marked guest, nothing changes.
 
 ### 2. Remote-management lockout protection
 
-**Deferred (owner decision, 2026-12-09; see the final-audit decisions at the end of this ADR): not implemented in the stage-6 branch; the operator is told to confirm from a new connection instead.**
+**Implemented (2026-12-23, #67).** It was deferred from the stage-6 branch (owner decision, 2026-12-09; see the final-audit decisions at the end of this ADR). Unproven: there is no real-kernel KVM evidence (#69); an independent audit of the first implementation found no critical or high defect, and the repairs made after it have not been audited; the tests run on injected `/proc`, sock_diag and terminal data.
+Note (2026-12-24): those repairs were re-audited at d86cef5 (source review only); the fixes made after that re-audit are not audited.
+Note (2026-12-24, accepted run): real-kernel evidence exists now, and the audit
+history went further; see [the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
+
+Choices made at implementation, where this section is silent or narrower than
+the code:
+
+- 2.1: every inbound socket of the nearest holding process is a management
+  connection (not only the first), so each must pass both checks. The walk
+  includes the command itself and stops before `init`.
+- 2.2: a missing, altered or unreadable sidecar, or failed detection, refuses
+  in every path, `--console` included. A snapshot that cannot be taken or
+  stored rolls the change back at once. The sidecar's digest is a `progress`
+  entry of the record; the recovery semantics are unchanged.
+- 2.3: an unknown or failed detection refuses like a drop. A translation of the
+  connection to another port is unknown. "sshd/dropbear listeners" are
+  listeners of those processes and every listener on port 22 (socket
+  activation).
+- Local hops (audit of the implementation, coordinator decision, 2026-12-23):
+  a management connection whose client is loopback or an address this host
+  holds is refused at confirmation and undecided before Apply, because
+  `ssh localhost`, a forward over an old `ControlMaster` or a relay agent opens
+  a new one over an old path. This narrows 2.2's "absent from the snapshot".
+  Operators who reach `sshd` only through a tunnel agent on the host need
+  `--allow-management-change` and the console path.
+- 2.2 as implemented also keeps the management connections detected before the
+  change in the sidecar, rechecks the deadline after the guard, and removes the
+  sidecar when the transaction ends.
+- Not addressed: a relay with an address of its own (a container, a jump
+  host) is judged by that address.
 
 2.1 **The management connection.** The caller's management connection is the
 inbound TCP connection held by its nearest process ancestor. ManyFW walks
@@ -639,6 +677,7 @@ sysctl) are implemented as written; these readings were needed beyond them:
   set up) is proved by KVM scenario `v2_nat_first_mapping_wins` (pending: a
   foreign -100 dnat of the same port, effective alone, translates nothing
   while ManyFW's -110 dnat is in force).
+  Note (2026-12-24, accepted run): no longer pending; see [the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
 - Recovery semantics `chains-v6`: owned tables may carry the nat chains and
   derived accepts; `chains-v5` records are not this build's to recover
   automatically.
@@ -1017,6 +1056,9 @@ become an OR of the guest marker and the host authorization, with the OpenRC
 equivalent. This replaces ADR-0005's "the CLI never installs a service" with
 "the CLI installs services only in the explicit `enable` command".
 
+Note (2026-12-23): as implemented, `enable` never starts `manyfw-restore`, and
+there is no host authorization: see the [stage 8 note](#stage-8-note-boot-restore-enabledisable-and-status-2026-12-23-68).
+
 Decided (2026-12-04, coordinator, under the owner's delegation to decide): `enable` installs the units, so the unit always matches the running
 build; the rejected alternative was shipping units in the release archive with
 an installer `--with-services`.
@@ -1116,7 +1158,8 @@ version bump (0.5.0, #59).
 - Root is trusted; the authorization file and machine-id express consent and
   are not tamper-proof.
 - A console session opened before Apply can confirm with `--console`.
-- Established connections survive a new deny until they close.
+- Established connections survive a new deny until they close (schema v2; a
+  schema v1 explicit INPUT deny precedes the accept and stalls them).
 - Units that bring networking up before `manyfw-restore` are not covered.
 - Foreign drops added after Apply can make an allow ineffective; only `status`
   reports it.
@@ -1640,6 +1683,7 @@ their INPUT default, is unchanged).
   policy). These scenarios passed in KVM run 48424360921 (b06c1a2), and stages
   2 to 6 in run 48420781855 (12856be); the changes of the final-audit round
   below (DHCPv6 baseline, confirm guidance) need a re-run.
+  Note (2026-12-24, accepted run): that re-run happened; see [the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
 
 ## Owner decisions, 2026-12-09: the stage-6 final audit
 
@@ -1651,7 +1695,7 @@ as the final gate) was not clean; the owner decided:
   only over a new connection, and the refusal of plans that drop the management
   connection) are **not implemented**; a follow-up issue tracks the automatic
   refusal. Confirming from the SSH session that ran Apply survives through
-  `ct state established` and ends the deadline's rollback, so the lockout is
+  `ct state established` (schema v2) and ends the deadline's rollback, so the lockout is
   permanent until the console. ManyFW does not check where a confirmation comes
   from. Instead, the operator is told: `confirm --help`, Apply's stderr review
   (`review: confirm: ...`, bundle and policy), the report's
@@ -1691,3 +1735,710 @@ as the final gate) was not clean; the owner decided:
   authorization. Nothing now checks that ManyFW runs in the host's initial
   network namespace: run inside a container or another namespace, it would
   observe and write that namespace's tables only.
+
+## Stage 8 note: boot restore, enable/disable and status (2026-12-23, #68)
+
+Sections 1.4, 5.2 and 5.3 are implemented **without host authorization**, per
+the owner decision of 2026-12-09: there is no authorization file, marker or
+acknowledgement flag, and the unit files have no environment condition. The
+gates are root, the root-owned executable, and the trusted recovery storage.
+Unproven: **no real boot has been tested** (KVM evidence is #69), and the change
+has had no independent audit.
+Note (2026-12-24): since then #68 had one independent audit and one independent
+re-audit of its repairs at d86cef5 (source review only). The fixes made after
+the re-audit are not audited: a later confirmation supersedes damaged
+confirmation stamps, `enable` exits 1 when the restore is known to refuse and
+holds the transaction lock, and bad recovery arms of finished transactions no
+longer refuse the boot restore
+([security model](../SECURITY.md#services-boot-restore-and-status)).
+Note (2026-12-24, later): the repairs after that re-audit (32d9f95), the
+kernel-release and lockout-simulation fix (7009706) and the Rust 1.85 build fix
+(8f0795a) then had one independent source-review audit. The repairs made from it
+are **not re-audited**: the storage judgement `enable`, `status` and the boot
+restore share, further kernel release forms, the arm kept until its record is
+synced, the sync of a repeated `confirm`, the refusal of a stamped record that
+is not confirmed or an arm that cannot be read, the simulation of changed
+destinations and unknown redirect ingress, the interrupted netlink dumps, and
+the documentation corrections that go with them. There is no KVM evidence for
+any of it.
+Note (2026-12-24, final audit): those repairs (6c9a100), the nft-only host and
+route refusal change (ce51cc5) and the next-hop object and supervisor probe fix
+(382ba02) had one independent source-review audit, which found no fail-open
+path. The repairs made from it are **not re-audited**: the supervisor's handling
+of an unreadable arm and its unlimited restart, the `enable` notes, the record
+mode rule shared by `status` and the boot restore, the supervisor probe's
+stderr, the further iptables binary names, the netlink receive timeout, and the
+documentation corrections that go with them.
+Note (2026-12-24, accepted run): guests have booted this and KVM evidence exists;
+see [the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
+
+**Deviation from 5.2 (coordinator decision, 2026-12-23):** `enable` enables,
+starts and verifies `manyfw-recovery` and, when needed, `manyfw-docker-sync`,
+but only **enables** `manyfw-restore` for the next boot; it never starts or
+restarts it. Starting it would change the firewall at once from a stored plan,
+with no confirmation deadline and no rollback: the lockout class the product
+otherwise guards with a deadline. 5.2's literal "starts" predates that
+analysis. Nothing in `enable` creates, replaces or deletes `inet manyfw`. So
+that `status` does not report the boot of the `enable` as unrestored, `enable`
+records `pending_next_boot` when it newly enables the service.
+
+Decided while implementing, where this ADR was silent (coordinator or
+implementer, open to the owner):
+
+- The restore rebuilds the batch from the confirmed plan and requires the stored
+  artifact to equal it apart from the delete-by-handle of the table it replaced,
+  because a kernel handle means nothing after a reboot.
+- At boot it runs the structure and ownership checks, the forwarding-bypass
+  refusals and the foreign conflict analysis. It does not run the checks that
+  need the network or Docker, nor the base-chain prerequisites of a new Apply.
+- Any pending or `rollback_failure` record that may have changed something
+  defers the restore. One in `Preflight` or `Checkpoint` whose lock is free
+  never mutated: the restore, the recovery supervisor, `enable` and `disable`
+  record it as `failure`.
+- "Latest confirmed" is a sequence number `confirm` writes under the
+  transaction lock; records of earlier builds are used only when their order
+  is unambiguous.
+- A `docker:` source whose network or bridge ifindex changed across a boot
+  stays refused (fail closed) until a new plan: `status` names it
+  `docker_source_replan_required`. Correlating it again without a re-plan is
+  not implemented. (Superseded by the note of 2026-12-24 below.)
+- A confirmed table that is already present is a success without a change.
+- `manyfw-restore` holds `CAP_NET_ADMIN` and `CAP_NET_RAW` (the latter for
+  iptables-legacy), and is ordered after the managers that load before the
+  network, since `nftables.service` flushes the ruleset when it starts.
+- Unit ownership is a `# manyfw-unit-v1` marker line. `enable` also replaces a
+  unit of an earlier release installed by hand; `disable` stops it and leaves
+  the file.
+- `enable` requires the executable to be `/usr/bin/manyfw`, the path the units
+  run, and refuses while a transaction is pending, since it restarts the
+  recovery supervisor.
+- `disable` deletes the table by kernel handle and keeps `/var/lib/manyfw`, so
+  after a later `enable` the next boot restores the confirmed policy.
+
+### 2026-12-24: re-correlating `docker:` source bridges after a reboot (#68)
+
+The ifindex in a planned bridge detects a link replaced under the same name
+within a boot. A reboot renumbers every link, so a changed index alone forced a
+re-plan after boot with nothing else changed.
+
+**Decision.** Within the boot of the Apply nothing changes. In a later boot
+(boot ID against the one `confirm` now records, digest-bound, as an
+`apply-boot-v1:` entry) a network is accepted when its Docker ID, driver,
+bridge name, subnet set (of each family the plan uses, see the last note below)
+and live gateway-holding bridge link all match and
+nothing else claims the bridge or its gateways. docker-sync records the new
+ifindex beside the transaction before using it; it is authoritative for that
+boot. The rule, its limits and the record are in the
+[security model](../SECURITY.md#docker-source-bridges-after-a-reboot). Planned
+set names and rules are kept: the rules match bridges by name.
+
+**Rejected.** Ignoring the ifindex after a boot, or matching name and subnets
+only (a recreated network would be accepted); rewriting the plan or the set
+names (the confirmed artifact and the boot restore depend on them); trusting a
+record's `confirmed_deadline.boot_id` directly (nothing binds it to the
+record); special-casing the default `bridge` network by name; extending the
+new index to exempted bridges that are no source network (nothing identifies
+them).
+
+No recovery-semantics change: earlier builds ignore the new entry and file and
+keep refusing. Records confirmed by earlier builds are not re-correlated.
+
+**Audit.** An independent audit of the first version found no critical or high
+defect. Repaired from it: docker-sync no longer falls back to an older record
+when the confirmation order is damaged; unreadable evidence is `unknown`, not
+drift; a running docker-sync keeps what it accepted even if the file is deleted.
+The repairs have not been audited again.
+
+**Not proven.** No real boot has run this (KVM `docker_source_after_reboot`
+pending).
+Note (2026-12-24, accepted run): a KVM guest has rebooted it since; see
+[the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
+
+### 2026-12-24: distribution suffixes in the kernel release (#69)
+
+The runtime gate read the kernel release up to its first `-` only, so Debian
+13's `6.12.48+deb13-cloud-amd64` was malformed and a host that 5.1 names as
+supported was refused. The gate now reads the leading `major.minor.patch`, each
+field its leading digits, and ignores the suffix after the patch digits,
+further numeric fields included (`6.18.58.1-microsoft-standard-WSL2`, some
+stable and vendor releases). A release with fewer than three fields is still
+refused. The minimum (5.10) is unchanged. Reading a release says nothing about
+WSL being a supported enforcement host. Found by reading; no guest has run it.
+Note (2026-12-24, accepted run): a Debian 13 guest has run it since; see
+[the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
+
+### 2026-12-24: a translation that changes nothing is not `ct status dnat` (#69)
+
+The management-path simulation (2.3) treated every kept-port `dnat` or
+`redirect` to this host as translated, so it could answer "accepted" through the
+derived accept alone. `nf_nat_setup_info` sets `IPS_DST_NAT` only when the new
+tuple differs from the current one, so a connection already addressed to the
+target keeps its port and address, the accept does not match and a deny default
+drops it.
+
+**Decision.** The simulation counts a derived accept only when the translation
+provably changes the tuple: a `dnat` to another address than the one dialled, or
+a redirect whose target, the input interface's first IPv4 address
+(`nf_nat_redirect_ipv4`), is another one. With the input interface unknown the
+accept is never counted as certain, which under a deny default refuses without
+`--allow-management-change`. Amended the same day after an audit: a changed
+destination address, and a redirect with the input interface unknown, are never
+counted as accepted, whatever the rules and the default say, since no listening
+address is read and the kernel drops a redirected packet on an interface without
+an IPv4 address. The plan adds a `nat_warnings` entry for such an
+entry under an IPv4 INPUT deny default. The emitted rules and the recovery
+semantics are unchanged.
+
+**Not proven.** The kernel behaviour is read from its source; no real kernel has
+run it (KVM `lockout_simulator_redirect_port_kept`, which now requires only that
+the simulation and a real connection agree).
+Note (2026-12-24, accepted run): that scenario passed; see
+[the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
+
+### 2026-12-24: the one-step path refuses UFW and firewalld hosts (#69)
+
+The first hosted `vps-host` run (51608494230, 611b47c) refused every apply of
+section 6's UFW and firewalld variants before any change:
+`Ownership { resource: "filter/INPUT", owner: Unknown }` and
+`Ownership { resource: "firewalld/filter_INPUT", owner: Unknown }`. The cause
+is general: the planner blocks an operation that shares path and family with a
+resource that is not ManyFW's, the adapter reads every foreign base chain as
+`Unknown`, and every plan carries an INPUT default. FORWARD is exempt, because
+ManyFW's FORWARD operations are written only in its own chains; INPUT has no
+such exemption. No document said so.
+
+**Decision (coordinator, conservative).** The refusal stays. The reasons now
+also say in plain words that one-step Apply is not supported beside another
+manager's INPUT chain, and SECURITY, the specification and the README say the
+same.
+
+**Open owner decision.** Exempting INPUT as FORWARD is exempted (ManyFW writes
+only its own input chain) would make one-step Apply work beside these managers.
+Its risk: safety would then rest on the conflict analysis and its live repeat
+alone, including its modelled limits, on the path that decides whether the host
+stays reachable. It needs a separate reviewed change. Until then section 6's
+UFW and firewalld apply scenarios can only assert the refusal.
+
+### 2026-12-24: a route through a nexthop object that states its next hop (#67, #69)
+
+The second hosted KVM run (51624455707, 82b23b4) named why every Apply on the
+Debian 13 guest refused: `route ::/0 table 254 type Unicast (IPv6): attribute
+RTA_NH_ID (30)`. systemd-networkd installs the router-advertisement default
+route through a nexthop object, the normal case on current systemd hosts.
+
+In Linux v6.12 (`rt6_fill_node` in `net/ipv6/route.c`; `fib_dump_info` and
+`fib_nexthop_info` in `net/ipv4/fib_semantics.c`) such a record carries
+`RTA_NH_ID`, typed `blackhole` for a blackhole nexthop, and only while
+`net.ipv4.nexthop_compat_mode` is on (the default) also the next hop:
+`RTA_GATEWAY` or `RTA_VIA`, `RTA_OIF` and any encapsulation for one next hop,
+`RTA_MULTIPATH` for a group.
+
+**Decision.** `RTA_NH_ID` does not mark a route partial when the record has
+`RTA_OIF` with a non-zero index, or its type discards or passes on. Every
+other attribute keeps its treatment, so groups, gateways of another family and
+encapsulation stay partial. Without `RTA_OIF` any other type stays partial.
+The sysctl is not read: each record says what it states. No consumer reads
+the ID, and the local sources and local delivery come from type, table and
+destination alone.
+Note (2026-12-24, bab0e91): no longer alone; see
+[the audit of 431d4dc..71b8388](#2026-12-24-the-audit-of-431d4dc71b8388-67-68).
+
+**Not proven.** The kernel behaviour is read from its source and the rule is
+tested on hand-built messages; no KVM run has it.
+Note (2026-12-24, accepted run): a KVM run has it since; see
+[the accepted KVM run](#2026-12-24-the-accepted-kvm-run-67-68-69-70).
+
+
+### 2026-12-24: two facts about boot from the third hosted run (#69)
+
+Run 51630276585 (c2ef7d9) failed its gate on one scenario each of two shards.
+Neither needs a product change to be recorded; both are limits.
+
+- **A foreign ordering cycle.** The stock Ubuntu 24.04 cloud image with
+  firewalld has a cycle through `network-pre.target` by way of cloud-init,
+  present before `manyfw enable`. On a boot after it, systemd deleted
+  `manyfw-restore.service` and then `firewalld.service` to break it. The restore
+  lies on that cycle through `Before=network-pre.target` and
+  `After=firewalld.service`; on other boots systemd deleted other jobs.
+- **Docker's default `bridge` network changes its ID** at a daemon restart and
+  at a reboot (measured in the `docker` shard). So the `docker0` exemption of a
+  FORWARD default cannot be re-correlated across boots, and `status` reports
+  `docker_publications: drifted` when its ifindex changed, until a new plan.
+
+The [security model](../SECURITY.md#services-boot-restore-and-status) states
+both. No decision above changes.
+
+### 2026-12-24: the accepted KVM run (#67, #68, #69, #70)
+
+The manually dispatched `compatibility.yml` run [51643647738](https://github.com/psousaj/manyfw/actions/runs/51643647738)
+(`kvm_suites=all`) on `c95d87d` passed every suite, all six production-recovery
+shards and their gate, and all eleven `vps-host` shards and their gate
+(`issue69-vps-v1`, no blockers). The
+[test matrix](../TEST-MATRIX.md#run-51643647738-c95d87d-passed) records it. It
+supersedes the statements above that #67, #68 and #69 have no KVM evidence or
+that no guest has booted or run these changes:
+
+- **boot restore and lockout protection:** the `vps-host` reboot and lockout
+  scenarios on Ubuntu 24.04, Debian 13 (6.12) and Alpine guests;
+- **`docker:` re-correlation:** `docker_source_refilled_after_reboot` (the
+  scenario called `docker_source_after_reboot` above), both Docker modes on
+  Ubuntu 24.04;
+- **kernel release:** the Debian 13 guest's `6.12.122+deb13-cloud-amd64`; four
+  numeric fields stay unit-tested only;
+- **kept-port translation:** `lockout_simulator_redirect_port_kept`;
+- **nexthop object:** the Debian 13 guest's IPv6 default route; groups,
+  encapsulation, `RTA_VIA` and compat mode off stay unit-tested only;
+- **`docker0` limit:** the Debian 13 guest took it (ifindex 3 to 5) and a new
+  plan returned `status` to healthy;
+- **4.7 and the stage-6 final audit:** `v2_nat_first_mapping_wins` and the re-run
+  for the DHCPv6 baseline and confirm guidance (also in run 48446287139).
+
+Still not shown: a DHCPv6 reply under a deny default
+(`lockout_dhcpv6_under_deny` is `NotApplicable`: the guest network answers no
+DHCPv6 request); one-step Apply beside UFW, firewalld or netfilter-persistent,
+covered only as the documented refusal; `docker:` sources after a recreate, a
+readdress or a daemon stop in Docker's native nftables mode, and that mode on
+Debian; real `iptables.service` units (stand-ins); the simulator on OpenRC beyond
+the v1 pair; any real VPS or provider host; kernels other than the guests'.
+
+Audit state (independent source reviews): #67, #68 and the Docker
+re-correlation each had an audit; repairs were re-audited (d86cef5, then
+32d9f95, 7009706 and 8f0795a; no re-audit of the re-correlation repairs is
+recorded); 6c9a100, ce51cc5 and 382ba02 had a final audit
+that found no fail-open path. The repairs of that final audit (`c95d87d`) are
+**not re-audited**; they ran in this KVM run. Enforcement stays experimental and
+opt-in; no decision above changes.
+
+### 2026-12-24: repairs after the audit of the re-correlation (#68)
+
+An independent source-review audit of `c95d87d` and of the re-correlation
+repairs found no fail-open path, one medium and four low defects. Repaired:
+the cross-boot proof compared every subnet of a network, so a dual-stack
+network the rules use in one family only was refused after every reboot; it
+now compares the planned families, as the same-boot check does, and still
+requires every gateway of both families on the one link. A proof docker-sync
+has not recorded is `unknown` to `status` and `forward-check`; nothing is
+recorded while a stored entry is refused; the recovery worker waits for the
+confirmation deadline on an arm read error. The rules are in the
+[security model](../SECURITY.md#docker-source-bridges-after-a-reboot). No plan
+format, emitted rule or recovery semantics changed. **These repairs are not
+re-audited**, and no KVM run has them.
+
+## Owner decision, 2026-12-24: one-step Apply beside another manager's INPUT chain (#69)
+
+**Owner decision** (the repository owner, 2026-12-24): lift the refusal of the
+one-step Apply path beside another manager's INPUT base chain (UFW, firewalld,
+netfilter-persistent, a hand-written chain), as FORWARD already is exempted.
+This relaxes a safety gate: security-sensitive, L2. It supersedes the sentences
+of this ADR and of the security model that called it an open owner decision.
+**It has no KVM evidence yet.** One independent source-review audit of
+`431d4dc..7931709` found no fail-open path in the exemption; its findings
+(M1–M4, L1–L5) are repaired or recorded [below](#audit-of-431d4dc7931709-and-repairs),
+and the repairs are not re-audited.
+
+### Behaviour
+
+ManyFW still writes only to its own table. It never writes to, flushes,
+reorders or claims a foreign chain, and no ownership is inferred from a name: a
+foreign chain stays `owner: Unknown`. A foreign INPUT base chain no longer
+blocks a plan *by ownership alone* when **all** of these hold:
+
+1. the policy is schema version 2 (version 1 keeps its refusals, 4.1);
+2. ManyFW's own table is established (typed owned-table state with the
+   ownership boundary supported), so every INPUT operation is written in
+   ManyFW's own chain;
+3. the foreign ruleset is fully read (`ForeignRuleset::fully_read`): every
+   statement of every listed rule, in every family and hook;
+4. every foreign base chain on the INPUT hook has a readable priority strictly
+   after ManyFW's (-300);
+5. the chain that would block is one the conflict analysis reads.
+
+Otherwise the plan is refused as before, with the `Ownership` reason and the
+plain-words reason, which now also says which condition failed. Beside a chain
+that passes, the plan carries a notice naming the manager in `input_warnings`
+(`plan --observe`, the Apply review, the dry run and Apply reports): that
+manager's rules stay, and ManyFW does not manage them.
+
+One decision, `foreign_input_obstacle` (conditions 3 and 4), is read by the
+planner and by the live admission that Apply, the dry run, `status` and the
+boot restore share (schema v2 plans). The planner adds conditions 1, 2 and 5.
+The live admission does not evaluate ownership, before or after this change.
+Recovery and rollback run neither.
+
+UFW's `rt` and `hl` matches are now read as **undecided** read-only matches
+(as `limit` and `mark`): `ip6t_rt` and `xt_hl` change no packet, and `rt` drops
+by itself (hotdrop) only a packet whose extension headers are malformed, as
+`tcp` does for a truncated header. An undecided match is never "does not
+match": a drop behind it stays a possible conflict for every allow that reaches
+it. `recent` and `hashlimit` (`ufw limit`) stay unread and therefore refuse.
+Because `rt` and `hl` were unread before, a UFW ruleset was not fully read; it
+now is ([full reach](#full-reach-of-this-decision)).
+
+### Why hook order does not matter under these conditions
+
+For one hook, a packet passes only if no base chain drops it: `accept` ends
+only the current chain, `drop` is final. Therefore:
+
+- A ManyFW drop or deny default is final whatever runs before or after it. A
+  foreign accept cannot undo it.
+- A ManyFW accept is effective only if every other chain accepts too. That is
+  what the conflict analysis proves for each allow, and refuses otherwise.
+- Order can change a *verdict* only when a chain that runs first changes what
+  ManyFW's rules read (addresses, ports, ingress interface, conntrack state).
+  On INPUT, condition 4 puts every foreign chain after ManyFW's chain, so
+  nothing on INPUT runs first. A chain at -300 or earlier, or of unknown
+  priority, stays refused.
+- A foreign chain after ManyFW's may still change the packet; the analysis
+  already widens the changed field for the chains that follow it.
+- Two *foreign* chains at one priority run in an unspecified order; the analysis
+  takes both orders. ManyFW's chain at -300 is never tied with them, so the
+  "priority is conflicting" refusals protected nothing here once every
+  statement is read. They stay for rulesets that are not fully read.
+
+A foreign DNAT, redirect, `notrack` or mark rewrite in PREROUTING runs before
+ManyFW's INPUT chain whatever the priorities. Allows are analysed against it.
+ManyFW's chain judges the rewritten connection, so a redirect or local DNAT
+cannot deliver anything the policy does not allow on the rewritten tuple; it
+can make an allowed port reachable by another one, past the deny default, and
+denied traffic reach another port (the named limit of the
+[security model](../SECURITY.md#threat-boundaries)). Before this decision such
+a host with a foreign INPUT chain was refused outright, so the limit now
+applies to more hosts. A plan whose INPUT allow a readable redirect or DNAT
+reaches from another port (or, for an allow naming a destination, another
+address) carries a warning beside the notice: `redirected traffic reaches an
+allowed port: ...`. It is a warning, not a refusal: the service reached is one
+the policy allows from that same source, which a redirect or DNAT does not
+rewrite. An explicit INPUT `deny` of the original port stays subject to the
+redirect-past-deny limit.
+
+### What safety rests on
+
+1. The conflict analysis of the planned allows, and its live repeat at Apply
+   before mutation and under the lock, with the whole-ruleset fingerprint check
+   against the bundle's binding.
+2. The confirmation over a new connection.
+3. The deadline rollback.
+
+The management-path simulation (§2.3) judges ManyFW's own chains only. A
+foreign manager's rules are outside it; a drop there that would cut the
+management path is only refused by the conflict analysis (for an allow the
+policy names) and otherwise caught by 2 and 3.
+
+A manager that changes its rules after Apply is not detected by anything that
+runs by itself. `manyfw status` (`conflicts`), the next Apply and the next boot
+restore re-run the analysis. **A boot restore that refuses restores nothing**:
+the host has the manager's rules only, so ports that manager allows and ManyFW
+closed are open again, as are Docker-published ports only ManyFW's FORWARD
+default closed. One narrow change is enough: a deny that takes effect before
+the manager's accept of an allowed port (`ufw insert 1 deny from <address>` or
+`ufw prepend`; a `ufw deny from` appended behind the accept changes nothing for
+that port), or fail2ban's nftables table, which stays a possible conflict for
+the jailed port even after its bans expire, because its set is not read element
+by element. The notice says so. The boot restore runs after the nftables,
+netfilter-persistent, iptables, UFW and firewalld units and judges only what is
+loaded then.
+
+A host that applied before such a chain existed: the live admission already
+required a fully read ruleset wherever a hook holds more than one base chain
+(`refuse_unordered_foreign_chains`, in Apply and the boot restore). New with
+this decision is the priority condition: an INPUT chain added later at or
+before -300 makes `status` report a conflict and the boot restore refuse, even
+where the conflict analysis alone would have passed.
+
+A restarted `nftables.service` whose configuration starts with `flush ruleset`
+(the stock one) deletes ManyFW's table on a hand-written host.
+
+### Exclusions
+
+No writing to foreign chains, no "manager chains are owned", no relaxation for
+an unreadable ruleset, no change to the emitted rules or to recovery semantics.
+
+On a default UFW or firewalld host an **IPv6** allow is still refused (the `rt`
+drop, firewalld's reverse-path drop): use an IPv4-only policy there. A deny
+default then closes IPv6 INPUT, with the existing warning, and SSH over IPv6
+cannot be allowed by ManyFW on that host.
+
+### Tests
+
+Unit tests on the captured UFW and firewalld listings (KVM run 47245246082)
+and on built iptables-nft and nftables listings: an IPv4 SSH allow with a deny
+default plans and passes the live admission and the boot-restore admission; a
+shadowed allow, an IPv6 allow on UFW and on firewalld, an unread statement, a
+chain at or before -300, no owned table and schema v1 refuse; the live
+admission refuses a ruleset changed to conflict; the plan names the manager.
+No KVM scenario has run.
+
+### Full reach of this decision
+
+Every plan carries an INPUT default, so the INPUT ownership block also stopped
+every v2 FORWARD, OUTPUT and NAT rule on UFW, firewalld and iptables hosts.
+Lifting it opens those for all three. Reading `rt` and `hl` additionally lets a
+UFW ruleset be fully read, which lifts on such a host the refusals for several
+priorities on one hook, repeated priorities (`ip` and `ip6` both at 0
+included), the iptables-save metadata limitation, the bare-hook evidence
+limits and the live ordering check.
+
+The owner asked for coexistence beside these managers. The coordinator accepted
+this wider reach on the auditor's judgement that each lift is sound (an
+undecided match is explored both ways and excludes nothing in the NAT collision
+search). The owner has not approved the reach separately.
+
+On the captured UFW and firewalld hosts, a FORWARD deny, an OUTPUT deny, a
+srcnat entry and a redirect to the open SSH port plan; a FORWARD allow and a
+dnat to a forwarded host are refused by the managers' FORWARD policy and
+Docker's drops.
+
+A schema v2 FORWARD deny is checked against PREROUTING only, so a foreign
+FORWARD chain before ManyFW's could rewrite what the deny matches. A v2 plan
+with a FORWARD deny or deny default is therefore refused unless every foreign
+`ip`, `ip6` or `inet` base chain on FORWARD has a readable priority strictly
+after -300 (`foreign_forward_obstacle`, planner and live admission). Every
+FORWARD chain of the captured Docker (both backends), UFW, firewalld and
+iptables hosts runs at 0 or later.
+
+### Audit of 431d4dc..7931709 and repairs
+
+One independent source-review audit; no critical or high finding, no path where
+the exemption lets a foreign rule undo a ManyFW drop or admits a foreign INPUT
+chain at or before -300. The repairs below are not re-audited.
+
+- **M1.** A `set` or `map` statement was read as a no-op, but a dynamic update
+  ends the rule when its embedded limit is exceeded or the element cannot be
+  added. Each is now an undecided match. No capture in this repository holds
+  one.
+- **M2.** The warning and the reworded notice above.
+- **M3.** The trigger is stated in the notice and the security model; the
+  behaviour is unchanged.
+- **M4.** The full reach and the FORWARD condition above.
+- **L1.** Only the priority condition is new in the live admission.
+- **L2.** iptables-legacy INPUT rules get the notice, named
+  `iptables-legacy: <table>/INPUT`. A host whose only INPUT rules are legacy
+  ones and that has no ManyFW table yet is refused as before
+  (`MissingHook { hook: Input }`).
+- **L3, L5.** `flush ruleset` and fail2ban, above.
+
+### Open owner decision: boot restore with a shadowed allow
+
+Restoring at boot with a loud warning when the **only** obstacle is a shadowed
+allow would always leave the host tighter than not restoring. Unread rulesets,
+early chains and forwarding diversions would still refuse. **Not implemented;
+pending the owner's decision.**
+
+### 2026-12-24: the listening sockets answer a changed destination address (#67)
+
+Since the amendment above, a `dnat` or redirect that keeps the port and changes
+the destination address was always undecided, so moving SSH to another address
+needed `--allow-management-change` even with `sshd` on the wildcard.
+
+**Decision.** Dry run and Apply read the listening TCP sockets through the same
+socket-diagnostic source as the management detection. An accepted connection
+dialled at D:P and translated to address A, port P, is accepted only if one
+listening socket serves both: a wildcard of the family on P (`[::]` covers IPv4
+only with `IPV6_V6ONLY` read as off), bound to no device, with no other socket
+bound to D, A or the wildcard. A socket list without one on A:P is a cut; a
+different or device-bound socket, an unreadable list, and a host with a VRF
+device stay undecided. A moved port and a redirect with no known input
+interface stay undecided.
+
+**Why the same socket.** The socket that answered the management connection on
+D:P is the one that will answer on A:P, so nothing has to be proven about which
+process owns it, and socket activation (Ubuntu 24.04 `ssh.socket`, held by
+`systemd`) works. Accepting any listener on A:P would accept another service
+there, and confirmation does not catch that: it proves reachability over
+whatever path the operator dials, not that the translated path reaches `sshd`.
+**Rejected:** matching the socket owner to the daemon or its service manager.
+
+The sockets are plan-time evidence: the `.connections` sidecar and the
+transaction record are unchanged, so a transaction pending across an upgrade
+confirms as before. No real kernel has run this.
+
+### 2026-12-24: the audit of 431d4dc..71b8388 (#67, #68)
+
+One independent source-review audit of `431d4dc..71b8388` found no critical or
+high defect. Its findings M1–M3 and L1–L5 are repaired. The repairs are **not
+re-audited**, and neither the range nor the repairs has KVM evidence.
+
+**Encapsulated routes (the rule of bab0e91).** The live reads of local
+addresses and delivery now also read encapsulation: a prefix of an encapsulated
+route, or of a nexthop object the record does not expand, is neither local nor
+known not to be, and its family's local sources are unknown.
+
+**Decisions.** A changed destination address is not judged on a host with a VRF
+device (a held address need not be delivered to from the input interface), and
+needs one socket serving both addresses (the note above). `enable` counts a
+boot transaction as computed only with systemd's enqueued job and no `Failed to
+create <unit>/start`; a signal, cut output or a run that does not end is "could
+not run". A cycle through `manyfw-docker-sync` alone is a note, not a blocker:
+skipped, it costs `docker:` sources their admission, which fails closed.
+
+**Known limit.** Nexthop objects are not resolved, so under
+`net.ipv4.nexthop_compat_mode=0` routes through them stay unresolved, a default
+route making every remote client undecided. Reading them with
+`RTM_GETNEXTHOP` would lift it; it is not implemented.
+
+### 2026-12-24: the boot restore did not wait for firewalld's rules (#68, #69)
+
+**Defect.** KVM run 51683574382, `firewalld` shard,
+`manager_changed_after_apply`: with a confirmed policy and a permanent firewalld
+direct rule the analysis cannot read, `status` refused it before the reboot, but
+at boot `Started firewalld.service`, `Starting manyfw-restore.service` and
+`restored` were logged within one second. The restore had validated a host on
+which firewalld's rules did not exist yet. Section 5's
+`After=firewalld.service` alone was insufficient: the unit is `Type=dbus`, and
+firewalld v2.1.1 `src/firewall/server/server.py` takes its bus name before
+`FirewallD()` (`firewalld.py`) runs `fw.start()`, with the main loop starting
+only afterwards.
+
+**Fix.** Under systemd, with `firewalld.service` active or activating, the boot
+restore reads firewalld's D-Bus `state` before admission, for at most 30 s; a
+call made while the rules load is answered after them. No `RUNNING` or `FAILED`
+refuses the restore ([contract](../SPECIFICATION.md#cli-contract),
+[security model](../SECURITY.md#services-boot-restore-and-status)). `busctl
+call ... Properties.Get` rather than `get-property`, because busctl documents
+`--timeout` and `--auto-start` for `call` only. Recovery of a pending
+transaction is decided before the wait and never waits. OpenRC does not wait.
+Not changed: the recovery supervisor's boot rollback (no conflict analysis;
+unit not ordered after firewalld), docker-sync (reads no foreign rules) and
+`enable` (operator-run; judges recovery storage only).
+
+**Not audited, and no KVM evidence yet.**
+
+### 2026-12-24: the ordering-cycle check reads the running manager's unit paths (#68)
+
+Run 51688354305 (`0a5bf24`, systemd 255) passed, and its artifacts show that
+`verify --generators=yes`, added by `f86451e`, did not help: the stock image
+with firewalld had an ordering cycle on the boot before and on the boot after
+`enable`, and `enable` reported a clean transaction that held the restore.
+
+Cause, from systemd's source. A test run makes temporary generator directories
+under `/tmp`. In v255 `manager_run_generators` forks the generators with a
+private `/tmp` for the system manager, test run or not
+(`src/core/manager.c`, `is_dir("/tmp") > 0` adds `FORK_PRIVATE_TMP`): as root
+the units are written where the parent never sees them. v259 adds
+`&& !MANAGER_IS_TEST_RUN(m)`. The local reproduction of `f86451e` ran
+unprivileged on 259, where the mount namespace cannot be made and the
+generators run unsandboxed, so it could not show this.
+
+The check no longer depends on generators run by the test manager. It asks
+`systemd-analyze unit-paths` for the search path, which holds
+`/run/systemd/generator*` with what PID 1's generators wrote at the
+daemon-reload `enable` has just run, and hands it to `verify` as
+`SYSTEMD_UNIT_PATH` with no trailing colon. No unit generator runs any more.
+Reproduced on 259 with synthetic units: a unit reachable only through a
+directory standing for `/run/systemd/generator.early` is absent, and the
+boot clean, without that directory in the path; with it the cycle is found.
+**Neither root nor systemd 255 has run it.** A computed transaction without the
+restore is now a finding of its own, and a restore job deleted as a dependency
+of another blocks as one deleted to break a cycle.
+
+### 2026-12-24: a stopping firewalld was taken for an absent one (#68)
+
+A source review of `f86451e` and `89e26b2` found no critical, high or medium
+defect. L1: a firewalld `deactivating`, or `inactive` with a start job queued,
+read as not part of the boot, so the restore validated beside rules about to
+change. The restore now reads `ActiveState` and `Job` together and waits,
+within the same 30 s, for a unit that is `deactivating` or has any job pending
+to settle. `inactive` or `failed` with no job is still not waited for. L2,
+**not repaired**: firewalld is not looked at again after it reported `RUNNING`,
+so a restart or reload that begins between that answer and the submission of
+the restore's batch is validated against the earlier rules. L3 (the cycle check
+and a transaction without the restore) is repaired by the entry above. Run
+51688354305 ran the wait of `89e26b2`; these repairs have no KVM evidence and
+are not reviewed.
+
+### 2026-12-24: accepted KVM run on `bc0e849` (#67, #68, #69)
+
+KVM [run 51693426249](../TEST-MATRIX.md#run-51693426249-bc0e849-passed) passed
+every suite and both evidence gates. It supersedes the statements above that
+these had no KVM evidence: one-step Apply beside UFW, firewalld and
+netfilter-persistent; the DHCPv6 exchange under a deny default; `docker:`
+sources in Docker's native nftables mode, on Debian too; the same-socket rule
+for a changed destination address; the wait for firewalld ending in `RUNNING`;
+and the ordering-cycle check, which on the stock image with firewalld (systemd
+255, as root) reported `restore_ordering_cycle` through `manyfw-restore`.
+
+Still unit evidence only: a firewalld that is stopping, restarting, `FAILED` or
+silent; encapsulated routes; netlink dump deadlines; recovery-arm read errors;
+and the per-family re-correlation of a dual-stack Docker network.
+
+`bc0e849` had one independent source review: no critical, high or medium
+defect and no fail-open path. Its lows, **not repaired** because each would
+change code after the accepted run:
+
+- with a boot transaction that lacks the restore, `enable` says so and still
+  prints the note of what the restore will check at the next boot;
+- a restore job systemd drops for a reason other than a cycle is reported as an
+  ordering cycle (the exit status is right, the diagnosis is not);
+- a firewalld first seen up with a job pending, then stopped with none, is left
+  out rather than refused: it has stopped, so it is loading nothing;
+- one with a queued start is described at the deadline as stopping, restarting
+  or reloading;
+- `unit-paths` computes the default system search path and does not ask PID 1,
+  so a manager started with a custom path is not followed.
+
+### 2026-12-25: lows of the accepted run's review repaired (#68)
+
+Of the lows listed under [the accepted KVM run on `bc0e849`](#2026-12-24-accepted-kvm-run-on-bc0e849-67-68-69),
+all five are now repaired. **No KVM evidence.** One independent source review
+of `c566922..d8ebbb6` found no critical, high or medium defect and no
+enforcement fail-open; it confirmed from systemd 255's source that `systemctl
+show` prints an empty `Job=` and prints `UnitPath` space-separated, with odd
+directories quoted. Its lows are repaired, as below. **Those repairs are not
+re-reviewed.**
+
+- A transaction without the restore: the last note no longer says what the
+  restore will check, and the note says whether every computed run or only some
+  lacked it.
+- A restore or supervisor job systemd drops for something other than a cycle's
+  deleted job is reported as `restore_job_dropped`, with exit 1, not as an
+  ordering cycle.
+- A firewalld seen up with a job pending and then stopped refuses, like any unit
+  seen up.
+- The refusal at the deadline names the `ActiveState` seen and any pending job.
+- The cycle check takes its search path from PID 1's `UnitPath` property
+  (`systemctl show`), not from `systemd-analyze unit-paths`, which the accepted
+  run used. On 259 the two listed the same twelve directories in the same
+  order, and `UnitPath` kept one that did not exist. No guest has run it: a
+  failure to read it is a check that could not run, which exits 0.
+
+Also: an answer of `systemctl show` without the `Job` line now refuses the
+restore (259 prints `Job=` for a unit with none; the review read the same in
+255's source); earlier runs' cycle notes are kept beside a blocker; and the
+refusal for unread statements gives them as the reason before naming the hooks
+left unordered.
+
+Repaired after that review:
+
+- A restore or supervisor job that conflict resolution removes itself
+  (`Fixing conflicting jobs ... by deleting job`, with no dependency line) is
+  `restore_job_dropped`. The wording is that of 259's library; 255's is not
+  checked here.
+- A transaction without `manyfw-recovery.service/start` is noted like one
+  without the restore. It does not fire for a supervisor already running: on 259
+  `verify` installed a start job for all 15 services that were running and
+  wanted by a boot target.
+- A run that only drops a job keeps its cycles in the notes; cycle notes count
+  computed runs; and a later run that cannot be used is named.
+
+### 2026-12-25: accepted KVM run on `5b307e3` (#67, #68, #69)
+
+KVM [run 51720893851](../TEST-MATRIX.md#run-51720893851-5b307e3-passed)
+passed every suite and both evidence gates, with the repairs of the previous note
+in it. It supersedes "No KVM evidence" there for the `UnitPath` search path and
+the required `Job` line, both on systemd 255, and the earlier unit-evidence-only
+statements for encapsulated routes and for the per-family re-correlation of a
+dual-stack Docker network. `restore_job_dropped`, the note for a missing
+supervisor and a firewalld that stops keep unit evidence only.
+
+**fail2ban, measured on Ubuntu 24.04, whose default ban action is `nftables`.**
+From the first ban on, Apply refuses any allow of the jailed port, including one
+restricted to an address that is not banned, and still does after the unban or
+the expiry; `status` reports `conflicts: refused`. With `iptables-multiport` only
+an allow that covers the banned address is refused, and only during the ban. The
+boot restore restored in both cases, because fail2ban became active about 4 s
+after it started: the refusal at boot described above needs its rules to be
+loaded first, which was not observed.
+
+**Open owner decision.** Reading the elements of a foreign set would make the
+restricted allow and the empty set provable. An allow from anywhere would still
+be refused during a ban, which is the shadowed-allow question already open above.

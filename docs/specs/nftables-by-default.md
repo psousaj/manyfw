@@ -269,8 +269,9 @@ generated traffic).
   passes of the allowed traffic), and more than 200 000 steps of the
   rewrite-relevance search (each remaining rewrite then counts as relevant)
   are possible conflicts.
-- **Statements.** Counters, logging, comments, and set or map updates change
-  nothing. Every other statement either rewrites (`dnat`, `redirect`,
+- **Statements.** Counters, logging, and comments change nothing. A set or map
+  update is an undecided match: it may end the rule (its embedded limit
+  exceeded, or the element not added). Every other statement either rewrites (`dnat`, `redirect`,
   `snat`, `masquerade`, field or mark set, `notrack`, xtables `DNAT`, `SNAT`,
   `MASQUERADE`, `REDIRECT`, `MARK`, `CONNMARK`, `TCPMSS`, `CT`) or is unknown
   (`queue`, `tproxy`, `dup`, `fwd`, `synproxy`, flow offload, an unverified
@@ -414,11 +415,13 @@ the same `iptables-save` grammar into chains, built-in chains with their
 Netfilter hook and priority (raw -300, mangle -150, nat -100/100, filter 0,
 security 50), and followed like nftables chains.
 
-**8. Statements (modelled where verified).** `log`, `counter`, `NFLOG`,
-comments, and set updates change nothing. `limit`, `quota`, and `meter` are
-undecided matches. xtables matches `addrtype`, `conntrack`, `state`,
-`comment`, `limit`, and `mark` never hotdrop; `tcp`, `udp`, `icmp`, `icmp6`,
-and `multiport` hotdrop only a truncated or malformed header, which
+**8. Statements (modelled where verified).** `log`, `counter`, `NFLOG`, and
+comments change nothing. `limit`, `quota`, `meter`, and nftables `set` and
+`map` updates are undecided matches (an update ends the rule when its embedded
+limit is exceeded or the element cannot be added; corrected 2026-12-24). xtables matches `addrtype`, `conntrack`, `state`,
+`comment`, `limit`, `mark`, and `hl` never hotdrop; `tcp`, `udp`, `icmp`,
+`icmp6`, `multiport`, and `rt` hotdrop only a truncated or malformed header
+(`rt` and `hl`, both undecided, since the owner decision of 2026-12-24), which
 conntrack classifies `invalid` (outside the TCP/UDP scope above; an ICMP
 allow is analysed in every state, and those matches carry the protocol
 dependency the allow's own protocol decides). A rule made only of matches

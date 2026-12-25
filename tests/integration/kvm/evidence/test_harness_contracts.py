@@ -123,6 +123,36 @@ class ApplyStreamContractTests(unittest.TestCase):
         self.assertIn("vm_ssh_bounded", loop)
         self.assertNotIn("vm_ssh true", loop)
 
+    def test_packet_runs_confirm_over_a_second_connection(self) -> None:
+        # `manyfw confirm` refuses the connection that ran Apply (#67).
+        library = (KVM / "lib" / "docker-forward.sh").read_text(encoding="utf-8")
+        runner = library[library.index("issue51_run_forward_packet() {"):]
+        runner = runner[:runner.index("\n}\n")]
+        self.assertIn("issue51-forward-packet --confirm", runner)
+        outside = library.replace(runner, "")
+        self.assertNotIn("sudo /usr/local/bin/issue51-forward-packet", outside)
+        guest = (KVM / "guest" / "docker-forward-packet.py").read_text(encoding="utf-8")
+        self.assertIn('"already open" not in refused.stderr', guest)
+        self.assertIn('state != "confirmation"', guest)
+
+    def test_detached_applies_do_not_depend_on_the_ancestor_walk(self) -> None:
+        # A parent exiting mid-walk would refuse Apply (#67).
+        for name in (
+            "suites/production-recovery.sh",
+            "suites/openrc-recovery.sh",
+            "lib/docker-forward-recovery.sh",
+        ):
+            text = (KVM / name).read_text(encoding="utf-8")
+            for number, line in enumerate(text.splitlines(), 1):
+                detached = "nohup" in line and (
+                    "manyfw apply" in line or "issue24-redacted-apply /" in line
+                    or "issue24-redacted-apply --" in line
+                )
+                if detached:
+                    self.assertIn(
+                        "--allow-management-change", line, f"{name}:{number}"
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,5 @@
 use super::{AdmissionProbe, DryRunRefusal, dry_run_apply};
+use crate::lockout::tests::{FakeSurroundings, connection};
 use manyfw_core::backend::{
     AddressFamily, CapabilityState, Hook, HookObservation, ObservedFirewallRule, Ownership,
     PacketPath, PlanApplicability, Planner, PlannerInput, ResourceObservation,
@@ -21,6 +22,8 @@ pub(super) struct RecordingProbe {
     owned_table: Option<String>,
     /// The bound bundle an observed policy becomes.
     observed: Vec<u8>,
+    /// The connection the dry run sees itself running over.
+    surroundings: FakeSurroundings,
 }
 
 impl RecordingProbe {
@@ -31,6 +34,7 @@ impl RecordingProbe {
             docker,
             owned_table: None,
             observed: Vec::new(),
+            surroundings: FakeSurroundings::default(),
         }
     }
 
@@ -55,6 +59,9 @@ impl RecordingProbe {
 }
 
 impl AdmissionProbe for RecordingProbe {
+    fn surroundings(&self) -> &dyn crate::lockout::Surroundings {
+        &self.surroundings
+    }
     fn require_apply_ready(&self) -> TxResult<()> {
         self.step("require_apply_ready")
     }
@@ -331,6 +338,7 @@ fn successful_dry_run_reports_would_apply_after_every_read_only_check() {
             ("forward_docker_revalidation", "not_applicable"),
             ("ruleset_fingerprint", "passed"),
             ("transaction_plan", "passed"),
+            ("management_path", "passed"),
             ("recovery_state", "passed"),
             ("plan_admission", "passed"),
             ("owned_state_binding", "passed"),
@@ -1087,6 +1095,10 @@ fn apply_output_lists_translations_and_their_derived_accepts() {
         operations_by_chain: Default::default(),
         output_warnings: Vec::new(),
         translations: Vec::new(),
+        management: crate::lockout::ManagementReport {
+            connections: Vec::new(),
+            check: "not_detected",
+        },
     };
     assert!(
         serde_json::to_value(&report)
@@ -1249,4 +1261,58 @@ fn a_policy_dry_run_stops_where_the_observation_or_the_file_fails() {
     assert_eq!(error.check, "bundle_current");
     assert!(error.reason.contains("as a bundle: ") && error.reason.contains("as a policy: "));
     assert_eq!(probe.calls(), ["require_apply_ready"]);
+}
+
+/// ADR-0007 2.3, against a planned schema v2 policy that allows SSH from
+/// `zone:lan` only.
+#[test]
+fn a_plan_that_would_cut_the_management_connection_is_refused_before_the_change_artifact() {
+    let input = schema_v2_input();
+    let bundle = bind(&input);
+    let from = |client: &str| {
+        let mut probe = RecordingProbe::new(input.observation.docker());
+        probe.surroundings.management = Ok(vec![connection(client, "192.0.2.10:22")]);
+        probe
+    };
+    let outside = from("203.0.113.5:50000");
+    let refused = refusal(dry_run_apply(&outside, true, 60, || Ok(bundle.clone())));
+    assert_eq!(refused.check, "management_path");
+    assert!(refused.reason.contains("203.0.113.5"), "{}", refused.reason);
+    assert!(!outside.calls().contains(&"change_artifact"));
+
+    let overridden = super::dry_run(&from("203.0.113.5:50000"), true, 60, true, || {
+        Ok(bundle.clone())
+    })
+    .unwrap();
+    assert_eq!(overridden.status, "would_apply");
+    assert_eq!(overridden.management.check, "overridden");
+    assert!(
+        overridden
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("would cut a new connection from 203.0.113.5"))
+    );
+
+    let inside = from("198.18.1.5:50000");
+    let report = dry_run_apply(&inside, true, 60, || Ok(bundle.clone())).unwrap();
+    assert_eq!(report.management.check, "new_connection_accepted");
+}
+
+#[test]
+fn without_a_management_connection_closed_ssh_listeners_are_a_dry_run_warning() {
+    let mut input = schema_v2_input();
+    input.policy.rules.retain(|rule| rule.id != "lan-ssh");
+    let bundle = bind(&input);
+    let mut probe = RecordingProbe::new(input.observation.docker());
+    probe.surroundings.listeners = Ok(vec!["0.0.0.0:22".parse().unwrap()]);
+    let report = dry_run_apply(&probe, true, 60, || Ok(bundle.clone())).unwrap();
+    assert_eq!(report.status, "would_apply");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("SSH listener on 0.0.0.0:22")),
+        "{:?}",
+        report.warnings
+    );
 }
