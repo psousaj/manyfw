@@ -1,7 +1,8 @@
 # Roadmap and release gates
 
-The latest published release is **v0.6.0**: boot restore, lockout protection and
-Apply beside other firewall managers. v0.5.0, Experimental Host Enforcement
+The latest published release is **v0.6.1**: planning on hosts with Tailscale and
+Docker. v0.6.0 brought boot restore, lockout protection and Apply beside other
+firewall managers. v0.5.0, Experimental Host Enforcement
 ([#65](https://github.com/psousaj/manyfw/issues/65), ADR-0007), first ran Apply
 on real hosts behind `--experimental`. v0.4.0 (Experimental Guarded Enforcement)
 ran Apply only in marked disposable KVM guests. The
@@ -51,6 +52,18 @@ Release publication passed artifact build, checksum, and packaged smoke-test
 gates. v0.3.0 remains read-only and does not include or authorize
 `apply`; the bounded loopback UDP verdict fixture is not evidence of external
 reachability or complete behavior for every firewall manager and packet path.
+
+## v0.6.1 — Tailscale and Docker hosts (published)
+
+[PR #75](https://github.com/psousaj/manyfw/pull/75); decisions and limits in
+[ADR-0007](adr/0007-host-enforcement.md#2026-12-30-tailscale-and-docker-hosts).
+The KVM guests run no Tailscale: that part has offline fixtures only
+([run 52795346907](TEST-MATRIX.md#run-52795346907-9297714-passed) covers regressions).
+
+- [x] Tailscale's packet marks and iptables 1.8.11's native `mark` listing
+- [x] Published containers on several Docker networks
+- [x] Host-network containers no longer block a deny default
+- [ ] Allows to a published service that follow the container to a new address
 
 ## v0.6.0 — Boot restore, lockout protection and coexistence (published)
 

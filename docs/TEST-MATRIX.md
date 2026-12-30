@@ -1462,7 +1462,8 @@ KVM guests only, not on a real host.
 ## Issue #69: VPS-like host suite (`vps-host`)
 
 **Accepted run: [run 51796052408](#run-51796052408-3921427-passed) on
-`3921427`**, the last commit that changes code: fifteen shards, 145 scenario
+`3921427`**, repeated in full by [run 52795346907](#run-52795346907-9297714-passed)
+for v0.6.1: fifteen shards, 145 scenario
 records, all `Passed`. It repeated every scenario of
 [run 51746310523](#run-51746310523-0aa7b87-passed),
 [run 51720893851](#run-51720893851-5b307e3-passed),
@@ -1973,6 +1974,23 @@ Not covered by this suite, and still open:
 - Any real VPS or provider host: every run is in KVM guests.
 - Kernels other than the guests' (Ubuntu 24.04's, Debian 13's 6.12,
   AlmaLinux 10.2's and Alpine's).
+
+### Run 52795346907 (9297714): passed
+
+Candidate `92977149f2ec0800762ed33167f852d7953732eb`, hosted-runner run
+[52795346907](https://github.com/psousaj/manyfw/actions/runs/52795346907),
+`kvm_suites=all`. Every suite passed, both evidence gates included, with 145
+`vps-host` records, all `Passed`, in disposable KVM guests only. The commit
+after it changes Markdown and raises the version to 0.6.1, with no other code
+change. Reviewed here: the job results and the status of the 145 records.
+
+It shows no regression. It does **not** show Tailscale's rules, containers on
+several networks or host-network containers on a real kernel: those have offline
+fixtures only. The run before it,
+[52788394647](https://github.com/psousaj/manyfw/actions/runs/52788394647) on
+`a250da4`, failed `lockout_simulator_redirect_port_moved` on `openrc-nat`: the
+harness read Apply's result while the refused change was still live. It now
+waits for the change to end; why one connection got through is unproven.
 
 ### Run 51796052408 (3921427): passed
 
