@@ -661,6 +661,30 @@ fn schema_v2_dry_run_runs_the_forward_checks_and_names_the_forward_default() {
     );
 }
 
+/// Docker's DNAT excludes the target network's own bridge as ingress unless
+/// `userland-proxy` is off, so a hairpin connection to a published port
+/// reaches this host's INPUT chain, not FORWARD: the FORWARD default's
+/// warning must not promise that it stays reachable.
+#[test]
+fn the_forward_default_warning_does_not_promise_untranslated_hairpin() {
+    let input = schema_v2_input();
+    let bundle = crate::ApplyBundle {
+        plan: Planner::plan(&input),
+        input,
+        owned_state_binding: None,
+    };
+    let warning = crate::apply_warnings(&bundle, Ok(Vec::new()), true)
+        .into_iter()
+        .find(|warning| warning.contains("schema v2 deny default also drops"))
+        .unwrap();
+    assert!(
+        warning.contains(
+            "hairpin connections from a target's own network only when Docker translates them"
+        ) && warning.contains("otherwise they arrive at INPUT"),
+        "{warning}"
+    );
+}
+
 /// #65 stage-2 re-audit: a default-only plan (a v2 deny default with no
 /// Docker FORWARD rule) revalidates the publications its default closes. A
 /// publication added after planning on an unchanged bridge is refused as a
