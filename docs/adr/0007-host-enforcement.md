@@ -2791,9 +2791,12 @@ the dry run, `status`, and the boot restore, foreign INPUT coexistence
 
 ### Interface wildcards, and the ingress interface before routing
 
-A trailing `*` in an nft `iifname` or `oifname` match, alone or in an
-anonymous set, is read as a name prefix; `\*` is a literal asterisk; any
-other asterisk, wildcard map keys, and named `ifname` sets stay unread.
+A trailing `*` in an nft `iifname` or `oifname` match is read as a name
+prefix; `\*` is a literal asterisk; any other asterisk, wildcard map keys,
+and named `ifname` sets stay unread. Nothing proves that nft escapes a
+literal asterisk inside an anonymous set, so there an unescaped `*` is read
+either way: a name outside the prefix certainly does not match, a name inside
+it is undecided, for `==` and `!=`.
 
 **Owner decision, 2026-12-30.** This narrows a rule recorded above
 (interfaces are never disjoint before routing), so that a guard on
@@ -2883,21 +2886,41 @@ skips the mark that `ts-postrouting` masquerades on.
 A container with `network_mode: host` publishes nothing through Docker, so
 `HostNetworkRequiresHostDiscovery` no longer makes Docker's observation
 incomplete. It is forgiven only when the observation explains it fully: some
-container's mode is exactly `host`, none of those has a publication endpoint
-or an address, and every other container's mode was read, a `container:` one
-naming an observed container. A failed inspection or network listing, any
-other diagnostic or limitation, or (beside a host-network container) an
-unread mode or unresolved `container:` network still refuses. An observation
-with no host-network container is judged as before.
+container's mode is exactly `host`, no container in the host's namespace has
+a publication endpoint or an address, and every container's namespace can be
+told (below). A failed inspection or network listing, any other diagnostic or
+limitation, or (beside a host-network container) a namespace that cannot be
+told still refuses. An observation with no host-network container is judged
+as before.
+
+**Whose namespace.** A container is in the host's when its mode is `host`, or
+its `container:` chain, followed through every observed container, stopped
+ones included, reaches one that is. Its namespace cannot be told when its
+mode is unread, or the chain does not resolve, comes back to itself, or
+links two containers whose `/proc` namespaces differ. A `docker:` rule, of
+either schema and action, is refused when a container of its identity cannot
+be told. A replica counts unless it is exited, created, or dead: a paused,
+restarting, or unnamed state gets the drop, or the refusal, of a running one.
 
 **Reach.** The one predicate decides it for the planner's Docker gate, the
-deny-default closures, the NAT Docker rule, and Apply's and the dry run's
-revalidations. `forward-check`, `status`, docker-sync, and `docker:` sources
-never counted limitations and are unchanged. A `docker:` rule naming a
-host-network container is still refused as an allow (2026-12-04), its
-schema v2 drop stays on INPUT, and schema v1, which plans no such drop,
-refuses either action. A plan that reads Docker names these containers in a
-notice.
+deny-default closures, the NAT Docker rule, Apply's and the dry run's
+revalidations, and the publication checks of `forward-check`, and so of
+`status`, which therefore accept this limitation too. docker-sync and
+`docker:` sources never counted limitations and are unchanged. A `docker:`
+rule naming a container in the host's namespace is still refused as an allow
+(2026-12-04), its schema v2 drop stays on INPUT, and schema v1, which plans
+no such drop, refuses either action. A plan that reads Docker names these
+containers in a notice.
+
+**A `docker:` drop on any path is bound to live Docker.** The INPUT drop of a
+host-network container matches no publication, so a redeployment can leave it
+covering nothing. Apply's two revalidations and the dry run compare the live
+containers for it as for a FORWARD drop. Apply's final check and
+`forward-check` also report drift when a replica runs in the host's namespace
+and the rule has no INPUT drop, or when a rule with an INPUT operation names
+a publication that no operation of it covers; a namespace that cannot be told
+is refused, and `forward-check` `unknown`. Confirm, rollback, recovery, and
+the boot restore read no Docker for it.
 
 **Residual.** ManyFW maps no listener to these containers. Their ports are
 this host's ports: under a deny default they close unless a `host:self` rule

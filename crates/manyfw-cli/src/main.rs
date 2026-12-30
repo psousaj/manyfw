@@ -1046,11 +1046,11 @@ fn run_apply_on<H: command_host::CommandHost>(
     let (bundle, owned_state_binding, plan_source) =
         read_apply_input(&std::fs::read(path)?, host.observe_sources().as_ref())?;
     let has_forward_rules = bundle_has_forward_rules(&bundle);
-    if has_forward_rules {
+    if bundle_needs_docker_revalidation(&bundle) {
         #[cfg(target_os = "linux")]
         revalidate_forward_docker(&bundle, &nft_apply::discover_live_docker())?;
         #[cfg(not(target_os = "linux"))]
-        return Err("FORWARD Apply requires live Linux Docker revalidation".into());
+        return Err("Apply of this plan requires live Linux Docker revalidation".into());
     }
     let mut warnings = apply_warnings(&bundle, host.live_foreign_rules(), has_forward_rules);
     // ADR-0007 4.8: judged against the live /etc/resolv.conf (read-only),
@@ -1456,6 +1456,24 @@ fn bundle_has_forward_rules(bundle: &ApplyBundle) -> bool {
     })
 }
 
+/// Whether Apply compares the bundle's Docker observation with live Docker:
+/// a FORWARD chain, or a rule to a `docker:` destination on any path.
+fn bundle_needs_docker_revalidation(bundle: &ApplyBundle) -> bool {
+    bundle_has_forward_rules(bundle) || bundle_has_docker_destinations(bundle)
+}
+
+fn bundle_has_docker_destinations(bundle: &ApplyBundle) -> bool {
+    bundle.plan.operations.iter().any(|operation| {
+        matches!(
+            operation,
+            manyfw_core::backend::PlanOperation::EnsureRule {
+                destination: manyfw_core::Selector::Docker(_),
+                ..
+            }
+        )
+    })
+}
+
 /// FORWARD rules bound to a Docker publication with `action` (drops or
 /// schema v2 allows).
 fn bundle_has_docker_forward_rules(
@@ -1532,8 +1550,8 @@ fn revalidate_forward_docker(
     }
     // A FORWARD default and its exemption alone are revalidated by the
     // backend (`validate_live_forward_targets`), which also covers a host
-    // without Docker; the publication revalidation below needs Docker.
-    if !bundle_has_docker_forward_rules(bundle, None) {
+    // without Docker; the container comparison below needs Docker.
+    if !bundle_has_docker_destinations(bundle) {
         return Ok(());
     }
     let observed = bundle.input.observation.docker();

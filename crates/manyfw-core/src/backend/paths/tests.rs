@@ -2314,6 +2314,7 @@ fn pattern(negated: bool, names: &[&str], prefixes: &[&str]) -> RuleItem {
         negated,
         names: names.iter().map(|name| (*name).to_owned()).collect(),
         prefixes: prefixes.iter().map(|prefix| (*prefix).to_owned()).collect(),
+        literal_possible: false,
     })
 }
 
@@ -2329,6 +2330,58 @@ fn findings_with_fixed(
         ..LocalSources::from(vec!["192.0.2.10/32".parse().unwrap()])
     });
     analyze_allows(&[operation], &ruleset)
+}
+
+/// Nothing proves nft escapes a literal trailing asterisk inside a set, so
+/// its `en*` is the prefix or the name: a name the prefix does not cover is
+/// still certain, one it covers is undecided.
+#[test]
+fn a_set_element_that_may_be_literal_is_undecided_inside_its_prefix() {
+    let element = |negated: bool| {
+        m(Condition::InterfacePattern {
+            output: false,
+            negated,
+            names: Vec::new(),
+            prefixes: vec!["en".into()],
+            literal_possible: true,
+        })
+    };
+    // A drop on the match, and a drop of everything an accept on it leaves.
+    let dropped = |item: RuleItem| vec![rule(1, vec![item, s(Statement::Drop)])];
+    let accepted = |item: RuleItem| {
+        vec![
+            rule(1, vec![item, s(Statement::Accept)]),
+            rule(2, vec![s(Statement::Drop)]),
+        ]
+    };
+    for (interface, negated, drops, conflicts) in [
+        // Certain: the name is outside the prefix.
+        ("tailscale0", false, true, false),
+        ("tailscale0", false, false, true),
+        ("tailscale0", true, true, true),
+        ("tailscale0", true, false, false),
+        // Undecided: whichever way the rule reads it, a drop may apply.
+        ("ens3", false, true, true),
+        ("ens3", false, false, true),
+        ("ens3", true, true, true),
+        ("ens3", true, false, true),
+    ] {
+        let rules = if drops {
+            dropped(element(negated))
+        } else {
+            accepted(element(negated))
+        };
+        let findings = findings_with_fixed(
+            arriving_on(&[interface]),
+            vec![base("INPUT", Hook::Input, 0, rules)],
+            &[interface],
+        );
+        assert_eq!(
+            !findings.is_empty(),
+            conflicts,
+            "{interface} negated={negated} drops={drops}: {findings:?}"
+        );
+    }
 }
 
 #[test]

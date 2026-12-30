@@ -840,7 +840,8 @@ pub fn plan_docker_source_sets(
     }
     let mut planned = std::collections::BTreeMap::new();
     for container in &containers {
-        if container.network_mode == docker::NetworkMode::Host {
+        if super::network_namespace(container, &docker.containers) == super::NetworkNamespace::Host
+        {
             return Err(format!(
                 "a container of {identity} runs in the host network namespace: its traffic is this host's own and has no bridge to match; name host:self as the source instead"
             ));

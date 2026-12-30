@@ -181,7 +181,8 @@ pub(crate) fn dry_run<P: AdmissionProbe>(
     let (bundle, owned_state_binding) =
         checks.run("bundle_current", crate::parse_apply_bundle(&bytes))?;
     let has_forward_rules = crate::bundle_has_forward_rules(&bundle);
-    if has_forward_rules {
+    let needs_docker = crate::bundle_needs_docker_revalidation(&bundle);
+    if needs_docker {
         checks.run(
             "forward_docker_revalidation",
             probe
@@ -232,7 +233,7 @@ pub(crate) fn dry_run<P: AdmissionProbe>(
         probe.check_restorable_owned_table(),
     )?;
     // A `docker:` source's networks are revalidated there too (#65 stage 5).
-    if has_forward_rules || !crate::bundle_docker_source_sets(&bundle).is_empty() {
+    if needs_docker || !crate::bundle_docker_source_sets(&bundle).is_empty() {
         checks.run(
             "forward_targets",
             probe.validate_live_forward_targets(&plan),

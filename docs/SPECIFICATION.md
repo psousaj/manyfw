@@ -541,6 +541,7 @@ publication, or a container target.
   translation of that protocol and port, and it is the only target. Otherwise
   the refusal is `dnat unverified: ...` and names why.
 - **Host-network containers.** A container in the host network namespace
+  (mode `host`, or a `container:` chain that reaches such a container)
   listens on this host's own addresses; an allow to it would be a host-wide
   INPUT allow of those ports with no evidence of which listeners are the
   container's. It is refused: name `host:self` (with the ports) for an
@@ -548,13 +549,21 @@ publication, or a container target.
   INPUT (schema v1 plans none, so it refuses a `docker:` rule of either
   action naming one). Such a container publishes nothing through Docker, so
   it does not make Docker's publications incomplete for any other rule or
-  for a deny default (owner decision, 2026-12-30): that holds only when each
-  host-network container has no publication endpoint and no address, and
-  every other container's network mode was read, a `container:` one naming
-  an observed container. Every other gap still refuses, beside it too. The
+  for a deny default (owner decision, 2026-12-30): that holds only when no
+  container in the host's namespace has a publication endpoint or an address,
+  and every container's namespace can be told. Every other gap still refuses,
+  beside it too. A `docker:` rule is refused when a container of its identity
+  has a namespace that cannot be told (an unread mode, or a `container:`
+  chain that is unresolved, cycles, or disagrees with `/proc`). Replicas not
+  exited, created, or dead count, paused and restarting ones included. The
   plan names these containers in a notice: their ports are this host's
   ports, governed by `host:self` INPUT rules and by the default where no
   rule matches. Which ports they listen on is not observed or claimed.
+  A `docker:` drop on INPUT depends on live Docker like a FORWARD one: Apply
+  and the dry run refuse changed containers, and `forward-check` (and
+  `status`) report `drifted` when a replica moved into the host's namespace
+  without an INPUT drop, or a service with one now publishes a port that no
+  drop covers.
 - ADR-0007 4.3: a destination zone that lists only interfaces names every
   address, this host's own among them, and INPUT cannot match an output
   interface; the rule is refused (name `host:` instead, or add subnets).

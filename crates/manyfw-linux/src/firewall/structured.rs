@@ -858,7 +858,9 @@ fn address_type(name: &str) -> Option<AddressType> {
 
 /// An `iifname` or `oifname` match against a name or an anonymous set of
 /// names. nft reads one trailing `*` as a prefix wildcard and lists a literal
-/// trailing asterisk as `\*`; any other asterisk is not read.
+/// trailing asterisk as `\*`; any other asterisk is not read. That escape is
+/// not proven for set elements: there an unescaped trailing `*` is read as a
+/// prefix that may be literal.
 fn nft_interface_match(
     right: &serde_json::Value,
     output: bool,
@@ -895,6 +897,7 @@ fn nft_interface_match(
             negated,
             names,
             prefixes,
+            literal_possible: right.get("set").is_some(),
         },
         (true, false) => Condition::InputInterface { negated, names },
         (true, true) => Condition::OutputInterface { negated, names },

@@ -5214,7 +5214,10 @@ mod tailscale_marks_and_interface_patterns {
             );
         }
         let dump = dumped.map(|lines| {
-            let lines: String = lines.iter().map(|line| format!("[0:0] {line}\n")).collect();
+            let lines: String = lines
+                .iter()
+                .flat_map(|line| ["[0:0] ", line.as_str(), "\n"])
+                .collect();
             format!("*{table}\n:PREROUTING ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n{lines}COMMIT\n")
         });
         let dumps = IptablesNftDumps {
@@ -5376,14 +5379,40 @@ mod tailscale_marks_and_interface_patterns {
             negated,
             names: names.iter().map(|name| (*name).to_owned()).collect(),
             prefixes: prefixes.iter().map(|prefix| (*prefix).to_owned()).collect(),
+            literal_possible: false,
         })]
+    }
+
+    /// A pattern read from a set, whose elements nft may print unescaped.
+    fn set_pattern(
+        output: bool,
+        negated: bool,
+        names: &[&str],
+        prefixes: &[&str],
+    ) -> Vec<RuleItem> {
+        let mut items = pattern(output, negated, names, prefixes);
+        let [
+            RuleItem::Match(Condition::InterfacePattern {
+                literal_possible, ..
+            }),
+        ] = items.as_mut_slice()
+        else {
+            unreachable!("pattern builds one interface pattern");
+        };
+        *literal_possible = true;
+        items
     }
 
     #[test]
     fn a_trailing_asterisk_is_a_prefix_and_an_escaped_one_is_literal() {
+        // Inside a set nothing proves the escape, so `en*` may be literal.
         assert_eq!(
             interface_items("iifname", "==", json!({"set": ["en*", "eth*"]})),
-            pattern(false, false, &[], &["en", "eth"])
+            set_pattern(false, false, &[], &["en", "eth"])
+        );
+        assert_eq!(
+            interface_items("iifname", "!=", json!({"set": ["en*"]})),
+            set_pattern(false, true, &[], &["en"])
         );
         assert_eq!(
             interface_items("iifname", "!=", json!("en*")),
@@ -5391,7 +5420,7 @@ mod tailscale_marks_and_interface_patterns {
         );
         assert_eq!(
             interface_items("oifname", "==", json!({"set": ["lo", "wg*", "a\\*"]})),
-            pattern(true, false, &["lo", "a*"], &["wg"])
+            set_pattern(true, false, &["lo", "a*"], &["wg"])
         );
         assert_eq!(
             interface_items("iifname", "==", json!("en\\*")),

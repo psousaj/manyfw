@@ -5667,6 +5667,220 @@ mod host_network_containers {
         );
     }
 
+    /// A replica of `docker:web` named `id`, without publications of its own.
+    fn web_replica(
+        docker: &mut DockerDiscoveryResult,
+        id: &str,
+        mode: NetworkMode,
+        lifecycle: docker::LifecycleState,
+    ) {
+        let mut replica = host_network_container();
+        replica.logical_identity.as_mut().unwrap().value = "docker:web".into();
+        replica.instance.id = id.into();
+        replica.names = vec![format!("{id}-name")];
+        replica.network_mode = mode;
+        replica.lifecycle = lifecycle;
+        replica.operational_status = match lifecycle {
+            docker::LifecycleState::Running => docker::OperationalStatus::Running,
+            docker::LifecycleState::Restarting => docker::OperationalStatus::Restarting,
+            docker::LifecycleState::Paused => docker::OperationalStatus::Paused,
+            docker::LifecycleState::Unknown => docker::OperationalStatus::Unknown,
+            _ => docker::OperationalStatus::Stopped,
+        };
+        docker.containers.push(replica);
+    }
+
+    /// `(INPUT drops of the host's ports, FORWARD drops)` rule `r1` plans.
+    fn web_drops(plan: &DiagnosticPlan) -> (usize, usize) {
+        let operations = rule_operations(plan, "r1");
+        let count = |wanted: PacketPath| {
+            operations
+                .iter()
+                .filter(|operation| {
+                    matches!(
+                        operation,
+                        PlanOperation::EnsureRule { path, publication, .. }
+                            if *path == wanted
+                                && (wanted == PacketPath::Forward || publication.is_none())
+                    )
+                })
+                .count()
+        };
+        (count(PacketPath::Input), count(PacketPath::Forward))
+    }
+
+    fn v1(rule: &str, change: impl FnOnce(&mut DockerDiscoveryResult)) -> DiagnosticPlan {
+        let mut input = with_docker(fixture(&web_rule(rule)), change);
+        input.policy.version = 1;
+        Planner::plan(&input)
+    }
+
+    fn refused(plan: &DiagnosticPlan, words: &str, case: &str) {
+        assert_ne!(plan.applicability, PlanApplicability::Applicable, "{case}");
+        assert!(rule_operations(plan, "r1").is_empty(), "{case}");
+        assert!(details(plan).contains(words), "{case}: {}", details(plan));
+    }
+
+    #[test]
+    fn a_replica_in_a_host_containers_namespace_is_on_the_host() {
+        type Case = (&'static str, Change);
+        let running = docker::LifecycleState::Running;
+        let cases: [Case; 3] = [
+            ("by the target's ID", |docker| {
+                web_replica(
+                    docker,
+                    "web-2",
+                    NetworkMode::Container("hostnet-1".into()),
+                    docker::LifecycleState::Running,
+                )
+            }),
+            ("by the target's name", |docker| {
+                web_replica(
+                    docker,
+                    "web-2",
+                    NetworkMode::Container(HOSTNET_NAME.into()),
+                    docker::LifecycleState::Running,
+                )
+            }),
+            ("through a chain", |docker| {
+                let mut middle = host_network_container();
+                middle.instance.id = "middle-1".into();
+                middle.logical_identity.as_mut().unwrap().value = "docker:other".into();
+                middle.network_mode = NetworkMode::Container("hostnet-1".into());
+                middle.lifecycle = docker::LifecycleState::Exited;
+                middle.operational_status = docker::OperationalStatus::Stopped;
+                docker.containers.push(middle);
+                web_replica(
+                    docker,
+                    "web-2",
+                    NetworkMode::Container("middle-1".into()),
+                    docker::LifecycleState::Running,
+                )
+            }),
+        ];
+        let _ = running;
+        for (case, change) in cases {
+            let plan = Planner::plan(&with_docker(fixture(&web_rule("deny")), change));
+            assert_eq!(
+                plan.applicability,
+                PlanApplicability::Applicable,
+                "{case}: {}",
+                details(&plan)
+            );
+            let (input, forward) = web_drops(&plan);
+            assert!(input > 0 && forward > 0, "{case}: {input} {forward}");
+            refused(
+                &Planner::plan(&with_docker(fixture(&web_rule("allow")), change)),
+                "host:self",
+                case,
+            );
+            for rule in ["allow", "deny"] {
+                refused(&v1(rule, change), "host network namespace", case);
+            }
+        }
+    }
+
+    #[test]
+    fn a_container_network_that_cannot_be_followed_refuses_the_rule() {
+        type Case = (&'static str, Change);
+        let cases: [Case; 4] = [
+            ("unresolved target", |docker| {
+                web_replica(
+                    docker,
+                    "web-2",
+                    NetworkMode::Container("gone".into()),
+                    docker::LifecycleState::Running,
+                )
+            }),
+            ("cycle", |docker| {
+                for (id, target) in [("web-2", "web-3"), ("web-3", "web-2")] {
+                    web_replica(
+                        docker,
+                        id,
+                        NetworkMode::Container(target.into()),
+                        docker::LifecycleState::Running,
+                    )
+                }
+            }),
+            ("mode the engine did not report", |docker| {
+                web_replica(
+                    docker,
+                    "web-2",
+                    NetworkMode::Custom("unknown".into()),
+                    docker::LifecycleState::Paused,
+                )
+            }),
+            ("Docker and /proc disagree", |docker| {
+                docker.containers[0].netns = Some(docker::NetnsIdentity { dev: 4, ino: 1 });
+                web_replica(
+                    docker,
+                    "web-2",
+                    NetworkMode::Container("web".into()),
+                    docker::LifecycleState::Running,
+                );
+                let target = docker.containers[0].instance.id.clone();
+                let replica = docker.containers.last_mut().unwrap();
+                replica.network_mode = NetworkMode::Container(target);
+                replica.netns = Some(docker::NetnsIdentity { dev: 4, ino: 2 });
+            }),
+        ];
+        for (case, change) in cases {
+            for rule in ["allow", "deny"] {
+                let words = "network namespace of container";
+                refused(
+                    &Planner::plan(&with_docker(fixture(&web_rule(rule)), change)),
+                    words,
+                    case,
+                );
+                refused(&v1(rule, change), words, case);
+            }
+        }
+    }
+
+    #[test]
+    fn a_host_replica_that_may_run_is_on_the_host() {
+        use docker::LifecycleState::{Exited, Paused, Restarting, Unknown};
+        for state in [Paused, Restarting, Unknown, Exited] {
+            let change = |docker: &mut DockerDiscoveryResult| {
+                web_replica(docker, "web-2", NetworkMode::Host, state)
+            };
+            let case = format!("{state:?}");
+            let deny = Planner::plan(&with_docker(fixture(&web_rule("deny")), change));
+            assert_eq!(
+                deny.applicability,
+                PlanApplicability::Applicable,
+                "{case}: {}",
+                details(&deny)
+            );
+            let (input, forward) = web_drops(&deny);
+            assert_eq!(input > 0, state != Exited, "{case}");
+            assert!(forward > 0, "{case}");
+            if state != Exited {
+                let allow = Planner::plan(&with_docker(fixture(&web_rule("allow")), change));
+                refused(&allow, "host:self", &case);
+                for rule in ["allow", "deny"] {
+                    refused(&v1(rule, change), "host network namespace", &case);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_host_network_notice_names_the_containers_sharing_it() {
+        let plan = Planner::plan(&with_docker(fixture(&web_rule("allow")), |docker| {
+            other_mode(docker, NetworkMode::Container("hostnet-1".into()));
+            docker.containers.last_mut().unwrap().names = vec!["sidecar".into()];
+        }));
+        assert!(
+            plan.input_warnings
+                .iter()
+                .any(|warning| warning.contains("on the host's network")
+                    && warning.contains("sidecar")),
+            "{:?}",
+            plan.input_warnings
+        );
+    }
+
     /// Its ports are this host's: the INPUT default closes them unless a
     /// `host:self` allow covers them.
     #[test]

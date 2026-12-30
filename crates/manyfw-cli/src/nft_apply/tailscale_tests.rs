@@ -106,6 +106,7 @@ priority = 60
 "#;
 
 const APP_BRIDGE: &str = "br-0a1b2c3d4e5f";
+const DATA_BRIDGE: &str = "br-1a2b3c4d5e6f";
 
 /// The containers of the `app` bridge reach this host's SSH and, through
 /// Docker's userland proxy, a port published by a container on their bridge.
@@ -156,6 +157,12 @@ fn local_routes(ipv4: bool) -> Vec<u8> {
         .collect();
     serde_json::to_vec(&routes).unwrap()
 }
+
+/// The IPv6 gateways of the dual-stack bridges.
+const BRIDGES_V6: [(&str, &str, &str); 2] = [
+    (APP_BRIDGE, "fd00:18::1", "fd00:18::/64"),
+    (DATA_BRIDGE, "fd00:19::1", "fd00:19::/64"),
+];
 
 /// Another manager's uplink guard: traffic arriving on `uplinks` is dropped
 /// before routing, but for replies and Tailscale's port.
@@ -220,6 +227,9 @@ struct Host {
     listing: Option<Value>,
     /// The link kind and master of the `app` bridge.
     app_link: (Option<&'static str>, Option<u32>),
+    /// Whether `app` and `data` are dual-stack, `web`'s addresses on both
+    /// included ([`dual_stack`]).
+    ipv6: bool,
 }
 
 /// The host as captured.
@@ -231,6 +241,7 @@ fn as_captured() -> Host {
         tunnel_kind: Some("tun"),
         listing: None,
         app_link: (Some("bridge"), None),
+        ipv6: false,
     }
 }
 
@@ -263,9 +274,9 @@ impl Host {
                 ("iptables", version("iptables")),
                 ("ip6tables", version("ip6tables")),
                 ("kernel", b"7.0.0".to_vec()),
-                ("ip -j address show", ADDRESSES.as_bytes().to_vec()),
+                ("ip -j address show", self.addresses()),
                 ("ip -j route show table local", local_routes(true)),
-                ("ip -j -6 route show table local", local_routes(false)),
+                ("ip -j -6 route show table local", self.local_routes_v6()),
             ]
             .into_iter()
             .map(|(key, value)| (key.to_owned(), value))
@@ -273,6 +284,36 @@ impl Host {
             legacy_tables: [Some(Vec::new()), Some(Vec::new())],
             ..Default::default()
         }
+    }
+
+    fn addresses(&self) -> Vec<u8> {
+        let mut links: Value = serde_json::from_str(ADDRESSES).unwrap();
+        for link in links.as_array_mut().unwrap() {
+            for (bridge, gateway, _) in BRIDGES_V6 {
+                if self.ipv6 && link["ifname"] == bridge {
+                    link["addr_info"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::json!(
+                            {"family": "inet6", "local": gateway, "prefixlen": 64}
+                        ));
+                }
+            }
+        }
+        serde_json::to_vec(&links).unwrap()
+    }
+
+    fn local_routes_v6(&self) -> Vec<u8> {
+        let mut routes: Value = serde_json::from_slice(&local_routes(false)).unwrap();
+        for (_, gateway, _) in BRIDGES_V6 {
+            if self.ipv6 {
+                routes
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({"type": "local", "dst": gateway}));
+            }
+        }
+        serde_json::to_vec(&routes).unwrap()
     }
 
     fn observation(&self) -> HostNetworkObservation {
@@ -286,12 +327,37 @@ impl Host {
                 link.master = self.app_link.1;
             }
         }
+        for (bridge, gateway, _) in BRIDGES_V6 {
+            if self.ipv6 {
+                let link = observation
+                    .interfaces
+                    .records
+                    .iter()
+                    .find(|link| link.name == bridge)
+                    .unwrap();
+                observation.addresses.records.push(InterfaceAddress {
+                    interface_index: Some(link.index),
+                    interface_name: Some(bridge.to_owned()),
+                    address: gateway.parse().unwrap(),
+                    prefix_length: Some(64),
+                    scope: AddressScope::Global,
+                });
+            }
+        }
         observation
+    }
+
+    fn docker(&self) -> DockerDiscoveryResult {
+        if self.ipv6 {
+            docker_of(&[("app", "fd00:18::2"), ("data", "fd00:19::2")])
+        } else {
+            docker()
+        }
     }
 
     fn fake(&self) -> Fake {
         let mut fake = Fake::new(self.captured());
-        fake.docker = docker();
+        fake.docker = self.docker();
         fake.host = self.observation();
         fake
     }
@@ -391,7 +457,7 @@ impl Host {
 
     /// Live Docker as every revalidation reads it on this host.
     fn live_docker(&self) -> DockerDiscoveryResult {
-        crate::observe::locate_publication_targets(docker(), &self.captured())
+        crate::observe::locate_publication_targets(self.docker(), &self.captured())
     }
 
     /// Apply's and the dry run's Docker checks of a reviewed plan, and the
@@ -543,15 +609,23 @@ const CONTAINERS: [Container; 4] = [
 ];
 
 fn docker() -> DockerDiscoveryResult {
+    docker_of(&[])
+}
+
+/// [`CONTAINERS`], `web` also holding `web_v6` `(network, address)`, on
+/// networks then dual-stack.
+fn docker_of(web_v6: &[(&str, &str)]) -> DockerDiscoveryResult {
     let containers = CONTAINERS
         .iter()
         .enumerate()
         .map(|(index, (name, attachments, published))| {
             let addresses: Vec<ContainerAddressRecord> = attachments
                 .iter()
+                .copied()
+                .chain(web_v6.iter().copied().filter(|_| *name == "web"))
                 .map(|(network, address)| ContainerAddressRecord {
-                    network: (*network).into(),
-                    address: (*address).into(),
+                    network: network.into(),
+                    address: address.into(),
                 })
                 .collect();
             ContainerRecord {
@@ -587,7 +661,13 @@ fn docker() -> DockerDiscoveryResult {
         id: format!("{id}{}", "0".repeat(64 - id.len())),
         driver: "bridge".into(),
         bridge_name_option: None,
-        ipam: vec![(Some(subnet.into()), Some(gateway.into()))],
+        ipam: [(subnet, gateway)]
+            .into_iter()
+            .chain(BRIDGES_V6.iter().filter(|_| !web_v6.is_empty()).filter_map(
+                |(bridge, gateway, subnet)| bridge.ends_with(id).then_some((*subnet, *gateway)),
+            ))
+            .map(|(subnet, gateway)| (Some(subnet.into()), Some(gateway.into())))
+            .collect(),
     };
     let networks = vec![
         network("bridge", "f0f0f0f0f0f0", "172.17.0.0/16", "172.17.0.1"),
@@ -803,6 +883,84 @@ fn without_ingress_exclusion() -> Host {
         listing: Some(listing),
         ..as_captured()
     }
+}
+
+/// [`as_captured`] with `app` and `data` dual-stack and Docker's IPv6
+/// translation of port 8201 to `web`'s address on `app`.
+fn dual_stack() -> Host {
+    let after = "-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER\n";
+    let rule = format!(
+        "[0:0] -A DOCKER ! -i {APP_BRIDGE} -p tcp -m tcp --dport 8201 -j DNAT --to-destination [fd00:18::2]:8201\n"
+    );
+    let v6 = SAVE_V6.replace(
+        "[0:0] -A POSTROUTING -j ts-postrouting\n",
+        &format!("{rule}[0:0] -A POSTROUTING -j ts-postrouting\n"),
+    );
+    assert!(v6 != SAVE_V6 && v6.contains(after));
+    let mut listing: Value = serde_json::from_str(RULESET).unwrap();
+    listing["nftables"].as_array_mut().unwrap().push(serde_json::json!(
+        {"rule": {"family": "ip6", "table": "nat", "chain": "DOCKER", "handle": 90, "expr": [
+            {"match": {"op": "!=", "left": {"meta": {"key": "iifname"}}, "right": APP_BRIDGE}},
+            {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 8201}},
+            {"xt": {"type": "target", "name": "DNAT"}}
+        ]}}
+    ));
+    Host {
+        v6,
+        listing: Some(listing),
+        ipv6: true,
+        ..as_captured()
+    }
+}
+
+/// The IPv6 publication of a container on two networks is narrowed to the
+/// address its `ip6` DNAT names, from planning to Apply's revalidations.
+#[test]
+fn an_ipv6_publication_on_several_networks_is_the_address_its_dnat_names() {
+    let addresses = |docker: &DockerDiscoveryResult| {
+        docker
+            .containers
+            .iter()
+            .filter(|container| container.names == ["web"])
+            .flat_map(|container| &container.observed_endpoints)
+            .filter(|endpoint| endpoint.family == manyfw_core::docker::IpFamily::Ipv6)
+            .flat_map(|endpoint| endpoint.container_addresses.iter())
+            .map(|candidate| candidate.address.to_string())
+            .filter(|address| address.contains(':'))
+            .collect::<Vec<_>>()
+    };
+    let host = dual_stack();
+    assert_eq!(addresses(&host.docker()), ["fd00:18::2", "fd00:19::2"]);
+    assert_eq!(addresses(&host.live_docker()), ["fd00:18::2"]);
+    // From the interface zone, so both families. Without the IPv6 exit-node
+    // rule: the translation takes its port away from it.
+    let (rules, _) = MORE_RULES
+        .split_once("\n[[rules]]\nid = \"tailnet-exit6\"")
+        .unwrap();
+    let text = format!("{POLICY}{rules}").replace(
+        "source = \"zone:tailnet4\"\ndestination = \"docker:web\"",
+        "source = \"zone:tailnet\"\ndestination = \"docker:web\"",
+    );
+    assert_eq!(host.refusals(&text), Vec::<String>::new());
+    let (bundle, _) = host.reviewed(&text);
+    let targets = bundle
+        .plan
+        .operations
+        .iter()
+        .filter_map(|operation| match operation {
+            PlanOperation::EnsureRule {
+                rule_id,
+                family: AddressFamily::Ipv6,
+                container_targets,
+                ..
+            } if rule_id == "tailnet-web" => Some(container_targets.iter()),
+            _ => None,
+        })
+        .flatten()
+        .map(|target| target.address.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(targets, ["fd00:18::2"]);
+    host.admit(&text);
 }
 
 /// Docker reports every network's address for a publication and translates it

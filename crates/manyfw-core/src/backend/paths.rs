@@ -631,6 +631,9 @@ pub enum Condition {
         negated: bool,
         names: Vec<String>,
         prefixes: Vec<String>,
+        /// The prefixes come from set elements, which may instead be literal
+        /// names ending in `*`: a name they cover is undecided.
+        literal_possible: bool,
     },
     ConntrackState {
         negated: bool,
@@ -1049,11 +1052,14 @@ impl NameSet {
     }
 
     /// [`NameSet::split`] by exact names and name prefixes. `None` for an
-    /// unbounded set split by a prefix: the matching names cannot be listed.
+    /// unbounded set split by a prefix (the matching names cannot be
+    /// listed), and for a name covered by a prefix that may be a literal
+    /// name instead (`literal_possible`).
     fn split_pattern(
         &self,
         names: &[String],
         prefixes: &[String],
+        literal_possible: bool,
     ) -> Option<(Option<NameSet>, Option<NameSet>)> {
         if prefixes.is_empty() {
             return Some(self.split(&names.iter().cloned().collect()));
@@ -1061,10 +1067,18 @@ impl NameSet {
         let NameSet::Only(current) = self else {
             return None;
         };
-        let (inside, outside): (BTreeSet<_>, BTreeSet<_>) =
-            current.iter().cloned().partition(|name| {
-                names.contains(name) || prefixes.iter().any(|prefix| name.starts_with(prefix))
-            });
+        let covered = |name: &String| prefixes.iter().any(|prefix| name.starts_with(prefix));
+        if literal_possible
+            && current
+                .iter()
+                .any(|name| covered(name) && !names.contains(name))
+        {
+            return None;
+        }
+        let (inside, outside): (BTreeSet<_>, BTreeSet<_>) = current
+            .iter()
+            .cloned()
+            .partition(|name| names.contains(name) || covered(name));
         Some((
             (!inside.is_empty()).then_some(NameSet::Only(inside)),
             (!outside.is_empty()).then_some(NameSet::Only(outside)),
@@ -2560,6 +2574,7 @@ impl<'a> Exec<'a> {
         negated: bool,
         names: &[String],
         prefixes: &[String],
+        literal_possible: bool,
     ) -> (Option<Class>, Option<Class>) {
         let opaque = || {
             (
@@ -2587,7 +2602,8 @@ impl<'a> Exec<'a> {
             return opaque();
         }
         let listed = if output { &class.oif } else { &class.iif };
-        let Some((inside, outside)) = listed.split_pattern(names, prefixes) else {
+        let Some((inside, outside)) = listed.split_pattern(names, prefixes, literal_possible)
+        else {
             return opaque();
         };
         let (matching, other) = if negated {
@@ -2788,17 +2804,18 @@ impl<'a> Exec<'a> {
                 (with(matching), with(other))
             }
             Condition::InputInterface { negated, names } => {
-                self.split_interface(class, false, *negated, names, &[])
+                self.split_interface(class, false, *negated, names, &[], false)
             }
             Condition::OutputInterface { negated, names } => {
-                self.split_interface(class, true, *negated, names, &[])
+                self.split_interface(class, true, *negated, names, &[], false)
             }
             Condition::InterfacePattern {
                 output,
                 negated,
                 names,
                 prefixes,
-            } => self.split_interface(class, *output, *negated, names, prefixes),
+                literal_possible,
+            } => self.split_interface(class, *output, *negated, names, prefixes, *literal_possible),
             Condition::ConntrackState { negated, states } => {
                 if states.is_empty() || self.before_conntrack() {
                     return opaque();
@@ -5309,11 +5326,12 @@ impl OwnMatch {
                 negated,
                 names: listed,
                 prefixes,
+                literal_possible,
             } => {
                 let own = if *output { &self.oif } else { &self.iif };
                 !self.dstnat
                     && own
-                        .split_pattern(listed, prefixes)
+                        .split_pattern(listed, prefixes, *literal_possible)
                         .is_some_and(|(inside, outside)| {
                             if *negated {
                                 outside.is_none()

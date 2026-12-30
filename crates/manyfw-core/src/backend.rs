@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 mod docker_source;
+mod namespace;
 pub use docker_source::{
     DOCKER_SOURCE_ELEMENT_TIMEOUT_SECS, DOCKER_SOURCE_MAX_OBSERVATION_AGE_SECS,
     DOCKER_SOURCE_RENEW_THRESHOLD_SECS, DOCKER_SOURCE_SET_PREFIX, DOCKER_SOURCE_STEP_SECS,
@@ -24,6 +25,8 @@ pub use docker_source::{
     plan_docker_source_sets, prove_docker_source_link, proven_shared_namespace_conflicts,
     shared_namespace_conflicts, shared_namespace_gap, unlisted_docker_bridges,
 };
+pub use namespace::docker_drop_drift;
+pub(crate) use namespace::{NetworkNamespace, network_namespace};
 mod paths;
 pub use paths::{
     AddressType, BaseChainHook, Condition, ConntrackState, ForeignChain, ForeignRule,
@@ -2276,36 +2279,32 @@ pub fn plan(input: &PlannerInput) -> DiagnosticPlan {
                     }
                 }
             }
-            Selector::Docker(selector) if v2 => v2_docker_paths(
-                rule,
-                selector,
-                &docker_snapshot.containers,
-                &rule_families(&input.policy, rule),
-                &mut reasons,
-                &mut unknowns,
-            ),
-            Selector::Docker(selector)
-                if runs_in_host_network(selector, &docker_snapshot.containers) =>
-            {
-                let detail = format!(
-                    "rule {}: docker:{} runs in the host network namespace, so it has no publication for this rule to match; name host:self (with the ports)",
-                    rule.id,
-                    selector.strip_prefix("docker:").unwrap_or(selector)
-                );
-                reasons.push(BlockReason::Unknown {
-                    detail: detail.clone(),
-                });
-                unknowns.push(detail);
-                Vec::new()
+            Selector::Docker(selector) => {
+                match docker_namespace_refusal(rule, selector, &docker_snapshot.containers, v2) {
+                    Some(detail) => {
+                        reasons.push(BlockReason::Unknown {
+                            detail: detail.clone(),
+                        });
+                        unknowns.push(detail);
+                        Vec::new()
+                    }
+                    None => {
+                        let plan_paths = if v2 {
+                            v2_docker_paths
+                        } else {
+                            docker_rule_paths
+                        };
+                        plan_paths(
+                            rule,
+                            selector,
+                            &docker_snapshot.containers,
+                            &rule_families(&input.policy, rule),
+                            &mut reasons,
+                            &mut unknowns,
+                        )
+                    }
+                }
             }
-            Selector::Docker(selector) => docker_rule_paths(
-                rule,
-                selector,
-                &docker_snapshot.containers,
-                &rule_families(&input.policy, rule),
-                &mut reasons,
-                &mut unknowns,
-            ),
             Selector::Cidr(_) | Selector::Zone(_) if v2 => {
                 let (paths, matches) = v2_network_destination_paths(
                     &input.policy,
@@ -3929,16 +3928,24 @@ type RulePath = (
     Vec<docker::ContainerAddress>,
 );
 
-/// Whether a running container of the `docker:` identity is on the host's
-/// network.
-fn runs_in_host_network(selector: &str, containers: &[docker::ContainerObservation]) -> bool {
-    containers.iter().any(|container| {
-        container.network_mode == docker::NetworkMode::Host
-            && container.operational_status == docker::OperationalStatus::Running
-            && container.lifecycle == docker::LifecycleState::Running
-            && container.logical_identity.as_ref().is_some_and(|identity| {
-                identity.value == selector || identity.value == format!("docker:{selector}")
-            })
+/// Why a `docker:` destination cannot be planned from where its containers'
+/// network namespaces are: one that cannot be told (either schema), or the
+/// host's under schema v1, which plans no INPUT drop for it.
+fn docker_namespace_refusal(
+    rule: &crate::Rule,
+    selector: &str,
+    containers: &[docker::ContainerObservation],
+    v2: bool,
+) -> Option<String> {
+    let name = selector.strip_prefix("docker:").unwrap_or(selector);
+    if let Some(reason) = namespace::unplaced_replica(name, containers) {
+        return Some(format!("rule {}: {reason}", rule.id));
+    }
+    (!v2 && namespace::runs_in_host_network(name, containers)).then(|| {
+        format!(
+            "rule {}: docker:{name} runs in the host network namespace, so it has no publication for this rule to match; name host:self (with the ports)",
+            rule.id
+        )
     })
 }
 
@@ -3960,11 +3967,12 @@ fn v2_docker_paths(
                 identity.value == selector || identity.value == format!("docker:{selector}")
             })
     };
-    let host_network = runs_in_host_network(selector, containers);
+    let name = selector.strip_prefix("docker:").unwrap_or(selector);
+    let host_network = namespace::runs_in_host_network(name, containers);
     let published = containers
         .iter()
         .filter(identity)
-        .any(|container| container.network_mode != docker::NetworkMode::Host);
+        .any(|container| network_namespace(container, containers) != NetworkNamespace::Host);
     // A host-network container listens on this host's own addresses: an
     // allow to it would be a host-wide INPUT allow of those ports, and
     // nothing proves which of the host's listeners are the container's.
@@ -6367,28 +6375,21 @@ pub fn docker_complete_except_identities(docker: &docker::DockerDiscoveryResult)
 
 /// Whether the observation's host-network limitation hides nothing a consumer
 /// of publications, bridges, and container addresses reads: some container's
-/// mode is exactly `host`, none of those has a publication endpoint or an
-/// address of its own, and every other container's mode is known, a
-/// `container:` one naming an observed container. The engine adapter reports a
-/// mode it did not read as `unknown`.
+/// mode is exactly `host`, no container in the host's namespace has a
+/// publication endpoint or an address of its own, and every container's
+/// namespace can be told ([`network_namespace`]).
 fn host_network_gap_explained(docker: &docker::DockerDiscoveryResult) -> bool {
-    let all = docker.containers.iter().collect::<Vec<_>>();
     let mut host_network = false;
-    for container in &all {
-        match &container.network_mode {
-            docker::NetworkMode::Host => {
+    for container in &docker.containers {
+        match network_namespace(container, &docker.containers) {
+            NetworkNamespace::Host => {
                 if !container.observed_endpoints.is_empty() || !container.addresses.is_empty() {
                     return false;
                 }
-                host_network = true;
+                host_network |= container.network_mode == docker::NetworkMode::Host;
             }
-            docker::NetworkMode::Bridge | docker::NetworkMode::None => {}
-            docker::NetworkMode::Custom(name) if name != "unknown" => {}
-            docker::NetworkMode::Container(target)
-                if !docker_source::resolve_container_target(target, &all).is_empty() => {}
-            docker::NetworkMode::Custom(_)
-            | docker::NetworkMode::Container(_)
-            | docker::NetworkMode::Unknown(_) => return false,
+            NetworkNamespace::Own => {}
+            NetworkNamespace::Unknown => return false,
         }
     }
     host_network
@@ -6402,7 +6403,7 @@ fn host_network_notice(docker: &docker::DockerDiscoveryResult) -> Option<String>
         .containers
         .iter()
         .filter(|container| {
-            container.network_mode == docker::NetworkMode::Host
+            network_namespace(container, &docker.containers) == NetworkNamespace::Host
                 && container.operational_status != docker::OperationalStatus::Stopped
         })
         .map(|container| {
