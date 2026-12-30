@@ -27,6 +27,7 @@
 //!    including the hooks with no foreign base chain.
 
 mod dnat;
+pub(crate) use dnat::{locate_publication_targets, needs_publication_targets};
 
 use crate::nft_apply;
 use manyfw_core::backend::{

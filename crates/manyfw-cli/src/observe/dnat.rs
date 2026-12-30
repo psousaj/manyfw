@@ -26,21 +26,22 @@ use crate::nft_apply::{
 use manyfw_core::NormalizedPolicy;
 use manyfw_core::Selector;
 use manyfw_core::backend::{
-    BackendCapabilityObservation, PlanOperation, Planner, PlannerInput, VerifiedDnat,
+    AddressFamily, BackendCapabilityObservation, PlanOperation, Planner, PlannerInput, VerifiedDnat,
 };
 use manyfw_core::docker::{
-    IpFamily, NetworkMode, ObservedPublishedEndpoint, PublicationMechanism, TransportProtocol,
+    DockerDiscoveryResult, IpFamily, NetworkDiscovery, NetworkMode, ObservedPublishedEndpoint,
+    PublicationMechanism, TransportProtocol,
 };
 use manyfw_core::snapshot::ObservationSnapshot;
 use manyfw_linux::{
-    CapturedFirewall, DockerNatMapping, verify_docker_nat_captured,
-    verify_docker_nat_evidence_captured,
+    CapturedFirewall, DockerNatMapping, OwnTranslation, conflicting_port_translations_captured,
+    verify_docker_nat_captured, verify_docker_nat_evidence_captured,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 /// The prefix of the reason an endpoint stays `Unknown` with.
-pub(crate) const UNVERIFIED_PREFIX: &str = "dnat unverified: ";
+pub(crate) const UNVERIFIED_PREFIX: &str = manyfw_core::docker::UNVERIFIED_DNAT_PREFIX;
 
 /// An endpoint of one container, as an operation names it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,9 +61,10 @@ enum Kind {
 }
 
 /// Whether discovery left this endpoint's mechanism for the verifier to
-/// decide: unknown, on a bridged or custom network.
+/// decide: unknown, on a bridged or custom network, and not already refused.
 fn is_tentative(endpoint: &ObservedPublishedEndpoint) -> bool {
-    matches!(endpoint.mechanism, PublicationMechanism::Unknown(_))
+    matches!(&endpoint.mechanism, PublicationMechanism::Unknown(reason)
+        if !reason.starts_with(UNVERIFIED_PREFIX))
         && matches!(
             endpoint.network_mode,
             NetworkMode::Bridge | NetworkMode::Custom(_)
@@ -113,6 +115,154 @@ fn verify_mapping(
     }
 }
 
+/// The one address Docker's DNAT sends a publication to, among the
+/// `candidates` its container holds on several networks: exactly one must
+/// pass the full verification, and no destination translation of its
+/// protocol and port may lead anywhere else.
+fn locate_target(
+    endpoint: &ObservedPublishedEndpoint,
+    candidates: &BTreeSet<IpAddr>,
+    networks: Option<&NetworkDiscovery>,
+    captured: &CapturedFirewall,
+) -> Result<IpAddr, String> {
+    let listed = candidates
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mapping = |address: IpAddr| DockerNatMapping {
+        // Docker excludes the target network's own bridge as ingress.
+        own_bridge: endpoint
+            .container_addresses
+            .iter()
+            .find(|candidate| candidate.address == address)
+            .and_then(|candidate| networks?.bridge_of(&candidate.network)),
+        host_address: endpoint
+            .host
+            .address
+            .filter(|address| !address.is_unspecified()),
+        host_port: endpoint.host.port,
+        protocol: endpoint.protocol,
+        container_port: endpoint.container_port,
+        source_subnets: Vec::new(),
+        targets: vec![address],
+    };
+    let publication = format!(
+        "the publication of port {} to container port {} of {listed}",
+        endpoint.host.port, endpoint.container_port
+    );
+    let mut verified = Vec::new();
+    for address in candidates {
+        match verify_docker_nat_captured(&mapping(*address), captured) {
+            Ok(Some(identities)) if !identities.is_empty() => verified.push(*address),
+            Ok(_) => {}
+            Err(error) => return Err(format!("{publication} could not be verified: {error:?}")),
+        }
+    }
+    let [address] = verified.as_slice() else {
+        return Err(format!(
+            "{publication}: {} of those addresses have a verified DNAT of Docker's shape, not exactly one",
+            verified.len()
+        ));
+    };
+    let family = if address.is_ipv4() {
+        AddressFamily::Ipv4
+    } else {
+        AddressFamily::Ipv6
+    };
+    let elsewhere = conflicting_port_translations_captured(
+        family,
+        &mapping(*address),
+        OwnTranslation::Target,
+        captured,
+    )
+    .map_err(|error| format!("{publication} could not be verified: {error:?}"))?;
+    if !elsewhere.is_empty() {
+        return Err(format!(
+            "{publication}: DNAT sends it to {address}, but another translation of the port may apply: {}",
+            elsewhere.join("; ")
+        ));
+    }
+    Ok(*address)
+}
+
+/// `docker` with each publication of a container on several networks narrowed
+/// to the address its DNAT rule names (ADR-0007, 2026-12-30): Docker reports
+/// every attachment for a binding but translates to one. The other addresses
+/// are not publications. Where no single one can be proven, the endpoint
+/// keeps them all and carries the reason, so whatever needs it refuses. The
+/// planner and every live revalidation read Docker through this, over the
+/// same rules.
+pub(crate) fn locate_publication_targets(
+    mut docker: DockerDiscoveryResult,
+    captured: &CapturedFirewall,
+) -> DockerDiscoveryResult {
+    let networks = docker.networks.clone();
+    for endpoint in docker
+        .containers
+        .iter_mut()
+        .flat_map(|container| container.observed_endpoints.iter_mut())
+        .filter(|endpoint| is_tentative(endpoint))
+    {
+        let Some(ipv4) = family_is_ipv4(endpoint.family) else {
+            continue;
+        };
+        let Some(candidates) = one_per_network(endpoint, ipv4) else {
+            continue;
+        };
+        match locate_target(endpoint, &candidates, networks.as_ref(), captured) {
+            Ok(target) => endpoint.container_addresses.retain(|candidate| {
+                candidate.address == target || candidate.address.is_ipv4() != ipv4
+            }),
+            Err(reason) => {
+                endpoint.mechanism =
+                    PublicationMechanism::Unknown(format!("{UNVERIFIED_PREFIX}{reason}"));
+            }
+        }
+    }
+    docker
+}
+
+/// Whether some publication has several candidate addresses, so that reading
+/// the live rules can narrow it.
+pub(crate) fn needs_publication_targets(docker: &DockerDiscoveryResult) -> bool {
+    docker
+        .containers
+        .iter()
+        .flat_map(|container| &container.observed_endpoints)
+        .filter(|endpoint| is_tentative(endpoint))
+        .any(|endpoint| {
+            family_is_ipv4(endpoint.family)
+                .is_some_and(|ipv4| one_per_network(endpoint, ipv4).is_some())
+        })
+}
+
+/// The endpoint's addresses of one family, when it holds several and each is
+/// on a network of its own, as Docker attaches a container: only then is one
+/// DNAT expected to choose among them.
+fn one_per_network(endpoint: &ObservedPublishedEndpoint, ipv4: bool) -> Option<BTreeSet<IpAddr>> {
+    let candidates = endpoint
+        .container_addresses
+        .iter()
+        .filter(|candidate| candidate.address.is_ipv4() == ipv4);
+    let addresses = candidates
+        .clone()
+        .map(|candidate| candidate.address)
+        .collect::<BTreeSet<_>>();
+    let networks = candidates
+        .map(|candidate| candidate.network.as_str())
+        .collect::<BTreeSet<_>>();
+    (addresses.len() > 1 && networks.len() == addresses.len()).then_some(addresses)
+}
+
+fn family_is_ipv4(family: IpFamily) -> Option<bool> {
+    match family {
+        IpFamily::Ipv4 => Some(true),
+        IpFamily::Ipv6 => Some(false),
+        IpFamily::Unspecified => None,
+    }
+}
+
 /// The snapshot with every endpoint whose DNAT verified set to `Nat` and
 /// every other tentative endpoint a plan needs left `Unknown` with its
 /// reason. For a v2 allow the located DNAT rules become the backend's
@@ -125,14 +275,19 @@ pub(crate) fn enrich_docker_nat(
     captured: &CapturedFirewall,
     v2_probe: bool,
 ) -> ObservationSnapshot {
-    let docker = snapshot.docker();
+    let observed = snapshot.docker();
+    let docker = locate_publication_targets(observed.clone(), captured);
     if !docker
         .containers
         .iter()
         .flat_map(|container| &container.observed_endpoints)
         .any(is_tentative)
     {
-        return snapshot.clone();
+        return if docker == observed {
+            snapshot.clone()
+        } else {
+            ObservationSnapshot::compose(docker, snapshot.host())
+        };
     }
     // Pass 1: the scratch plan, every tentative endpoint a NAT.
     let mut scratch = docker.clone();

@@ -218,3 +218,56 @@ fn a_docker_source_plan_keeps_the_strict_revalidation() {
     let error = crate::revalidate_forward_docker(&bundle, &partial).unwrap_err();
     assert!(error.contains("cannot be observed completely"), "{error}");
 }
+
+/// A host-network container publishes nothing through Docker (owner decision
+/// 2026-12-30): Apply's revalidations accept its limitation as the planner
+/// does, and still refuse it beside any other gap.
+#[test]
+fn the_deny_default_closures_are_revalidated_with_a_host_network_container() {
+    let input = schema_v2_input();
+    let plan = Planner::plan(&input);
+    let bundle = crate::ApplyBundle {
+        input: input.clone(),
+        plan,
+        owned_state_binding: None,
+    };
+    let transaction = crate::bound_transaction_plan(
+        &bundle,
+        "owned-state",
+        "mfw-hostnet".into(),
+        "fingerprint".into(),
+        60,
+    )
+    .unwrap();
+    let mut live = input.observation.docker();
+    let mut hosted: ContainerObservation = manyfw_core::fixtures::container_with_endpoint(
+        "hosted",
+        1,
+        manyfw_core::docker::PublicationMechanism::Nat,
+    );
+    hosted.observed_endpoints.clear();
+    hosted.network_mode = manyfw_core::docker::NetworkMode::Host;
+    live.containers.push(hosted);
+    live.limitations
+        .push(Limitation::HostNetworkRequiresHostDiscovery);
+    assert!(docker_observed_completely(&live, false));
+    crate::revalidate_forward_docker(&bundle, &live).unwrap();
+    validate_closure_inventory(&transaction, &live).unwrap();
+    for gap in GAPS
+        .iter()
+        .filter(|gap| gap.0 != "host network needs host discovery")
+    {
+        let gapped = with_gap(&live, gap);
+        assert!(!docker_observed_completely(&gapped, false), "{}", gap.0);
+        assert!(
+            crate::revalidate_forward_docker(&bundle, &gapped).is_err(),
+            "{}",
+            gap.0
+        );
+        assert!(
+            validate_closure_inventory(&transaction, &gapped).is_err(),
+            "{}",
+            gap.0
+        );
+    }
+}

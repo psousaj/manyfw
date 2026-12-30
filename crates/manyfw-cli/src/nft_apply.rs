@@ -2351,12 +2351,26 @@ fn plan_has_forward_rules(plan: &TransactionPlan) -> bool {
         })
 }
 
-fn discover_live_docker() -> manyfw_core::docker::DockerDiscoveryResult {
-    manyfw_core::docker::DockerDiscovery::new(
+/// Live Docker for every revalidation: publications of containers on several
+/// networks are narrowed against the live rules as the planner narrowed them
+/// ([`super::observe::locate_publication_targets`]). Rules that cannot be
+/// read leave them as reported, which matches no reviewed target.
+pub(crate) fn discover_live_docker() -> manyfw_core::docker::DockerDiscoveryResult {
+    let docker = manyfw_core::docker::DockerDiscovery::new(
         super::docker_engine::local_docker_transport(),
         super::DiscoveryClock,
     )
-    .collect()
+    .collect();
+    if !super::observe::needs_publication_targets(&docker) {
+        return docker;
+    }
+    match capture(manyfw_linux::CaptureScope {
+        nat: true,
+        observation: false,
+    }) {
+        Ok(captured) => super::observe::locate_publication_targets(docker, &captured),
+        Err(_) => docker,
+    }
 }
 
 /// docker-sync's own Docker collection (#65 stage 5): the narrower, bounded
@@ -3182,6 +3196,30 @@ fn verify_forward_nat(
     })
 }
 
+/// The reasons live publications could not be verified, to append to a
+/// refusal they cause; empty when there are none.
+pub(crate) fn unverified_publications(
+    docker: &manyfw_core::docker::DockerDiscoveryResult,
+) -> String {
+    let reasons = docker
+        .containers
+        .iter()
+        .flat_map(|container| &container.observed_endpoints)
+        .filter_map(|endpoint| match &endpoint.mechanism {
+            manyfw_core::docker::PublicationMechanism::Unknown(reason)
+                if reason.starts_with(manyfw_core::docker::UNVERIFIED_DNAT_PREFIX) =>
+            {
+                Some(reason.as_str())
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    reasons
+        .into_iter()
+        .map(|reason| format!(" ({reason})"))
+        .collect()
+}
+
 /// Whether `docker` was observed completely enough for a plan's Docker
 /// revalidations (#65 stage 6, owner decision 2026-12-09, tier 2): complete,
 /// or complete but for containers with no identity
@@ -3467,7 +3505,8 @@ fn check_forward_docker_targets_with(
                             .collect::<BTreeSet<_>>();
                 if observed_targets != planned_targets || attachments_moved {
                     return Ok(Some(format!(
-                        "Docker identity, publication, or target addresses changed for {selector} on host port {host_port} since planning; rediscover, re-plan, bind, and Apply"
+                        "Docker identity, publication, or target addresses changed for {selector} on host port {host_port} since planning; rediscover, re-plan, bind, and Apply{}",
+                        unverified_publications(observed)
                     )));
                 }
                 vec![mapping(**host_address, *container_port, planned_targets)]
@@ -7112,6 +7151,8 @@ mod coexistence_tests;
 mod conflict_fixtures;
 #[cfg(test)]
 mod lockout_parity;
+#[cfg(test)]
+mod tailscale_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

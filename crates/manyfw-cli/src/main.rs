@@ -1048,14 +1048,7 @@ fn run_apply_on<H: command_host::CommandHost>(
     let has_forward_rules = bundle_has_forward_rules(&bundle);
     if has_forward_rules {
         #[cfg(target_os = "linux")]
-        {
-            let current = manyfw_core::docker::DockerDiscovery::new(
-                docker_engine::local_docker_transport(),
-                DiscoveryClock,
-            )
-            .collect();
-            revalidate_forward_docker(&bundle, &current)?;
-        }
+        revalidate_forward_docker(&bundle, &nft_apply::discover_live_docker())?;
         #[cfg(not(target_os = "linux"))]
         return Err("FORWARD Apply requires live Linux Docker revalidation".into());
     }
@@ -1555,10 +1548,10 @@ fn revalidate_forward_docker(
             plan_consumes_docker_sources(&bundle.plan),
         )
     {
-        return Err(
-            "Docker identity, publication, or target addresses changed since planning; rediscover and re-plan"
-                .into(),
-        );
+        return Err(format!(
+            "Docker identity, publication, or target addresses changed since planning; rediscover and re-plan{}",
+            nft_apply::unverified_publications(current)
+        ));
     }
     Ok(())
 }
