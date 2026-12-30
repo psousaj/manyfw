@@ -121,6 +121,7 @@ SHARDS = {
         "docker_source_readdress_and_reuse",
         "docker_source_daemon_stop",
         "docker_sync_busy_collection",
+        "docker_published_intent_without_reapply",
         "boot_disable_removes_only_manyfw",
     )),
     # Docker's native nftables backend instead of the iptables one.
@@ -132,6 +133,7 @@ SHARDS = {
         "docker_source_replan_after_recreate",
         "docker_source_readdress_and_reuse",
         "docker_source_daemon_stop",
+        "docker_published_intent_without_reapply",
         "boot_disable_removes_only_manyfw",
     )),
     # Debian 13 (kernel 6.12) with Docker Engine: the core lifecycle, and the

@@ -392,7 +392,8 @@ ip netns delete vpsdhcp 2>/dev/null
 ip link delete mfw-dh0 2>/dev/null
 rm -f /var/lib/dhcp/dhclient6*mfw* /var/lib/misc/dnsmasq*mfw-vps* /run/dnsmasq-mfw-vps.pid /run/dhclient6-mfw.pid
 screen -S mfw-vps -X quit >/dev/null 2>&1
-pkill -f "vps-listen[.]py"
+pkill -f "vps-listen(-dual)?[.]py"
+ip -n vpsclient -6 address delete 2001:db8:77::3/64 dev mfw-vps0p 2>/dev/null
 [ -e /etc/mfw-vps/dnat-address ] || ip link delete mfw-addr 2>/dev/null
 ip netns delete vpsv1 2>/dev/null
 ip link delete mfw-v1 2>/dev/null
