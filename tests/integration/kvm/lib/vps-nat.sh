@@ -60,6 +60,10 @@ dry_verdict() {
     note "$name: the lockout simulator says $VERDICT"
 }
 
+# The refused change is over: its session left Apply's result, and no
+# transaction is still live.
+refused_change_over() { groot test -s "$SESSION/apply.rc" && no_pending_transaction; }
+
 # simulate NAME POLICY EXPECTED RUN PROBE: the dry run's verdict, then the same
 # plan applied with the override and judged by real new connections. An
 # accepted change is confirmed over a new connection (which proves it was still
@@ -75,6 +79,15 @@ simulate() {
         "$run" confirm
     fi
     wait_ssh || die "$name: SSH did not come back after the change"
+    # One new connection can get through while a refused change is still live,
+    # and the next ones are refused again (KVM run 52788394647; probably a
+    # source port QEMU's user network reused against an older conntrack entry,
+    # unproven). Judged then, Apply's result cannot be read. So wait until the
+    # change is over; the checks below are what judges it.
+    if [[ "$actual" == refused ]]; then
+        wait_until 120 "$name: the refused change to end and Apply's result to be readable" \
+            refused_change_over
+    fi
     expect_applied "$name"
     if [[ "$actual" == accepted ]]; then
         [[ "$(session_rc "$name" confirm)" == 0 ]] \
