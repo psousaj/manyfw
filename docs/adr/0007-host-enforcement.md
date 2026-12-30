@@ -2927,3 +2927,114 @@ this host's ports: under a deny default they close unless a `host:self` rule
 allows them, including ports that were reachable before. A dstnat entry on
 such a port is not detected, as for any other host process.
 
+
+## Owner decision, 2026-12-30: published ports by intent, and Docker bridges created after Apply
+
+**Requirement.** "ManyFW must be simple. If creating a Docker network or
+bringing up a new service makes me re-apply or review policies, it is wrong."
+With a policy that states intent by zone, no ordinary Docker lifecycle event
+may need a policy edit, plan, Apply, or confirm, or make `forward-check`,
+`status`, or the boot restore report drift, a conflict, or a refusal. The
+contract and what still needs a re-apply are in
+[SPECIFICATION](../SPECIFICATION.md#published-ports-and-docker-lifecycle-hostpublished-docker);
+the residual risks are in
+[SECURITY](../SECURITY.md#published-ports-and-containers-by-name-form).
+
+**`host:published`.** A destination naming HOST ports, whoever serves them
+(accepted: any container published there later, and a host program when none
+is). `docker:` destinations stay pinned. Per family: an INPUT accept
+(`fib daddr type local`, not loopback) and a FORWARD accept (`ct status dnat`,
+the original destination not loopback, the original port). The kernel matches
+no target: RFC 1918, `br-*`, and `fib` target matches are each unsound (a
+container network may use any address) or harmful (they miss a new one). The
+target is judged in user space instead: every Docker-shaped DNAT of a
+published port is read from the capture and verified without Docker (Apply,
+`status`, the boot restore), and `plan --observe`, `apply`,
+`apply --dry-run`, and `forward-check` also require each target to be a
+running container publishing that port. A DNAT that cannot be verified is
+excused nowhere. A foreign translation of the port therefore refuses at Apply
+and is drift when added later. `port_scope = "any"` keeps the INPUT half: it
+means every host port, and docker-proxy (IPv6 on an IPv4-only network) needs
+it.
+
+**A wide `host:self` beside it.** Docker's DNAT of a port N takes a
+connection away from `host:self`, which the conflict analysis refuses. It is
+excused only when one `host:published` allow covers the same family,
+protocol, port N, and all of the wide rule's sources with no FORWARD deny
+ahead of it; otherwise the plan is refused and suggests that rule. A `docker:*`
+INPUT allow excuses the same verified DNAT.
+
+**Published allows are followed from outside.** The input baseline accepts
+`lo` before any rule, so a published INPUT allow is not analysed on the
+looped-back path (a masquerade there would make its source unknown). A
+published FORWARD allow naming no input interface is analysed without the
+ingress interfaces the plan's exemption accepts: Docker's drops on traffic
+from an internal or isolated bridge would otherwise refuse every public
+source on a host that has one, and creating one would read as drift. Both only
+narrow what is analysed to what the allow can decide; the emitted rules and
+the sweep for foreign translations are unchanged.
+
+**Loopback destinations.** For a `host:published` INPUT allow, and one whose
+interfaces are all exact names other than `lo`, the analysis leaves `127.0.0.0/8` and `::1` out, so a
+publication bound to loopback does not force the policy to split its ports.
+The emitted rules are unchanged. This needs no `route_localnet` observation:
+the removal only changes which translations of an INPUT allow are reported,
+never what is accepted. A packet for a loopback address that some rule
+translates is translated before ManyFW's chains whatever ManyFW analyses, and
+then travels the FORWARD path, where ManyFW's own forward rules and default
+decide it (its own sweep); one that is not translated reaches this host, which
+the allow says it may. The `host:published` rules match no loopback
+destination at all.
+
+**Sources open to the internet** (owner decision, 2026-12-30, after the first
+round). `host:published` may be given to `any`, `/0`, a public CIDR, or the
+uplink, but only with individually listed ports: no `port_scope = "any"`, no
+ranges. Accepted risk: a container, or a host program, that later takes such a
+port is public; the plan and Apply name the ports. Routes not observed
+completely make an interface-only zone an uplink. A source naming no narrower
+address excludes IPv4 `100.64.0.0/10`, as `docker:*` does, or a Tailscale
+host's `ts-input` drop would refuse it; such sources never come from the
+internet. It is not analysed on the looped-back path, which the `lo`
+exemption decides. `any` emits no interface or source match. The FORWARD half
+pins the original port and excludes loopback, but the kernel cannot tell there
+that the original destination was this host's, so another manager's DNAT of a
+published port would pass it; plan and Apply refuse one, `forward-check`
+reports one added later. An interface that gains a default route after Apply
+on a rule with more than listed ports is refused at Apply and is drift.
+
+**`docker:*`.** A source for any container of this host, `allow` of `tcp` or
+`udp` with exact ports, ranges, or `port_scope = "any"` (owner decision; with
+a warning that every container then reaches every program listening on the
+host's non-loopback addresses) to `host:self` or `host:published`, on INPUT
+only,
+matched by ingress bridge, without sets, `docker-sync`, or timeouts, never a
+loopback destination. On IPv4 it
+excludes `100.64.0.0/10`: Tailscale drops those sources arriving on any other
+interface, so without the exclusion the allow would be refused on a tailnet
+host as dropped for part of its sources.
+
+**Docker bridges created after Apply.** Under a v2 deny default the FORWARD
+ingress exemption, and `docker:*`, admit `docker0`, the custom bridge names
+Docker lists, and sixteen patterns `br-0*` to `br-f*`, each with
+`meta iifkind bridge` (named bridges included); no link index is bound. nft matches only a trailing
+`*`, so this is the narrowest form without a set maintained at run time; it
+also matches any other bridge named `br-` and one hexadecimal digit. Planning
+refuses such a link that is neither Docker's nor named `br-` and 12 hex
+digits, and any admitted link carrying a main-table default route;
+`forward-check` reports them as drift. Older records (`bridge_links`, no
+`docker_bridges`) keep the earlier behaviour until replaced.
+
+**Recovery semantics** `publication-v1+fence-v1+chains-v13`: a `chains-v12`
+record is not this build's to restore, so the boot restore refuses it until
+one plan, Apply, and confirm. A downgrade needs the new rules removed and an
+Apply first.
+
+**Messages.** A missing recovery supervisor now names `sudo manyfw enable`
+(`plan --observe` notes it), and `confirm` says that Tailscale SSH is not
+recognised as a new connection and that `sudo` with `use_pty` hides the
+console.
+
+**Evidence.** Unit and fixture tests with invented captures
+(`tailscale_tests.rs`). The KVM scenario
+`docker_published_intent_without_reapply` is written and not run; no
+independent review yet.

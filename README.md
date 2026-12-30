@@ -180,6 +180,18 @@ an IPv6 rule for SSH first (for example `source = "cidr:2001:db8::/32"`,
 `destination = "host:self"`, `ports = [22]`); `plan --observe` and Apply warn
 when the policy has no IPv6 INPUT allow and the host has IPv6 addresses.
 
+On a Docker host, state intent rather than containers: `destination =
+"host:published"` admits a source to host ports whoever serves them (a
+container published today or added later), and `source = "docker:*"` lets any
+container reach this host's ports. `source = "any"` with `destination =
+"host:published"` and listed ports (`[80, 443]`) makes those ports public,
+whoever serves them. None needs a re-apply when containers or networks
+change; see
+[published ports](docs/SPECIFICATION.md#published-ports-and-docker-lifecycle-hostpublished-docker)
+for what they admit and what still needs one.
+[`examples/manyfw-published.toml`](examples/manyfw-published.toml) is such a
+policy.
+
 Install the services first with `sudo manyfw enable` (it installs the systemd or
 OpenRC units of [`packaging/`](packaging/) built into the binary; Apply refuses
 without the recovery supervisor), keep a second way in
@@ -194,8 +206,10 @@ on its own (deadline, crash, lost SSH, or a reboot while it is pending).
 may survive on its established connection (under schema v1 an explicit deny
 stalls it too). On the physical or serial console use
 `manyfw confirm <transaction-id> --console` (from a root login, not through a
-pseudo-terminal such as tmux or `sudo`'s `use_pty`). If the new connection
-fails, do not confirm: the change rolls back at the deadline.
+pseudo-terminal such as tmux or `sudo`'s `use_pty`, which is the default of
+sudo-rs, for example on Ubuntu 26.04). Tailscale SSH is not recognised as a new
+connection: use OpenSSH (over the tailnet or not) or the console. If the new
+connection fails, do not confirm: the change rolls back at the deadline.
 
 Before changing anything, Apply and `--dry-run` also simulate a new connection
 like the one you are on against the planned rules, and refuse a plan that would
