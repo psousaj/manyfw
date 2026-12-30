@@ -43,7 +43,11 @@ the adapter never writes through either iptables frontend.
 Chain names and comments alone do not establish ownership or Docker mode.
 Conflict analysis follows each planned allow through every foreign base
 chain on its packet path (PREROUTING and INPUT for traffic from other hosts;
-OUTPUT, POSTROUTING, PREROUTING, and INPUT for locally generated traffic) in
+OUTPUT, POSTROUTING, PREROUTING, and INPUT for locally generated traffic,
+which is left out for a `docker:` source allow and for a TCP allow from a zone
+with subnets whose interfaces are all `bridge`, `tun`, or `wireguard` links
+with no master, since it arrives on `lo`; such a zone admits every container
+of a named Docker bridge; owner decision 2026-12-30) in
 rule order, through `jump`, `goto`, `return`, and verdict maps, carrying the
 allowed traffic and splitting it exactly on the modelled matches; only
 literal values and the elements of the
@@ -60,7 +64,13 @@ refuses the plan when a drop may reach that traffic first, through any
 chain of rewrites; a rewrite after ManyFW's chain makes the field unknown
 in every chain that may run after it, including chains of equal or unknown
 priority; no rule is ever compared against a field's value from before a
-rewrite. Unknown statements,
+rewrite. The exception is Tailscale's two
+`CONNMARK` rules, proven word for word from a correlated dump (owner decision
+of 2026-12-30): they write only marks. `--restore-mark` changes the packet
+mark of established and related packets before routing, so a policy rule on
+that mark may route them differently, which is not analysed
+([ADR-0007](adr/0007-host-enforcement.md#2026-12-30-tailscale-and-docker-hosts)).
+Unknown statements,
 unverified xtables extensions, dynamic verdict maps, and a malformed or
 inconsistent listing refuse every allow they may affect. In iptables-nft
 tables, xtables parameters come from the `iptables-save -c` dump only when
@@ -125,6 +135,11 @@ drop; that one now also needs `--allow-management-change` and `confirm
 expanded and its prefix is unresolved, so with such a default route every
 remote client is undecided and no SSH connection can confirm. Nexthop objects
 are not resolved.
+An interface seen before routing is compared with an allow's only where every
+interface the allow names is observed to be a `tun`, `wireguard`, or `bridge`
+link with no master, which no VRF or ipvlan device moves traffic onto (owner
+decision of 2026-12-30; same ADR section). IPv4 exit-node forwarding through Tailscale
+is refused beside a FORWARD drop policy: the analysis follows no mark values.
 What remains: a packet is judged within one traversal of the hooks and the
 destination route type comes from the local routing table, so re-injection
 (veth pairs between VRFs), VRF devices, and local delivery through routes
@@ -228,7 +243,14 @@ matches refuses the plan, and as drift in `forward-check`. A policy that
 consumes no Docker evidence at all (no `docker:` selector, no v2 deny
 default, no NAT) is not held back by Docker's identity gaps. Every other gap
 (an inspection failure, a malformed container, a temporal inconsistency,
-networks not observed, host-network discovery) still refuses.
+networks not observed) still refuses. Host-network containers are not such a
+gap (owner decision, 2026-12-30): they publish nothing through Docker. Their
+limitation is accepted only when fully explained: none has a publication
+endpoint or an address, and every other container's network mode was read, a
+`container:` one naming an observed container. ManyFW maps no listener to
+them: their ports are this host's ports under `host:self` and the default, a
+`docker:` allow naming one is refused, and a dstnat entry on a port one of
+them listens on is not detected (as for any host process).
 ManyFW's own translations are exact rewrite events of the conflict analysis.
 Schema v2 `docker:` sources (#65 stage 5, ADR-0007 4.6) are allow-only (a
 deny or reject would miss a new container address) and never to a `docker:`
@@ -1044,9 +1066,12 @@ Residual risks, stated plainly:
   section). Their sets come back empty; `status` reports
   `docker_source_replan_required`, and traffic allowed only from those
   containers is denied until a new plan is applied and confirmed. ManyFW's rules
-  match bridges by name, so the other rules still apply. Allows to a published
-  service name container addresses, which a restart can also change:
-  `forward-check` reports it.
+  match bridges by name, so the other rules still apply.
+- **An allow to a published Docker service is pinned to the container's
+  address** (documented limit, owner decision 2026-12-30; follow-up planned).
+  After a redeploy or reboot that gives it another one, the port is closed to
+  the allowed sources until a new plan and Apply. `status` and `forward-check`
+  report the drift.
 
 ## `docker:` source bridges after a reboot
 

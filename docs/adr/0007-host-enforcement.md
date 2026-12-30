@@ -361,7 +361,9 @@ the stage review):
 Decisions and interpretations from the stage-2 adversarial audit
 (2026-12-04; owner decisions marked as such):
 
-- 4.4, owner decision: a `docker:` *allow* to a host-network container is
+- 4.4, owner decision ([extended
+  2026-12-30](#2026-12-30-tailscale-and-docker-hosts)): a `docker:` *allow* to
+  a host-network container is
   refused (an INPUT allow there would be host-wide with no listener
   ownership evidence); `host:self` with the ports is the explicit way to
   write a host-wide rule. A drop to such a container stays on INPUT.
@@ -432,7 +434,9 @@ Decisions from the stage-2 Opus audit (2026-12-04; owner decisions marked):
   FORWARD whose result may be local (redirect, dnat to a local address or
   route, an unknown target) may reach its traffic. Interface disjointness
   is not proven before routing (VRF), so only port, protocol, destination,
-  and destination-type disjointness admit such a translation.
+  and destination-type disjointness admit such a translation. (Narrowed on
+  [2026-12-30](#2026-12-30-tailscale-and-docker-hosts) for links nothing can
+  move traffic onto.)
 - Owner decision (product requirement: `docker run -p 8080:80` on a VPS must
   be allowable): Docker's exclusion of the target network's bridge as
   ingress is admitted for a v2 allow that excludes the same bridge (`meta
@@ -842,7 +846,8 @@ beyond them:
   local-origin path is not analysed for it; without this, Docker's own
   masquerade of the subnet (which holds the host's gateway address)
   refused the shape on every captured Docker host. Scoped to `docker:`
-  sources; other allows keep decision 2.
+  sources; other allows keep decision 2, but for the zones of the owner
+  decision of 2026-12-30 below.
 - Apply (and its dry run, and the submission's last revalidation) rechecks
   every planned network on live Docker and links, also for a plan without
   FORWARD rules; a change is a stale plan, and `forward-check` drift.
@@ -2744,3 +2749,158 @@ covered what those sections call not reviewed; only its own repairs are not
 re-reviewed. Unit evidence only: a foreign change during the batch, a quota's
 limit, an untrusted executable, and the states `status` says it cannot tell.
 Guests only, no real host.
+
+## 2026-12-30: Tailscale and Docker hosts
+
+A real Ubuntu 26.04 host (iptables 1.8.11 nf_tables, nft 1.1.6) running
+Tailscale in iptables mode and Docker 29 could not be planned. Offline fixtures
+reduced from its capture cover what follows; no KVM run and no real host has.
+
+### Owner decision, 2026-12-30: Tailscale's two `CONNMARK` rules
+
+Exactly these two are admitted, in both families:
+
+```
+-A PREROUTING -m conntrack --ctstate RELATED,ESTABLISHED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+-A OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+```
+
+The listing hides the arguments, so both views must agree: the
+`iptables-save` line, option for option, at the rule's position in a table
+that correlates as a whole, and the listed expressions, on the `mangle` base
+chain of that hook at priority -150. Such a rule is read as a mark write
+(`Statement::Mark`): not a rewrite to refuse, but a later unread match on
+that traffic may be decided by it. No dump, no correlation, or any other
+argument, predicate, mask, chain, or table refuses as before, and so does
+iptables-legacy, which has no listing to correlate.
+
+**Residual.** `--restore-mark` changes the packet mark of established and
+related packets before routing. A policy rule that selects on that mark
+(`ip rule ... fwmark`) may route them differently from the new packets of the
+same connection. The analysis does not follow this: it does not claim that
+the routing of established traffic, forwarded traffic included, is unchanged.
+
+### `connmark` is a read match
+
+`-m connmark` is read as an undecided match, like `mark` and the `rt` and
+`hl` of 2026-12-24: it changes nothing and never drops by itself. It has the
+same reach: a ruleset using it is now fully read where it was not, which
+lifts the refusals that follow from an unread ruleset for the planner, Apply,
+the dry run, `status`, and the boot restore, foreign INPUT coexistence
+(condition 3) included. A drop behind it stays a possible conflict.
+
+### Interface wildcards, and the ingress interface before routing
+
+A trailing `*` in an nft `iifname` or `oifname` match, alone or in an
+anonymous set, is read as a name prefix; `\*` is a literal asterisk; any
+other asterisk, wildcard map keys, and named `ifname` sets stay unread.
+
+**Owner decision, 2026-12-30.** This narrows a rule recorded above
+(interfaces are never disjoint before routing), so that a guard on
+`en*`/`eth*` in PREROUTING does not refuse tailnet allows. The rule exists
+because a VRF, or an ipvlan device, can take over another device's packets
+after PREROUTING. Nothing does that to a `tun`, `wireguard`, or `bridge` link
+with no master, so where every interface an allow names is observed to be one
+of these, a match on another name before routing is disjoint. A link of
+another or unreported kind (a `vrf` among them), one enslaved to another link
+(`IFLA_MASTER`: a VRF, a bridge, a bond), or one not observed is compared as
+before. The evidence is read with the addresses and routes, at planning,
+Apply, `status`, and the boot restore: a tunnel that does not exist yet at
+boot proves nothing.
+
+### A published service of a container on several networks
+
+Docker reports every attachment of a container for each port binding and
+installs one DNAT, to one of those addresses. Requiring a DNAT to each made
+every such publication unattributable. For a publication with two or more
+candidate addresses of its family, each on a network of its own, the DNAT now
+decides the target: exactly one
+candidate must pass the full verification (DNAT shape, ingress exclusion of
+that network's bridge, local destination), and no other destination translation
+of its protocol and port may lead elsewhere. The other addresses are then not
+publications: no rule targets them and nothing is refused for them. Zero, more
+than one, another translation, or unreadable evidence keep every address and
+the reason (`dnat unverified: ...`), and whatever needs the publication
+refuses. The planner, Apply, the dry run, `forward-check` and `status` narrow
+over live rules through one function, so a DNAT that moves to another network
+is drift. `discover`, `audit` and docker-sync's source sets still list every
+attachment.
+
+**Residual.** A publication bound to one specific host address cannot be
+verified from the captured evidence, on one network or several, as before. A
+schema v2 drop of a publication whose DNAT excludes the target bridge stays
+refused, as before.
+
+### Owner decision, 2026-12-30: a bridge zone is not on the locally generated path
+
+Containers on a Docker bridge reach this host's own ports (SSH, a published
+port served by Docker's userland proxy) with addresses that change at each
+redeploy. A zone of the bridge and its subnet names them without docker-sync,
+and was refused for Docker's `nat OUTPUT` translation and the `POSTROUTING`
+masquerades. Those act on locally generated traffic only, which arrives on
+`lo`. Owner approved: the locally generated path is not analysed for an INPUT
+allow only when all of these hold:
+
+- the protocol is TCP (the looped-back copy of a broadcast or multicast
+  datagram arrives on the outgoing interface);
+- the source is a zone that lists interfaces and subnets of the rule's family;
+- every interface is an exact name, not `lo`, observed as a `bridge`, `tun`,
+  or `wireguard` link with no master.
+
+Every other allow keeps decision 2: UDP, `cidr:`, a zone without subnets or
+with a pattern, a link unobserved, of another kind, or enslaved (a VRF among
+them). PREROUTING and INPUT are analysed as before, so a DNAT or drop that
+applies to the bridge's traffic still refuses. The evidence is read at
+planning, Apply, `status`, and the boot restore.
+
+**Residual.** The zone admits every container of that network, and any it
+later gains, not only the ones that need the ports. The bridge is named
+`br-<network id>`: a recreated network has another name, and the allow stops
+matching until a new plan. At boot the bridge does not exist yet, so the
+restore then has no proof: it accepts the allow only while no loaded rule
+stands against it on the locally generated path, which is so before Docker
+starts.
+
+### Documented limit: a published-service allow is pinned to one address
+
+**Owner decision, 2026-12-30: documented, a follow-up is planned.** An allow
+to a `docker:` destination matches the container addresses observed at
+planning. After a redeploy or a reboot that gives the container another
+address, the published port is **closed** to the allowed sources until a new
+plan and Apply. It never opens to another container. `status` and
+`forward-check` report the drift; docker-sync repairs `docker:` sources only.
+
+### Documented limit: IPv4 exit-node forwarding
+
+A FORWARD allow from the tailnet to IPv4 public destinations is refused beside
+a FORWARD drop policy: Tailscale's `ts-forward` accepts by setting a packet
+mark and then matching it, and the analysis follows no mark values. Not
+implemented. Accepting `tailscale0` in `DOCKER-USER` is no workaround: it
+skips the mark that `ts-postrouting` masquerades on.
+
+### Owner decision, 2026-12-30: host-network containers publish nothing
+
+A container with `network_mode: host` publishes nothing through Docker, so
+`HostNetworkRequiresHostDiscovery` no longer makes Docker's observation
+incomplete. It is forgiven only when the observation explains it fully: some
+container's mode is exactly `host`, none of those has a publication endpoint
+or an address, and every other container's mode was read, a `container:` one
+naming an observed container. A failed inspection or network listing, any
+other diagnostic or limitation, or (beside a host-network container) an
+unread mode or unresolved `container:` network still refuses. An observation
+with no host-network container is judged as before.
+
+**Reach.** The one predicate decides it for the planner's Docker gate, the
+deny-default closures, the NAT Docker rule, and Apply's and the dry run's
+revalidations. `forward-check`, `status`, docker-sync, and `docker:` sources
+never counted limitations and are unchanged. A `docker:` rule naming a
+host-network container is still refused as an allow (2026-12-04), its
+schema v2 drop stays on INPUT, and schema v1, which plans no such drop,
+refuses either action. A plan that reads Docker names these containers in a
+notice.
+
+**Residual.** ManyFW maps no listener to these containers. Their ports are
+this host's ports: under a deny default they close unless a `host:self` rule
+allows them, including ports that were reachable before. A dstnat entry on
+such a port is not detected, as for any other host process.
+
